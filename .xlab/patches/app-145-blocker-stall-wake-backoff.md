@@ -1,7 +1,7 @@
-# Backport: stall wakes give up after 3 failed runs, and skip a waiter whose workspace hold refuses the run
+# Stall wakes: upstream cap on failed runs, plus no retry for a broken workspace and exponential refusal back-off
 
 - Branch: `APP-145-blocker-stall-wake-backoff` ([#85](https://github.com/applyinnovations/paperclip/pull/85))
-- Upstream status: Upstream [#20273](https://github.com/paperclipai/paperclip/pull/20273) (`1004e5518`); drop at the intake that brings #20273
-- Disposition: drop-on-upstream — the backport is upstream's commit unchanged; the fork follow-up for a broken workspace and refusal back-off is tracked in this file until it is offered upstream
+- Upstream status: First commit is upstream [#20273](https://github.com/paperclipai/paperclip/pull/20273) (`1004e5518`); the second commit is not yet offered (generic, upstream candidate)
+- Disposition: drop-on-upstream for the first commit (drop it at the intake that brings #20273); upstream-pr for the second, kept inside `blocker-stall-wakeups.ts` with its state in the wake context (no schema change)
 
-Upstream [#20273](https://github.com/paperclipai/paperclip/pull/20273) (`1004e5518`), cherry-picked unchanged. Our base release retries a blocker-stall wake whose run failed setup every 10 minutes with no cap: APP-110, whose own worktree was broken, ran 59 failed setups in ten hours on 2026-11-23. Upstream retries failed runs of one stall with a doubling wait and stops after 3
+Our base release retries a blocker-stall wake whose run failed setup every 10 minutes with no cap: APP-110, whose own worktree was broken, ran 59 failed setups in ten hours on 2026-11-23. First commit: upstream [#20273](https://github.com/paperclipai/paperclip/pull/20273) (`1004e5518`), cherry-picked unchanged (at most 3 failed runs per stall, doubling wait). Second commit (fork, `blocker-stall-wakeups.ts`): a run that failed setup on a broken workspace (`workspace_validation_failed`, or `setup_failed` "not a reusable git worktree" / "is not reusable") ends the retries at once; failed runs and refusals count only in the waiter state (status, assignee, execution workspace) they were made in, so a change of state starts again; refusals that start no run back off 10 min doubling to 4 h instead of a flat 10 min
