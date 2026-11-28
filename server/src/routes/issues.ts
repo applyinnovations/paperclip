@@ -11593,6 +11593,12 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      // Current issue access policy applies before the original-actor check:
+      // a reviewer whose access was revoked must not attest, nor read the
+      // decision back. The assignee run lock is deliberately not applied, as
+      // the reviewer is normally not the issue's assignee.
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
+      if (!(await assertIssueWriteInfluenceAllowed(req, res, issue))) return;
       const decisionId = String(req.params.decisionId ?? "");
       if (!isUuidLike(decisionId)) {
         res.status(404).json({ error: "Execution decision not found on this issue" });

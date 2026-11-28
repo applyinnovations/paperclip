@@ -13,8 +13,10 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueAccessGrants,
   issueExecutionDecisions,
   issues,
+  projects,
 } from "@paperclipai/db";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { errorHandler } from "../middleware/index.js";
@@ -64,6 +66,8 @@ describeEmbeddedPostgres("POST /issues/:id/execution-decisions/:decisionId/revie
   afterEach(async () => {
     emitted.length = 0;
     await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
+    vi.unstubAllEnvs();
+    await db.delete(issueAccessGrants);
     await db.delete(issueExecutionDecisions);
     await db.delete(issueComments);
     await db.delete(heartbeatRunEvents);
@@ -71,6 +75,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-decisions/:decisionId/revie
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
@@ -370,6 +375,67 @@ describeEmbeddedPostgres("POST /issues/:id/execution-decisions/:decisionId/revie
 
     expect(await amendedActivity(seeded.issueId)).toHaveLength(0);
     expect((await effective(seeded.companyId, seeded.issueId, seeded.reviewDecisionId)).reviewedSha).toBeNull();
+  });
+
+  it("applies current issue access: a reviewer whose private-issue grant was revoked cannot attest", async () => {
+    const seeded = await seedCompletedReviewWithoutSha("XAP");
+    vi.stubEnv("PAPERCLIP_ISSUE_PRIVACY_MODE", "enforce");
+    // The issue becomes private after the review; the reviewer held a grant
+    // that the board then revoked.
+    const [privateProject] = await db
+      .insert(projects)
+      .values({ companyId: seeded.companyId, name: "Private", visibility: "private", status: "planned" })
+      .returning();
+    await db
+      .update(issues)
+      .set({
+        projectId: privateProject!.id,
+        visibility: "private",
+        privacyRootIssueId: seeded.issueId,
+        responsibleUserId: BOARD_USER_ID,
+        assigneeAgentId: null,
+      })
+      .where(eq(issues.id, seeded.issueId));
+    const [grant] = await db
+      .insert(issueAccessGrants)
+      .values({
+        issueId: seeded.issueId,
+        subjectType: "agent",
+        subjectId: seeded.reviewerAgentId,
+        source: "explicit",
+        grantedByUserId: BOARD_USER_ID,
+      })
+      .returning();
+    const revoke = await request(app(seeded.boardActor))
+      .post(`/api/issues/${seeded.issueId}/access-grants/${grant!.id}/revoke`)
+      .send({});
+    expect(revoke.status, JSON.stringify(revoke.body)).toBe(200);
+    expect((await request(app(seeded.reviewerActor)).get(`/api/issues/${seeded.issueId}`)).status).toBe(404);
+    await vi.waitFor(() => expect(emitted.filter((event) => event.eventType === RECORDED)).toHaveLength(2));
+    emitted.length = 0;
+
+    const before = await snapshot(seeded.issueId);
+    const body = { reviewedSha: REVIEWED_SHA, comment: "The head I reviewed." };
+    const denied = await attest(seeded.reviewerActor, seeded.issueId, seeded.reviewDecisionId, body);
+    expect(denied.status, JSON.stringify(denied.body)).toBe(404);
+    expect(JSON.stringify(denied.body)).not.toContain("Approved. Checks green.");
+    expect(await amendedActivity(seeded.issueId)).toHaveLength(0);
+    expect(emitted.filter((event) => event.eventType === AMENDED)).toHaveLength(0);
+    expect((await snapshot(seeded.issueId)).decisions).toEqual(before.decisions);
+
+    // With access restored, the same original reviewer can attest.
+    await db.insert(issueAccessGrants).values({
+      issueId: seeded.issueId,
+      subjectType: "agent",
+      subjectId: seeded.reviewerAgentId,
+      source: "explicit",
+      grantedByUserId: BOARD_USER_ID,
+    });
+    const allowed = await attest(seeded.reviewerActor, seeded.issueId, seeded.reviewDecisionId, body);
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
+    expect(allowed.body).toMatchObject({ reviewedSha: REVIEWED_SHA, reviewedShaSource: "attestation" });
+    expect(await amendedActivity(seeded.issueId)).toHaveLength(1);
+    await vi.waitFor(() => expect(emitted.filter((event) => event.eventType === AMENDED)).toHaveLength(1));
   });
 
   it("lets a board user attest their own approved decision", async () => {
