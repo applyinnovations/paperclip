@@ -449,6 +449,14 @@ async function scopeAllows(
         : null;
   const requestedProjectId = typeof requestedScope.projectId === "string" ? requestedScope.projectId : null;
   const requestedUserId = typeof requestedScope.userId === "string" ? requestedScope.userId : null;
+  // APP-816: agent/subtree keys confine which agent a task may be assigned
+  // to. An assignment to a user names no agent target, so those keys neither
+  // match nor deny it; the user-assignee rules and the responsible-user
+  // ceiling decide that case.
+  const targetsUserAssignee =
+    !targetAssigneeAgentId &&
+    typeof requestedScope.assigneeUserId === "string" &&
+    requestedScope.assigneeUserId.length > 0;
   let constrained = false;
 
   for (const key of ["connection", "profile", "gateway", "provider", "purpose", "operation"] as const) {
@@ -484,7 +492,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "agent:"),
   ];
-  if (targetAgentIds.length > 0) {
+  if (targetAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!scopeIncludesId(targetAgentIds, targetAssigneeAgentId)) return false;
   }
@@ -508,7 +516,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "subtree:"),
   ];
-  if (subtreeRootAgentIds.length > 0) {
+  if (subtreeRootAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!targetAssigneeAgentId) return false;
     const agentsById = await loadCompanyAgentHierarchy(db, companyId);
@@ -1898,12 +1906,22 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
      * work for itself needs a grant covering itself (new agents get
      * tasks:assign_scope rooted at themselves). Checking out an issue already
      * assigned to the agent does not reach this decision.
+     * Creating a new task that names no assignee is not an assignment
+     * (APP-816): the grants are not consulted, and the caller's project/parent
+     * policy, visibility and responsible-user rules still apply. Changing an
+     * existing issue's assignee (including unassigning it) stays gated.
      * Returns a denial, or null when the grants allow the target.
      */
     async function denyAssignmentOutsideAgentGrants(
       agentId: string,
       options: { requireGrant: boolean },
     ): Promise<AuthorizationDecision | null> {
+      if (
+        input.resource.type === "issue" &&
+        !input.resource.issueId &&
+        !input.resource.assigneeAgentId &&
+        !input.resource.assigneeUserId
+      ) return null;
       if (await findGrant(companyId, "agent", agentId, "tasks:assign")) return null;
       if (!(await findGrant(companyId, "agent", agentId, "tasks:assign_scope"))) {
         if (!options.requireGrant) return null;

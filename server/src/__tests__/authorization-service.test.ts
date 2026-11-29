@@ -1554,6 +1554,101 @@ describeEmbeddedPostgres("authorization service", () => {
     });
   });
 
+  describe("creating a task that names no agent assignee (APP-816)", () => {
+    async function create(
+      companyId: string,
+      actorAgentId: string,
+      target: { assigneeAgentId?: string | null; assigneeUserId?: string | null } = {},
+    ) {
+      const assigneeAgentId = target.assigneeAgentId ?? null;
+      const assigneeUserId = target.assigneeUserId ?? null;
+      return authorizationService(db).decide({
+        actor: { type: "agent", agentId: actorAgentId, companyId, source: "agent_key" },
+        action: "tasks:assign",
+        resource: { type: "issue", companyId, issueId: null, parentIssueId: null, assigneeAgentId, assigneeUserId },
+        scope: { projectId: null, parentIssueId: null, assigneeAgentId, assigneeUserId },
+      });
+    }
+
+    async function activeMember(companyId: string, principalType: "agent" | "user", principalId: string) {
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType,
+        principalId,
+        status: "active",
+        membershipRole: "member",
+      });
+    }
+
+    it("lets a default new agent create unassigned and user-assigned tasks but not assign outside its subtree", async () => {
+      const company = await createCompany(db, "DefaultAgentCreates");
+      const actorAgent = await createAgent(db, company.id);
+      const report = await createAgent(db, company.id, { reportsTo: actorAgent.id });
+      const outside = await createAgent(db, company.id);
+      const userId = await createUser(db);
+      await activeMember(company.id, "user", userId);
+      // The default grant a new agent receives.
+      await grantAgentPermission(db, company.id, actorAgent.id, "tasks:assign_scope", {
+        subtreeRootAgentId: actorAgent.id,
+      });
+
+      expect(await create(company.id, actorAgent.id)).toMatchObject({ allowed: true });
+      // board-handoff shape: assigned to a user
+      expect(await create(company.id, actorAgent.id, { assigneeUserId: userId })).toMatchObject({ allowed: true });
+      expect(await create(company.id, actorAgent.id, { assigneeAgentId: report.id })).toMatchObject({ allowed: true });
+      expect(await create(company.id, actorAgent.id, { assigneeAgentId: outside.id })).toMatchObject({
+        allowed: false,
+        reason: "deny_scope",
+      });
+    });
+
+    it("lets a grantless agent create unassigned work but not name any assignee", async () => {
+      const company = await createCompany(db, "GrantlessCreates");
+      const actorAgent = await createAgent(db, company.id);
+      await activeMember(company.id, "agent", actorAgent.id);
+      const other = await createAgent(db, company.id);
+      const userId = await createUser(db);
+      await activeMember(company.id, "user", userId);
+
+      expect(await create(company.id, actorAgent.id)).toMatchObject({ allowed: true });
+      expect(await create(company.id, actorAgent.id, { assigneeUserId: userId })).toMatchObject({
+        allowed: false,
+        reason: "deny_missing_grant",
+      });
+      expect(await create(company.id, actorAgent.id, { assigneeAgentId: other.id })).toMatchObject({
+        allowed: false,
+        reason: "deny_missing_grant",
+      });
+    });
+
+    it("still gates unassigning an existing issue for a grantless agent", async () => {
+      const company = await createCompany(db, "GrantlessUnassign");
+      const actorAgent = await createAgent(db, company.id);
+      await activeMember(company.id, "agent", actorAgent.id);
+      const issue = await createIssue(db, company.id, { title: "Owned", assigneeAgentId: actorAgent.id });
+
+      expect(await authorizationService(db).decide({
+        actor: { type: "agent", agentId: actorAgent.id, companyId: company.id, source: "agent_key" },
+        action: "tasks:assign",
+        resource: { type: "issue", companyId: company.id, issueId: issue.id, assigneeAgentId: null, assigneeUserId: null },
+        scope: { issueId: issue.id, assigneeAgentId: null, assigneeUserId: null },
+      })).toMatchObject({ allowed: false, reason: "deny_missing_grant" });
+    });
+
+    it("keeps project keys confining a user-assigned create", async () => {
+      const company = await createCompany(db, "ProjectScopedUserCreate");
+      const actorAgent = await createAgent(db, company.id);
+      const userId = await createUser(db);
+      await activeMember(company.id, "user", userId);
+      await grantAgentPermission(db, company.id, actorAgent.id, "tasks:assign_scope", { projectIds: [randomUUID()] });
+
+      expect(await create(company.id, actorAgent.id, { assigneeUserId: userId })).toMatchObject({
+        allowed: false,
+        reason: "deny_scope",
+      });
+    });
+  });
+
   it("allows simple-mode task assignment for active same-company board operators without explicit grants", async () => {
     const company = await createCompany(db, "BoardAssignmentDefault");
     const userId = `user-${randomUUID()}`;
