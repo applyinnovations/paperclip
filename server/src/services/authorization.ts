@@ -1,3 +1,4 @@
+// CI probe (APP-818): comment-only change to exercise .xlab/ci-test-map.txt. Do not merge.
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { withHumanDirectedWork } from "./human-directed-work.js";
