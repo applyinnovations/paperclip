@@ -59,6 +59,8 @@ follow-up to offer it.
    Ubuntu runner (FHS loader, the toolchain in `/usr/bin`, an unprivileged
    test user under a child reaper) rather than editing upstream's tests.
    When a test fails only in our CI, fix that environment first.
+   A PR stacked on another PR's branch gets both checks too, run against
+   `xlab`: it is tested as the whole stack it would bring in.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
@@ -91,11 +93,11 @@ follow-up to offer it.
 Every carried patch must be something upstream could merge: generic,
 upstream-quality, and knowing nothing about this deployment. A system checks
 that, not a reviewer's memory: `.tekton/fork-guard.yaml` runs
-`.xlab/fork_guard.py check` on every pull request into `xlab` as
+`.xlab/fork_guard.py check` on every pull request as
 `tekton-xlab / fork-guard-`. The script and its deny-list come from a
-separate checkout of the target branch, never the pull request's, so a pull
-request cannot loosen the check it is held to; a change to either applies
-from the PR after the one that merges it.
+separate checkout of `xlab`, never the pull request's or the branch it
+targets, so a pull request cannot loosen the check it is held to; a change to
+either applies from the PR after the one that merges it.
 
 Relative to the PR's merge base with `xlab`, it fails when the PR:
 
