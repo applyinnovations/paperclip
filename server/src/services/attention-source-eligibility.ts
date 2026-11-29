@@ -230,7 +230,11 @@ export type TerminalBlockerHumanReason =
 export type TerminalBlockerAutoWakeState =
   | { kind: "human"; reason: TerminalBlockerHumanReason }
   | { kind: "active" }
-  | { kind: "pending"; agentId: string; agentName: string; fingerprint: string; attempt: number; dueAt: number; overdue: boolean }
+  | {
+      kind: "pending"; agentId: string; agentName: string; fingerprint: string; attempt: number; dueAt: number; overdue: boolean;
+      /** The blocker as this decision saw it; a wake must be guarded on exactly this, not on a later read. */
+      status: string; statusVersion: number;
+    }
   | { kind: "exhausted"; agentId: string; agentName: string; fingerprint: string; attempts: number };
 
 export type TerminalBlockerAutoWakeFacts = {
@@ -279,7 +283,7 @@ export function decideTerminalBlockerAutoWake(facts: TerminalBlockerAutoWakeFact
   }
   const dueAt = facts.lastActivityAt + (facts.attempts === 0 ? TERMINAL_BLOCKER_AUTO_WAKE.quietMs : TERMINAL_BLOCKER_AUTO_WAKE.backoffMs);
   return { kind: "pending", agentId: agent.id, agentName: agent.name, fingerprint, attempt: facts.attempts + 1, dueAt,
-    overdue: now > dueAt + TERMINAL_BLOCKER_AUTO_WAKE.overdueGraceMs };
+    overdue: now > dueAt + TERMINAL_BLOCKER_AUTO_WAKE.overdueGraceMs, status: issue.status, statusVersion: issue.statusVersion };
 }
 
 /** Auto-wake is still pending or in progress, so the board card waits. */

@@ -17,6 +17,20 @@ import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
+// Lets a test change the blocker right after the eligibility snapshot is
+// taken, before anything else the sweep reads. Passthrough otherwise.
+const afterAutoWakeSnapshot = vi.hoisted(() => ({ once: null as null | (() => Promise<void>) }));
+vi.mock("../services/attention-source-eligibility.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/attention-source-eligibility.js")>();
+  return { ...actual, loadTerminalBlockerAutoWakeStates: async (...args: Parameters<typeof actual.loadTerminalBlockerAutoWakeStates>) => {
+    const states = await actual.loadTerminalBlockerAutoWakeStates(...args);
+    const hook = afterAutoWakeSnapshot.once;
+    afterAutoWakeSnapshot.once = null;
+    if (hook) await hook();
+    return states;
+  } };
+});
+
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_ACTION_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const MINUTE = 60_000;
@@ -33,7 +47,7 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     db = createDb(external ?? temporary!.connectionString);
     db.$client.options.onnotice = () => {};
   }, 30_000);
-  afterEach(async () => { vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
+  afterEach(async () => { afterAutoWakeSnapshot.once = null; vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
   /** Records each wake the way the queue does, so later passes see it. */
@@ -222,6 +236,35 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     // A later sweep for the same attempt is stopped by the queue, too.
     expect(await queue.enqueueWakeup(f.reviewer, { ...enqueueWakeup.mock.calls[0]![1] } as never)).toBeNull();
     expect(await wakeRows(f.companyId)).toHaveLength(1);
+  });
+
+  it("admits no wake for a blocker that moved on after the eligibility snapshot", async () => {
+    // The sweep judges the blocker stranded at todo, then the owner picks it
+    // up (todo -> in_progress) before the wake is sent. The guard must hold
+    // the judged state, so the real queue drops the old attempt's wake.
+    const f = await fixture({ terminalStatus: "todo", quietMinutes: 30 });
+    await withResponsibleUser(f);
+    const { queue, deps } = realQueue(db);
+    const real = surfacing((agentId, input) => queue.enqueueWakeup(agentId, input as never));
+    const enqueueWakeup = vi.fn(real.wrapped);
+    afterAutoWakeSnapshot.once = async () => {
+      await db.update(issues).set({ status: "in_progress", statusVersion: sql`${issues.statusVersion} + 1`, updatedAt: new Date() })
+        .where(eq(issues.id, f.terminal.id));
+    };
+    const result = await sweep(f, enqueueWakeup as never);
+    expect(afterAutoWakeSnapshot.once).toBeNull();
+    expect(real.errors).toEqual([]);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup.mock.calls[0]![1]).toMatchObject({
+      idempotencyKey: terminalBlockerAutoWakeKey(f.terminal.id, `todo.0.${f.reviewer}`, 1),
+      issueStateGuard: { statuses: ["todo"], assigneeAgentId: f.reviewer, statusVersion: 0 },
+      payload: { terminalBlockerStranded: { terminalIssueStatus: "todo" } },
+    });
+    expect(result).toMatchObject({ woken: false, failed: false });
+    expect(await wakeRows(f.companyId)).toEqual([]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toEqual([]);
+    expect(await activity(f.companyId, "issue.terminal_blocker_auto_wake")).toEqual([]);
+    expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
   it("completes admission on a one-connection pool", async () => {

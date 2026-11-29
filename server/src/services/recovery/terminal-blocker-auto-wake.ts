@@ -168,9 +168,11 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
   }
   if (now < state.dueAt) { result.retryAt = state.dueAt; return result; }
 
+  // Display and routing fields only. The wake's key and guard come from the
+  // eligibility snapshot in `state`: a blocker that moved on after it was
+  // judged stranded must not get that judgement's wake.
   const [terminal] = await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title,
-    status: issues.status, statusVersion: issues.statusVersion, parentId: issues.parentId,
-    responsibleUserId: issues.responsibleUserId }).from(issues)
+    parentId: issues.parentId, responsibleUserId: issues.responsibleUserId }).from(issues)
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, terminalIssueId)));
   if (!terminal) return result;
   const idempotencyKey = terminalBlockerAutoWakeKey(terminal.id, state.fingerprint, state.attempt);
@@ -178,6 +180,8 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
   const alreadySent = async () => (await db.select({ id: agentWakeupRequests.id })
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${terminal.id}`,
+      // Not a guard-mismatch receipt under the same key: that attempt was dropped, not sent.
+      eq(agentWakeupRequests.reason, ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON),
       eq(agentWakeupRequests.idempotencyKey, idempotencyKey))).limit(1)).length > 0;
   if (await alreadySent()) { result.retryAt = now + TERMINAL_BLOCKER_AUTO_WAKE.quietMs; return result; }
 
@@ -187,7 +191,7 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
   const context: IssueTerminalBlockerStrandedWakeContext = {
     terminalIssueId: terminal.id,
     terminalIssueIdentifier: terminal.identifier,
-    terminalIssueStatus: terminal.status,
+    terminalIssueStatus: state.status,
     blockedIssues: visible.entries,
     blockedIssueCount: blockedIssues.count,
     attempt: state.attempt,
@@ -209,9 +213,10 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
       contextSnapshot: { issueId: terminal.id, taskId: terminal.id, wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
         source: "issue.terminal_blocker_stranded", terminalBlockerStranded: context },
       allowRunCoalescing: false,
-      // A blocker that moved on (new status, version or owner) drops the wake,
-      // and a second wake for this attempt's key is never admitted.
-      issueStateGuard: { statuses: [terminal.status], assigneeAgentId: state.agentId, statusVersion: terminal.statusVersion,
+      // A blocker that moved on since the eligibility snapshot (new status,
+      // version or owner) drops the wake, and a second wake for this
+      // attempt's key is never admitted.
+      issueStateGuard: { statuses: [state.status], assigneeAgentId: state.agentId, statusVersion: state.statusVersion,
         oncePerIdempotencyKey: true },
     });
     if (!wake) {

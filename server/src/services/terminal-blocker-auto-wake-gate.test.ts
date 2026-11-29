@@ -35,7 +35,7 @@ describe("terminal blocker auto-wake gate", () => {
     expect(terminalBlockerRequiresAttention(stranded, quiet)).toBe(false);
 
     const due = decideTerminalBlockerAutoWake(facts({ lastActivityAt: NOW - 6 * MINUTE }), NOW);
-    expect(due).toMatchObject({ kind: "pending", attempt: 1, fingerprint: `in_review.3.${agentId}` });
+    expect(due).toMatchObject({ kind: "pending", attempt: 1, fingerprint: `in_review.3.${agentId}`, status: "in_review", statusVersion: 3 });
     expect(due.kind === "pending" && due.dueAt <= NOW).toBe(true);
     expect(terminalBlockerAutoWakeHoldsCard(due)).toBe(true);
   });
