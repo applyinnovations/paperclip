@@ -186,6 +186,10 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/issues\/[^/]+\/release$/ },
   { method: "PATCH", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/approvals$/ },
+  // Reviewed-SHA attestation on a recorded approval. The server limits it to
+  // the decision's own actor and to filling a missing SHA once; only this
+  // action is admitted, not other execution-decision sub-resources.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/execution-decisions\/[^/]+\/reviewed-sha$/ },
 
   // Files: the queue encodes binary bodies; HTTP/2 carries the same bytes directly.
   { method: "GET", path: /^\/api\/issues\/[^/]+\/attachments$/ },
