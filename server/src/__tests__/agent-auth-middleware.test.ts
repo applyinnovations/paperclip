@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
+import { Writable } from "node:stream";
 import express from "express";
+import pino from "pino";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -11,6 +13,8 @@ import {
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { HTTP_LOG_REDACT_PATHS } from "../middleware/http-log-redaction.js";
+import { createHttpLogger } from "../middleware/logger.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { assertCompanyAccess } from "../routes/authz.js";
 
@@ -95,9 +99,15 @@ function createDbState(input: {
   return { db, activity };
 }
 
-function createApp(db: any, deploymentMode: "authenticated" | "local_trusted" = "authenticated") {
+function createApp(
+  db: any,
+  deploymentMode: "authenticated" | "local_trusted" = "authenticated",
+  options: { httpLogger?: ReturnType<typeof createHttpLogger> } = {},
+) {
   const app = express();
   app.use(express.json());
+  // Same order as app.ts: the request logger is mounted before auth.
+  if (options.httpLogger) app.use(options.httpLogger);
   app.use(
     actorMiddleware(db, {
       deploymentMode,
@@ -561,7 +571,7 @@ describe("agent auth middleware", () => {
   });
 
   describe("X-Paperclip-Run-Id validation on agent-key requests", () => {
-    function agentKeyApp() {
+    function agentKeyApp(options: { httpLogger?: ReturnType<typeof createHttpLogger> } = {}) {
       const companyId = randomUUID();
       const agentId = randomUUID();
       const token = "pcp_test_agent_key_run_header";
@@ -570,7 +580,7 @@ describe("agent auth middleware", () => {
         agentKey: { id: randomUUID(), agentId, companyId, keyHash: hashToken(token), responsibleUserId: "user-key" },
       });
       let writes = 0;
-      const app = createApp(db);
+      const app = createApp(db, "authenticated", options);
       app.patch("/api/projects/:projectId/workspaces/:workspaceId", (_req, res) => {
         writes += 1;
         res.json({ ok: true });
@@ -593,6 +603,53 @@ describe("agent auth middleware", () => {
       expect(JSON.stringify(res.body)).not.toContain("secret-path");
       expect(JSON.stringify(activity)).not.toContain("secret-path");
       expect(writes()).toBe(0);
+    });
+
+    function capturedHttpLogger() {
+      const chunks: string[] = [];
+      const stream = new Writable({
+        write(chunk, _encoding, callback) {
+          chunks.push(chunk.toString());
+          callback();
+        },
+      });
+      const httpLogger = createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream));
+      return { httpLogger, output: () => chunks.join("") };
+    }
+
+    it("keeps a malformed run id out of the HTTP request log", async () => {
+      const logs = capturedHttpLogger();
+      const { app, token, activity, writes } = agentKeyApp({ httpLogger: logs.httpLogger });
+      const malformed = "release notes /tmp/secret-path please";
+
+      const res = await request(app)
+        .patch(`/api/projects/${randomUUID()}/workspaces/${randomUUID()}`)
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Paperclip-Run-Id", malformed)
+        .send({ cwd: "/tmp/elsewhere" });
+
+      expect(res.status).toBe(400);
+      expect(writes()).toBe(0);
+      const output = logs.output();
+      // The request was logged, with the header present but replaced.
+      expect(output).toContain("/workspaces/");
+      expect(output).toContain('"x-paperclip-run-id":"[INVALID]"');
+      for (const surface of [output, JSON.stringify(res.body), JSON.stringify(activity)]) {
+        expect(surface).not.toContain("secret-path");
+        expect(surface).not.toContain("release notes");
+      }
+    });
+
+    it("keeps a canonical run id in the HTTP request log for correlation", async () => {
+      const logs = capturedHttpLogger();
+      const { app, token } = agentKeyApp({ httpLogger: logs.httpLogger });
+      const runId = randomUUID();
+
+      const res = await request(app).get("/actor").set("Authorization", `Bearer ${token}`)
+        .set("X-Paperclip-Run-Id", runId);
+
+      expect(res.status).toBe(200);
+      expect(logs.output()).toContain(`"x-paperclip-run-id":"${runId}"`);
     });
 
     it("keeps a canonical run id and drops a blank one", async () => {

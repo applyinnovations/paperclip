@@ -2,7 +2,7 @@ import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
-import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
+import { HTTP_LOG_REDACT_PATHS, sanitizeRunIdHeaderForLog } from "./http-log-redaction.js";
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
@@ -121,6 +121,7 @@ export function createHttpLogger(baseLogger: Logger) {
         }
         return {
           ...req,
+          headers: sanitizeRunIdHeaderForLog(req.headers),
           url:
             typeof req.url === "string"
               ? stripSecretBearingUrlParts(req.url)

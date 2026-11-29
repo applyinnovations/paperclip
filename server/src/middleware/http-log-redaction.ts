@@ -37,3 +37,28 @@ export const HTTP_LOG_REDACT_PATHS = [
   "reqBody.credentialValues",
   "errorContext.details.credentials",
 ] as const;
+
+export const RUN_ID_HEADER = "x-paperclip-run-id";
+
+// Canonical 8-4-4-4-12 hex: the form heartbeat_runs.id (a Postgres uuid) accepts.
+const RUN_ID_HEADER_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isCanonicalRunIdHeader(value: string): boolean {
+  return RUN_ID_HEADER_PATTERN.test(value);
+}
+
+/**
+ * The HTTP logger runs before auth rejects a malformed run id, so the raw
+ * header would otherwise reach the request log. A canonical run id is kept
+ * for correlation; anything else (free text, paths, repeats) is replaced.
+ * Returns the input untouched when there is nothing to change, and never
+ * mutates the live request headers.
+ */
+export function sanitizeRunIdHeaderForLog<T>(headers: T): T {
+  if (!headers || typeof headers !== "object") return headers;
+  const value = (headers as Record<string, unknown>)[RUN_ID_HEADER];
+  if (value === undefined) return headers;
+  const trimmed = typeof value === "string" ? value.trim() : null;
+  if (trimmed === "" || (trimmed !== null && isCanonicalRunIdHeader(trimmed))) return headers;
+  return { ...headers, [RUN_ID_HEADER]: "[INVALID]" };
+}

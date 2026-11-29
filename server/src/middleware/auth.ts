@@ -29,6 +29,7 @@ import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@pap
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
 import { captureRunIdentity } from "../services/run-identity.js";
+import { isCanonicalRunIdHeader } from "./http-log-redaction.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { beginIdleTrackedWork } from "../services/task-admission.js";
@@ -55,8 +56,6 @@ function normalizeOptionalString(value: string | null | undefined) {
   return value?.trim() || null;
 }
 
-// Canonical 8-4-4-4-12 hex: the form heartbeat_runs.id (a Postgres uuid) accepts.
-const RUN_ID_HEADER_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function invalidAgentTokenMessage(token: string) {
   try {
@@ -246,7 +245,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     // uuid columns. Reject anything that is not a run id up front so a
     // malformed value cannot reach a query (500) or be echoed into logs.
     const runIdHeader = normalizeOptionalString(req.header("x-paperclip-run-id")) ?? undefined;
-    if (runIdHeader && !RUN_ID_HEADER_PATTERN.test(runIdHeader)) {
+    if (runIdHeader && !isCanonicalRunIdHeader(runIdHeader)) {
       next(badRequest("X-Paperclip-Run-Id must be a run id (UUID)", { code: "invalid_run_id_header" }));
       return;
     }
