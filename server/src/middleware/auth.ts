@@ -42,7 +42,7 @@ export {
 import { syncCloudTenantWrites } from "./cloud-tenant-sync.js";
 import { resolveOwnerInstanceAdmin } from "../services/cloud-tenant-authority.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { forbidden, unauthorized, unprocessable } from "../errors.js";
+import { badRequest, forbidden, unauthorized, unprocessable } from "../errors.js";
 
 export { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { cloudTenantPrimaryCompanyId, isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -54,6 +54,9 @@ function hashToken(token: string) {
 function normalizeOptionalString(value: string | null | undefined) {
   return value?.trim() || null;
 }
+
+// Canonical 8-4-4-4-12 hex: the form heartbeat_runs.id (a Postgres uuid) accepts.
+const RUN_ID_HEADER_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function invalidAgentTokenMessage(token: string) {
   try {
@@ -239,7 +242,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const runIdHeader = req.header("x-paperclip-run-id");
+    // X-Paperclip-Run-Id enters the actor here and is later compared against
+    // uuid columns. Reject anything that is not a run id up front so a
+    // malformed value cannot reach a query (500) or be echoed into logs.
+    const runIdHeader = normalizeOptionalString(req.header("x-paperclip-run-id")) ?? undefined;
+    if (runIdHeader && !RUN_ID_HEADER_PATTERN.test(runIdHeader)) {
+      next(badRequest("X-Paperclip-Run-Id must be a run id (UUID)", { code: "invalid_run_id_header" }));
+      return;
+    }
 
     const authHeader = req.header("authorization");
     const hasBearerCredentials = /^bearer(?:\s|$)/i.test(authHeader ?? "");
