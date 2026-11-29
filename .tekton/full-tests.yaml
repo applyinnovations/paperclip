@@ -20,6 +20,11 @@ spec:
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
+      # Below every other pod: a release (ci-ship) that needs this run's room
+      # evicts it rather than waiting hours behind it; the run fails and the
+      # suite runs again on the next xlab commit (APP-899, APP-906).
+      # deployments clusters/xlab/manifests/tekton/README.md "Scheduling".
+      priorityClassName: ci-background
       automountServiceAccountToken: false
       securityContext:
         fsGroup: 1000
