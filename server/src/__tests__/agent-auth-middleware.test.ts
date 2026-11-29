@@ -560,6 +560,57 @@ describe("agent auth middleware", () => {
     });
   });
 
+  describe("X-Paperclip-Run-Id validation on agent-key requests", () => {
+    function agentKeyApp() {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const token = "pcp_test_agent_key_run_header";
+      const { db, activity } = createDbState({
+        agent: { id: agentId, companyId },
+        agentKey: { id: randomUUID(), agentId, companyId, keyHash: hashToken(token), responsibleUserId: "user-key" },
+      });
+      let writes = 0;
+      const app = createApp(db);
+      app.patch("/api/projects/:projectId/workspaces/:workspaceId", (_req, res) => {
+        writes += 1;
+        res.json({ ok: true });
+      });
+      return { app, token, companyId, activity, writes: () => writes };
+    }
+
+    it("rejects a malformed run id with 400 and never echoes the raw value", async () => {
+      const { app, token, activity, writes } = agentKeyApp();
+      const malformed = "release notes /tmp/secret-path please";
+
+      const res = await request(app)
+        .patch(`/api/projects/${randomUUID()}/workspaces/${randomUUID()}`)
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Paperclip-Run-Id", malformed)
+        .send({ cwd: "/tmp/elsewhere" });
+
+      expect(res.status).toBe(400);
+      expect(res.body.code ?? res.body.details?.code).toBe("invalid_run_id_header");
+      expect(JSON.stringify(res.body)).not.toContain("secret-path");
+      expect(JSON.stringify(activity)).not.toContain("secret-path");
+      expect(writes()).toBe(0);
+    });
+
+    it("keeps a canonical run id and drops a blank one", async () => {
+      const { app, token } = agentKeyApp();
+      const runId = randomUUID();
+
+      const withRun = await request(app).get("/actor").set("Authorization", `Bearer ${token}`)
+        .set("X-Paperclip-Run-Id", `  ${runId.toUpperCase()}  `);
+      expect(withRun.status).toBe(200);
+      expect(withRun.body).toMatchObject({ type: "agent", source: "agent_key", runId: runId.toUpperCase() });
+
+      const blank = await request(app).get("/actor").set("Authorization", `Bearer ${token}`)
+        .set("X-Paperclip-Run-Id", "   ");
+      expect(blank.status).toBe(200);
+      expect(blank.body.runId).toBeUndefined();
+    });
+  });
+
   it("rejects agent keys that lack a responsible user binding and audits the denial", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();
