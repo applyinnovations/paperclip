@@ -23,6 +23,15 @@ type SupertestTestConstructor = {
   };
 };
 
+// A Paperclip agent sandbox blanks provider routing (OPENAI_BASE_URL= and
+// similar) so a managed AI connection cannot be redirected. The AI SDK builds
+// default provider clients at import and rejects an empty base URL, so any
+// suite that imports the adapters fails before its first test. An empty value
+// routes nothing; drop it for the test process.
+for (const [key, value] of Object.entries(process.env)) {
+  if (key.endsWith("_BASE_URL") && value === "") delete process.env[key];
+}
+
 // Keep the original home available only for read-only host port-lease checks.
 process.env.PAPERCLIP_TEST_HOST_HOME ??= process.env.PAPERCLIP_HOME?.trim() || path.join(os.homedir(), ".paperclip");
 
