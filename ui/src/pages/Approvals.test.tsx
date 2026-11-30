@@ -7,8 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "@/lib/router";
 import type { Approval } from "@paperclipai/shared";
 import { Approvals } from "./Approvals";
+import { ApprovalDetail } from "./ApprovalDetail";
 
 const mockListApprovals = vi.fn();
+const mockGetApproval = vi.fn();
+const mockListApprovalComments = vi.fn();
+const mockListApprovalIssues = vi.fn();
 const mockApprove = vi.fn();
 const mockReject = vi.fn();
 const mockRequestRevision = vi.fn();
@@ -19,6 +23,9 @@ const mockSetBreadcrumbs = vi.fn();
 vi.mock("../api/approvals", () => ({
   approvalsApi: {
     list: (...args: unknown[]) => mockListApprovals(...args),
+    get: (...args: unknown[]) => mockGetApproval(...args),
+    listComments: (...args: unknown[]) => mockListApprovalComments(...args),
+    listIssues: (...args: unknown[]) => mockListApprovalIssues(...args),
     approve: (...args: unknown[]) => mockApprove(...args),
     reject: (...args: unknown[]) => mockReject(...args),
     requestRevision: (...args: unknown[]) => mockRequestRevision(...args),
@@ -32,7 +39,7 @@ vi.mock("../api/agents", () => ({
 }));
 
 vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({ selectedCompanyId: "company-1" }),
+  useCompany: () => ({ selectedCompanyId: "company-1", setSelectedCompanyId: vi.fn() }),
   useOptionalCompany: () => ({ selectedCompanyId: "company-1", companies: [] }),
 }));
 
@@ -243,5 +250,91 @@ describe("Approvals page unified execution-stage cards", () => {
       stageApproval.id,
       "Please include rollback validation.",
     );
+  });
+
+  it("ApprovalDetail renders ExecutionStageApprovalCard for virtual stage IDs without calling UUID comment/issue endpoints and redirects to the issue when resolved", async () => {
+    const issueUuid = "11111111-1111-4111-8111-111111111111";
+    const stageUuid = "22222222-2222-4222-8222-222222222222";
+    const virtualId = `issue-stage:${issueUuid}:${stageUuid}`;
+    const baseStageApproval = makeStageApproval();
+    const stageApproval = makeStageApproval({
+      id: virtualId,
+      payload: {
+        ...baseStageApproval.payload,
+        issueId: issueUuid,
+        stageId: stageUuid,
+      },
+    });
+    mockGetApproval.mockResolvedValue(stageApproval);
+    mockApprove.mockResolvedValue({ ...stageApproval, status: "approved" });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    mounted = { container, root };
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={[`/approvals/${virtualId}`]}>
+            <Routes>
+              <Route path="/approvals/:approvalId" element={<ApprovalDetail />} />
+              <Route path="/issues/:issueId" element={<div data-testid="issue-detail-target">Issue Page</div>} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="execution-stage-approval-card"]')).not.toBeNull();
+    });
+    expect(mockListApprovalComments).not.toHaveBeenCalled();
+    expect(mockListApprovalIssues).not.toHaveBeenCalled();
+
+    const approveBtn = container.querySelector(
+      '[data-testid="execution-stage-approval-approve"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      approveBtn.click();
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issue-detail-target"]')).not.toBeNull();
+    });
+  });
+
+  it("ApprovalDetail redirects a resolved/missing virtual stage URL to the issue instead of showing Approval not found", async () => {
+    const issueUuid = "33333333-3333-4333-8333-333333333333";
+    const stageUuid = "44444444-4444-4444-8444-444444444444";
+    mockGetApproval.mockResolvedValue(null);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    mounted = { container, root };
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={[`/approvals/issue-stage:${issueUuid}:${stageUuid}?resolved=approved`]}>
+            <Routes>
+              <Route path="/approvals/:approvalId" element={<ApprovalDetail />} />
+              <Route path="/issues/:issueId" element={<div data-testid="redirected-issue">Redirected to issue</div>} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="redirected-issue"]')).not.toBeNull();
+    });
+    expect(container.textContent).not.toContain("Approval not found");
+    expect(mockListApprovalComments).not.toHaveBeenCalled();
+    expect(mockListApprovalIssues).not.toHaveBeenCalled();
   });
 });

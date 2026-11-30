@@ -7,6 +7,7 @@ import {
   activityLog,
   agents,
   companies,
+  companyMemberships,
   createDb,
   getEmbeddedPostgresTestSupport,
   issueComments,
@@ -107,6 +108,7 @@ describePostgres("unified execution-stage approvals", () => {
     const issueId = randomUUID();
     const reviewStageId = randomUUID();
     const boardStageId = randomUUID();
+    const reviewDecisionId = randomUUID();
     const participantType = opts.stageParticipantType ?? "user";
 
     const policy: IssueExecutionPolicy = {
@@ -143,10 +145,10 @@ describePostgres("unified execution-stage approvals", () => {
       returnAssignee: { type: "agent", agentId: engineerId, userId: null },
       reviewRequest: null,
       completedStageIds: [reviewStageId],
-      lastDecisionId: null,
+      lastDecisionId: reviewDecisionId,
       lastDecisionOutcome: "approved",
       completionRequested: true,
-      cycleDecisionIds: [],
+      cycleDecisionIds: [reviewDecisionId],
     };
 
     await db.insert(issues).values({
@@ -165,7 +167,6 @@ describePostgres("unified execution-stage approvals", () => {
       executionState: state as unknown as Record<string, unknown>,
     });
 
-    const reviewDecisionId = randomUUID();
     const brief =
       opts.reviewBrief ??
       [
@@ -358,5 +359,327 @@ describePostgres("unified execution-stage approvals", () => {
     expect(afterList.body.some((item: any) => item.id === seeded.approvalId)).toBe(false);
 
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
+  });
+
+  it("resolves Approve (including human handoff) and Request changes without deadlocking when maxConnections=1", async () => {
+    const secondBoardUserId = "board-user-2";
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: "board-user-1",
+        status: "active",
+        membershipRole: "owner",
+      },
+      {
+        companyId,
+        principalType: "user",
+        principalId: secondBoardUserId,
+        status: "active",
+        membershipRole: "member",
+      },
+    ]);
+
+    const handoffIssueId = randomUUID();
+    const stage1Id = randomUUID();
+    const stage2Id = randomUUID();
+    const handoffPolicy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: stage1Id,
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user-1" }],
+        },
+        {
+          id: stage2Id,
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "user", agentId: null, userId: secondBoardUserId }],
+        },
+      ],
+    };
+    const handoffState: IssueExecutionState = {
+      status: "pending",
+      currentStageId: stage1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: "board-user-1" },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+      completionRequested: true,
+      cycleDecisionIds: [],
+    };
+    await db.insert(issues).values({
+      id: handoffIssueId,
+      companyId,
+      projectId,
+      identifier: "AP-105",
+      title: "Single-connection human handoff approval",
+      priority: "high",
+      status: "in_review",
+      assigneeUserId: "board-user-1",
+      assigneeAgentId: null,
+      createdByAgentId: engineerId,
+      executionPolicy: handoffPolicy as unknown as Record<string, unknown>,
+      executionState: handoffState as unknown as Record<string, unknown>,
+    });
+
+    const returnIssueId = randomUUID();
+    const returnStageId = randomUUID();
+    const returnPolicy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: returnStageId,
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user-1" }],
+        },
+      ],
+    };
+    const returnState: IssueExecutionState = {
+      status: "pending",
+      currentStageId: returnStageId,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: "board-user-1" },
+      returnAssignee: { type: "user", agentId: null, userId: secondBoardUserId },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+      completionRequested: true,
+      cycleDecisionIds: [],
+    };
+    await db.insert(issues).values({
+      id: returnIssueId,
+      companyId,
+      projectId,
+      identifier: "AP-106",
+      title: "Single-connection request changes to human assignee",
+      priority: "medium",
+      status: "in_review",
+      assigneeUserId: "board-user-1",
+      assigneeAgentId: null,
+      createdByAgentId: engineerId,
+      executionPolicy: returnPolicy as unknown as Record<string, unknown>,
+      executionState: returnState as unknown as Record<string, unknown>,
+    });
+
+    const singleConnDb = createDb(externalUrl ?? database!.connectionString, {
+      maxConnections: 1,
+    });
+    const singleConnApp = createTestApp(singleConnDb, companyId, "board-user-1");
+    try {
+      const stage1ApprovalId = formatIssueExecutionStageApprovalId(handoffIssueId, stage1Id);
+      const approveRes = await request(singleConnApp)
+        .post(`/api/approvals/${encodeURIComponent(stage1ApprovalId)}/approve`)
+        .send({ decisionNote: "LGTM — handing off to stage 2 human approver." });
+      expect(approveRes.status).toBe(200);
+      expect(approveRes.body.status).toBe("approved");
+
+      const [updatedHandoff] = await singleConnDb
+        .select()
+        .from(issues)
+        .where(eq(issues.id, handoffIssueId));
+      expect(updatedHandoff!.status).toBe("in_review");
+      expect(updatedHandoff!.assigneeUserId).toBe(secondBoardUserId);
+      expect((updatedHandoff!.executionState as any)?.currentStageId).toBe(stage2Id);
+
+      const returnApprovalId = formatIssueExecutionStageApprovalId(returnIssueId, returnStageId);
+      const revRes = await request(singleConnApp)
+        .post(`/api/approvals/${encodeURIComponent(returnApprovalId)}/request-revision`)
+        .send({ decisionNote: "Need clarification on rollout plan." });
+      expect(revRes.status).toBe(200);
+      expect(revRes.body.status).toBe("revision_requested");
+
+      const [updatedReturn] = await singleConnDb
+        .select()
+        .from(issues)
+        .where(eq(issues.id, returnIssueId));
+      expect(updatedReturn!.status).toBe("in_progress");
+      expect(updatedReturn!.assigneeUserId).toBe(secondBoardUserId);
+    } finally {
+      await singleConnDb.$client.end({ timeout: 0 }).catch(() => {});
+      await db.delete(issues).where(eq(issues.id, handoffIssueId));
+      await db.delete(issues).where(eq(issues.id, returnIssueId));
+      await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    }
+  });
+
+  it("scopes latestReview to the active review cycle (shows escalated changes_requested, never stale prior-cycle approvals)", async () => {
+    const escalatedIssueId = randomUUID();
+    const reviewStageId = randomUUID();
+    const escalatedStageId = randomUUID();
+    const oldCycleApprovedId = randomUUID();
+    const currentCycleChangesId = randomUUID();
+    const oldSha = "1111111111111111111111111111111111111111";
+
+    const escalatedPolicy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }],
+        },
+        {
+          id: escalatedStageId,
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user-1" }],
+        },
+      ],
+    };
+    const escalatedState: IssueExecutionState = {
+      status: "pending",
+      currentStageId: escalatedStageId,
+      currentStageIndex: 1,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: "board-user-1" },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: currentCycleChangesId,
+      lastDecisionOutcome: "changes_requested",
+      completionRequested: true,
+      cycleDecisionIds: [currentCycleChangesId],
+    };
+
+    await db.insert(issues).values({
+      id: escalatedIssueId,
+      companyId,
+      projectId,
+      identifier: "AP-107",
+      title: "Escalated after review round cap",
+      priority: "high",
+      status: "in_review",
+      assigneeUserId: "board-user-1",
+      assigneeAgentId: null,
+      createdByAgentId: engineerId,
+      executionPolicy: escalatedPolicy as unknown as Record<string, unknown>,
+      executionState: escalatedState as unknown as Record<string, unknown>,
+    });
+
+    await db.insert(issueExecutionDecisions).values([
+      {
+        id: oldCycleApprovedId,
+        companyId,
+        issueId: escalatedIssueId,
+        stageId: reviewStageId,
+        stageType: "review",
+        outcome: "approved",
+        body: `Stale cycle 1 approval brief.\nReviewed-SHA: ${oldSha}`,
+        actorAgentId: reviewerId,
+        actorUserId: null,
+        createdAt: new Date("2026-11-28T10:00:00Z"),
+      },
+      {
+        id: currentCycleChangesId,
+        companyId,
+        issueId: escalatedIssueId,
+        stageId: reviewStageId,
+        stageType: "review",
+        outcome: "changes_requested",
+        body: "Round cap exhausted: migration still lacks downgrade guard.",
+        actorAgentId: reviewerId,
+        actorUserId: null,
+        createdAt: new Date("2026-11-29T10:00:00Z"),
+      },
+    ]);
+
+    // Reopened issue whose new cycle has only a human gate and empty cycleDecisionIds: []
+    // must NOT inherit an unrelated historical approval brief.
+    const reopenedIssueId = randomUUID();
+    const reopenedGateStageId = randomUUID();
+    const historicalDecisionId = randomUUID();
+    const reopenedPolicy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: reopenedGateStageId,
+          type: "approval",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user-1" }],
+        },
+      ],
+    };
+    const reopenedState: IssueExecutionState = {
+      status: "pending",
+      currentStageId: reopenedGateStageId,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: "board-user-1" },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+      completionRequested: true,
+      cycleDecisionIds: [],
+    };
+    await db.insert(issues).values({
+      id: reopenedIssueId,
+      companyId,
+      projectId,
+      identifier: "AP-108",
+      title: "Reopened human-only gate issue",
+      description: "Fresh scope after reopen.",
+      priority: "medium",
+      status: "in_review",
+      assigneeUserId: "board-user-1",
+      assigneeAgentId: null,
+      createdByAgentId: engineerId,
+      executionPolicy: reopenedPolicy as unknown as Record<string, unknown>,
+      executionState: reopenedState as unknown as Record<string, unknown>,
+    });
+    await db.insert(issueExecutionDecisions).values({
+      id: historicalDecisionId,
+      companyId,
+      issueId: reopenedIssueId,
+      stageId: randomUUID(),
+      stageType: "review",
+      outcome: "approved",
+      body: `Unrelated old cycle brief.\nReviewed-SHA: ${oldSha}`,
+      actorAgentId: reviewerId,
+      actorUserId: null,
+      createdAt: new Date("2026-11-20T10:00:00Z"),
+    });
+
+    try {
+      const listRes = await request(app).get(
+        `/api/companies/${companyId}/approvals?status=pending`,
+      );
+      expect(listRes.status).toBe(200);
+      const items = listRes.body as Array<Record<string, any>>;
+
+      const escalatedApproval = items.find(
+        (item) => item.id === formatIssueExecutionStageApprovalId(escalatedIssueId, escalatedStageId),
+      );
+      expect(escalatedApproval).toBeDefined();
+      expect(escalatedApproval!.payload.latestReview.decisionId).toBe(currentCycleChangesId);
+      expect(escalatedApproval!.payload.latestReview.outcome).toBe("changes_requested");
+      expect(escalatedApproval!.payload.latestReview.body).toContain("migration still lacks downgrade guard");
+      expect(escalatedApproval!.payload.latestReview.reviewedSha).toBeNull();
+
+      const reopenedApproval = items.find(
+        (item) => item.id === formatIssueExecutionStageApprovalId(reopenedIssueId, reopenedGateStageId),
+      );
+      expect(reopenedApproval).toBeDefined();
+      expect(reopenedApproval!.payload.latestReview).toBeNull();
+    } finally {
+      await db.delete(issues).where(eq(issues.id, escalatedIssueId));
+      await db.delete(issues).where(eq(issues.id, reopenedIssueId));
+    }
   });
 });

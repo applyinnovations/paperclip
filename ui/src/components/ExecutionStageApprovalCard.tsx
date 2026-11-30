@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   isIssueExecutionStageApprovalPayload,
+  parseIssueExecutionStageApprovalId,
   type Agent,
   type Approval,
   type IssueExecutionStageApprovalPayload,
@@ -33,6 +34,22 @@ import { Card } from "./ui/card";
 import { Textarea } from "./ui/textarea";
 
 export type ExecutionStageApprovalAction = "approve" | "request_changes";
+
+export function getApprovalDetailPath(
+  approval: Pick<Approval, "id" | "type" | "payload">,
+): string {
+  if (approval.type === "issue_execution_stage") {
+    const rawPayload = approval.payload as Record<string, unknown> | null;
+    if (isIssueExecutionStageApprovalPayload(rawPayload)) {
+      return `/issues/${encodeURIComponent(rawPayload.identifier ?? rawPayload.issueId)}`;
+    }
+    const parsed = parseIssueExecutionStageApprovalId(approval.id);
+    if (parsed) {
+      return `/issues/${encodeURIComponent(parsed.issueId)}`;
+    }
+  }
+  return `/approvals/${approval.id}`;
+}
 
 const PRIORITY_BADGE_CLASSES: Record<string, string> = {
   critical: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
@@ -110,6 +127,9 @@ export function ExecutionStageApprovalCard({
         queryKey: queryKeys.approvals.list(approval.companyId),
       });
       void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvals.detail(approval.id),
+      });
+      void queryClient.invalidateQueries({
         queryKey: queryKeys.sidebarBadges(approval.companyId),
       });
       void queryClient.invalidateQueries({
@@ -164,9 +184,13 @@ export function ExecutionStageApprovalCard({
     approval.status === "pending" || approval.status === "revision_requested";
   const briefMarkdown = payload.latestReview?.body?.trim() || payload.description?.trim() || null;
   const briefHeading = payload.latestReview
-    ? reviewerLabel
-      ? `Review brief from ${reviewerLabel}`
-      : "Code Reviewer brief"
+    ? payload.latestReview.outcome === "changes_requested"
+      ? reviewerLabel
+        ? `Escalated changes requested by ${reviewerLabel}`
+        : "Escalated changes requested"
+      : reviewerLabel
+        ? `Review brief from ${reviewerLabel}`
+        : "Code Reviewer brief"
     : "Issue summary";
 
   const content = (

@@ -312,15 +312,48 @@ export async function listPendingExecutionStageApprovals(
       : [];
   const agentNameById = new Map(agentRows.map((row) => [row.id, row.name]));
 
-  // Hydrate reviewedSha attestations only for issues whose latest approved
-  // review decision has no Reviewed-SHA in its body.
+  const policyByIssueId = new Map<
+    string,
+    ReturnType<typeof normalizeIssueExecutionPolicy>
+  >();
+  const selectedDecisionByIssueId = new Map<
+    string,
+    (typeof decisionRows)[number] | null
+  >();
+  for (const entry of pending) {
+    const policy = normalizeIssueExecutionPolicy(entry.row.executionPolicy ?? null);
+    policyByIssueId.set(entry.row.id, policy);
+    const issueDecisions = decisionsByIssueId.get(entry.row.id) ?? [];
+    const activeCycleIds = new Set(
+      hydrateLegacyCycleDecisionIds({
+        executionState: entry.state,
+        decisions: issueDecisions,
+        policy,
+      }),
+    );
+    const activeCycleDecisions = issueDecisions.filter((d) =>
+      activeCycleIds.has(d.id),
+    );
+    // Present the latest decision recorded in the active review cycle (including
+    // escalated changes_requested rationale) instead of preferring older approvals.
+    selectedDecisionByIssueId.set(
+      entry.row.id,
+      activeCycleDecisions.at(-1) ?? null,
+    );
+  }
+
+  // Hydrate reviewedSha attestations only for issues whose selected active-cycle
+  // approved decision has no Reviewed-SHA in its body.
   const attestedShaByDecisionId = new Map<string, string>();
   for (const entry of pending) {
-    const issueDecisions = decisionsByIssueId.get(entry.row.id) ?? [];
-    const needsAttestationLookup = issueDecisions.some(
-      (d) => d.outcome === "approved" && parseReviewedSha(d.body) === null,
-    );
-    if (!needsAttestationLookup) continue;
+    const selectedDecision = selectedDecisionByIssueId.get(entry.row.id) ?? null;
+    if (
+      !selectedDecision ||
+      selectedDecision.outcome !== "approved" ||
+      parseReviewedSha(selectedDecision.body) !== null
+    ) {
+      continue;
+    }
     const enriched = await listIssueExecutionDecisions(db, {
       companyId,
       issueId: entry.row.id,
@@ -333,32 +366,25 @@ export async function listPendingExecutionStageApprovals(
 
   return pending.map((entry) => {
     const { row, state, stageId, stageType, participantUserId } = entry;
-    const policy = normalizeIssueExecutionPolicy(row.executionPolicy ?? null);
-    const issueDecisions = decisionsByIssueId.get(row.id) ?? [];
-    const latestApprovedReview =
-      issueDecisions
-        .filter((d) => d.stageType === "review" && d.outcome === "approved")
-        .at(-1) ??
-      issueDecisions.filter((d) => d.outcome === "approved").at(-1) ??
-      issueDecisions.at(-1) ??
-      null;
+    const policy = policyByIssueId.get(row.id) ?? null;
+    const selectedDecision = selectedDecisionByIssueId.get(row.id) ?? null;
 
-    const latestReview: IssueExecutionStageApprovalReviewSummary | null = latestApprovedReview
+    const latestReview: IssueExecutionStageApprovalReviewSummary | null = selectedDecision
       ? {
-          decisionId: latestApprovedReview.id,
-          stageType: latestApprovedReview.stageType as IssueExecutionStageType,
-          outcome: latestApprovedReview.outcome as IssueExecutionDecisionOutcome,
-          actorAgentId: latestApprovedReview.actorAgentId ?? null,
-          actorAgentName: latestApprovedReview.actorAgentId
-            ? (agentNameById.get(latestApprovedReview.actorAgentId) ?? null)
+          decisionId: selectedDecision.id,
+          stageType: selectedDecision.stageType as IssueExecutionStageType,
+          outcome: selectedDecision.outcome as IssueExecutionDecisionOutcome,
+          actorAgentId: selectedDecision.actorAgentId ?? null,
+          actorAgentName: selectedDecision.actorAgentId
+            ? (agentNameById.get(selectedDecision.actorAgentId) ?? null)
             : null,
-          actorUserId: latestApprovedReview.actorUserId ?? null,
-          body: latestApprovedReview.body,
+          actorUserId: selectedDecision.actorUserId ?? null,
+          body: selectedDecision.body,
           reviewedSha:
-            parseReviewedSha(latestApprovedReview.body) ??
-            attestedShaByDecisionId.get(latestApprovedReview.id) ??
+            parseReviewedSha(selectedDecision.body) ??
+            attestedShaByDecisionId.get(selectedDecision.id) ??
             null,
-          createdAt: latestApprovedReview.createdAt.toISOString(),
+          createdAt: selectedDecision.createdAt.toISOString(),
         }
       : null;
 
