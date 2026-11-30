@@ -836,13 +836,22 @@ export function getInboxWorkItems({
   failedRuns?: HeartbeatRun[];
   joinRequests?: JoinRequest[];
 }): InboxWorkItem[] {
+  const listedIssueIds = new Set(issues.map((issue) => issue.id));
+  const dedupedApprovals = approvals.filter((approval) => {
+    if (approval.type !== "issue_execution_stage") return true;
+    const issueId =
+      approval.payload && typeof approval.payload.issueId === "string"
+        ? approval.payload.issueId
+        : null;
+    return !issueId || !listedIssueIds.has(issueId);
+  });
   return [
     ...issues.map((issue) => ({
       kind: "issue" as const,
       timestamp: issueLastActivityTimestamp(issue),
       issue,
     })),
-    ...approvals.map((approval) => ({
+    ...dedupedApprovals.map((approval) => ({
       kind: "approval" as const,
       timestamp: approvalActivityTimestamp(approval),
       approval,
