@@ -44,10 +44,14 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
   ): Promise<boolean> {
     if (options.resumingAdmittedRun || options.conversation) return false;
     if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
-    if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+    const binding = parseObject(parseObject(agent.runtimeConfig).aiConnection);
+    if (binding.mode === "router") return false;
+    // A shared or delegated binding names its connection; its limit holds every agent on it.
+    const connectionId = (binding.mode === "shared" || binding.mode === "delegated") && typeof binding.connectionId === "string"
+      ? binding.connectionId : null;
     const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+      companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
@@ -55,7 +59,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     });
     if (!cooldown) return false;
     const resetAt = cooldown.resetAt.toISOString();
-    const message = `The provider usage limit for this agent is expected to reset at ${resetAt}${
+    const message = `The provider usage limit for this agent${connectionId ? "'s AI connection" : ""} is expected to reset at ${resetAt}${
       cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
     }. Paperclip will start this work then.`;
     const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
@@ -64,7 +68,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
         providerLimitWait: {
           resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
-          sourceRunId: cooldown.sourceRunId, actionUrl: `/agents/${agent.id}/runtime`,
+          sourceRunId: cooldown.sourceRunId, ...(connectionId ? { connectionId } : {}), actionUrl: `/agents/${agent.id}/runtime`,
         },
         cancellation: {
           source: "control_plane", expected: true, initiator: { type: "system" },
@@ -99,7 +103,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         message: scheduled
           ? `Waiting for the provider usage limit to reset at ${resetAt} before starting work`
           : `The provider usage limit resets at ${resetAt}; this wake could not schedule its retry and released the task`,
-        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
+        payload: {
+          resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId,
+          ...(connectionId ? { connectionId } : {}), retryScheduled: scheduled,
+        },
       }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the provider limit wait"));
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message })
         .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to settle the provider limit wakeup"));

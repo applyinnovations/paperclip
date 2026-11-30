@@ -147,11 +147,17 @@ export function createHeartbeatAgentStatus(db: Db) {
           lte(agents.updatedAt, cutoff), settledAgentWorkCondition(liveRunIds(), now),
         ));
         if (!current) return null;
-        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error })
+        const [lastRun] = await tx.select({
+          status: heartbeatRuns.status, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode,
+          errorFamily: sql<string | null>`${heartbeatRuns.resultJson} ->> 'errorFamily'`,
+        })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
             eq(heartbeatRuns.agentId, candidate.id)))
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-        const nextStatus = settledStatus(lastRun?.status);
+        // An exhausted provider allowance is a wait, not an agent fault; run
+        // completion keeps such agents idle, and so must this reconciliation.
+        const nextStatus = settledStatus(lastRun?.status,
+          lastRun?.errorFamily === "provider_quota" || lastRun?.errorCode === "provider_quota");
         await notifyAttentionRetentionWork(tx, { companyId: candidate.companyId });
         const [agent] = await tx.update(agents).set({ status: nextStatus,
           errorReason: nextStatus === "error" ? errorReason(lastRun?.error) : null, updatedAt: now,

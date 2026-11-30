@@ -40,10 +40,17 @@ export type AgentProviderLimitCooldown = {
 /**
  * The latest known provider limit for this agent, from the current failure or
  * from the agent's recent runs. A later successful run clears older evidence.
+ *
+ * A subscription allowance belongs to the AI connection, not to one agent.
+ * With `connectionId`, runs of any agent in the company that used the same
+ * connection count too, so one limited run holds every agent bound to it
+ * instead of each agent failing once before it waits.
  */
 export async function agentProviderLimitCooldown(db: Db, input: {
   companyId: string;
   agentId: string;
+  /** The AI connection the agent is bound to, when the binding names one. */
+  connectionId?: string | null;
   /** Excluded from the evidence; the caller supplies its own failure. */
   runId?: string;
   failure?: ProviderFailure | null;
@@ -63,7 +70,12 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId),
+      input.connectionId
+        ? or(
+          eq(heartbeatRuns.agentId, input.agentId),
+          sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId' = ${input.connectionId}`,
+        )
+        : eq(heartbeatRuns.agentId, input.agentId),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       or(
