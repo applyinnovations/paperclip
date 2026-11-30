@@ -1523,6 +1523,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // silently replaced by the stage-membership repair on the next
       // transition.
       if (explicitAssignee && stageHasParticipant(activeStage, explicitAssignee)) {
+        // Re-pending keeps the same returnAssignee, so the board must not be
+        // able to restore a cycle that a later stage can never finish.
+        assertRependReachable();
         buildPendingStagePatch({
           patch,
           previous: existingState,

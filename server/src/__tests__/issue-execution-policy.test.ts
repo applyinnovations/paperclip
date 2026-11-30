@@ -3307,6 +3307,7 @@ describe("executor is the only participant of a later stage", () => {
       currentStageType: "review",
       currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
       returnAssignee,
+      reviewRequest: null,
       completedStageIds: [],
       lastDecisionId: null,
       lastDecisionOutcome: null,
@@ -3369,6 +3370,65 @@ describe("executor is the only participant of a later stage", () => {
     expect(error.status).toBe(422);
     expect(error.message).toContain("Cannot re-open this review");
     expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
+  });
+
+  it("rejects a board assignee override that would re-pend a review whose executor is the only approver", () => {
+    const policy = makePolicy([
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: ctoAgentId }] },
+      { type: "approval", participants: [{ type: "user", userId: boardUserId }] },
+    ]);
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: pendingReviewState(policy, boardExecutor),
+        },
+        policy,
+        requestedAssigneePatch: { assigneeAgentId: ctoAgentId, assigneeUserId: null },
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+      }),
+    );
+    expect(error.status).toBe(422);
+    expect(error.message).toContain("Cannot re-open this review");
+    expect(error.details).toMatchObject({
+      code: "execution_stage_unreachable",
+      stageId: policy.stages[1].id,
+      stageType: "approval",
+      reason: "executor_is_only_participant",
+    });
+  });
+
+  it("still lets the board dissolve a deadlocked review", () => {
+    const policy = boardApprovalPolicy();
+    const issue = {
+      status: "in_review" as const,
+      assigneeAgentId: qaAgentId,
+      assigneeUserId: null,
+      executionPolicy: policy,
+      executionState: pendingReviewState(policy, boardExecutor),
+    };
+    const statusOverride = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+    expect(statusOverride.patch.executionState).toBeNull();
+
+    const nonParticipantOverride = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedAssigneePatch: { assigneeAgentId: coderAgentId, assigneeUserId: null },
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+    expect(nonParticipantOverride.patch).toMatchObject({ executionState: null, status: "in_progress" });
   });
 
   it("still repairs drift on a request with no status or assignee change", () => {
@@ -3443,7 +3503,7 @@ describe("executor is the only participant of a later stage", () => {
         assigneeAgentId: qaAgentId,
         assigneeUserId: null,
         executionPolicy: policy,
-        executionState: start.patch.executionState,
+        executionState: start.patch.executionState as IssueExecutionState,
       },
       policy,
       decision: "approve",
