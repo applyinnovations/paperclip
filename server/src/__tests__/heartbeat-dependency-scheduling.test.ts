@@ -883,6 +883,55 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(await retryGate(replacement)).toMatchObject({ allowed: false, errorCode: "issue_dependencies_blocked" });
   });
 
+  it("admits an issue_blocker_cancelled wake only while its cancelled blocker still blocks the issue", async () => {
+    // APP-1133: a cancelled blocker never resolves. Parking the owner's wake
+    // behind it would strand the issue it exists to unstrand.
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const blockerId = randomUUID();
+    const dependentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Paperclip", issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user",
+    });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "responsible-user", status: "active", membershipRole: "member" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "CodexCoder", role: "engineer", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {},
+    });
+    await db.insert(issues).values([
+      { id: blockerId, companyId, title: "Old approach", status: "in_progress", priority: "high", responsibleUserId: "responsible-user" },
+      { id: dependentId, companyId, title: "Waiting dependent", status: "blocked", priority: "medium", assigneeAgentId: agentId,
+        responsibleUserId: "responsible-user" },
+    ]);
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: dependentId, type: "blocks" });
+    const cancelledWake = (key: string) => heartbeat.wakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_blocker_cancelled",
+      payload: { issueId: dependentId, cancelledBlockerIssueId: blockerId },
+      idempotencyKey: key,
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      contextSnapshot: { issueId: dependentId, wakeReason: "issue_blocker_cancelled",
+        blockerCancelled: { cancelledBlockerIssueId: blockerId, source: "cancel" } },
+    });
+
+    // The reason string alone is not trusted: the blocker is not cancelled yet.
+    expect(await cancelledWake(`issue_blocker_cancelled:${dependentId}:${blockerId}:early`)).toBeNull();
+
+    await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, blockerId));
+    const admitted = await cancelledWake(`issue_blocker_cancelled:${dependentId}:${blockerId}`);
+    expect(admitted).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [run] = await db.select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot,
+      error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted!.id));
+    expect(run?.status, JSON.stringify({ error: run?.error, errorCode: run?.errorCode })).toBe("succeeded");
+    expect(run?.contextSnapshot).toMatchObject({ wakeReason: "issue_blocker_cancelled", dependencyBlockedInteraction: true,
+      unresolvedBlockerIssueIds: [blockerId] });
+  });
+
   it("defers issue_blockers_resolved as a follow-up when the same issue is already running", async () => {
     const companyId = randomUUID();
     const agentId = randomUUID();

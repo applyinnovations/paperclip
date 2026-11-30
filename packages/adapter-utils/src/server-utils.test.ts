@@ -3030,6 +3030,31 @@ describe("renderPaperclipWakePrompt", () => {
     expect(renderPaperclipWakePrompt({ ...payload, terminalBlockerStranded: undefined })).not.toContain("You are blocking other work");
   });
 
+  it("tells the owner of an issue blocked by a cancelled issue to re-point, remove or close", () => {
+    const payload = {
+      reason: "issue_blocker_cancelled",
+      issue: { id: "dependent-1", identifier: "APP-870", title: "Ship it", status: "blocked", priority: "high" },
+      blockerCancelled: {
+        dependentIssueId: "dependent-1", dependentIssueIdentifier: "APP-870",
+        cancelledBlockerIssueId: "blocker-1", cancelledBlockerIdentifier: "APP-867", cancelledBlockerTitle: "Old approach",
+        cancelComment: { id: "comment-1", body: "Superseded by APP-900.\nUse that instead." },
+        noticeCommentId: "notice-1", visitedBlockedIssue: { id: "chain-1", identifier: "APP-871" },
+        source: "recovery", attempt: 2, maxAttempts: 2,
+      },
+    };
+    expect(JSON.parse(stringifyPaperclipWakePayload(payload) ?? "{}")).toMatchObject({
+      blockerCancelled: { cancelledBlockerIssueId: "blocker-1", cancelledBlockerIdentifier: "APP-867", attempt: 2 },
+    });
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## A blocker of this issue was cancelled");
+    expect(prompt).toContain("blocked by APP-867 (Old approach), which was cancelled");
+    expect(prompt).toContain("waits on this issue: APP-871");
+    expect(prompt).toContain("> Superseded by APP-900.\n> Use that instead.");
+    expect(prompt).toContain("attempt 2 of 2");
+    expect(prompt).toContain("- Re-point: replace APP-867 in `blockedByIssueIds`");
+    expect(renderPaperclipWakePrompt({ ...payload, blockerCancelled: undefined })).not.toContain("blocker of this issue was cancelled");
+  });
+
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {
     const payload = {
       reason: "issue_blocker_stalled",

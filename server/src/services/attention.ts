@@ -1578,7 +1578,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           companyId,
           sourceKind: "blocker_attention",
           subject: issueSubject(prefix, candidate.terminalSummary),
-          whyNow: autoWakeWhyNow
+          whyNow: candidate.terminalSummary.status === "cancelled"
+            // A cancelled leaf never resolves; its dependents' owners must re-point it (APP-1133).
+            ? `Blocked by cancelled ${candidate.terminalSummary.identifier ?? "issue"}: ${blockedTaskCount} ${taskLabel} cannot unblock until the blocker is re-pointed or removed.`
+            : autoWakeWhyNow
             ? `${autoWakeWhyNow} Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`
             : candidate.state === "needs_attention"
             ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`

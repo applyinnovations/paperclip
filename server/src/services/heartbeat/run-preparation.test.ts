@@ -14,6 +14,7 @@ import {
   ConfigurationIncompleteFailure,
   createHeartbeatRunPreparation,
   resolveExecutionRunAdapterConfig,
+  isIssueResponsibleUserWakeReason,
   readHeartbeatWakeComments,
 } from "./run-preparation.js";
 
@@ -48,6 +49,14 @@ function deferred<T>() {
 const emptyRoutineContext = { routineId: null, env: null, responsibleUserId: null };
 
 describe("heartbeat run preparation module", () => {
+  it("accepts issue_blocker_cancelled as an issue wake on the responsible user (APP-1133)", () => {
+    for (const reason of ["issue_blocker_cancelled", "issue_blockers_resolved", "issue_terminal_blocker_stranded"]) {
+      expect(isIssueResponsibleUserWakeReason(reason)).toBe(true);
+    }
+    expect(isIssueResponsibleUserWakeReason("manual_wake")).toBe(false);
+    expect(isIssueResponsibleUserWakeReason(null)).toBe(false);
+  });
+
   it("preserves the legacy error class and public preparation functions", () => {
     expect(LegacyConfigurationIncompleteFailure).toBe(ConfigurationIncompleteFailure);
     expect(legacyResolveAdapterConfig).toBe(resolveExecutionRunAdapterConfig);

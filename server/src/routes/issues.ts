@@ -323,6 +323,10 @@ import {
   findExistingIssueBlockersResolvedWakeForReadyState,
   shouldWakeOnRestoredBlockedDependency,
 } from "../services/issue-dependency-wakeups.js";
+import {
+  notifyDependentsOfCancelledBlocker,
+  type IssueBlockerCancelledWakeup,
+} from "../services/issue-blocker-cancelled.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import {
   executionWorkspaceService as executionWorkspaceServiceDirect,
@@ -1428,7 +1432,7 @@ function buildIssueBlockerDiagnosis(input: {
   if (cancelled) {
     return `${blockerDiagnosticLabel(input.issue)} is blocked by ${blockerDiagnosticLabel(
       cancelled,
-    )}, which is cancelled; cancelled blockers do not resolve until the blocker relation is removed or replaced.`;
+    )}, which is cancelled; cancelled blockers never resolve. Paperclip woke the owner (issue_blocker_cancelled) to re-point the blocker to its replacement, remove it, or cancel this issue.`;
   }
 
   const unresolved = input.blockers.find((blocker) => blocker.isUnresolved);
@@ -1464,6 +1468,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_blockers_resolved",
   "issue_blocker_stalled",
   "issue_terminal_blocker_stranded",
+  "issue_blocker_cancelled",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -1717,7 +1722,7 @@ function buildIssueWakeDiagnosis(input: {
   if (cancelled) {
     return `No wake row exists for ${blockerDiagnosticLabel(input.issue)} in the bounded window. ${blockerDiagnosticLabel(
       input.issue,
-    )} is blocked by ${blockerDiagnosticLabel(cancelled)}, which is cancelled; cancelled blockers do not fire issue_blockers_resolved.`;
+    )} is blocked by ${blockerDiagnosticLabel(cancelled)}, which is cancelled; cancelled blockers do not fire issue_blockers_resolved. The cancel and the recovery sweep wake the owner with issue_blocker_cancelled instead.`;
   }
 
   const unresolved = blockerDiagnostics.blockers.find(
@@ -7173,7 +7178,7 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: { resumeIntent?: boolean; closing?: boolean } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7222,7 +7227,18 @@ export function issueRoutes(
 
     if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      // Closing (done/cancelled) is how an owner resolves an issue whose only
+      // unresolved blockers are cancelled; they never resolve (APP-1133).
+      const closingPastCancelledBlockers =
+        options.closing === true &&
+        readiness.unresolvedBlockerCount > 0 &&
+        readiness.unresolvedBlockerIssueIds.every((blockerIssueId) =>
+          (readiness.cancelledBlockerIssueIds ?? []).includes(blockerIssueId),
+        );
+      if (
+        readiness.unresolvedBlockerCount > 0 &&
+        !closingPastCancelledBlockers
+      ) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -14853,7 +14869,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          closing: isClosedIssueStatus(updateFields.status),
+        }))
       ) {
         return;
       }
@@ -16914,6 +16932,29 @@ export function issueRoutes(
               source: "issue.blockers_resolved",
               mutation: "blocker_done",
             });
+          }
+        }
+
+        // A cancelled blocker never resolves: tell each open direct dependent
+        // and wake its agent owner once per edge (APP-1133).
+        if (existing.status !== "cancelled" && issue.status === "cancelled") {
+          try {
+            await notifyDependentsOfCancelledBlocker(
+              db,
+              heartbeat.wakeup as unknown as IssueBlockerCancelledWakeup,
+              {
+                companyId: issue.companyId,
+                blockerIssueId: issue.id,
+                cancelCommentId: comment?.id ?? null,
+                requestedByActorType: actor.actorType,
+                requestedByActorId: actor.actorId,
+              },
+            );
+          } catch (err) {
+            logger.warn(
+              { err, issueId: issue.id },
+              "failed to notify dependents of cancelled blocker",
+            );
           }
         }
 
@@ -20594,6 +20635,30 @@ export function issueRoutes(
               blockerIssueIds: dependent.blockerIssueIds,
               blockedTransitionAt: dependent.blockedTransitionAt,
             });
+          }
+        }
+
+        if (
+          issueBeforeCommentDecision.status !== "cancelled" &&
+          currentIssue.status === "cancelled"
+        ) {
+          try {
+            await notifyDependentsOfCancelledBlocker(
+              db,
+              heartbeat.wakeup as unknown as IssueBlockerCancelledWakeup,
+              {
+                companyId: currentIssue.companyId,
+                blockerIssueId: currentIssue.id,
+                cancelCommentId: comment.id,
+                requestedByActorType: actor.actorType,
+                requestedByActorId: actor.actorId,
+              },
+            );
+          } catch (err) {
+            logger.warn(
+              { err, issueId: currentIssue.id },
+              "failed to notify dependents of cancelled blocker",
+            );
           }
         }
 

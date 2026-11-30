@@ -729,6 +729,18 @@ type PaperclipWakeTerminalBlockerStranded = {
   maxAttempts: number | null;
 };
 
+/** `issue_blocker_cancelled`: this issue is blocked by an issue that was cancelled and will never resolve. */
+type PaperclipWakeBlockerCancelled = {
+  cancelledBlockerIssueId: string;
+  cancelledBlockerIdentifier: string | null;
+  cancelledBlockerTitle: string | null;
+  cancelComment: { id: string | null; body: string } | null;
+  visitedBlockedIssue: { id: string | null; identifier: string | null } | null;
+  source: string | null;
+  attempt: number | null;
+  maxAttempts: number | null;
+};
+
 type PaperclipWakeBlockerSummary = {
   id: string | null;
   identifier: string | null;
@@ -844,6 +856,7 @@ type PaperclipWakePayload = {
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
   terminalBlockerStranded: PaperclipWakeTerminalBlockerStranded | null;
+  blockerCancelled: PaperclipWakeBlockerCancelled | null;
   commentIds: string[];
   latestCommentId: string | null;
   comments: PaperclipWakeComment[];
@@ -1386,6 +1399,29 @@ function normalizePaperclipWakeTerminalBlockerStranded(value: unknown): Papercli
     terminalIssueStatus: text(stranded.terminalIssueStatus),
     blockedIssues,
     blockedIssueCount: Math.max(blockedIssues.length, asNumber(stranded.blockedIssueCount, 0)),
+    attempt: attempt > 0 ? attempt : null,
+    maxAttempts: maxAttempts > 0 ? maxAttempts : null,
+  };
+}
+
+function normalizePaperclipWakeBlockerCancelled(value: unknown): PaperclipWakeBlockerCancelled | null {
+  const cancelled = parseObject(value);
+  const text = (field: unknown) => asString(field, "").trim() || null;
+  const cancelledBlockerIssueId = text(cancelled.cancelledBlockerIssueId);
+  if (!cancelledBlockerIssueId) return null;
+  const comment = parseObject(cancelled.cancelComment);
+  const commentBody = text(comment.body);
+  const visited = parseObject(cancelled.visitedBlockedIssue);
+  const attempt = asNumber(cancelled.attempt, 0);
+  const maxAttempts = asNumber(cancelled.maxAttempts, 0);
+  return {
+    cancelledBlockerIssueId,
+    cancelledBlockerIdentifier: text(cancelled.cancelledBlockerIdentifier),
+    cancelledBlockerTitle: text(cancelled.cancelledBlockerTitle),
+    cancelComment: commentBody ? { id: text(comment.id), body: commentBody } : null,
+    visitedBlockedIssue: text(visited.id) || text(visited.identifier)
+      ? { id: text(visited.id), identifier: text(visited.identifier) } : null,
+    source: text(cancelled.source),
     attempt: attempt > 0 ? attempt : null,
     maxAttempts: maxAttempts > 0 ? maxAttempts : null,
   };
@@ -1966,6 +2002,7 @@ export function normalizePaperclipWakePayload(
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
     terminalBlockerStranded: normalizePaperclipWakeTerminalBlockerStranded(payload.terminalBlockerStranded),
+    blockerCancelled: normalizePaperclipWakeBlockerCancelled(payload.blockerCancelled),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
     comments,
@@ -3172,6 +3209,29 @@ function renderPaperclipWakePromptBody(
       ...(stranded.attempt ? [`Paperclip woke you automatically (attempt ${stranded.attempt}${stranded.maxAttempts ? ` of ${stranded.maxAttempts}` : ""}); after the last attempt the board is asked to step in.`] : []),
       "",
       "Move it forward now: finish or review the work, hand it to the next owner, or, if you cannot continue, set it to blocked with the reason and who must act. Do not end this run with the issue unchanged.",
+    );
+  }
+
+  if (normalized.blockerCancelled) {
+    const cancelled = normalized.blockerCancelled;
+    const label = cancelled.cancelledBlockerIdentifier ?? cancelled.cancelledBlockerIssueId;
+    const visited = cancelled.visitedBlockedIssue;
+    lines.push(
+      "",
+      "## A blocker of this issue was cancelled",
+      "",
+      `This issue is blocked by ${label}${cancelled.cancelledBlockerTitle ? ` (${cancelled.cancelledBlockerTitle})` : ""}, which was cancelled. A cancelled blocker never resolves, so this issue will stay blocked until you act.`,
+      ...(visited ? [`Work further down the chain waits on this issue: ${visited.identifier ?? visited.id}.`] : []),
+      ...(cancelled.cancelComment ? ["", `Cancel note on ${label}:`, "", ...cancelled.cancelComment.body.split("\n").map((line) => `> ${line}`)] : []),
+      ...(cancelled.attempt && cancelled.source === "recovery"
+        ? [`Paperclip woke you automatically (attempt ${cancelled.attempt}${cancelled.maxAttempts ? ` of ${cancelled.maxAttempts}` : ""}); after the last attempt the board is asked to step in.`]
+        : []),
+      "",
+      "Choose one, then stop:",
+      `- Re-point: replace ${label} in \`blockedByIssueIds\` with the issue that replaces it.`,
+      `- Remove: drop ${label} from \`blockedByIssueIds\` if this issue no longer depends on it.`,
+      "- Cancel or close this issue if it is no longer needed. Closing is allowed while the only unresolved blockers are cancelled.",
+      "Do not end this run with the cancelled blocker still in place.",
     );
   }
 

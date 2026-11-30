@@ -180,6 +180,7 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_children_completed",
   "issue_blocker_stalled",
   "issue_terminal_blocker_stranded",
+  "issue_blocker_cancelled",
   "issue_status_changed",
   "issue_tree_restored",
   "issue_recovery_action_restored",
@@ -188,6 +189,14 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "execution_changes_requested",
   "approval_approved",
 ]);
+
+/**
+ * Issue wake reasons that run on the issue's responsible user even when a user
+ * requested the wake, so they never count as a manual user run.
+ */
+export function isIssueResponsibleUserWakeReason(reason: string | null | undefined): boolean {
+  return Boolean(reason) && ISSUE_RESPONSIBLE_USER_WAKE_REASONS.has(reason!);
+}
 
 type RuntimeConfigSecretResolver = Pick<
   ReturnType<typeof secretService>,
@@ -2763,6 +2772,7 @@ export async function buildPaperclipWakePayload(input: {
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: input.contextSnapshot.blockerStall ?? null,
     terminalBlockerStranded: input.contextSnapshot.terminalBlockerStranded ?? null,
+    blockerCancelled: input.contextSnapshot.blockerCancelled ?? null,
     dispositionRepair:
       buildReviewPathRecoveryDisposition(input.contextSnapshot) ??
       (input.contextSnapshot.legacyDispositionEpisode ? {
@@ -3185,8 +3195,7 @@ export function createHeartbeatRunPreparation(db: Db) {
   }) {
     if (input.requestedByActorType !== "user") return false;
     const wakeReason = readNonEmptyString(input.contextSnapshot.wakeReason);
-    if (wakeReason && ISSUE_RESPONSIBLE_USER_WAKE_REASONS.has(wakeReason))
-      return false;
+    if (isIssueResponsibleUserWakeReason(wakeReason)) return false;
     return input.source === "on_demand" || input.triggerDetail === "manual";
   }
 

@@ -656,6 +656,32 @@ export interface IssueTerminalBlockerStrandedWakeContext {
   maxAttempts: number;
 }
 
+/**
+ * Wake context of `issue_blocker_cancelled`: the woken issue is blocked by an
+ * issue that was cancelled and will never resolve.
+ */
+export interface IssueBlockerCancelledWakeContext {
+  /** The open issue whose owner must act (the woken issue). */
+  dependentIssueId: string;
+  dependentIssueIdentifier: string | null;
+  cancelledBlockerIssueId: string;
+  cancelledBlockerIdentifier: string | null;
+  cancelledBlockerTitle: string;
+  /** The comment posted with the cancel, if any (truncated). */
+  cancelComment: { id: string; body: string } | null;
+  /** System comment posted on the dependent, if any. */
+  noticeCommentId: string | null;
+  /**
+   * The blocked issue the recovery sweep visited, when it differs from the
+   * dependent (a chain that ends in the cancelled issue).
+   */
+  visitedBlockedIssue: { id: string; identifier: string | null } | null;
+  /** `cancel` when sent as the blocker was cancelled; `recovery` from the sweep. */
+  source: "cancel" | "recovery";
+  attempt: number;
+  maxAttempts: number;
+}
+
 export interface IssueRecoveryAction {
   /** Read-only activity of the exact native run named by the wake policy. */
   nativeRunActivity?: {

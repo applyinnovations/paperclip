@@ -1072,6 +1072,47 @@ describe("issue update comment wakeups", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
+  // APP-1133: a cancelled blocker never resolves, so the owner must be able to
+  // close the dependent without first clearing blockedByIssueIds (APP-867).
+  it.each([
+    { status: "done", unresolved: ["blocker-a"], cancelled: ["blocker-a"], expected: 200 },
+    { status: "cancelled", unresolved: ["blocker-a", "blocker-b"], cancelled: ["blocker-a", "blocker-b"], expected: 200 },
+    { status: "done", unresolved: ["blocker-a", "blocker-b"], cancelled: ["blocker-a"], expected: 409 },
+    { status: "todo", unresolved: ["blocker-a"], cancelled: ["blocker-a"], expected: 409 },
+  ])("closing a blocked issue to $status with cancelled blockers $cancelled of $unresolved returns $expected", async ({
+    status, unresolved, cancelled, expected,
+  }) => {
+    const existing = makeIssue({
+      status: "blocked", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null,
+      checkoutRunId: SOURCE_RUN_ID, executionRunId: SOURCE_RUN_ID,
+    });
+    actorOverride = { type: "agent", agentId: ASSIGNEE_AGENT_ID, companyId: "company-1", source: "agent_key", runId: SOURCE_RUN_ID };
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockResolvedValue({ ...existing, status });
+    mockHeartbeatService.getRun.mockResolvedValue({
+      id: SOURCE_RUN_ID, companyId: existing.companyId, status: "running", agentId: ASSIGNEE_AGENT_ID,
+      contextSnapshot: { issueId: existing.id },
+    });
+    mockIssueService.getDependencyReadiness.mockResolvedValue({
+      issueId: existing.id, blockerIssueIds: unresolved, unresolvedBlockerIssueIds: unresolved,
+      unresolvedBlockerCount: unresolved.length, pendingFinalizeBlockerIssueIds: [], cancelledBlockerIssueIds: cancelled,
+      allBlockersDone: false, isDependencyReady: false,
+    });
+    const runRow = { id: SOURCE_RUN_ID, companyId: existing.companyId, agentId: ASSIGNEE_AGENT_ID, contextSnapshot: { issueId: existing.id } };
+    const app = await createApp(async (callback) => callback({
+      select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [runRow] }) }) }),
+    } as any));
+    const res = await request(app).patch(`/api/issues/${existing.id}`)
+      .set("X-Paperclip-Run-Id", SOURCE_RUN_ID).send({ status });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(expected);
+    if (expected === 200) expect(mockIssueService.update).toHaveBeenCalled();
+    else {
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    }
+  });
+
   describe("board administrative close (skipExecutionPolicy)", () => {
     const REVIEWER_AGENT_ID = MENTIONED_AGENT_ID;
     const policy = {

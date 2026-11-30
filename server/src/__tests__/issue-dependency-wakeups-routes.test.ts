@@ -68,6 +68,8 @@ vi.mock("../services/index.js", () => ({
   heartbeatService: () => ({
     wakeup: mockWakeup,
     reportRunActivity: vi.fn(async () => undefined),
+    getActiveRunForAgent: vi.fn(async () => null),
+    getRun: vi.fn(async () => null),
   }),
   getIssueContinuationSummaryDocument: vi.fn(async () => null),
   instanceSettingsService: () => ({
@@ -110,6 +112,13 @@ vi.mock("../services/index.js", () => ({
   workProductService: () => ({
     listForIssue: vi.fn(async () => []),
   }),
+}));
+
+const mockNotifyDependentsOfCancelledBlocker = vi.hoisted(() => vi.fn(async () => ({
+  dependents: 0, noticesPosted: 0, wakesRequested: 0, failed: 0,
+})));
+vi.mock("../services/issue-blocker-cancelled.js", () => ({
+  notifyDependentsOfCancelledBlocker: mockNotifyDependentsOfCancelledBlocker,
 }));
 
 vi.mock("../services/issue-dependency-wakeups.js", async () => {
@@ -675,6 +684,39 @@ describe("issue dependency wakeups in issue routes", () => {
         }),
       );
     });
+  });
+
+  // APP-1133: cancelled blockers never fire issue_blockers_resolved, so the
+  // cancel itself tells the dependents' owners.
+  it("notifies the direct dependents when a blocker is cancelled, with the cancel comment", async () => {
+    mockIssueService.getById.mockResolvedValue(issueRecord({ status: "in_progress" }));
+    mockIssueService.update.mockResolvedValue(issueRecord({ status: "cancelled" }));
+
+    const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "cancelled" });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    await vi.waitFor(() => {
+      expect(mockNotifyDependentsOfCancelledBlocker).toHaveBeenCalledTimes(1);
+    });
+    expect(mockNotifyDependentsOfCancelledBlocker).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.any(Function),
+      expect.objectContaining({ companyId: "company-1", blockerIssueId: "issue-1", cancelCommentId: null }),
+    );
+    // A cancel is not a resolution.
+    expect(mockIssueService.listWakeableBlockedDependents).not.toHaveBeenCalled();
+  });
+
+  it("does not notify cancelled-blocker dependents when a blocker becomes done", async () => {
+    mockIssueService.getById.mockResolvedValue(issueRecord({ status: "in_progress" }));
+    mockIssueService.update.mockResolvedValue(issueRecord({ status: "done" }));
+
+    const res = await request(await createApp()).patch("/api/issues/issue-1").send({ status: "done" });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(mockIssueService.listWakeableBlockedDependents).toHaveBeenCalledWith("issue-1");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mockNotifyDependentsOfCancelledBlocker).not.toHaveBeenCalled();
   });
 
   it("does not emit a dependency wake when an unresolved or cancelled blocker remains", async () => {

@@ -197,7 +197,7 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` never resolves. Instead, each open issue it directly blocks gets a system comment, and its assignee agent gets one `issue_blocker_cancelled` wake (context: `blockerCancelled`, with the cancel comment when there is one). The owner re-points `blockedByIssueIds` to the replacement, removes the blocker, or closes the issue. `PATCH` to `done`/`cancelled` is allowed while the only unresolved blockers are cancelled. The recovery sweep wakes the owner of the issue holding a cancelled blocker for any blocked chain that ends in one.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 

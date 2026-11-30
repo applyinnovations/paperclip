@@ -22,7 +22,10 @@
  */
 import { and, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, type IssueBlockerStalledWakeContext, type IssueBlockerStallRelation } from "@paperclipai/shared";
+import {
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON, ISSUE_BLOCKER_STALLED_WAKE_REASON, type IssueBlockerCancelledWakeContext,
+  type IssueBlockerStalledWakeContext, type IssueBlockerStallRelation,
+} from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
@@ -299,11 +302,33 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
 }
 
 /**
+ * Whether a wake's `issue_blocker_cancelled` context is real (APP-1133): the
+ * named blocker is cancelled and still blocks the waking issue. The owner must
+ * be able to re-point or remove it, or close the issue, while it is unresolved.
+ * Checked against server state, so the requesting actor does not matter: the
+ * cancel wakes on behalf of whoever cancelled.
+ */
+async function verifyBlockerCancelledWake(db: Db, input: {
+  companyId: string; issueId: string; context: Record<string, unknown>;
+}): Promise<boolean> {
+  const cancelled = input.context.blockerCancelled as Partial<IssueBlockerCancelledWakeContext> | undefined;
+  const blockerIssueId = typeof cancelled?.cancelledBlockerIssueId === "string" ? cancelled.cancelledBlockerIssueId : null;
+  if (!blockerIssueId || blockerIssueId === input.issueId) return false;
+  const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
+    .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
+    .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
+      eq(issueRelations.issueId, blockerIssueId), eq(issueRelations.relatedIssueId, input.issueId),
+      eq(issues.status, "cancelled"))).limit(1);
+  return Boolean(edge);
+}
+
+/**
  * Whether a wake's `issue_blocker_stalled` context is real, so it may run past
  * the waiter's unresolved blockers. The reason string alone is not trusted:
  * the wake must come from the system, name a recovery action that is the
  * stalled issue's current stall, and that issue must be a child or blocker of
- * the waking issue. Anything else falls back to the ordinary dependency gate.
+ * the waking issue. A verified `issue_blocker_cancelled` wake also qualifies.
+ * Anything else falls back to the ordinary dependency gate.
  */
 export async function verifyBlockerStallWake(db: Db, input: {
   companyId: string;
@@ -316,6 +341,9 @@ export async function verifyBlockerStallWake(db: Db, input: {
   // a server-created retry that keeps the context but not the wake reason or
   // request. It carries the stall that admitted the original run.
   const serverRetry = typeof context?.retryOfRunId === "string" && context.retryOfRunId.length > 0;
+  if (context?.blockerCancelled && (context.wakeReason === ISSUE_BLOCKER_CANCELLED_WAKE_REASON || serverRetry)) {
+    return verifyBlockerCancelledWake(db, { companyId: input.companyId, issueId: input.issueId, context });
+  }
   if (!context || (context.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON && !serverRetry)) return false;
   if (!serverRetry && input.requestedByActorType !== "system") return false;
   const stall = context.blockerStall as Partial<IssueBlockerStalledWakeContext> | undefined;

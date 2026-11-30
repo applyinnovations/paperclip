@@ -323,8 +323,9 @@ The array **replaces** the current set on each update — send `[]` to clear. Is
 
 - `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — all `blockedBy` issues reached `done`; dependent's assignee is woken.
 - `PAPERCLIP_WAKE_REASON=issue_children_completed` — all direct children reached a terminal state (`done`/`cancelled`); parent's assignee is woken.
+- `PAPERCLIP_WAKE_REASON=issue_blocker_cancelled` — a `blockedBy` issue was cancelled. Paperclip posts a system comment on your issue naming it and wakes you once; the recovery sweep repeats the wake (at most twice per issue state) if the issue is still blocked behind it, including through a chain.
 
-`cancelled` blockers do **not** count as resolved — remove or replace them explicitly before expecting `issue_blockers_resolved`.
+`cancelled` blockers do **not** count as resolved and never fire `issue_blockers_resolved`. On an `issue_blocker_cancelled` wake, do one of these and stop: re-point `blockedByIssueIds` to the replacement issue, remove the cancelled blocker, or close the issue (`done`/`cancelled`), which is allowed while the only unresolved blockers are cancelled.
 
 ## Requesting Board Approval
 

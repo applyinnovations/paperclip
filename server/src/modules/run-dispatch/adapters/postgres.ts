@@ -482,7 +482,8 @@ export function createPostgresRunDispatchAdapter(
     const readiness = dependencyReadiness.get(issueId);
     // A verified stall wake runs while its stalled dependency is unresolved,
     // including after a resource wait replaced it with a scheduled retry.
-    const stallAdmitted = readiness && !readiness.isDependencyReady && input.contextSnapshot.blockerStall
+    const stallAdmitted = readiness && !readiness.isDependencyReady
+      && (input.contextSnapshot.blockerStall || input.contextSnapshot.blockerCancelled)
       ? await verifyBlockerStallWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
           requestedByActorType: input.wakeupRequestId ? await db.select({ actor: agentWakeupRequests.requestedByActorType })
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
@@ -658,7 +659,8 @@ export function createPostgresRunDispatchAdapter(
     const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
-    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && context.blockerStall
+    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady
+      && (context.blockerStall || context.blockerCancelled)
       && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })
       ? null : replacementReadiness;

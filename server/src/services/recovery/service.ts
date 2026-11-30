@@ -1,5 +1,7 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeStrandedTerminalBlocker, type TerminalBlockerAutoWakeup } from "./terminal-blocker-auto-wake.js";
+import { wakeOwnerOfCancelledBlockerChain } from "./cancelled-blocker-auto-wake.js";
+import type { IssueBlockerCancelledWakeup } from "../issue-blocker-cancelled.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
@@ -6101,6 +6103,13 @@ export function recoveryService(
           { companyId: opts.companyId, blockedIssueId: opts.issueId });
         if (autoWake.failed) result.enqueueFailed += 1;
         if (autoWake.retryAt !== null) opts.onDeferredDeadline?.(autoWake.retryAt);
+        // A chain that ends in a cancelled issue never resolves: wake the owner
+        // of the issue that holds the cancelled blocker, not the cancelled
+        // leaf's owner (cancelled-blocker-auto-wake.ts, APP-1133).
+        const cancelledWake = await wakeOwnerOfCancelledBlockerChain(db, deps.enqueueWakeup as IssueBlockerCancelledWakeup,
+          { companyId: opts.companyId, blockedIssueId: opts.issueId });
+        if (cancelledWake.failed) result.enqueueFailed += 1;
+        if (cancelledWake.retryAt !== null) opts.onDeferredDeadline?.(cancelledWake.retryAt);
       }
     }
     return result;
