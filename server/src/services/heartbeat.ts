@@ -7,6 +7,7 @@ import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
+import { notifyDependentsOfCancelledBlockers, type BlockerCancelledWakeup } from "./recovery/blocker-cancelled-wakeups.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -4446,6 +4447,7 @@ export function heartbeatService(
       registerIssueRecoveryWork(db, coordinator, {
         stranded: scope => reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true }),
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
+        cancelledBlockers: scope => notifyDependentsOfCancelledBlockers(db, enqueueWakeup as BlockerCancelledWakeup, scope),
         recoveryActions: recovery.reconcileActiveRecoveryActions,
         dependencies: reconcileResolvedDependencyWakes,
         locks: sweepStaleIssueLocks,
