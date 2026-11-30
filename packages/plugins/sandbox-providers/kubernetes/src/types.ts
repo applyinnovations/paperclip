@@ -111,4 +111,13 @@ export interface KubernetesLeaseMetadata {
    * sync may be used when the worker advertises the verbs.
    */
   nativeFileSyncUnsupported?: boolean;
+  /**
+   * When this lease's pod is shut down (RFC 3339). For `sandbox-cr` it is the
+   * Sandbox `shutdownTime`. For `job` it is acquire time plus
+   * `activeDeadlineSeconds`, which is no later than the Job's real deadline.
+   * Informational only: unlike the lease `expiresAt` it is not an attested
+   * expiry. The host uses it to stop the agent, and to tell it its deadline,
+   * before the pod dies with the agent's work still in it (APP-859).
+   */
+  shutdownAt?: string;
 }

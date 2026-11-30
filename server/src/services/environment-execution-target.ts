@@ -224,6 +224,23 @@ function setSandboxExecSpanFailure(
   span.setStatus({ code: SPAN_STATUS_CODE_ERROR });
 }
 
+/**
+ * The earliest time the provider is known to stop this lease's sandbox: the
+ * attested lease expiry, or the provider's own shutdown time in the lease
+ * metadata (the Kubernetes provider reports `shutdownAt`). Null when neither
+ * is known. The adapter stops the agent before it (APP-859).
+ */
+export function resolveSandboxPodShutdownAt(
+  leaseExpiresAt: Date | string | null | undefined,
+  leaseMetadata: Record<string, unknown> | null | undefined,
+): string | null {
+  const candidates = [
+    leaseExpiresAt instanceof Date ? leaseExpiresAt.getTime() : typeof leaseExpiresAt === "string" ? Date.parse(leaseExpiresAt) : Number.NaN,
+    typeof leaseMetadata?.shutdownAt === "string" ? Date.parse(leaseMetadata.shutdownAt) : Number.NaN,
+  ].filter((value) => Number.isFinite(value));
+  return candidates.length > 0 ? new Date(Math.min(...candidates)).toISOString() : null;
+}
+
 export async function resolveEnvironmentExecutionTarget(input: {
   db: Db;
   companyId: string;
@@ -440,6 +457,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       environmentId: input.environment.id ?? null,
       leaseId: input.leaseId ?? null,
       timeoutMs,
+      podShutdownAt: resolveSandboxPodShutdownAt(input.lease?.expiresAt ?? null, input.leaseMetadata),
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
