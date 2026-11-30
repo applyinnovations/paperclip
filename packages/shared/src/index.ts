@@ -459,7 +459,9 @@ export {
   ROUTINE_RUN_SOURCES,
   PAUSE_REASONS,
   PROJECT_COLORS,
+  CREATABLE_APPROVAL_TYPES,
   APPROVAL_TYPES,
+  ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX,
   APPROVAL_STATUSES,
   SECRET_PROVIDERS,
   SECRET_PROVIDER_CONFIG_STATUSES,
@@ -648,6 +650,7 @@ export {
   type RoutineRunStatus,
   type RoutineRunSource,
   type PauseReason,
+  type CreatableApprovalType,
   type ApprovalType,
   type ApprovalStatus,
   type SecretProvider,
@@ -1250,6 +1253,10 @@ export type {
   Goal,
   Approval,
   ApprovalComment,
+  IssueExecutionStageApprovalActor,
+  IssueExecutionStageApprovalPayload,
+  IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalReviewSummary,
   BudgetPolicy,
   BudgetPolicySummary,
   BudgetIncident,
@@ -2924,3 +2931,8 @@ export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
 } from "./issue-activity-identity.js";
+export {
+  formatIssueExecutionStageApprovalId,
+  parseIssueExecutionStageApprovalId,
+  isIssueExecutionStageApprovalPayload,
+} from "./types/index.js";

@@ -12,6 +12,7 @@ import { PageTabBar } from "../components/PageTabBar";
 import { Tabs } from "@/components/ui/tabs";
 import { ShieldCheck } from "lucide-react";
 import { ApprovalCard } from "../components/ApprovalCard";
+import { ExecutionStageApprovalCard } from "../components/ExecutionStageApprovalCard";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Badge } from "@/components/ui/badge";
@@ -131,20 +132,28 @@ export function Approvals() {
 
       {filtered.length > 0 && (
         <div className="grid gap-3">
-          {filtered.map((approval) => (
-            <ApprovalCard
-              key={approval.id}
-              approval={approval}
-              requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
-              onApprove={() => approveMutation.mutate(approval.id)}
-              onReject={() => rejectMutation.mutate(approval.id)}
-              detailLink={`/approvals/${approval.id}`}
-              isPending={approveMutation.isPending || rejectMutation.isPending}
-              pendingAction={
-                approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
-              }
-            />
-          ))}
+          {filtered.map((approval) =>
+            approval.type === "issue_execution_stage" ? (
+              <ExecutionStageApprovalCard
+                key={approval.id}
+                approval={approval}
+                agents={agents}
+              />
+            ) : (
+              <ApprovalCard
+                key={approval.id}
+                approval={approval}
+                requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
+                onApprove={() => approveMutation.mutate(approval.id)}
+                onReject={() => rejectMutation.mutate(approval.id)}
+                detailLink={`/approvals/${approval.id}`}
+                isPending={approveMutation.isPending || rejectMutation.isPending}
+                pendingAction={
+                  approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
+                }
+              />
+            ),
+          )}
         </div>
       )}
     </div>
