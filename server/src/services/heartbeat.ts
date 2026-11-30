@@ -9,6 +9,7 @@ import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { notifyDependentsOfCancelledBlockers, type BlockerCancelledWakeup } from "./recovery/blocker-cancelled-wakeups.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import { registerConcurrencyScheduleWork } from "./heartbeat/concurrency-schedule-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
@@ -4467,6 +4468,11 @@ export function heartbeatService(
         promoteDueScheduledRetries,
         nextScheduledRetryAt,
         resumeQueuedRunsAfterDrain,
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+      }, () => canRun() && readTaskDrain(new Date()) === null),
+    registerConcurrencyScheduleWork: (coordinator: Parameters<typeof registerConcurrencyScheduleWork>[1], canRun: () => boolean) =>
+      registerConcurrencyScheduleWork(db, coordinator, {
+        startNextQueuedRunForAgent,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,
