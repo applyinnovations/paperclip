@@ -26,6 +26,23 @@ describe("formatEmbeddedPostgresError", () => {
     expect(error.message).toContain("could not create shared memory segment");
   });
 
+  it("names the missing glibc loader when the bundled binary cannot be spawned", () => {
+    const spawnError = Object.assign(
+      new Error("spawn /repo/node_modules/@embedded-postgres/linux-x64/native/bin/initdb ENOENT"),
+      { code: "ENOENT" },
+    );
+    const error = formatEmbeddedPostgresError(spawnError, {
+      fallbackMessage: "embedded Postgres startup failed",
+    });
+
+    expect(error.message).toContain("initdb ENOENT");
+    expect(error.message).toContain("/lib64/ld-linux-x86-64.so.2");
+    expect(error.message).toContain("PAPERCLIP_TEST_POSTGRES_ADMIN_URL");
+
+    const rewrapped = formatEmbeddedPostgresError(error, { fallbackMessage: "probe failed" });
+    expect(rewrapped.message.split("could not be executed").length).toBe(2);
+  });
+
   it("keeps only recent non-empty log lines in the collector", () => {
     const buffer = createEmbeddedPostgresLogBuffer(2);
     buffer.append("line one\n\n");

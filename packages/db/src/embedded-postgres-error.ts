@@ -24,6 +24,15 @@ function summarizeRecentLogs(recentLogs: string[]): string | null {
 
 function detectEmbeddedPostgresHint(recentLogs: string[]): string | null {
   const haystack = recentLogs.join("\n").toLowerCase();
+  // The kernel reports ENOENT both for a missing file and for a binary whose
+  // ELF interpreter is missing: the prebuilt glibc builds name
+  // /lib64/ld-linux-x86-64.so.2, which Nix and musl images do not have.
+  if (/spawn \S*\/(?:initdb|postgres|pg_ctl) ENOENT/i.test(haystack)) {
+    return "The bundled PostgreSQL binary could not be executed. " +
+      "If the file exists, the host has no loader for prebuilt glibc binaries " +
+      "(/lib64/ld-linux-x86-64.so.2); run the tests where that loader exists " +
+      "(nix-ld, an FHS image) or set PAPERCLIP_TEST_POSTGRES_ADMIN_URL to an existing server.";
+  }
   if (haystack.includes("could not create semaphores") || haystack.includes("semget(")) {
     return "Embedded PostgreSQL could not allocate operating-system semaphores. " +
       "Check for stale PostgreSQL IPC resources and unfinished test servers. " +
@@ -83,7 +92,8 @@ export function formatEmbeddedPostgresError(
   const hint = detectEmbeddedPostgresHint([baseError.message, ...recentLogs]);
   const recentSummary = summarizeRecentLogs(recentLogs);
 
-  if (hint) {
+  // Errors are formatted again on the way up (retry, then the support probe).
+  if (hint && !baseError.message.includes(hint)) {
     parts.push(hint);
   }
   if (recentSummary) {
