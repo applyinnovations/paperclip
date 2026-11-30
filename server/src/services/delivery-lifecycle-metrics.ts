@@ -78,6 +78,30 @@ function extractRows<T>(result: unknown): T[] {
   return [];
 }
 
+export const ISSUE_THROUGHPUT_QUERY = sql`
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    count(*) FILTER (
+      WHERE al.action = 'issue.created'
+        OR (
+          al.action = 'issue.child_created'
+          AND coalesce(al.details->>'createdByRequest', 'true') <> 'false'
+        )
+    )::int AS created_events,
+    count(*) FILTER (
+      WHERE al.action = 'issue.updated'
+        AND al.details->>'status' = 'done'
+        AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+    )::int AS completed_events
+  FROM companies c
+  LEFT JOIN activity_log al
+    ON al.company_id = c.id
+    AND al.entity_type = 'issue'
+    AND al.action IN ('issue.created', 'issue.child_created', 'issue.updated')
+  GROUP BY 1, 2
+`;
+
 export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLifecycleSnapshot> {
   const [phaseRes, throughputRes, assigneeRes, runRes] = await Promise.all([
     db.execute(sql`
@@ -96,23 +120,7 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       WHERE i.hidden_at IS NULL
       GROUP BY 1, 2, 3, 4, 5
     `),
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        count(*) FILTER (WHERE al.action = 'issue.created')::int AS created_events,
-        count(*) FILTER (
-          WHERE al.action = 'issue.updated'
-            AND al.details->>'status' = 'done'
-            AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
-        )::int AS completed_events
-      FROM companies c
-      LEFT JOIN activity_log al
-        ON al.company_id = c.id
-        AND al.entity_type = 'issue'
-        AND al.action IN ('issue.created', 'issue.updated')
-      GROUP BY 1, 2
-    `),
+    db.execute(ISSUE_THROUGHPUT_QUERY),
     db.execute(sql`
       SELECT
         c.id::text AS company_id,

@@ -144,8 +144,13 @@ export class PluginMetricsBridge {
     const kind: PluginMetricKind = tags?._type === "counter" ? "counter" : "gauge";
     if (kind === "counter" && value < 0) return false;
 
+    const ts = this.now();
     const existingFamilyKind = this.familyKinds.get(metricName);
     if (existingFamilyKind && existingFamilyKind !== kind) {
+      this.pruneAll(ts);
+    }
+    const currentFamilyKind = this.familyKinds.get(metricName);
+    if (currentFamilyKind && currentFamilyKind !== kind) {
       this.droppedByPlugin.set(pluginId, (this.droppedByPlugin.get(pluginId) ?? 0) + 1);
       return false;
     }
@@ -166,7 +171,6 @@ export class PluginMetricsBridge {
       }
     }
 
-    const ts = this.now();
     let bucket = this.plugins.get(pluginId);
     if (!bucket) {
       bucket = new Map();
@@ -182,7 +186,9 @@ export class PluginMetricsBridge {
     }
 
     if (bucket.size >= this.maxSeriesPerPlugin) {
-      this.pruneBucket(bucket, ts);
+      if (this.pruneBucket(bucket, ts) > 0) {
+        this.reclaimUnusedFamilies();
+      }
     }
     if (bucket.size >= this.maxSeriesPerPlugin) {
       this.droppedByPlugin.set(pluginId, (this.droppedByPlugin.get(pluginId) ?? 0) + 1);
@@ -194,12 +200,44 @@ export class PluginMetricsBridge {
     return true;
   }
 
-  private pruneBucket(bucket: Map<string, StoredSeries>, ts: number): void {
+  private pruneBucket(bucket: Map<string, StoredSeries>, ts: number): number {
+    let removed = 0;
     for (const [fp, entry] of bucket) {
       if (entry.kind === "gauge" && ts - entry.updatedAt > this.gaugeTtlMs) {
         bucket.delete(fp);
+        removed++;
       }
     }
+    return removed;
+  }
+
+  private pruneAll(ts: number): void {
+    let removed = 0;
+    for (const bucket of this.plugins.values()) {
+      removed += this.pruneBucket(bucket, ts);
+    }
+    if (removed > 0) {
+      this.reclaimUnusedFamilies();
+    }
+  }
+
+  private reclaimUnusedFamilies(): void {
+    const activeFamilies = new Set<string>();
+    for (const bucket of this.plugins.values()) {
+      for (const entry of bucket.values()) {
+        activeFamilies.add(entry.metricName);
+      }
+    }
+    for (const name of this.familyKinds.keys()) {
+      if (!activeFamilies.has(name)) {
+        this.familyKinds.delete(name);
+      }
+    }
+  }
+
+  /** Number of metric family names currently retained in type metadata (for diagnostics/tests). */
+  getTrackedFamilyCount(): number {
+    return this.familyKinds.size;
   }
 
   clear(): void {
@@ -210,10 +248,10 @@ export class PluginMetricsBridge {
 
   renderPrometheus(extraReservedNames?: ReadonlySet<string>): string {
     const ts = this.now();
+    this.pruneAll(ts);
     const byMetric = new Map<string, { kind: PluginMetricKind; samples: StoredSeries[] }>();
 
     for (const bucket of this.plugins.values()) {
-      this.pruneBucket(bucket, ts);
       for (const entry of bucket.values()) {
         if (this.reservedNames.has(entry.metricName) || extraReservedNames?.has(entry.metricName)) {
           continue;

@@ -1,7 +1,12 @@
 import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
-import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleSnapshot } from "./delivery-lifecycle-metrics.js";
+import {
+  ISSUE_THROUGHPUT_QUERY,
+  queryDeliveryLifecycleSnapshot,
+  registerDeliveryLifecycleMetrics,
+  type DeliveryLifecycleSnapshot,
+} from "./delivery-lifecycle-metrics.js";
 import { startProcessMetricsServer } from "../process-metrics.js";
 import { PluginMetricsBridge } from "./plugin-metrics-bridge.js";
 import { assertValidPrometheusExposition } from "./plugin-metrics-bridge.test.js";
@@ -133,6 +138,34 @@ describe("delivery lifecycle metrics", () => {
     expect(after).toContain('paperclip_issues_by_phase{company_id="c1",company="Acme Corp",project="api",status="in_progress",stage_type="none"} 2');
     expect(after).toContain('paperclip_issues_created_total{company_id="c1",company="Acme Corp"} 52');
     expect(after).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
+  });
+
+  it("throughput SQL includes genuine issue.child_created events and excludes reused children", async () => {
+    // Extract the actual Drizzle SQL string executed by queryDeliveryLifecycleSnapshot.
+    const sqlText = ISSUE_THROUGHPUT_QUERY.queryChunks
+      .map((chunk) => (typeof chunk === "object" && chunk !== null && "value" in chunk ? (chunk as { value: string[] }).value.join("") : ""))
+      .join("");
+    expect(sqlText).toContain("al.action = 'issue.created'");
+    expect(sqlText).toContain("al.action = 'issue.child_created'");
+    expect(sqlText).toContain("coalesce(al.details->>'createdByRequest', 'true') <> 'false'");
+    expect(sqlText).toContain("al.action IN ('issue.created', 'issue.child_created', 'issue.updated')");
+
+    // Verify queryDeliveryLifecycleSnapshot wires all four SQL queries including ISSUE_THROUGHPUT_QUERY.
+    const executed: unknown[] = [];
+    const fakeDb = {
+      execute: vi.fn(async (q: unknown) => {
+        executed.push(q);
+        if (q === ISSUE_THROUGHPUT_QUERY) {
+          return [{ company_id: "c1", company: "Acme Corp", created_events: 2, completed_events: 1 }];
+        }
+        return [];
+      }),
+    };
+    const snap = await queryDeliveryLifecycleSnapshot(fakeDb as never);
+    expect(executed).toContain(ISSUE_THROUGHPUT_QUERY);
+    expect(snap.issueThroughput).toEqual([
+      { company_id: "c1", company: "Acme Corp", created_events: 2, completed_events: 1 },
+    ]);
   });
 
   it("serves valid combined /metrics and blocks plugin collisions with server-owned families", async () => {

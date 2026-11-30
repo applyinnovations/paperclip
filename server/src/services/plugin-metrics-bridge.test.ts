@@ -128,4 +128,27 @@ describe("PluginMetricsBridge", () => {
     expect(out).toContain('paperclip_plugin_g2{plugin_id="example.github",repo="b"} 2');
     expect(out).toContain('paperclip_plugin_c1{plugin_id="example.github",repo="a"} 1');
   });
+
+  it("reclaims familyKinds metadata when ephemeral gauges expire so memory stays bounded", () => {
+    let clock = 1_000;
+    const bridge = new PluginMetricsBridge({
+      now: () => clock,
+      maxSeriesPerPlugin: 1,
+      gaugeTtlMs: 1,
+    });
+
+    for (let i = 0; i < 500; i++) {
+      expect(bridge.record("example.github", `ephemeral_gauge_${i}`, i)).toBe(true);
+      expect(bridge.getTrackedFamilyCount()).toBeLessThanOrEqual(1);
+      clock += 2;
+    }
+
+    // After advancing past TTL and rendering, zero samples and zero family metadata remain.
+    expect(bridge.renderPrometheus()).toBe("");
+    expect(bridge.getTrackedFamilyCount()).toBe(0);
+
+    // An expired family name may subsequently be reused without stale type conflicts.
+    expect(bridge.record("example.github", "ephemeral_gauge_0", 1, { _type: "counter" })).toBe(true);
+    expect(bridge.getTrackedFamilyCount()).toBe(1);
+  });
 });
