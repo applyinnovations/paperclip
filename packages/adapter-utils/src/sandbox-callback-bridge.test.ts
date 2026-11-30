@@ -1707,6 +1707,30 @@ describe("sandbox callback bridge", () => {
     }
   });
 
+  it("admits reviewed-sha attestation on both transports and keeps sibling decision routes denied", () => {
+    const attestation = {
+      method: "POST",
+      path: "/api/issues/issue-1/execution-decisions/decision-1/reviewed-sha",
+    };
+    const denied: Array<{ method: string; path: string }> = [
+      { method: "POST", path: "/api/issues/issue-1/execution-decisions/decision-1" },
+      { method: "POST", path: "/api/issues/issue-1/execution-decisions" },
+      { method: "GET", path: "/api/issues/issue-1/execution-decisions/decision-1/reviewed-sha" },
+      { method: "PATCH", path: "/api/issues/issue-1/execution-decisions/decision-1/reviewed-sha" },
+      { method: "DELETE", path: "/api/issues/issue-1/execution-decisions/decision-1/reviewed-sha" },
+      { method: "POST", path: "/api/issues/issue-1/execution-decisions/decision-1/reviewed-sha/extra" },
+      { method: "POST", path: "/api/issues/issue-1/execution-decisions/decision-1/other" },
+    ];
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(attestation, routes)).toBeNull();
+      for (const request of denied) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes)).toBe(
+          `Route not allowed: ${request.method} ${request.path}`,
+        );
+      }
+    }
+  });
+
   it("admits listing, uploads and downloads on the default queue route list", () => {
     const attachmentRequests: Array<{ method: string; path: string }> = [
       { method: "GET", path: "/api/issues/issue-1/attachments" },
