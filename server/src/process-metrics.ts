@@ -135,6 +135,8 @@ export async function startProcessMetricsServer(input: {
     ...input.sources,
   });
   const pluginMetrics = input.sources?.pluginMetrics ?? null;
+  const reservedServerMetricNames = new Set(registry.getMetricsAsArray().map((m) => m.name));
+  pluginMetrics?.reserveNames(reservedServerMetricNames);
   const server = createServer((req, res) => {
     const path = (req.url ?? "").split("?")[0];
     if (req.method !== "GET" || path !== "/metrics") {
@@ -143,7 +145,7 @@ export async function startProcessMetricsServer(input: {
     }
     registry.metrics().then(
       (body) => {
-        const extra = pluginMetrics ? pluginMetrics.renderPrometheus() : "";
+        const extra = pluginMetrics ? pluginMetrics.renderPrometheus(reservedServerMetricNames) : "";
         const combined = extra ? (body.endsWith("\n") ? `${body}${extra}` : `${body}\n${extra}`) : body;
         res.writeHead(200, { "Content-Type": registry.contentType }).end(combined);
       },

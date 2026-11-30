@@ -5,6 +5,12 @@
  * secrets) so Prometheus/Mimir stores historical phase queue depths and delivery
  * throughput over time. Queries are cached for `refreshIntervalMs` (default 30s)
  * and deduplicated so scrapes never overload PostgreSQL.
+ *
+ * Monotonic throughput counters (`paperclip_issues_created_total` and
+ * `paperclip_issues_completed_total`) are derived from immutable, append-only
+ * `activity_log` lifecycle events scoped by company — never from mutable
+ * current issue state or mutable project assignments — so reopening, hiding,
+ * or moving an issue between projects never causes false counter resets.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -18,6 +24,13 @@ export interface IssuePhaseRow {
   stage_type: string;
   cnt: number;
   oldest_age_seconds: number;
+}
+
+export interface IssueThroughputRow {
+  company_id: string;
+  company: string;
+  created_events: number;
+  completed_events: number;
 }
 
 export interface IssueAssigneeRow {
@@ -41,6 +54,7 @@ export interface RunStatusRow {
 
 export interface DeliveryLifecycleSnapshot {
   issuePhases: IssuePhaseRow[];
+  issueThroughput: IssueThroughputRow[];
   issueAssignees: IssueAssigneeRow[];
   runStatuses: RunStatusRow[];
 }
@@ -65,7 +79,7 @@ function extractRows<T>(result: unknown): T[] {
 }
 
 export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLifecycleSnapshot> {
-  const [phaseRes, assigneeRes, runRes] = await Promise.all([
+  const [phaseRes, throughputRes, assigneeRes, runRes] = await Promise.all([
     db.execute(sql`
       SELECT
         c.id::text AS company_id,
@@ -81,6 +95,23 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       LEFT JOIN projects p ON p.id = i.project_id
       WHERE i.hidden_at IS NULL
       GROUP BY 1, 2, 3, 4, 5
+    `),
+    db.execute(sql`
+      SELECT
+        c.id::text AS company_id,
+        c.name AS company,
+        count(*) FILTER (WHERE al.action = 'issue.created')::int AS created_events,
+        count(*) FILTER (
+          WHERE al.action = 'issue.updated'
+            AND al.details->>'status' = 'done'
+            AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+        )::int AS completed_events
+      FROM companies c
+      LEFT JOIN activity_log al
+        ON al.company_id = c.id
+        AND al.entity_type = 'issue'
+        AND al.action IN ('issue.created', 'issue.updated')
+      GROUP BY 1, 2
     `),
     db.execute(sql`
       SELECT
@@ -130,6 +161,12 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       stage_type: String(r.stage_type),
       cnt: Number(r.cnt) || 0,
       oldest_age_seconds: Number(r.oldest_age_seconds) || 0,
+    })),
+    issueThroughput: extractRows<IssueThroughputRow>(throughputRes).map((r) => ({
+      company_id: String(r.company_id),
+      company: String(r.company),
+      created_events: Number(r.created_events) || 0,
+      completed_events: Number(r.completed_events) || 0,
     })),
     issueAssignees: extractRows<IssueAssigneeRow>(assigneeRes).map((r) => ({
       company_id: String(r.company_id),
@@ -188,7 +225,7 @@ export function registerDeliveryLifecycleMetrics(
 
   const issuesByPhase = new Gauge({
     name: "paperclip_issues_by_phase",
-    help: "Number of non-hidden Paperclip issues grouped by company, project, status, and execution stage type.",
+    help: "Current count of non-hidden Paperclip issues grouped by company, project, status, and execution stage type.",
     labelNames: ["company_id", "company", "project", "status", "stage_type"],
     registers: [registry],
     async collect() {
@@ -237,54 +274,30 @@ export function registerDeliveryLifecycleMetrics(
 
   const issuesCreatedTotal = new Gauge({
     name: "paperclip_issues_created_total",
-    help: "Cumulative count of non-hidden Paperclip issues created per company and project.",
-    labelNames: ["company_id", "company", "project"],
+    help: "Monotonic count of issue.created lifecycle events per company from activity_log.",
+    labelNames: ["company_id", "company"],
     registers: [registry],
     async collect() {
       const snap = await getSnapshot();
       this.reset();
       if (!snap) return;
-      const totals = new Map<string, { company_id: string; company: string; project: string; cnt: number }>();
-      for (const row of snap.issuePhases) {
-        const key = `${row.company_id}\0${row.project}`;
-        const acc = totals.get(key) ?? {
-          company_id: row.company_id,
-          company: row.company,
-          project: row.project,
-          cnt: 0,
-        };
-        acc.cnt += row.cnt;
-        totals.set(key, acc);
-      }
-      for (const acc of totals.values()) {
-        this.set({ company_id: acc.company_id, company: acc.company, project: acc.project }, acc.cnt);
+      for (const row of snap.issueThroughput) {
+        this.set({ company_id: row.company_id, company: row.company }, row.created_events);
       }
     },
   });
 
   const issuesCompletedTotal = new Gauge({
     name: "paperclip_issues_completed_total",
-    help: "Cumulative count of completed (done) non-hidden Paperclip issues per company and project.",
-    labelNames: ["company_id", "company", "project"],
+    help: "Monotonic count of transitions into done status per company from activity_log.",
+    labelNames: ["company_id", "company"],
     registers: [registry],
     async collect() {
       const snap = await getSnapshot();
       this.reset();
       if (!snap) return;
-      const totals = new Map<string, { company_id: string; company: string; project: string; cnt: number }>();
-      for (const row of snap.issuePhases) {
-        const key = `${row.company_id}\0${row.project}`;
-        const acc = totals.get(key) ?? {
-          company_id: row.company_id,
-          company: row.company,
-          project: row.project,
-          cnt: 0,
-        };
-        if (row.status === "done") acc.cnt += row.cnt;
-        totals.set(key, acc);
-      }
-      for (const acc of totals.values()) {
-        this.set({ company_id: acc.company_id, company: acc.company, project: acc.project }, acc.cnt);
+      for (const row of snap.issueThroughput) {
+        this.set({ company_id: row.company_id, company: row.company }, row.completed_events);
       }
     },
   });

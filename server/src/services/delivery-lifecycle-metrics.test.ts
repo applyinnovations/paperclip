@@ -4,6 +4,7 @@ import { Registry } from "@prometheus-io/client";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleSnapshot } from "./delivery-lifecycle-metrics.js";
 import { startProcessMetricsServer } from "../process-metrics.js";
 import { PluginMetricsBridge } from "./plugin-metrics-bridge.js";
+import { assertValidPrometheusExposition } from "./plugin-metrics-bridge.test.js";
 
 const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
   issuePhases: [
@@ -24,6 +25,14 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       stage_type: "none",
       cnt: 40,
       oldest_age_seconds: 0,
+    },
+  ],
+  issueThroughput: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      created_events: 52,
+      completed_events: 40,
     },
   ],
   issueAssignees: [
@@ -58,7 +67,7 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
 };
 
 describe("delivery lifecycle metrics", () => {
-  it("exports issue phases, assignee queues, and run totals with caching", async () => {
+  it("exports issue phases, monotonic throughput, assignee queues, and run totals with caching", async () => {
     let clock = 10_000;
     const loadSnapshot = vi.fn(async () => SAMPLE_SNAPSHOT);
     const registry = new Registry();
@@ -69,30 +78,70 @@ describe("delivery lifecycle metrics", () => {
     });
 
     const first = await registry.metrics();
+    assertValidPrometheusExposition(first);
     expect(loadSnapshot).toHaveBeenCalledTimes(1);
     expect(first).toContain('paperclip_issues_by_phase{company_id="c1",company="Acme Corp",project="web",status="in_review",stage_type="review"} 12');
     expect(first).toContain('paperclip_issues_oldest_open_age_seconds{company_id="c1",company="Acme Corp",project="web",status="in_review",stage_type="review"} 7200');
-    expect(first).toContain('paperclip_issues_created_total{company_id="c1",company="Acme Corp",project="web"} 52');
-    expect(first).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp",project="web"} 40');
+    expect(first).toContain('paperclip_issues_created_total{company_id="c1",company="Acme Corp"} 52');
+    expect(first).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
     expect(first).toContain('paperclip_issues_open_by_assignee{company_id="c1",company="Acme Corp",role="general",assignee="Code Reviewer",status="in_review"} 12');
     expect(first).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 2');
     expect(first).not.toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="succeeded"}');
     expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="succeeded"} 55');
 
-    // Second scrape within refresh interval hits cache.
     clock += 5_000;
     await registry.metrics();
     expect(loadSnapshot).toHaveBeenCalledTimes(1);
 
-    // After interval elapses, reloads once.
     clock += 30_000;
     await registry.metrics();
     expect(loadSnapshot).toHaveBeenCalledTimes(2);
   });
 
-  it("serves both delivery lifecycle metrics and bridged plugin metrics on /metrics", async () => {
+  it("keeps monotonic throughput stable across reopen, hide, and project moves", async () => {
+    let clock = 0;
+    let current: DeliveryLifecycleSnapshot = SAMPLE_SNAPSHOT;
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 1_000,
+      now: () => clock,
+      loadSnapshot: async () => current,
+    });
+
+    const before = await registry.metrics();
+    expect(before).toContain('paperclip_issues_created_total{company_id="c1",company="Acme Corp"} 52');
+    expect(before).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
+
+    // Simulate: 1 done issue reopened, 1 done issue hidden, 2 issues moved to project "api".
+    // Current phase gauges reflect the live state, while event-backed totals never decrease.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      issuePhases: [
+        { company_id: "c1", company: "Acme Corp", project: "web", status: "in_review", stage_type: "review", cnt: 11, oldest_age_seconds: 7200 },
+        { company_id: "c1", company: "Acme Corp", project: "api", status: "in_progress", stage_type: "none", cnt: 2, oldest_age_seconds: 100 },
+        { company_id: "c1", company: "Acme Corp", project: "web", status: "done", stage_type: "none", cnt: 38, oldest_age_seconds: 0 },
+      ],
+      issueThroughput: [
+        { company_id: "c1", company: "Acme Corp", created_events: 52, completed_events: 40 },
+      ],
+    };
+
+    const after = await registry.metrics();
+    assertValidPrometheusExposition(after);
+    expect(after).toContain('paperclip_issues_by_phase{company_id="c1",company="Acme Corp",project="web",status="done",stage_type="none"} 38');
+    expect(after).toContain('paperclip_issues_by_phase{company_id="c1",company="Acme Corp",project="api",status="in_progress",stage_type="none"} 2');
+    expect(after).toContain('paperclip_issues_created_total{company_id="c1",company="Acme Corp"} 52');
+    expect(after).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
+  });
+
+  it("serves valid combined /metrics and blocks plugin collisions with server-owned families", async () => {
     const bridge = new PluginMetricsBridge();
     bridge.record("example.github", "paperclip_github_prs_open", 9, { repository: "acme/web", draft: "false" });
+    // Attempted collision with built-in server metrics recorded before server starts:
+    bridge.record("example.github", "paperclip_runs_active", 999, { company: "spoof" });
+    bridge.record("example.github", "paperclip_plugin_metrics_dropped_total", 77);
+
     const server = await startProcessMetricsServer({
       config: { port: 0, host: "127.0.0.1" },
       sources: {
@@ -104,8 +153,11 @@ describe("delivery lifecycle metrics", () => {
     try {
       const { port } = server.address() as AddressInfo;
       const body = await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+      assertValidPrometheusExposition(body);
       expect(body).toContain('paperclip_issues_by_phase{company_id="c1",company="Acme Corp",project="web",status="in_review",stage_type="review"} 12');
       expect(body).toContain('paperclip_github_prs_open{draft="false",plugin_id="example.github",repository="acme/web"} 9');
+      expect(body).not.toContain('company="spoof"');
+      expect(body).toContain('paperclip_plugin_metrics_dropped_total{plugin_id="example.github"} 2');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

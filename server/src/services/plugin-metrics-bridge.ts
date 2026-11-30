@@ -6,6 +6,9 @@
  * - Metric names and label keys are strictly sanitized to valid Prometheus tokens.
  * - Every metric carries a `plugin_id` label and is prefixed with `paperclip_plugin_`
  *   unless it already starts with `paperclip_`.
+ * - Bridge-owned and server-reserved metric families are strictly rejected so a
+ *   plugin can never emit duplicate `# TYPE` declarations or corrupt `/metrics`.
+ * - Each metric family has a single type (`gauge` or `counter`) across all plugins.
  * - Directive tags starting with `_` (such as `_type: "counter" | "gauge"` and
  *   `_sink: "prometheus"`) control storage without being exported as labels.
  * - Cardinality is bounded per plugin (`maxSeriesPerPlugin`) and gauges expire
@@ -13,6 +16,25 @@
  */
 
 export type PluginMetricKind = "gauge" | "counter";
+
+export const BRIDGE_DROPPED_METRIC_NAME = "paperclip_plugin_metrics_dropped_total";
+
+const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
+  BRIDGE_DROPPED_METRIC_NAME,
+  "paperclip_plugin_worker_resident_memory_bytes",
+  "paperclip_sandbox_transfers_active",
+  "paperclip_sandbox_transfers_queued",
+  "paperclip_sandbox_transfers_limit",
+  "paperclip_issues_by_phase",
+  "paperclip_issues_oldest_open_age_seconds",
+  "paperclip_issues_created_total",
+  "paperclip_issues_completed_total",
+  "paperclip_issues_open_by_assignee",
+  "paperclip_issues_assignee_oldest_stale_seconds",
+  "paperclip_runs_active",
+  "paperclip_runs_total",
+  "nodejs_array_buffers_bytes",
+]);
 
 export interface PluginMetricsBridgeOptions {
   /** Maximum distinct (metric, labels) series retained per plugin. Default 2000. */
@@ -23,6 +45,8 @@ export interface PluginMetricsBridgeOptions {
   maxLabelsPerSeries?: number;
   /** Maximum label value length in characters. Default 128. */
   maxLabelValueLength?: number;
+  /** Additional server-owned metric names plugins may not emit. */
+  reservedMetricNames?: Iterable<string>;
   /** Clock override for tests. */
   now?: () => number;
 }
@@ -77,7 +101,9 @@ export class PluginMetricsBridge {
   private readonly maxLabelsPerSeries: number;
   private readonly maxLabelValueLength: number;
   private readonly now: () => number;
+  private readonly reservedNames: Set<string>;
   private readonly plugins = new Map<string, Map<string, StoredSeries>>();
+  private readonly familyKinds = new Map<string, PluginMetricKind>();
   private readonly droppedByPlugin = new Map<string, number>();
 
   constructor(options: PluginMetricsBridgeOptions = {}) {
@@ -86,15 +112,43 @@ export class PluginMetricsBridge {
     this.maxLabelsPerSeries = options.maxLabelsPerSeries ?? DEFAULT_MAX_LABELS;
     this.maxLabelValueLength = options.maxLabelValueLength ?? DEFAULT_MAX_LABEL_VALUE_LENGTH;
     this.now = options.now ?? (() => Date.now());
+    this.reservedNames = new Set(DEFAULT_RESERVED_METRICS);
+    if (options.reservedMetricNames) {
+      for (const name of options.reservedMetricNames) this.reservedNames.add(name);
+    }
+  }
+
+  /** Marks additional server-owned metric family names as reserved. */
+  reserveNames(names: Iterable<string>): void {
+    for (const name of names) {
+      this.reservedNames.add(name);
+    }
   }
 
   record(pluginId: string, name: string, value: number, tags?: Record<string, string> | null): boolean {
     if (!Number.isFinite(value)) return false;
+    const rawCleaned = name.trim().replace(/[^a-zA-Z0-9_:]/g, "_").replace(/_+/g, "_").replace(/^_+|_+$/g, "");
     const metricName = sanitizeMetricName(name);
-    if (!metricName) return false;
+    if (!metricName || !rawCleaned) return false;
+
+    if (
+      this.reservedNames.has(metricName)
+      || this.reservedNames.has(rawCleaned)
+      || rawCleaned.startsWith("nodejs_")
+      || rawCleaned.startsWith("process_")
+    ) {
+      this.droppedByPlugin.set(pluginId, (this.droppedByPlugin.get(pluginId) ?? 0) + 1);
+      return false;
+    }
 
     const kind: PluginMetricKind = tags?._type === "counter" ? "counter" : "gauge";
     if (kind === "counter" && value < 0) return false;
+
+    const existingFamilyKind = this.familyKinds.get(metricName);
+    if (existingFamilyKind && existingFamilyKind !== kind) {
+      this.droppedByPlugin.set(pluginId, (this.droppedByPlugin.get(pluginId) ?? 0) + 1);
+      return false;
+    }
 
     const labels: Record<string, string> = {
       plugin_id: pluginId.slice(0, this.maxLabelValueLength),
@@ -123,8 +177,7 @@ export class PluginMetricsBridge {
     const existing = bucket.get(fp);
     if (existing) {
       existing.updatedAt = ts;
-      existing.value = kind === "counter" && existing.kind === "counter" ? existing.value + value : value;
-      existing.kind = kind;
+      existing.value = kind === "counter" ? existing.value + value : value;
       return true;
     }
 
@@ -136,6 +189,7 @@ export class PluginMetricsBridge {
       return false;
     }
 
+    this.familyKinds.set(metricName, kind);
     bucket.set(fp, { metricName, kind, labels, value, updatedAt: ts });
     return true;
   }
@@ -150,21 +204,26 @@ export class PluginMetricsBridge {
 
   clear(): void {
     this.plugins.clear();
+    this.familyKinds.clear();
     this.droppedByPlugin.clear();
   }
 
-  renderPrometheus(): string {
+  renderPrometheus(extraReservedNames?: ReadonlySet<string>): string {
     const ts = this.now();
     const byMetric = new Map<string, { kind: PluginMetricKind; samples: StoredSeries[] }>();
 
     for (const bucket of this.plugins.values()) {
       this.pruneBucket(bucket, ts);
       for (const entry of bucket.values()) {
+        if (this.reservedNames.has(entry.metricName) || extraReservedNames?.has(entry.metricName)) {
+          continue;
+        }
         let group = byMetric.get(entry.metricName);
         if (!group) {
           group = { kind: entry.kind, samples: [] };
           byMetric.set(entry.metricName, group);
         }
+        if (group.kind !== entry.kind) continue;
         group.samples.push(entry);
       }
     }
@@ -185,11 +244,11 @@ export class PluginMetricsBridge {
       }
     }
 
-    if (this.droppedByPlugin.size > 0) {
-      lines.push("# TYPE paperclip_plugin_metrics_dropped_total counter");
+    if (this.droppedByPlugin.size > 0 && !extraReservedNames?.has(BRIDGE_DROPPED_METRIC_NAME)) {
+      lines.push(`# TYPE ${BRIDGE_DROPPED_METRIC_NAME} counter`);
       for (const pluginId of [...this.droppedByPlugin.keys()].sort()) {
         lines.push(
-          `paperclip_plugin_metrics_dropped_total{plugin_id="${escapePrometheusLabelValue(pluginId)}"} ${this.droppedByPlugin.get(pluginId)}`,
+          `${BRIDGE_DROPPED_METRIC_NAME}{plugin_id="${escapePrometheusLabelValue(pluginId)}"} ${this.droppedByPlugin.get(pluginId)}`,
         );
       }
     }
