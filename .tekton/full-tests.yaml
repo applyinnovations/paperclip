@@ -1,7 +1,22 @@
-# Nightly full test suite on xlab, triggered through the PaC incoming webhook
-# by deployments' nightly-cron-trigger. Not a required check; failures show
-# on the xlab commit. Pull requests, including upstream intake ones, test only
-# what differs from tested source (.xlab/ci.sh).
+# Full test suite. Not a required check; failures show on the tested commit.
+# Pull requests, including upstream intake ones, test only what differs from
+# tested source (.xlab/ci.sh). Two triggers:
+# - nightly on xlab, through the PaC incoming webhook from deployments'
+#   nightly-cron-trigger;
+# - on demand on one exact commit (a release candidate, APP-1121): a push of
+#   branch ci/test-full/<ISSUE>/<sha>, where <sha> is the full SHA the branch
+#   points at. The step owner creates it with
+#   gh api repos/applyinnovations/paperclip/git/refs \
+#     -f ref=refs/heads/ci/test-full/<ISSUE>/<sha> -f sha=<sha>
+#   and the check lands on <sha>. No key is involved: only people and agents
+#   with push access to this repository (never fork authors) can create a
+#   branch, and this file is read from xlab, so a branch cannot widen the rule.
+#   deployments clusters/xlab/manifests/tekton/README.md "Re-run a check".
+#
+# PaC matches an incoming request by PipelineRun name alone, so the CEL only
+# decides push events; the incoming clause keeps the nightly if that changes.
+# The push clause runs only when the branch name ends in the pushed commit
+# (body.after), so the name always tells which commit was tested.
 #
 # The suite runs as upstream's CI shards it, packed into the lanes of
 # .xlab/full-test-lanes.txt: one pod per lane, in parallel, each with its own
@@ -15,8 +30,11 @@ kind: PipelineRun
 metadata:
   generateName: test-full-
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[incoming]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      (event_type == "incoming" && target_branch == "xlab") ||
+      (event_type == "push" &&
+      target_branch.matches("^ci/test-full/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"

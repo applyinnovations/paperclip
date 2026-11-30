@@ -51,7 +51,10 @@ still "Not yet offered" when the change merges is a follow-up to offer it.
    shards packed into the parallel lanes of
    [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
    `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
-   shipping. Run the
+   shipping. To run it on one exact commit (a release candidate), push branch
+   `ci/test-full/<ISSUE>/<sha>` pointing at that commit
+   (`gh api repos/applyinnovations/paperclip/git/refs -f ref=refs/heads/ci/test-full/<ISSUE>/<sha> -f sha=<sha>`);
+   the `tekton-xlab / test-full-` check lands on `<sha>`. Run the
    PR checks locally with
    `CI_TEST_SCOPE=changed CI_BASE_REF=origin/xlab nix develop ./.xlab --command .xlab/ci.sh`.
    In Tekton, `ci.sh` first makes the nixos/nix image look like upstream's
