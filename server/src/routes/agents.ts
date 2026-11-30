@@ -5188,26 +5188,55 @@ export function agentRoutes(
       seen.add(grant.permissionKey);
     }
 
-    const previous = await access.listPrincipalGrants(agent.companyId, "agent", agent.id);
-    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
-    await access.setPrincipalGrants(agent.companyId, "agent", agent.id, grants, req.actor.userId ?? null);
-
     const actor = getActorInfo(req);
-    await logActivity(db, {
+    const activityActor = {
       companyId: agent.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
       runId: actor.runId,
-      action: "agent.grants_updated",
-      entityType: "agent",
-      entityId: agent.id,
-      details: {
-        previousPermissionKeys: previous.map((grant) => grant.permissionKey).sort(),
-        permissionKeys: grants.map((grant) => grant.permissionKey).sort(),
-        grantCount: grants.length,
+      agentApiKeyId: actor.agentApiKeyId,
+    };
+    // Reading the previous grants, the replacement and the audit entry share
+    // one transaction under the agent's grant lock, so overlapping PUTs run one
+    // after the other: the agent ends with one complete submitted set, never
+    // their union, and each entry records the set it actually replaced.
+    const publications: ActivityPublication[] = [];
+    await access.changePrincipalGrantsAudited(
+      agent.companyId,
+      "agent",
+      agent.id,
+      async (writers) => {
+        await writers.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
+        await writers.setPrincipalGrants(agent.companyId, "agent", agent.id, grants, req.actor.userId ?? null);
       },
-    });
+      async ({ tx, before, after }) => {
+        const grantsBefore = summarizeAssignmentGrants(before);
+        const grantsAfter = summarizeAssignmentGrants(after);
+        await logActivity(tx as unknown as Db, {
+          ...activityActor,
+          action: "agent.grants_updated",
+          entityType: "agent",
+          entityId: agent.id,
+          details: {
+            previousPermissionKeys: before.map((grant) => grant.permissionKey).sort(),
+            permissionKeys: grants.map((grant) => grant.permissionKey).sort(),
+            grantCount: grants.length,
+            before: grantsBefore,
+            after: grantsAfter,
+          },
+        }, publications);
+        const grantsRemoved = assignmentGrantsRemovedActivity({
+          actor: activityActor,
+          agent,
+          before: grantsBefore,
+          after: grantsAfter,
+          sourceAction: "agent.grants_updated",
+        });
+        if (grantsRemoved) await logActivity(tx as unknown as Db, grantsRemoved, publications);
+      },
+    );
+    for (const publication of publications) publishActivity(publication);
 
     res.json(await agentGrantsResponse(agent));
   });

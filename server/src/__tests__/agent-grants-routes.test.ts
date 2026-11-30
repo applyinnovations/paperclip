@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -15,6 +15,7 @@ import {
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { accessService } from "../services/access.js";
 import { authorizationService } from "../services/authorization.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -164,10 +165,15 @@ describeDatabase("PUT /api/agents/:id/grants", () => {
       .where(and(eq(activityLog.entityId, intakeId), eq(activityLog.action, "agent.grants_updated")));
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ companyId, actorType: "user", actorId: ownerUserId, entityType: "agent" });
-    expect(rows[0]!.details).toEqual({
+    expect(rows[0]!.details).toMatchObject({
       previousPermissionKeys: before,
       permissionKeys: ["tasks:assign_scope"],
       grantCount: 1,
+      before: { permissionKeys: before },
+      after: {
+        permissionKeys: ["tasks:assign_scope"],
+        assignScope: { "tasks:assign_scope": { agentIds: [reliabilityId] } },
+      },
     });
 
     const read = await request(appFor(boardActor(ownerUserId))).get(`/api/agents/${intakeId}/grants`);
@@ -235,5 +241,107 @@ describeDatabase("PUT /api/agents/:id/grants", () => {
     expect(await grantKeys(intakeId)).toEqual(["tasks:assign_scope"]);
     const [row] = await db.select({ title: agents.title }).from(agents).where(eq(agents.id, intakeId));
     expect(row!.title).toBe("Alert intake bridge");
+  });
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  // Resolves once `count` sessions wait on an advisory lock, which proves
+  // every overlapping PUT has started and is blocked on the grant lock.
+  async function waitForAdvisoryLockWaiters(count: number) {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const rows = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and not granted`);
+      if ((rows as unknown as unknown[]).length >= count) return;
+      await new Promise((done) => setTimeout(done, 25));
+    }
+    throw new Error(`fewer than ${count} grant replacements waited on the agent's grant lock`);
+  }
+
+  type GrantBody = { permissionKey: string; scope?: Record<string, unknown> };
+  const keysOf = (grants: GrantBody[]) => grants.map((grant) => grant.permissionKey).sort();
+
+  // Holds the agent's grant lock, starts two PUTs with disjoint sets so both
+  // are inside the route at once, then lets them run. Returns the agent's
+  // final grants and the audit entries the two PUTs wrote, in commit order.
+  async function overlappingReplacements(agentId: string, first: GrantBody[], second: GrantBody[]) {
+    const access = accessService(db);
+    const holding = deferred();
+    const release = deferred();
+    const holder = access.changePrincipalGrantsAudited(
+      companyId,
+      "agent",
+      agentId,
+      async () => {
+        holding.resolve();
+        await release.promise;
+      },
+      async () => {},
+    );
+    await holding.promise;
+
+    const app = appFor(boardActor(ownerUserId));
+    const puts = [first, second].map((grants) =>
+      request(app).put(`/api/agents/${agentId}/grants`).send({ grants }).then((res) => res));
+    await waitForAdvisoryLockWaiters(2);
+    release.resolve();
+    await holder;
+    const responses = await Promise.all(puts);
+    expect(responses.map((res) => res.status)).toEqual([200, 200]);
+
+    const entries = (await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.grants_updated"))))
+      .map((row) => row.details as { previousPermissionKeys: string[]; permissionKeys: string[] });
+    return { finalKeys: await grantKeys(agentId), entries };
+  }
+
+  function expectOneCompleteSet(
+    result: Awaited<ReturnType<typeof overlappingReplacements>>,
+    initial: string[],
+    first: GrantBody[],
+    second: GrantBody[],
+  ) {
+    const submitted = [keysOf(first), keysOf(second)];
+    const union = [...new Set(submitted.flat())].sort();
+    expect(result.finalKeys).not.toEqual(union);
+    expect(submitted).toContainEqual(result.finalKeys);
+
+    // Serialized: one PUT replaced the initial set, the other replaced exactly
+    // what the first wrote, and the agent ends with the later PUT's set.
+    expect(result.entries).toHaveLength(2);
+    const earlier = result.entries.find((entry) => JSON.stringify(entry.previousPermissionKeys) === JSON.stringify(initial));
+    expect(earlier).toBeDefined();
+    const later = result.entries.find((entry) => entry !== earlier)!;
+    expect(later.previousPermissionKeys).toEqual(earlier!.permissionKeys);
+    expect(result.finalKeys).toEqual(later.permissionKeys);
+  }
+
+  it("serializes overlapping replacements from an empty grant set (one complete set, never the union)", async () => {
+    const agentId = (await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Concurrent empty", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {},
+    })).id;
+    await db.delete(principalPermissionGrants)
+      .where(and(eq(principalPermissionGrants.principalType, "agent"), eq(principalPermissionGrants.principalId, agentId)));
+    expect(await grantKeys(agentId)).toEqual([]);
+
+    const first: GrantBody[] = [{ permissionKey: "tasks:assign_scope", scope: { assigneeAgentIds: [reliabilityId] } }];
+    const second: GrantBody[] = [{ permissionKey: "tasks:assign" }];
+    expectOneCompleteSet(await overlappingReplacements(agentId, first, second), [], first, second);
+  });
+
+  it("serializes overlapping replacements of an existing grant set (one complete set, never the union)", async () => {
+    const agentId = (await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Concurrent existing", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {},
+    })).id;
+    await db.delete(principalPermissionGrants)
+      .where(and(eq(principalPermissionGrants.principalType, "agent"), eq(principalPermissionGrants.principalId, agentId)));
+    await db.insert(principalPermissionGrants).values({
+      companyId, principalType: "agent", principalId: agentId, permissionKey: "tasks:assign",
+    });
+
+    const first: GrantBody[] = [{ permissionKey: "tasks:assign_scope", scope: { assigneeAgentIds: [reliabilityId] } }];
+    const second: GrantBody[] = [{ permissionKey: "agents:create" }];
+    expectOneCompleteSet(await overlappingReplacements(agentId, first, second), ["tasks:assign"], first, second);
   });
 });
