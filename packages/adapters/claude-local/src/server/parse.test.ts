@@ -237,6 +237,23 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it.each([
+    ["You've hit your 5-hour limit · resets 3:50pm (UTC)", "2026-11-25T12:20:00.000Z", "2026-11-25T15:50:00.000Z"],
+    ["You've hit your weekly limit · resets 9am (UTC)", "2026-11-25T12:20:00.000Z", "2026-11-26T09:00:00.000Z"],
+    ["You've hit your Opus weekly limit · resets 9am (UTC)", "2026-11-25T12:20:00.000Z", "2026-11-26T09:00:00.000Z"],
+    [
+      "Claude run failed: subtype=success: You've hit your 5-hour limit · resets 3:50pm (UTC)",
+      "2026-11-25T12:51:00.000Z",
+      "2026-11-25T15:50:00.000Z",
+    ],
+  ])("classifies the hyphenated or multi-word limit window %j as provider quota", (errorMessage, nowIso, resetIso) => {
+    // The CLI names the window ("5-hour", "weekly", "Opus weekly"). A qualifier
+    // with a hyphen once fell through to the transient-upstream retry path.
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(extractClaudeRetryNotBefore({ errorMessage }, new Date(nowIso))?.toISOString()).toBe(resetIso);
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({

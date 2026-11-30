@@ -168,6 +168,21 @@ describe("classifyAdapterFailureForRecovery", () => {
     });
   });
 
+  it("classifies a named limit window such as '5-hour' and parses the 'resets' clock", () => {
+    const now = new Date("2026-11-25T12:20:00.000Z");
+    const classification = classifyAdapterFailureForRecovery({
+      errorCode: "adapter_failed",
+      error: "Claude run failed: subtype=success: You've hit your 5-hour limit · resets 3:50pm (UTC)",
+      resultJson: null,
+    }, now);
+
+    expect(classification).toEqual({
+      kind: "provider_quota",
+      retryAt: new Date("2026-11-25T15:50:00.000Z"),
+      parsedResetTime: true,
+    });
+  });
+
   it.each([
     "model_not_found: requested model does not exist",
     "No API credentials were found for this provider",

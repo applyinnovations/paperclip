@@ -8,6 +8,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createProviderLimitWait } from "../services/heartbeat/provider-limit-wait.js";
+import { agentProviderLimitCooldown } from "../services/native-runtime/native-startup-retry.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -193,5 +194,57 @@ describePostgres("heartbeat provider usage limit wait", () => {
       schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "turn", category: "unknown",
       retryability: "unknown", message: "ACP agent reported a terminal limit failure." } } }]);
     expect(dispatched.has((await wake(unrelated)).id)).toBe(true);
+  }, 60_000);
+
+  it("holds every agent on a limited AI connection after one subscription-limit run, and frees them at the reset", async () => {
+    // One Claude subscription window ("You've hit your 5-hour limit") belongs to
+    // the connection. A second agent on it must wait, not fail its own run first.
+    const connectionId = randomUUID(), otherConnectionId = randomUUID();
+    const bind = (id: string) => ({ aiConnection: { mode: "shared", provider: "anthropic", method: "subscription", connectionId: id, grantId: randomUUID() } });
+    const f = await seed([]);
+    await db.update(agents).set({ runtimeConfig: bind(connectionId) }).where(eq(agents.id, f.agentId));
+    const peerId = randomUUID(), strangerId = randomUUID();
+    await db.insert(agents).values([
+      { id: peerId, companyId: f.companyId, name: "Peer on the same connection", adapterType, status: "idle", adapterConfig: {}, runtimeConfig: bind(connectionId) },
+      { id: strangerId, companyId: f.companyId, name: "Agent on another connection", adapterType, status: "idle", adapterConfig: {}, runtimeConfig: bind(otherConnectionId) },
+    ]);
+    const resetAt = new Date(Date.now() + 3 * 60 * 60_000);
+    const [limitRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: peerId, invocationSource: "automation", triggerDetail: "system",
+      status: "failed", startedAt: new Date(Date.now() - 3 * 60_000), finishedAt: new Date(Date.now() - 2 * 60_000),
+      error: "Claude run failed: subtype=success: You've hit your 5-hour limit · resets 3:50pm (UTC)",
+      errorCode: "provider_quota",
+      contextSnapshot: { aiConnection: { connectionId, provider: "anthropic", method: "subscription" } },
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: resetAt.toISOString() },
+    }).returning();
+    const failedBefore = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+      .filter(run => run.status === "failed").length;
+
+    const finished = await wake(f);
+    expect(dispatched.has(finished.id)).toBe(false);
+    expect(finished).toMatchObject({
+      status: "cancelled", errorCode: "provider_limit_wait",
+      resultJson: { providerLimitWait: { resetAt: resetAt.toISOString(), resetReported: true, connectionId, sourceRunId: limitRun.id } },
+    });
+    expect(finished.error).toContain("AI connection");
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId));
+    // Queued for the reset, with no new failed run and no agent in error.
+    expect(runs.filter(run => run.status === "failed")).toHaveLength(failedBefore);
+    const retry = runs.find(run => run.agentId === f.agentId && run.status === "scheduled_retry");
+    expect(retry).toMatchObject({ scheduledRetryReason: "ai_connection_pool_wait" });
+    expect(retry!.scheduledRetryAt!.getTime()).toBeGreaterThanOrEqual(resetAt.getTime());
+    const [held] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(held.status).not.toBe("error");
+
+    // An agent on a different connection is unaffected.
+    const now = new Date();
+    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: strangerId, connectionId: otherConnectionId, now })).toBeNull();
+    // Without a connection, evidence stays per agent as before.
+    expect(await agentProviderLimitCooldown(db, { companyId: f.companyId, agentId: f.agentId, now })).toBeNull();
+    // After the reset the connection is free again and the queued retry is promoted.
+    expect(await agentProviderLimitCooldown(db, {
+      companyId: f.companyId, agentId: f.agentId, connectionId, now: new Date(resetAt.getTime() + 1000),
+    })).toBeNull();
+    expect((await heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1))).runIds).toContain(retry!.id);
   }, 60_000);
 });
