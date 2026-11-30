@@ -641,6 +641,21 @@ export interface IssueBlockerStalledWakeContext {
   };
 }
 
+/**
+ * Wake context of `issue_terminal_blocker_stranded`: the woken issue blocks
+ * other work and nothing is moving it.
+ */
+export interface IssueTerminalBlockerStrandedWakeContext {
+  terminalIssueId: string;
+  terminalIssueIdentifier: string | null;
+  terminalIssueStatus: string;
+  /** Open issues this one blocks directly (a sample; see blockedIssueCount). */
+  blockedIssues: Array<{ id: string; identifier: string | null; title: string }>;
+  blockedIssueCount: number;
+  attempt: number;
+  maxAttempts: number;
+}
+
 export interface IssueRecoveryAction {
   /** Read-only activity of the exact native run named by the wake policy. */
   nativeRunActivity?: {
@@ -761,6 +776,13 @@ export interface IssueExecutionStage {
   type: IssueExecutionStageType;
   approvalsNeeded: 1;
   participants: IssueExecutionStageParticipant[];
+  /**
+   * Review stages only. When true, an approval of this stage must name the
+   * reviewed commit with a `Reviewed-SHA: <40-hex>` line in its decision
+   * comment (see `parseReviewedSha`); otherwise it is rejected with HTTP 422
+   * `reviewed_sha_required` and nothing is recorded.
+   */
+  requireReviewedSha?: boolean;
 }
 
 export interface IssueExecutionMonitorPolicy {

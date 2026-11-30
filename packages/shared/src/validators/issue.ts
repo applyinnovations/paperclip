@@ -402,6 +402,15 @@ export const issueExecutionStageSchema = z.object({
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
   approvalsNeeded: z.literal(1).optional().default(1),
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
+  requireReviewedSha: z.boolean().optional(),
+}).superRefine((value, ctx) => {
+  if (value.requireReviewedSha && value.type !== "review") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "requireReviewedSha is only supported on review stages",
+      path: ["requireReviewedSha"],
+    });
+  }
 });
 
 export const issueExecutionMonitorPolicySchema = z.object({
@@ -622,6 +631,18 @@ export const retryWorkspaceExportSchema = z.object({
   runId: z.string().guid(),
   repairNote: z.string().trim().min(20).max(12000),
 }).strict();
+
+/**
+ * Body of `POST /api/issues/:id/execution-decisions/:decisionId/reviewed-sha`.
+ * The SHA is a full 40-character lowercase hex commit id, as
+ * `parseReviewedSha` accepts; the comment says why it is attested late.
+ */
+export const attestExecutionDecisionReviewedShaSchema = z.object({
+  reviewedSha: z.string().regex(/^[0-9a-f]{40}$/, "reviewedSha must be a full 40-character lowercase hex commit id"),
+  comment: z.string().trim().min(1).max(12000),
+}).strict();
+
+export type AttestExecutionDecisionReviewedSha = z.infer<typeof attestExecutionDecisionReviewedShaSchema>;
 
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),

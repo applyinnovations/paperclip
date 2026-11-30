@@ -81,7 +81,7 @@ import {
   recordPushEvidence as recordGitHubPushEvidence,
 } from "./github-push-provenance.js";
 import { githubApprovalsTokenSource } from "./github-approvals-token.js";
-import { logActivity } from "./activity-log.js";
+import { isReservedActivityAction, logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -108,6 +108,7 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
+import { logWakeError } from "./deferred-execution-wait.js";
 
 // ---------------------------------------------------------------------------
 // SSRF protection for plugin HTTP fetch
@@ -1199,8 +1200,7 @@ export function buildHostServices(
         wakeReason: "issue_commented",
         source: `plugin:${pluginKey}`,
       },
-    }).catch((err) => logger.warn({
-      err,
+    }).catch((err) => logWakeError(logger, err, {
       issueId: issue.id,
       interactionId: interaction.id,
       agentId: issue.assigneeAgentId,
@@ -1892,6 +1892,9 @@ export function buildHostServices(
       async log(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        if (isReservedActivityAction(params.message)) {
+          throw new Error(`Plugin activity may not use the reserved action "${params.message}"`);
+        }
         await logActivity(db, {
           companyId,
           actorType: "plugin",
@@ -2823,8 +2826,7 @@ export function buildHostServices(
                 wakeReason: "issue_commented",
                 source: `plugin:${pluginKey}`,
               },
-            }).catch((err) => logger.warn({
-              err,
+            }).catch((err) => logWakeError(logger, err, {
               issueId: issue.id,
               commentId: comment.id,
               agentId: postCommentIssue.assigneeAgentId,
@@ -3085,8 +3087,7 @@ export function buildHostServices(
               approvalStatus: approval.status,
               wakeReason: params.action === "approve" ? "approval_approved" : "approval_rejected",
             },
-          }).catch((err) => logger.warn({
-            err,
+          }).catch((err) => logWakeError(logger, err, {
             approvalId: approval.id,
             requestedByAgentId: approval.requestedByAgentId,
           }, "failed to wake requester on plugin-relayed approval decision"));

@@ -11,7 +11,12 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
-import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+import {
+  REVIEWED_SHA_TRAILER_KEY,
+  issueExecutionPolicySchema,
+  issueExecutionStateSchema,
+  parseReviewedSha,
+} from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 
 type AssigneeLike = {
@@ -55,6 +60,14 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /**
+   * Current open work per stage participant, keyed by `stageParticipantKey`.
+   * When present, multi-participant stages pick the least-loaded eligible
+   * participant instead of always the first one.
+   */
+  participantLoads?: ReadonlyMap<string, number>;
+  /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
+  ineligibleParticipants?: ReadonlySet<string>;
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -90,6 +103,11 @@ const PENDING_STATUS: IssueExecutionState["status"] = "pending";
 const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_requested";
 const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
+const REVIEWED_SHA_REQUIRED_MESSAGE =
+  `This review stage requires the reviewed commit. Add a line \`${REVIEWED_SHA_TRAILER_KEY}: <sha>\` to the ` +
+  "approval comment, where <sha> is the full 40-character lowercase hexadecimal commit id you reviewed " +
+  `(for example \`${REVIEWED_SHA_TRAILER_KEY}: 0123456789abcdef0123456789abcdef01234567\`), on a line of its own. ` +
+  "Include it in the same request as the approval; prior comments are not considered.";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
 const STRUCTURED_DECISION_GUIDANCE =
   'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead of patching status directly.';
@@ -494,6 +512,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
         type: stage.type,
         approvalsNeeded: 1 as const,
         participants: dedupedParticipants,
+        ...(stage.requireReviewedSha ? { requireReviewedSha: true } : {}),
       };
     })
     .filter((stage): stage is NonNullable<typeof stage> => stage !== null);
@@ -597,12 +616,27 @@ function nextPendingStageAfter(
   return policy.stages.find((stage, index) => index > completedIndex && !completed.has(stage.id)) ?? null;
 }
 
-function selectStageParticipant(
+export function stageParticipantKey(principal: Pick<IssueExecutionStagePrincipal, "type" | "agentId" | "userId">): string {
+  return principal.type === "agent" ? `agent:${principal.agentId ?? ""}` : `user:${principal.userId ?? ""}`;
+}
+
+export type StageParticipantSelectionOptions = {
+  preferred?: IssueExecutionStagePrincipal | null;
+  exclude?: IssueExecutionStagePrincipal | null;
+  loads?: ReadonlyMap<string, number> | null;
+  ineligible?: ReadonlySet<string> | null;
+};
+
+/**
+ * Picks who works a stage next. `preferred` wins when it is a participant (so a
+ * review returns to the same reviewer after changes are requested). Otherwise
+ * ineligible participants are skipped while an eligible one remains, and the
+ * lowest load wins, with ties going to the order in `stage.participants`.
+ * Without loads or ineligibility data this is the first non-excluded participant.
+ */
+export function selectStageParticipant(
   stage: IssueExecutionStage,
-  opts?: {
-    preferred?: IssueExecutionStagePrincipal | null;
-    exclude?: IssueExecutionStagePrincipal | null;
-  },
+  opts?: StageParticipantSelectionOptions,
 ): IssueExecutionStagePrincipal | null {
   const participants = stage.participants.filter((participant) => !principalsEqual(participant, opts?.exclude ?? null));
   if (participants.length === 0) return null;
@@ -610,8 +644,28 @@ function selectStageParticipant(
     const preferred = participants.find((participant) => principalsEqual(participant, opts.preferred ?? null));
     if (preferred) return preferred;
   }
-  const first = participants[0];
-  return first ? { type: first.type, agentId: first.agentId ?? null, userId: first.userId ?? null } : null;
+  const ineligible = opts?.ineligible;
+  const eligible = ineligible && ineligible.size > 0
+    ? participants.filter((participant) => !ineligible.has(stageParticipantKey(participant)))
+    : participants;
+  const candidates = eligible.length > 0 ? eligible : participants;
+  const loads = opts?.loads;
+  let chosen = candidates[0];
+  if (loads && loads.size > 0) {
+    let chosenLoad = loads.get(stageParticipantKey(chosen)) ?? 0;
+    for (const candidate of candidates.slice(1)) {
+      const load = loads.get(stageParticipantKey(candidate)) ?? 0;
+      if (load < chosenLoad) {
+        chosen = candidate;
+        chosenLoad = load;
+      }
+    }
+  }
+  return chosen ? { type: chosen.type, agentId: chosen.agentId ?? null, userId: chosen.userId ?? null } : null;
+}
+
+function participantLoadOptions(input: TransitionInput): Pick<StageParticipantSelectionOptions, "loads" | "ineligible"> {
+  return { loads: input.participantLoads ?? null, ineligible: input.ineligibleParticipants ?? null };
 }
 
 function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecutionStagePrincipal | null): boolean {
@@ -809,6 +863,9 @@ function stagePreserved(
   if (!nextStage) return false;
   if (nextStage.type !== previousStage.type) return false;
   if ((nextStage.approvalsNeeded ?? 1) < (previousStage.approvalsNeeded ?? 1)) return false;
+  // Dropping the Reviewed-SHA requirement weakens the stage just like
+  // lowering approvalsNeeded does.
+  if (previousStage.requireReviewedSha === true && nextStage.requireReviewedSha !== true) return false;
   const prevKeys = participantKeys(previousStage);
   const nextKeys = participantKeys(nextStage);
   if (prevKeys.size !== nextKeys.size) return false;
@@ -1050,6 +1107,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     const currentParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
+        ...participantLoadOptions(input),
         exclude: existingState?.returnAssignee ?? null,
       });
     if (!currentParticipant) {
@@ -1097,6 +1155,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
     if (!escalatedHold && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
+        ...participantLoadOptions(input),
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
         exclude: existingState?.returnAssignee ?? null,
       });
@@ -1127,6 +1186,19 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
     if (principalsEqual(currentParticipant, actor)) {
       if (requestedDecision === "approve" || requestedStatus === "done") {
+        // A flagged review stage reports the missing Reviewed-SHA line first,
+        // so an omitted comment gets the specific error and the line format.
+        if (
+          activeStage.type === "review" &&
+          activeStage.requireReviewedSha === true &&
+          parseReviewedSha(input.commentBody) === null
+        ) {
+          throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
+            code: "reviewed_sha_required",
+            stageId: activeStage.id,
+            stageType: activeStage.type,
+          });
+        }
         if (!input.commentBody?.trim()) {
           throw unprocessable(
             `Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT} ${STRUCTURED_DECISION_GUIDANCE}`,
@@ -1169,6 +1241,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         }
 
         const participant = selectStageParticipant(nextStage, {
+          ...participantLoadOptions(input),
           preferred: explicitAssignee,
           exclude: existingState?.returnAssignee ?? null,
         });
@@ -1364,6 +1437,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
+    ...participantLoadOptions(input),
     preferred:
       existingState?.status === CHANGES_REQUESTED_STATUS
         ? explicitAssignee ?? existingState.currentParticipant ?? null
@@ -1389,6 +1463,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       return { patch };
     }
     participant = selectStageParticipant(pendingStage, {
+      ...participantLoadOptions(input),
       preferred:
         existingState?.status === CHANGES_REQUESTED_STATUS
           ? explicitAssignee ?? existingState.currentParticipant ?? null

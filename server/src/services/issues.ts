@@ -96,6 +96,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "./stage-participant-loads.js";
 import {
   activityLog,
   chatActions,
@@ -10824,6 +10825,7 @@ export function issueService(db: Db) {
                 : participant.userId === initialAssignee!.userId),
             );
           const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as unknown as Db, companyId, normalizedExecutionPolicy)),
             issue: {
               status: "todo",
               assigneeAgentId: assigneeIsOnlyStageParticipant ? null : (values.assigneeAgentId ?? null),
@@ -11287,6 +11289,12 @@ export function issueService(db: Db) {
         /** Server-owned transfer being applied; never accepted from HTTP input. */
         caseHandoffId?: string;
         actorRunStopId?: string | null;
+        /**
+         * Server-owned: the actor run is handing this issue to an execution
+         * stage participant and keeps running. Its later writes to the issue
+         * are refused. Never accepted from HTTP input.
+         */
+        actorRunHandsOffIssue?: boolean;
         actorUserId?: string | null;
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
@@ -11379,6 +11387,7 @@ export function issueService(db: Db) {
         actorRunId,
         caseHandoffId,
         actorRunStopId,
+        actorRunHandsOffIssue,
         actorUserId,
         companyGuard,
         workspaceSelectionActor,
@@ -11684,6 +11693,7 @@ export function issueService(db: Db) {
         if (expectedStatusVersion !== undefined) {
           const policy = normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null);
           const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as Db, receiptExisting.companyId, policy)),
             issue: receiptExisting,
             policy,
             previousPolicy: policy,
@@ -12006,6 +12016,15 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (actorRunHandsOffIssue && actorAgentId && actorRunId && updated.assigneeAgentId !== actorAgentId) {
+          // Fence the outgoing run in the same commit that moves ownership,
+          // so no later write from it can land on the participant's issue.
+          await tx.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ issueHandoffIssueId: updated.id })}::jsonb`,
+            updatedAt: new Date(),
+          }).where(and(eq(heartbeatRuns.companyId, updated.companyId), eq(heartbeatRuns.id, actorRunId),
+            eq(heartbeatRuns.agentId, actorAgentId)));
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });

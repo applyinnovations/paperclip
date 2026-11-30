@@ -1,6 +1,7 @@
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
+import { logWakeError } from "../services/deferred-execution-wait.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -72,6 +73,7 @@ import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "../services/stage-participant-loads.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import {
   activityLog,
@@ -124,6 +126,7 @@ import {
   resolveIssueRecoveryActionSchema,
   retryWorkspaceExportSchema,
   recoverWorkspaceSchema,
+  attestExecutionDecisionReviewedShaSchema,
   taskRetrySchema,
   resumeWorkspaceFinalizationSchema,
   confirmNativeControllerStoppedSchema,
@@ -377,7 +380,10 @@ import {
   assertAgentExecutionPolicyStagesSatisfied,
   loadHydratedLegacyCycleDecisionIds,
 } from "../services/issue-execution-policy-guards.js";
-import { recordIssueExecutionDecision } from "../services/issue-execution-decisions.js";
+import {
+  attestIssueExecutionDecisionReviewedSha,
+  recordIssueExecutionDecision,
+} from "../services/issue-execution-decisions.js";
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
@@ -1456,6 +1462,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_terminal_blocker_stranded",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -2717,9 +2724,8 @@ async function queueResolvedInteractionContinuationWakeup(input: {
       },
     })
     .catch((err) =>
-      logger.warn(
+      logWakeError(logger, err,
         {
-          err,
           issueId: input.issue.id,
           interactionId: input.interaction.id,
           agentId: input.issue.assigneeAgentId,
@@ -5855,8 +5861,10 @@ export function issueRoutes(
       return false;
     }
     if (req.actor.source === "agent_jwt" && req.actor.runId &&
-        issue.assigneeAgentId === null && issue.assigneeUserId) {
-      const run = await heartbeat.getRun(req.actor.runId);
+        issue.assigneeAgentId !== actorAgentId &&
+        (issue.assigneeAgentId !== null || issue.assigneeUserId)) {
+      // Handoff fences live in the server-owned execution evidence.
+      const run = await heartbeat.getRun(req.actor.runId, { includeExecutionEvidence: true });
       if (run?.agentId === actorAgentId) assertLegacyRunTaskOwnership(run, issue);
     }
     // Task-watchdog runs receive a scoped *grant* to mutate issues inside the
@@ -10701,6 +10709,7 @@ export function issueRoutes(
               lockedIssue.executionState,
             );
             const transition = applyIssueExecutionPolicyTransition({
+              ...(await loadStageParticipantLoads(tx as unknown as Db, lockedIssue.companyId, executionPolicy)),
               issue: lockedIssue,
               policy: executionPolicy,
               previousPolicy: executionPolicy,
@@ -10903,9 +10912,8 @@ export function issueRoutes(
             },
           });
         } catch (err) {
-          logger.warn(
+          logWakeError(logger, err,
             {
-              err,
               issueId: result.issue.id,
               agentId: result.issue.assigneeAgentId,
             },
@@ -11571,6 +11579,45 @@ export function issueRoutes(
       });
 
       res.status(result.created ? 201 : 200).json(doc);
+    },
+  );
+
+  // Fill a missing Reviewed-SHA on an approved stage decision. Only the
+  // decision's own actor may attest; there is no board or admin override,
+  // because the attestation speaks for what that reviewer reviewed.
+  router.post(
+    "/issues/:id/execution-decisions/:decisionId/reviewed-sha",
+    validate(attestExecutionDecisionReviewedShaSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      // Current issue access policy applies before the original-actor check:
+      // a reviewer whose access was revoked must not attest, nor read the
+      // decision back. The assignee run lock is deliberately not applied, as
+      // the reviewer is normally not the issue's assignee.
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
+      if (!(await assertIssueWriteInfluenceAllowed(req, res, issue))) return;
+      const decisionId = String(req.params.decisionId ?? "");
+      if (!isUuidLike(decisionId)) {
+        res.status(404).json({ error: "Execution decision not found on this issue" });
+        return;
+      }
+      const decision = await attestIssueExecutionDecisionReviewedSha(db, {
+        companyId: issue.companyId,
+        issueId: issue.id,
+        issueIdentifier: issue.identifier ?? null,
+        decisionId,
+        reviewedSha: req.body.reviewedSha,
+        comment: req.body.comment,
+        actor: getActorInfo(req),
+      });
+      res.json(decision);
     },
   );
 
@@ -14843,6 +14890,7 @@ export function issueRoutes(
         return;
       }
       let interruptedRunId: string | null = null;
+      let ownRunStageHandoff = false;
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(existing);
       const isAgentWorkUpdate =
@@ -15026,6 +15074,7 @@ export function issueRoutes(
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
+        ...(await loadStageParticipantLoads(db, existing.companyId, nextExecutionPolicy)),
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -15326,7 +15375,8 @@ export function issueRoutes(
       }
 
       // Only this request may finish a mutation that intentionally stops its
-      // own run (for example handing work to a signoff reviewer).
+      // own run (for example an agent key reassigning its own task). An
+      // execution-stage handoff from the caller's own run does not stop it.
       const issueMutationStopId = randomUUID();
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
         await stopRunnerGoalForOwnershipChange({
@@ -15335,18 +15385,36 @@ export function issueRoutes(
           agentId: existing.assigneeAgentId,
         });
         const runToStopForReassignment = await resolveActiveIssueRun(existing);
-        const isHumanSelfHandoff =
+        // The run making this request is the current assignee's own run on
+        // this issue, so stopping it would cancel the caller mid-request.
+        const isCallerOwnIssueRun =
           req.actor.type === "agent" &&
           req.actor.source === "agent_jwt" &&
-          nextAssigneeAgentId === null &&
-          typeof nextAssigneeUserId === "string" &&
           req.actor.agentId === existing.assigneeAgentId &&
-          runToStopForReassignment?.runtimeMode === "legacy" &&
+          !!runToStopForReassignment &&
           runToStopForReassignment.id === req.actor.runId &&
           runToStopForReassignment.agentId === req.actor.agentId &&
           runToStopForReassignment.companyId === existing.companyId &&
           runToStopForReassignment.contextSnapshot?.issueId === existing.id;
-        if (runToStopForReassignment && !isHumanSelfHandoff) {
+        const isHumanSelfHandoff =
+          isCallerOwnIssueRun &&
+          nextAssigneeAgentId === null &&
+          typeof nextAssigneeUserId === "string" &&
+          runToStopForReassignment?.runtimeMode === "legacy";
+        // The execution policy moved ownership to a stage participant (for
+        // example done -> in_review for the reviewer). The handing-off run
+        // finishes its turn instead of being cancelled. The update marks the
+        // run as handed off in the same commit, and assertLegacyRunTaskOwnership
+        // then refuses its further writes to this issue; a native run's tool
+        // binding also requires current assignment. The participant's wake
+        // defers behind this run and is promoted when the run releases the
+        // issue.
+        const isOwnStageHandoff =
+          isCallerOwnIssueRun &&
+          transition.workflowControlledAssignment === true &&
+          nextAssigneeAgentId !== req.actor.agentId;
+        if (runToStopForReassignment && isOwnStageHandoff) ownRunStageHandoff = true;
+        if (runToStopForReassignment && !isHumanSelfHandoff && !isOwnStageHandoff) {
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
             cancelled = await heartbeat.cancelRun(
@@ -15489,6 +15557,7 @@ export function issueRoutes(
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
+        actorRunHandsOffIssue: ownRunStageHandoff,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
       };
       const shouldCollectCompletionPublication =
@@ -16966,8 +17035,8 @@ export function issueRoutes(
               });
             })
             .catch((err) =>
-              logger.warn(
-                { err, issueId: issue.id, agentId },
+              logWakeError(logger, err,
+                { issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
               ),
             );
@@ -17182,8 +17251,8 @@ export function issueRoutes(
             contextSnapshot: { issueId: issue.id, source: "issue.checkout" },
           })
           .catch((err) =>
-            logger.warn(
-              { err, issueId: issue.id },
+            logWakeError(logger, err,
+              { issueId: issue.id },
               "failed to wake assignee on issue checkout",
             ),
           );
@@ -18108,9 +18177,8 @@ export function issueRoutes(
             },
           })
           .catch((err) =>
-            logger.warn(
+            logWakeError(logger, err,
               {
-                err,
                 issueId: issue.id,
                 interactionId: interaction.id,
                 agentId: interaction.addresseeAgentId,
@@ -19861,6 +19929,7 @@ export function issueRoutes(
       let fastResponseEnqueued = false;
       if (shouldAutoApproveReviewComment) {
         const transition = applyIssueExecutionPolicyTransition({
+          ...(await loadStageParticipantLoads(db, currentIssue.companyId, currentExecutionPolicy)),
           issue: currentIssue,
           policy: currentExecutionPolicy,
           requestedStatus: "done",
@@ -20563,8 +20632,8 @@ export function issueRoutes(
               });
             })
             .catch((err) =>
-              logger.warn(
-                { err, issueId: currentIssue.id, agentId },
+              logWakeError(logger, err,
+                { issueId: currentIssue.id, agentId },
                 "failed to wake agent on issue comment",
               ),
             );
