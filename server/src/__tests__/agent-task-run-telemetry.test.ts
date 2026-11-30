@@ -9,10 +9,14 @@ import {
 
 const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 const mockTrackAgentTaskRun = vi.hoisted(() => vi.fn());
+const telemetryEnabled = vi.hoisted(() => ({ value: true }));
+const mockLogger = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }));
 
 vi.mock("../telemetry.js", () => ({
-  getTelemetryClient: () => mockTelemetryClient,
+  getTelemetryClient: () => (telemetryEnabled.value ? mockTelemetryClient : null),
 }));
+
+vi.mock("../middleware/logger.js", () => ({ logger: mockLogger }));
 
 vi.mock("@paperclipai/shared/telemetry", async () => {
   const actual = await vi.importActual<typeof import("@paperclipai/shared/telemetry")>(
@@ -42,6 +46,7 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
 
   afterEach(async () => {
     vi.clearAllMocks();
+    telemetryEnabled.value = true;
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -337,5 +342,47 @@ describeEmbeddedPostgres("emitAgentTaskRun", () => {
     const dims = mockTrackAgentTaskRun.mock.calls[0][1];
     expect(dims).not.toHaveProperty("adapterType");
     expect(dims).not.toHaveProperty("agentRole");
+  });
+
+  function runFinishedLines() {
+    return [...mockLogger.info.mock.calls, ...mockLogger.warn.mock.calls]
+      .filter(call => call[1] === "heartbeat run finished");
+  }
+
+  it("logs one heartbeat run finished line with ids, error code, and duration but no error text", async () => {
+    await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed",
+      errorCode: "git_export_failed", error: "secret prompt text from the model",
+      startedAt: new Date("2026-01-01T00:00:00.000Z"), finishedAt: new Date("2026-01-01T00:00:07.250Z"),
+      contextSnapshot: { issueId, prompt: "secret prompt text" } }).returning();
+
+    await emitAgentTaskRun(db, run);
+
+    expect(mockLogger.warn).toHaveBeenCalledExactlyOnceWith({
+      status: "failed",
+      errorCode: "git_export_failed",
+      companyId,
+      agentId,
+      issueId,
+      runId: run.id,
+      durationMs: 7250,
+    }, "heartbeat run finished");
+    expect(JSON.stringify(runFinishedLines())).not.toContain("secret");
+  });
+
+  it("logs the line from a scoped run read and when product telemetry is disabled", async () => {
+    await seedCompanyAndAgent();
+    telemetryEnabled.value = false;
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded",
+      contextSnapshot: null }).returning();
+
+    await emitAgentTaskRunById(db, { companyId, runId: run.id });
+
+    expect(mockTrackAgentTaskRun).not.toHaveBeenCalled();
+    expect(mockLogger.info).toHaveBeenCalledExactlyOnceWith({
+      status: "succeeded", errorCode: null, companyId, agentId, issueId: null, runId: run.id, durationMs: null,
+    }, "heartbeat run finished");
+    expect(runFinishedLines()).toHaveLength(1);
   });
 });
