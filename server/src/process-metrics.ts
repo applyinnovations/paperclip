@@ -22,8 +22,11 @@
  */
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
+import type { Db } from "@paperclipai/db";
 import { Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
+import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
+import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
@@ -35,6 +38,11 @@ export interface ProcessMetricsSources {
   sandboxTransfers?: () => SandboxTransferLimiterSnapshot;
   /** Reads a process's resident set size in bytes, or null when it is gone. */
   readProcessRssBytes?: (pid: number) => Promise<number | null>;
+  /** Optional database for cached issue/run lifecycle phase metrics. */
+  db?: Db | null;
+  deliveryLifecycle?: DeliveryLifecycleMetricsOptions;
+  /** Optional bridge exposing plugin-written Prometheus gauges and counters. */
+  pluginMetrics?: PluginMetricsBridge | null;
 }
 
 export interface ProcessMetricsServerConfig {
@@ -111,6 +119,10 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     gauge("paperclip_sandbox_transfers_limit", "Maximum native sandbox file transfers that run at once.", (s) => s.concurrency);
   }
 
+  if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
+    registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);
+  }
+
   return registry;
 }
 
@@ -122,6 +134,7 @@ export async function startProcessMetricsServer(input: {
     sandboxTransfers: () => getSandboxTransferLimiter().snapshot(),
     ...input.sources,
   });
+  const pluginMetrics = input.sources?.pluginMetrics ?? null;
   const server = createServer((req, res) => {
     const path = (req.url ?? "").split("?")[0];
     if (req.method !== "GET" || path !== "/metrics") {
@@ -130,7 +143,9 @@ export async function startProcessMetricsServer(input: {
     }
     registry.metrics().then(
       (body) => {
-        res.writeHead(200, { "Content-Type": registry.contentType }).end(body);
+        const extra = pluginMetrics ? pluginMetrics.renderPrometheus() : "";
+        const combined = extra ? (body.endsWith("\n") ? `${body}${extra}` : `${body}\n${extra}`) : body;
+        res.writeHead(200, { "Content-Type": registry.contentType }).end(combined);
       },
       (error: unknown) => {
         res.writeHead(500, { "Content-Type": "text/plain" }).end(
