@@ -5,6 +5,7 @@ import http2 from "node:http2";
 import net from "node:net";
 import { duplexPair, type Duplex } from "node:stream";
 import { execFile, spawn } from "node:child_process";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -235,7 +236,23 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
+  // CI runs inside a Nix shell with no /bin/bash, so take bash from PATH.
+  function resolveBashPath(): string {
+    for (const dir of [...(process.env.PATH ?? "").split(path.delimiter), "/bin", "/usr/bin"]) {
+      if (!dir) continue;
+      const candidate = path.join(dir, "bash");
+      try {
+        accessSync(candidate, fsConstants.X_OK);
+        return candidate;
+      } catch {
+        // keep looking
+      }
+    }
+    return "bash";
+  }
+
   function createLocalSandboxRunner() {
+    const bashPath = resolveBashPath();
     let counter = 0;
     return {
       execute: async (input: {
@@ -249,7 +266,7 @@ describe("sandbox adapter execution targets", () => {
         onSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void>;
       }) => {
         counter += 1;
-        const command = input.command === "bash" ? "/bin/bash" : input.command;
+        const command = input.command === "bash" ? bashPath : input.command;
         return runChildProcess(`sandbox-run-${counter}`, command, input.args ?? [], {
           cwd: input.cwd ?? process.cwd(),
           env: input.env ?? {},
