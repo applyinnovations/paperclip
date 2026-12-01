@@ -457,9 +457,13 @@ describe("codex execute", () => {
   });
 
   it.each([
-    { name: "inherits host ADC when the launch env leaves it unset", env: {}, expected: "/var/run/pod/adc.json" },
-    { name: "keeps a configured blank over host ADC", env: { GOOGLE_APPLICATION_CREDENTIALS: "" }, expected: "" },
-  ])("Codex tool shells $name (APP-724)", async ({ env, expected }) => {
+    { name: "inherits host ADC when the launch env leaves it unset", env: {}, expected: "/var/run/pod/adc.json", sandbox: false },
+    { name: "keeps a configured blank over host ADC", env: { GOOGLE_APPLICATION_CREDENTIALS: "" }, expected: "", sandbox: false },
+    // APP-1418: production Codex runs on a remote sandbox target whose pod env
+    // carries the workload-identity ADC path; the host env is not passed there.
+    { name: "inherit the sandbox target's ADC when the launch env leaves it unset", env: {}, expected: "/var/run/pod/adc.json", sandbox: true },
+    { name: "keep a configured blank over the sandbox target's ADC", env: { GOOGLE_APPLICATION_CREDENTIALS: "" }, expected: "", sandbox: true },
+  ])("Codex tool shells $name (APP-724)", async ({ env, expected, sandbox }) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-adc-"));
     const workspace = path.join(root, "workspace");
     const commandPath = path.join(root, "codex");
@@ -490,6 +494,12 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, c
           promptTemplate: "Follow the paperclip heartbeat.",
         },
         context: {},
+        ...(sandbox ? {
+          executionTarget: {
+            kind: "remote" as const, transport: "sandbox" as const, providerKey: "e2b", environmentId: "env-1",
+            leaseId: "lease-1", remoteCwd: workspace, timeoutMs: 30_000, runner: createLocalSandboxRunner(),
+          },
+        } : {}),
         authToken: "run-jwt-token",
         onLog: async () => {},
       });
