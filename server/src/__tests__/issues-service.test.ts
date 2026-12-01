@@ -49,7 +49,7 @@ import {
   readIssueCommentRunLogText,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
-import { lockCompanyBlockingGraph } from "../services/issue-blocking-cycles.js";
+import { lockCompanyBlockingGraph, lockCompanyBlockingGraphForRepair } from "../services/issue-blocking-cycles.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -4613,13 +4613,13 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
     expect(activity.filter((row) => row.action === "issue.blocker_cycle_repaired")).toHaveLength(0);
 
-    // Ordinary blocker writes take the same lock, so they cannot interleave with a repair either.
+    // Ordinary blocker writes wait for a running repair, so they cannot interleave with it either.
     let releaseHolder!: () => void;
     let holderLocked!: () => void;
     const holderReleased = new Promise<void>((resolve) => { releaseHolder = resolve; });
     const holderHoldsLock = new Promise<void>((resolve) => { holderLocked = resolve; });
     const holder = db.transaction(async (tx) => {
-      await lockCompanyBlockingGraph(tx, companyId);
+      await lockCompanyBlockingGraphForRepair(tx, companyId);
       holderLocked();
       await holderReleased;
     });
@@ -4632,6 +4632,81 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     await holder;
     await update;
     expect(await db.select().from(issueRelations).where(eq(issueRelations.companyId, companyId))).toEqual([]);
+  });
+
+  describe("concurrent blocker writers", () => {
+    const seedWriters = async () => {
+      const companyId = randomUUID();
+      await seedIssueCompany(db, companyId);
+      const issueA = randomUUID();
+      const issueB = randomUUID();
+      const issueC = randomUUID();
+      await db.insert(issues).values([
+        { id: issueA, companyId, title: "Issue A", status: "todo", priority: "medium" },
+        { id: issueB, companyId, title: "Issue B", status: "blocked", priority: "medium" },
+        { id: issueC, companyId, title: "Issue C", status: "todo", priority: "medium" },
+      ]);
+      // B starts blocked by C; one writer clears B's blockers.
+      await db.insert(issueRelations).values({ companyId, issueId: issueC, relatedIssueId: issueB, type: "blocks" });
+      return { companyId, issueA, issueB, issueC };
+    };
+    const waitingLocks = async (locktypes: string[]) => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_locks
+        where not granted and locktype in ${sql.raw(`(${locktypes.map((type) => `'${type}'`).join(", ")})`)}`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    };
+    const blocksEdges = (companyId: string) => db
+      .select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks")));
+
+    // T2 holds B's row (as update.runUpdate does) before reaching the graph lock.
+    // T1 updates A to be blocked by B: it holds A and the graph lock and waits on B.
+    // T2 then clears B's blockers, which needs the graph lock. With an exclusive
+    // writer lock this is a 40P01 deadlock between two valid acyclic updates.
+    const startInterleaving = async (ids: Awaited<ReturnType<typeof seedWriters>>) => {
+      let releaseT2!: () => void;
+      let t2HoldsB!: () => void;
+      const t2Release = new Promise<void>((resolve) => { releaseT2 = resolve; });
+      const t2Locked = new Promise<void>((resolve) => { t2HoldsB = resolve; });
+      const t2 = db.transaction(async (tx) => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, ids.issueB)).for("update");
+        t2HoldsB();
+        await t2Release;
+        return svc.update(ids.issueB, { blockedByIssueIds: [] }, tx);
+      });
+      await t2Locked;
+      const t1 = svc.update(ids.issueA, { blockedByIssueIds: [ids.issueB] });
+      // T1 is now waiting on B's row while holding A and the graph lock.
+      await vi.waitFor(async () => expect(await waitingLocks(["transactionid", "tuple"])).toBeGreaterThan(0));
+      return { t1, t2, releaseT2 };
+    };
+
+    it("does not deadlock when a writer holding a source row waits for the graph lock", async () => {
+      const ids = await seedWriters();
+      const { t1, t2, releaseT2 } = await startInterleaving(ids);
+      releaseT2();
+
+      await expect(t2).resolves.toBeTruthy();
+      await expect(t1).resolves.toBeTruthy();
+      expect(await blocksEdges(ids.companyId)).toEqual([{ issueId: ids.issueB, relatedIssueId: ids.issueA }]);
+    });
+
+    it("does not deadlock when a cycle repair is queued between the two writers", async () => {
+      const ids = await seedWriters();
+      const { t1, t2, releaseT2 } = await startInterleaving(ids);
+      // The repair queues for the exclusive graph lock behind T1's shared hold;
+      // T2's shared request then queues behind the repair. PostgreSQL resolves
+      // this soft wait cycle by granting T2 ahead of the repair, without aborting.
+      const repair = svc.repairBlockingCycles({ companyId: ids.companyId, reason: "test" });
+      await vi.waitFor(async () => expect(await waitingLocks(["advisory"])).toBe(1));
+      releaseT2();
+
+      await expect(t2).resolves.toBeTruthy();
+      await expect(t1).resolves.toBeTruthy();
+      expect((await repair).removed).toEqual([]);
+      expect(await blocksEdges(ids.companyId)).toEqual([{ issueId: ids.issueB, relatedIssueId: ids.issueA }]);
+    }, 20_000);
   });
 
   it("only returns dependents once every blocker is done", async () => {

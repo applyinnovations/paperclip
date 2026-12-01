@@ -7673,7 +7673,9 @@ export function issueService(db: Db) {
     }
 
     // Removing edges can break a cycle and adding them can close one, so every
-    // blocker write is serialized with cycle repair on the company graph.
+    // blocker write excludes cycle repair on the company graph. The lock is
+    // shared between writers: callers already hold issue row locks here, and
+    // an exclusive writer lock would deadlock two valid concurrent updates.
     await lockCompanyBlockingGraph(dbOrTx, companyId);
 
     if (deduped.length > 0) {

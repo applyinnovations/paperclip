@@ -12,16 +12,39 @@ export { findCycleCreatingBlockers, planBlockingCycleRepair, type BlockingEdge }
 
 type DbReader = Pick<Db, "select">;
 
+function blockingGraphLockKey(companyId: string) {
+  return sql`hashtextextended(${`issue-blocking-graph:${companyId}`}, 0)`;
+}
+
 /**
- * Serializes every change to a company's `blocks` graph. Cycle checks and
- * cycle repair reason about the whole graph, so a writer that adds or removes
- * edges and a repair that deletes edges must not interleave: a repair planned
- * against a stale graph could delete an edge that a concurrent update just
- * made legitimate. Must be called inside a transaction; the lock is released
- * on commit or rollback.
+ * Taken by every writer that adds or removes `blocks` edges. Cycle repair
+ * reasons about the whole graph, so a writer and a repair must not interleave:
+ * a repair planned against a stale graph could delete an edge that a
+ * concurrent update just made legitimate.
+ *
+ * Writers take the lock in SHARED mode, so they never wait on each other here
+ * and keep the lock behaviour they had before repair existed. Writers already
+ * hold issue row locks when they reach this point (the updated issue, a parent
+ * being blocked on a child, caller-supplied transactions), so an exclusive
+ * writer lock would let one writer hold the graph while waiting on a row held
+ * by another writer that is waiting on the graph: a deadlock between two valid
+ * updates. Only repair takes the lock exclusively, and repair waits on no
+ * issue row locks. Must be called inside a transaction; released on commit or
+ * rollback.
  */
 export async function lockCompanyBlockingGraph(tx: Pick<Db, "execute">, companyId: string) {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-blocking-graph:${companyId}`}, 0))`);
+  await tx.execute(sql`select pg_advisory_xact_lock_shared(${blockingGraphLockKey(companyId)})`);
+}
+
+/**
+ * Exclusive counterpart of lockCompanyBlockingGraph, used only by cycle
+ * repair. While held, no blocker writer can add or remove edges, so the repair
+ * plan is computed against the graph it deletes from. The holder must not wait
+ * on issue row locks: a writer holding issue rows may be queued for the shared
+ * lock behind it.
+ */
+export async function lockCompanyBlockingGraphForRepair(tx: Pick<Db, "execute">, companyId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(${blockingGraphLockKey(companyId)})`);
 }
 
 export async function loadCompanyBlockingEdges(
@@ -48,8 +71,8 @@ export type BlockingCycleRepairResult = {
  * its own (every member waits on another member), so deleting the newest edge
  * of each cycle is the only way the members can make progress again. Every
  * removal is recorded in the activity log and wakes dependency recovery for
- * the issue it unblocked. Runs under the company blocking-graph lock shared
- * with every blocker write (see lockCompanyBlockingGraph).
+ * the issue it unblocked. Runs under the exclusive company blocking-graph lock
+ * (see lockCompanyBlockingGraphForRepair).
  */
 export async function repairBlockingCycles(
   db: Db,
@@ -58,7 +81,7 @@ export async function repairBlockingCycles(
   return db.transaction(async (tx) => {
     // Plan against the graph as it is while no other blocker write can run,
     // so an edge removed concurrently is never mistaken for part of a cycle.
-    await lockCompanyBlockingGraph(tx, input.companyId);
+    await lockCompanyBlockingGraphForRepair(tx, input.companyId);
     const edges = await loadCompanyBlockingEdges(tx, input.companyId);
     const planned = planBlockingCycleRepair(edges, input.issueIds);
     if (planned.length === 0) return { removed: [] };
