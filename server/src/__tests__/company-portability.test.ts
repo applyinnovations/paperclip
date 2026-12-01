@@ -6427,8 +6427,11 @@ describe("company portability", () => {
     );
     expect(agentSvc.update).toHaveBeenCalledWith("agent-1", expect.objectContaining({
       adapterType: "codex_local",
+      // The existing agent's instruction binding is kept until the bundle
+      // materializes (APP-1688).
       adapterConfig: {
         normalized: "updated",
+        instructionsFilePath: "/tmp/ignored.md",
       },
       runtimeConfig: {
         debug: {
@@ -6444,6 +6447,49 @@ describe("company portability", () => {
       ([, patch]) => patch.runtimeConfig !== undefined,
     )?.[1].runtimeConfig as Record<string, unknown> | undefined;
     expect(runtimeUpdate?.debug).not.toHaveProperty("providerTrace");
+  });
+
+  it("keeps an existing agent's instruction bundle binding when a replace import cannot materialize the bundle", async () => {
+    const portability = companyPortabilityService({} as any);
+    const exported = await exportCompanyAndAgents(portability);
+    const bundleConfig = {
+      instructionsBundleMode: "managed",
+      instructionsRootPath: "/paperclip/companies/company-1/agents/agent-1/instructions",
+      instructionsEntryFile: "AGENTS.md",
+      instructionsFilePath: "/paperclip/companies/company-1/agents/agent-1/instructions/AGENTS.md",
+    };
+    const sourceAgents = (await agentSvc.list()) as Array<Record<string, unknown>>;
+    agentSvc.list.mockResolvedValue(sourceAgents.map((agent) => agent.id === "agent-1"
+      ? { ...agent, adapterConfig: { ...((agent.adapterConfig ?? {}) as Record<string, unknown>), ...bundleConfig } }
+      : agent));
+    agentSvc.update.mockImplementation(async (id: string, patch: Record<string, unknown>) => ({
+      id,
+      companyId: "company-1",
+      name: "ClaudeCoder",
+      status: "idle",
+      adapterType: patch.adapterType ?? "claude_local",
+      adapterConfig: patch.adapterConfig,
+    }));
+    agentInstructionsSvc.materializeManagedBundle.mockRejectedValueOnce(
+      new Error("Existing entry content must be saved through the canonical revision API before replacing a bundle"),
+    );
+
+    const result = await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      agents: ["claudecoder"],
+      collisionStrategy: "replace",
+    }, "user-1");
+
+    expect(result.warnings.join("\n")).toContain("Failed to materialize instructions bundle for claudecoder");
+    const configUpdates = agentSvc.update.mock.calls
+      .filter(([id, patch]) => id === "agent-1" && patch.adapterConfig !== undefined)
+      .map(([, patch]) => patch.adapterConfig as Record<string, unknown>);
+    expect(configUpdates.length).toBeGreaterThan(0);
+    for (const adapterConfig of configUpdates) {
+      expect(adapterConfig).toMatchObject(bundleConfig);
+    }
   });
 
   it("nameOverrides applied after collision detection do not re-validate uniqueness", async () => {

@@ -845,6 +845,31 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const INSTRUCTIONS_BUNDLE_CONFIG_KEYS = [
+  "instructionsBundleMode",
+  "instructionsRootPath",
+  "instructionsEntryFile",
+  "instructionsFilePath",
+  "agentsMdPath",
+] as const;
+
+/** An imported adapterConfig, keeping the existing agent's instruction bundle
+ * keys that the import does not set itself. A replace import rewrites the
+ * whole adapterConfig, and the bundle keys are only written back when the
+ * bundle materializes. */
+function withExistingInstructionsBundleConfig(
+  next: Record<string, unknown>,
+  existing: unknown,
+): Record<string, unknown> {
+  if (!isPlainRecord(existing)) return next;
+  if (INSTRUCTIONS_BUNDLE_CONFIG_KEYS.some((key) => next[key] !== undefined)) return next;
+  const merged = { ...next };
+  for (const key of INSTRUCTIONS_BUNDLE_CONFIG_KEYS) {
+    if (existing[key] !== undefined) merged[key] = existing[key];
+  }
+  return merged;
+}
+
 function asString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -5977,8 +6002,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
             if (pauseAutomations) await agentsLifecycle.pauseAgent(planAgent.existingAgentId, "import");
+            // Keep the agent's instruction bundle binding until the bundle
+            // below is materialized. If that is refused (a changed entry
+            // must go through the canonical revision API), the agent keeps
+            // its existing instructions instead of running with none.
             let updated = await agents.update(planAgent.existingAgentId, {
               ...patch,
+              adapterConfig: withExistingInstructionsBundleConfig(
+                patch.adapterConfig,
+                existingImportAgent?.adapterConfig,
+              ),
             });
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
