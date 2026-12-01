@@ -1,4 +1,4 @@
-import type { AdapterExecutionContext } from "../types.js";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "../types.js";
 import type { CommandManagedRuntimeRunner } from "../command-managed-runtime.js";
 
 /** Stop owns the sandbox before abandoning an outstanding startup RPC. The
@@ -90,4 +90,57 @@ export function cancellableSandboxStartup(ctx: AdapterExecutionContext) {
       signal.throwIfAborted();
     },
   };
+}
+
+/** Direct remote CLI invocations have no host child process to kill and no
+ * turn-level cancellation protocol. Register for Stop before setup and keep the
+ * startup boundary armed for the whole invocation, so Stop releases the sandbox
+ * lease with `cancelActiveWork` instead of waiting for the remote command to exit.
+ * ACP adapters must not use this: their turn cancellation preserves the session. */
+export async function executeWithSandboxCancellation(
+  ctx: AdapterExecutionContext,
+  execute: (ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>,
+  options: { cancelledMessage: string },
+): Promise<AdapterExecutionResult> {
+  const target = ctx.executionTarget;
+  if (!ctx.signal || !ctx.stopRemoteStartup || target?.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
+    return execute(ctx);
+  }
+  await ctx.onCancellationReady?.();
+  const cancelled = (result?: AdapterExecutionResult): AdapterExecutionResult => ({
+    exitCode: null,
+    signal: null,
+    timedOut: false,
+    ...result,
+    errorCode: "cancelled",
+    errorMessage: options.cancelledMessage,
+    resultJson: {
+      ...result?.resultJson,
+      executionCancellation: { state: "acknowledged", acknowledgedAt: new Date().toISOString() },
+    },
+  });
+  if (ctx.signal.aborted) {
+    // The host may already have acquired a lease before adapter registration.
+    await ctx.stopRemoteStartup();
+    return { ...cancelled(), executionRecovery: { kind: "bootstrap", providerWorkStarted: false } };
+  }
+  const cancellation = cancellableSandboxStartup(ctx);
+  let result: AdapterExecutionResult | undefined;
+  let failure: unknown;
+  let failed = false;
+  try {
+    result = await execute(cancellation.context);
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
+  try {
+    await cancellation.finish();
+  } catch (error) {
+    failure = error;
+    failed = true;
+  }
+  if (cancellation.stopAcknowledged()) return cancelled(result);
+  if (failed) throw failure;
+  return result!;
 }
