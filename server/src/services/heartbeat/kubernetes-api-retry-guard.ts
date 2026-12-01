@@ -18,6 +18,12 @@ export interface KubernetesApiRetryGuardDependencies {
     status: string | null | undefined;
     failureReason?: string | null;
   }) => Promise<void>;
+  /**
+   * Re-confirm the termination of the predecessor's sandbox leases that were
+   * released without a provider receipt (the provider accepted the release
+   * but could not yet confirm the sandbox gone). Records any receipt returned.
+   */
+  confirmReleasedRunLeaseTermination: (input: { runId: string; companyId: string }) => Promise<number>;
 }
 
 async function runHasLeases(db: Db, run: Pick<Run, "id" | "companyId">) {
@@ -33,10 +39,14 @@ async function runHasLeases(db: Db, run: Pick<Run, "id" | "companyId">) {
  * process running in the pod: the exec stream was cut, not the process. Before
  * a retry of such a run starts any provider work, every predecessor in its
  * chain that failed this way must have a provider termination receipt (its
- * sandbox stopped or destroyed). The predecessor's release ran while the API
- * was down and may have failed, so retry it once here. If the API is still
- * unreachable the receipt stays missing, and this retry fails with the same
- * code before dispatch, spending the next bounded attempt.
+ * sandbox stopped or destroyed). A release that failed while the API was down
+ * leaves the lease for the cleanup sweep, and dispatch already waits for that
+ * cleanup. A release the provider accepted without confirming the sandbox gone
+ * settles the lease with no receipt, and nothing retries it; dispatch would
+ * not wait. So retry the release here, then re-confirm a settled lease
+ * through the provider teardown. If the API is still unreachable the receipt
+ * stays missing, and this retry fails with the same code before dispatch,
+ * spending the next bounded attempt.
  */
 export async function assertKubernetesApiRetryPredecessorsStopped(
   db: Db,
@@ -61,6 +71,9 @@ export async function assertKubernetesApiRetryPredecessorsStopped(
         status: predecessor.status,
         failureReason: predecessor.error,
       });
+      if (!(await remoteExecutionHasStopped(db, run.companyId, predecessor.id))) {
+        await dependencies.confirmReleasedRunLeaseTermination({ runId: predecessor.id, companyId: predecessor.companyId });
+      }
       if (!(await remoteExecutionHasStopped(db, run.companyId, predecessor.id))) {
         throw new KubernetesApiUnavailableError({
           message: `Kubernetes API server unavailable: the sandbox of the interrupted run ${predecessor.id} ` +

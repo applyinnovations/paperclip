@@ -46,7 +46,10 @@ describe.skipIf(!support.supported && !external)("Kubernetes API retry guard", (
   }
 
   function deps(onRelease: (runId: string) => Promise<void> = async () => undefined) {
-    return { releaseEnvironmentLeasesForRun: vi.fn<KubernetesApiRetryGuardDependencies["releaseEnvironmentLeasesForRun"]>(async ({ runId }) => onRelease(runId)) };
+    return {
+      releaseEnvironmentLeasesForRun: vi.fn<KubernetesApiRetryGuardDependencies["releaseEnvironmentLeasesForRun"]>(async ({ runId }) => onRelease(runId)),
+      confirmReleasedRunLeaseTermination: vi.fn<KubernetesApiRetryGuardDependencies["confirmReleasedRunLeaseTermination"]>(async () => 0),
+    };
   }
 
   it("blocks the retry while the interrupted run's sandbox cannot be confirmed stopped", async () => {

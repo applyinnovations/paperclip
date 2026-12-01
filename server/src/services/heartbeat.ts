@@ -2797,7 +2797,10 @@ export function heartbeatService(
       // A retry after a lost Kubernetes API connection must not start while the
       // interrupted attempt's agent may still run in its sandbox.
       if (run.runtimeMode !== "native") {
-        await assertKubernetesApiRetryPredecessorsStopped(db, run, { releaseEnvironmentLeasesForRun });
+        await assertKubernetesApiRetryPredecessorsStopped(db, run, {
+          releaseEnvironmentLeasesForRun,
+          confirmReleasedRunLeaseTermination: (input) => environmentRuntime.confirmReleasedRunLeaseTermination(input),
+        });
       }
       const {
         resolvedWorkspace,
