@@ -9,6 +9,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  externalObjects,
   getEmbeddedPostgresTestSupport,
   issueComments,
   issueExecutionDecisions,
@@ -273,6 +274,86 @@ describePostgres("unified execution-stage approvals", () => {
     // Clean up for subsequent tests.
     await db.delete(issues).where(eq(issues.id, human.issueId));
     await db.delete(issues).where(eq(issues.id, agentOnly.issueId));
+  });
+
+  it("attaches live GitHub mergeability / CI state from cached snapshots to the PR payload", async () => {
+    const seeded = await seedPendingBoardIssue({
+      identifier: "AP-150",
+      title: "Live PR state",
+      withPrWorkProduct: true,
+    });
+    const listLive = async () => {
+      const res = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
+      expect(res.status).toBe(200);
+      const item = (res.body as Array<Record<string, any>>).find((entry) => entry.id === seeded.approvalId);
+      return item!.payload.pullRequests[0].live;
+    };
+
+    // No snapshot yet: live is null so the UI treats CI as unknown (Blocked / Stale).
+    expect(await listLive()).toBeNull();
+
+    const [snapshot] = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/platform#pull/42",
+      statusKey: "open",
+      statusLabel: "Open",
+      statusCategory: "open",
+      liveness: "fresh",
+      lastResolvedAt: new Date("2026-11-30T04:00:00.000Z"),
+      data: { provider: "github", state: "open", mergeable: false, mergeableState: "dirty", additions: 12, deletions: 4, changedFiles: 3 },
+    }).returning();
+    expect(await listLive()).toEqual({
+      state: "open",
+      mergeable: false,
+      mergeableState: "dirty",
+      checks: null,
+      headSha: null,
+      headChecksStale: false,
+      additions: 12,
+      deletions: 4,
+      changedFiles: 3,
+      lastResolvedAt: "2026-11-30T04:00:00.000Z",
+    });
+
+    const checks = {
+      headSha: "abc123",
+      state: "passing",
+      passed: 2,
+      failed: 0,
+      pending: 0,
+      failedNames: [],
+      pendingNames: [],
+      requiredContexts: ["ci / test", "ci / lint"],
+      requiredApprovingReviewCount: 0,
+      approvalGate: "failure",
+      approvalGateRequired: true,
+    };
+    await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", headSha: "abc123", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({
+      headSha: "abc123", headChecksStale: false, mergeable: true, mergeableState: "blocked", checks,
+    });
+
+    // Head advanced (push) but the cached checks/mergeability are still head
+    // abc123's: none of it may vouch for the new head.
+    await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", headSha: "def456", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({
+      headSha: "def456", headChecksStale: true, mergeable: null, mergeableState: null, checks: null,
+    });
+
+    // Checks without a provable head are not trusted either.
+    await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({ headChecksStale: true, checks: null, mergeableState: null });
+
+    await db.delete(externalObjects).where(eq(externalObjects.id, snapshot!.id));
+    await db.delete(issues).where(eq(issues.id, seeded.issueId));
   });
 
   it("approving from /api/approvals/:id/approve updates executionState, records decision + activity, and clears the queue", async () => {

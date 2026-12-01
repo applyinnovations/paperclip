@@ -1,6 +1,6 @@
-# Issue UI decision card and Inbox approvals surfacing for pending human execution-policy stages (`ExecutionStageDecisionCard`)
+# Issue page banner linking to the Board approval card, and Inbox approvals surfacing for pending human execution-policy stages (`ExecutionStageApprovalBanner`)
 
-- Branch: `fix/execution-stage-approval-ui`
+- Branch: `fix/execution-stage-approval-ui`, `APP-1355-…` ([#179](https://github.com/applyinnovations/paperclip/pull/179))
 - Upstream status: Not yet offered; generic, upstream candidate
 
-Issues waiting on a human user in an `executionPolicy` `approval` or `review` stage require a single `PATCH /api/issues/:id` carrying both `status` and a non-empty `comment`, but the Issue Detail UI had no Approve / Request changes controls (setting Status to `done` failed with HTTP 422, and commenting alone did not advance the stage). Adds `ExecutionStageDecisionCard` above the thread composer (in both chat and classic views) when the current user is the pending stage participant, and includes issues awaiting human execution-stage approval/review in the Inbox `"approvals"` category filter. No schema change
+Issues waiting on a human user in an `executionPolicy` `approval` or `review` stage need a decision recorded with a non-empty comment, but the Issue Detail UI had no way to make one (setting Status to `done` failed with HTTP 422). The issue page now shows a compact `ExecutionStageApprovalBanner` linking to `/approvals/issue-stage:<issueId>:<stageId>`, so Board decisions happen only on the Approvals card (the earlier inline `ExecutionStageDecisionCard` is removed, APP-1355). Issues awaiting human execution-stage approval/review are included in the Inbox `"approvals"` category filter. No schema change

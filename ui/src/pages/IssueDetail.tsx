@@ -243,9 +243,9 @@ import {
   hasVisibleMonitorSurface,
 } from "../components/IssueMonitorBanner";
 import {
-  ExecutionStageDecisionCard,
-  canActOnPendingExecutionStage,
-} from "../components/ExecutionStageDecisionCard";
+  ExecutionStageApprovalBanner,
+  getPendingExecutionStageApprovalId,
+} from "../components/ExecutionStageApprovalBanner";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
 import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
 import {
@@ -8637,21 +8637,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onRefreshLatestComments={refetchLatestComments}
                   composerRef={commentComposerRef}
                   composerAccessory={(() => {
-                    const showDecisionCard = canActOnPendingExecutionStage(issue, currentUserId);
+                    const showDecisionCard = getPendingExecutionStageApprovalId(issue) !== null;
                     const showMonitorStrip = hasVisibleMonitorSurface(issue);
                     if (!showDecisionCard && !showMonitorStrip) return null;
                     const decisionCard = showDecisionCard ? (
-                      <ExecutionStageDecisionCard
-                        issue={issue}
-                        currentUserId={currentUserId}
-                        agentMap={agentMap}
-                        userLabelMap={userLabelMap}
-                        onResolved={() => {
-                          invalidateIssueDetail();
-                          invalidateIssueCollections();
-                          void refetchLatestComments();
-                        }}
-                      />
+                      <ExecutionStageApprovalBanner issue={issue} currentUserId={currentUserId} />
                     ) : null;
                     const monitorStrip = showMonitorStrip ? (
                       <IssueMonitorComposerStrip

@@ -608,7 +608,21 @@ export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: 
  * to its privacy descendants, never from a child to its ancestors or siblings.
  * UNION bounds traversal even if historical data contains a cycle. */
 function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
-  const principal = issuePrivacyPrincipal(actor);
+  return issuePrivacyConditionFor(issuePrivacyPrincipal(actor));
+}
+
+/**
+ * True when no privacy rule restricts the issue: it and its privacy ancestors
+ * are open and outside private projects. Text that anyone who reads another
+ * issue may see (a system comment, say) may name only such an issue. A shared
+ * privacy root is not enough: a grant or assignment on one private descendant
+ * does not open its siblings or the root.
+ */
+export function issueOpenToCompanySqlCondition(): SQL<boolean> {
+  return issuePrivacyConditionFor(null);
+}
+
+function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrincipal>): SQL<boolean> {
   const implicit = principal?.type === "agent"
     ? sql`n.assignee_agent_id = ${principal.id}`
     : principal?.type === "user"
