@@ -3,6 +3,7 @@ import { and, asc, desc, eq, inArray, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  externalObjects,
   issueExecutionDecisions,
   issueWorkProducts,
   issues,
@@ -16,6 +17,10 @@ import {
   type IssueExecutionStageApprovalActor,
   type IssueExecutionStageApprovalPayload,
   type IssueExecutionStageApprovalPullRequest,
+  type IssueExecutionStageApprovalPullRequestLive,
+  type IssueExecutionStageApprovalPullRequestChecks,
+  type IssueExecutionStageApprovalCiVerdict,
+  type IssueExecutionStageApprovalGateState,
   type IssueExecutionStageApprovalReviewSummary,
   type IssueExecutionStageType,
   type IssueExecutionState,
@@ -69,6 +74,76 @@ function parseGitHubPrRef(url: string): { repository: string; number: number } |
   const num = Number(match[2]);
   if (!Number.isInteger(num) || num <= 0) return null;
   return { repository: match[1]!.toLowerCase(), number: num };
+}
+
+function githubPullExternalId(pr: Pick<IssueExecutionStageApprovalPullRequest, "repository" | "number">) {
+  return pr.repository && pr.number ? `${pr.repository.toLowerCase()}#pull/${pr.number}` : null;
+}
+
+function nullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+const CI_VERDICTS = new Set<IssueExecutionStageApprovalCiVerdict>(["passing", "failing", "pending", "none"]);
+const GATE_STATES = new Set<IssueExecutionStageApprovalGateState>(["success", "failure", "pending", "missing"]);
+
+/** Validate the cached current-head CI summary; anything malformed reads as unknown. */
+export function toPullRequestChecks(value: unknown): IssueExecutionStageApprovalPullRequestChecks | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (!CI_VERDICTS.has(raw.state as IssueExecutionStageApprovalCiVerdict)) return null;
+  return {
+    headSha: typeof raw.headSha === "string" ? raw.headSha : null,
+    state: raw.state as IssueExecutionStageApprovalCiVerdict,
+    passed: nullableNumber(raw.passed) ?? 0,
+    failed: nullableNumber(raw.failed) ?? 0,
+    pending: nullableNumber(raw.pending) ?? 0,
+    failedNames: stringList(raw.failedNames),
+    pendingNames: stringList(raw.pendingNames),
+    requiredContexts: Array.isArray(raw.requiredContexts) ? stringList(raw.requiredContexts) : null,
+    requiredApprovingReviewCount: nullableNumber(raw.requiredApprovingReviewCount),
+    approvalGate: GATE_STATES.has(raw.approvalGate as IssueExecutionStageApprovalGateState)
+      ? (raw.approvalGate as IssueExecutionStageApprovalGateState)
+      : null,
+    approvalGateRequired: raw.approvalGateRequired === true,
+  };
+}
+
+/**
+ * Project the cached GitHub snapshot (external_objects.data) into the approval
+ * payload. Mergeability comes from GitHub's `mergeable` / `mergeable_state`;
+ * CI comes from the separately captured current-head `checks` summary.
+ */
+export function toPullRequestLiveState(row: {
+  statusKey: string | null;
+  data: Record<string, unknown> | null;
+  lastResolvedAt: Date | null;
+}): IssueExecutionStageApprovalPullRequestLive {
+  const data = row.data ?? {};
+  const headSha = typeof data.headSha === "string" && data.headSha ? data.headSha : null;
+  const checks = toPullRequestChecks(data.checks);
+  // Checks, `mergeable` and `mergeable_state` are captured together for one
+  // head. If that head is not provably the current one (a push webhook can
+  // advance `headSha` before checks refresh), none of them may vouch for it.
+  const headChecksStale =
+    checks !== null &&
+    (!headSha || !checks.headSha || checks.headSha.toLowerCase() !== headSha.toLowerCase());
+  return {
+    state: row.statusKey ?? (typeof data.state === "string" ? data.state : null),
+    mergeable: !headChecksStale && typeof data.mergeable === "boolean" ? data.mergeable : null,
+    mergeableState: !headChecksStale && typeof data.mergeableState === "string" ? data.mergeableState : null,
+    checks: headChecksStale ? null : checks,
+    headSha,
+    headChecksStale,
+    additions: nullableNumber(data.additions),
+    deletions: nullableNumber(data.deletions),
+    changedFiles: nullableNumber(data.changedFiles),
+    lastResolvedAt: row.lastResolvedAt ? row.lastResolvedAt.toISOString() : null,
+  };
 }
 
 export function extractPullRequestsFromText(
@@ -139,6 +214,13 @@ function buildNextStepSummary(input: {
     return nextStage.type === "approval"
       ? "Advances to the next approval stage."
       : "Advances to the next review stage.";
+  }
+  const trackedPullRequests = input.pullRequests.filter((pr) => pr.status !== null);
+  if (
+    trackedPullRequests.length > 0 &&
+    trackedPullRequests.every((pr) => pr.status === "merged" || pr.status === "closed")
+  ) {
+    return "Closes leftover approval stage (PR already merged/closed).";
   }
   if (input.pullRequests.length > 0 || input.latestReview?.reviewedSha) {
     return "Completes Board approval and hands off to Release Manager to merge & roll out.";
@@ -292,6 +374,51 @@ export async function listPendingExecutionStageApprovals(
 
   const projectNameById = new Map(projectRows.map((row) => [row.id, row.name]));
 
+  // Live PR state (mergeability / CI) from cached GitHub snapshots. A PR without
+  // a snapshot keeps live=null and is treated as unknown CI by readiness.
+  const prExternalIds = new Set<string>();
+  for (const entry of pending) {
+    for (const wp of workProductsByIssueId.get(entry.row.id) ?? []) {
+      const parsed = wp.url ? parseGitHubPrRef(wp.url) : null;
+      const id = parsed ? githubPullExternalId(parsed) : null;
+      if (id) prExternalIds.add(id);
+    }
+    for (const pr of extractPullRequestsFromText([entry.row.description])) {
+      const id = githubPullExternalId(pr);
+      if (id) prExternalIds.add(id);
+    }
+    for (const decision of decisionsByIssueId.get(entry.row.id) ?? []) {
+      for (const pr of extractPullRequestsFromText([decision.body])) {
+        const id = githubPullExternalId(pr);
+        if (id) prExternalIds.add(id);
+      }
+    }
+  }
+  const liveRows =
+    prExternalIds.size > 0
+      ? await db
+          .select({
+            externalId: externalObjects.externalId,
+            statusKey: externalObjects.statusKey,
+            data: externalObjects.data,
+            lastResolvedAt: externalObjects.lastResolvedAt,
+          })
+          .from(externalObjects)
+          .where(
+            and(
+              eq(externalObjects.companyId, companyId),
+              eq(externalObjects.providerKey, "github"),
+              eq(externalObjects.objectType, "pull_request"),
+              inArray(externalObjects.externalId, [...prExternalIds]),
+            ),
+          )
+      : [];
+  const liveByExternalId = new Map<string, IssueExecutionStageApprovalPullRequestLive>();
+  for (const row of liveRows) {
+    const key = row.externalId.toLowerCase();
+    if (!liveByExternalId.has(key)) liveByExternalId.set(key, toPullRequestLiveState(row));
+  }
+
   const agentIds = new Set<string>();
   for (const entry of pending) {
     if (entry.state.returnAssignee?.type === "agent" && entry.state.returnAssignee.agentId) {
@@ -410,7 +537,11 @@ export async function listPendingExecutionStageApprovals(
       const key = normalizePrUrl(extracted.url);
       if (!prMap.has(key)) prMap.set(key, extracted);
     }
-    const pullRequests = [...prMap.values()];
+    const pullRequests = [...prMap.values()].map((pr) => {
+      const externalId = githubPullExternalId(pr);
+      const live = externalId ? liveByExternalId.get(externalId) : undefined;
+      return { ...pr, live: live ?? null };
+    });
 
     const returnAssignee: IssueExecutionStageApprovalActor | null = state.returnAssignee
       ? state.returnAssignee.type === "agent" && state.returnAssignee.agentId

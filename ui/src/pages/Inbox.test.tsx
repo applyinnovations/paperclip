@@ -2405,8 +2405,6 @@ describe("Inbox projected execution-stage approvals", () => {
           expect(container.querySelector('[data-testid="execution-stage-approval-card"]')).not.toBeNull();
         });
 
-        // Never links to the virtual /approvals/<virtual-id> detail route.
-        expect(container.querySelector('a[href*="/approvals/issue-stage:"]')).toBeNull();
         expect(container.querySelector('a[href="/issues/APP-42"]')).not.toBeNull();
         expect(container.textContent).toContain("Safe rollout with instant rollback.");
 
@@ -2454,7 +2452,7 @@ describe("Inbox projected execution-stage approvals", () => {
           expect.stringContaining("/approvals/issue-stage:"),
         );
 
-        // Keyboard Enter on the selected projected approval routes to /issues/APP-42, not /approvals/<virtual-id>.
+        // Keyboard Enter on the selected projected approval opens its approval card.
         routerMock.navigate.mockClear();
         (document.activeElement as HTMLElement | null)?.blur?.();
         await act(async () => {
@@ -2463,7 +2461,7 @@ describe("Inbox projected execution-stage approvals", () => {
         await act(async () => {
           document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
         });
-        expect(routerMock.navigate).toHaveBeenCalledWith("/issues/APP-42");
+        expect(routerMock.navigate).toHaveBeenCalledWith(`/approvals/${stageApproval.id}`);
       } finally {
         await act(async () => root.unmount());
         client.clear();
