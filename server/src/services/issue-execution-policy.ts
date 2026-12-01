@@ -1243,6 +1243,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
 
   if (activeStage) {
+    // While a stage is active the issue is held by a stage participant, so
+    // the current assignee and the actor are reviewers/approvers, never the
+    // executor. Every re-pend or stage advance in this block therefore keeps
+    // the stored returnAssignee as-is — including null, for issues created
+    // directly in review — instead of falling back to `currentAssignee` or
+    // `actor`, which would record a reviewer as the executor and hand the
+    // issue back to (and wake) them on final approval.
     const currentParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
@@ -1261,7 +1268,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy!,
         stage: activeStage,
         completedStageIds: existingState?.completedStageIds ?? [],
-        executor: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        executor: existingState?.returnAssignee ?? null,
         action: "Cannot re-open this review",
       });
     };
@@ -1328,7 +1335,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy,
         stage: activeStage,
         participant,
-        returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        returnAssignee: existingState?.returnAssignee ?? null,
         reviewRequest: effectiveReviewRequest,
       });
       return {
@@ -1381,6 +1388,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             if (requestedStatus === undefined) {
               patch.status = "done";
             }
+            if (!existingState.returnAssignee) {
+              // No executor to hand back to: don't leave the closed issue
+              // assigned to the final reviewer.
+              Object.assign(patch, patchForPrincipal(null));
+              return { patch, decision, workflowControlledAssignment: true };
+            }
             return { patch, decision };
           }
           // The executor only asked for review; delivery (merge, release,
@@ -1408,7 +1421,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           policy: input.policy,
           stage: nextStage,
           participant,
-          returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+          returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: input.reviewRequest ?? null,
         });
         return {
@@ -1449,9 +1462,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
           );
         }
-        if (!existingState?.returnAssignee) {
-          throw unprocessable("This execution stage has no return assignee");
+        if (!existingState) {
+          throw unprocessable("This execution stage has no execution state to request changes on");
         }
+        // returnAssignee may be null: issues created directly in review (for
+        // example, review issues opened by an integration for an unlinked PR)
+        // have no executor to bounce back to. The decision is still recorded
+        // and the issue goes back to unassigned `todo`, matching approval with
+        // no return assignee.
+        const returnAssignee = existingState.returnAssignee ?? null;
         const decision = {
           stageId: activeStage.id,
           stageType: activeStage.type,
@@ -1479,7 +1498,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
               policy: input.policy,
               stage: activeStage,
               participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: existingState.returnAssignee,
+              returnAssignee,
               reviewRequest: effectiveReviewRequest,
               changesRequestedCount: nextRounds,
             });
@@ -1490,8 +1509,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             };
           }
         }
-        patch.status = "in_progress";
-        Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
+        patch.status = returnAssignee ? "in_progress" : "todo";
+        Object.assign(patch, patchForPrincipal(returnAssignee));
         patch.executionState = buildChangesRequestedState(existingState, activeStage, nextRounds);
         return {
           patch,
@@ -1532,7 +1551,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           policy: input.policy,
           stage: activeStage,
           participant: explicitAssignee,
-          returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+          returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
         });
         return { patch };
@@ -1559,7 +1578,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy,
         stage: activeStage,
         participant: currentParticipant,
-        returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        returnAssignee: existingState?.returnAssignee ?? null,
         reviewRequest: effectiveReviewRequest,
       });
       return {
