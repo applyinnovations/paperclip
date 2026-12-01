@@ -18,6 +18,7 @@ import {
 
 import {
   assertSyncOperationsConfined,
+  buildEnableRepositoryGitHooksCommand,
   escapeTarExcludeLiteral,
   mirrorDirectory,
   POST_RUN_RESTORE_COMMAND_TIMEOUT_MS,
@@ -2053,6 +2054,82 @@ describe("sandbox managed runtime", () => {
     ).resolves.toBe("keep\n");
     await expect(readFile(path.join(remoteWorkspaceDir, "tracked.txt"), "utf8")).resolves.toBe("tracked\n");
     expect(prepared.workspaceRemoteDir).toBe(remoteWorkspaceDir);
+  });
+
+  describe("repository git hooks", () => {
+    async function gitWorkspaceWithFiles(prefix: string, files: Record<string, string>) {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), prefix));
+      cleanupDirs.push(rootDir);
+      const sourceRepoDir = path.join(rootDir, "source-repo");
+      const localWorkspaceDir = path.join(rootDir, "local-workspace");
+      const remoteWorkspaceDir = path.join(rootDir, "remote-workspace");
+      await mkdir(sourceRepoDir, { recursive: true });
+      await git(sourceRepoDir, ["init", "-q", "-b", "main"]);
+      await git(sourceRepoDir, ["config", "user.name", "Paperclip Test"]);
+      await git(sourceRepoDir, ["config", "user.email", "test@paperclip.dev"]);
+      for (const [relative, contents] of Object.entries(files)) {
+        await mkdir(path.dirname(path.join(sourceRepoDir, relative)), { recursive: true });
+        await writeFile(path.join(sourceRepoDir, relative), contents, { mode: 0o755 });
+      }
+      await git(sourceRepoDir, ["add", "-A"]);
+      await git(sourceRepoDir, ["commit", "-qm", "base"]);
+      await git(sourceRepoDir, ["worktree", "add", "-b", "work", localWorkspaceDir, "HEAD"]);
+      return { localWorkspaceDir, remoteWorkspaceDir };
+    }
+    const hooksPath = (dir: string) => git(dir, ["config", "--local", "--get", "core.hooksPath"]).catch(() => null);
+
+    it("enables a committed .githooks directory in the sandbox workspace as the last post-upload command", async () => {
+      const { localWorkspaceDir, remoteWorkspaceDir } = await gitWorkspaceWithFiles("paperclip-sandbox-githooks-", {
+        "tracked.txt": "tracked\n",
+        ".githooks/pre-commit": "#!/bin/sh\necho hooked > \"$(git rev-parse --show-toplevel)/.paperclip-runtime/hook-ran\"\n",
+      });
+      const directWrites: string[] = [];
+      const directRuns: string[] = [];
+      const client = recordingFilesystemClient(directWrites, directRuns);
+      const captured: SandboxSyncOperation[] = [];
+      attachNativeRecordingSyncIn(client, captured);
+
+      const prepared = await prepareSandboxManagedRuntime(sandboxRuntimeInput(sandboxSpec("sandbox-1", remoteWorkspaceDir), "test-adapter", client, localWorkspaceDir));
+
+      // Rides the workspace syncIn operation; no direct exec.
+      expect(directRuns).toEqual([]);
+      expect(captured[0].postUploadCommands!.at(-1)!.command).toBe(buildEnableRepositoryGitHooksCommand(remoteWorkspaceDir));
+      await expect(hooksPath(remoteWorkspaceDir)).resolves.toBe(".githooks");
+
+      // A commit in the sandbox runs the repository's hook.
+      await git(remoteWorkspaceDir, ["-c", "user.name=Agent", "-c", "user.email=agent@paperclip.dev", "commit", "-q", "--allow-empty", "-m", "agent"]);
+      await expect(readFile(path.join(remoteWorkspaceDir, ".paperclip-runtime", "hook-ran"), "utf8")).resolves.toBe("hooked\n");
+
+      // The setting stays in the sandbox: copy-back never writes it to the host.
+      await prepared.restoreWorkspace();
+      await expect(hooksPath(localWorkspaceDir)).resolves.toBeNull();
+    });
+
+    it("leaves a repository without .githooks unconfigured", async () => {
+      const { localWorkspaceDir, remoteWorkspaceDir } = await gitWorkspaceWithFiles("paperclip-sandbox-nohooks-", {
+        "tracked.txt": "tracked\n",
+      });
+      await prepareSandboxManagedRuntime(sandboxRuntimeInput(sandboxSpec("sandbox-1", remoteWorkspaceDir), "test-adapter", makeFilesystemClient(), localWorkspaceDir));
+      await expect(readFile(path.join(remoteWorkspaceDir, "tracked.txt"), "utf8")).resolves.toBe("tracked\n");
+      await expect(hooksPath(remoteWorkspaceDir)).resolves.toBeNull();
+    });
+
+    it("keeps an existing local core.hooksPath and never fails outside a repository", async () => {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-githooks-builder-"));
+      cleanupDirs.push(rootDir);
+      const repo = path.join(rootDir, "repo");
+      await mkdir(path.join(repo, ".githooks"), { recursive: true });
+      await git(repo, ["init", "-q"]);
+      await git(repo, ["config", "core.hooksPath", "custom-hooks"]);
+      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(repo)]);
+      await expect(hooksPath(repo)).resolves.toBe("custom-hooks");
+
+      const plain = path.join(rootDir, "plain");
+      await mkdir(path.join(plain, ".githooks"), { recursive: true });
+      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(plain)]);
+      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(path.join(rootDir, "missing"))]);
+      await expect(lstat(path.join(plain, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
+    });
   });
 
 

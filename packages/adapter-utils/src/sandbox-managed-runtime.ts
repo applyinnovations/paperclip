@@ -758,6 +758,27 @@ function buildRemoveDeletedPathsCommand(input: { remoteDir: string; manifestPath
   return `cd ${shellQuote(input.remoteDir)} && xargs -0 -r -n 64 sh -c ${shellQuote(remove)} sh < ${shellQuote(input.manifestPath)} && rm -f -- ${shellQuote(input.manifestPath)}`;
 }
 
+/** The directory a repository keeps its own committed Git hooks in. */
+export const REPOSITORY_GIT_HOOKS_DIR = ".githooks";
+
+// Named builder (C3): enable the repository's own committed hooks in the
+// sandbox workspace. When the workspace root carries a real `.githooks`
+// directory and nothing has set `core.hooksPath` locally, point it there, so the
+// checks a repository runs at commit time (formatters, secret guards) run for
+// agents too instead of surfacing first in CI. The git extract replaces `.git`
+// on every staging, so this runs after each one. The setting stays in the
+// sandbox: `.git` is excluded from the copy-back (GIT_ARCHIVE_EXCLUDES) and
+// history returns as a bundle, so host-side Git never reads it. Best effort:
+// the command always exits 0, so a workspace without Git or without hooks is
+// unaffected and staging never fails because of it.
+export function buildEnableRepositoryGitHooksCommand(remoteDir: string): string {
+  const hooks = shellQuote(REPOSITORY_GIT_HOOKS_DIR);
+  return `cd ${shellQuote(remoteDir)} && ` +
+    `if [ -d ${hooks} ] && [ ! -L ${hooks} ] && [ -e .git ] && ` +
+    `! git config --local --get core.hooksPath >/dev/null 2>&1; then ` +
+    `git config --local core.hooksPath ${hooks}; fi; true`;
+}
+
 async function bindWorkspaceSeedGitArchive(input: {
   sourcePath: string; targetPath: string; directory: string;
   git: GitWorkspaceSnapshot | null; repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>;
@@ -1762,13 +1783,17 @@ export async function prepareSandboxManagedRuntime(input: {
                 exclude: repositoryMetadataExcludes,
               }),
             });
-            // 3. Optional remove-deleted-paths command runs LAST, after both extracts.
+            // 3. Optional remove-deleted-paths command runs after both extracts.
             if ((isPathManifest(deletedPaths) ? deletedPaths.count : deletedPaths.length) > 0) {
               const deletedManifest = path.join(tempDir, "deleted.nul");
               const remoteDeletedManifest = path.posix.join(runtimeRootDir, "deleted.nul");
               await runStepSpan("workspace.deleted_manifest", () => writeWorkspacePaths(deletedPaths, deletedManifest));
               workspaceFiles.push({ sourcePath: deletedManifest, targetPath: remoteDeletedManifest, kind: "file", access: "rw", writablePath: runtimeRootDir });
               workspacePostUploadCommands.push({ command: buildRemoveDeletedPathsCommand({ remoteDir: workspaceRemoteDir, manifestPath: remoteDeletedManifest }) });
+            }
+            // 4. Enable the repository's own hooks once the tree is final.
+            if (gitSnapshot) {
+              workspacePostUploadCommands.push({ command: buildEnableRepositoryGitHooksCommand(workspaceRemoteDir) });
             }
             workspaceUploadBytes += (await fs.stat(workspaceTarPath)).size;
           });
