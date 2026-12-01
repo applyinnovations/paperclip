@@ -9,7 +9,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({ pending: [] as AttentionItem[], history: [] as DecisionHistoryItem[], url: "/decisions", mobile: false, partial: false, historyFail: false, feedFail: false, openPanel: vi.fn(), closePanel: vi.fn(), setPanelVisible: vi.fn(), navigate: vi.fn(), breadcrumbs: vi.fn() }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company" }), useOptionalCompany: () => ({ selectedCompanyId: "company", companies: [] }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: fixture.breadcrumbs }) }));
 vi.mock("@/context/PanelContext", () => ({ usePanel: () => ({ openPanel: fixture.openPanel, closePanel: fixture.closePanel, setPanelVisible: fixture.setPanelVisible }) }));
 vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: fixture.mobile }) }));
@@ -66,8 +66,10 @@ describe("Coordinator Needs You", () => {
     })) as AttentionItem[];
     const scroll = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, writable: true, value: scroll });
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush(); await flush();
     const card = container.querySelector("#coordinator-decision-target");
     expect(card).not.toBeNull();
@@ -84,8 +86,10 @@ describe("Coordinator Needs You", () => {
     fixture.mobile = true;
     fixture.pending = [];
     fixture.history = [{ id: "old-decision", sourceKind: "issue_thread_interaction", sourceId: "old", issueId: "task-1", issueIdentifier: "PAP-1", issueTitle: "Earlier launch", title: "Review", label: "Approved", outcome: "accepted", resolvedAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(), resolvedByUserId: "reviewer", resolvedByAgentId: null, agentId: null, agentName: null, projectId: null, projectName: null, href: "/PAP/issues/PAP-1#interaction-old", target: null }];
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     for (const label of ["Decision history", "Open decision history"]) {
       const trigger = [...container.querySelectorAll("button")].find(button => button.textContent?.trim() === label);
@@ -103,8 +107,10 @@ describe("Coordinator Needs You", () => {
     client.clear();
   });
   it("keeps a partial review actionable even when history is unavailable", async () => {
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     fixture.partial = true; fixture.historyFail = true;
     await click("Resolve 1"); await flush();
@@ -116,8 +122,10 @@ describe("Coordinator Needs You", () => {
     client.clear();
   });
   it.each([false, true])("does not restore a saved decision when history refresh fails (stale feed: %s)", async staleFeed => {
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     fixture.historyFail = true; fixture.feedFail = staleFeed;
     await click("Resolve 1"); await flush();
@@ -136,8 +144,10 @@ describe("Coordinator Needs You", () => {
     ].map((item) => ({ sourceKind: "issue_thread_interaction", issueId: item.sourceId, agentId: null, agentName: null,
       title: "Review", outcome: "accepted", label: "Approved", resolvedByUserId: "reviewer", resolvedByAgentId: null,
       href: `/PAP/issues/${item.issueIdentifier}`, target: null, ...item })) as DecisionHistoryItem[];
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     const visibleIds = () => [...container.querySelectorAll('[aria-label="Recent Decisions"] .coordinator-decision-receipt')]
       .map((item) => item.textContent?.match(/PAP-\d+/)?.[0]);
@@ -164,8 +174,10 @@ describe("Coordinator Needs You", () => {
       return { width: 500, height: this.querySelector("article") ? 320 : 80 } as DOMRect;
     });
     vi.spyOn(window, "getComputedStyle").mockReturnValue({ getPropertyValue: (name: string) => name.endsWith("ease") ? "ease-out" : name.includes("light") ? "1400ms" : name.includes("morph") ? "480ms" : "0ms" } as CSSStyleDeclaration);
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     expect(container.querySelector("[data-motion]")).toBeNull();
     vi.useFakeTimers();
@@ -189,8 +201,10 @@ describe("Coordinator Needs You", () => {
       relatedIssue: { id: "chat-issue", identifier: "PAP-10", title: "Chat with Chief of Staff", href: "/PAP/issues/PAP-10" },
       detail: { kind: "questions", questionCount: 1, firstQuestionText: "Which screen should we redesign?", images: [] },
       activityAt: new Date().toISOString() } as unknown as AttentionItem];
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     expect(container.querySelectorAll("article")).toHaveLength(1);
     expect(container.querySelector('[data-issue-id="chat-issue"]')?.textContent).toBe("Resolve chat-question");
@@ -204,8 +218,10 @@ describe("Coordinator Needs You", () => {
       subject: { id: "task-1", kind: "issue", title: "Launch copy", identifier: "PAP-1", href: "/PAP/issues/PAP-1", metadata: { reviewAttentionState: "stalled", reviewPolicy: "human_only" } },
       activityAt: new Date().toISOString() } as unknown as AttentionItem];
     fixture.history = [{ id: "issue_thread_interaction:approved-copy", sourceKind: "issue_thread_interaction", sourceId: "approved-copy", issueId: "task-1", issueIdentifier: "PAP-1", issueTitle: "Launch copy", title: "Copy review", label: "Approved", outcome: "accepted", resolvedAt: new Date().toISOString(), resolvedByUserId: "reviewer", resolvedByAgentId: null, agentId: null, agentName: null, projectId: null, projectName: null, href: "/PAP/issues/PAP-1#interaction-approved-copy", target: null }];
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     expect(container.textContent).toContain("Choose how this task continues");
     expect(container.textContent).not.toContain("Open to review");
@@ -218,8 +234,10 @@ describe("Coordinator Needs You", () => {
     expect(container.querySelectorAll(".coordinator-decision-receipt")).toHaveLength(1);
   });
   it("retains all three decisions as receipts, including an answered question, and opens history only on demand", async () => {
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
     await flush();
     expect(fixture.openPanel).not.toHaveBeenCalled();
     expect(container.querySelectorAll("article")).toHaveLength(3);
@@ -240,5 +258,79 @@ describe("Coordinator Needs You", () => {
     fixture.setPanelVisible.mockClear();
     await click("Decision history");
     expect(fixture.setPanelVisible).toHaveBeenCalledWith(true);
+  });
+  it("renders a pending human execution-stage Board approval inline instead of Open to review", async () => {
+    fixture.pending = [{
+      id: "review:task-board-1",
+      sourceKind: "review",
+      inlineResolvable: true,
+      whyNow: "Waiting on Board approval.",
+      subject: {
+        id: "task-board-1",
+        kind: "issue",
+        title: "Ship automated release handoff",
+        identifier: "PAP-99",
+        href: "/PAP/issues/PAP-99",
+        metadata: {
+          executionStageApprovalId: "issue-stage:task-board-1:stage-2",
+          executionStageApproval: {
+            id: "issue-stage:task-board-1:stage-2",
+            companyId: "co-1",
+            type: "issue_execution_stage",
+            requestedByAgentId: "agent-1",
+            requestedByUserId: null,
+            status: "pending",
+            payload: {
+              issueId: "task-board-1",
+              identifier: "PAP-99",
+              title: "Ship automated release handoff",
+              description: null,
+              priority: "high",
+              issueStatus: "in_review",
+              projectId: "proj-1",
+              projectName: "Delivery",
+              stageId: "stage-2",
+              stageType: "approval",
+              stageIndex: 1,
+              totalStages: 2,
+              participantUserId: "u-1",
+              canRequestChanges: true,
+              returnAssignee: { type: "agent", id: "agent-1", name: "Engineer" },
+              requestedBy: { type: "agent", id: "agent-1", name: "Engineer" },
+              latestReview: {
+                decisionId: "dec-1",
+                stageType: "review",
+                outcome: "approved",
+                actorAgentId: "rev-1",
+                actorAgentName: "Code Reviewer",
+                actorUserId: null,
+                body: "### Board Approval Brief\n- **What this changes:** Guaranteed Release Manager wakeup.",
+                reviewedSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                createdAt: new Date().toISOString(),
+              },
+              pullRequests: [{ title: "acme/app#10", url: "https://github.com/acme/app/pull/10", repository: "acme/app", number: 10, status: "open", reviewState: "approved" }],
+              nextStepSummary: "Completes Board approval and hands off to Release Manager to merge & roll out.",
+            },
+            decisionNote: null,
+            decidedByUserId: null,
+            decidedAt: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      },
+      activityAt: new Date().toISOString(),
+    } as unknown as AttentionItem];
+    const { ToastProvider } = await import("@/context/ToastContext");
+    const { ThemeProvider } = await import("@/context/ThemeContext");
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => root.render(<QueryClientProvider client={client}><ThemeProvider><ToastProvider><MemoryRouter initialEntries={[fixture.url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></ToastProvider></ThemeProvider></QueryClientProvider>));
+    await flush();
+    expect(container.textContent).not.toContain("Open to review");
+    expect(container.textContent).toContain("Board Approval Brief");
+    expect(container.textContent).toContain("Guaranteed Release Manager wakeup.");
+    expect(container.textContent).toContain("acme/app#10");
+    expect(container.querySelector('[data-testid="execution-stage-approval-approve"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="execution-stage-approval-request-changes"]')).not.toBeNull();
   });
 });

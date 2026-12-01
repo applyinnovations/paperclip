@@ -1,7 +1,7 @@
 import { describeError } from "../api/errors";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
 import { agentsApi } from "../api/agents";
@@ -15,8 +15,13 @@ import { PageSkeleton } from "../components/PageSkeleton";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
-import type { ApprovalComment } from "@paperclipai/shared";
+import {
+  isIssueExecutionStageApprovalPayload,
+  parseIssueExecutionStageApprovalId,
+  type ApprovalComment,
+} from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
+import { ExecutionStageApprovalCard, getApprovalDetailPath } from "../components/ExecutionStageApprovalCard";
 
 export function ApprovalDetail() {
   const { approvalId } = useParams<{ approvalId: string }>();
@@ -29,6 +34,10 @@ export function ApprovalDetail() {
   const [error, setError] = useState<string | null>(null);
   const [showRawPayload, setShowRawPayload] = useState(false);
 
+  const parsedStageApproval = approvalId
+    ? parseIssueExecutionStageApprovalId(approvalId)
+    : null;
+
   const { data: approval, isLoading } = useQuery({
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
@@ -39,13 +48,13 @@ export function ApprovalDetail() {
   const { data: comments } = useQuery({
     queryKey: queryKeys.approvals.comments(approvalId!),
     queryFn: () => approvalsApi.listComments(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !parsedStageApproval,
   });
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
     queryFn: () => approvalsApi.listIssues(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !parsedStageApproval,
   });
 
   const { data: agents } = useQuery({
@@ -144,6 +153,21 @@ export function ApprovalDetail() {
   });
 
   if (isLoading) return <PageSkeleton variant="detail" />;
+  if (parsedStageApproval) {
+    if (approval && isIssueExecutionStageApprovalPayload(approval.payload)) {
+      const issueHref = getApprovalDetailPath(approval);
+      return (
+        <div className="max-w-3xl">
+          <ExecutionStageApprovalCard
+            approval={approval}
+            agents={agents}
+            onResolved={() => navigate(issueHref, { replace: true })}
+          />
+        </div>
+      );
+    }
+    return <Navigate to={`/issues/${encodeURIComponent(parsedStageApproval.issueId)}`} replace />;
+  }
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
 
   const payload = approval.payload as Record<string, unknown>;
