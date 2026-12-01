@@ -67,6 +67,42 @@ export function toExecError(err: unknown): Error {
   return err instanceof Error ? err : new Error(describeExecError(err));
 }
 
+/**
+ * Result `errorCode` for an exec, readiness or pod lookup that could not reach
+ * the Kubernetes API server at the connection level. The host treats it as
+ * temporary infrastructure loss and retries the run from its saved session.
+ */
+export const KUBERNETES_API_UNAVAILABLE_ERROR_CODE = "kubernetes_api_unavailable";
+
+// Connection-level errnos only. A command that ran and exited non-zero, an exec
+// watchdog timeout, or an apiserver refusal (V1Status) never matches.
+const KUBERNETES_API_CONNECTION_ERRNOS = ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "EAI_AGAIN"] as const;
+const KUBERNETES_API_CONNECTION_ERRNO_PATTERN = new RegExp(`\\b(${KUBERNETES_API_CONNECTION_ERRNOS.join("|")})\\b`);
+
+/**
+ * The connection errno when a Kubernetes client call (exec WebSocket upgrade,
+ * readiness poll, pod lookup) failed because the API server was unreachable,
+ * else null. Call this only on a rejection from the Kubernetes client itself:
+ * the message fallback is safe there because the client error never carries
+ * output of the command run in the pod.
+ */
+export function kubernetesApiConnectionErrno(err: unknown): string | null {
+  const isErrno = (value: unknown): value is string =>
+    typeof value === "string" && (KUBERNETES_API_CONNECTION_ERRNOS as readonly string[]).includes(value);
+  // The errno sits on the error itself, on its `cause` (fetch wrappers), or on
+  // the `error` of a `ws` ErrorEvent (a failed exec WebSocket upgrade).
+  const pending: unknown[] = [err];
+  for (let depth = 0; pending.length > 0 && depth < 8; depth++) {
+    const current = pending.shift();
+    if (!current || typeof current !== "object") continue;
+    const record = current as Record<string, unknown>;
+    if (isErrno(record.code)) return record.code;
+    if (isErrno(record.errno)) return record.errno;
+    pending.push(record.cause, record.error);
+  }
+  return KUBERNETES_API_CONNECTION_ERRNO_PATTERN.exec(describeExecError(err))?.[1] ?? null;
+}
+
 // Minimal WebSocket-like shape covering what we touch. The full type comes from
 // @kubernetes/client-node's transitive ws/isomorphic-ws dep but importing it
 // directly couples this file to that internal choice. `send`, `pause` and
