@@ -97,9 +97,9 @@ export interface IdleAfterResultStopEvidence {
   signal: "SIGTERM" | "SIGKILL";
   forceKilled: boolean;
   rawExitCode: number | null;
-  // True once no process carrying the run marker is left (or, where survivors
-  // cannot be counted, every signal exec completed). False means a signal exec
-  // failed or marked processes survived SIGKILL.
+  // True only when every signal exec completed and a count found no process
+  // carrying the run marker. False means a signal exec failed, marked
+  // processes survived SIGKILL, or the survivors could not be counted.
   cleanupConfirmed: boolean;
   // Marked processes still alive after the final check; null when unknown.
   survivingProcesses: number | null;

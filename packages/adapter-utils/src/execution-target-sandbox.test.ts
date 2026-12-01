@@ -50,7 +50,11 @@ import {
   type StartupTraceContext,
   type StartupTracer,
 } from "./acpx-engine/startup-timing.js";
-import { createSandboxRunLogTailFactory, type SandboxRunLogTailFactory } from "./sandbox-run-log-stream.js";
+import {
+  createSandboxRunLogTailFactory,
+  type SandboxRunLogTailFactory,
+  type SandboxRunLogTailHandle,
+} from "./sandbox-run-log-stream.js";
 import { runChildProcess, type RunProcessResult } from "./server-utils.js";
 import { shellQuote } from "./ssh.js";
 import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
@@ -635,23 +639,35 @@ describe("sandbox adapter execution targets", () => {
       expect(combinedStream(events, "stderr")).toContain("stop reason: idle_after_result");
     }, 20_000);
 
+    // Wraps the real tail, replacing the signal and/or count execs.
+    function overrideTail(
+      overrides: (handle: SandboxRunLogTailHandle) => Partial<Pick<SandboxRunLogTailHandle, "signalProcess" | "countMarkedProcesses">>,
+    ) {
+      return (factory: ReturnType<typeof createSandboxRunLogTailFactory>) => ({
+        create() {
+          const handle = factory.create();
+          return Object.assign(Object.create(handle), {
+            wrapCommand: handle.wrapCommand.bind(handle),
+            start: handle.start.bind(handle),
+            finish: handle.finish.bind(handle),
+            abort: handle.abort.bind(handle),
+            signalProcess: handle.signalProcess!.bind(handle),
+            countMarkedProcesses: handle.countMarkedProcesses!.bind(handle),
+            isStreaming: handle.isStreaming!.bind(handle),
+            ...overrides(handle),
+          });
+        },
+      });
+    }
+
     it("reports an idle stop as failed when the SIGKILL exec fails and a child survives", async () => {
       const { result, events } = await runIdleScenario("kill-exec-fails", TERM_IGNORING_CHILD_SCRIPT, {
         idleAfterResultMs: 300,
-        wrapTail: (factory) => ({
-          create() {
-            const handle = factory.create();
-            const signalProcess = handle.signalProcess!.bind(handle);
-            return Object.assign(Object.create(handle), {
-              wrapCommand: handle.wrapCommand.bind(handle),
-              start: handle.start.bind(handle),
-              finish: handle.finish.bind(handle),
-              abort: handle.abort.bind(handle),
-              countMarkedProcesses: handle.countMarkedProcesses!.bind(handle),
-              isStreaming: handle.isStreaming!.bind(handle),
-              signalProcess: async (signal: "TERM" | "KILL") => (signal === "KILL" ? false : signalProcess(signal)),
-            });
-          },
+        wrapTail: overrideTail((handle) => {
+          const signalProcess = handle.signalProcess!.bind(handle);
+          return {
+            signalProcess: async (signal: "TERM" | "KILL") => (signal === "KILL" ? false : signalProcess(signal)),
+          };
         }),
       });
       const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
@@ -665,6 +681,44 @@ describe("sandbox adapter execution targets", () => {
       expect(result.idleAfterResult).toMatchObject({ cleanupConfirmed: false, survivingProcesses: 1 });
       expect(combinedStream(events, "stderr")).toContain("survived SIGKILL");
     }, 20_000);
+
+    // TERM and KILL both succeed, but the survivor count is unknown. A
+    // successful signal exec is no proof (it ignores per-process kill errors
+    // and, without /proc, reaches only the CLI), so this must not be reported
+    // as a confirmed, successful cleanup.
+    for (const [label, countMarkedProcesses] of [
+      ["returns null", async () => null],
+      ["throws", async () => { throw new Error("count exec lost"); }],
+    ] as const) {
+      it(`reports an idle stop as failed when the survivor count ${label} after successful TERM and KILL`, async () => {
+        const signals: string[] = [];
+        const { result, events } = await runIdleScenario(`count-${label.replace(/\s+/g, "-")}`, TERM_IGNORING_CHILD_SCRIPT, {
+          idleAfterResultMs: 300,
+          wrapTail: overrideTail((handle) => {
+            const signalProcess = handle.signalProcess!.bind(handle);
+            return {
+              signalProcess: async (signal: "TERM" | "KILL") => {
+                signals.push(signal);
+                return signalProcess(signal);
+              },
+              countMarkedProcesses,
+            };
+          }),
+        });
+        const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
+        if (bgPid > 0 && isAlive(bgPid)) process.kill(bgPid, "SIGKILL");
+
+        expect(signals).toEqual(["TERM", "KILL"]);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
+        expect(result.idleAfterResult).toMatchObject({
+          signal: "SIGKILL",
+          cleanupConfirmed: false,
+          survivingProcesses: null,
+        });
+        expect(combinedStream(events, "stderr")).toContain("could not be counted");
+      }, 20_000);
+    }
 
     it("keeps the run going while output continues after a result", async () => {
       // A background task that finishes inside the window wakes the agent,

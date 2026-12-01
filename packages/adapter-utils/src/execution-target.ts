@@ -939,9 +939,10 @@ function applyRunDispositionSeam(
 // started, `finish()` keeps checking for marked survivors until the grace
 // period ends, then sends SIGKILL and checks again. The caller awaits it before
 // it settles the run or restores the workspace. A stop whose cleanup cannot be
-// confirmed (a signal exec failed, or marked processes survive SIGKILL) is
-// reported as a failure, not a clean exit.
+// confirmed (a signal exec failed, marked processes survive SIGKILL, or the
+// survivors cannot be counted) is reported as a failure, not a clean exit.
 const IDLE_AFTER_RESULT_SURVIVOR_POLL_MS = 500;
+const IDLE_AFTER_RESULT_KILL_CONFIRM_MS = 3_000;
 export const IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE = "idle_after_result_cleanup_failed";
 
 function createIdleAfterResultMonitor(
@@ -1077,16 +1078,30 @@ function createIdleAfterResultMonitor(
       }
       if (survivors !== 0 || killSent) {
         await sendKill();
-        survivors = await countSurvivors();
+        // A SIGKILLed process can take a moment to leave /proc, and a single
+        // count exec can fail transiently, so re-count for a short window.
+        const confirmDeadline = Date.now() + IDLE_AFTER_RESULT_KILL_CONFIRM_MS;
+        for (;;) {
+          survivors = await countSurvivors();
+          if (survivors === 0) break;
+          const remainingMs = confirmDeadline - Date.now();
+          if (remainingMs <= 0) break;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(IDLE_AFTER_RESULT_SURVIVOR_POLL_MS, remainingMs)));
+        }
       }
       if (killTimer) clearTimeout(killTimer);
       killTimer = null;
-      cleanupConfirmed = !signalFailed && (survivors === 0 || (survivors === null && killSent !== null));
+      // Only a counted zero proves the cleanup. A successful signal exec does
+      // not: it ignores per-process kill errors and, without /proc, reaches
+      // only the CLI's pid. An unknown count is reported as a failure.
+      cleanupConfirmed = !signalFailed && survivors === 0;
       if (!cleanupConfirmed) {
         await note(
           survivors && survivors > 0
             ? `Idle-after-result stop: ${survivors} marked process(es) survived SIGKILL; the run is reported as failed.`
-            : "Idle-after-result stop: process cleanup could not be confirmed; the run is reported as failed.",
+            : survivors === null
+              ? "Idle-after-result stop: the surviving marked processes could not be counted, so process cleanup is unconfirmed; the run is reported as failed."
+              : "Idle-after-result stop: process cleanup could not be confirmed; the run is reported as failed.",
         );
       }
     },

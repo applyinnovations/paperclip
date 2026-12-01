@@ -156,4 +156,28 @@ describe("claude_local idle after result (APP-1422)", () => {
     expect(result.resultJson?.stopReason).not.toBe("idle_after_result");
     expect(result.resultJson).toMatchObject({ idleAfterResult: unconfirmed });
   });
+
+  it("fails an idle-stopped run whose survivor count is unknown, even after successful signals and a success result", async () => {
+    const unknown = {
+      ...IDLE_EVIDENCE,
+      signal: "SIGKILL",
+      forceKilled: true,
+      cleanupConfirmed: false,
+      survivingProcesses: null,
+    };
+    mockExecutionResult({
+      ...idleStoppedProcResult(),
+      exitCode: 1,
+      errorCode: "idle_after_result_cleanup_failed",
+      idleAfterResult: unknown,
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
+    expect(result.errorMessage).toMatch(/could not confirm/);
+    expect(result.resultJson?.stopReason).not.toBe("idle_after_result");
+    expect(result.resultJson).toMatchObject({ idleAfterResult: unknown });
+  });
 });
