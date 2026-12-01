@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   BRIDGE_DROPPED_METRIC_NAME,
+  GITHUB_APPROVAL_GATE_PRS_METRIC,
+  GITHUB_APPROVAL_GATE_PR_STATES,
   PluginMetricsBridge,
   sanitizeLabelKey,
   sanitizeMetricName,
@@ -150,5 +152,57 @@ describe("PluginMetricsBridge", () => {
     // An expired family name may subsequently be reused without stale type conflicts.
     expect(bridge.record("example.github", "ephemeral_gauge_0", 1, { _type: "counter" })).toBe(true);
     expect(bridge.getTrackedFamilyCount()).toBe(1);
+  });
+
+  it("keeps paperclip_github_approval_gate_prs bounded to company and allowlisted states", () => {
+    const bridge = new PluginMetricsBridge();
+    for (const [index, state] of GITHUB_APPROVAL_GATE_PR_STATES.entries()) {
+      expect(
+        bridge.record("example.github", GITHUB_APPROVAL_GATE_PRS_METRIC, index, {
+          company: "Acme Corp",
+          company_id: "c1",
+          state,
+          // High-cardinality tags must be stripped, never exported as labels.
+          pr: "123",
+          repository: "acme/web",
+          user: "u1",
+          _sink: "prometheus",
+        }),
+      ).toBe(true);
+    }
+
+    // Unknown or missing states and counter typing are rejected outright.
+    expect(bridge.record("example.github", GITHUB_APPROVAL_GATE_PRS_METRIC, 1, { company: "Acme Corp", state: "pr-123" })).toBe(false);
+    expect(bridge.record("example.github", GITHUB_APPROVAL_GATE_PRS_METRIC, 1, { company: "Acme Corp" })).toBe(false);
+    expect(
+      bridge.record("example.github", GITHUB_APPROVAL_GATE_PRS_METRIC, 1, { company: "Acme Corp", state: "ready_for_board", _type: "counter" }),
+    ).toBe(false);
+
+    const body = bridge.renderPrometheus();
+    assertValidPrometheusExposition(body);
+    expect(body).toContain(`# TYPE ${GITHUB_APPROVAL_GATE_PRS_METRIC} gauge`);
+    expect(body).toContain(
+      'paperclip_github_approval_gate_prs{company="Acme Corp",company_id="c1",plugin_id="example.github",state="ready_for_board"} 0',
+    );
+    expect(body).toContain(
+      'paperclip_github_approval_gate_prs{company="Acme Corp",company_id="c1",plugin_id="example.github",state="approved_awaiting_merge"} 5',
+    );
+    expect(body).not.toMatch(/repository=|pr=|user=|pr-123/);
+    const series = body.split("\n").filter((line) => line.startsWith(`${GITHUB_APPROVAL_GATE_PRS_METRIC}{`));
+    expect(series).toHaveLength(GITHUB_APPROVAL_GATE_PR_STATES.length);
+    expect(body).toContain(`${BRIDGE_DROPPED_METRIC_NAME}{plugin_id="example.github"} 3`);
+  });
+
+  it("rejects plugin attempts to emit server-owned approval families", () => {
+    const bridge = new PluginMetricsBridge();
+    for (const name of [
+      "paperclip_approvals_pending",
+      "paperclip_approvals_oldest_waiting_seconds",
+      "paperclip_approvals_decisions_total",
+      "paperclip_approvals_wait_duration_seconds_bucket",
+    ]) {
+      expect(bridge.record("example.github", name, 1, { company: "spoof" })).toBe(false);
+    }
+    expect(bridge.renderPrometheus()).not.toContain("paperclip_approvals_");
   });
 });
