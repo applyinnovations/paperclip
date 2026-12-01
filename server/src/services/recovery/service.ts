@@ -87,6 +87,7 @@ import {
   issueAttachments,
   issueComments,
   issueApprovals,
+  issueExecutionDecisions,
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
@@ -616,14 +617,30 @@ const OWNERSHIP_SUPERSEDED_RUN_ERROR_CODES = new Set(["issue_reassigned", "issue
  * either it never ran on the issue, or its latest run was cancelled because
  * ownership moved and was not itself a review-recovery dispatch (one automatic
  * dispatch per superseded run keeps this bounded; a dispatch that fails is
- * escalated by the regular review-recovery failure check).
+ * escalated by the regular review-recovery failure check), or its latest run
+ * finished before a decision closed an earlier cycle of the stage. The
+ * dispatched run starts after that decision, so it is never classified as an
+ * earlier-cycle run itself and the dispatch stays one per cycle.
  */
-export function reviewParticipantHasNoRunInCurrentCycle(latestRun: {
-  status: string;
-  errorCode?: string | null;
-  contextSnapshot?: unknown;
-} | null): boolean {
+export function reviewParticipantHasNoRunInCurrentCycle(
+  latestRun: {
+    status: string;
+    errorCode?: string | null;
+    contextSnapshot?: unknown;
+  } | null,
+  opts?: {
+    /**
+     * True when an execution decision was recorded on the issue at or after
+     * this run began. A decision closes the stage it was made for, so a stage
+     * that is pending again belongs to a later cycle (for example the executor
+     * resubmitted a new PR head after changes were requested) and the run,
+     * whatever its status, is not a run for it.
+     */
+    decisionRecordedSinceRun?: boolean;
+  },
+): boolean {
   if (!latestRun) return true;
+  if (opts?.decisionRecordedSinceRun && TERMINAL_HEARTBEAT_RUN_STATUSES.has(latestRun.status)) return true;
   if (latestRun.status !== "cancelled") return false;
   if (!OWNERSHIP_SUPERSEDED_RUN_ERROR_CODES.has(latestRun.errorCode ?? "")) return false;
   const context = latestRun.contextSnapshot && typeof latestRun.contextSnapshot === "object"
@@ -1833,6 +1850,29 @@ export function recoveryService(
           eq(issueRecoveryActions.status, "resolved"),
           eq(issueRecoveryActions.outcome, "handed_back"),
           gte(issueRecoveryActions.resolvedAt, runBeganAt),
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
+  // APP-1401: whether an execution decision was recorded on the issue at or
+  // after `run` began, i.e. the run belongs to an earlier cycle of the review.
+  async function executionDecisionRecordedSinceRun(
+    companyId: string,
+    issueId: string,
+    run: { startedAt?: Date | null; createdAt: Date } | null,
+  ): Promise<boolean> {
+    if (!run) return false;
+    const runBeganAt = run.startedAt ?? run.createdAt;
+    return db
+      .select({ id: issueExecutionDecisions.id })
+      .from(issueExecutionDecisions)
+      .where(
+        and(
+          eq(issueExecutionDecisions.companyId, companyId),
+          eq(issueExecutionDecisions.issueId, issueId),
+          gte(issueExecutionDecisions.createdAt, runBeganAt),
         ),
       )
       .limit(1)
@@ -4870,6 +4910,14 @@ export function recoveryService(
               participantAgentId,
             )
           : null;
+      const participantRunPrecedesCurrentCycle =
+        participantLatestRunForRecovery !== null &&
+        TERMINAL_HEARTBEAT_RUN_STATUSES.has(participantLatestRunForRecovery.status) &&
+        (await executionDecisionRecordedSinceRun(
+          issue.companyId,
+          issue.id,
+          participantLatestRunForRecovery,
+        ));
       const executionRecoverySource =
         issue.status === "in_review"
           ? participantLatestRunForRecovery
@@ -4904,7 +4952,9 @@ export function recoveryService(
         issue.status === "in_review" &&
         Boolean(participantAgentId) &&
         executionRecoverySource !== null &&
-        reviewParticipantHasNoRunInCurrentCycle(executionRecoverySource);
+        reviewParticipantHasNoRunInCurrentCycle(executionRecoverySource, {
+          decisionRecordedSinceRun: participantRunPrecedesCurrentCycle,
+        });
       if (
         executionRecoverySource &&
         executionRecoverySource.agentId === agentId &&
@@ -5272,10 +5322,15 @@ export function recoveryService(
         // to an earlier cycle and was cancelled when ownership moved). Such a
         // run is not a failure to retry, so `scheduleRecoveryRetry` declines it
         // and, before this backstop, the review sat with no live path forever
-        // while still reported as covered by its execution participant.
+        // while still reported as covered by its execution participant. The
+        // same holds when its latest run (even a successful one) finished
+        // before a decision closed an earlier cycle: retrying that run would
+        // replay the old cycle instead of reviewing the new head.
         if (
           agentInvokable &&
-          reviewParticipantHasNoRunInCurrentCycle(participantLatestRun)
+          reviewParticipantHasNoRunInCurrentCycle(participantLatestRun, {
+            decisionRecordedSinceRun: participantRunPrecedesCurrentCycle,
+          })
         ) {
           const dispatchAt =
             new Date(issue.updatedAt).getTime() + EXECUTION_REVIEW_DISPATCH_GRACE_MS;
