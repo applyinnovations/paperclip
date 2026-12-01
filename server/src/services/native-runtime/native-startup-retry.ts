@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
@@ -7,11 +7,11 @@ import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "
 import { parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 
 /** Categories that report an exhausted account or request allowance. */
-const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
+export const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
 /** Run errors that record an exhausted allowance without a typed provider failure. */
-const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quota"];
+export const PROVIDER_LIMIT_ERROR_CODES = ["native_provider_usage_limit", "provider_quota"];
 /** Limit evidence older than this is ignored, and no limit holds a retry longer. */
-const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
+export const NATIVE_PROVIDER_LIMIT_WINDOW_MS = 24 * 60 * 60_000;
 const LIMIT_EVIDENCE_ROWS = 20;
 
 type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null };
@@ -44,11 +44,14 @@ export type AgentProviderLimitCooldown = {
  * A subscription allowance belongs to the AI connection, not to one agent.
  * With `connectionId`, runs of any agent in the company that used the same
  * connection count too, so one limited run holds every agent bound to it
- * instead of each agent failing once before it waits.
+ * instead of each agent failing once before it waits. Only runs that recorded
+ * this connection count, plus the agent's own runs that recorded none (legacy
+ * evidence); runs on any other connection are ignored either way.
  */
 export async function agentProviderLimitCooldown(db: Db, input: {
   companyId: string;
-  agentId: string;
+  /** Null asks about the connection alone, without the agent's legacy evidence. */
+  agentId: string | null;
   /** The AI connection the agent is bound to, when the binding names one. */
   connectionId?: string | null;
   /** Excluded from the evidence; the caller supplies its own failure. */
@@ -56,8 +59,9 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   failure?: ProviderFailure | null;
   now: Date;
 }): Promise<AgentProviderLimitCooldown | null> {
+  if (!input.agentId && !input.connectionId) return null;
   const now = input.now.getTime();
-  let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  const latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -72,10 +76,16 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId),
       input.connectionId
         ? or(
-          eq(heartbeatRuns.agentId, input.agentId),
+          // Failures and successes are both scoped to this connection: another
+          // connection's limit must not hold it, nor its success clear one here.
           sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId' = ${input.connectionId}`,
+          // Legacy evidence: this agent's runs that recorded no connection.
+          input.agentId ? and(
+            eq(heartbeatRuns.agentId, input.agentId),
+            sql`(${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId') is null`,
+          ) : undefined,
         )
-        : eq(heartbeatRuns.agentId, input.agentId),
+        : eq(heartbeatRuns.agentId, input.agentId ?? ""),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       or(
@@ -86,6 +96,16 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     ))
     .orderBy(desc(sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`))
     .limit(LIMIT_EVIDENCE_ROWS);
+  return reduceProviderLimitEvidence(rows, latest, now);
+}
+
+type ProviderLimitEvidenceRow = {
+  id: string; status: string; errorCode: string | null; observedAt: Date; providerFailure: unknown; retryNotBefore: string | null;
+};
+
+/** Newest-first evidence rows to the active limit; a success ends the scan. */
+function reduceProviderLimitEvidence(rows: ProviderLimitEvidenceRow[], initial: ProviderLimitEvidence | null, now: number): AgentProviderLimitCooldown | null {
+  let latest = initial;
   for (const row of rows) {
     // The provider accepted work after this point, so its allowance was restored.
     if (row.status === "succeeded") break;
@@ -105,6 +125,53 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     category: latest.category,
     sourceRunId: latest.sourceRunId,
   };
+}
+
+/**
+ * Active limits of many AI connections in one query, keyed by connection id.
+ * Same evidence rules as `agentProviderLimitCooldown` with a connection and
+ * no agent, so list reads stay constant in the number of connections.
+ */
+export async function connectionProviderLimitCooldowns(db: Db, input: {
+  companyId: string; connectionIds: string[]; now: Date;
+}): Promise<Map<string, AgentProviderLimitCooldown>> {
+  const result = new Map<string, AgentProviderLimitCooldown>();
+  const connectionIds = [...new Set(input.connectionIds)];
+  if (!connectionIds.length) return result;
+  const now = input.now.getTime();
+  const connection = sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'connectionId'`;
+  const observedAt = sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`;
+  const ranked = db.select({
+    id: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode,
+    observedAt: sql<Date>`${observedAt}`.as("observed_at"),
+    providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`.as("provider_failure"),
+    retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`.as("retry_not_before"),
+    connectionId: sql<string>`${connection}`.as("connection_id"),
+    rank: sql<number>`row_number() over (partition by ${connection} order by ${observedAt} desc)`.as("evidence_rank"),
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    inArray(connection, connectionIds),
+    gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    or(
+      eq(heartbeatRuns.status, "succeeded"),
+      inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
+      inArray(sql<string>`${heartbeatRuns.resultJson} #>> '{providerFailure,category}'`, PROVIDER_LIMIT_CATEGORIES),
+    ),
+  )).as("ranked");
+  const rows = await db.select().from(ranked).where(lte(ranked.rank, LIMIT_EVIDENCE_ROWS)).orderBy(ranked.connectionId, ranked.rank);
+  const byConnection = new Map<string, ProviderLimitEvidenceRow[]>();
+  for (const row of rows) {
+    const list = byConnection.get(row.connectionId) ?? [];
+    list.push({ ...row, observedAt: new Date(row.observedAt) });
+    byConnection.set(row.connectionId, list);
+  }
+  for (const [connectionId, evidence] of byConnection) {
+    const cooldown = reduceProviderLimitEvidence(evidence, null, now);
+    if (cooldown) result.set(connectionId, cooldown);
+  }
+  return result;
 }
 
 /**

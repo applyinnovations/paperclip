@@ -2,7 +2,8 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { agentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
+import { agentProviderLimitCooldown, type AgentProviderLimitCooldown } from "../native-runtime/native-startup-retry.js";
+import { sameProviderConnectionIds } from "../ai-connection-limits.js";
 import { parseObject } from "../../adapters/utils.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -23,6 +24,14 @@ export interface ProviderLimitWaitDependencies {
   finalizeAgentStatus: (agentId: string, outcome: "cancelled") => Promise<unknown>;
 }
 
+export type ProviderLimitHold = {
+  cooldown: AgentProviderLimitCooldown;
+  /** The bound connection whose allowance is out, when the binding names one. */
+  connectionId: string | null;
+  /** A company-shared binding may move to another connection of its provider. */
+  failover: boolean;
+};
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -37,27 +46,52 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
    * recovering run, a conversation turn, and pool routing (which selects
    * another account) still start, so an operator can always test a repair.
    */
-  async function deferRunForProviderLimit(
+  async function providerLimitHold(
     run: HeartbeatRun,
     agent: Agent,
     options: { resumingAdmittedRun: boolean; conversation: boolean },
-  ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
-    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
+  ): Promise<ProviderLimitHold | null> {
+    if (options.resumingAdmittedRun || options.conversation) return null;
+    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return null;
     const binding = parseObject(parseObject(agent.runtimeConfig).aiConnection);
-    if (binding.mode === "router") return false;
+    if (binding.mode === "router") return null;
     // A shared or delegated binding names its connection; its limit holds every agent on it.
     const connectionId = (binding.mode === "shared" || binding.mode === "delegated") && typeof binding.connectionId === "string"
       ? binding.connectionId : null;
-    const now = new Date();
     const cooldown = await agentProviderLimitCooldown(db, {
-      companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
+      companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now: new Date(),
     }).catch((err: unknown) => {
       // Missing evidence must not stop work; the provider still reports its own limit.
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
       return null;
     });
-    if (!cooldown) return false;
+    return cooldown ? { cooldown, connectionId, failover: binding.mode === "shared" && connectionId !== null } : null;
+  }
+
+  /**
+   * Holds the wake when its agent's provider allowance is out. A shared
+   * binding whose company has another connection for the provider is not
+   * held here: dispatch tries that connection once the responsible user is
+   * known and calls `deferRunUntilReset` itself if none is usable.
+   */
+  async function deferRunForProviderLimit(
+    run: HeartbeatRun,
+    agent: Agent,
+    options: { resumingAdmittedRun: boolean; conversation: boolean },
+  ): Promise<boolean | { failover: ProviderLimitHold }> {
+    const hold = await providerLimitHold(run, agent, options);
+    if (!hold) return false;
+    if (hold.failover && hold.connectionId && await hasFailoverCandidate(run.companyId, hold.connectionId)) return { failover: hold };
+    return deferRunUntilReset(run, agent, hold);
+  }
+
+  async function hasFailoverCandidate(companyId: string, connectionId: string) {
+    return (await sameProviderConnectionIds(db, { companyId, connectionId }).catch(() => [])).length > 0;
+  }
+
+  async function deferRunUntilReset(run: HeartbeatRun, agent: Agent, hold: ProviderLimitHold): Promise<true> {
+    const { cooldown, connectionId } = hold;
+    const now = new Date();
     const resetAt = cooldown.resetAt.toISOString();
     const message = `The provider usage limit for this agent${connectionId ? "'s AI connection" : ""} is expected to reset at ${resetAt}${
       cooldown.resetReported ? "" : " (no reset time was reported, so Paperclip waits one hour)"
@@ -120,5 +154,5 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     return true;
   }
 
-  return { deferRunForProviderLimit };
+  return { deferRunForProviderLimit, deferRunUntilReset };
 }

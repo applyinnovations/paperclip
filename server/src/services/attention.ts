@@ -66,6 +66,7 @@ import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { decisionQueueService } from "./decision-queues.js";
+import { listActiveAiConnectionLimits } from "./ai-connection-limits.js";
 import {
   decisionRetentionService,
   DEFAULT_DECISION_SHELF_DAYS,
@@ -83,6 +84,7 @@ const ATTENTION_SOURCE_KINDS: AttentionSourceKind[] = [
   "failed_run",
   "budget_alert",
   "agent_error_alert",
+  "ai_connection_limit",
 ];
 
 const SEVERITY_RANK: Record<AttentionSeverity, number> = {
@@ -98,6 +100,7 @@ const SOURCE_RANK: Record<AttentionSourceKind, number> = {
   blocker_attention: 2,
   budget_alert: 3,
   agent_error_alert: 4,
+  ai_connection_limit: 4,
   approval: 5,
   decision: 6,
   issue_thread_interaction: 7,
@@ -1886,6 +1889,43 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }));
       }
 
+      }
+
+      // One notice per AI connection and limit window, from the run that
+      // recorded the limit. It leaves the feed by itself after the reset.
+      for (const limit of await listActiveAiConnectionLimits(db, companyId, new Date(now))) {
+        if (!limit.sourceRunId) continue;
+        const resetAt = limit.resetAt.toISOString();
+        add(createItem({
+          companyId,
+          sourceKind: "ai_connection_limit",
+          subject: {
+            kind: "run",
+            id: limit.sourceRunId,
+            companyId,
+            title: `${limit.connectionName} is over its usage limit`,
+            identifier: null,
+            status: "limited",
+            href: `/${prefix}/apps/${limit.connectionId}/permissions`,
+            metadata: { connectionId: limit.connectionId, resetAt, resetReported: limit.resetReported, category: limit.category },
+          },
+          whyNow: `${limit.connectionName} reported an exhausted usage allowance. Agents on it wait until ${resetAt}${
+            limit.resetReported ? "" : " (no reset time was reported)"}, or use another company connection for the same provider.`,
+          decisionVerbs: decisionVerbs(
+            { id: "inspect", label: "Inspect", description: "Open the AI connection." },
+            { id: "dismiss", label: "Dismiss", description: "Dismiss this notice." },
+          ),
+          inlineResolvable: true,
+          entryRule: "A run on this AI connection reported a provider usage limit whose reset is in the future.",
+          exitRule: "The reported reset passes, a later run on the connection succeeds, or the row is dismissed.",
+          dedupKey: `ai_connection_limit:${limit.connectionId}:${resetAt}`,
+          severity: "medium",
+          activityAt: toIso(limit.observedAt),
+          createdAt: toIso(limit.observedAt),
+          updatedAt: toIso(limit.observedAt),
+          relatedIssue: null,
+          detail: { kind: "generic", summaryExcerpt: `Usage resets at ${resetAt}.`, images: [] },
+        }));
       }
 
       const deduped = new Map<string, AttentionItem>();

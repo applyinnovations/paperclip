@@ -11,6 +11,7 @@ import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { selectAiConnectionFailover } from "./ai-connection-limits.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
@@ -1875,7 +1876,7 @@ export function heartbeatService(
     return withRunExecutionTiming(runId, () => executeRunAttempt(runId, runOptions));
   }
 
-  const { deferRunForProviderLimit } = createProviderLimitWait(db, {
+  const { deferRunForProviderLimit, deferRunUntilReset } = createProviderLimitWait(db, {
     setRunStatusIfRunning,
     setWakeupStatus,
     appendRunEvent,
@@ -2117,10 +2118,14 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "cancelled");
         return;
       }
-      if (await deferRunForProviderLimit(run, agent, {
+      const providerLimit = await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
-      })) return;
+      });
+      if (providerLimit === true) return;
+      // The bound connection is limited, but another company connection for the
+      // provider may serve this wake; dispatch tries it once the user is known.
+      const providerLimitFailover = providerLimit === false ? null : providerLimit.failover;
       run = await timePreparation("chat_completion", () => prepareChatCompletionTurn(db, run));
       const preparedConversation = await timePreparation("conversation", () => prepareConversationTurn(db, run));
       run = { ...run, contextSnapshot: preparedConversation.context };
@@ -2577,6 +2582,30 @@ export function heartbeatService(
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
       const requestedAiBinding = preconfiguredHome ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
       let aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
+      if (providerLimitFailover) {
+        const failover = aiBinding?.mode === "shared" && aiBinding.connectionId === providerLimitFailover.connectionId
+          ? await selectAiConnectionFailover(db, {
+            companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
+            binding: aiBinding, config: { ...config, ...(issueAssigneeOverrides?.adapterConfig ?? {}) }, now: new Date(),
+          }).catch((err: unknown) => {
+            logger.warn({ err, runId: run.id }, "AI connection failover unavailable");
+            return null;
+          })
+          : null;
+        if (!failover || aiBinding?.mode !== "shared") {
+          await deferRunUntilReset(run, agent, providerLimitFailover);
+          return;
+        }
+        const resetAt = providerLimitFailover.cooldown.resetAt.toISOString();
+        const aiConnectionFailover = { fromConnectionId: aiBinding.connectionId, toConnectionId: failover.binding.connectionId, resetAt };
+        context.aiConnectionFailover = aiConnectionFailover;
+        aiBinding = failover.binding;
+        await appendRunEvent(run, {
+          eventType: "lifecycle", stream: "system", level: "warn",
+          message: `The agent's AI connection is over its usage limit until ${resetAt}; using ${failover.connectionName} for this run`,
+          payload: { ...aiConnectionFailover, sourceRunId: providerLimitFailover.cooldown.sourceRunId },
+        });
+      }
       const originalAiIssueOverrides = issueAssigneeOverrides;
       if (requestedAiBinding?.mode === "router") {
         try {

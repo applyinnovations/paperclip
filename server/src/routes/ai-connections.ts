@@ -36,6 +36,7 @@ import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
+import { aiConnectionLimits } from "../services/ai-connection-limits.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
 /** Agent API calls inherit authenticated run identity, never the agent's own ID. */
@@ -238,8 +239,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
       operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
     }, { mutation: false, readContext: context })).allowed : undefined;
+    // A subscription allowance belongs to the connection; show its active limit.
+    const limits = await aiConnectionLimits(db, { companyId, connectionIds: accounts.map(account => account.id), now: new Date() });
     const connections = accounts.map(account => ({
       ...account,
+      ...(limits.has(account.id) ? { usageLimit: {
+        resetAt: limits.get(account.id)!.resetAt.toISOString(), resetReported: limits.get(account.id)!.resetReported,
+      } } : {}),
       ...(personalDefaultCapability === undefined ? {} : {
         canSetDefault: personalDefaultCapability && account.ownership === "personal" && account.ownerUserId === currentUserId && !account.routing,
       }),

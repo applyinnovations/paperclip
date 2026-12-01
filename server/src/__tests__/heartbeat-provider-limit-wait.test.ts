@@ -247,4 +247,48 @@ describePostgres("heartbeat provider usage limit wait", () => {
     })).toBeNull();
     expect((await heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1))).runIds).toContain(retry!.id);
   }, 60_000);
+
+  it("scopes connection limit evidence to the connection, both failures and successes", async () => {
+    const connectionA = randomUUID(), connectionB = randomUUID();
+    const f = await seed([]);
+    const peerId = randomUUID();
+    await db.insert(agents).values({ id: peerId, companyId: f.companyId, name: "Peer", adapterType, status: "idle", adapterConfig: {} });
+    const now = new Date();
+    const resetAt = new Date(now.getTime() + 2 * 60 * 60_000);
+    const limitedOn = (agentId: string, connectionId: string | null, minutesAgo: number) => ({
+      companyId: f.companyId, agentId, invocationSource: "automation" as const, triggerDetail: "system", status: "failed",
+      startedAt: new Date(now.getTime() - (minutesAgo + 1) * 60_000), finishedAt: new Date(now.getTime() - minutesAgo * 60_000),
+      errorCode: "provider_quota", resultJson: { errorFamily: "provider_quota", retryNotBefore: resetAt.toISOString() },
+      contextSnapshot: connectionId ? { aiConnection: { connectionId, provider: "anthropic", method: "subscription" } } : {},
+    });
+    const succeededOn = (agentId: string, connectionId: string, minutesAgo: number) => ({
+      companyId: f.companyId, agentId, invocationSource: "automation" as const, triggerDetail: "system", status: "succeeded",
+      startedAt: new Date(now.getTime() - (minutesAgo + 1) * 60_000), finishedAt: new Date(now.getTime() - minutesAgo * 60_000),
+      contextSnapshot: { aiConnection: { connectionId, provider: "anthropic", method: "subscription" } },
+    });
+    const cooldown = (agentId: string | null, connectionId: string) =>
+      agentProviderLimitCooldown(db, { companyId: f.companyId, agentId, connectionId, now });
+
+    // Rebinding: the agent's own failure on A does not hold it after it moves to B.
+    const [onA] = await db.insert(heartbeatRuns).values(limitedOn(f.agentId, connectionA, 20)).returning();
+    expect(await cooldown(f.agentId, connectionB)).toBeNull();
+    expect(await cooldown(f.agentId, connectionA)).toMatchObject({ sourceRunId: onA.id });
+    expect(await cooldown(peerId, connectionA)).toMatchObject({ sourceRunId: onA.id });
+
+    // A success on another connection neither ends the scan nor clears A's hold.
+    await db.insert(heartbeatRuns).values(succeededOn(f.agentId, connectionB, 10));
+    expect(await cooldown(f.agentId, connectionA)).toMatchObject({ sourceRunId: onA.id });
+    expect(await cooldown(null, connectionA)).toMatchObject({ sourceRunId: onA.id, resetAt });
+
+    // Legacy evidence: the agent's own run that recorded no connection still counts.
+    const [legacy] = await db.insert(heartbeatRuns).values(limitedOn(peerId, null, 5)).returning();
+    expect(await cooldown(peerId, connectionB)).toMatchObject({ sourceRunId: legacy.id });
+    expect(await cooldown(f.agentId, connectionB)).toBeNull();
+    expect(await cooldown(null, connectionB)).toBeNull();
+
+    // A later success on the same connection clears it.
+    await db.insert(heartbeatRuns).values(succeededOn(peerId, connectionA, 2));
+    expect(await cooldown(f.agentId, connectionA)).toBeNull();
+    expect(await cooldown(null, connectionA)).toBeNull();
+  }, 60_000);
 });

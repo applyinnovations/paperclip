@@ -93,6 +93,15 @@ export function personalAiDefault(
   );
 }
 
+/** "Usage limit · resets <local time>" for a connection whose allowance is out. */
+export function aiConnectionUsageLimitLabel(limit: { resetAt: string; resetReported: boolean }) {
+  const at = new Date(limit.resetAt);
+  const when = Number.isFinite(at.getTime())
+    ? at.toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })
+    : limit.resetAt;
+  return `Usage limit reached · ${limit.resetReported ? "resets" : "retrying"} ${when}`;
+}
+
 export function aiConnectionProblem(connection?: AiConnectionSummary) {
   if (!connection)
     return "No connection selected. Connect an account to continue.";
