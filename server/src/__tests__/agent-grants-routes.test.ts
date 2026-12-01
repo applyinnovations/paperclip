@@ -176,9 +176,52 @@ describeDatabase("PUT /api/agents/:id/grants", () => {
       },
     });
 
+    // Narrowing tasks:assign to a scoped grant keeps an assignment grant, so
+    // no agent.assignment_grants_removed entry.
+    expect(await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, intakeId), eq(activityLog.action, "agent.assignment_grants_removed"))))
+      .toHaveLength(0);
+
     const read = await request(appFor(boardActor(ownerUserId))).get(`/api/agents/${intakeId}/grants`);
     expect(read.status).toBe(200);
     expect(read.body.grants.map((grant: { permissionKey: string }) => grant.permissionKey)).toEqual(["tasks:assign_scope"]);
+  });
+
+  it("logs agent.assignment_grants_removed in the same change when an active agent loses its last assignment grant", async () => {
+    const agentId = (await createAgentLifecycle(db).requestHire(companyId, {
+      name: "Loses assignment", role: "engineer", adapterType: "process", adapterConfig: {}, runtimeConfig: {},
+    })).id;
+    const [agentRow] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agentId));
+    expect(agentRow!.status).not.toBe("pending_approval");
+    const beforeKeys = await grantKeys(agentId);
+    expect(beforeKeys).toContain("tasks:assign");
+
+    const res = await request(appFor(boardActor(ownerUserId)))
+      .put(`/api/agents/${agentId}/grants`)
+      .send({ grants: [{ permissionKey: "agents:read" }] });
+    expect(res.status).toBe(200);
+
+    const removed = await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.assignment_grants_removed")));
+    expect(removed).toHaveLength(1);
+    expect(removed[0]).toMatchObject({ companyId, actorType: "user", actorId: ownerUserId, entityType: "agent" });
+    expect(removed[0]!.details).toMatchObject({
+      sourceAction: "agent.grants_updated",
+      before: { permissionKeys: beforeKeys },
+      after: { permissionKeys: ["agents:read"] },
+    });
+    const [updated] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.grants_updated")));
+    expect(updated!.details).toMatchObject({
+      before: { permissionKeys: beforeKeys },
+      after: { permissionKeys: ["agents:read"] },
+    });
+
+    // Once it holds no assignment grant, a further change writes no new removal entry.
+    await request(appFor(boardActor(ownerUserId))).put(`/api/agents/${agentId}/grants`).send({ grants: [] }).expect(200);
+    expect(await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, agentId), eq(activityLog.action, "agent.assignment_grants_removed"))))
+      .toHaveLength(1);
   });
 
   it("refuses every agent caller, the CEO included", async () => {
