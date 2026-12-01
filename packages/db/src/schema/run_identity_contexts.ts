@@ -37,6 +37,8 @@ export const runIdentityContexts = pgTable(
       connectionId?: string;
       grantId?: string;
       authenticationMode?: "managed" | "host" | "anonymous";
+      /** The GitHub token profile the run's agent resolves credentials with. */
+      tokenProfile?: "write" | "review" | "read-only";
     }>(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

@@ -210,6 +210,36 @@ Grant **Workflows** write only if agents must change `.github/workflows/`.
 Install the App only on the company's own repositories (**Only select
 repositories**).
 
+#### Agent token profiles
+
+Each agent has a GitHub token profile in `permissions.githubTokenProfile`.
+Set it in the agent's `permissions` in `.paperclip.yaml`, or with
+`PATCH /api/agents/{id}/permissions`. Only the board or the CEO can change it.
+
+| Profile | Token permissions | Typical agents |
+| --- | --- | --- |
+| `write` (default) | All permissions of the installation | Engineers, release managers |
+| `review` | Contents, Checks, Commit statuses: read. Pull requests, Issues: write | Code reviewers |
+| `read-only` | Contents, Pull requests, Checks, Commit statuses: read. Issues: write | Verifiers |
+
+Paperclip mints `review` and `read-only` tokens with GitHub's per-token
+`permissions`. GitHub itself refuses writes that the profile does not allow.
+For example, `git push` with a `review` token gets HTTP 403. Tokens are cached
+per company, App installation and profile.
+
+An agent with `review` or `read-only` gets only these App tokens. Personal and
+dedicated connection tokens, company-secret tokens and server environment
+tokens cannot be down-scoped, so Paperclip does not give them to the agent. If
+the company has no App, the agent gets no GitHub credential. A value that is
+not one of the three profiles is treated as `read-only`.
+
+```yaml
+agents:
+  code-reviewer:
+    permissions:
+      githubTokenProfile: review
+```
+
 #### Webhooks (forthcoming GitHub plugin)
 
 A Paperclip GitHub plugin will receive App webhooks and sync GitHub with
