@@ -80,6 +80,27 @@ describePostgres("agent hand-off guard: CI reruns never go to a user", () => {
     expect(res.body.details).toMatchObject({ field: "description", ownerRole: "Release Manager" });
   });
 
+  it("refuses a rerun beyond character 20,000 of the description, and keeps a long legitimate hand-off", async () => {
+    const logs = `${"x".repeat(20_001)}\n`;
+    const refused = await request(app(agentActor))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Unblock PR", description: `${logs}Please /retest`, assigneeUserId: boardUserId, status: "todo" });
+    expect(refused.status, JSON.stringify(refused.body?.details)).toBe(422);
+    expect(refused.body.details).toMatchObject({ code: "agent_handoff_ci_rerun_refused", field: "description", matchedText: "/retest" });
+
+    const id = await agentIssue("Unblock PR #77");
+    await db.update(issues).set({ description: `${logs}Please /retest` }).where(eq(issues.id, id));
+    const reassigned = await request(app(agentActor))
+      .patch(`/api/issues/${id}`)
+      .send({ assigneeAgentId: null, assigneeUserId: boardUserId });
+    expect(reassigned.status, JSON.stringify(reassigned.body?.details)).toBe(422);
+
+    const legit = await request(app(agentActor))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Approve the long deploy plan", description: `${logs}Press **Apply this plan** in the console.`, assigneeUserId: boardUserId, status: "todo" });
+    expect(legit.status, JSON.stringify(legit.body?.error)).toBe(201);
+  });
+
   it("refuses an agent reassigning a rerun to a user", async () => {
     const id = await agentIssue("Comment /retest on the containers PR #55");
     const res = await request(app(agentActor))

@@ -33,8 +33,6 @@ export const DEFAULT_AGENT_HANDOFF_DENY_PATTERNS: readonly string[] = Object.fre
 
 export const AGENT_HANDOFF_DENY_PATTERN_MAX_COUNT = 100;
 export const AGENT_HANDOFF_DENY_PATTERN_MAX_LENGTH = 500;
-/** Text beyond this length is not scanned, which bounds matching time. */
-const MAX_SCANNED_TEXT_LENGTH = 20_000;
 
 /** Returns an error message when `source` is not a usable pattern, else null. */
 export function agentHandoffDenyPatternError(source: string): string | null {
@@ -59,14 +57,18 @@ export interface AgentHandoffDenyMatch {
 /**
  * The first deny pattern that matches the title or description, or null.
  * Patterns that fail to compile are skipped.
+ *
+ * The whole of each field is scanned: a request after long pasted logs must
+ * not slip through. The default patterns run in linear time (the "near" span
+ * is bounded), so a description at the request-body limit stays cheap.
  */
 export function matchAgentHandoffDenyPattern(
   input: { title?: string | null; description?: string | null },
   patterns: readonly string[] = DEFAULT_AGENT_HANDOFF_DENY_PATTERNS,
 ): AgentHandoffDenyMatch | null {
   const fields: Array<[AgentHandoffDenyField, string]> = [];
-  if (input.title) fields.push(["title", input.title.slice(0, MAX_SCANNED_TEXT_LENGTH)]);
-  if (input.description) fields.push(["description", input.description.slice(0, MAX_SCANNED_TEXT_LENGTH)]);
+  if (input.title) fields.push(["title", input.title]);
+  if (input.description) fields.push(["description", input.description]);
   if (fields.length === 0) return null;
   for (const pattern of patterns) {
     let regex: RegExp;

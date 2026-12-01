@@ -46,6 +46,21 @@ describe("matchAgentHandoffDenyPattern", () => {
     })).toBeNull();
   });
 
+  it("scans the whole description, so a rerun after long logs is still caught", () => {
+    const logs = `${"x".repeat(20_001)}\n`;
+    expect(matchAgentHandoffDenyPattern({ title: "Unblock PR", description: `${logs}Please /retest` }))
+      .toMatchObject({ field: "description", matchedText: "/retest" });
+    const longLogs = `${"build log line without a request.\n".repeat(300_000)}`; // ~10 MB, the body limit
+    expect(matchAgentHandoffDenyPattern({ title: "Unblock PR", description: `${longLogs}Re-run the failed check on X` }))
+      .toMatchObject({ field: "description", matchedText: "Re-run the failed check" });
+  });
+
+  it("passes a long legitimate hand-off", () => {
+    const context = "Context: the deploy plan was reviewed and approved by the CTO.\n".repeat(2_000);
+    expect(matchAgentHandoffDenyPattern({ title: "Apply this plan", description: `${context}Apply the plan in the console.` }))
+      .toBeNull();
+  });
+
   it("names the Release Manager for a release retry and the Engineer for a check", () => {
     expect(matchAgentHandoffDenyPattern({ title: "Retry release v1.4" })?.ownerRole).toBe("Release Manager");
     expect(matchAgentHandoffDenyPattern({ title: "Re-run the failed check on X" })?.ownerRole).toBe("Engineer");
