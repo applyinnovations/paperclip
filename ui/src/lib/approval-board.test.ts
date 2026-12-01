@@ -10,6 +10,9 @@ import {
   getPullRequestCiState,
   isIssueIdentifierRef,
   PR_CI_UNKNOWN_REASON,
+  PR_NO_CI_REASON,
+  PR_REVIEWS_REQUIRED_REASON,
+  PR_BLOCK_UNVERIFIED_REASON,
   parseApprovalListPreferences,
   parseReviewWrapperTitle,
   selectTargetPullRequest,
@@ -178,6 +181,22 @@ describe("headline + target PR", () => {
 });
 
 const GREEN = { state: "open", mergeable: true, mergeableState: "clean", additions: 10, deletions: 2, changedFiles: 3, lastResolvedAt: null };
+/** Ruleset: test-affected + fork-guard + required `approval` gate. */
+const GATED_CHECKS = {
+  headSha: "abc",
+  state: "passing" as const,
+  passed: 2,
+  failed: 0,
+  pending: 0,
+  failedNames: [] as string[],
+  pendingNames: [] as string[],
+  requiredContexts: ["ci / test", "ci / lint"],
+  requiredApprovingReviewCount: 0,
+  approvalGate: "failure" as const,
+  approvalGateRequired: true,
+};
+/** Green CI + mergeable, aggregate `blocked` only because the approval gate is outstanding. */
+const GATED = { ...GREEN, mergeableState: "blocked", checks: GATED_CHECKS };
 
 describe("readiness", () => {
   it("treats non-PR approvals and open PRs with green CI as ready", () => {
@@ -216,11 +235,13 @@ describe("readiness", () => {
     expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: null } })).reason).toBe(
       PR_CI_UNKNOWN_REASON,
     );
+    // Legacy snapshots without current-head checks: blocked/unstable may be the
+    // approval gate or real CI, so they stay unknown (blocked), not "failing".
     expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: "unstable" } })).reason).toBe(
-      "PR checks failing or pending",
+      PR_CI_UNKNOWN_REASON,
     );
     expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: "blocked" } })).reason).toBe(
-      "PR blocked by required checks or reviews",
+      PR_CI_UNKNOWN_REASON,
     );
     expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeable: false, mergeableState: "dirty" } })).reason).toBe(
       "PR has merge conflicts",
@@ -230,10 +251,64 @@ describe("readiness", () => {
     );
   });
 
-  it("summarises the target PR CI state for the pill", () => {
+  it("keeps a PR blocked only by the outstanding approval gate in Ready", () => {
+    const ready = (live: Record<string, unknown>) =>
+      getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active", live: live as never })] }));
+    expect(ready(GATED)).toEqual({ readiness: "ready", reason: null, prResolved: false });
+    expect(ready({ ...GATED, checks: { ...GATED_CHECKS, approvalGate: "pending" } }).readiness).toBe("ready");
+    expect(ready({ ...GATED, checks: { ...GATED_CHECKS, approvalGate: "missing" } }).readiness).toBe("ready");
+    // Non-required gate failing surfaces as `unstable`.
+    expect(
+      ready({ ...GATED, mergeableState: "unstable", checks: { ...GATED_CHECKS, approvalGateRequired: false } }).readiness,
+    ).toBe("ready");
+  });
+
+  it("keeps genuine failures blocked even when GitHub only reports aggregate blocked", () => {
+    const reason = (live: Record<string, unknown>) =>
+      getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active", live: live as never })] })).reason;
+    expect(
+      reason({
+        ...GATED,
+        checks: { ...GATED_CHECKS, state: "failing", passed: 1, failed: 1, failedNames: ["ci / test"] },
+      }),
+    ).toBe("PR checks failing: ci / test");
+    expect(
+      reason({ ...GATED, checks: { ...GATED_CHECKS, state: "pending", pending: 1, pendingNames: ["ci / lint"] } }),
+    ).toBe("PR checks pending: ci / lint");
+    expect(reason({ ...GATED, checks: { ...GATED_CHECKS, state: "none", passed: 0 } })).toBe(PR_NO_CI_REASON);
+    // Gate already approved, yet still blocked: something else is outstanding.
+    expect(reason({ ...GATED, checks: { ...GATED_CHECKS, approvalGate: "success" } })).toBe(
+      "PR blocked by required checks or reviews",
+    );
+    // Required reviews or unreadable branch rules: blocked could be more than the gate.
+    expect(reason({ ...GATED, checks: { ...GATED_CHECKS, requiredApprovingReviewCount: 1 } })).toBe(
+      PR_REVIEWS_REQUIRED_REASON,
+    );
+    expect(reason({ ...GATED, checks: { ...GATED_CHECKS, requiredContexts: null, approvalGateRequired: false } })).toBe(
+      PR_BLOCK_UNVERIFIED_REASON,
+    );
+    // Repo without the gate as a required check: blocked is not explained by it.
+    expect(reason({ ...GATED, checks: { ...GATED_CHECKS, approvalGate: null, approvalGateRequired: false } })).toBe(
+      "PR blocked by required checks or reviews",
+    );
+    expect(reason({ ...GATED, mergeableState: "behind" })).toBe("PR branch is behind base");
+    expect(reason({ ...GATED, mergeable: false, mergeableState: "dirty" })).toBe("PR has merge conflicts");
+  });
+
+  it("summarises the target PR CI state for the pill without counting the approval gate", () => {
     expect(getPullRequestCiState(pr(1))).toBe("unknown");
     expect(getPullRequestCiState(pr(1, { live: GREEN }))).toBe("passing");
-    expect(getPullRequestCiState(pr(1, { live: { ...GREEN, mergeableState: "unstable" } }))).toBe("failing");
+    expect(getPullRequestCiState(pr(1, { live: { ...GREEN, mergeableState: "unstable" } }))).toBe("unknown");
+    expect(getPullRequestCiState(pr(1, { live: GATED }))).toBe("passing");
+    expect(getPullRequestCiState(pr(1, { live: { ...GATED, checks: { ...GATED_CHECKS, state: "failing" } } }))).toBe(
+      "failing",
+    );
+    expect(getPullRequestCiState(pr(1, { live: { ...GATED, checks: { ...GATED_CHECKS, state: "pending" } } }))).toBe(
+      "pending",
+    );
+    expect(getPullRequestCiState(pr(1, { live: { ...GATED, checks: { ...GATED_CHECKS, state: "none" } } }))).toBe(
+      "missing",
+    );
     expect(getPullRequestCiState(pr(1, { live: { ...GREEN, mergeable: false, mergeableState: "dirty" } }))).toBe(
       "conflicted",
     );

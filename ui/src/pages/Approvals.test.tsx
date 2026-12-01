@@ -72,6 +72,21 @@ const GREEN_LIVE = {
   lastResolvedAt: "2026-11-30T04:00:00.000Z",
 };
 
+/** Current-head CI under a gated ruleset: test-affected + fork-guard green, approval gate outstanding. */
+const GATED_CHECKS = {
+  headSha: "abc",
+  state: "passing",
+  passed: 2,
+  failed: 0,
+  pending: 0,
+  failedNames: [],
+  pendingNames: [],
+  requiredContexts: ["ci / test", "ci / lint"],
+  requiredApprovingReviewCount: 0,
+  approvalGate: "failure",
+  approvalGateRequired: true,
+};
+
 function makeStageApproval(over: Partial<Approval> = {}): Approval {
   return {
     id: "issue-stage:issue-1:stage-board",
@@ -555,10 +570,22 @@ describe("Approvals page unified execution-stage cards", () => {
           pullRequests: [{ ...basePr, live }],
         },
       });
+    const gatedBlocked = { ...GREEN_LIVE, mergeable: true, mergeableState: "blocked" };
     mockListApprovals.mockResolvedValue([
       variant("green", GREEN_LIVE),
+      // Green CI + mergeable, aggregate `blocked` solely by the outstanding approval gate.
+      variant("gated", { ...gatedBlocked, checks: GATED_CHECKS }),
+      // Same aggregate `blocked`, but a genuine required check failed.
+      variant("gated-failing", {
+        ...gatedBlocked,
+        checks: { ...GATED_CHECKS, state: "failing", passed: 1, failed: 1, failedNames: ["ci / test"] },
+      }),
       variant("failing", { ...GREEN_LIVE, mergeableState: "unstable" }),
-      variant("pending", { ...GREEN_LIVE, mergeable: null, mergeableState: "unknown" }),
+      variant("pending", {
+        ...gatedBlocked,
+        checks: { ...GATED_CHECKS, state: "pending", passed: 1, pending: 1, pendingNames: ["ci / lint"] },
+      }),
+      variant("unknown", { ...GREEN_LIVE, mergeable: null, mergeableState: "unknown" }),
       variant("missing", null),
       variant("conflict", { ...GREEN_LIVE, mergeable: false, mergeableState: "dirty" }),
     ]);
@@ -567,8 +594,11 @@ describe("Approvals page unified execution-stage cards", () => {
       [...mounted!.container.querySelectorAll('[data-testid="execution-stage-approval-card"]')].map((el) =>
         el.getAttribute("data-issue-id"),
       );
-    expect(cards()).toEqual(["issue-green"]);
-    const greenCard = mounted.container.querySelector('[data-testid="execution-stage-approval-card"]')!;
+    expect(new Set(cards())).toEqual(new Set(["issue-green", "issue-gated"]));
+    const greenCard = mounted.container.querySelector('[data-issue-id="issue-green"]')!;
+    const gatedCard = mounted.container.querySelector('[data-issue-id="issue-gated"]')!;
+    expect(gatedCard.querySelector('[data-testid="approval-target-pr-ci"]')?.textContent).toBe("CI green");
+    expect(gatedCard.querySelector('[data-testid="approval-blocked-reason"]')).toBeNull();
     expect(greenCard.querySelector('[data-testid="approval-target-pr-ci"]')?.textContent).toBe("CI green");
     expect(greenCard.querySelector('[data-testid="approval-target-pr-diff"]')?.textContent).toContain("+120");
     expect(greenCard.querySelector('[data-testid="approval-blocked-reason"]')).toBeNull();
@@ -577,13 +607,24 @@ describe("Approvals page unified execution-stage cards", () => {
     await act(async () => {
       blockedTab.click();
     });
-    expect(new Set(cards())).toEqual(new Set(["issue-failing", "issue-pending", "issue-missing", "issue-conflict"]));
+    expect(new Set(cards())).toEqual(
+      new Set(["issue-gated-failing", "issue-failing", "issue-pending", "issue-unknown", "issue-missing", "issue-conflict"]),
+    );
     const reasonFor = (key: string) =>
       mounted!.container
         .querySelector(`[data-issue-id="issue-${key}"] [data-testid="approval-blocked-reason"]`)
         ?.textContent;
-    expect(reasonFor("failing")).toBe("PR checks failing or pending");
-    expect(reasonFor("pending")).toBe("PR CI / mergeability not reported yet");
+    expect(reasonFor("gated-failing")).toBe("PR checks failing: ci / test");
+    const ciPill = (key: string) =>
+      mounted!.container.querySelector(`[data-issue-id="issue-${key}"] [data-testid="approval-target-pr-ci"]`)
+        ?.textContent;
+    expect(ciPill("gated-failing")).toBe("CI failing");
+    // Legacy snapshot without current-head checks: unstable is not proof of red CI.
+    expect(reasonFor("failing")).toBe("PR CI / mergeability not reported yet");
+    expect(ciPill("failing")).toBe("CI unknown");
+    expect(reasonFor("pending")).toBe("PR checks pending: ci / lint");
+    expect(ciPill("pending")).toBe("CI pending");
+    expect(reasonFor("unknown")).toBe("PR CI / mergeability not reported yet");
     expect(reasonFor("missing")).toBe("PR CI / mergeability not reported yet");
     expect(reasonFor("conflict")).toBe("PR has merge conflicts");
     expect(

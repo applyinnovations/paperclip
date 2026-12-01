@@ -308,11 +308,30 @@ describePostgres("unified execution-stage approvals", () => {
       state: "open",
       mergeable: false,
       mergeableState: "dirty",
+      checks: null,
       additions: 12,
       deletions: 4,
       changedFiles: 3,
       lastResolvedAt: "2026-11-30T04:00:00.000Z",
     });
+
+    const checks = {
+      headSha: "abc123",
+      state: "passing",
+      passed: 2,
+      failed: 0,
+      pending: 0,
+      failedNames: [],
+      pendingNames: [],
+      requiredContexts: ["ci / test", "ci / lint"],
+      requiredApprovingReviewCount: 0,
+      approvalGate: "failure",
+      approvalGateRequired: true,
+    };
+    await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({ mergeable: true, mergeableState: "blocked", checks });
 
     await db.delete(externalObjects).where(eq(externalObjects.id, snapshot!.id));
     await db.delete(issues).where(eq(issues.id, seeded.issueId));

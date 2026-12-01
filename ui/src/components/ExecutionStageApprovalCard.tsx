@@ -73,8 +73,16 @@ const PR_CI_PILLS: Record<PullRequestCiState, { label: string; className: string
     className: "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
   },
   failing: {
-    label: "CI not green",
+    label: "CI failing",
     className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  pending: {
+    label: "CI pending",
+    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  missing: {
+    label: "No CI",
+    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
   },
   conflicted: {
     label: "Merge conflicts",

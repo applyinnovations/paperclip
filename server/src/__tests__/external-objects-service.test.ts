@@ -27,7 +27,11 @@ import {
 import { canonicalizeExternalObjectUrl } from "@paperclipai/shared/external-objects-server";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { createGitHubExternalObjectProvider } from "../services/github-external-object-provider.js";
+import {
+  createGitHubExternalObjectProvider,
+  summarizeGitHubBranchRules,
+  summarizePullRequestChecks,
+} from "../services/github-external-object-provider.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_EXTERNAL_OBJECTS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -279,6 +283,115 @@ describe("GitHub external object provider", () => {
     const pending = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
     expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeable");
     expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeableState");
+  });
+
+  it("captures current-head CI separately from the approval gate and aggregate mergeability", async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/pulls/42")) {
+        return response({
+          state: "open", draft: false, merged: false, title: "Ship it",
+          head: { sha: "abc123", ref: "feature" }, base: { ref: "main" },
+          mergeable: true, mergeable_state: "blocked",
+        });
+      }
+      if (url.includes("/commits/abc123/check-runs")) {
+        return response({
+          check_runs: [
+            { name: "ci / test", status: "completed", conclusion: "success" },
+            { name: "ci / lint", status: "completed", conclusion: "success" },
+          ],
+        });
+      }
+      if (url.includes("/commits/abc123/status")) {
+        return response({ state: "failure", statuses: [{ context: "approval", state: "failure" }] });
+      }
+      if (url.includes("/rules/branches/main")) {
+        return response([
+          { type: "pull_request", parameters: { required_approving_review_count: 0 } },
+          {
+            type: "required_status_checks",
+            parameters: {
+              required_status_checks: [
+                { context: "ci / test" },
+                { context: "ci / lint" },
+                { context: "approval" },
+              ],
+            },
+          },
+        ]);
+      }
+      return new Response("", { status: 404 });
+    });
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+    const result = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(result.ok && result.snapshot.data).toMatchObject({
+      mergeable: true,
+      mergeableState: "blocked",
+      checks: {
+        headSha: "abc123",
+        state: "passing",
+        passed: 2,
+        failed: 0,
+        failedNames: [],
+        pendingNames: [],
+        requiredContexts: ["ci / test", "ci / lint"],
+        requiredApprovingReviewCount: 0,
+        approvalGate: "failure",
+        approvalGateRequired: true,
+      },
+    });
+
+    // Branch rules are cached per repo+branch; a second refresh re-reads only the PR and its checks.
+    await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(fetch.mock.calls.filter(([url]) => String(url).includes("/rules/branches/"))).toHaveLength(1);
+  });
+
+  it("omits CI when the check APIs cannot be read, so approvals treat it as unknown", async () => {
+    const fetch = vi.fn(async (url: string) => url.endsWith("/pulls/42")
+      ? response({ state: "open", draft: false, merged: false, title: "Ship it", head: { sha: "abc123" }, base: { ref: "main" } })
+      : new Response("", { status: 403 }));
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+    const result = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(result.ok).toBe(true);
+    expect(result.ok && result.snapshot.data).not.toHaveProperty("checks");
+  });
+
+  it("summarizes failing, pending and required-but-missing checks while excluding the gate", () => {
+    const rules = summarizeGitHubBranchRules([
+      { type: "required_status_checks", parameters: { required_status_checks: [{ context: "build" }, { context: "lint" }, { context: "approval" }] } },
+      { type: "pull_request", parameters: { required_approving_review_count: 2 } },
+    ]);
+    expect(rules).toEqual({ requiredContexts: ["build", "lint", "approval"], requiredApprovingReviewCount: 2 });
+    expect(summarizeGitHubBranchRules({ message: "Not Found" })).toBeNull();
+
+    const failing = summarizePullRequestChecks({
+      headSha: "s",
+      checkRuns: [
+        { name: "build", status: "completed", conclusion: "failure" },
+        { name: "lint", status: "completed", conclusion: "success" },
+      ],
+      statuses: [{ context: "approval", state: "success" }],
+      rules,
+    });
+    expect(failing).toMatchObject({ state: "failing", failedNames: ["build"], approvalGate: "success", approvalGateRequired: true });
+
+    const pending = summarizePullRequestChecks({
+      headSha: "s",
+      checkRuns: [{ name: "build", status: "in_progress", conclusion: null }],
+      statuses: [],
+      rules,
+    });
+    expect(pending).toMatchObject({ state: "pending", pendingNames: ["build", "lint"], approvalGate: "missing" });
+
+    const none = summarizePullRequestChecks({
+      headSha: "s",
+      checkRuns: [],
+      statuses: [{ context: "approval", state: "pending" }],
+      rules: null,
+    });
+    expect(none).toMatchObject({ state: "none", requiredContexts: null, approvalGate: "pending", approvalGateRequired: false });
   });
 
   it.each([

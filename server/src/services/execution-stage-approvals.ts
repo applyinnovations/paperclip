@@ -18,6 +18,9 @@ import {
   type IssueExecutionStageApprovalPayload,
   type IssueExecutionStageApprovalPullRequest,
   type IssueExecutionStageApprovalPullRequestLive,
+  type IssueExecutionStageApprovalPullRequestChecks,
+  type IssueExecutionStageApprovalCiVerdict,
+  type IssueExecutionStageApprovalGateState,
   type IssueExecutionStageApprovalReviewSummary,
   type IssueExecutionStageType,
   type IssueExecutionState,
@@ -81,9 +84,39 @@ function nullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+const CI_VERDICTS = new Set<IssueExecutionStageApprovalCiVerdict>(["passing", "failing", "pending", "none"]);
+const GATE_STATES = new Set<IssueExecutionStageApprovalGateState>(["success", "failure", "pending", "missing"]);
+
+/** Validate the cached current-head CI summary; anything malformed reads as unknown. */
+export function toPullRequestChecks(value: unknown): IssueExecutionStageApprovalPullRequestChecks | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (!CI_VERDICTS.has(raw.state as IssueExecutionStageApprovalCiVerdict)) return null;
+  return {
+    headSha: typeof raw.headSha === "string" ? raw.headSha : null,
+    state: raw.state as IssueExecutionStageApprovalCiVerdict,
+    passed: nullableNumber(raw.passed) ?? 0,
+    failed: nullableNumber(raw.failed) ?? 0,
+    pending: nullableNumber(raw.pending) ?? 0,
+    failedNames: stringList(raw.failedNames),
+    pendingNames: stringList(raw.pendingNames),
+    requiredContexts: Array.isArray(raw.requiredContexts) ? stringList(raw.requiredContexts) : null,
+    requiredApprovingReviewCount: nullableNumber(raw.requiredApprovingReviewCount),
+    approvalGate: GATE_STATES.has(raw.approvalGate as IssueExecutionStageApprovalGateState)
+      ? (raw.approvalGate as IssueExecutionStageApprovalGateState)
+      : null,
+    approvalGateRequired: raw.approvalGateRequired === true,
+  };
+}
+
 /**
  * Project the cached GitHub snapshot (external_objects.data) into the approval
- * payload. Mergeability/CI come from GitHub's `mergeable` / `mergeable_state`.
+ * payload. Mergeability comes from GitHub's `mergeable` / `mergeable_state`;
+ * CI comes from the separately captured current-head `checks` summary.
  */
 export function toPullRequestLiveState(row: {
   statusKey: string | null;
@@ -95,6 +128,7 @@ export function toPullRequestLiveState(row: {
     state: row.statusKey ?? (typeof data.state === "string" ? data.state : null),
     mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
     mergeableState: typeof data.mergeableState === "string" ? data.mergeableState : null,
+    checks: toPullRequestChecks(data.checks),
     additions: nullableNumber(data.additions),
     deletions: nullableNumber(data.deletions),
     changedFiles: nullableNumber(data.changedFiles),

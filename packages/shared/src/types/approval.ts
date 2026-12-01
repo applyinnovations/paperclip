@@ -34,10 +34,49 @@ export interface IssueExecutionStageApprovalPullRequestLive {
    * reviews missing), `dirty` (conflicts), `behind`, `draft`, `unknown`.
    */
   mergeableState: string | null;
+  /**
+   * Current-head CI results, projected separately from aggregate merge
+   * eligibility. The Paperclip approval gate (commit status `approval`) is
+   * excluded from the CI verdict and reported on its own in `approvalGate`.
+   * Null/absent when the snapshot predates check capture or the check APIs
+   * could not be read.
+   */
+  checks?: IssueExecutionStageApprovalPullRequestChecks | null;
   additions: number | null;
   deletions: number | null;
   changedFiles: number | null;
   lastResolvedAt: string | null;
+}
+
+export type IssueExecutionStageApprovalCiVerdict = "passing" | "failing" | "pending" | "none";
+export type IssueExecutionStageApprovalGateState = "success" | "failure" | "pending" | "missing";
+
+export interface IssueExecutionStageApprovalPullRequestChecks {
+  /** Head commit the checks were read for. */
+  headSha: string | null;
+  /**
+   * CI verdict over non-gate check runs and commit statuses: `failing` if any
+   * failed, `pending` if any are running or a required check has not reported,
+   * `none` if no CI reported at all, otherwise `passing`.
+   */
+  state: IssueExecutionStageApprovalCiVerdict;
+  passed: number;
+  failed: number;
+  pending: number;
+  /** Names of failing / pending (incl. required-but-missing) non-gate checks. */
+  failedNames: string[];
+  pendingNames: string[];
+  /**
+   * Required status-check contexts for the base branch (gate excluded), or
+   * null when the branch rules could not be read.
+   */
+  requiredContexts: string[] | null;
+  /** Approving reviews required by the base branch rules, or null if unknown. */
+  requiredApprovingReviewCount: number | null;
+  /** State of the Paperclip approval gate, or null when the repo has no gate. */
+  approvalGate: IssueExecutionStageApprovalGateState | null;
+  /** True when the base branch rules require the approval gate to merge. */
+  approvalGateRequired: boolean;
 }
 
 export interface IssueExecutionStageApprovalReviewSummary {

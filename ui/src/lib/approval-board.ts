@@ -266,25 +266,77 @@ const MERGEABLE_STATE_REASONS: Record<string, string> = {
 };
 
 export const PR_CI_UNKNOWN_REASON = "PR CI / mergeability not reported yet";
+export const PR_NO_CI_REASON = "No CI checks reported for PR";
+export const PR_REVIEWS_REQUIRED_REASON = "PR blocked: required reviews outstanding";
+export const PR_BLOCK_UNVERIFIED_REASON = "PR blocked: required checks could not be verified";
 
-export type PullRequestCiState = "passing" | "failing" | "conflicted" | "unknown";
+export type PullRequestCiState = "passing" | "failing" | "pending" | "missing" | "conflicted" | "unknown";
 
-/** Short live CI / mergeability state for the target PR pill. */
+type PullRequestLive = NonNullable<IssueExecutionStageApprovalPullRequest["live"]>;
+type PullRequestChecks = NonNullable<PullRequestLive["checks"]>;
+
+function isConflicted(live: PullRequestLive) {
+  return live.mergeable === false || live.mergeableState === "dirty";
+}
+
+/** Short live CI / mergeability state for the target PR pill. Never reflects the approval gate. */
 export function getPullRequestCiState(
   pr: Pick<IssueExecutionStageApprovalPullRequest, "live"> | null | undefined,
 ): PullRequestCiState {
   const live = pr?.live;
   if (!live) return "unknown";
-  if (live.mergeable === false || live.mergeableState === "dirty") return "conflicted";
+  if (isConflicted(live)) return "conflicted";
+  const checks = live.checks;
+  if (checks) {
+    if (checks.state === "none") return "missing";
+    return checks.state;
+  }
+  // Snapshot predates current-head check capture: only a clean aggregate state
+  // proves green CI. `blocked` / `unstable` may just be the approval gate.
   if (live.mergeableState && GREEN_MERGEABLE_STATES.has(live.mergeableState)) return "passing";
-  if (live.mergeableState === "unstable" || live.mergeableState === "blocked") return "failing";
   return "unknown";
 }
 
+function namedReason(prefix: string, names: string[]) {
+  if (names.length === 0) return prefix;
+  const shown = names.slice(0, 3).join(", ");
+  return `${prefix}: ${shown}${names.length > 3 ? ` +${names.length - 3}` : ""}`;
+}
+
 /**
- * Ready = open PR, no conflicts and checks green (or a non-PR approval).
- * Anything we cannot confirm — missing snapshot, `unknown` mergeable state —
- * is classified Blocked / Stale so the Board never approves on stale CI.
+ * GitHub folds the Paperclip approval gate into `mergeable_state`, so a PR
+ * awaiting this very approval reports `blocked` (required gate) or `unstable`
+ * (non-required gate) with green CI. Accept that only when the gate provably
+ * explains the state: every other check is green, the branch rules were read,
+ * every other required check reported, and no approving reviews are required.
+ */
+function isBlockedOnlyByApprovalGate(mergeableState: string, checks: PullRequestChecks) {
+  if (checks.state !== "passing") return false;
+  if (checks.approvalGate === "success") return false;
+  if (mergeableState === "unstable") {
+    return checks.approvalGate === "failure" || checks.approvalGate === "pending";
+  }
+  if (mergeableState !== "blocked") return false;
+  return (
+    checks.requiredContexts !== null &&
+    checks.approvalGateRequired &&
+    checks.requiredApprovingReviewCount === 0
+  );
+}
+
+function blockedReason(mergeableState: string, checks: PullRequestChecks) {
+  if (mergeableState !== "blocked") return MERGEABLE_STATE_REASONS[mergeableState] ?? PR_CI_UNKNOWN_REASON;
+  if (checks.requiredContexts === null) return PR_BLOCK_UNVERIFIED_REASON;
+  if ((checks.requiredApprovingReviewCount ?? 0) > 0) return PR_REVIEWS_REQUIRED_REASON;
+  return MERGEABLE_STATE_REASONS.blocked!;
+}
+
+/**
+ * Ready = open PR, no conflicts and current-head CI green (or a non-PR approval).
+ * CI comes from the PR's own check runs / statuses with the approval gate
+ * excluded, so awaiting Board approval never reads as red CI. Anything we
+ * cannot confirm — missing snapshot, unknown mergeability, unreported CI — is
+ * classified Blocked / Stale so the Board never approves on stale CI.
  */
 export function getApprovalReadiness(approval: Pick<Approval, "type" | "payload">): ApprovalReadinessInfo {
   if (approval.type !== "issue_execution_stage") {
@@ -305,14 +357,31 @@ export function getApprovalReadiness(approval: Pick<Approval, "type" | "payload"
   const statusReason = status ? (PR_BLOCKED_REASONS[status] ?? null) : null;
   if (statusReason) return { readiness: "blocked", reason: statusReason, prResolved };
 
-  if (!live) return { readiness: "blocked", reason: PR_CI_UNKNOWN_REASON, prResolved };
-  if (live.mergeable === false) return { readiness: "blocked", reason: MERGEABLE_STATE_REASONS.dirty!, prResolved };
+  const blocked = (reason: string): ApprovalReadinessInfo => ({ readiness: "blocked", reason, prResolved });
+  if (!live) return blocked(PR_CI_UNKNOWN_REASON);
+  if (isConflicted(live)) return blocked(MERGEABLE_STATE_REASONS.dirty!);
+
   const mergeableState = live.mergeableState;
-  if (mergeableState && GREEN_MERGEABLE_STATES.has(mergeableState)) {
+  const green = Boolean(mergeableState && GREEN_MERGEABLE_STATES.has(mergeableState));
+  const checks = live.checks ?? null;
+  if (!checks) {
+    // Legacy snapshot without current-head checks: only a clean state is proof.
+    if (green) return { readiness: "ready", reason: null, prResolved };
+    return blocked(PR_CI_UNKNOWN_REASON);
+  }
+
+  if (checks.state === "failing") return blocked(namedReason("PR checks failing", checks.failedNames));
+  if (checks.state === "pending") return blocked(namedReason("PR checks pending", checks.pendingNames));
+  if (checks.state === "none") return blocked(PR_NO_CI_REASON);
+
+  if (green) return { readiness: "ready", reason: null, prResolved };
+  if (!mergeableState || mergeableState === "unknown" || live.mergeable === null) {
+    return blocked(PR_CI_UNKNOWN_REASON);
+  }
+  if (isBlockedOnlyByApprovalGate(mergeableState, checks)) {
     return { readiness: "ready", reason: null, prResolved };
   }
-  const reason = (mergeableState && MERGEABLE_STATE_REASONS[mergeableState]) ?? PR_CI_UNKNOWN_REASON;
-  return { readiness: "blocked", reason, prResolved };
+  return blocked(blockedReason(mergeableState, checks));
 }
 
 export const PR_RESOLVED_NEXT_STEP = "Closes leftover approval stage (PR already merged/closed).";
