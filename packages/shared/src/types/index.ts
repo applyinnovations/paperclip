@@ -727,6 +727,7 @@ export type {
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
   IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
   IssueScheduledRetry,

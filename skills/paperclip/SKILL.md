@@ -323,8 +323,22 @@ The array **replaces** the current set on each update — send `[]` to clear. Is
 
 - `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — all `blockedBy` issues reached `done`; dependent's assignee is woken.
 - `PAPERCLIP_WAKE_REASON=issue_children_completed` — all direct children reached a terminal state (`done`/`cancelled`); parent's assignee is woken.
+- `PAPERCLIP_WAKE_REASON=issue_blocker_cancelled` — a blocker of your issue was cancelled and your issue still lists it. Fires once per cancel; the payload has `issueId` (your issue), `cancelledBlockerIssueId` and the remaining `blockerIssueIds`. A system comment on the issue says the same. A user-owned or unassigned issue gets an Inbox card instead.
 
-`cancelled` blockers do **not** count as resolved — remove or replace them explicitly before expecting `issue_blockers_resolved`.
+`cancelled` blockers do **not** count as resolved, and `issue_blockers_resolved` never fires for them. When you get `issue_blocker_cancelled`, do one of these, then stop:
+
+- **Re-point:** set `blockedByIssueIds` to the issue that replaces the cancelled one.
+- **Clear:** remove the cancelled blocker from `blockedByIssueIds` if your issue can go ahead without it.
+- **Close:** set your issue to `cancelled` or `done` if it is no longer needed. This is allowed while every unresolved blocker is cancelled. A blocker that is still open keeps the 409, and moving to `todo`/`in_progress` still needs a re-point or clear first.
+
+**Cancelling an issue that blocks others:** if other work replaces it, name the replacement so its dependents are re-pointed for you, in the same request:
+
+```json
+PATCH /api/issues/{issueId}
+{ "status": "cancelled", "replacementIssueId": "id-of-replacement", "comment": "Superseded by APP-123" }
+```
+
+Every open issue it blocks then waits on the replacement instead, and each gets a comment naming both. The same rules as `blockedByIssueIds` apply (same company, no self-blocks, no cycles); a rejected replacement returns 422 and the issue is not cancelled. If the replacement is already `done` and nothing else is pending, the dependent gets the normal `issue_blockers_resolved` wake.
 
 ## Requesting Board Approval
 
