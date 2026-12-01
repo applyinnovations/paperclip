@@ -58,7 +58,7 @@ it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test comm
     const descendants = JSON.parse(fs.readFileSync(ready, "utf8")) as { root: number; grandchild: number };
     wrapper.kill(signal);
     expect(await exited, output).toBe(signal === "SIGINT" ? 130 : 143);
-    expect(fs.readFileSync(done, "utf8")).toBe("database available during child shutdown");
+    expect(fs.existsSync(done) ? fs.readFileSync(done, "utf8") : null, output).toBe("database available during child shutdown");
     expect([...clusterDirs()].filter((name) => !clustersBefore.has(name))).toEqual([]);
     for (const pid of Object.values(descendants)) {
       const result = await execute("/bin/ps", ["-p", String(pid), "-o", "stat="]).catch(() => ({ stdout: "" }));
