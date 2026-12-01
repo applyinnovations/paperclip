@@ -234,6 +234,12 @@ export function resolveBundledPluginInstalls(
   return resolved;
 }
 
+/**
+ * Stable `event` field on the warnings logged while a bundled plugin waits in
+ * `upgrade_pending`. Log-based alerts match on it.
+ */
+export const BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT = "bundled_plugin.upgrade_pending";
+
 interface RegistryPluginRow {
   id: string;
   pluginKey: string;
@@ -304,12 +310,13 @@ async function reconcileBundledPluginManifest(
     if (!verifiedManifest && !bundleManifestExists(install.localPath)) return;
     const bundleManifest = verifiedManifest ?? await deps.loader.loadManifest(install.localPath);
     if (!bundleManifest) return;
-    let requiresApproval = false;
+    let addedCapabilities: string[] = [];
     if (install.distribution) {
       assertDistributionManifestCapabilities(bundleManifest);
       const approved = new Set(existing.manifestJson.capabilities ?? []);
-      requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      addedCapabilities = bundleManifest.capabilities.filter((capability) => !approved.has(capability));
     }
+    const requiresApproval = addedCapabilities.length > 0;
     const rebindPackage = !preservePackagePath && install.distribution && existing.packagePath !== install.localPath && existing.status !== "uninstalled";
     const refreshDistribution = install.distribution && !isDeepStrictEqual(bundleManifest, existing.manifestJson);
     if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution) return;
@@ -330,7 +337,24 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    if (requiresApproval) return "upgrade_pending";
+    if (requiresApproval) {
+      // Loud on purpose: the plugin is now unavailable (fail closed) until
+      // an operator enables it, and anything that depends on it stops. A
+      // single info line was easy to miss in an incident (APP-1543).
+      deps.logger.warn(
+        {
+          event: BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT,
+          pluginId: existing.id,
+          pluginKey: install.pluginKey,
+          previousStatus: existing.status,
+          fromVersion: existing.version,
+          toVersion: bundleManifest.version,
+          addedCapabilities,
+        },
+        "bundled plugin entered upgrade_pending: the shipped bundle adds capabilities that need operator approval; the plugin is unavailable until an operator enables it",
+      );
+      return "upgrade_pending";
+    }
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
@@ -440,6 +464,20 @@ export async function ensureBundledPlugins(
         // before loadAll resolves the worker. Configuration and status stay put.
         const reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
         if (reconciledStatus === "upgrade_pending") continue;
+        if (existing.status === "upgrade_pending") {
+          // Still waiting on an operator from an earlier boot. Repeat the
+          // warning every boot so the outage stays visible in the logs.
+          deps.logger.warn(
+            {
+              event: BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT,
+              pluginId: existing.id,
+              pluginKey: install.pluginKey,
+              version: existing.version,
+            },
+            "bundled plugin is still in upgrade_pending and unavailable; an operator must enable it to approve its new capabilities",
+          );
+          continue;
+        }
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
           continue;

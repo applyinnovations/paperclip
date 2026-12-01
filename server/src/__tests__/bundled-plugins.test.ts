@@ -13,6 +13,7 @@ import {
   resolveSelfHostedAutoInstallKeys,
   type BundledPluginProvisionerDeps,
   type ResolvedBundledPlugin,
+  BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT,
 } from "../services/bundled-plugins.js";
 
 const CATALOG_ROOT = "/app/packages/plugins";
@@ -503,12 +504,21 @@ describe("ensureBundledPlugins", () => {
     expect(updateStatus).not.toHaveBeenCalled();
     expect(installPlugin).not.toHaveBeenCalled();
     expect(deps.lifecycle.load).not.toHaveBeenCalled();
+    expect(deps.logger.warn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ event: BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT, pluginKey: "acme.widget", previousStatus: status, addedCapabilities: ["issues.read"] }),
+      expect.stringContaining("entered upgrade_pending"),
+    );
 
-    // A later boot must leave the approval gate in place.
+    // A later boot must leave the approval gate in place, and say so again.
     vi.mocked(deps.registry.getByKey).mockResolvedValue({ id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.0", packagePath: localPath, manifestJson: replacement });
     await ensureBundledPlugins([{ ...distribution, distribution }], deps, { reinstallUninstalled: true });
     expect(update).toHaveBeenCalledTimes(1);
     expect(updateStatus).not.toHaveBeenCalled();
+    expect(deps.logger.warn).toHaveBeenCalledTimes(2);
+    expect(deps.logger.warn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: BUNDLED_PLUGIN_UPGRADE_PENDING_EVENT, pluginKey: "acme.widget" }),
+      expect.stringContaining("still in upgrade_pending"),
+    );
   });
 
   it("does not save an inconsistent distribution manifest", async () => {
