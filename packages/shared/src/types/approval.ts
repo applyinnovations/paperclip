@@ -42,6 +42,15 @@ export interface IssueExecutionStageApprovalPullRequestLive {
    * could not be read.
    */
   checks?: IssueExecutionStageApprovalPullRequestChecks | null;
+  /** Current PR head commit per the cached snapshot. */
+  headSha?: string | null;
+  /**
+   * True when the cached CI / mergeability was captured for an older head than
+   * `headSha` (e.g. a push webhook advanced the head before checks refreshed).
+   * `checks`, `mergeable` and `mergeableState` are nulled in that case; the PR
+   * must not be treated as Ready until the current head's checks are captured.
+   */
+  headChecksStale?: boolean;
   additions: number | null;
   deletions: number | null;
   changedFiles: number | null;

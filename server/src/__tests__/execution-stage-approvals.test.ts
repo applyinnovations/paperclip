@@ -309,6 +309,8 @@ describePostgres("unified execution-stage approvals", () => {
       mergeable: false,
       mergeableState: "dirty",
       checks: null,
+      headSha: null,
+      headChecksStale: false,
       additions: 12,
       deletions: 4,
       changedFiles: 3,
@@ -329,9 +331,26 @@ describePostgres("unified execution-stage approvals", () => {
       approvalGateRequired: true,
     };
     await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", headSha: "abc123", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({
+      headSha: "abc123", headChecksStale: false, mergeable: true, mergeableState: "blocked", checks,
+    });
+
+    // Head advanced (push) but the cached checks/mergeability are still head
+    // abc123's: none of it may vouch for the new head.
+    await db.update(externalObjects)
+      .set({ data: { provider: "github", state: "open", headSha: "def456", mergeable: true, mergeableState: "blocked", checks } })
+      .where(eq(externalObjects.id, snapshot!.id));
+    expect(await listLive()).toMatchObject({
+      headSha: "def456", headChecksStale: true, mergeable: null, mergeableState: null, checks: null,
+    });
+
+    // Checks without a provable head are not trusted either.
+    await db.update(externalObjects)
       .set({ data: { provider: "github", state: "open", mergeable: true, mergeableState: "blocked", checks } })
       .where(eq(externalObjects.id, snapshot!.id));
-    expect(await listLive()).toMatchObject({ mergeable: true, mergeableState: "blocked", checks });
+    expect(await listLive()).toMatchObject({ headChecksStale: true, checks: null, mergeableState: null });
 
     await db.delete(externalObjects).where(eq(externalObjects.id, snapshot!.id));
     await db.delete(issues).where(eq(issues.id, seeded.issueId));

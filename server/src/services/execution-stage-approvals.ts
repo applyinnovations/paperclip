@@ -124,11 +124,21 @@ export function toPullRequestLiveState(row: {
   lastResolvedAt: Date | null;
 }): IssueExecutionStageApprovalPullRequestLive {
   const data = row.data ?? {};
+  const headSha = typeof data.headSha === "string" && data.headSha ? data.headSha : null;
+  const checks = toPullRequestChecks(data.checks);
+  // Checks, `mergeable` and `mergeable_state` are captured together for one
+  // head. If that head is not provably the current one (a push webhook can
+  // advance `headSha` before checks refresh), none of them may vouch for it.
+  const headChecksStale =
+    checks !== null &&
+    (!headSha || !checks.headSha || checks.headSha.toLowerCase() !== headSha.toLowerCase());
   return {
     state: row.statusKey ?? (typeof data.state === "string" ? data.state : null),
-    mergeable: typeof data.mergeable === "boolean" ? data.mergeable : null,
-    mergeableState: typeof data.mergeableState === "string" ? data.mergeableState : null,
-    checks: toPullRequestChecks(data.checks),
+    mergeable: !headChecksStale && typeof data.mergeable === "boolean" ? data.mergeable : null,
+    mergeableState: !headChecksStale && typeof data.mergeableState === "string" ? data.mergeableState : null,
+    checks: headChecksStale ? null : checks,
+    headSha,
+    headChecksStale,
     additions: nullableNumber(data.additions),
     deletions: nullableNumber(data.deletions),
     changedFiles: nullableNumber(data.changedFiles),

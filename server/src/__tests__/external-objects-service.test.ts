@@ -158,7 +158,7 @@ describe("GitHub external object provider", () => {
     } as any;
   }
 
-  function response(body: Record<string, unknown>, init: ResponseInit = {}) {
+  function response(body: Record<string, unknown> | unknown[], init: ResponseInit = {}) {
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json", etag: '"etag-1"', ...(init.headers ?? {}) },

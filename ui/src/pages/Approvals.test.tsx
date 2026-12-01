@@ -588,6 +588,8 @@ describe("Approvals page unified execution-stage cards", () => {
       variant("unknown", { ...GREEN_LIVE, mergeable: null, mergeableState: "unknown" }),
       variant("missing", null),
       variant("conflict", { ...GREEN_LIVE, mergeable: false, mergeableState: "dirty" }),
+      // Head A was green + gated; a push moved the head to B before B's checks were captured.
+      variant("pushed", { ...gatedBlocked, checks: GATED_CHECKS, headSha: "def", headChecksStale: true }),
     ]);
     mounted = await renderApprovals();
     const cards = () =>
@@ -608,7 +610,15 @@ describe("Approvals page unified execution-stage cards", () => {
       blockedTab.click();
     });
     expect(new Set(cards())).toEqual(
-      new Set(["issue-gated-failing", "issue-failing", "issue-pending", "issue-unknown", "issue-missing", "issue-conflict"]),
+      new Set([
+        "issue-gated-failing",
+        "issue-failing",
+        "issue-pending",
+        "issue-unknown",
+        "issue-missing",
+        "issue-conflict",
+        "issue-pushed",
+      ]),
     );
     const reasonFor = (key: string) =>
       mounted!.container
@@ -623,6 +633,9 @@ describe("Approvals page unified execution-stage cards", () => {
     expect(reasonFor("failing")).toBe("PR CI / mergeability not reported yet");
     expect(ciPill("failing")).toBe("CI unknown");
     expect(reasonFor("pending")).toBe("PR checks pending: ci / lint");
+    // New head B: head A's green checks no longer count.
+    expect(reasonFor("pushed")).toBe("PR has new commits: CI not yet reported for current head");
+    expect(ciPill("pushed")).toBe("CI unknown");
     expect(ciPill("pending")).toBe("CI pending");
     expect(reasonFor("unknown")).toBe("PR CI / mergeability not reported yet");
     expect(reasonFor("missing")).toBe("PR CI / mergeability not reported yet");

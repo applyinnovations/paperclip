@@ -269,6 +269,7 @@ export const PR_CI_UNKNOWN_REASON = "PR CI / mergeability not reported yet";
 export const PR_NO_CI_REASON = "No CI checks reported for PR";
 export const PR_REVIEWS_REQUIRED_REASON = "PR blocked: required reviews outstanding";
 export const PR_BLOCK_UNVERIFIED_REASON = "PR blocked: required checks could not be verified";
+export const PR_HEAD_CHECKS_STALE_REASON = "PR has new commits: CI not yet reported for current head";
 
 export type PullRequestCiState = "passing" | "failing" | "pending" | "missing" | "conflicted" | "unknown";
 
@@ -285,6 +286,8 @@ export function getPullRequestCiState(
 ): PullRequestCiState {
   const live = pr?.live;
   if (!live) return "unknown";
+  // Cached CI/mergeability belongs to an older head: nothing is known about this one.
+  if (live.headChecksStale) return "unknown";
   if (isConflicted(live)) return "conflicted";
   const checks = live.checks;
   if (checks) {
@@ -359,6 +362,9 @@ export function getApprovalReadiness(approval: Pick<Approval, "type" | "payload"
 
   const blocked = (reason: string): ApprovalReadinessInfo => ({ readiness: "blocked", reason, prResolved });
   if (!live) return blocked(PR_CI_UNKNOWN_REASON);
+  // Checked before anything else (incl. the legacy clean-state fallback): a
+  // newer head than the cached checks is untested, whatever the cache says.
+  if (live.headChecksStale) return blocked(PR_HEAD_CHECKS_STALE_REASON);
   if (isConflicted(live)) return blocked(MERGEABLE_STATE_REASONS.dirty!);
 
   const mergeableState = live.mergeableState;

@@ -13,6 +13,7 @@ import {
   PR_NO_CI_REASON,
   PR_REVIEWS_REQUIRED_REASON,
   PR_BLOCK_UNVERIFIED_REASON,
+  PR_HEAD_CHECKS_STALE_REASON,
   parseApprovalListPreferences,
   parseReviewWrapperTitle,
   selectTargetPullRequest,
@@ -261,6 +262,22 @@ describe("readiness", () => {
     expect(
       ready({ ...GATED, mergeableState: "unstable", checks: { ...GATED_CHECKS, approvalGateRequired: false } }).readiness,
     ).toBe("ready");
+  });
+
+  it("never lets a previous head's green checks vouch for a newly pushed head", () => {
+    const info = (live: Record<string, unknown>) =>
+      getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active", live: live as never })] }));
+    // As projected by the server after a push: old head's checks/mergeability dropped.
+    const pushed = { ...GATED, headSha: "def", headChecksStale: true, checks: null, mergeable: null, mergeableState: null };
+    expect(info(pushed)).toEqual({ readiness: "blocked", reason: PR_HEAD_CHECKS_STALE_REASON, prResolved: false });
+    expect(getPullRequestCiState(pr(1, { live: pushed as never }))).toBe("unknown");
+    // Even if stale green data leaks through, neither the gate exception nor
+    // the legacy clean-state fallback may restore Ready.
+    expect(info({ ...GATED, headSha: "def", headChecksStale: true }).readiness).toBe("blocked");
+    expect(info({ ...GREEN, headSha: "def", headChecksStale: true }).readiness).toBe("blocked");
+    expect(getPullRequestCiState(pr(1, { live: { ...GREEN, headChecksStale: true } as never }))).toBe("unknown");
+    // Once head B's own checks are captured, readiness follows them again.
+    expect(info({ ...GATED, headSha: "abc", headChecksStale: false }).readiness).toBe("ready");
   });
 
   it("keeps genuine failures blocked even when GitHub only reports aggregate blocked", () => {
