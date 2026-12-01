@@ -44,6 +44,13 @@ export interface InstanceGeneralSettings {
    * keeps it. Ignored when execution is unrestricted.
    */
   allowedSandboxProviders?: string[];
+  /**
+   * Regular expressions (case-insensitive) that an agent's hand-off to a user
+   * may not match in the issue title or description, such as a request to
+   * rerun CI. Absent = `DEFAULT_AGENT_HANDOFF_DENY_PATTERNS` (writing `null`
+   * restores them); `[]` turns the guard off. Board users are never affected.
+   */
+  agentHandoffDenyPatterns?: string[] | null;
 }
 
 export interface InstanceExperimentalSettings {

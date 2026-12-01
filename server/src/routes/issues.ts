@@ -21,7 +21,12 @@ import { assertNoCaseHandoffMutation } from "../services/heartbeat/case-handoff-
 import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
-import { markIssueReadSchema } from "@paperclipai/shared";
+import {
+  DEFAULT_AGENT_HANDOFF_DENY_PATTERNS,
+  agentHandoffDenyMessage,
+  markIssueReadSchema,
+  matchAgentHandoffDenyPattern,
+} from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
@@ -5157,6 +5162,37 @@ export function issueRoutes(
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  /**
+   * Refuse an agent's hand-off of a CI rerun or release retry to a user. The
+   * step owner reruns its own checks; the board's inbox holds only steps that
+   * need a human. Board and user actors are never affected. Patterns come from
+   * Instance → General `agentHandoffDenyPatterns` (absent = defaults, [] = off).
+   * An unreadable settings row falls back to the defaults, so the guard stays on.
+   */
+  async function assertAgentHandoffToUserAllowed(
+    req: Request,
+    input: { assigneeUserId: string | null | undefined; title: string | null | undefined; description: string | null | undefined },
+  ) {
+    if (req.actor.type !== "agent" || !input.assigneeUserId) return;
+    let patterns: readonly string[] = DEFAULT_AGENT_HANDOFF_DENY_PATTERNS;
+    try {
+      const configured = (await instanceSettings.getGeneral()).agentHandoffDenyPatterns;
+      if (Array.isArray(configured)) patterns = configured;
+    } catch (error) {
+      logger.warn({ err: error }, "agent hand-off guard: instance settings unreadable; using default patterns");
+    }
+    const match = matchAgentHandoffDenyPattern(input, patterns);
+    if (!match) return;
+    throw unprocessable(agentHandoffDenyMessage(match), {
+      code: "agent_handoff_ci_rerun_refused",
+      field: match.field,
+      matchedText: match.matchedText,
+      pattern: match.pattern,
+      ownerRole: match.ownerRole,
+      howTo: "Re-run a check (board-handoff / delivery-chain skill)",
+    });
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect) {
@@ -13242,6 +13278,11 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      await assertAgentHandoffToUserAllowed(req, {
+        assigneeUserId: rawCreateBody.assigneeUserId,
+        title: createBody.title,
+        description: createBody.description,
+      });
       await assertIssueEnvironmentSelection(
         companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -13643,6 +13684,11 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await assertAgentHandoffToUserAllowed(req, {
+        assigneeUserId: createBody.assigneeUserId as string | null | undefined,
+        title: createBody.title as string | null | undefined,
+        description: createBody.description as string | null | undefined,
+      });
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -13885,6 +13931,11 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
+        await assertAgentHandoffToUserAllowed(req, {
+          assigneeUserId: childBody.assigneeUserId,
+          title: childBody.title,
+          description: childBody.description,
+        });
         await assertIssueEnvironmentSelection(
           sourceIssue.companyId,
           childBody.executionWorkspaceSettings?.environmentId,
@@ -15411,6 +15462,17 @@ export function issueRoutes(
         });
       }
       if (assigneeWillChange && !transition.workflowControlledAssignment) {
+        // Review and approval stages move issues to users through the workflow;
+        // only an agent's own hand-off is checked here.
+        if (nextAssigneeUserId && nextAssigneeUserId !== existing.assigneeUserId) {
+          await assertAgentHandoffToUserAllowed(req, {
+            assigneeUserId: nextAssigneeUserId,
+            title: updateFields.title === undefined ? existing.title : (updateFields.title as string | null),
+            description: updateFields.description === undefined
+              ? existing.description
+              : (updateFields.description as string | null),
+          });
+        }
         if (!isAgentReturningIssueToCreator) {
           await assertCanAssignTasks(req, existing.companyId, {
             issueId: existing.id,

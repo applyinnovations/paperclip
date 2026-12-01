@@ -1831,6 +1831,17 @@ export {
 export type { ServerGitInfo, ServerGitLocalChanges, ServerInfoSnapshot } from "./types/server-info.js";
 
 export {
+  AGENT_HANDOFF_DENY_PATTERN_MAX_COUNT,
+  AGENT_HANDOFF_DENY_PATTERN_MAX_LENGTH,
+  DEFAULT_AGENT_HANDOFF_DENY_PATTERNS,
+  agentHandoffDenyMessage,
+  agentHandoffDenyPatternError,
+  matchAgentHandoffDenyPattern,
+  type AgentHandoffDenyField,
+  type AgentHandoffDenyMatch,
+} from "./agent-handoff-guard.js";
+
+export {
   getClosedIsolatedExecutionWorkspaceMessage,
   isClosedIsolatedExecutionWorkspace,
 } from "./execution-workspace-guards.js";
