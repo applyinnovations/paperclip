@@ -776,7 +776,7 @@ PATCH /api/agents/{agentId}/instructions-path
 }
 ```
 
-## Reading Agent Instruction Bundles
+To read an agent's instruction bundle:
 
 ```
 GET /api/agents/{agentId}/instructions-bundle
