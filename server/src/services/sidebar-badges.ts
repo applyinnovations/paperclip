@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { countPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
@@ -34,22 +35,30 @@ export function sidebarBadgeService(db: Db) {
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
         approvalReadCondition?: SQL<boolean>;
+        issueReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
       },
     ): Promise<SidebarBadges> => {
-      const actionableApprovals = await db
-        .select({ id: approvals.id, updatedAt: approvals.updatedAt })
-        .from(approvals)
-        .where(
-          and(
-            eq(approvals.companyId, companyId),
-            inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
-            extra?.approvalReadCondition,
+      const [storedApprovalsCount, executionStageApprovalsCount] = await Promise.all([
+        db
+          .select({ id: approvals.id, updatedAt: approvals.updatedAt })
+          .from(approvals)
+          .where(
+            and(
+              eq(approvals.companyId, companyId),
+              inArray(approvals.status, ACTIONABLE_APPROVAL_STATUSES),
+              extra?.approvalReadCondition,
+            ),
+          )
+          .then((rows) =>
+            rows.filter((row) => !isDismissed(extra?.dismissals ?? new Map(), `approval:${row.id}`, row.updatedAt)).length
           ),
-        )
-        .then((rows) =>
-          rows.filter((row) => !isDismissed(extra?.dismissals ?? new Map(), `approval:${row.id}`, row.updatedAt)).length
-        );
+        countPendingExecutionStageApprovals(db, companyId, {
+          readCondition: extra?.issueReadCondition,
+          dismissals: extra?.dismissals,
+        }),
+      ]);
+      const actionableApprovals = storedApprovalsCount + executionStageApprovalsCount;
 
       const recentRuns = db
         .select({

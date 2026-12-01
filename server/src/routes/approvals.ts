@@ -4,6 +4,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   createApprovalSchema,
+  parseIssueExecutionStageApprovalId,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
@@ -22,8 +23,13 @@ import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, 
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
-import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
+import { approvalReadSqlCondition, canActorReadApproval, issueReadSqlCondition } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import {
+  getPendingExecutionStageApproval,
+  listPendingExecutionStageApprovals,
+  resolveExecutionStageApproval,
+} from "../services/execution-stage-approvals.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -48,6 +54,22 @@ export function approvalRoutes(
   const router = Router();
   router.param("id", async (req, res, next, id) => {
     try {
+      const stageRef = parseIssueExecutionStageApprovalId(id);
+      if (stageRef) {
+        const readCondition = await issueReadSqlCondition(db, req.actor);
+        const projected = await getPendingExecutionStageApproval(
+          db,
+          stageRef.issueId,
+          stageRef.stageId,
+          readCondition,
+        );
+        if (!projected) {
+          res.status(404).json({ error: "Approval not found" });
+          return;
+        }
+        next();
+        return;
+      }
       if (!(await canActorReadApproval(db, req.actor, id))) {
         res.status(404).json({ error: "Approval not found" });
         return;
@@ -217,12 +239,36 @@ export function approvalRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
     const status = req.query.status as string | undefined;
-    const result = await svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor));
-    res.json(result.map((approval) => redactApprovalPayload(approval)));
+    const [storedApprovals, stageApprovals] = await Promise.all([
+      svc.list(companyId, status, await approvalReadSqlCondition(db, req.actor)),
+      !status || status === "pending"
+        ? listPendingExecutionStageApprovals(db, companyId, {
+            readCondition: await issueReadSqlCondition(db, req.actor),
+          })
+        : Promise.resolve([]),
+    ]);
+    res.json([...storedApprovals, ...stageApprovals].map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
     const id = req.params.id as string;
+    const stageRef = parseIssueExecutionStageApprovalId(id);
+    if (stageRef) {
+      const projected = await getPendingExecutionStageApproval(
+        db,
+        stageRef.issueId,
+        stageRef.stageId,
+        await issueReadSqlCondition(db, req.actor),
+      );
+      if (!projected || !hasCompanyAccess(req, projected.companyId)) {
+        res.status(404).json({ error: "Approval not found" });
+        return;
+      }
+      assertCompanyAccess(req, projected.companyId);
+      if (!(await assertApprovalAccessAllowed(req, res, projected.companyId))) return;
+      res.json(redactApprovalPayload(projected));
+      return;
+    }
     const approval = await getAccessibleResource(req, res, svc.getById(id), "Approval not found");
     if (!approval) return;
     if (!(await assertApprovalAccessAllowed(req, res, approval.companyId))) return;
@@ -293,9 +339,51 @@ export function approvalRoutes(
     res.json(issues);
   });
 
+  async function handleExecutionStageApprovalResolution(
+    req: Request,
+    res: any,
+    stageRef: { issueId: string; stageId: string },
+    action: "approve" | "request_changes",
+  ) {
+    const projected = await getPendingExecutionStageApproval(
+      db,
+      stageRef.issueId,
+      stageRef.stageId,
+      await issueReadSqlCondition(db, req.actor),
+    );
+    if (!projected || !hasCompanyAccess(req, projected.companyId)) {
+      res.status(404).json({ error: "Approval not found" });
+      return;
+    }
+    assertCompanyAccess(req, projected.companyId);
+    if (!(await assertApprovalAccessAllowed(req, res, projected.companyId))) return;
+
+    const decidedByUserId = req.actor.userId ?? "board";
+    const { approval } = await resolveExecutionStageApproval(db, {
+      issueId: stageRef.issueId,
+      expectedStageId: stageRef.stageId,
+      action,
+      decisionNote: req.body.decisionNote,
+      actor: {
+        actorType: "user",
+        actorId: decidedByUserId,
+        agentId: null,
+        runId: null,
+      },
+      allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
+      heartbeat,
+    });
+    res.json(redactApprovalPayload(approval));
+  }
+
   router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
+    const stageRef = parseIssueExecutionStageApprovalId(id);
+    if (stageRef) {
+      await handleExecutionStageApprovalResolution(req, res, stageRef, "approve");
+      return;
+    }
     if (!(await requireApprovalAccess(req, id))) {
       res.status(404).json({ error: "Approval not found" });
       return;
@@ -412,6 +500,11 @@ export function approvalRoutes(
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
+    const stageRef = parseIssueExecutionStageApprovalId(id);
+    if (stageRef) {
+      await handleExecutionStageApprovalResolution(req, res, stageRef, "request_changes");
+      return;
+    }
     if (!(await requireApprovalAccess(req, id))) {
       res.status(404).json({ error: "Approval not found" });
       return;
@@ -450,6 +543,11 @@ export function approvalRoutes(
     async (req, res) => {
       assertBoard(req);
       const id = req.params.id as string;
+      const stageRef = parseIssueExecutionStageApprovalId(id);
+      if (stageRef) {
+        await handleExecutionStageApprovalResolution(req, res, stageRef, "request_changes");
+        return;
+      }
       if (!(await requireApprovalAccess(req, id))) {
         res.status(404).json({ error: "Approval not found" });
         return;

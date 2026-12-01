@@ -724,13 +724,21 @@ export const PROJECT_COLORS = [
   "#3b82f6", // blue
 ] as const;
 
-export const APPROVAL_TYPES = [
+export const CREATABLE_APPROVAL_TYPES = [
   "hire_agent",
   "approve_ceo_strategy",
   "budget_override_required",
   "request_board_approval",
 ] as const;
+export type CreatableApprovalType = (typeof CREATABLE_APPROVAL_TYPES)[number];
+
+export const APPROVAL_TYPES = [
+  ...CREATABLE_APPROVAL_TYPES,
+  "issue_execution_stage",
+] as const;
 export type ApprovalType = (typeof APPROVAL_TYPES)[number];
+
+export const ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX = "issue-stage:" as const;
 
 export const APPROVAL_STATUSES = [
   "pending",

@@ -11,7 +11,7 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import type { Agent, AttentionDetailImage, AttentionItem } from "@paperclipai/shared";
+import type { Agent, Approval, AttentionDetailImage, AttentionItem } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { approvalsApi } from "../api/approvals";
@@ -49,6 +49,7 @@ import {
 } from "./ui/dropdown-menu";
 import { AttentionInteractionResolver } from "./AttentionInteractionResolver";
 import { DecisionResolver } from "./DecisionResolver";
+import { ExecutionStageApprovalCard } from "./ExecutionStageApprovalCard";
 import { StalledReviewActions } from "./StalledReviewActions";
 import { readIssueReviewPolicyMetadata } from "../lib/review-policy";
 
@@ -803,7 +804,22 @@ function InlineResolver({
   }
 
   if (item.sourceKind === "review") {
-    // Inline only for stalled reviews (server sets inlineResolvable then); the
+    const executionStageApproval =
+      item.subject.metadata?.executionStageApproval &&
+      typeof item.subject.metadata.executionStageApproval === "object"
+        ? (item.subject.metadata.executionStageApproval as Approval)
+        : null;
+    if (executionStageApproval) {
+      return (
+        <ExecutionStageApprovalCard
+          approval={executionStageApproval}
+          agents={agentMap ? [...agentMap.values()] : undefined}
+          embedded
+          footerSlot={toggle}
+        />
+      );
+    }
+    // Inline for stalled reviews (server sets inlineResolvable then); the
     // subject IS the issue, so its id is the decision target.
     return (
       <StalledReviewActions

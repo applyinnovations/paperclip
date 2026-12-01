@@ -3832,13 +3832,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const cancelSupersededQueuedHolder = async (
             candidate: typeof heartbeatRuns.$inferSelect,
             candidateManualHold: boolean,
+            source: "execution_lock" | "legacy_lookup",
           ): Promise<boolean> => {
             if (candidateManualHold || candidate.status !== "queued") {
               return false;
             }
-            const differentOwner =
-              candidate.agentId !== issue.assigneeAgentId ||
-              candidate.agentId !== agentId;
+            // Only a holder stamped on the execution lock for an agent that is
+            // no longer the assignee is a reassignment. A wake from some other
+            // agent (mention, same-named agent, comment batch) must defer behind
+            // the assignee's queued run, not cancel it. The legacy lookup has no
+            // ownership signal, so only superseded reopened-via-comment wakes are
+            // cancelled there.
+            const notAssignee =
+              Boolean(issue.assigneeAgentId) &&
+              candidate.agentId !== issue.assigneeAgentId;
+            const differentOwner = source === "execution_lock" && notAssignee;
             const candidateWakeReason = readNonEmptyString(
               parseObject(candidate.contextSnapshot).wakeReason,
             );
@@ -3854,10 +3862,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             await notifyCancelledWorkspacePreservation(tx, { companyId: candidate.companyId, runId: candidate.id });
             await notifyUnsafeWorkspaceExportRunChange(tx, candidate);
             await notifyChatRunMilestones(tx, { companyId: candidate.companyId, issueId: issue.id });
-            const errorMessage = differentOwner
+            const errorMessage = notAssignee
               ? "Execution lock released after issue reassigned to a different agent"
               : "Queued reopened-via-comment wake superseded by issue transition";
-            const errorCode = differentOwner
+            const errorCode = notAssignee
               ? "lock_released_on_reassignment"
               : "issue_status_changed";
             const cancelled = await tx
@@ -3904,6 +3912,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             (await cancelSupersededQueuedHolder(
               activeExecutionRun,
               Boolean(manualExecutionHold),
+              "execution_lock",
             ))
           ) {
             activeExecutionRun = null;
@@ -3949,7 +3958,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 tx as unknown as Db,
                 { companyId: issue.companyId, runId: legacyRun.id, issueId: issue.id },
               );
-              if (await cancelSupersededQueuedHolder(legacyRun, Boolean(legacyManualHold))) {
+              if (await cancelSupersededQueuedHolder(legacyRun, Boolean(legacyManualHold), "legacy_lookup")) {
                 continue;
               }
               activeExecutionRun = legacyRun;

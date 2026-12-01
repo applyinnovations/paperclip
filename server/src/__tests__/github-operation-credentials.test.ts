@@ -580,7 +580,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const result = await resolveGitHubOperationCredentials(db, unconnected, { githubApp });
       expect(result).toMatchObject({ status: "available", source: "app", login: "paperclip-xlab-now[bot]" });
       expect(result.env.GH_TOKEN).toBe("ghs_app_installation");
-      expect(githubApp.resolve).toHaveBeenCalledWith(unconnected.companyId);
+      expect(githubApp.resolve).toHaveBeenCalledWith(unconnected.companyId, { profile: "write" });
       const history = await db
         .select()
         .from(runIdentityContexts)
@@ -607,6 +607,46 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         githubApp: { resolve: async () => ({ status: "unavailable" as const, error: "The GitHub App could not issue an installation token" }) },
       })).toMatchObject({ status: "unavailable", source: "app", env: {} });
     });
+    it.each(["review", "read-only"] as const)(
+      "gives a %s-profile agent only a down-scoped App token, never a personal connection token",
+      async (profile) => {
+        const githubApp = {
+          resolve: vi.fn(async () => ({
+            status: "available" as const,
+            credential: {
+              token: `ghs_${profile}_installation`,
+              source: "github_app" as const,
+              secretName: null,
+              githubIdentity: { userId: "4242", login: "example-app[bot]" },
+              identitySource: "app" as const,
+            },
+            expiresAt: "2026-01-01T01:00:00.000Z",
+            appId: "1",
+            installationId: "2",
+          })),
+        };
+        const connected = await seed();
+        await grant(connected, "A");
+        await switchTo(connected, "A");
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, connected.agentId));
+        const result = await resolveGitHubOperationCredentials(db, connected, { githubApp });
+        expect(result).toMatchObject({ status: "available", source: "app", tokenProfile: profile });
+        expect(result.env.GH_TOKEN).toBe(`ghs_${profile}_installation`);
+        expect(JSON.stringify(result)).not.toContain("test-token-A");
+        expect(githubApp.resolve).toHaveBeenCalledWith(connected.companyId, { profile });
+        const [saved] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, result.identityContextId!));
+        expect(saved?.github).toMatchObject({ status: "available", source: "app", tokenProfile: profile });
+
+        // Without an App the agent gets nothing; "unavailable" keeps git from falling back to legacy tokens.
+        const noApp = await seed();
+        await grant(noApp, "A");
+        await switchTo(noApp, "A");
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, noApp.agentId));
+        expect(await resolveGitHubOperationCredentials(db, noApp, {
+          githubApp: { resolve: async () => ({ status: "not_applicable" as const }) },
+        })).toMatchObject({ status: "unavailable", source: "app", tokenProfile: profile, env: {} });
+      },
+    );
     it("does not resolve the company default person's GitHub", async () => {
       const input = await seed();
       await grant(input, "A");
