@@ -1238,8 +1238,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  const issueClosed = input.issue.status === "done" || input.issue.status === "cancelled";
+  // Reopening a closed issue straight into review (e.g. its PR gained a new
+  // head after the earlier approval) starts a fresh review cycle below instead
+  // of dropping the stage state and leaving nobody to review it (APP-1401).
+  const reopeningClosedIssueForReview = issueClosed && requestedStatus === "in_review";
   if (
-    (input.issue.status === "done" || input.issue.status === "cancelled") &&
+    issueClosed &&
+    !reopeningClosedIssueForReview &&
     requestedStatus &&
     requestedStatus !== "done" &&
     requestedStatus !== "cancelled"
@@ -1627,9 +1633,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // `in_review` hand-off is rejected for having no review path (APP-1401).
   const freshCycleState =
     requestedStatus === "in_review" &&
-    existingState?.status === COMPLETED_STATUS &&
-    nextPendingStage(input.policy, existingState) === null
-      ? buildFreshReviewCycleState(existingState, currentAssignee)
+    (reopeningClosedIssueForReview ||
+      (existingState?.status === COMPLETED_STATUS &&
+        nextPendingStage(input.policy, existingState) === null))
+      ? buildFreshReviewCycleState(existingState ?? blankExecutionState(), currentAssignee)
       : null;
   const cycleState = freshCycleState ?? existingState;
 

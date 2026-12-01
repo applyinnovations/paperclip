@@ -602,6 +602,10 @@ const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
 // dispatched by the sweep once the hand-off has had this long to start its own
 // assignment wake.
 export const EXECUTION_REVIEW_DISPATCH_GRACE_MS = 2 * 60_000;
+// After a dispatch for such a review is itself refused (blocked dependencies,
+// budget settling, not invokable, ...), wait this long before asking again so a
+// persistent refusal does not write a skipped wake on every sweep.
+export const EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS = 15 * 60_000;
 // Run cancellations that mean "this issue moved to someone else", not "this
 // run failed". A reviewer run that ended this way belongs to an earlier
 // ownership period, so it is no evidence about the current review cycle.
@@ -1833,6 +1837,29 @@ export function recoveryService(
       )
       .limit(1)
       .then((rows) => Boolean(rows[0]));
+  }
+
+  async function latestSkippedIssueWakeAt(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    since: Date,
+  ): Promise<Date | null> {
+    return db
+      .select({ finishedAt: agentWakeupRequests.finishedAt })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.status, "skipped"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          gte(agentWakeupRequests.finishedAt, since),
+        ),
+      )
+      .orderBy(desc(agentWakeupRequests.finishedAt))
+      .limit(1)
+      .then((rows) => rows[0]?.finishedAt ?? null);
   }
 
   async function hasQueuedIssueWake(
@@ -5261,6 +5288,17 @@ export function recoveryService(
             (await hasQueuedIssueWake(issue.companyId, issue.id, participantAgentId)) ||
             (await isInvocationBudgetBlocked(issue, participantAgentId))
           ) {
+            result.skipped += 1;
+            continue;
+          }
+          const refusedAt = await latestSkippedIssueWakeAt(
+            issue.companyId,
+            issue.id,
+            participantAgentId,
+            new Date(recoveryNow.getTime() - EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS),
+          );
+          if (refusedAt) {
+            opts?.onDeferredDeadline?.(refusedAt.getTime() + EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS);
             result.skipped += 1;
             continue;
           }

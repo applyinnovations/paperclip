@@ -10859,6 +10859,29 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(await findReviewDispatchRun(agentId, runId)).toBeNull();
   });
 
+  it("backs off dispatching a reviewer whose review wake was just refused (APP-1401)", async () => {
+    const { companyId, agentId, issueId, runId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "none" });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_dependencies_blocked",
+      payload: { issueId },
+      status: "skipped",
+      finishedAt: new Date(Date.now() - 60_000),
+    });
+    const deadlines: number[] = [];
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({
+      onDeferredDeadline: (at) => deadlines.push(at),
+    });
+    expect(result.reviewParticipantRequeued).toBe(0);
+    expect(deadlines.length).toBe(1);
+    expect(await findReviewDispatchRun(agentId, runId)).toBeNull();
+  });
+
   it("re-enqueues a stranded execution-review participant when another agent has a queued issue wake", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();
