@@ -3626,6 +3626,27 @@ describe("executor is the only participant of a later stage", () => {
     expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
   });
 
+  it("re-pends a review with no executor when the re-pending actor is the only later approver", () => {
+    // Created directly in review (returnAssignee null): nobody is excluded
+    // from a later stage, so the actor must not be treated as the executor.
+    const policy = boardApprovalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: pendingReviewState(policy, null),
+      },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+    });
+    expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId, assigneeUserId: null });
+    expect(result.patch.executionState).toMatchObject({ status: "pending", returnAssignee: null });
+  });
+
   it("rejects a board assignee override that would re-pend a review whose executor is the only approver", () => {
     const policy = makePolicy([
       { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: ctoAgentId }] },

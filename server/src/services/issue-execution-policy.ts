@@ -1268,7 +1268,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy!,
         stage: activeStage,
         completedStageIds: existingState?.completedStageIds ?? [],
-        executor: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        executor: existingState?.returnAssignee ?? null,
         action: "Cannot re-open this review",
       });
     };
