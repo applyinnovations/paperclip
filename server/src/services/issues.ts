@@ -5,6 +5,11 @@ import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-re
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import {
+  findCycleCreatingBlockers,
+  loadCompanyBlockingEdges,
+  repairBlockingCycles,
+} from "./issue-blocking-cycles.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -7636,38 +7641,21 @@ export function issueService(db: Db) {
   ) {
     if (blockerIssueIds.length === 0) return;
 
-    const rows = await dbOrTx
-      .select({
-        blockerIssueId: issueRelations.issueId,
-        blockedIssueId: issueRelations.relatedIssueId,
-      })
-      .from(issueRelations)
-      .where(
-        and(
-          eq(issueRelations.companyId, companyId),
-          eq(issueRelations.type, "blocks"),
-        ),
-      );
-
-    const adjacency = new Map<string, string[]>();
-    for (const row of rows) {
-      const list = adjacency.get(row.blockerIssueId) ?? [];
-      list.push(row.blockedIssueId);
-      adjacency.set(row.blockerIssueId, list);
-    }
-
-    for (const blockerIssueId of blockerIssueIds) {
-      const queue = [...(adjacency.get(issueId) ?? [])];
-      const visited = new Set<string>([issueId]);
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        if (current === blockerIssueId) {
-          throw unprocessable("Blocking relations cannot contain cycles");
-        }
-        if (visited.has(current)) continue;
-        visited.add(current);
-        queue.push(...(adjacency.get(current) ?? []));
-      }
+    const edges = await loadCompanyBlockingEdges(dbOrTx, companyId);
+    // Re-asserting an edge that already exists cannot create a new cycle. Only
+    // newly added blockers are checked, so a pre-existing cycle (repaired by
+    // repairBlockingCycles) never makes unrelated updates of its members fail.
+    const existingBlockerIds = new Set(
+      edges
+        .filter((edge) => edge.blockedIssueId === issueId)
+        .map((edge) => edge.blockerIssueId),
+    );
+    const added = blockerIssueIds.filter((id) => !existingBlockerIds.has(id));
+    const cyclic = findCycleCreatingBlockers(edges, issueId, added);
+    if (cyclic.length > 0) {
+      throw unprocessable("Blocking relations cannot contain cycles", {
+        cyclicBlockerIssueIds: cyclic,
+      });
     }
   }
 
@@ -8910,6 +8898,24 @@ export function issueService(db: Db) {
       if (!issue) throw notFound("Issue not found");
       return getCurrentScheduledRetryForIssue(issue.id, issue.companyId);
     },
+
+    /** Candidate blockers that would close a cycle if added as blockers of `issueId`. */
+    findCycleCreatingBlockers: async (
+      companyId: string,
+      issueId: string,
+      candidateBlockerIssueIds: string[],
+    ) =>
+      findCycleCreatingBlockers(
+        await loadCompanyBlockingEdges(db, companyId),
+        issueId,
+        candidateBlockerIssueIds,
+      ),
+
+    repairBlockingCycles: (input: {
+      companyId: string;
+      issueIds?: string[];
+      reason: string;
+    }) => repairBlockingCycles(db, input),
 
     getRelationSummaries: async (issueId: string) => {
       const issue = await db

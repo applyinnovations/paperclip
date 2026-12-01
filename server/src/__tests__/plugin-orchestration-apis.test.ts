@@ -730,6 +730,33 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     ).rejects.toThrow("Issue is blocked by unresolved blockers");
   });
 
+  it("breaks a blocking cycle that holds a plugin wakeup", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const reviewIssueId = randomUUID();
+    const mergeIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: reviewIssueId, companyId, title: "Review", status: "blocked", priority: "medium" },
+      { id: mergeIssueId, companyId, title: "Merge approved PR", status: "blocked", priority: "medium", assigneeAgentId: agentId },
+    ]);
+    await db.insert(issueRelations).values([
+      { companyId, issueId: mergeIssueId, relatedIssueId: reviewIssueId, type: "blocks", createdAt: new Date("2026-01-01T00:00:00Z") },
+      // The newer edge closed the deadlock: the merge waits on a review that waits on the merge.
+      { companyId, issueId: reviewIssueId, relatedIssueId: mergeIssueId, type: "blocks", createdAt: new Date("2026-01-02T00:00:00Z") },
+    ]);
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    // The fixture has no dispatchable user, so only the blocker gate is asserted here.
+    const outcome = await services.issues
+      .requestWakeup({ issueId: mergeIssueId, companyId, reason: "merge_owner" })
+      .then(() => null, (error: unknown) => error);
+    expect(outcome instanceof Error ? outcome.message : "").not.toContain("blocked by unresolved blockers");
+    const edges = await db
+      .select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(eq(issueRelations.companyId, companyId));
+    expect(edges).toEqual([{ issueId: mergeIssueId, relatedIssueId: reviewIssueId }]);
+  });
+
   it("narrows orchestration cost summaries by subtree and billing code", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const rootIssueId = randomUUID();

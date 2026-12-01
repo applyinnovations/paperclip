@@ -134,6 +134,43 @@ const pendingExecution = { status: "pending", currentStageId: null, currentStage
     expect(unchanged.status).toBe("active");
   });
 
+  it("settles a healthy-child action without adding a child that already waits on the source", async () => {
+    const parent = await fixture();
+    await db.update(issueRecoveryActions).set({ ownerType: "board", ownerAgentId: null }).where(eq(issueRecoveryActions.id, parent.action.id));
+    const [child] = await db.insert(issues).values({ companyId: parent.companyId, title: "Child", status: "todo",
+      parentId: parent.issue.id, assigneeAgentId: parent.agentId }).returning();
+    await db.insert(issueThreadInteractions).values({ companyId: parent.companyId, issueId: child.id,
+      kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Child decision" } });
+    // The child already waits on the parent; making it a blocker of the parent would close a cycle.
+    await db.insert(issueRelations).values({ companyId: parent.companyId, issueId: parent.issue.id, relatedIssueId: child.id, type: "blocks" });
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: parent.companyId });
+    expect(result).toMatchObject({ resolved: 1, failed: 0 });
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, parent.action.id));
+    expect(action.resolutionNote).toBe("durable_path_restored:healthy_child");
+    expect(await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations).where(eq(issueRelations.companyId, parent.companyId)))
+      .toEqual([{ issueId: parent.issue.id, relatedIssueId: child.id }]);
+  });
+
+  it("breaks a persisted blocking cycle upstream of an active recovery source", async () => {
+    const f = await fixture();
+    const [a, b] = await db.insert(issues).values([
+      { companyId: f.companyId, title: "A", status: "blocked" },
+      { companyId: f.companyId, title: "B", status: "blocked" },
+    ]).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.companyId, issueId: a.id, relatedIssueId: b.id, type: "blocks", createdAt: new Date("2026-01-01T00:00:00Z") },
+      { companyId: f.companyId, issueId: b.id, relatedIssueId: a.id, type: "blocks", createdAt: new Date("2026-01-02T00:00:00Z") },
+      { companyId: f.companyId, issueId: a.id, relatedIssueId: f.issue.id, type: "blocks", createdAt: new Date("2026-01-03T00:00:00Z") },
+    ]);
+    const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(result).toMatchObject({ failed: 0, blockerCycleEdgesRemoved: 1 });
+    const edges = await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations).where(eq(issueRelations.companyId, f.companyId));
+    expect(edges).toHaveLength(2);
+    expect(edges).not.toContainEqual({ issueId: b.id, relatedIssueId: a.id });
+  });
+
   it.each([false, true])("reads late facts and preserves a concurrent action decision (%s)", async operatorResolves => {
     const f = await fixture();
     let started!: () => void, release!: () => void;

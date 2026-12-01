@@ -4514,6 +4514,53 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     ).rejects.toMatchObject({ status: 422 });
   });
 
+  it("keeps updates of members of a pre-existing cycle working and repairs the cycle", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    const issueC = randomUUID();
+    const release = randomUUID();
+    await db.insert(issues).values([
+      { id: issueA, companyId, title: "Issue A", status: "blocked", priority: "medium" },
+      { id: issueB, companyId, title: "Issue B", status: "blocked", priority: "medium" },
+      { id: issueC, companyId, title: "Issue C", status: "todo", priority: "medium" },
+      { id: release, companyId, title: "Release", status: "blocked", priority: "medium" },
+    ]);
+    // A cycle persisted by an older path: B blocks A (older) and A blocks B (newer).
+    await db.insert(issueRelations).values([
+      { companyId, issueId: issueB, relatedIssueId: issueA, type: "blocks", createdAt: new Date("2026-01-01T00:00:00Z") },
+      { companyId, issueId: issueA, relatedIssueId: issueB, type: "blocks", createdAt: new Date("2026-01-02T00:00:00Z") },
+      { companyId, issueId: issueA, relatedIssueId: release, type: "blocks", createdAt: new Date("2026-01-03T00:00:00Z") },
+    ]);
+
+    // Re-asserting an existing blocker no longer fails on the existing cycle.
+    await expect(svc.update(issueB, { blockedByIssueIds: [issueA] })).resolves.toBeTruthy();
+    // A genuinely new cyclic edge is still refused.
+    await expect(svc.update(issueA, { blockedByIssueIds: [issueB, release] }))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await svc.findCycleCreatingBlockers(companyId, issueA, [release, issueB, issueC]))
+      .toEqual([release, issueB]);
+
+    const repaired = await svc.repairBlockingCycles({ companyId, issueIds: [release], reason: "test" });
+    expect(repaired.removed).toEqual([
+      expect.objectContaining({ blockerIssueId: issueA, blockedIssueId: issueB }),
+    ]);
+    const remaining = await db
+      .select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(eq(issueRelations.companyId, companyId));
+    expect(remaining).toEqual(expect.arrayContaining([
+      { issueId: issueB, relatedIssueId: issueA },
+      { issueId: issueA, relatedIssueId: release },
+    ]));
+    expect(remaining).not.toContainEqual({ issueId: issueA, relatedIssueId: issueB });
+    const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+    expect(activity.filter((row) => row.action === "issue.blocker_cycle_repaired")).toHaveLength(1);
+    expect((await svc.repairBlockingCycles({ companyId, reason: "test" })).removed).toEqual([]);
+  });
+
   it("only returns dependents once every blocker is done", async () => {
     const companyId = randomUUID();
     const assigneeAgentId = randomUUID();
