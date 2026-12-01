@@ -23,6 +23,8 @@ server/src/services/authorization.ts server/src/services/access.ts -> server/src
 # admit the committed lockfile. Upstream refreshes it with a GitHub Actions bot
 # that never runs here, so a pull request that changes pnpm-lock.yaml refreshes
 # the proof itself (APP-1240: the v2026.1117.0 intake changed the lock, and the
-# check failed on every nightly afterwards without any PR seeing it). One file,
-# under a second.
-pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch -> server/scripts/reporting-lock-policy.test.mjs
+# check failed on every nightly afterwards without any PR seeing it). The
+# runner-e2e suite covers the proof's policy (APP-1274: an input = output proof
+# broke its correction-path fixtures, and only the server check was selected).
+# Two files, a few seconds.
+pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/prepare-report-lock.mjs -> server/scripts/reporting-lock-policy.test.mjs tests/runner-e2e/prepare-report-lock.test.ts
