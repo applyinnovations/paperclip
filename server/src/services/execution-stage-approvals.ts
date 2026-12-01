@@ -140,6 +140,13 @@ function buildNextStepSummary(input: {
       ? "Advances to the next approval stage."
       : "Advances to the next review stage.";
   }
+  const trackedPullRequests = input.pullRequests.filter((pr) => pr.status !== null);
+  if (
+    trackedPullRequests.length > 0 &&
+    trackedPullRequests.every((pr) => pr.status === "merged" || pr.status === "closed")
+  ) {
+    return "Closes leftover approval stage (PR already merged/closed).";
+  }
   if (input.pullRequests.length > 0 || input.latestReview?.reviewedSha) {
     return "Completes Board approval and hands off to Release Manager to merge & roll out.";
   }

@@ -160,6 +160,7 @@ describe("Approvals page unified execution-stage cards", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     mockListAgents.mockResolvedValue([
       { id: "agent-eng", name: "Backend Engineer" },
       { id: "agent-rev", name: "Code Reviewer" },
@@ -252,7 +253,7 @@ describe("Approvals page unified execution-stage cards", () => {
     );
   });
 
-  it("ApprovalDetail renders ExecutionStageApprovalCard for virtual stage IDs without calling UUID comment/issue endpoints and redirects to the issue when resolved", async () => {
+  it("ApprovalDetail renders ExecutionStageApprovalCard for virtual stage IDs without calling UUID comment/issue endpoints and returns to the pending queue when resolved", async () => {
     const issueUuid = "11111111-1111-4111-8111-111111111111";
     const stageUuid = "22222222-2222-4222-8222-222222222222";
     const virtualId = `issue-stage:${issueUuid}:${stageUuid}`;
@@ -281,6 +282,7 @@ describe("Approvals page unified execution-stage cards", () => {
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={[`/approvals/${virtualId}`]}>
             <Routes>
+              <Route path="/approvals/pending" element={<div data-testid="pending-queue-target">Pending</div>} />
               <Route path="/approvals/:approvalId" element={<ApprovalDetail />} />
               <Route path="/issues/:issueId" element={<div data-testid="issue-detail-target">Issue Page</div>} />
             </Routes>
@@ -301,7 +303,7 @@ describe("Approvals page unified execution-stage cards", () => {
       approveBtn.click();
     });
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="issue-detail-target"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="pending-queue-target"]')).not.toBeNull();
     });
   });
 
@@ -336,5 +338,196 @@ describe("Approvals page unified execution-stage cards", () => {
     expect(container.textContent).not.toContain("Approval not found");
     expect(mockListApprovalComments).not.toHaveBeenCalled();
     expect(mockListApprovalIssues).not.toHaveBeenCalled();
+  });
+  it("hides the technical audit trail behind a collapsed toggle", async () => {
+    mockListApprovals.mockResolvedValue([
+      makeStageApproval({
+        payload: {
+          ...makeStageApproval().payload,
+          latestReview: {
+            ...(makeStageApproval().payload.latestReview as Record<string, unknown>),
+            body: [
+              "## Board Approval Brief",
+              "- **What this changes:** Concise summary for the Board.",
+              "",
+              "---",
+              "Reviewed-SHA: a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+              "Test harness: vitest 412 passed. Cross-ref APP-1100.",
+            ].join("\n"),
+          },
+        },
+      }),
+    ]);
+    mounted = await renderApprovals();
+    const brief = mounted.container.querySelector('[data-testid="approval-review-brief"]')!;
+    expect(brief.textContent).toContain("Concise summary for the Board.");
+    expect(brief.textContent).not.toContain("Test harness");
+    expect(mounted.container.querySelector('[data-testid="approval-audit"]')).toBeNull();
+
+    const toggle = mounted.container.querySelector('[data-testid="approval-audit-toggle"]') as HTMLButtonElement;
+    expect(toggle.textContent).toContain("Technical audit & checks");
+    await act(async () => {
+      toggle.click();
+    });
+    expect(mounted.container.querySelector('[data-testid="approval-audit"]')?.textContent).toContain(
+      "Test harness: vitest 412 passed.",
+    );
+  });
+
+  it("shows the PR title as headline for review wrappers and a leftover footer when the PR is merged", async () => {
+    mockListApprovals.mockResolvedValue([
+      makeStageApproval({
+        payload: {
+          ...makeStageApproval().payload,
+          title: "Review acme/platform#160 @ a1b2c3d (fresh review for APP-984)",
+          pullRequests: [
+            {
+              title: "Unified approvals inbox",
+              url: "https://github.com/acme/platform/pull/160",
+              repository: "acme/platform",
+              number: 160,
+              status: "merged",
+              reviewState: "approved",
+            },
+            {
+              title: "acme/platform#150",
+              url: "https://github.com/acme/platform/pull/150",
+              repository: "acme/platform",
+              number: 150,
+              status: null,
+              reviewState: null,
+            },
+          ],
+        },
+      }),
+    ]);
+    mounted = await renderApprovals();
+    // Merged PR → Blocked / Stale, not the default Ready view.
+    expect(mounted.container.querySelector('[data-testid="execution-stage-approval-card"]')).toBeNull();
+    const blockedTab = mounted.container.querySelector('[data-testid="approvals-readiness-blocked"]') as HTMLButtonElement;
+    await act(async () => {
+      blockedTab.click();
+    });
+    const card = mounted.container.querySelector('[data-testid="execution-stage-approval-card"]')!;
+    expect(card.querySelector('[data-testid="approval-headline"]')?.textContent).toBe("Unified approvals inbox");
+    expect(card.querySelector('[data-testid="approval-target-pr"]')?.textContent).toContain("acme/platform#160");
+    expect(card.querySelector('[data-testid="approval-target-pr-status"]')?.textContent).toBe("Merged");
+    expect(card.querySelector('[data-testid="approval-related-prs"]')?.textContent).toContain("acme/platform#150");
+    const footer = card.querySelector('[data-testid="approval-next-step"]')?.textContent ?? "";
+    expect(footer).toContain("Closes leftover approval stage (PR already merged/closed)");
+    expect(footer).not.toContain("Release Manager");
+  });
+
+  it("sorts by priority by default and persists the chosen sort in localStorage", async () => {
+    const base = makeStageApproval().payload;
+    const low = makeStageApproval({
+      id: "issue-stage:issue-low:stage",
+      createdAt: new Date("2026-11-01T00:00:00.000Z"),
+      payload: { ...base, issueId: "issue-low", identifier: "APP-1", title: "Low item", priority: "low" },
+    });
+    const critical = makeStageApproval({
+      id: "issue-stage:issue-crit:stage",
+      createdAt: new Date("2026-11-29T00:00:00.000Z"),
+      payload: { ...base, issueId: "issue-crit", identifier: "APP-2", title: "Critical item", priority: "critical" },
+    });
+    mockListApprovals.mockResolvedValue([low, critical]);
+    mounted = await renderApprovals();
+    const order = () =>
+      [...mounted!.container.querySelectorAll('[data-testid="execution-stage-approval-card"]')].map((el) =>
+        el.getAttribute("data-issue-id"),
+      );
+    expect(order()).toEqual(["issue-crit", "issue-low"]);
+
+    const sortSelect = mounted.container.querySelector('select[aria-label="Sort approvals"]') as HTMLSelectElement;
+    await act(async () => {
+      sortSelect.value = "waiting";
+      sortSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(order()).toEqual(["issue-low", "issue-crit"]);
+    expect(JSON.parse(localStorage.getItem("paperclip:approvals:list-preferences")!).sort).toBe("waiting");
+
+    await act(async () => {
+      mounted!.root.unmount();
+    });
+    mounted.container.remove();
+    mounted = await renderApprovals();
+    expect(order()).toEqual(["issue-low", "issue-crit"]);
+  });
+
+  it("filters by quick search, priority and approval type", async () => {
+    const base = makeStageApproval().payload;
+    const stage = makeStageApproval({
+      payload: { ...base, priority: "critical" },
+    });
+    const governance: Approval = {
+      ...makeStageApproval(),
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      type: "hire_agent",
+      payload: { name: "Data Analyst", role: "analyst" },
+    };
+    mockListApprovals.mockResolvedValue([stage, governance]);
+    mounted = await renderApprovals();
+    const stageCards = () => mounted!.container.querySelectorAll('[data-testid="execution-stage-approval-card"]').length;
+    expect(stageCards()).toBe(1);
+    expect(mounted.container.textContent).toContain("Data Analyst");
+
+    const typeSelect = mounted.container.querySelector('select[aria-label="Filter by approval type"]') as HTMLSelectElement;
+    await act(async () => {
+      typeSelect.value = "governance";
+      typeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(stageCards()).toBe(0);
+    expect(mounted.container.textContent).toContain("Data Analyst");
+
+    await act(async () => {
+      typeSelect.value = "all";
+      typeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const prioritySelect = mounted.container.querySelector('select[aria-label="Filter by priority"]') as HTMLSelectElement;
+    await act(async () => {
+      prioritySelect.value = "critical";
+      prioritySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(stageCards()).toBe(1);
+    expect(mounted.container.textContent).not.toContain("Data Analyst");
+
+    await act(async () => {
+      prioritySelect.value = "all";
+      prioritySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const search = mounted.container.querySelector('input[aria-label="Search approvals"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(search, "#160");
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(stageCards()).toBe(1);
+    expect(mounted.container.textContent).not.toContain("Data Analyst");
+  });
+
+  it("ApprovalDetail resolves a human-readable /approvals/APP-984 link to the active stage card", async () => {
+    mockListApprovals.mockResolvedValue([makeStageApproval()]);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mounted = { container, root };
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/approvals/APP-984"]}>
+            <Routes>
+              <Route path="/approvals/:approvalId" element={<ApprovalDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="execution-stage-approval-card"]')?.getAttribute("data-approval-id"),
+      ).toBe("issue-stage:issue-1:stage-board");
+    });
+    expect(mockGetApproval).not.toHaveBeenCalled();
   });
 });
