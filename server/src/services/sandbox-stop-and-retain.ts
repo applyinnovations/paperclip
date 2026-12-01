@@ -16,6 +16,34 @@ export const SANDBOX_STOP_AND_RETAIN_KEY = "sandboxStopAndRetain";
  * be destroyed once nothing references it. */
 export const ORPHANED_SANDBOX_RECOVERY_KEY = "orphanedRunLeaseRecovery";
 
+/** Closed, host-authored reasons a stop-only cleanup could not settle. The
+ * cleanup sweep logs only these, never the error text, so an operator can
+ * tell a live sandbox from an ownership guard or a provider error without
+ * exposing provider output. */
+export const STOP_ONLY_CLEANUP_BLOCK_REASONS = [
+  "sandbox_still_present",
+  "inspect_failed",
+  "other_owner_present",
+  "ownership_changed",
+  "plugin_not_running",
+  "no_recorded_plugin",
+  "stop_and_inspect_unsupported",
+  "stop_unconfirmed",
+] as const;
+export type StopOnlyCleanupBlockReason = typeof STOP_ONLY_CLEANUP_BLOCK_REASONS[number];
+
+export class StopOnlyCleanupBlockedError extends Error {
+  constructor(readonly reason: StopOnlyCleanupBlockReason, message: string) {
+    super(message);
+    this.name = "StopOnlyCleanupBlockedError";
+  }
+}
+
+export function readStopOnlyCleanupBlock(error: unknown): StopOnlyCleanupBlockReason | null {
+  if (!(error instanceof StopOnlyCleanupBlockedError)) return null;
+  return (STOP_ONLY_CLEANUP_BLOCK_REASONS as readonly string[]).includes(error.reason) ? error.reason : null;
+}
+
 /** A successful stop is not by itself proof that the allocation was retained.
  * Require the dedicated stop-only dispatch receipt and its independent stop
  * confirmation, both bound to the original lease. No provider work is allowed. */

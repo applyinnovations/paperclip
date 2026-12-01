@@ -16,7 +16,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, settleStopOnlyCleanup, StopOnlyCleanupBlockedError, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -2329,7 +2329,7 @@ function createSandboxEnvironmentDriver(
       }
       const resumeIntent = readStopOnlyCleanup(input.lease);
       const assertExportResumeOwnership = async () => {
-        if (!resumeIntent) throw new Error("Workspace export resume ownership is invalid.");
+        if (!resumeIntent) throw new StopOnlyCleanupBlockedError("ownership_changed", "Workspace export resume ownership is invalid.");
         const [current] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, input.lease.id)).limit(1);
         const [otherOwner] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
           ne(environmentLeases.id, input.lease.id), eq(environmentLeases.provider, input.lease.provider!),
@@ -2339,7 +2339,10 @@ function createSandboxEnvironmentDriver(
           || current.metadata?.pendingCleanupAttemptId !== input.lease.metadata?.pendingCleanupAttemptId
           || readStopOnlyCleanup(current)?.requestId !== resumeIntent.requestId
           || readStopOnlyCleanup(current)?.pluginId !== resumeIntent.pluginId || otherOwner) {
-          throw new Error("Workspace export resume ownership changed before cleanup.");
+          throw new StopOnlyCleanupBlockedError(
+            otherOwner ? "other_owner_present" : "ownership_changed",
+            "Workspace export resume ownership changed before cleanup.",
+          );
         }
       };
       if (exportResume) await assertExportResumeOwnership();
@@ -2377,12 +2380,13 @@ function createSandboxEnvironmentDriver(
           );
         }
         const pinnedPluginId = exportResume || input.lease.metadata?.creationOperationId ? readString(input.lease.metadata?.pluginId) : null;
-        if (exportResume && !pinnedPluginId) throw new Error("Workspace export cleanup has no recorded provider plugin.");
+        if (exportResume && !pinnedPluginId) {
+          throw new StopOnlyCleanupBlockedError("no_recorded_plugin", "Workspace export cleanup has no recorded provider plugin.");
+        }
         const pluginProvider = await resolveSandboxProviderPlugin({ provider: recordedProvider, ...(pinnedPluginId ? { pluginId: pinnedPluginId } : {}) });
         if (pluginProvider.state !== "running") {
-          throw new Error(
-            `Sandbox provider plugin for "${recordedProvider}" is ${pluginProvider.state}, so the cleanup teardown cannot run yet.`,
-          );
+          const message = `Sandbox provider plugin for "${recordedProvider}" is ${pluginProvider.state}, so the cleanup teardown cannot run yet.`;
+          throw exportResume ? new StopOnlyCleanupBlockedError("plugin_not_running", message) : new Error(message);
         }
         // Resolve the recorded secret refs through the durable orphan record,
         // not the environment binding. A delete removed the binding, or a
@@ -2400,21 +2404,28 @@ function createSandboxEnvironmentDriver(
           if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")) {
             if (input.lease.providerLeaseId && pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentInspectLease")) {
               await assertExportResumeOwnership();
-              const observed = await pluginWorkerManager.call(pluginId, "environmentInspectLease", {
-                driverKey: recordedProvider,
-                companyId: input.lease.companyId,
-                environmentId: input.lease.environmentId ?? "",
-                issueId: input.lease.issueId,
-                config: workerConfig,
-                providerLeaseId: input.lease.providerLeaseId,
-                leaseMetadata: input.lease.metadata ?? {},
-              }, 15_000);
+              let observed: unknown;
+              try {
+                observed = await pluginWorkerManager.call(pluginId, "environmentInspectLease", {
+                  driverKey: recordedProvider,
+                  companyId: input.lease.companyId,
+                  environmentId: input.lease.environmentId ?? "",
+                  issueId: input.lease.issueId,
+                  config: workerConfig,
+                  providerLeaseId: input.lease.providerLeaseId,
+                  leaseMetadata: input.lease.metadata ?? {},
+                }, 15_000);
+              } catch {
+                // Replace, never wrap: the provider error can carry credentials.
+                throw new StopOnlyCleanupBlockedError("inspect_failed", "Workspace export recovery requires verified stop-only cleanup.");
+              }
               const verified = remoteTerminationReceipt(input.lease, observed);
               if (verified?.state === "destroyed" || verified?.state === "stopped") {
                 return observed;
               }
+              throw new StopOnlyCleanupBlockedError("sandbox_still_present", "Workspace export recovery requires verified stop-only cleanup.");
             }
-            throw new Error("Workspace export recovery requires verified stop-only cleanup.");
+            throw new StopOnlyCleanupBlockedError("stop_and_inspect_unsupported", "Workspace export recovery requires verified stop-only cleanup.");
           }
           await assertExportResumeOwnership();
           const receipt = await runLeaseReleaseWithRunParent(input.lease.id, () => pluginWorkerManager.call(pluginId, "environmentStopLease", {
@@ -2425,7 +2436,7 @@ function createSandboxEnvironmentDriver(
           }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000)));
           const verified = remoteTerminationReceipt(input.lease, receipt);
           if (verified?.state !== "stopped" && verified?.state !== "destroyed") {
-            throw new Error("Workspace export recovery did not confirm the retained sandbox stopped.");
+            throw new StopOnlyCleanupBlockedError("stop_unconfirmed", "Workspace export recovery did not confirm the retained sandbox stopped.");
           }
           return receipt;
         }

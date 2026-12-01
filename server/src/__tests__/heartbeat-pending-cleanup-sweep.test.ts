@@ -57,6 +57,7 @@ vi.mock("../middleware/logger.js", () => ({
 }));
 
 import { logger } from "../middleware/logger.ts";
+import { StopOnlyCleanupBlockedError } from "../services/sandbox-stop-and-retain.ts";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.ts";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { currentControllerProcess } from "../services/controller-process-identity.js";
@@ -553,6 +554,25 @@ describeEmbeddedPostgres("heartbeat sweepPendingCleanupLeases", () => {
     const attention = warnings.filter(call => String(call[1]).startsWith("environment lease needs operator attention"));
     expect(attention).toHaveLength(escalated ? 1 : 0);
     if (escalated) expect(attention[0]?.[0]).toMatchObject({ leaseId, providerStopFailure: reason });
+    expect(JSON.stringify(warnings)).not.toContain("private provider detail");
+  });
+
+  it.each([
+    { name: "a stop-only block", error: new StopOnlyCleanupBlockedError("sandbox_still_present", "private provider detail"), block: "sandbox_still_present" },
+    { name: "an unclassified error", error: new Error("private provider detail"), block: undefined },
+  ])("logs only the closed stop-only cleanup block reason for $name", async ({ error, block }) => {
+    const { companyId, environmentId } = await seedCompanyAndEnvironment();
+    const leaseId = await insertOrphanEphemeralLease({ companyId, environmentId, updatedAt: new Date(Date.now() - 60 * 60_000) });
+    const service = heartbeatService(db, { environmentRuntime: {
+      retryPendingSandboxTeardown: vi.fn(async () => { throw error; }),
+    } as unknown as HeartbeatEnvironmentRuntime });
+
+    await service.sweepPendingCleanupLeases();
+
+    const warnings = vi.mocked(logger.warn).mock.calls;
+    const logged = warnings.find(call => call[1] === "pending_cleanup lease retry failed")?.[0] as Record<string, unknown>;
+    expect(logged).toMatchObject({ leaseId, errorKind: "destroy_failed" });
+    expect(logged.stopOnlyCleanupBlock).toBe(block);
     expect(JSON.stringify(warnings)).not.toContain("private provider detail");
   });
 

@@ -33,6 +33,7 @@ import { nativeWorkspaceExportPendingForLease, pendingNativeWorkspaceFinalizatio
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
+  readStopOnlyCleanupBlock,
   settleStopOnlyCleanup,
 } from "../sandbox-stop-and-retain.js";
 import { discoverSettledNativeRunProcesses, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, releaseSettledNativeRunProcess, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
@@ -1929,6 +1930,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         }
       } catch (error) {
         providerStopFailure = readEnvironmentStopFailure(error);
+        const stopOnlyCleanupBlock = readStopOnlyCleanupBlock(error);
         // The recorded-data teardown throws on failure, so revert the lease to
         // pending_cleanup for a later sweep. The claimed attempt still counts
         // for backoff, so requests stay bounded. The `destroyRunLease`
@@ -1949,6 +1951,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             errorKind: providerStopFailure?.terminal
               ? PENDING_CLEANUP_TERMINAL_STOP_ERROR_KIND : PENDING_CLEANUP_RETRY_ERROR_KIND,
             ...(providerStopFailure ? { providerStopFailure: providerStopFailure.reason } : {}),
+            ...(stopOnlyCleanupBlock ? { stopOnlyCleanupBlock } : {}),
             leaseId: row.id,
             environmentId: row.environmentId,
             attempts: attempts + 1,

@@ -1163,6 +1163,17 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
       cleanupStatus: "failed",
     });
 
+    // A failed settle carries a closed, host-authored reason the sweep can log.
+    const pending = (await environmentService(db).getLeaseById(lease.id))!;
+    await expect(runtime().retryPendingSandboxTeardown({ environment: null, lease: pending }))
+      .rejects.toMatchObject({ name: "StopOnlyCleanupBlockedError", reason: "sandbox_still_present" });
+    call.mockImplementationOnce(async () => { throw new Error("provider-secret-token"); });
+    const inspectFailure = await runtime().retryPendingSandboxTeardown({ environment: null, lease: pending })
+      .then(() => null, (error: unknown) => error);
+    expect(inspectFailure).toMatchObject({ name: "StopOnlyCleanupBlockedError", reason: "inspect_failed" });
+    expect(JSON.stringify({ message: (inspectFailure as Error).message, cause: (inspectFailure as Error).cause }))
+      .not.toContain("provider-secret-token");
+
     // Once the sandbox is confirmed gone, the sweep settles the lease cleanly without looping.
     sandboxState = "destroyed";
     await heartbeatService(db, { environmentRuntime: runtime() }).sweepPendingCleanupLeases({ backoffMs: 0 });
