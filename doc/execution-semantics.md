@@ -1296,7 +1296,10 @@ of `error`. Each wait counts on
 `outcome="exhausted"` when none is left) on the opt-in `/metrics` listener, logs
 `environment provider unavailable; run re-queued` (`event:
 "environment_provider_wait"`, with `attempt` and `maxAttempts`), and adds a run
-event, so a long outage can be alerted on. The Kubernetes provider also
+event, so a long outage can be alerted on. A run that continues an accepted
+interaction (an answered question or accepted confirmation) takes the same
+lane instead of its two-attempt continuation retry: each successor keeps the
+interaction, and an exhausted lane escalates it as that retry would. The Kubernetes provider also
 keeps waiting for a Sandbox to become Ready while its API is unreachable, within
 the start-up budget (`podStartTimeoutSec`). The status comes only from structured fields: the worker's validated acquisition
 envelope or the in-process error's status; message text is never parsed, and

@@ -1645,9 +1645,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           }
         } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
           // An accepted interaction keeps its own continuation retry, which
-          // carries the interaction and escalates on exhaustion.
+          // carries the interaction and escalates on exhaustion. A provider
+          // outage instead takes the uncharged provider wait lane, which
+          // carries the interaction and escalates on exhaustion the same way.
           const interactionOwnsRetry = (livenessRun.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE
-            || livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
             || livenessRun.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE
             || livenessRun.errorCode === REVIEWED_CHAT_BINDING_NOT_READY)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);

@@ -566,7 +566,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
-      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON) {
+      // An accepted interaction whose provider wait ran out needs a person,
+      // exactly as when its own continuation retry runs out.
+      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
+          || (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
+            && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
           issueId,
@@ -677,10 +681,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
-    const interactionRunnerWait = retryReason === RUNNER_REVISION_WAIT_RETRY_REASON
+    // An uncharged wait lane that interrupted an accepted interaction carries
+    // the interaction to its successor, so the answer is not lost.
+    const interactionUnchargedWait = (retryReason === RUNNER_REVISION_WAIT_RETRY_REASON
+      || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)
       && isResolvedInteractionContinuationWakeContext(run.contextSnapshot);
     const interactionContinuationPayload =
-      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || interactionRunnerWait
+      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || interactionUnchargedWait
         ? {
             mutation: "interaction",
             interactionId: readNonEmptyString(contextSnapshot.interactionId),
@@ -710,7 +717,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         retryOfRunId: run.id,
         wakeReason,
         retryReason,
-        ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
+        ...(interactionUnchargedWait ? { mutation: "interaction" } : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
               failureRetriesBeforeWorkspaceWait:
