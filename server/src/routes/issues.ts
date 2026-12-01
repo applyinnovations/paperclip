@@ -53,6 +53,7 @@ import { deliverConversationComments, isConversation } from "../services/agent-c
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
+import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
@@ -1462,6 +1463,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_blocker_cancelled",
   "issue_terminal_blocker_stranded",
   "issue_commented",
   "issue_comment_mentioned",
@@ -4587,7 +4589,11 @@ export function issueRoutes(
       outcome: "cancelled",
       resolutionNote,
     });
-    if (!resolved) return activeRecoveryAction;
+    // Another writer (e.g. the terminal-transition settlement) may have
+    // settled it first; report what is active now, not the stale snapshot.
+    if (!resolved) {
+      return recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id);
+    }
 
     await logActivity(db, {
       companyId: input.issue.companyId,
@@ -7168,7 +7174,16 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: {
+      resumeIntent?: boolean;
+      /**
+       * The transition closes the issue (`done` or `cancelled`). A blocked
+       * issue whose unresolved blockers are all cancelled may be closed: those
+       * blockers never resolve it, and closing is what its owner was asked to
+       * decide (APP-1133). Resuming still needs a re-point or clear first.
+       */
+      closing?: boolean;
+    } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7217,7 +7232,12 @@ export function issueRoutes(
 
     if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      const cancelledBlockerIds = new Set(readiness.cancelledBlockerIssueIds ?? []);
+      const unresolvedBlockerIds = readiness.unresolvedBlockerIssueIds ?? [];
+      const onlyCancelledBlockersRemain = unresolvedBlockerIds.length > 0
+        && unresolvedBlockerIds.length === readiness.unresolvedBlockerCount
+        && unresolvedBlockerIds.every((blockerId) => cancelledBlockerIds.has(blockerId));
+      if (readiness.unresolvedBlockerCount > 0 && !(options.closing === true && onlyCancelledBlockersRemain)) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -10776,6 +10796,8 @@ export function issueRoutes(
                   tx,
                   postCommitActivityPublications,
                   postCommitIssueActions,
+                  // This route records its own outcome for the action below.
+                  { callerResolvesRecoveryActionId: activeRecoveryAction.id },
                 )
               : await svc.update(
                   id,
@@ -14513,6 +14535,23 @@ export function issueRoutes(
       )) {
         throw unprocessable("expectedExecutionPolicy requires a policy-only update");
       }
+      // Administrative close is a board decision; the policy's stages exist to
+      // gate agent completion, so no agent (or delegated MCP client) may skip them.
+      if (req.body.skipExecutionPolicy === true) {
+        if (req.actor.type !== "board" || req.actor.source === "mcp_oauth") {
+          throw forbidden("Only a board user can close a task without its execution policy");
+        }
+        if (req.body.status !== "done" && req.body.status !== "cancelled") {
+          throw unprocessable('skipExecutionPolicy requires status "done" or "cancelled"', {
+            code: "administrative_close_status_required",
+          });
+        }
+        if (typeof req.body.comment !== "string" || !req.body.comment.trim()) {
+          throw unprocessable("skipExecutionPolicy requires a comment explaining the administrative close", {
+            code: "administrative_close_comment_required",
+          });
+        }
+      }
       const id = req.params.id as string;
       const existing = await getAccessibleResource(
         req,
@@ -14523,6 +14562,21 @@ export function issueRoutes(
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
       await assertNativeRunKeepsOwnExecutionLock(req, existing);
+      // A cancel that names its replacement re-points the issues it blocks.
+      // The service applies the dependency rules (no cycles or self-blocks);
+      // the route checks that the caller may see the replacement at all.
+      if (req.body.replacementIssueId !== undefined) {
+        if (req.body.status !== "cancelled" || existing.status === "cancelled") {
+          throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
+            code: "replacement_requires_cancel",
+          });
+        }
+        const replacement = await svc.getById(req.body.replacementIssueId);
+        if (!replacement || replacement.companyId !== existing.companyId) {
+          throw unprocessable("Replacement issue must belong to the same company");
+        }
+        if (!(await assertIssueReadAllowed(req, res, replacement))) return;
+      }
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
       )) {
@@ -14607,6 +14661,7 @@ export function issueRoutes(
         resume: resumeRequested,
         interrupt: interruptRequested,
         deferWakeForGoal,
+        skipExecutionPolicy,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
         expectedStatusVersion,
@@ -14750,7 +14805,8 @@ export function issueRoutes(
       if (
         (reopenRequested === true ||
           resumeRequested === true ||
-          Array.isArray(req.body.blockedByIssueIds)) &&
+          Array.isArray(req.body.blockedByIssueIds) ||
+          req.body.replacementIssueId !== undefined) &&
         (await assertLowTrustControlPlaneDenied(
           req,
           res,
@@ -14828,7 +14884,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          closing: isClosedIssueStatus(updateFields.status as string),
+        }))
       ) {
         return;
       }
@@ -15099,6 +15157,7 @@ export function issueRoutes(
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
+        administrativeClose: skipExecutionPolicy === true,
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -16066,6 +16125,26 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
+      if (skipExecutionPolicy === true) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.execution_policy_bypassed",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            status: issue.status,
+            previousStatus: existing.status,
+            previousExecutionStateStatus: existingExecutionState?.status ?? null,
+            previousStageId: existingExecutionState?.currentStageId ?? null,
+          },
+        });
+      }
       if (!persistReviewActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
@@ -16597,6 +16676,13 @@ export function issueRoutes(
         existing.status === "in_review" &&
         issue.status === "todo" &&
         req.body.status !== undefined;
+      const wakeAssigneeLeavingBlocked = shouldWakeAssigneeLeavingBlocked({
+        previousStatus: existing.status,
+        nextStatus: issue.status,
+        statusRequested: req.body.status !== undefined || reopened,
+        actorAgentId: actor.actorType === "agent" ? actor.agentId : null,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+      });
       const previousExecutionState = parseIssueExecutionState(
         existing.executionState,
       );
@@ -16737,7 +16823,9 @@ export function issueRoutes(
         if (
           !assigneeChanged &&
           (statusChangedFromBacklog ||
-            statusChangedFromBlockedToTodo ||
+            // A review stage that just started already wakes its participant.
+            (wakeAssigneeLeavingBlocked &&
+              (issue.status === "todo" || !executionStageWakeup)) ||
             statusChangedFromClosedToTodo ||
             userResumedFromReviewToTodo) &&
           issue.assigneeAgentId

@@ -429,6 +429,13 @@ export const ISSUE_BLOCKER_STALLED_WAKE_REASON = "issue_blocker_stalled" as cons
  * it asks the board (APP-761).
  */
 export const ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON = "issue_terminal_blocker_stranded" as const;
+/**
+ * Wake reason for the agent that owns an open issue whose blocker was
+ * cancelled (APP-1133). A cancelled blocker never resolves a dependent
+ * (`issue_blockers_resolved` fires only for `done`), so the owner is told to
+ * re-point the dependency to its replacement, clear it, or close the issue.
+ */
+export const ISSUE_BLOCKER_CANCELLED_WAKE_REASON = "issue_blocker_cancelled" as const;
 export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
 export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 
@@ -717,13 +724,21 @@ export const PROJECT_COLORS = [
   "#3b82f6", // blue
 ] as const;
 
-export const APPROVAL_TYPES = [
+export const CREATABLE_APPROVAL_TYPES = [
   "hire_agent",
   "approve_ceo_strategy",
   "budget_override_required",
   "request_board_approval",
 ] as const;
+export type CreatableApprovalType = (typeof CREATABLE_APPROVAL_TYPES)[number];
+
+export const APPROVAL_TYPES = [
+  ...CREATABLE_APPROVAL_TYPES,
+  "issue_execution_stage",
+] as const;
 export type ApprovalType = (typeof APPROVAL_TYPES)[number];
+
+export const ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX = "issue-stage:" as const;
 
 export const APPROVAL_STATUSES = [
   "pending",
