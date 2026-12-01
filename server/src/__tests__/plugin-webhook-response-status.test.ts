@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockRegistry = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -51,8 +51,9 @@ function fakeDb() {
   return { db, updates };
 }
 
+let pluginRoutes: typeof import("../routes/plugins.js").pluginRoutes;
+
 async function createApp(call: () => Promise<unknown>) {
-  const { pluginRoutes } = await import("../routes/plugins.js");
   const { db, updates } = fakeDb();
   const workerManager = { call: vi.fn(call), isRunning: vi.fn().mockReturnValue(true) };
   mockRegistry.getById.mockResolvedValue(plugin);
@@ -74,6 +75,12 @@ function deliver(app: express.Express) {
 }
 
 describe("plugin webhook response status", () => {
+  // Importing the route module is slow on a cold transform cache; keep that
+  // cost in a hook (hookTimeout) rather than in the first test's budget.
+  beforeAll(async () => {
+    ({ pluginRoutes } = await import("../routes/plugins.js"));
+  }, 60_000);
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
