@@ -148,6 +148,7 @@ import {
 import {
   applyIssueMonitorPolicyTransition,
   normalizeIssueExecutionPolicy,
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
 import {
@@ -2537,6 +2538,7 @@ export function recoveryService(
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    nextActionOverride?: string;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -2584,8 +2586,8 @@ export function recoveryService(
       evidenceOnCreate: isProviderQuotaWait
         ? {}
         : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction:
-        recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
+      nextAction: input.nextActionOverride ??
+        (recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "Board operator: inspect the run evidence, then explicitly choose a valid issue disposition, retry the original owner, reassign, or intentionally resolve the task."
           : recoveryCause === "process_lost"
             ? "Board operator: inspect the retry history, then explicitly retry the original owner, reassign, or intentionally resolve the task."
@@ -2620,7 +2622,7 @@ export function recoveryService(
                       : "Board operator: bind the missing secret(s) named in the run failure, then explicitly retry the original owner or reassign."
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "Board operator: repair the failed review participant path, restore a live reviewer, explicitly reassign, or record an intentional resolution."
-                      : "Board operator: inspect the evidence, repair the runtime if appropriate, then explicitly retry the original owner, reassign, or intentionally resolve the task.",
+                      : "Board operator: inspect the evidence, repair the runtime if appropriate, then explicitly retry the original owner, reassign, or intentionally resolve the task."),
       wakePolicy: isProviderQuotaWait
         ? {
             type: "monitor_only",
@@ -4099,6 +4101,9 @@ export function recoveryService(
       latestRun: input.latestRun,
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
+      // A review that can never complete carries its own, cause-specific fix.
+      nextActionOverride:
+        recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined,
     }, tx);
     const isProviderQuotaWait =
       recoveryCause === "provider_quota" &&
@@ -5192,7 +5197,7 @@ export function recoveryService(
               issue,
               previousStatus: "in_review",
               latestRun: participantLatestRun,
-              notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+              notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
               recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             });
             if (updated) {
@@ -5268,7 +5273,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5290,7 +5295,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5352,7 +5357,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
