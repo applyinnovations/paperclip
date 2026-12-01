@@ -85,6 +85,7 @@ import { githubApprovalsTokenSource } from "./github-approvals-token.js";
 import { isReservedActivityAction, logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
 import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node:http";
 import { request as httpRequest } from "node:http";
@@ -120,6 +121,89 @@ const PLUGIN_FETCH_TIMEOUT_MS = 30_000;
 
 /** Maximum time (ms) to wait for a DNS lookup before aborting. */
 const DNS_LOOKUP_TIMEOUT_MS = 5_000;
+
+/**
+ * Plugin fetch DNS cache. Plugins call the same few hosts (api.github.com)
+ * many times a minute, and every fetch did a fresh lookup, so one lost UDP
+ * answer failed the call: 2-16 "DNS lookup timed out" an hour in production
+ * (APP-1357). Only the hostname -> addresses answer is cached; the
+ * private-address filter runs on every request, so a cached answer can never
+ * reach a private range.
+ *
+ * - A successful answer is reused for DNS_CACHE_TTL_MS.
+ * - Concurrent lookups for one hostname share one query.
+ * - When a fresh lookup fails or times out, an answer up to
+ *   DNS_CACHE_STALE_MS old stands in for it.
+ */
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_CACHE_STALE_MS = 10 * 60_000;
+const DNS_CACHE_MAX_ENTRIES = 256;
+
+const dnsCache = new Map<string, { addresses: LookupAddress[]; resolvedAt: number }>();
+const dnsInFlight = new Map<string, Promise<LookupAddress[]>>();
+
+/** Test hook: forget every cached and in-flight lookup. */
+export function clearPluginFetchDnsCache(): void {
+  dnsCache.clear();
+  dnsInFlight.clear();
+}
+
+async function lookupWithTimeout(hostname: string): Promise<LookupAddress[]> {
+  // Race the DNS lookup against a timeout to prevent indefinite hangs
+  // when DNS is misconfigured or unresponsive.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${hostname}`)),
+      DNS_LOOKUP_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([dnsLookup(hostname, { all: true }), timeoutPromise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Resolve a plugin fetch hostname through the cache above. IP literals are
+ * not cached (lookup returns them as they are).
+ */
+export async function resolvePluginFetchHost(hostname: string): Promise<LookupAddress[]> {
+  if (isIP(hostname) !== 0) return lookupWithTimeout(hostname);
+
+  const cached = dnsCache.get(hostname);
+  if (cached && Date.now() - cached.resolvedAt < DNS_CACHE_TTL_MS) return cached.addresses;
+
+  let pending = dnsInFlight.get(hostname);
+  if (!pending) {
+    pending = lookupWithTimeout(hostname).finally(() => dnsInFlight.delete(hostname));
+    dnsInFlight.set(hostname, pending);
+  }
+
+  try {
+    const addresses = await pending;
+    if (addresses.length > 0) {
+      dnsCache.delete(hostname); // re-insert so the oldest entry is evicted first
+      dnsCache.set(hostname, { addresses, resolvedAt: Date.now() });
+      if (dnsCache.size > DNS_CACHE_MAX_ENTRIES) {
+        const oldest = dnsCache.keys().next().value;
+        if (oldest !== undefined) dnsCache.delete(oldest);
+      }
+    }
+    return addresses;
+  } catch (err) {
+    const stale = dnsCache.get(hostname);
+    if (stale && Date.now() - stale.resolvedAt < DNS_CACHE_STALE_MS) {
+      logger.warn(
+        { hostname, ageMs: Date.now() - stale.resolvedAt, err: (err as Error).message },
+        "plugin fetch DNS lookup failed; using the last answer",
+      );
+      return stale.addresses;
+    }
+    throw err;
+  }
+}
 
 /** Only these protocols are allowed for plugin HTTP requests. */
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
@@ -203,18 +287,8 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   const originalHostname = parsed.hostname.replace(/^\[|\]$/g, ""); // strip IPv6 brackets
   const hostHeader = parsed.host; // includes port if non-default
 
-  // Race the DNS lookup against a timeout to prevent indefinite hangs
-  // when DNS is misconfigured or unresponsive.
-  const dnsPromise = dnsLookup(originalHostname, { all: true });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${originalHostname}`)),
-      DNS_LOOKUP_TIMEOUT_MS,
-    );
-  });
-
   try {
-    const results = await Promise.race([dnsPromise, timeoutPromise]);
+    const results = await resolvePluginFetchHost(originalHostname);
     if (results.length === 0) {
       throw new Error(`DNS resolution returned no results for ${originalHostname}`);
     }
