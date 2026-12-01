@@ -18,3 +18,13 @@
 
 # Authorization decisions and the grants they read.
 server/src/services/authorization.ts server/src/services/access.ts -> server/src/**/*authoriz*.test.ts server/src/**/*authz*.test.ts server/src/**/*permission*.test.ts server/src/**/*access-grant*.test.ts server/src/**/*assign*-routes.test.ts server/src/__tests__/heartbeat-refused-assignment-wake.test.ts server/src/__tests__/muse-control.test.ts
+
+# The runner-e2e reporting-lock proof (tests/runner-e2e/report-lock.json) has to
+# admit the committed lockfile. Upstream refreshes it with a GitHub Actions bot
+# that never runs here, so a pull request that changes pnpm-lock.yaml refreshes
+# the proof itself (APP-1240: the v2026.1117.0 intake changed the lock, and the
+# check failed on every nightly afterwards without any PR seeing it). The
+# runner-e2e suite covers the proof's policy (APP-1274: an input = output proof
+# broke its correction-path fixtures, and only the server check was selected).
+# Two files, a few seconds.
+pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/prepare-report-lock.mjs -> server/scripts/reporting-lock-policy.test.mjs tests/runner-e2e/prepare-report-lock.test.ts

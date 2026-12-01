@@ -1,4 +1,5 @@
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
+import { getPluginMetricsBridge } from "./plugin-metrics-bridge.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
 import { projectInstanceSecretService } from "./project-instance-secrets.js";
@@ -1911,6 +1912,11 @@ export function buildHostServices(
       async write(params) {
         const safeName = truncStr(String(params.name ?? ""), MAX_METRIC_NAME_LENGTH);
         logger.debug({ pluginId, name: safeName, value: params.value, tags: params.tags }, "Plugin metric write");
+
+        getPluginMetricsBridge().record(pluginKey, safeName, params.value, params.tags);
+        if (params.tags?._sink === "prometheus") {
+          return;
+        }
 
         // Persist metrics to plugin_logs via the batch buffer (same path as
         // logger.log) so they benefit from batched writes and are flushed
