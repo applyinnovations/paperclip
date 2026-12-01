@@ -182,6 +182,32 @@ function blankExecutionState(): IssueExecutionState {
   };
 }
 
+/**
+ * Starts a new review cycle on top of a completed execution state: no stage is
+ * completed, no decision belongs to the new cycle and the round counter
+ * resets, while the executor (return assignee), the last recorded decision and
+ * any monitor carry over.
+ */
+function buildFreshReviewCycleState(
+  previous: IssueExecutionState,
+  currentAssignee: IssueExecutionStagePrincipal | null,
+): IssueExecutionState {
+  return {
+    ...previous,
+    status: "idle",
+    currentStageId: null,
+    currentStageIndex: null,
+    currentStageType: null,
+    currentParticipant: null,
+    returnAssignee: previous.returnAssignee ?? currentAssignee,
+    reviewRequest: null,
+    completedStageIds: [],
+    changesRequestedCount: 0,
+    completionRequested: false,
+    cycleDecisionIds: [],
+  };
+}
+
 function inheritCycleDecisionIds(previous: IssueExecutionState | null): string[] | undefined {
   if (!previous || previous.status === "idle") return [];
   if (previous.cycleDecisionIds !== undefined) return [...previous.cycleDecisionIds];
@@ -1594,35 +1620,48 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  // Asking for review again after the chain already completed (typically the
+  // executor pushed a new PR head after approval and needs a fresh exact-SHA
+  // review) starts a new review cycle from the first stage. Without this, every
+  // stage still reads as completed, no reviewer is assigned, and an agent's
+  // `in_review` hand-off is rejected for having no review path (APP-1401).
+  const freshCycleState =
+    requestedStatus === "in_review" &&
+    existingState?.status === COMPLETED_STATUS &&
+    nextPendingStage(input.policy, existingState) === null
+      ? buildFreshReviewCycleState(existingState, currentAssignee)
+      : null;
+  const cycleState = freshCycleState ?? existingState;
+
   let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
+    cycleState?.status === CHANGES_REQUESTED_STATUS && currentStage
       ? currentStage
-      : nextPendingStage(input.policy, existingState);
+      : nextPendingStage(input.policy, cycleState);
   if (!pendingStage) return { patch };
 
-  const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
-  const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
+  const returnAssignee = cycleState?.returnAssignee ?? currentAssignee;
+  const skippedStageIds = [...(cycleState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
     preferred:
-      existingState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? existingState.currentParticipant ?? null
+      cycleState?.status === CHANGES_REQUESTED_STATUS
+        ? explicitAssignee ?? cycleState.currentParticipant ?? null
         : explicitAssignee,
     exclude: returnAssignee,
   });
-  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState })) {
+  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState: cycleState })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(
       input.policy,
       buildStateWithCompletedStages({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       }),
     );
     if (!pendingStage) {
       patch.executionState = buildSkippedStageCompletedState({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       });
@@ -1631,8 +1670,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     participant = selectStageParticipant(pendingStage, {
       ...participantLoadOptions(input),
       preferred:
-        existingState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? existingState.currentParticipant ?? null
+        cycleState?.status === CHANGES_REQUESTED_STATUS
+          ? explicitAssignee ?? cycleState.currentParticipant ?? null
           : explicitAssignee,
       exclude: returnAssignee,
     });
@@ -1653,10 +1692,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   buildPendingStagePatch({
     patch,
     previous:
-      skippedStageIds.length === (existingState?.completedStageIds ?? []).length
-        ? existingState
+      skippedStageIds.length === (cycleState?.completedStageIds ?? []).length
+        ? cycleState
         : buildStateWithCompletedStages({
-            previous: existingState,
+            previous: cycleState,
             completedStageIds: skippedStageIds,
             returnAssignee,
           }),
