@@ -457,6 +457,7 @@ import {
 } from "./runner-goals.js";
 
 import {
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import {
@@ -1182,7 +1183,11 @@ export function heartbeatService(
   // already re-reads through `loadStrandedEscalationRows`.
   function buildStrandedRecoveryNoticeForKind(
     noticeKind: ReleaseRecoveryBlockedNoticeKind,
-    input: { issueStatus: "todo" | "in_progress"; runRow: typeof heartbeatRuns.$inferSelect },
+    input: {
+      issueStatus: "todo" | "in_progress";
+      runRow: typeof heartbeatRuns.$inferSelect;
+      issueRow: typeof issues.$inferSelect;
+    },
   ): {
     notice: StrandedRecoveryNoticeSeed;
     recoveryCause:
@@ -1205,7 +1210,9 @@ export function heartbeatService(
     }
     if (noticeKind === "execution_review_participant") {
       return {
-        notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        notice: buildExecutionReviewParticipantRecoveryNoticeSeed({
+          deadlock: findUnreachableExecutionStageForIssue(input.issueRow),
+        }),
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }
@@ -1270,6 +1277,7 @@ export function heartbeatService(
         const { notice, recoveryCause } = buildStrandedRecoveryNoticeForKind(input.noticeKind, {
           issueStatus: input.issue.status === "todo" ? "todo" : "in_progress",
           runRow: rows.runRow,
+          issueRow: rows.issueRow,
         });
         await recovery.escalateStrandedAssignedIssue({
           issue: rows.issueRow,

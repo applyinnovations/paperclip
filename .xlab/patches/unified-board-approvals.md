@@ -1,0 +1,6 @@
+# Unified Board execution-stage approvals in `/approvals/pending`, Approvals API, sidebar badges, and Inbox (`issue_execution_stage`)
+
+- Branch: `feat/unified-board-approvals`
+- Upstream status: Not yet offered; generic, upstream candidate
+
+Pending human execution-policy approval/review stages (`currentParticipant.type === "user"`) only appeared in Inbox as a dead-end `"Open to review"` link repeating the quoted issue title while `/approvals/pending` showed "No pending approvals". `GET /api/companies/:companyId/approvals` and `sidebarBadgeService` now live-project pending human execution-stage issues (zero split-brain, no schema change, agent review stages strictly excluded) with rich decision-card payloads (issue metadata, linked PRs, latest Code Reviewer Board Approval Brief + `Reviewed-SHA`, and next-step summary). `POST /api/approvals/issue-stage:<issueId>:<stageId>/(approve|request-revision|reject)` executes the exact same `applyIssueExecutionPolicyTransition` + `issue_execution_decisions` + `issue.execution_decision_recorded` + wakeup path as `PATCH /api/issues/:id`. Both `/approvals/pending` and Inbox (`CoordinatorNeedsYou`, `AttentionQueueRow`) render the self-contained 1-click `ExecutionStageApprovalCard`. No schema change

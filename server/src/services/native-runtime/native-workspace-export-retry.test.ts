@@ -515,7 +515,9 @@ describe("board retry of accepted workspace export", () => {
       });
       await vi.advanceTimersByTimeAsync(30_000); await flush();
       expect(await phase(f.runId)).toBe("terminal_failure");
-      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId)))[0].status).toBe("resolved");
+      // Fork (APP-645): the close settles the open action in its own transaction.
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId)))[0])
+        .toMatchObject({ status: "cancelled", outcome: "cancelled" });
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0].status).toBe("failed");
       expect(probe).not.toHaveBeenCalled(); await quiet();
     });

@@ -99,6 +99,12 @@ export function ExecutionStageDecisionCard({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.attention(issue.companyId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvals.list(issue.companyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.sidebarBadges(issue.companyId),
+      });
       setNote("");
       setErrorMessage(null);
       pushToast({
