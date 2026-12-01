@@ -10751,6 +10751,114 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   });
 
+  async function seedReviewWithoutCurrentCycleRun(input: {
+    priorRun: "none" | "cancelled_issue_reassigned";
+    issueUpdatedAt?: Date;
+  }) {
+    const fixture = await seedInReviewParticipantRunFixture();
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db
+      .update(issues)
+      .set({
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        updatedAt: input.issueUpdatedAt ?? new Date("2026-03-19T00:10:00.000Z"),
+      })
+      .where(eq(issues.id, fixture.issueId));
+    if (input.priorRun === "none") {
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    } else {
+      // The reviewer's run from an earlier cycle, cancelled when its own
+      // decision moved the issue away; the issue later came back for review.
+      await db
+        .update(heartbeatRuns)
+        .set({
+          status: "cancelled",
+          errorCode: "issue_reassigned",
+          startedAt: new Date("2026-03-19T00:00:00.000Z"),
+          finishedAt,
+          updatedAt: finishedAt,
+        })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      await db
+        .update(agentWakeupRequests)
+        .set({ status: "cancelled", finishedAt, updatedAt: finishedAt })
+        .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    }
+    return fixture;
+  }
+
+  async function findReviewDispatchRun(agentId: string, excludeRunId: string) {
+    return db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId))
+      .then(
+        (runs) =>
+          runs.find(
+            (row) =>
+              row.id !== excludeRunId &&
+              (row.contextSnapshot as Record<string, unknown> | null)
+                ?.retryReason === "execution_review_participant_recovery",
+          ) ?? null,
+      );
+  }
+
+  it("dispatches a pending execution-review participant that never ran for the review (APP-1401)", async () => {
+    const { agentId, issueId, runId, stageId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "none" });
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const dispatchRun = await findReviewDispatchRun(agentId, runId);
+    expect(dispatchRun).not.toBeNull();
+    expect(dispatchRun?.retryOfRunId ?? null).toBeNull();
+    expect(dispatchRun?.contextSnapshot).toMatchObject({
+      issueId,
+      currentStageId: stageId,
+      currentStageType: "review",
+    });
+
+    // The dispatched wake is now the live path; a second sweep leaves it.
+    const second = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(second.reviewParticipantRequeued).toBe(0);
+  });
+
+  it("dispatches a fresh review when the reviewer's only run was cancelled by an earlier reassignment (APP-1401)", async () => {
+    const { agentId, issueId, runId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "cancelled_issue_reassigned" });
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const dispatchRun = await findReviewDispatchRun(agentId, runId);
+    expect(dispatchRun).not.toBeNull();
+    expect(dispatchRun?.retryOfRunId ?? null).toBeNull();
+    expect(dispatchRun?.contextSnapshot).toMatchObject({ supersededRunId: runId });
+  });
+
+  it("gives a fresh review hand-off its grace period before dispatching the reviewer (APP-1401)", async () => {
+    const { agentId, runId } = await seedReviewWithoutCurrentCycleRun({
+      priorRun: "none",
+      issueUpdatedAt: new Date(),
+    });
+    const deadlines: number[] = [];
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({
+      onDeferredDeadline: (at) => deadlines.push(at),
+    });
+    expect(result.reviewParticipantRequeued).toBe(0);
+    expect(deadlines.length).toBe(1);
+    expect(await findReviewDispatchRun(agentId, runId)).toBeNull();
+  });
+
   it("re-enqueues a stranded execution-review participant when another agent has a queued issue wake", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } =
       await seedInReviewParticipantRunFixture();

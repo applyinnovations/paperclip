@@ -73,6 +73,38 @@ function attachErrorContext(
   }
 }
 
+/**
+ * Structured reason for a 4xx response, read by the HTTP logger so a rejected
+ * request can be diagnosed from logs alone (e.g. which guard returned a 422).
+ * Kept apart from `__errorContext`, which marks a server fault. Secret-sensitive
+ * routes record only the status family.
+ */
+export interface ClientErrorReason {
+  message?: string;
+  code?: string;
+  details?: unknown;
+}
+
+function attachClientErrorReason(
+  req: Request,
+  res: Response,
+  err: HttpError,
+  sanitizedDetails: unknown,
+) {
+  if (isSecretSensitiveHttpRequest(req.method, req.originalUrl)) return;
+  const details =
+    err.details && typeof err.details === "object" && !Array.isArray(err.details)
+      ? (err.details as Record<string, unknown>)
+      : null;
+  (res as any).__clientErrorReason = {
+    message: sanitizeSecretSensitiveResponse(req, err.message) as string,
+    ...(typeof details?.code === "string" ? { code: details.code } : {}),
+    ...(sanitizedDetails !== undefined && sanitizedDetails !== null
+      ? { details: sanitizedDetails }
+      : {}),
+  } satisfies ClientErrorReason;
+}
+
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
   const routeFamily = secretSensitiveRouteFamily(req.method, req.originalUrl);
   if (!routeFamily) return error;
@@ -199,6 +231,9 @@ export function errorHandler(
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
     recordResponsibleUserDenialFromHttpError(req, details);
+    if (err.status >= 400 && err.status < 500) {
+      attachClientErrorReason(req, res, err, responseDetailsValue);
+    }
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(

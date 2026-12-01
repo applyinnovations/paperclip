@@ -238,6 +238,10 @@ export function createHttpLogger(baseLogger: Logger) {
         if ((req as any).route?.path) {
           props.routePath = (req as any).route.path;
         }
+        const clientErrorReason = (res as any).__clientErrorReason;
+        if (clientErrorReason && typeof clientErrorReason === "object") {
+          props.errorReason = redactSensitive(clientErrorReason);
+        }
         return props;
       }
       return {};
