@@ -933,7 +933,7 @@ export function statusCardService(
             "status card scheduled refresh failed",
           );
         }
-      }));
+      }), { applicationName: "paperclip-status-card-lock" });
     }
     return { evaluated, enqueued, deferredCompanyIds };
   }

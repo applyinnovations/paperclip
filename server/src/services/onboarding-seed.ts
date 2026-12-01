@@ -398,7 +398,7 @@ export function onboardingSeedService(db: Db) {
       for (const publication of publications) publishActivity(publication);
       if (result.agentId) scheduleAgentLifecycle(db, result.agentId);
       return result;
-    }));
+    }), { applicationName: "paperclip-onboarding-seed-lock" });
   }
 
   return { apply, get: (companyId: string) => readRecord(db, companyId) };

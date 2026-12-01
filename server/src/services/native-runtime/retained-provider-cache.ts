@@ -210,7 +210,7 @@ export async function reclaimInactiveNativeProviderCache(input: {
           metadata: { schema: prepareSchema, intentOnly: true, leaseId: input.target.leaseId,
             remoteCwd: input.target.remoteCwd, inventory },
         }).returning();
-      }));
+      }), { applicationName: "paperclip-provider-cache-journal" });
     }
     if (!prepared || prepared.metadata?.schema !== prepareSchema || prepared.metadata.intentOnly !== true
       || prepared.metadata.leaseId !== input.target.leaseId || prepared.metadata.remoteCwd !== input.target.remoteCwd)
@@ -237,7 +237,7 @@ export async function reclaimInactiveNativeProviderCache(input: {
           await tx.execute(sql`select set_config('statement_timeout', '10000', true), set_config('lock_timeout', '2000', true)`);
           return tx.update(workspaceOperations).set({ metadata: { ...prepared.metadata, staged } })
             .where(and(scope, eq(workspaceOperations.id, preparationOperationId!))).returning();
-        }));
+        }), { applicationName: "paperclip-provider-cache-journal" });
         if (!prepared) throw new Error("native_provider_cache_reclaim_unconfirmed");
       }
       staged = stagedCodec.parse(prepared.metadata?.staged);

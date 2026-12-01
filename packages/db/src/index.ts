@@ -1,6 +1,8 @@
 export {
   createDb,
   withDedicatedDbConnection,
+  DEFAULT_DEDICATED_DB_APPLICATION_NAME,
+  type DedicatedDbConnectionOptions,
   createOwnedDatabaseListener,
   type OwnedDatabaseListener,
   livenessDb,

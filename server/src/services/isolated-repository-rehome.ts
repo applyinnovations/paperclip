@@ -362,7 +362,7 @@ export function withWorkspaceMoveLocks<T>(db: Db, workspace: Workspace, work: (t
           (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
         if (!rows[0]?.locked) throw new Error("lifecycle_busy");
         return withWorkspaceLockKeepalive(tx, Number(rows[0]?.idle_timeout_ms), () => work(tx));
-      }));
+      }), { applicationName: "paperclip-repository-rehome-lock" });
     }), true);
 }
 

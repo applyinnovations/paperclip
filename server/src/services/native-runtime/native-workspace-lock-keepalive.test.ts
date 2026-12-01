@@ -69,3 +69,19 @@ it("preserves the work error when its keepalive query fails", async () => {
   await setImmediate();
   expect(execute).toHaveBeenCalledOnce();
 });
+
+// APP-1500: a hung holder must eventually stop looking busy so that
+// `idle_in_transaction_session_timeout` can reclaim its connection.
+it("stops probing once the keepalive cap is reached", async () => {
+  const execute = vi.fn(async () => undefined);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const result = withWorkspaceLockKeepalive({ execute } as unknown as Db, 30, () => pending, { maxKeepaliveMs: 100 });
+  await new Promise(resolve => globalThis.setTimeout(resolve, 300));
+  const probes = execute.mock.calls.length;
+  expect(probes).toBeGreaterThan(0);
+  await new Promise(resolve => globalThis.setTimeout(resolve, 200));
+  expect(execute.mock.calls.length).toBe(probes);
+  finish();
+  await expect(result).resolves.toBeUndefined();
+});

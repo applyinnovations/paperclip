@@ -89,7 +89,7 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
         });
         scheduleAgentLifecycle(db, created.id);
         return describe(created, database);
-      }));
+      }), { applicationName: "paperclip-dot-invitation-lock" });
     },
   };
 }

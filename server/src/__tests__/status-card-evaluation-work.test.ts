@@ -547,7 +547,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       const created = await card("reactive", { ...policy(), debounceSeconds: 1 });
       const countLocks = async () => Number((await db.execute<{ count: string }>(sql`
         select count(*) from pg_stat_activity where datname = current_database()
-        and application_name = 'paperclip-workspace-finalization-lock'`))[0]!.count);
+        and application_name in ('paperclip-status-card-lock', 'paperclip-dedicated-lock')`))[0]!.count);
       const baseline = await countLocks();
       await issueService(db).create(companyId, { title: "Pool-one blocker", status: "blocked", priority: "medium" });
       const service = statusCardEvaluationService(db, { wakeup });
