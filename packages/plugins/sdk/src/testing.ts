@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createIssueThreadInteractionSchema, parseReviewedSha, pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { createIssueThreadInteractionSchema, parseReviewedSha, parseReviewedShas, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
   PaperclipPluginManifestV1,
   PluginCapability,
@@ -123,10 +123,13 @@ export interface TestHarness {
      * Omit `reviewedSha` to derive it from `body` as the host does. Omit
      * `reviewedShaSource` / `reviewedShaAttestedAt` to derive them: a SHA
      * that matches the body is `"body"`, any other is `"attestation"`.
+     * Omit `reviewedShas` to derive it: every body line for a `"body"` SHA,
+     * the one attested SHA otherwise.
      */
     issueExecutionDecisions?: Array<
-      Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
+      Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShas" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
         reviewedSha?: string | null;
+        reviewedShas?: string[];
         reviewedShaSource?: PluginIssueExecutionDecision["reviewedShaSource"];
         reviewedShaAttestedAt?: string | null;
       }
@@ -2671,9 +2674,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const reviewedShaSource = row.reviewedShaSource !== undefined
           ? row.reviewedShaSource
           : reviewedSha === null ? null : reviewedSha === bodySha ? "body" : "attestation";
+        const reviewedShas = row.reviewedShas
+          ?? (reviewedSha === null ? [] : reviewedShaSource === "body" ? parseReviewedShas(row.body) : [reviewedSha]);
         list.push({
           ...row,
           reviewedSha,
+          reviewedShas,
           reviewedShaSource,
           reviewedShaAttestedAt: row.reviewedShaAttestedAt ?? null,
         });
