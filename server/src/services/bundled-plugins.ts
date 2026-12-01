@@ -340,6 +340,34 @@ async function reconcileBundledPluginManifest(
 }
 
 /**
+ * Stable log message for a bundled plugin that boot leaves in
+ * `upgrade_pending`. Log-based alerting matches on it, so keep it unchanged.
+ */
+export const BUNDLED_PLUGIN_UPGRADE_PENDING_MESSAGE =
+  "bundled plugin left in upgrade_pending after boot; its worker will not start until an operator approves the new capabilities";
+
+/**
+ * Report a bundled plugin that this boot leaves in `upgrade_pending`.
+ *
+ * The approval gate itself stays as it is: `loadAll()` starts only `ready`
+ * plugins, so the plugin's worker, jobs, event handlers and webhook route are
+ * all down until an operator enables it. That is a silent outage (APP-1641:
+ * the GitHub gate was down for 24 minutes after a deploy), so it is logged at
+ * error level with the capabilities awaiting approval. The live state is also
+ * exported as `paperclip_plugin_status` on `/metrics` (see process-metrics.ts).
+ */
+function warnBundledPluginUpgradePending(
+  existing: RegistryPluginRow,
+  install: ResolvedBundledPlugin,
+  deps: BundledPluginProvisionerDeps,
+): void {
+  deps.logger.error(
+    { pluginId: existing.id, pluginKey: install.pluginKey, previousStatus: existing.status },
+    BUNDLED_PLUGIN_UPGRADE_PENDING_MESSAGE,
+  );
+}
+
+/**
  * Re-enable a bundled plugin that a previous boot left in `error`.
  *
  * `error` is not an operator choice: the loader records it when activation
@@ -439,7 +467,10 @@ export async function ensureBundledPlugins(
         // plugin. Distribution entries also replace a legacy/npm package path
         // before loadAll resolves the worker. Configuration and status stay put.
         const reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
-        if (reconciledStatus === "upgrade_pending") continue;
+        if (reconciledStatus === "upgrade_pending" || existing.status === "upgrade_pending") {
+          warnBundledPluginUpgradePending(existing, install, deps);
+          continue;
+        }
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
           continue;

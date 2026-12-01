@@ -47,6 +47,38 @@ describe("process metrics", () => {
     expect(text).toMatch(/^paperclip_sandbox_transfers_limit 4$/m);
   });
 
+  it("exports each installed plugin's status and marks bundled plugins", async () => {
+    let rows = [
+      { pluginKey: "applyinnovations.github", status: "upgrade_pending" },
+      { pluginKey: "paperclip.kubernetes-sandbox-provider", status: "ready" },
+      { pluginKey: "acme.widget", status: "ready" },
+    ];
+    let fail = false;
+    const registry = createProcessMetricsRegistry({
+      pluginStatuses: async () => {
+        if (fail) throw new Error("db down");
+        return rows;
+      },
+      bundledPluginKeys: () => ["applyinnovations.github", "paperclip.kubernetes-sandbox-provider"],
+    });
+    let text = await registry.metrics();
+    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="upgrade_pending",bundled="true"} 1');
+    expect(text).toContain('paperclip_plugin_status{plugin_key="paperclip.kubernetes-sandbox-provider",status="ready",bundled="true"} 1');
+    expect(text).toContain('paperclip_plugin_status{plugin_key="acme.widget",status="ready",bundled="false"} 1');
+
+    // An operator approval moves the plugin to ready; the pending series goes away.
+    rows = [{ pluginKey: "applyinnovations.github", status: "ready" }];
+    text = await registry.metrics();
+    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="ready",bundled="true"} 1');
+    expect(text).not.toContain('status="upgrade_pending"');
+    expect(text).not.toContain('plugin_key="acme.widget"');
+
+    // A failed registry read keeps the last values and does not fail the scrape.
+    fail = true;
+    text = await registry.metrics();
+    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="ready",bundled="true"} 1');
+  });
+
   it.runIf(process.platform === "linux")("reads this process's RSS from /proc", async () => {
     const rss = await readProcRssBytes(process.pid);
     expect(rss).toBeGreaterThan(0);

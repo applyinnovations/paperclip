@@ -16,13 +16,19 @@
  *   their memory counts against the container but not this process's RSS.
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
+ * - `paperclip_plugin_status`, 1 for each installed plugin labelled by its key,
+ *   its registry status and whether it ships as a bundled plugin. A bundled
+ *   plugin held in `upgrade_pending` after a deploy has no worker, jobs or
+ *   webhook route until an operator approves it (APP-1641), so this is what
+ *   alerting watches.
  *
  * Metrics are process-level only. No label carries company, user, or issue
  * data; plugin workers are labelled by their plugin id.
  */
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
-import type { Db } from "@paperclipai/db";
+import { plugins, type Db } from "@paperclipai/db";
+import { ne } from "drizzle-orm";
 import { Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
@@ -43,6 +49,23 @@ export interface ProcessMetricsSources {
   deliveryLifecycle?: DeliveryLifecycleMetricsOptions;
   /** Optional bridge exposing plugin-written Prometheus gauges and counters. */
   pluginMetrics?: PluginMetricsBridge | null;
+  /** Reads every installed plugin's key and registry status. */
+  pluginStatuses?: () => Promise<readonly PluginStatusInfo[]>;
+  /** Plugin keys this instance ships as bundled plugins. */
+  bundledPluginKeys?: () => readonly string[];
+}
+
+export interface PluginStatusInfo {
+  pluginKey: string;
+  status: string;
+}
+
+/** Installed plugins' statuses from the registry table (excludes uninstalled rows). */
+export async function readPluginStatuses(db: Db): Promise<PluginStatusInfo[]> {
+  return db
+    .select({ pluginKey: plugins.pluginKey, status: plugins.status })
+    .from(plugins)
+    .where(ne(plugins.status, "uninstalled"));
 }
 
 export interface ProcessMetricsServerConfig {
@@ -99,6 +122,32 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
           const rss = await readRss(worker.pid);
           if (rss !== null) this.set({ plugin_id: worker.pluginId }, rss);
         }));
+      },
+    });
+  }
+
+  const pluginStatuses = sources.pluginStatuses;
+  if (pluginStatuses) {
+    const bundledPluginKeys = sources.bundledPluginKeys ?? (() => []);
+    new Gauge({
+      name: "paperclip_plugin_status",
+      help: "1 for each installed plugin, labelled by plugin key, registry status and whether it is a bundled plugin.",
+      labelNames: ["plugin_key", "status", "bundled"],
+      registers: [registry],
+      async collect() {
+        // A failed read keeps the previous values rather than failing the
+        // whole scrape (or blanking the series an alert is watching).
+        let rows: readonly PluginStatusInfo[];
+        try {
+          rows = await pluginStatuses();
+        } catch {
+          return;
+        }
+        const bundled = new Set(bundledPluginKeys());
+        this.reset();
+        for (const row of rows) {
+          this.set({ plugin_key: row.pluginKey, status: row.status, bundled: bundled.has(row.pluginKey) ? "true" : "false" }, 1);
+        }
       },
     });
   }

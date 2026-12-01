@@ -6,6 +6,7 @@ import {
   BUNDLED_PLUGIN_CATALOG,
   DEFAULT_BUNDLED_CATALOG_ROOT,
   SELF_HOSTED_AUTO_INSTALL_KEYS,
+  BUNDLED_PLUGIN_UPGRADE_PENDING_MESSAGE,
   ensureBundledPlugins,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
@@ -364,6 +365,25 @@ describe("ensureBundledPlugins", () => {
       expect(deps.lifecycle.load).not.toHaveBeenCalled();
       expect(deps.registry.updateStatus).not.toHaveBeenCalled();
     }
+  });
+
+  it("logs an error when a bundled plugin stays in upgrade_pending after boot", async () => {
+    const { deps } = makeDeps({
+      rows: { [K8S.pluginKey]: { id: "row-1", pluginKey: K8S.pluginKey, status: "upgrade_pending" } },
+    });
+    await ensureBundledPlugins([K8S], deps, { reinstallUninstalled: true });
+    expect(deps.logger.error).toHaveBeenCalledExactlyOnceWith(
+      { pluginId: "row-1", pluginKey: K8S.pluginKey, previousStatus: "upgrade_pending" },
+      BUNDLED_PLUGIN_UPGRADE_PENDING_MESSAGE,
+    );
+  });
+
+  it("does not log the upgrade_pending error for a bundled plugin that boots ready", async () => {
+    const { deps } = makeDeps({
+      rows: { [K8S.pluginKey]: { id: "row-1", pluginKey: K8S.pluginKey, status: "ready" } },
+    });
+    await ensureBundledPlugins([K8S], deps, { reinstallUninstalled: true });
+    expect(deps.logger.error).not.toHaveBeenCalled();
   });
 
   it("resets a bundled plugin that a previous activation left in error back to ready, without reinstalling it", async () => {
