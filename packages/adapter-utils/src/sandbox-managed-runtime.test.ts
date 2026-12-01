@@ -2227,9 +2227,11 @@ describe("sandbox managed runtime", () => {
     }
 
     // Two ordered extract commands: git history first (wipe-except-preserved),
-    // overlay second (merge, no wipe). No deleted paths in this clean worktree.
+    // overlay second (merge, no wipe), then the repository-hooks step. No
+    // deleted paths in this clean worktree.
     const commands = op.postUploadCommands ?? [];
-    expect(commands).toHaveLength(2);
+    expect(commands).toHaveLength(3);
+    expect(commands[2].command).toBe(buildEnableRepositoryGitHooksCommand(remoteWorkspaceDir));
     expect(commands[0].command).toContain("git-workspace-upload.tar");
     expect(commands[0].command).toContain(".paperclip-runtime");
     expect(commands[0].command).toContain("find ");
