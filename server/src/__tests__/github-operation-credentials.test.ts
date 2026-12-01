@@ -617,7 +617,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
               token: `ghs_${profile}_installation`,
               source: "github_app" as const,
               secretName: null,
-              githubIdentity: { userId: "4242", login: "paperclip-xlab-now[bot]" },
+              githubIdentity: { userId: "4242", login: "example-app[bot]" },
               identitySource: "app" as const,
             },
             expiresAt: "2026-01-01T01:00:00.000Z",

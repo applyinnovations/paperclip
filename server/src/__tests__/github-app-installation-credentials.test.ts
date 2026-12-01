@@ -129,7 +129,7 @@ describe("GitHub App installation tokens", () => {
   it("mints each profile with its exact down-scoped permissions and keeps profile caches apart", async () => {
     const github = githubStub();
     const source = createGitHubAppInstallationTokenSource({
-      env: { ...ENV, PAPERCLIP_GITHUB_APP_REPOSITORIES: "xlab-deployments" },
+      env: { ...ENV, PAPERCLIP_GITHUB_APP_REPOSITORIES: "example-repo" },
       fetchImpl: github.fetchImpl,
       readPrivateKey: async () => PEM,
     });
@@ -145,15 +145,15 @@ describe("GitHub App installation tokens", () => {
     expect(await tokenOf(COMPANY, "review")).toBe("ghs_installation_2");
     expect(await tokenOf(COMPANY, "read-only")).toBe("ghs_installation_3");
     expect(exchanges()).toEqual([
-      { repositories: ["xlab-deployments"] },
+      { repositories: ["example-repo"] },
       {
-        repositories: ["xlab-deployments"],
+        repositories: ["example-repo"],
         permissions: {
           contents: "read", metadata: "read", pull_requests: "write", issues: "write", checks: "read", statuses: "read",
         },
       },
       {
-        repositories: ["xlab-deployments"],
+        repositories: ["example-repo"],
         permissions: {
           contents: "read", metadata: "read", pull_requests: "read", issues: "write", checks: "read", statuses: "read",
         },
@@ -173,7 +173,7 @@ describe("GitHub App installation tokens", () => {
     expect(await tokenOf("company-2", "review")).toBe("ghs_installation_4");
     expect(await tokenOf(COMPANY, "review")).toBe("ghs_installation_5");
     expect(await tokenOf(COMPANY, "write")).toBe("ghs_installation_6");
-    expect(exchanges().at(-1)).toEqual({ repositories: ["xlab-deployments"] });
+    expect(exchanges().at(-1)).toEqual({ repositories: ["example-repo"] });
   });
 
   it("does not hand out a cached full token while a down-scoped mint fails", async () => {
