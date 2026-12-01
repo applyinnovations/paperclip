@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
 import {
@@ -49,6 +49,7 @@ import {
   readIssueCommentRunLogText,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
+import { lockCompanyBlockingGraph } from "../services/issue-blocking-cycles.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
 import { terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
@@ -4559,6 +4560,78 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
     expect(activity.filter((row) => row.action === "issue.blocker_cycle_repaired")).toHaveLength(1);
     expect((await svc.repairBlockingCycles({ companyId, reason: "test" })).removed).toEqual([]);
+  });
+
+  it("serializes cycle repair with a concurrent blocker write that breaks the cycle", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    const issueA = randomUUID();
+    const issueB = randomUUID();
+    await db.insert(issues).values([
+      { id: issueA, companyId, title: "Issue A", status: "blocked", priority: "medium" },
+      { id: issueB, companyId, title: "Issue B", status: "blocked", priority: "medium" },
+    ]);
+    // A blocks B (older), B blocks A (newer): a repair would break B -> A.
+    await db.insert(issueRelations).values([
+      { companyId, issueId: issueA, relatedIssueId: issueB, type: "blocks", createdAt: new Date("2026-01-01T00:00:00Z") },
+      { companyId, issueId: issueB, relatedIssueId: issueA, type: "blocks", createdAt: new Date("2026-01-02T00:00:00Z") },
+    ]);
+    const waitingAdvisoryLocks = async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    };
+
+    // A blocker write holds the graph lock and has already removed A -> B, breaking the cycle.
+    let releaseWriter!: () => void;
+    let writerHoldsLock!: () => void;
+    const writerReleased = new Promise<void>((resolve) => { releaseWriter = resolve; });
+    const lockHeld = new Promise<void>((resolve) => { writerHoldsLock = resolve; });
+    const writer = db.transaction(async (tx) => {
+      await lockCompanyBlockingGraph(tx, companyId);
+      await tx.delete(issueRelations).where(and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.issueId, issueA),
+        eq(issueRelations.relatedIssueId, issueB),
+      ));
+      writerHoldsLock();
+      await writerReleased;
+    });
+    await lockHeld;
+
+    // The repair must wait for the writer instead of planning against the stale cycle.
+    const repair = svc.repairBlockingCycles({ companyId, reason: "test" });
+    await vi.waitFor(async () => expect(await waitingAdvisoryLocks()).toBe(1));
+    releaseWriter();
+    await writer;
+
+    expect((await repair).removed).toEqual([]);
+    expect(await db
+      .select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(eq(issueRelations.companyId, companyId)))
+      .toEqual([{ issueId: issueB, relatedIssueId: issueA }]);
+    const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+    expect(activity.filter((row) => row.action === "issue.blocker_cycle_repaired")).toHaveLength(0);
+
+    // Ordinary blocker writes take the same lock, so they cannot interleave with a repair either.
+    let releaseHolder!: () => void;
+    let holderLocked!: () => void;
+    const holderReleased = new Promise<void>((resolve) => { releaseHolder = resolve; });
+    const holderHoldsLock = new Promise<void>((resolve) => { holderLocked = resolve; });
+    const holder = db.transaction(async (tx) => {
+      await lockCompanyBlockingGraph(tx, companyId);
+      holderLocked();
+      await holderReleased;
+    });
+    await holderHoldsLock;
+    let updateSettled = false;
+    const update = svc.update(issueA, { blockedByIssueIds: [] }).finally(() => { updateSettled = true; });
+    await vi.waitFor(async () => expect(await waitingAdvisoryLocks()).toBe(1));
+    expect(updateSettled).toBe(false);
+    releaseHolder();
+    await holder;
+    await update;
+    expect(await db.select().from(issueRelations).where(eq(issueRelations.companyId, companyId))).toEqual([]);
   });
 
   it("only returns dependents once every blocker is done", async () => {

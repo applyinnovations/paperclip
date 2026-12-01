@@ -3586,29 +3586,28 @@ export function recoveryService(
           ]);
         const durablePathRestored =
           action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
+        // A child that already (transitively) waits on the source cannot carry
+        // it forward: blocking the source on that child would close a cycle,
+        // and the child itself is only waiting for the source. Such children
+        // never count as a restored path.
+        const childIds = healthyChildren.map((child) => child.id);
+        const cyclicChildIds = childIds.length > 0
+          ? new Set(await issuesSvc.findCycleCreatingBlockers(issue.companyId, issue.id, childIds))
+          : new Set<string>();
+        const usableChildIds = childIds.filter((id) => !cyclicChildIds.has(id));
         if (
           durablePathRestored ||
-          healthyChildren.length > 0 ||
+          usableChildIds.length > 0 ||
           hasNewSourcePath
         ) {
-          if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+          if (usableChildIds.length > 0 && !sourceState.hasDurableWaitingPath) {
             const blockerIds = await existingUnresolvedBlockerIssueIds(
               issue.companyId,
               issue.id,
             );
-            // A child that already waits on this issue cannot also block it.
-            const childIds = healthyChildren.map((child) => child.id);
-            const cyclicChildIds = new Set(
-              await issuesSvc.findCycleCreatingBlockers(issue.companyId, issue.id, childIds),
-            );
             await issuesSvc.update(issue.id, {
               status: "blocked",
-              blockedByIssueIds: [
-                ...new Set([
-                  ...blockerIds,
-                  ...childIds.filter((id) => !cyclicChildIds.has(id)),
-                ]),
-              ],
+              blockedByIssueIds: [...new Set([...blockerIds, ...usableChildIds])],
             });
           }
           const resolved = await recoveryActionsSvc.resolveActiveForIssue({
@@ -3619,7 +3618,7 @@ export function recoveryService(
             outcome: "restored",
             resolutionNote: durablePathRestored
               ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-              : healthyChildren.length > 0
+              : usableChildIds.length > 0
                 ? "durable_path_restored:healthy_child"
                 : "new_source_execution_path",
           });

@@ -134,22 +134,66 @@ const pendingExecution = { status: "pending", currentStageId: null, currentStage
     expect(unchanged.status).toBe("active");
   });
 
-  it("settles a healthy-child action without adding a child that already waits on the source", async () => {
+  it.each(["board", "agent"] as const)(
+    "keeps a %s-owned action active when every healthy child only waits on the source", async ownerType => {
+      const parent = await fixture();
+      if (ownerType === "board") {
+        await db.update(issueRecoveryActions).set({ ownerType: "board", ownerAgentId: null }).where(eq(issueRecoveryActions.id, parent.action.id));
+      }
+      const [waitingChild, interactionChild] = await db.insert(issues).values([
+        // Healthy only through its dependency on the parent.
+        { companyId: parent.companyId, title: "Waiting child", status: "blocked", parentId: parent.issue.id, assigneeAgentId: parent.agentId },
+        // Healthy through a pending interaction, but also waits on the parent.
+        { companyId: parent.companyId, title: "Interaction child", status: "todo", parentId: parent.issue.id, assigneeAgentId: parent.agentId },
+      ]).returning();
+      await db.insert(issueThreadInteractions).values({ companyId: parent.companyId, issueId: interactionChild.id,
+        kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Child decision" } });
+      await db.insert(issueRelations).values([
+        { companyId: parent.companyId, issueId: parent.issue.id, relatedIssueId: waitingChild.id, type: "blocks" },
+        { companyId: parent.companyId, issueId: parent.issue.id, relatedIssueId: interactionChild.id, type: "blocks" },
+      ]);
+      const relationsBefore = await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+        .from(issueRelations).where(eq(issueRelations.companyId, parent.companyId));
+
+      const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: parent.companyId });
+
+      expect(result).toMatchObject({ resolved: 0, failed: 0 });
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, parent.action.id));
+      expect(action.status).toBe("active");
+      expect(action.resolutionNote).toBeNull();
+      const [source] = await db.select().from(issues).where(eq(issues.id, parent.issue.id));
+      expect(source.status).toBe(parent.issue.status);
+      const relationsAfter = await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+        .from(issueRelations).where(eq(issueRelations.companyId, parent.companyId));
+      expect(relationsAfter).toHaveLength(relationsBefore.length);
+      expect(relationsAfter).toEqual(expect.arrayContaining(relationsBefore));
+    });
+
+  it("restores a healthy-child action only through children that do not wait on the source", async () => {
     const parent = await fixture();
     await db.update(issueRecoveryActions).set({ ownerType: "board", ownerAgentId: null }).where(eq(issueRecoveryActions.id, parent.action.id));
-    const [child] = await db.insert(issues).values({ companyId: parent.companyId, title: "Child", status: "todo",
-      parentId: parent.issue.id, assigneeAgentId: parent.agentId }).returning();
-    await db.insert(issueThreadInteractions).values({ companyId: parent.companyId, issueId: child.id,
+    const [cyclicChild, usableChild] = await db.insert(issues).values([
+      { companyId: parent.companyId, title: "Cyclic child", status: "blocked", parentId: parent.issue.id, assigneeAgentId: parent.agentId },
+      { companyId: parent.companyId, title: "Usable child", status: "todo", parentId: parent.issue.id, assigneeAgentId: parent.agentId },
+    ]).returning();
+    await db.insert(issueThreadInteractions).values({ companyId: parent.companyId, issueId: usableChild.id,
       kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Child decision" } });
-    // The child already waits on the parent; making it a blocker of the parent would close a cycle.
-    await db.insert(issueRelations).values({ companyId: parent.companyId, issueId: parent.issue.id, relatedIssueId: child.id, type: "blocks" });
+    await db.insert(issueRelations).values({ companyId: parent.companyId, issueId: parent.issue.id, relatedIssueId: cyclicChild.id, type: "blocks" });
+
     const result = await recoveryService(db, { enqueueWakeup }).reconcileActiveRecoveryActions({ companyId: parent.companyId });
+
     expect(result).toMatchObject({ resolved: 1, failed: 0 });
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, parent.action.id));
     expect(action.resolutionNote).toBe("durable_path_restored:healthy_child");
-    expect(await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
-      .from(issueRelations).where(eq(issueRelations.companyId, parent.companyId)))
-      .toEqual([{ issueId: parent.issue.id, relatedIssueId: child.id }]);
+    const relations = await db.select({ issueId: issueRelations.issueId, relatedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations).where(eq(issueRelations.companyId, parent.companyId));
+    expect(relations).toHaveLength(2);
+    expect(relations).toEqual(expect.arrayContaining([
+      { issueId: parent.issue.id, relatedIssueId: cyclicChild.id },
+      { issueId: usableChild.id, relatedIssueId: parent.issue.id },
+    ]));
+    const [source] = await db.select().from(issues).where(eq(issues.id, parent.issue.id));
+    expect(source.status).toBe("blocked");
   });
 
   it("breaks a persisted blocking cycle upstream of an active recovery source", async () => {

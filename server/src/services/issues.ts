@@ -8,6 +8,7 @@ import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import {
   findCycleCreatingBlockers,
   loadCompanyBlockingEdges,
+  lockCompanyBlockingGraph,
   repairBlockingCycles,
 } from "./issue-blocking-cycles.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -7671,6 +7672,10 @@ export function issueService(db: Db) {
       throw unprocessable("Issue cannot be blocked by itself");
     }
 
+    // Removing edges can break a cycle and adding them can close one, so every
+    // blocker write is serialized with cycle repair on the company graph.
+    await lockCompanyBlockingGraph(dbOrTx, companyId);
+
     if (deduped.length > 0) {
       const lockedIssueIds = [issueId, ...deduped].sort();
       await dbOrTx.execute(
@@ -12342,6 +12347,7 @@ export function issueService(db: Db) {
             parsedIncident.companyId === existing.companyId
           ) {
             await notifyExternalConversationSettlement(tx, { companyId: existing.companyId, issueId: parsedIncident.issueId });
+            await lockCompanyBlockingGraph(tx, existing.companyId);
             await tx
               .delete(issueRelations)
               .where(
