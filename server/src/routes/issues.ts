@@ -1468,6 +1468,7 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_blocker_cancelled",
   "issue_terminal_blocker_stranded",
   "issue_commented",
   "issue_comment_mentioned",
@@ -7209,7 +7210,16 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: {
+      resumeIntent?: boolean;
+      /**
+       * The transition closes the issue (`done` or `cancelled`). A blocked
+       * issue whose unresolved blockers are all cancelled may be closed: those
+       * blockers never resolve it, and closing is what its owner was asked to
+       * decide (APP-1133). Resuming still needs a re-point or clear first.
+       */
+      closing?: boolean;
+    } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7258,7 +7268,12 @@ export function issueRoutes(
 
     if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      const cancelledBlockerIds = new Set(readiness.cancelledBlockerIssueIds ?? []);
+      const unresolvedBlockerIds = readiness.unresolvedBlockerIssueIds ?? [];
+      const onlyCancelledBlockersRemain = unresolvedBlockerIds.length > 0
+        && unresolvedBlockerIds.length === readiness.unresolvedBlockerCount
+        && unresolvedBlockerIds.every((blockerId) => cancelledBlockerIds.has(blockerId));
+      if (readiness.unresolvedBlockerCount > 0 && !(options.closing === true && onlyCancelledBlockersRemain)) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -14598,6 +14613,21 @@ export function issueRoutes(
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
       await assertNativeRunKeepsOwnExecutionLock(req, existing);
+      // A cancel that names its replacement re-points the issues it blocks.
+      // The service applies the dependency rules (no cycles or self-blocks);
+      // the route checks that the caller may see the replacement at all.
+      if (req.body.replacementIssueId !== undefined) {
+        if (req.body.status !== "cancelled" || existing.status === "cancelled") {
+          throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
+            code: "replacement_requires_cancel",
+          });
+        }
+        const replacement = await svc.getById(req.body.replacementIssueId);
+        if (!replacement || replacement.companyId !== existing.companyId) {
+          throw unprocessable("Replacement issue must belong to the same company");
+        }
+        if (!(await assertIssueReadAllowed(req, res, replacement))) return;
+      }
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
       )) {
@@ -14826,7 +14856,8 @@ export function issueRoutes(
       if (
         (reopenRequested === true ||
           resumeRequested === true ||
-          Array.isArray(req.body.blockedByIssueIds)) &&
+          Array.isArray(req.body.blockedByIssueIds) ||
+          req.body.replacementIssueId !== undefined) &&
         (await assertLowTrustControlPlaneDenied(
           req,
           res,
@@ -14904,7 +14935,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          closing: isClosedIssueStatus(updateFields.status as string),
+        }))
       ) {
         return;
       }

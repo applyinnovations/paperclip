@@ -3058,6 +3058,31 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toMatch(/block this issue/i);
   });
 
+  it("tells the agent to re-point, clear or close when a blocker is cancelled", () => {
+    const payload = {
+      reason: "issue_blocker_cancelled",
+      issue: { id: "dependent-1", identifier: "APP-849", title: "Wire the export", status: "blocked", priority: "high" },
+      blockerCancelled: {
+        cancelledBlockerIssueId: "blocker-1",
+        cancelledBlockerIssueIdentifier: "APP-868",
+        cancelledBlockerIssueTitle: "Old export plan",
+        cancelledBlockerStatusVersion: 4,
+        blockerIssueIds: ["blocker-1", "blocker-2"],
+      },
+    };
+    expect(JSON.parse(stringifyPaperclipWakePayload(payload) ?? "{}")).toMatchObject({
+      blockerCancelled: { cancelledBlockerIssueIdentifier: "APP-868", blockerIssueIds: ["blocker-1", "blocker-2"] },
+    });
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## A blocker was cancelled");
+    expect(prompt).toContain("APP-868 Old export plan was cancelled");
+    expect(prompt).toContain("1 other blocker remains");
+    expect(prompt).toMatch(/re-point/i);
+    expect(prompt).toMatch(/clear/i);
+    expect(prompt).toContain("`cancelled` or `done`");
+    expect(renderPaperclipWakePrompt({ ...payload, blockerCancelled: undefined })).not.toContain("A blocker was cancelled");
+  });
+
   it("includes continuation and child issue summaries in structured wake context", () => {
     const payload = {
       reason: "issue_children_completed",

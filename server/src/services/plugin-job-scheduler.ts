@@ -21,6 +21,13 @@ export interface PluginJobSchedulerOptions {
   tickIntervalMs?: number;
   jobTimeoutMs?: number;
   settlementTimeoutMs?: number;
+  /**
+   * Age after which an unresolved (`pending`/`queued`/`running`) `plugin_job_runs`
+   * row not owned by this scheduler instance is treated as orphaned (e.g. left
+   * behind by a crashed or restarted server process) and marked `failed`.
+   * Defaults to `jobTimeoutMs + settlementTimeoutMs + 60_000`.
+   */
+  staleRunTimeoutMs?: number;
   maxConcurrentJobs?: number;
 }
 export interface TriggerJobResult { runId: string; jobId: string }
@@ -48,6 +55,7 @@ function nextCron(schedule: string, now: Date): Date | null {
 export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler {
   const { db, jobStore, workerManager, tickIntervalMs = 30_000,
     jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10 } = options;
+  const staleRunTimeoutMs = options.staleRunTimeoutMs ?? (jobTimeoutMs + settlementTimeoutMs + 60_000);
   const log = logger.child({ service: "plugin-job-scheduler" });
   const activeJobs = new Set<string>();
   const pendingSettlements = new Map<string, { persist: () => Promise<void>; running?: Promise<void> }>();
@@ -55,12 +63,72 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
   const subscriptions = new Map<string, () => void>();
   const unregistered = new Set<string>();
   let worker: ReturnType<typeof registerDeadlineWork> | undefined;
+  let staleTimer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let next: number | null = null;
   let tickCount = 0;
   let lastTickAt: Date | null = null;
   let ticking: Promise<void> | undefined;
   const canRun = () => running && options.isBackgroundWorkEnabled?.() !== false;
+
+  function clearStaleTimer() {
+    if (staleTimer !== undefined) {
+      clearTimeout(staleTimer);
+      staleTimer = undefined;
+    }
+  }
+
+  const MAX_INT32_MS = 2_147_483_647;
+
+  function scheduleStaleWake(atMs: number | null, nowMs: number) {
+    clearStaleTimer();
+    if (atMs === null || !canRun()) return;
+    const delayMs = Math.min(MAX_INT32_MS, Math.max(1, atMs - nowMs));
+    staleTimer = setTimeout(() => {
+      staleTimer = undefined;
+      if (canRun()) worker?.wake();
+    }, delayMs);
+    staleTimer.unref?.();
+  }
+
+  async function reapStaleRun(
+    run: Pick<typeof pluginJobRuns.$inferSelect, "id" | "jobId" | "pluginId" | "startedAt" | "createdAt">,
+    nowMs: number,
+  ): Promise<boolean> {
+    if (activeJobs.has(run.jobId) || pendingSettlements.has(run.jobId)) return false;
+    const anchor = run.startedAt ?? run.createdAt;
+    if (anchor.getTime() + staleRunTimeoutMs > nowMs) return false;
+    let reaped = false;
+    await db.transaction(async (tx) => {
+      const [current] = await tx
+        .select()
+        .from(pluginJobRuns)
+        .where(eq(pluginJobRuns.id, run.id))
+        .for("update");
+      if (
+        !current ||
+        !["pending", "queued", "running"].includes(current.status) ||
+        activeJobs.has(current.jobId) ||
+        pendingSettlements.has(current.jobId)
+      ) {
+        return;
+      }
+      const currentAnchor = current.startedAt ?? current.createdAt;
+      if (currentAnchor.getTime() + staleRunTimeoutMs > nowMs) return;
+      await pluginJobStore(tx).completeRun(current.id, {
+        status: "failed",
+        error: "Orphaned plugin job run timed out after server restart or worker exit",
+        durationMs: current.startedAt
+          ? Math.min(MAX_INT32_MS, Math.max(0, nowMs - current.startedAt.getTime()))
+          : null,
+      });
+      reaped = true;
+    });
+    if (reaped) {
+      log.warn({ jobId: run.jobId, pluginId: run.pluginId, runId: run.id }, "reaped orphaned plugin job run");
+    }
+    return reaped;
+  }
 
   function track<T>(promise: Promise<T>): Promise<T> {
     const tracked = trackIdleWork(promise);
@@ -148,11 +216,26 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.status, "active"));
     const runnable = jobs.filter(job => !unregistered.has(job.pluginId) && workerManager.isRunning(job.pluginId)
       && !activeJobs.has(job.id) && !pendingSettlements.has(job.id) && job.schedule && !validateCron(job.schedule));
-    const outstanding = runnable.length === 0 ? [] : await db.select({ jobId: pluginJobRuns.jobId })
+    const outstanding = runnable.length === 0 ? [] : await db.select({
+      id: pluginJobRuns.id,
+      jobId: pluginJobRuns.jobId,
+      pluginId: pluginJobRuns.pluginId,
+      startedAt: pluginJobRuns.startedAt,
+      createdAt: pluginJobRuns.createdAt,
+    })
       .from(pluginJobRuns).where(and(inArray(pluginJobRuns.jobId, runnable.map(job => job.id)),
         inArray(pluginJobRuns.status, ["pending", "queued", "running"])));
-    const blocked = new Set(outstanding.map(run => run.jobId));
     const now = new Date();
+    const nowMs = now.getTime();
+    const blocked = new Set<string>();
+    let earliestStaleAt: number | null = null;
+    for (const run of outstanding) {
+      if (await reapStaleRun(run, nowMs)) continue;
+      blocked.add(run.jobId);
+      const staleAt = (run.startedAt ?? run.createdAt).getTime() + staleRunTimeoutMs;
+      earliestStaleAt = earliestStaleAt === null ? staleAt : Math.min(earliestStaleAt, staleAt);
+    }
+    scheduleStaleWake(earliestStaleAt, nowMs);
     const dispatches: Promise<unknown>[] = [];
     next = null;
     for (const job of runnable) {
@@ -201,6 +284,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     },
     async stop() {
       running = false;
+      clearStaleTimer();
       for (const unsubscribe of subscriptions.values()) unsubscribe();
       subscriptions.clear();
       await Promise.allSettled([ticking]);
@@ -247,10 +331,16 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
         if (!job) throw new Error(`Job not found: ${jobId}`);
         if (job.status !== "active") throw new Error(`Job "${job.jobKey}" is not active (status: ${job.status})`);
         if (activeJobs.has(jobId) || pendingSettlements.has(jobId)) throw new Error(`Job "${job.jobKey}" is already running`);
-        const runs = await db.select({ id: pluginJobRuns.id }).from(pluginJobRuns).where(and(
+        const runs = await db.select().from(pluginJobRuns).where(and(
           eq(pluginJobRuns.jobId, jobId), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
-        )).limit(1);
-        if (runs.length) throw new Error(`Job "${job.jobKey}" already has a running execution`);
+        ));
+        const nowMs = Date.now();
+        let hasLiveRun = false;
+        for (const run of runs) {
+          if (await reapStaleRun(run, nowMs)) continue;
+          hasLiveRun = true;
+        }
+        if (hasLiveRun) throw new Error(`Job "${job.jobKey}" already has a running execution`);
         if (unregistered.has(job.pluginId) || !workerManager.isRunning(job.pluginId)) throw new Error(`Worker for plugin "${job.pluginId}" is not running`);
         const result = await dispatch(job, trigger);
         if (!result) throw new Error(`Job "${job.jobKey}" is no longer available`);

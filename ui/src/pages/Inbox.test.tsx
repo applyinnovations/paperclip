@@ -30,6 +30,9 @@ const externalObjectMocks = vi.hoisted(() => ({
 
 const apiMocks = vi.hoisted(() => ({
   approvalsList: vi.fn(),
+  approvalsApprove: vi.fn(),
+  approvalsReject: vi.fn(),
+  approvalsRequestRevision: vi.fn(),
   joinRequestsList: vi.fn(),
   userDirectoryList: vi.fn(),
   authSession: vi.fn(),
@@ -50,7 +53,12 @@ const apiMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../api/approvals", () => ({
-  approvalsApi: { list: apiMocks.approvalsList },
+  approvalsApi: {
+    list: apiMocks.approvalsList,
+    approve: apiMocks.approvalsApprove,
+    reject: apiMocks.approvalsReject,
+    requestRevision: apiMocks.approvalsRequestRevision,
+  },
 }));
 
 vi.mock("../api/access", async () => {
@@ -112,10 +120,15 @@ vi.mock("../api/projects", () => ({
 
 vi.mock("../context/CompanyContext", () => ({
   useCompany: () => companyState,
+  useOptionalCompany: () => ({ ...companyState, companies: [] }),
 }));
 
 vi.mock("../context/BreadcrumbContext", () => ({
   useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("../context/ThemeContext", () => ({
+  useTheme: () => ({ theme: "light", setTheme: vi.fn(), toggleTheme: vi.fn() }),
 }));
 
 vi.mock("../context/ToastContext", () => ({
@@ -383,6 +396,9 @@ function resetInboxApiMocks() {
   routerMock.location.hash = "";
   routerMock.navigate.mockReset();
   apiMocks.approvalsList.mockResolvedValue([]);
+  apiMocks.approvalsApprove.mockReset().mockResolvedValue({ status: "approved" });
+  apiMocks.approvalsReject.mockReset().mockResolvedValue({ status: "rejected" });
+  apiMocks.approvalsRequestRevision.mockReset().mockResolvedValue({ status: "revision_requested" });
   apiMocks.joinRequestsList.mockResolvedValue([]);
   apiMocks.userDirectoryList.mockResolvedValue({ users: [] });
   apiMocks.authSession.mockResolvedValue({
@@ -2306,4 +2322,151 @@ describe("Coordinator Inbox collection reads", () => {
       expect(apiMocks.dashboardSummary).not.toHaveBeenCalled();
     } finally { await act(async () => root.unmount()); client.clear(); container.remove(); }
   });
+});
+
+describe("Inbox projected execution-stage approvals", () => {
+  it.each([true, false])(
+    "renders ExecutionStageApprovalCard for projected approvals when the issue is absent from filtered issues (streamlined=%s)",
+    async (streamlined) => {
+      resetInboxApiMocks();
+      localStorage.clear();
+      routerMock.location.pathname = "/inbox/all";
+      const settings = { enableIsolatedWorkspaces: false, enableStreamlinedUi: streamlined };
+      apiMocks.experimentalSettings.mockResolvedValue(settings);
+
+      const issueUuid = "11111111-1111-4111-8111-111111111111";
+      const stageUuid = "22222222-2222-4222-8222-222222222222";
+      const stageApproval = createApproval({
+        id: `issue-stage:${issueUuid}:${stageUuid}`,
+        type: "issue_execution_stage",
+        status: "pending",
+        payload: {
+          issueId: issueUuid,
+          identifier: "APP-42",
+          title: "Deploy unified approvals",
+          description: "Unifies board approvals into the queue.",
+          priority: "high",
+          issueStatus: "in_review",
+          projectId: "proj-1",
+          projectName: "Platform",
+          stageId: stageUuid,
+          stageType: "approval",
+          stageIndex: 1,
+          totalStages: 2,
+          participantUserId: "local-board",
+          canRequestChanges: true,
+          returnAssignee: { type: "agent", id: "agent-eng", name: "Backend Engineer" },
+          requestedBy: { type: "agent", id: "agent-eng", name: "Backend Engineer" },
+          latestReview: {
+            decisionId: "dec-42",
+            stageType: "review",
+            outcome: "approved",
+            actorAgentId: "agent-rev",
+            actorAgentName: "Code Reviewer",
+            actorUserId: null,
+            body: "### Board Approval Brief\nSafe rollout with instant rollback.",
+            reviewedSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            createdAt: "2026-03-11T00:00:00.000Z",
+          },
+          pullRequests: [
+            {
+              title: "acme/app#42",
+              url: "https://github.com/acme/app/pull/42",
+              repository: "acme/app",
+              number: 42,
+              status: "open",
+              reviewState: null,
+            },
+          ],
+          nextStepSummary: "Completes Board approval and hands off to Release Manager to merge & roll out.",
+        },
+      });
+      // Issue is absent from the filtered issues list, leaving only the projected approval row.
+      setIssueRows([]);
+      apiMocks.approvalsList.mockResolvedValue([stageApproval]);
+
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } },
+      });
+      client.setQueryData(queryKeys.instance.experimentalSettings, settings);
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            <QueryClientProvider client={client}>
+              <Inbox />
+            </QueryClientProvider>,
+          );
+        });
+
+        await vi.waitFor(() => {
+          expect(container.querySelector('[data-testid="execution-stage-approval-card"]')).not.toBeNull();
+        });
+
+        expect(container.querySelector('a[href="/issues/APP-42"]')).not.toBeNull();
+        expect(container.textContent).toContain("Safe rollout with instant rollback.");
+
+        // Request changes requires a note and invokes requestRevision (never bare reject).
+        const noteEl = container.querySelector(
+          '[data-testid="execution-stage-approval-note"]',
+        ) as HTMLTextAreaElement;
+        const requestChangesBtn = container.querySelector(
+          '[data-testid="execution-stage-approval-request-changes"]',
+        ) as HTMLButtonElement;
+        expect(requestChangesBtn.disabled).toBe(true);
+
+        await act(async () => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+          setter?.call(noteEl, "Please confirm canary metrics.");
+          noteEl.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        expect(requestChangesBtn.disabled).toBe(false);
+
+        await act(async () => {
+          requestChangesBtn.click();
+        });
+        await vi.waitFor(() => {
+          expect(apiMocks.approvalsRequestRevision).toHaveBeenCalledWith(
+            stageApproval.id,
+            "Please confirm canary metrics.",
+          );
+        });
+        expect(apiMocks.approvalsReject).not.toHaveBeenCalled();
+
+        // Approve resolves in place and NEVER navigates to /approvals/<virtual-id>?resolved=approved.
+        const approveBtn = container.querySelector(
+          '[data-testid="execution-stage-approval-approve"]',
+        ) as HTMLButtonElement;
+        await vi.waitFor(() => {
+          expect(approveBtn.disabled).toBe(false);
+        });
+        await act(async () => {
+          approveBtn.click();
+        });
+        await vi.waitFor(() => {
+          expect(apiMocks.approvalsApprove).toHaveBeenCalledWith(stageApproval.id, undefined);
+        });
+        expect(routerMock.navigate).not.toHaveBeenCalledWith(
+          expect.stringContaining("/approvals/issue-stage:"),
+        );
+
+        // Keyboard Enter on the selected projected approval opens its approval card.
+        routerMock.navigate.mockClear();
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        await act(async () => {
+          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
+        });
+        await act(async () => {
+          document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        });
+        expect(routerMock.navigate).toHaveBeenCalledWith(`/approvals/${stageApproval.id}`);
+      } finally {
+        await act(async () => root.unmount());
+        client.clear();
+        container.remove();
+      }
+    },
+  );
 });

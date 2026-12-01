@@ -125,6 +125,7 @@ import {
   closeLivenessDb,
   closeCheckpointDb,
   closeFileStorageDb,
+  type Db,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
@@ -133,6 +134,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { processMetricsConfigFromEnv, startProcessMetricsServer } from "./process-metrics.js";
+import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import {
   StartupRefusalError,
@@ -299,6 +301,7 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
  */
 async function startConfiguredProcessMetrics(
   pluginWorkerManager: ReturnType<typeof createPluginWorkerManager>,
+  db: Db,
 ): Promise<void> {
   try {
     const config = processMetricsConfigFromEnv();
@@ -307,6 +310,11 @@ async function startConfiguredProcessMetrics(
       config,
       sources: {
         pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid }) => ({ pluginId, pid })),
+        db,
+        deliveryLifecycle: {
+          onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
+        },
+        pluginMetrics: getPluginMetricsBridge(),
       },
     });
     logger.info({ host: config.host, port: config.port }, "process metrics listening on /metrics");
@@ -989,7 +997,7 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
-  await startConfiguredProcessMetrics(pluginWorkerManager);
+  await startConfiguredProcessMetrics(pluginWorkerManager, db as any);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;

@@ -1,6 +1,7 @@
 import { interactionAttentionIssueCondition, recoveryActionAttentionCondition, recoveryActionSourceOpenCondition, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeHoldsCard, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
 import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -60,6 +61,7 @@ import {
   issueService,
 } from "./issues.js";
 import { attentionIssueCondition, executionIssueCondition } from "./issue-visibility.js";
+import { listPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -1607,6 +1609,88 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }));
       }
 
+      // A cancelled blocker never resolves its dependents (APP-1133). An agent
+      // owner is woken instead (`issue_blocker_cancelled`); a user-owned or
+      // unassigned dependent shows here at once, with no auto-wake hold.
+      const cancelledBlocker = alias(issues, "cancelled_blocker");
+      const cancelledBlockerEdges = await db
+        .select({
+          dependentId: issueRelations.relatedIssueId,
+          blockerId: cancelledBlocker.id,
+          blockerStatusVersion: cancelledBlocker.statusVersion,
+          blockerUpdatedAt: cancelledBlocker.updatedAt,
+        })
+        .from(issueRelations)
+        .innerJoin(cancelledBlocker, and(
+          eq(cancelledBlocker.id, issueRelations.issueId),
+          eq(cancelledBlocker.companyId, issueRelations.companyId),
+        ))
+        .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
+        .where(and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          eq(cancelledBlocker.status, "cancelled"),
+          notInArray(issues.status, ["done", "cancelled"]),
+          isNull(issues.hiddenAt),
+          isNull(issues.assigneeAgentId),
+          options.userId
+            ? or(isNull(issues.assigneeUserId), eq(issues.assigneeUserId, options.userId))
+            : isNull(issues.assigneeUserId),
+          readCondition,
+        ))
+        .orderBy(issueRelations.relatedIssueId, cancelledBlocker.id);
+      if (cancelledBlockerEdges.length > 0) {
+        const edgesByDependent = new Map<string, typeof cancelledBlockerEdges>();
+        for (const edge of cancelledBlockerEdges) {
+          edgesByDependent.set(edge.dependentId, [...(edgesByDependent.get(edge.dependentId) ?? []), edge]);
+        }
+        const [dependentSummaries, cancelledSummaries, dependentImageMap] = await Promise.all([
+          issueSummaryMap(db, companyId, [...edgesByDependent.keys()], readCondition),
+          issueSummaryMap(db, companyId, cancelledBlockerEdges.map((edge) => edge.blockerId), readCondition),
+          loadImages(db, companyId, [...edgesByDependent.keys()], readCondition),
+        ]);
+        for (const [dependentId, edges] of edgesByDependent) {
+          const dependent = dependentSummaries.get(dependentId);
+          if (!dependent) continue;
+          const readableBlockers = edges.map((edge) => cancelledSummaries.get(edge.blockerId)).filter(
+            (summary): summary is IssueSummaryRow => Boolean(summary));
+          const labels = readableBlockers.map((summary) => summary.identifier ?? summary.title);
+          const unnamed = edges.length - readableBlockers.length;
+          const named = [...labels, ...(unnamed > 0 ? [`${unnamed} private ${unnamed === 1 ? "task" : "tasks"}`] : [])];
+          const firstBlocker = readableBlockers[0] ?? null;
+          const latestCancel = edges.reduce((latest, edge) => edge.blockerUpdatedAt > latest ? edge.blockerUpdatedAt : latest,
+            edges[0]!.blockerUpdatedAt);
+          add(createItem({
+            companyId,
+            sourceKind: "blocker_attention",
+            subject: issueSubject(prefix, dependent),
+            whyNow: `Blocked by cancelled ${named.join(", ")}. Re-point it to the replacement, clear the blocker, or close this task.`,
+            decisionVerbs: decisionVerbs(
+              { id: "unblock", label: "Re-point", description: "Point this task at the issue that replaces the cancelled blocker, or clear the blocker." },
+              { id: "close", label: "Close", description: "Cancel this task, or mark it done, if it is no longer needed." },
+            ),
+            inlineResolvable: false,
+            entryRule: "open task without an agent owner lists a cancelled blocker",
+            exitRule: "The task stops listing a cancelled blocker, gets an agent owner, or closes.",
+            // A new cancel (another blocker, or the same one cancelled again) is a new card.
+            dedupKey: `blocker-cancelled:${dependentId}:${edges.map((edge) => `${edge.blockerId}.${edge.blockerStatusVersion}`).join(",")}`,
+            severity: "high",
+            activityAt: toIso(latestCancel),
+            createdAt: toIso(dependent.createdAt),
+            updatedAt: toIso(dependent.updatedAt),
+            relatedIssue: firstBlocker ? issueSubject(prefix, firstBlocker) : null,
+            ...issueContext(dependent),
+            detail: {
+              kind: "blocker",
+              blockingIssue: firstBlocker
+                ? { id: firstBlocker.id, identifier: firstBlocker.identifier, title: firstBlocker.title }
+                : null,
+              images: issueImages(dependentImageMap, dependentId),
+            },
+          }));
+        }
+      }
+
       const reviewRows = await db
         .select({
           id: issues.id,
@@ -1652,6 +1736,33 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       // blocker: it waits for the same auto-wake as the blocker card (APP-761).
       const stalledReviewIds = reviewIssueIds.filter((id) => reviewAttentionByIssueId.get(id)?.state === "stalled");
       const reviewAutoWake = await loadTerminalBlockerAutoWakeStates(db, companyId, stalledReviewIds);
+      const humanStageIssueIds = reviewRows
+        .filter((review) => {
+          const state = parseIssueExecutionState(review.executionState);
+          return (
+            state?.status === "pending" &&
+            state.currentParticipant?.type === "user" &&
+            Boolean(state.currentStageId) &&
+            (state.currentStageType === "approval" || state.currentStageType === "review") &&
+            reviewAttentionByIssueId.get(review.id)?.state !== "stalled"
+          );
+        })
+        .map((review) => review.id);
+      const projectedStageApprovals =
+        humanStageIssueIds.length > 0 && !options.summaryOnly
+          ? await listPendingExecutionStageApprovals(db, companyId, {
+              readCondition,
+              issueIds: humanStageIssueIds,
+            })
+          : [];
+      const projectedStageApprovalByIssueId = new Map(
+        projectedStageApprovals
+          .map((item) => {
+            const issueId = typeof item.payload.issueId === "string" ? item.payload.issueId : null;
+            return issueId ? ([issueId, item] as const) : null;
+          })
+          .filter((entry): entry is readonly [string, (typeof projectedStageApprovals)[number]] => entry !== null),
+      );
 
       for (const review of reviewRows) {
         const state = parseIssueExecutionState(review.executionState);
@@ -1668,17 +1779,43 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         const issue = reviewIssueMap.get(review.id);
         if (!issue) continue;
         const dedupKey = `review:${review.id}`;
-        // A stalled review carries no interaction/approval/monitor to open, so
-        // it is resolved in-row with the three review verbs (PAP-16080 §4.4).
-        // Covered reviews still deep-link — their real action lives elsewhere
-        // (the pending interaction/approval card, a monitor, a live run).
+        const projectedStageApproval = !stalled ? projectedStageApprovalByIssueId.get(review.id) ?? null : null;
+        const stagePayload = projectedStageApproval?.payload as
+          | {
+              stageType?: string;
+              latestReview?: { body?: string; actorAgentName?: string | null; reviewedSha?: string | null } | null;
+              description?: string | null;
+              nextStepSummary?: string | null;
+            }
+          | undefined;
+        const humanStageInline = Boolean(
+          !stalled &&
+            hasHumanParticipant &&
+            state?.currentStageId &&
+            (state.currentStageType === "approval" || state.currentStageType === "review"),
+        );
+        const briefSource =
+          stagePayload?.latestReview?.body ??
+          stagePayload?.description ??
+          null;
+        const reviewerLabel = stagePayload?.latestReview?.actorAgentName
+          ? `Reviewed by ${stagePayload.latestReview.actorAgentName}`
+          : null;
         const reviewSubject = issueSubject(prefix, issue);
+        const subjectMetadata: Record<string, unknown> = {
+          ...reviewSubject.metadata,
+          ...(stalled ? { reviewAttentionState: "stalled" } : {}),
+          ...(projectedStageApproval
+            ? {
+                executionStageApprovalId: projectedStageApproval.id,
+                executionStageApproval: projectedStageApproval,
+              }
+            : {}),
+        };
         add(createItem({
           companyId,
           sourceKind: "review",
-          subject: stalled
-            ? { ...reviewSubject, metadata: { ...reviewSubject.metadata, reviewAttentionState: "stalled" } }
-            : reviewSubject,
+          subject: { ...reviewSubject, metadata: subjectMetadata },
           whyNow: stalled
             ? [terminalBlockerAutoWakeWhyNow(reviewAutoWakeState),
               "Issue is in review without a maintained reviewer, interaction, approval, monitor, run, wake, or recovery path."]
@@ -1686,7 +1823,15 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             : pendingApprovalId
             ? "Issue is in review with a linked pending approval."
             : hasHumanParticipant
-              ? "Issue is in review and the current execution participant is a user."
+              ? [
+                  state?.currentStageType === "approval"
+                    ? "Waiting on Board approval."
+                    : "Waiting on your review.",
+                  reviewerLabel,
+                  stagePayload?.nextStepSummary ?? null,
+                ]
+                  .filter(Boolean)
+                  .join(" ")
               : "Issue is in review and assigned to a user.",
           decisionVerbs: stalled
             ? decisionVerbs(
@@ -1697,7 +1842,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 { id: "approve", label: "Approve", description: "Approve the review and advance the issue." },
                 { id: "request_changes", label: "Request changes", description: "Return the issue to the assignee with changes requested." },
               ),
-          inlineResolvable: stalled,
+          inlineResolvable: stalled || humanStageInline,
           entryRule: stalled
             ? "issues.status = 'in_review' and reviewAttention.state = 'stalled'."
             : "issues.status = 'in_review' and human reviewer, user assignee, or linked pending approval exists.",
@@ -1709,7 +1854,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           updatedAt: toIso(review.updatedAt),
           relatedIssue: null,
           ...issueContext(issue),
-          detail: genericDetail(review.title, issueImages(reviewImageMap, review.id)),
+          detail: genericDetail(briefSource ?? review.title, issueImages(reviewImageMap, review.id)),
         }));
       }
 

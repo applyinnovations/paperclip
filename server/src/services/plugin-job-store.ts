@@ -369,6 +369,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             pluginId: input.pluginId,
             trigger: input.trigger,
             status: "queued",
+            createdAt: new Date(),
           })
           .returning();
 
