@@ -595,6 +595,50 @@ describeEmbeddedPostgres("heartbeat sweepOrphanedActiveLeases", () => {
     expect(row?.metadata?.sandboxStopAndRetainReceipt).toMatchObject({ leaseId, method: "builtin.stopLease" });
   });
 
+  // APP-1393: a run that went terminal without releasing its provider lease
+  // (for example an operator cancel that never reached the executor) must not
+  // keep a mac-lanes lane, and its issue, wedged across a restart.
+  it.each(["cancelled", "interrupted", "succeeded"])(
+    "test_startup_reconciles_an_orphaned_mac_lanes_lease_of_a_%s_run",
+    async (status) => {
+      const { companyId, agentId, environmentId } = await seedCompanyAgentAndEnvironment();
+      await db.update(environments).set({ config: { provider: "mac-lanes" } }).where(eq(environments.id, environmentId));
+      const runId = await insertHeartbeatRun({ companyId, agentId, status });
+      const leaseId = await insertActiveLease({
+        companyId,
+        environmentId,
+        heartbeatRunId: runId,
+        updatedAt: oldEnough(),
+        provider: "mac-lanes",
+        providerLeaseId: "01a22fc3-2060-72fc-9325-e038ffc9d175",
+      });
+      const destroyRunLease = vi.fn(async ({ lease }: { lease: { id: string } }) => {
+        const [row] = await db.update(environmentLeases)
+          .set({ status: "expired", cleanupStatus: "success", releasedAt: new Date(), updatedAt: new Date() })
+          .where(eq(environmentLeases.id, lease.id)).returning();
+        return row ? { ...row, status: "expired" as const } : null;
+      });
+      const retryPendingSandboxTeardown = vi.fn(async ({ lease }: { lease: { providerLeaseId: string | null } }) =>
+        ({ providerLeaseId: lease.providerLeaseId, state: "stopped" }));
+      const heartbeat = heartbeatService(db, {
+        environmentRuntime: { destroyRunLease, retryPendingSandboxTeardown } as unknown as HeartbeatEnvironmentRuntime,
+      });
+
+      await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+
+      // The broker lease reaches provider teardown (destroy or stop, by run
+      // outcome) exactly once, and Paperclip no longer holds it.
+      const teardownLeases = [...destroyRunLease.mock.calls, ...retryPendingSandboxTeardown.mock.calls]
+        .map(([input]) => (input as { lease: { id: string; providerLeaseId: string | null } }).lease);
+      expect(teardownLeases).toEqual([
+        expect.objectContaining({ id: leaseId, providerLeaseId: "01a22fc3-2060-72fc-9325-e038ffc9d175" }),
+      ]);
+      const row = await leaseRow(leaseId);
+      expect(["released", "expired"]).toContain(row?.status);
+      expect(row?.cleanupStatus).toBe("success");
+    },
+  );
+
   it("test_logs_a_distinct_error_kind_and_no_exception_field_when_the_sweep_fails", async () => {
     const sentinel = "Bearer sk-SENTINEL-a1b2c3";
     const realSelect = db.select.bind(db);
