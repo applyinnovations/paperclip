@@ -69,6 +69,14 @@ export const runnerApiReference: Record<string, { section: string; description?:
       }
     ]
   },
+  "GET /api/agents/{}/instructions-bundle": {
+    "section": "Agents",
+    "description": "Read instruction bundle metadata and file list (read only from sandboxes)"
+  },
+  "GET /api/agents/{}/instructions-bundle/file": {
+    "section": "Agents",
+    "description": "Read one instruction bundle file (`?path=AGENTS.md`; read only from sandboxes)"
+  },
   "GET /api/agents/{}/config-revisions": {
     "section": "Agents",
     "description": "List config revisions"
