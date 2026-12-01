@@ -44,6 +44,8 @@ import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
+import { isKubeApiUnavailableError } from "./kube-api-availability.js";
+import type { KubeApiAvailabilityEvent } from "./sandbox-cr-orchestrator.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -227,6 +229,7 @@ async function createAgentWorkspaceDir(
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, providerLeaseId, {
       timeoutMs: config.podStartTimeoutSec * 1000,
       pollMs: 1000,
+      onApiAvailability: (event) => logKubeApiAvailability(undefined, namespace, providerLeaseId, event),
     });
     readySandboxesByLease.add(providerLeaseId);
   }
@@ -266,6 +269,22 @@ async function terminationReceiptOnceGone(
 // output and exit notifications go through.
 const loginPtySessions = createLoginPtySessions();
 let pluginContext: PluginContext | null = null;
+
+// One line when the Kubernetes API stops answering a Sandbox readiness wait and
+// one when it answers again, so a control-plane restart shows in the logs with
+// its duration without a line for every poll.
+function logKubeApiAvailability(runId: string | undefined, namespace: string, sandbox: string, event: KubeApiAvailabilityEvent): void {
+  const logger = pluginContext?.logger;
+  if (!logger) return;
+  const meta = { event: "kubernetes_api_availability", runId: runId ?? null, namespace, sandbox };
+  if (event.available) {
+    logger.info("Kubernetes API reachable again; still waiting for the Sandbox to be Ready",
+      { ...meta, available: true, unavailableForMs: event.unavailableForMs });
+  } else {
+    logger.warn("Kubernetes API unreachable while waiting for the Sandbox to be Ready; waiting on the start-up budget",
+      { ...meta, available: false, reason: event.reason });
+  }
+}
 
 // The host gives a login PTY open 30 s. Waiting for the pod uses most of that and
 // leaves room for the session-home exec and the terminal attach.
@@ -579,14 +598,22 @@ const plugin = definePlugin({
         await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
           timeoutMs: config.podStartTimeoutSec * 1000,
           pollMs: 1000,
+          onApiAvailability: (event) => logKubeApiAvailability(params.runId, namespace, jobName, event),
         });
       } catch (readyError) {
         try {
           await orchestrator.release(clients, namespace, jobName);
         } catch (releaseError) {
+          // The host classifies an acquisition failure by the errno or status
+          // on the error's cause chain (environmentAcquireErrorData). Point the
+          // cause at whichever error shows the API server was unreachable, so a
+          // control-plane restart is re-queued as provider-unavailable rather
+          // than failing the run as an opaque setup failure.
+          const cause = [readyError, releaseError].find(isKubeApiUnavailableError) ?? readyError;
           throw new AggregateError(
             [readyError, releaseError],
             "Sandbox did not become Ready and could not be released",
+            { cause },
           );
         }
         throw readyError;

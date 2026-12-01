@@ -15,7 +15,9 @@ import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY, type EnvironmentProviderUnavailableError,
+  findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitReason, recordEnvironmentProviderWait } from "../environment-provider-wait-metrics.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
@@ -1349,6 +1351,40 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
+  /**
+   * Make an environment provider wait visible while it lasts: the
+   * `paperclip_environment_provider_unavailable_total` counter on /metrics is
+   * what the platform alerts on, the structured log
+   * (`event: "environment_provider_wait"`) names the run and attempt, and the
+   * run event shows the wait on the run timeline.
+   */
+  async function reportEnvironmentProviderWait(
+    run: typeof heartbeatRuns.$inferSelect,
+    unavailable: EnvironmentProviderUnavailableError,
+    retry: unknown,
+  ) {
+    const scheduled = parseObject(retry).outcome === "scheduled" ? parseObject(retry) : null;
+    const attempt = typeof scheduled?.attempt === "number" ? scheduled.attempt : null;
+    const maxAttempts = typeof scheduled?.maxAttempts === "number" ? scheduled.maxAttempts : ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY.maxAttempts;
+    const dueAt = scheduled?.dueAt instanceof Date ? scheduled.dueAt.toISOString() : null;
+    const cause = unavailable.httpStatus !== null ? `HTTP ${unavailable.httpStatus}` : unavailable.errorCode ?? "unknown";
+    const fields = {
+      event: "environment_provider_wait", runId: run.id, companyId: run.companyId, agentId: run.agentId,
+      provider: unavailable.providerFailure.provider, httpStatus: unavailable.httpStatus, providerCode: unavailable.errorCode,
+      retryScheduled: scheduled !== null, attempt, maxAttempts, retryAt: dueAt,
+    };
+    recordEnvironmentProviderWait(scheduled ? "requeued" : "exhausted", environmentProviderWaitReason(unavailable));
+    if (scheduled) logger.warn(fields, "environment provider unavailable; run re-queued");
+    else logger.error(fields, "environment provider unavailable; run not re-queued");
+    await appendRunEvent(run, {
+      eventType: "lifecycle", stream: "system", level: scheduled ? "warn" : "error",
+      message: scheduled
+        ? `The environment provider was unavailable (${cause}) before any agent work started. Retrying automatically (attempt ${attempt} of ${maxAttempts}).`
+        : `The environment provider was unavailable (${cause}) before any agent work started, and no automatic retry is left.`,
+      payload: fields,
+    }).catch(() => undefined);
+  }
+
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
     const { run, runId, outerErr, signal, providerDispatchStarted, identityRedactor, readFailureReportSecrets } = input;
     // The lease watchdog stopped preparation because this host no longer owns
@@ -1509,6 +1545,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
     };
+    let providerWaitRetryScheduled = false;
     const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
       error: message,
       errorCode: setupFailureErrorCode,
@@ -1614,9 +1651,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             || livenessRun.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE
             || livenessRun.errorCode === REVIEWED_CHAT_BINDING_NOT_READY)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
-          await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
+          const boundedRetry = isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry;
+          const setupRetry = await (boundedRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
+              // An environment provider refusal takes its own wait lane
+              // (ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY) by its errorCode.
               : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent)
           ).catch((retryError) => {
@@ -1624,7 +1664,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               { err: retryError, runId: livenessRun.id },
               "failed to schedule interaction continuation retry after setup failure",
             );
+            return null;
           });
+          if (boundedRetry && environmentProviderUnavailable
+              && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) {
+            providerWaitRetryScheduled = setupRetry?.outcome === "scheduled";
+            await reportEnvironmentProviderWait(livenessRun, environmentProviderUnavailable, setupRetry);
+          }
         }
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
@@ -1661,7 +1707,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        // A provider outage the wait lane is riding out is not an agent
+        // fault. The agent goes to `error` only once that lane is exhausted.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || providerWaitRetryScheduled,
       }).catch(() => undefined);
     }
   }

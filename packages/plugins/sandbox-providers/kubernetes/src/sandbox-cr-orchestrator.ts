@@ -23,6 +23,7 @@
 
 import type { KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
+import { kubeApiUnavailableReason } from "./kube-api-availability.js";
 
 const SANDBOX_GROUP = "agents.x-k8s.io";
 const SANDBOX_VERSION = "v1beta1";
@@ -248,10 +249,26 @@ export async function deleteSandboxCr(
 }
 
 /**
+ * A change in whether the Kubernetes API server could be reached while waiting
+ * for a Sandbox. Reported once when the API becomes unreachable and once when
+ * it is reachable again, never for every poll.
+ */
+export type KubeApiAvailabilityEvent =
+  | { available: false; reason: string }
+  | { available: true; unavailableForMs: number };
+
+/**
  * Wait until the Sandbox CR's pod reaches Ready phase (i.e., the pod is up and
  * exec-able). This is NOT waiting for a workload to finish — the Sandbox pod
  * runs sleep infinity indefinitely. Execution completion is tracked by the
  * individual execInPod() calls.
+ *
+ * A poll the API server could not answer (connection refused, 503 and the
+ * like; see kube-api-availability.ts) is not a Sandbox failure: the wait keeps
+ * polling on the same deadline, so a short API server restart costs start-up
+ * time rather than the run. If the deadline passes while the API is still
+ * unreachable, the last such error is thrown, so the host sees its errno and
+ * re-queues the run as provider-unavailable.
  *
  * Throws SandboxCrTimeoutError if Ready is not reached within timeoutMs.
  * Throws if the Sandbox transitions to Failed.
@@ -260,22 +277,46 @@ export async function waitForSandboxReady(
   clients: KubeClients,
   namespace: string,
   name: string,
-  opts: { timeoutMs: number; pollMs?: number } = {
+  opts: {
+    timeoutMs: number;
+    pollMs?: number;
+    onApiAvailability?: (event: KubeApiAvailabilityEvent) => void;
+  } = {
     timeoutMs: 120_000,
     pollMs: 2000,
   },
 ): Promise<SandboxStatus> {
   const deadline = Date.now() + opts.timeoutMs;
   const pollMs = opts.pollMs ?? 2000;
+  let unavailableSince: number | null = null;
+  let lastUnavailableError: unknown = null;
 
   while (Date.now() < deadline) {
-    const cr = await clients.custom.getNamespacedCustomObject({
-      group: SANDBOX_GROUP,
-      version: SANDBOX_VERSION,
-      namespace,
-      plural: SANDBOX_PLURAL,
-      name,
-    }) as Record<string, unknown>;
+    let cr: Record<string, unknown>;
+    try {
+      cr = await clients.custom.getNamespacedCustomObject({
+        group: SANDBOX_GROUP,
+        version: SANDBOX_VERSION,
+        namespace,
+        plural: SANDBOX_PLURAL,
+        name,
+      }) as Record<string, unknown>;
+    } catch (error) {
+      const reason = kubeApiUnavailableReason(error);
+      if (reason === null) throw error;
+      if (unavailableSince === null) {
+        unavailableSince = Date.now();
+        opts.onApiAvailability?.({ available: false, reason });
+      }
+      lastUnavailableError = error;
+      await sleep(pollMs);
+      continue;
+    }
+    if (unavailableSince !== null) {
+      opts.onApiAvailability?.({ available: true, unavailableForMs: Date.now() - unavailableSince });
+      unavailableSince = null;
+      lastUnavailableError = null;
+    }
 
     const mapped = mapSandboxPhase(cr);
     if (mapped.phase === "Running" && mapped.active === 1) {
@@ -300,6 +341,7 @@ export async function waitForSandboxReady(
     await sleep(pollMs);
   }
 
+  if (lastUnavailableError !== null) throw lastUnavailableError;
   throw new SandboxCrTimeoutError(namespace, name, opts.timeoutMs);
 }
 

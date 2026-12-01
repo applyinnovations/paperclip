@@ -1,3 +1,4 @@
+import { environmentProviderWaitCounts, resetEnvironmentProviderWaitCounts } from "../environment-provider-wait-metrics.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
 import { createServer } from "node:http";
@@ -1186,6 +1187,47 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         providerFailure: { provider: "sandbox", phase: "startup", category: "overloaded", httpStatus: 502, retryability: "transient" } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  // 2026-12-01: a Kubernetes upgrade stopped a cluster's only API server for about
+  // 45 s and 90 s. The kubernetes plugin's lease and sandbox-create calls got
+  // ECONNREFUSED on the kubernetes Service, exactly as recorded on run 5b4d9b40.
+  const kubernetesApiRefused = () => new JsonRpcCallError({ code: -32000,
+    message: "request to https://10.96.0.1/api/v1/namespaces/paperclip-company failed, reason: connect ECONNREFUSED 10.96.0.1:443",
+    data: { schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { errorCode: "ECONNREFUSED" } } });
+
+  it.each(["scheduled", "exhausted"] as const)("waits out an unreachable Kubernetes API without putting the agent in error: %s", async outcome => {
+    resetEnvironmentProviderWaitCounts();
+    const f = await fixture({ runtimeMode: "legacy" });
+    const error = await acquireThroughOrchestrator(kubernetesApiRefused());
+    const dueAt = new Date(Date.now() + 30_000);
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(outcome === "scheduled"
+      ? { outcome: "scheduled", run: { id: randomUUID() }, dueAt, attempt: 3, maxAttempts: 10 } as never
+      : { outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 } as never);
+    await f.completion.failRunSetup(f.setup(error, false));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+    expect(failed.resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      providerFailure: { phase: "startup", providerCode: "ECONNREFUSED", retryability: "transient" } });
+    // The run takes the provider-wait lane by its errorCode (no explicit lane options).
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    // A scheduled wait is not an agent fault; an exhausted one is.
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: outcome === "scheduled" }));
+    // The wait is counted on /metrics, which the platform alerts on.
+    expect(environmentProviderWaitCounts()).toEqual([
+      { outcome: outcome === "scheduled" ? "requeued" : "exhausted", reason: "ECONNREFUSED", count: 1 }]);
+    // The wait is visible on the run timeline while it lasts.
+    const events = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.run.id),
+      eq(heartbeatRunEvents.eventType, "lifecycle")));
+    expect(events).toContainEqual(expect.objectContaining({
+      level: outcome === "scheduled" ? "warn" : "error",
+      message: outcome === "scheduled"
+        ? expect.stringContaining("(ECONNREFUSED) before any agent work started. Retrying automatically (attempt 3 of 10)")
+        : expect.stringContaining("no automatic retry is left"),
+      payload: expect.objectContaining({ event: "environment_provider_wait", providerCode: "ECONNREFUSED",
+        retryScheduled: outcome === "scheduled", maxAttempts: 10 }),
+    }));
   });
 
   it.each(["fresh", "started", "untrusted", "denied", "retained", "session", "runner"] as const)("bounds only an owned pre-dispatch chat binding wait: %s", async scenario => {
