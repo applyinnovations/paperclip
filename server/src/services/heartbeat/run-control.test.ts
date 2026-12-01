@@ -184,6 +184,56 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     )).toMatchObject({ status: "cancelled" });
   });
 
+  // APP-1393: a cancelled legacy run whose adapter runs entirely inside a
+  // sandbox plugin RPC (mac-lanes `environmentExecute`) has no adapter control
+  // and no host process. Stop must cancel its provider lease itself, before a
+  // successor is promoted, or the lane's capacity stays held by the stuck RPC.
+  it("cancels the remote provider lease of a running run that has no other stop channel", async () => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).returning();
+    const leaseId = randomUUID();
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: company.id, heartbeatRunId: run.id,
+      provider: "mac-lanes", providerLeaseId: "01a22fc3-2060-72fc-9325-e038ffc9d175", status: "active", leasePolicy: "ephemeral",
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
+    const deps = callbacks(db);
+    deps.activeRunExecutions.add(run.id);
+    const order: string[] = [];
+    deps.envOrchestrator.releaseForRun.mockImplementation(async () => { order.push("release"); return { released: [], errors: [] }; });
+    deps.wakeQueue.releaseIssueExecution = vi.fn(async () => { order.push("promote"); return { outcome: { kind: "released" }, postCommitEffects: [] }; }) as never;
+
+    expect(await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop"))
+      .toMatchObject({ status: "cancelled" });
+
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledOnce();
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+      heartbeatRunId: run.id, companyId: company.id, agentId: agent.id, status: "expired", cancelActiveWork: true,
+    }));
+    expect(order[0]).toBe("release");
+    expect(terminateLocalService).not.toHaveBeenCalled();
+  });
+
+  it("keeps the remote-lease Stop out of cancellations that have their own stop channel or no remote lease", async () => {
+    const { company, agent } = await fixture();
+    // A host process: the executor's finally releases leases after termination.
+    const local = await liveRun(company.id, agent.id);
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: local.id,
+      provider: "mac-lanes", providerLeaseId: "local-process-lease", status: "active", leasePolicy: "ephemeral" });
+    // No remote lease: nothing to stop at a provider.
+    const [localOnly] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).returning();
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: localOnly.id,
+      provider: "local", status: "active", leasePolicy: "ephemeral" });
+    const deps = callbacks(db);
+    const control = createHeartbeatRunControl(db, deps);
+
+    expect(await control.cancelRunInternal(local.id, "Operator Stop")).toMatchObject({ status: "cancelled" });
+    expect(await control.cancelRunInternal(localOnly.id, "Operator Stop")).toMatchObject({ status: "cancelled" });
+
+    expect(terminateLocalService).toHaveBeenCalledOnce();
+    expect(deps.envOrchestrator.releaseForRun).not.toHaveBeenCalled();
+  });
+
   it.each([["40P01", 3], ["XX000", 1]] as const)("bounds cancellation transaction attempts for PostgreSQL %s", async (code, attempts) => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);
