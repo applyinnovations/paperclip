@@ -534,6 +534,13 @@ export interface EnvironmentDriverReleaseInput {
   status: Extract<EnvironmentLeaseStatus, "released" | "expired" | "failed">;
 }
 
+/**
+ * Floor for a plugin sandbox sync RPC when the provider config sets no
+ * `timeoutMs`. Callers pass `minimumTimeoutMs` only for transfers that need
+ * more than this (see remote-workspace-transport).
+ */
+export const PLUGIN_SANDBOX_SYNC_DEFAULT_TIMEOUT_MS = 5 * 60_000;
+
 function resolvePluginSandboxRpcTimeoutMs(
   config: Record<string, unknown>,
   defaultTimeoutMs?: number,
@@ -1586,9 +1593,21 @@ function createSandboxEnvironmentDriver(
       provider: providerKey,
     });
     const sanitizedConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
+    // A sync may first wait for the provider to bring the sandbox back (a parked
+    // session resumes within the driver's acquire budget) and then move the
+    // workspace. With no configured `timeoutMs`, use the acquire default with a
+    // floor rather than the generic 30 s RPC default. The host otherwise gives up
+    // while the worker is still syncing.
+    const driverDeclaration = await resolvePluginSandboxProviderDriverById({ db, pluginId, driverKey: providerKey })
+      .catch(() => null);
+    const syncDefaultTimeoutMs = Math.max(
+      PLUGIN_SANDBOX_SYNC_DEFAULT_TIMEOUT_MS,
+      driverDeclaration?.driver.defaultAcquireTimeoutMs ?? 0,
+    );
+    const configuredRpcTimeoutMs = resolvePluginSandboxRpcTimeoutMs(sanitizedConfig, syncDefaultTimeoutMs);
     const rpcTimeoutMs = input.minimumTimeoutMs === undefined
-      ? resolvePluginSandboxRpcTimeoutMs(sanitizedConfig)
-      : Math.max(resolvePluginSandboxRpcTimeoutMs(sanitizedConfig) ?? 0,
+      ? configuredRpcTimeoutMs
+      : Math.max(configuredRpcTimeoutMs ?? 0,
         resolvePluginSandboxRpcTimeoutMs({ ...sanitizedConfig, timeoutMs: input.minimumTimeoutMs }) ?? 0);
     return await pluginWorkerManager.call(pluginId, method, {
       driverKey: providerKey,
