@@ -60,6 +60,9 @@ if $fhs_ci; then
       if [ -x "$bin" ] && [ ! -e "/usr/bin/$name" ]; then ln -s "$bin" "/usr/bin/$name"; fi
     done
   done
+  # Ubuntu has /bin/bash; nixos/nix ships only /bin/sh. Sandbox fixtures spawn
+  # "bash" as /bin/bash (execution-target-sandbox.test.ts run-log streaming).
+  if [ ! -e /bin/bash ] && [ -e /usr/bin/bash ]; then ln -s /usr/bin/bash /bin/bash; fi
 fi
 
 # Runs and times a command, returning its status: under set -e a failed step

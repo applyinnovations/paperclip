@@ -53,8 +53,13 @@ vi.mock("../adapters/index.ts", async () => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+// Wall-clock deadline, not an attempt count: on the loaded general shard each
+// poll is slow and 80 x 50ms (4s) returned runs that were still "running".
+const RUN_SETTLE_TIMEOUT_MS = 10_000;
+
 async function waitForRun(db: ReturnType<typeof createDb>, runId: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
     if (run && run.status !== "queued" && run.status !== "running") return run;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -83,7 +88,7 @@ async function deleteHeartbeatRunsAfterEvents(db: ReturnType<typeof createDb>) {
   }
 }
 
-describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
+describeEmbeddedPostgres("heartbeat responsible-user invariant", { timeout: 30_000 }, () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;

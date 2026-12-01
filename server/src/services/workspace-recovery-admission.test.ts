@@ -1543,7 +1543,7 @@ describe("automatic retained workspace recovery", () => {
           firstSweepOwned ??= ownedRecoveryObserved;
           expect(ownedRecoveryObserved).toBe(true);
           expect(readSystemRecovery((await action(f.actionId)).evidence)?.state).toBe("complete");
-        }, { timeout: 10_000, interval: 10 });
+        }, { timeout: 20_000, interval: 10 });
         expect(sweepSizes.every(size => size <= 2)).toBe(true);
       };
       if (!nativeDescriptor) await repair();
@@ -1610,7 +1610,7 @@ describe("automatic retained workspace recovery", () => {
   it.each([
     { nativeDescriptor: true, title: "preserves an already queued reset until real native copyback replays its saved wake" },
     { nativeDescriptor: false, title: "saves a queued reset behind a snapshot-only source and delivers it once after recovery" },
-  ])("$title", async ({ nativeDescriptor }) => exerciseQueuedReset(nativeDescriptor), 30_000);
+  ])("$title", async ({ nativeDescriptor }) => exerciseQueuedReset(nativeDescriptor), 60_000);
 
   it.each([
     { sentAfterStop: true, title: "saves and delivers once a redirect sent during Stop settlement when the stopped source has no native baseline" },
@@ -1805,27 +1805,27 @@ describe("automatic retained workspace recovery", () => {
     replaceFixtureState({ db: createDb(connectionString) });
     try { await exerciseQueuedReset(false, false, undefined, true); }
     finally { await db.$client.end(); replaceFixtureState({ db: previous }); }
-  }, 30_000);
+  }, 60_000);
 
   it("preserves coalesced queued user comments until real native copyback replays the original wake", async () => {
     await exerciseQueuedReset(true, true);
-  }, 30_000);
+  }, 60_000);
 
   it("preserves each ordinary mixed-author comment across queued Stop and native copyback", async () => {
     await exerciseQueuedReset(true, false, "active");
-  }, 30_000);
+  }, 60_000);
 
   it("preserves merged-deferred mixed-author comments across queued Stop and native copyback", async () => {
     await exerciseQueuedReset(true, false, "deferred");
-  }, 30_000);
+  }, 60_000);
 
   it("preserves mixed-author comments merged into a system-owned deferred carrier across Stop and native copyback", async () => {
     await exerciseQueuedReset(true, false, "system-deferred");
-  }, 30_000);
+  }, 60_000);
 
   it("preserves mixed-author deferred inputs when the resuming third user differs from the carrier", async () => {
     await exerciseQueuedReset(true, false, "deferred-different");
-  }, 30_000);
+  }, 60_000);
 
   it.each(["missing_primary", "agent_namespace", "system_namespace", "foreign_link", "foreign_carrier_run", "foreign_receipt_user", "array_only"] as const)("rejects mixed-author queue authority forgery: %s", async fault => {
     const t = await ordinaryMixedQueuedFixture("system-deferred"), { f, wake, queued, deps, execution, queueDeps, queue, followup } = t;
