@@ -10,6 +10,7 @@ import {
   blockerReplacedCommentBody,
   ISSUE_BLOCKER_REPLACED_ACTION,
   issueMarkdownLabel,
+  openToCompanyIssueIds,
   repointDependentsOfCancelledIssue,
 } from "./issue-blocker-cancelled.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -7705,20 +7706,25 @@ export function issueService(db: Db) {
     });
     if (repointed.length === 0) return;
     const ids = [...new Set([replacementIssueId, ...repointed.flatMap((row) => [row.dependentIssueId, ...row.blockerIssueIds])])];
-    const rows: Array<{ id: string; identifier: string | null; status: string; visibility: string; privacyRootIssueId: string | null }> =
-      await tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status, visibility: issues.visibility,
-        privacyRootIssueId: issues.privacyRootIssueId })
+    const rows: Array<{ id: string; identifier: string | null; status: string }> =
+      await tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status })
         .from(issues)
         .where(and(eq(issues.companyId, cancelled.companyId), inArray(issues.id, ids)));
     const byId = new Map(rows.map((row) => [row.id, row]));
     const replacement = byId.get(replacementIssueId)!;
+    // Each comment is seen by every reader of its dependent: name only issues
+    // open to the whole company.
+    const open = await openToCompanyIssueIds(tx, cancelled.companyId, [cancelled.id, replacementIssueId]);
+    const blockerLabel = issueMarkdownLabel({ identifier: cancelled.identifier, openToCompany: open.has(cancelled.id) });
+    const replacementLabel = issueMarkdownLabel({ identifier: replacement.identifier,
+      openToCompany: open.has(replacementIssueId) });
     for (const { dependentIssueId, blockerIssueIds } of repointed) {
       const dependent = byId.get(dependentIssueId);
       if (!dependent) continue;
       const stillBlocked = blockerIssueIds.some((blockerId) => byId.get(blockerId)?.status !== "done");
       await service.addComment(dependentIssueId, blockerReplacedCommentBody({
-        blockerLabel: issueMarkdownLabel(cancelled, dependent),
-        replacementLabel: issueMarkdownLabel(replacement, dependent),
+        blockerLabel,
+        replacementLabel,
         stillBlocked,
       }), {}, {
         authorType: "system",
@@ -7735,10 +7741,10 @@ export function issueService(db: Db) {
         entityId: dependentIssueId,
         details: {
           cancelledBlockerIssueId: cancelled.id,
-          cancelledBlockerIdentifier: cancelled.identifier ?? null,
+          cancelledBlockerIdentifier: open.has(cancelled.id) ? cancelled.identifier ?? null : null,
           cancelledBlockerStatusVersion: cancelled.statusVersion,
           replacementIssueId,
-          replacementIdentifier: replacement.identifier ?? null,
+          replacementIdentifier: open.has(replacementIssueId) ? replacement.identifier ?? null : null,
           blockerIssueIds,
         },
       }, publications);

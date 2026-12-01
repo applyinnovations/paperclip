@@ -19,6 +19,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { issueRelations, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_CANCELLED_WAKE_REASON, type IssueBlockerCancelledWakeContext } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { issueOpenToCompanySqlCondition } from "./authorization.js";
 
 /** Open dependents: anything not finished. */
 export const CLOSED_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -47,24 +48,33 @@ export const ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION = "issue.blocker_cancelled_no
 export const ISSUE_BLOCKER_REPLACED_ACTION = "issue.blocker_replaced";
 
 export type CancelledBlockerLabelSource = {
-  id: string;
   identifier: string | null;
-  visibility?: string | null;
-  privacyRootIssueId?: string | null;
+  /** From `openToCompanyIssueIds`: no privacy rule restricts the issue. */
+  openToCompany: boolean;
 };
 
 /**
- * How a dependent's comment names another issue. A private issue outside the
- * dependent's own privacy tree is not named: the comment is visible to anyone
- * who can read the dependent.
+ * Which of `issueIds` no privacy rule restricts. A dependent's comment is read
+ * by everyone who can read the dependent, and that audience need not be able
+ * to read another private issue, even one in the same privacy tree (a grant or
+ * assignment on one descendant does not open a sibling). So a comment names
+ * only issues open to the whole company.
  */
-export function issueMarkdownLabel(
-  issue: CancelledBlockerLabelSource,
-  dependent: { privacyRootIssueId?: string | null },
-) {
-  const hidden = issue.visibility === "private"
-    && (issue.privacyRootIssueId ?? issue.id) !== (dependent.privacyRootIssueId ?? null);
-  if (hidden || !issue.identifier) return hidden ? "a private issue" : "an issue";
+export async function openToCompanyIssueIds(db: Pick<Db, "select">, companyId: string, issueIds: string[]) {
+  const ids = [...new Set(issueIds)];
+  if (ids.length === 0) return new Set<string>();
+  const rows = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId),
+    inArray(issues.id, ids),
+    issueOpenToCompanySqlCondition(),
+  ));
+  return new Set(rows.map((row) => row.id));
+}
+
+/** How a dependent's comment names another issue: a restricted one is not named. */
+export function issueMarkdownLabel(issue: CancelledBlockerLabelSource) {
+  if (!issue.openToCompany) return "a private issue";
+  if (!issue.identifier) return "an issue";
   const prefix = /^[A-Z][A-Z0-9]*-\d+$/.test(issue.identifier) ? issue.identifier.split("-")[0] : null;
   return prefix ? `[${issue.identifier}](/${prefix}/issues/${issue.identifier})` : issue.identifier;
 }

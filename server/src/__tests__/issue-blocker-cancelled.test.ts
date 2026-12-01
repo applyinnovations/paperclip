@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, issueComments, issueRelations, issues, type Db,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, createDb, issueAccessGrants, issueComments, issueRelations,
+  issues, projects, type Db,
 } from "@paperclipai/db";
 import { ISSUE_BLOCKER_CANCELLED_WAKE_REASON } from "@paperclipai/shared";
 import { attentionService } from "../services/attention.js";
@@ -259,5 +260,135 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.delete(issueRelations).where(eq(issueRelations.relatedIssueId, dependent.id));
     expect(await verifyBlockerCancelledWake(db, { companyId: f.companyId, issueId: dependent.id,
       contextSnapshot: context(cancelledBlocker!.statusVersion), requestedByActorType: "system" })).toBe(false);
+  });
+  /**
+   * A private tree R with siblings that share its root. A grant or assignment
+   * on one sibling does not open another, so a persistent comment on a
+   * sibling dependent never names a private blocker or replacement.
+   */
+  async function privateTree(f: Awaited<ReturnType<typeof fixture>>) {
+    const rootId = randomUUID();
+    const root = await f.issue({ id: rootId, visibility: "private", privacyRootIssueId: rootId,
+      createdByUserId: "someone-else", status: "todo" });
+    const sibling = (values: Partial<typeof issues.$inferInsert> = {}) => f.issue({ visibility: "private",
+      privacyParentIssueId: root.id, privacyRootIssueId: root.id, createdByUserId: "someone-else", ...values });
+    return { root, sibling };
+  }
+  const user = async () => {
+    const id = `user-${randomUUID()}`;
+    await db.insert(authUsers).values({ id, name: id, email: `${id}@paperclip.test`, createdAt: new Date(), updatedAt: new Date() });
+    return id;
+  };
+  const noticesFor = (issueId: string) => db.select().from(activityLog).where(and(
+    eq(activityLog.entityId, issueId), eq(activityLog.action, ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION)));
+
+  it("does not name a private sibling blocker to a dependent's readers, and names it to a reader of the blocker", async () => {
+    const f = await fixture();
+    const { sibling } = await privateTree(f);
+    const granted = await user();
+    const assignedUser = await user();
+    const blocker = await sibling({ assigneeAgentId: f.other, status: "in_progress", title: "Secret blocker title" });
+    // The owner agent is assigned only the dependent; `granted` holds a grant on it only.
+    const dependent = await sibling({ assigneeAgentId: f.owner, status: "blocked" });
+    // The blocker's own assignee reads it, so its wake may name it.
+    const readerDependent = await sibling({ assigneeAgentId: f.other, status: "blocked" });
+    // A user-owned sibling dependent gets an Inbox card instead.
+    const userDependent = await sibling({ assigneeUserId: assignedUser, status: "blocked" });
+    await db.insert(issueAccessGrants).values({ issueId: dependent.id, subjectType: "user", subjectId: granted,
+      source: "explicit" });
+    for (const d of [dependent, readerDependent, userDependent]) await f.blocks(blocker, d);
+    await cancel(blocker.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 3, woken: 2, failed: 0 });
+
+    // Persistent comments and activity rows: no identifier, link or title, whoever owns the dependent.
+    for (const d of [dependent, readerDependent, userDependent]) {
+      const [comment, ...more] = await comments(d.id);
+      expect(more).toHaveLength(0);
+      expect(comment!.body).toContain("Blocker a private issue was cancelled");
+      expect(comment!.body).not.toContain(blocker.identifier!);
+      expect(comment!.body).not.toContain("Secret blocker title");
+      const [notice] = await noticesFor(d.id);
+      expect(notice!.details).toMatchObject({ cancelledBlockerIssueId: blocker.id, cancelledBlockerIdentifier: null });
+      expect(JSON.stringify(notice!.details)).not.toContain(blocker.identifier!);
+    }
+
+    // The wake for the agent that cannot read the blocker is redacted…
+    const unauthorized = calls.find(call => call.agentId === f.owner)!;
+    expect(unauthorized.input.contextSnapshot.blockerCancelled).toMatchObject({ cancelledBlockerIssueId: blocker.id,
+      cancelledBlockerIssueIdentifier: null, cancelledBlockerIssueTitle: "A task you cannot read" });
+    expect(JSON.stringify(unauthorized.input)).not.toContain(blocker.identifier!);
+    expect(JSON.stringify(unauthorized.input)).not.toContain("Secret blocker title");
+    // …and the wake for one that can read it still names it.
+    const authorized = calls.find(call => call.agentId === f.other)!;
+    expect(authorized.input.payload.issueId).toBe(readerDependent.id);
+    expect(authorized.input.contextSnapshot.blockerCancelled).toMatchObject({
+      cancelledBlockerIssueIdentifier: blocker.identifier, cancelledBlockerIssueTitle: "Secret blocker title" });
+
+    // The Inbox card is built per reader: unnamed until the user may read the blocker.
+    const cardFor = async (userId: string) => (await attentionService(db).list(f.companyId, { userId,
+      actor: { type: "board", source: "session", userId, companyIds: [f.companyId], ignoreInstanceAdmin: true } })).items
+      .find(item => item.dedupKey.startsWith(`blocker-cancelled:${userDependent.id}:`));
+    const hidden = await cardFor(assignedUser);
+    expect(hidden!.whyNow).toContain("Blocked by cancelled 1 private task");
+    expect(JSON.stringify(hidden)).not.toContain(blocker.identifier!);
+    expect(JSON.stringify(hidden)).not.toContain("Secret blocker title");
+    await db.insert(issueAccessGrants).values({ issueId: blocker.id, subjectType: "user", subjectId: assignedUser,
+      source: "explicit" });
+    const named = await cardFor(assignedUser);
+    expect(named!.whyNow).toContain(`Blocked by cancelled ${blocker.identifier}`);
+    expect(named!.detail).toMatchObject({ blockingIssue: { id: blocker.id, identifier: blocker.identifier } });
+  });
+
+  it("does not name an open-visibility blocker in a private project", async () => {
+    const f = await fixture();
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Private project",
+      visibility: "private" }).returning();
+    const blocker = await f.issue({ projectId: project!.id, status: "todo" });
+    const dependent = await f.issue({ assigneeAgentId: f.owner, status: "blocked" });
+    await f.blocks(blocker, dependent);
+    await cancel(blocker.id);
+    const { enqueueWakeup } = wakeRecorder(f.companyId);
+    await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId });
+    const [comment] = await comments(dependent.id);
+    expect(comment!.body).toContain("Blocker a private issue was cancelled");
+    expect(comment!.body).not.toContain(blocker.identifier!);
+  });
+
+  it("does not name a private cancelled blocker or private replacement in re-point comments", async () => {
+    const f = await fixture();
+    const { sibling } = await privateTree(f);
+    const blocker = await sibling({ status: "todo" });
+    const replacement = await sibling({ status: "todo" });
+    const dependent = await sibling({ assigneeAgentId: f.owner, status: "blocked" });
+    const openDependent = await f.issue({ status: "blocked" });
+    await f.blocks(blocker, dependent); await f.blocks(blocker, openDependent);
+    await cancel(blocker.id, { replacementIssueId: replacement.id });
+    expect(await blockerIdsOf(dependent.id)).toEqual([replacement.id]);
+    expect(await blockerIdsOf(openDependent.id)).toEqual([replacement.id]);
+    for (const d of [dependent, openDependent]) {
+      const [comment] = await comments(d.id);
+      expect(comment!.body).toContain("Blocker a private issue was cancelled and replaced by a private issue");
+      expect(comment!.body).not.toContain(blocker.identifier!);
+      expect(comment!.body).not.toContain(replacement.identifier!);
+      const [activity] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, d.id),
+        eq(activityLog.action, ISSUE_BLOCKER_REPLACED_ACTION)));
+      expect(activity!.details).toMatchObject({ cancelledBlockerIdentifier: null, replacementIdentifier: null });
+    }
+  });
+
+  it("names an open replacement while hiding a private cancelled blocker", async () => {
+    const f = await fixture();
+    const { sibling } = await privateTree(f);
+    const blocker = await sibling({ status: "todo" });
+    const replacement = await f.issue({ status: "todo" });
+    const dependent = await sibling({ assigneeAgentId: f.owner, status: "blocked" });
+    await f.blocks(blocker, dependent);
+    await cancel(blocker.id, { replacementIssueId: replacement.id });
+    const [comment] = await comments(dependent.id);
+    expect(comment!.body).toContain(
+      `Blocker a private issue was cancelled and replaced by [${replacement.identifier}](/${f.prefix}/issues/${replacement.identifier})`);
+    expect(comment!.body).not.toContain(blocker.identifier!);
   });
 });

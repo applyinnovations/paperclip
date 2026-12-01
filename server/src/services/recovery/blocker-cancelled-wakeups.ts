@@ -34,6 +34,7 @@ import {
   ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION,
   issueBlockerCancelledWakeKey,
   issueMarkdownLabel,
+  openToCompanyIssueIds,
 } from "../issue-blocker-cancelled.js";
 import { issueService } from "../issues.js";
 import { logger } from "../../middleware/logger.js";
@@ -79,11 +80,9 @@ async function readPending(db: Db, opts: { companyId?: string | null; cancelledI
     blockerId: blocker.id, blockerIdentifier: blocker.identifier, blockerTitle: blocker.title,
     blockerStatus: blocker.status, blockerStatusVersion: blocker.statusVersion, blockerProjectId: blocker.projectId,
     blockerParentId: blocker.parentId, blockerAssigneeAgentId: blocker.assigneeAgentId,
-    blockerAssigneeUserId: blocker.assigneeUserId, blockerVisibility: blocker.visibility,
-    blockerPrivacyRootIssueId: blocker.privacyRootIssueId,
+    blockerAssigneeUserId: blocker.assigneeUserId,
     dependentId: issues.id, dependentStatus: issues.status, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId, responsibleUserId: issues.responsibleUserId,
-    dependentPrivacyRootIssueId: issues.privacyRootIssueId,
   }).from(issueRelations)
     .innerJoin(blocker, and(eq(blocker.id, issueRelations.issueId), eq(blocker.companyId, issueRelations.companyId)))
     .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
@@ -160,9 +159,10 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
             eq(activityLog.entityId, row.dependentId), eq(activityLog.action, ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION),
             sql`${activityLog.details}->>'key' = ${row.key}`)).limit(1);
           if (already) return false;
-          const blockerLabel = issueMarkdownLabel({ id: row.blockerId, identifier: row.blockerIdentifier,
-            visibility: row.blockerVisibility, privacyRootIssueId: row.blockerPrivacyRootIssueId },
-          { privacyRootIssueId: row.dependentPrivacyRootIssueId });
+          // The comment and the activity row are seen by every reader of the
+          // dependent, so they name the blocker only when it is open to all.
+          const openToCompany = (await openToCompanyIssueIds(tx, row.companyId, [row.blockerId])).has(row.blockerId);
+          const blockerLabel = issueMarkdownLabel({ identifier: row.blockerIdentifier, openToCompany });
           await issuesSvc.addComment(row.dependentId, blockerCancelledCommentBody({ blockerLabel }), {}, {
             authorType: "system",
             presentation: blockerCancelledCommentPresentation("Blocker cancelled"),
@@ -171,7 +171,7 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
             companyId: row.companyId, actorType: "system", actorId: ACTOR_ID,
             action: ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION, entityType: "issue", entityId: row.dependentId,
             agentId: wakeAgentId, details: {
-              key: row.key, cancelledBlockerIssueId: row.blockerId, cancelledBlockerIdentifier: row.blockerIdentifier,
+              key: row.key, cancelledBlockerIssueId: row.blockerId, cancelledBlockerIdentifier: openToCompany ? row.blockerIdentifier : null,
               cancelledBlockerStatusVersion: row.blockerStatusVersion, blockerIssueIds, wakeAgentId,
               ownerKind: row.assigneeAgentId ? "agent" : row.assigneeUserId ? "user" : "unassigned",
             },
