@@ -49,7 +49,7 @@ describe("process metrics", () => {
 
   it("exports each installed plugin's status and marks bundled plugins", async () => {
     let rows = [
-      { pluginKey: "applyinnovations.github", status: "upgrade_pending" },
+      { pluginKey: "example.github", status: "upgrade_pending" },
       { pluginKey: "paperclip.kubernetes-sandbox-provider", status: "ready" },
       { pluginKey: "acme.widget", status: "ready" },
     ];
@@ -59,24 +59,24 @@ describe("process metrics", () => {
         if (fail) throw new Error("db down");
         return rows;
       },
-      bundledPluginKeys: () => ["applyinnovations.github", "paperclip.kubernetes-sandbox-provider"],
+      bundledPluginKeys: () => ["example.github", "paperclip.kubernetes-sandbox-provider"],
     });
     let text = await registry.metrics();
-    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="upgrade_pending",bundled="true"} 1');
+    expect(text).toContain('paperclip_plugin_status{plugin_key="example.github",status="upgrade_pending",bundled="true"} 1');
     expect(text).toContain('paperclip_plugin_status{plugin_key="paperclip.kubernetes-sandbox-provider",status="ready",bundled="true"} 1');
     expect(text).toContain('paperclip_plugin_status{plugin_key="acme.widget",status="ready",bundled="false"} 1');
 
     // An operator approval moves the plugin to ready; the pending series goes away.
-    rows = [{ pluginKey: "applyinnovations.github", status: "ready" }];
+    rows = [{ pluginKey: "example.github", status: "ready" }];
     text = await registry.metrics();
-    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="ready",bundled="true"} 1');
+    expect(text).toContain('paperclip_plugin_status{plugin_key="example.github",status="ready",bundled="true"} 1');
     expect(text).not.toContain('status="upgrade_pending"');
     expect(text).not.toContain('plugin_key="acme.widget"');
 
     // A failed registry read keeps the last values and does not fail the scrape.
     fail = true;
     text = await registry.metrics();
-    expect(text).toContain('paperclip_plugin_status{plugin_key="applyinnovations.github",status="ready",bundled="true"} 1');
+    expect(text).toContain('paperclip_plugin_status{plugin_key="example.github",status="ready",bundled="true"} 1');
   });
 
   it.runIf(process.platform === "linux")("reads this process's RSS from /proc", async () => {
