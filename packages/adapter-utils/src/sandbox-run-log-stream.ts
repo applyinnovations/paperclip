@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
@@ -24,6 +25,13 @@ const TAIL_MARKER_STDOUT = "__PAPERCLIP_RUN_LOG_STDOUT__";
 const TAIL_MARKER_STDERR = "__PAPERCLIP_RUN_LOG_STDERR__";
 const TAIL_MARKER_END = "__PAPERCLIP_RUN_LOG_END__";
 
+// Every process the wrapped agent CLI starts inherits this variable, so the
+// host can find and stop the CLI's background children (a `run_in_background`
+// poll loop, a `sleep`) even when they left the CLI's process group.
+export const SANDBOX_RUN_PROCESS_MARKER_ENV = "PAPERCLIP_RUN_PROCESS_MARKER";
+
+export type SandboxRunProcessSignal = "TERM" | "KILL";
+
 export type SandboxRunLogSink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 
 export interface SandboxRunLogTailHandle {
@@ -45,6 +53,13 @@ export interface SandboxRunLogTailHandle {
   finish(finalBatch: { stdout: string; stderr: string }): Promise<void>;
   /** Stop the poll loop without emitting anything further (error path). */
   abort(): Promise<void>;
+  /**
+   * Send `signal` to the wrapped CLI and to every process carrying its run
+   * marker, through a separate sandbox exec. Resolves true when the exec ran.
+   */
+  signalProcess?(signal: SandboxRunProcessSignal): Promise<boolean>;
+  /** False once the tail loop degraded and stopped delivering live output. */
+  isStreaming?(): boolean;
 }
 
 export interface SandboxRunLogTailFactory {
@@ -82,6 +97,25 @@ function decodeBase64Section(lines: string[]): Buffer {
   return Buffer.from(joined, "base64");
 }
 
+// Signals the wrapped CLI (by its pid file) and every process whose environment
+// carries the run marker. The marker scan reads `/proc/<pid>/environ`; where
+// `/proc` is missing only the pid file is used.
+function buildSignalScript(signal: SandboxRunProcessSignal, pidFile: string, processMarker: string): string {
+  const needle = `${SANDBOX_RUN_PROCESS_MARKER_ENV}=${processMarker}`;
+  return [
+    `pid_file=${shellQuote(pidFile)}`,
+    `needle=${shellQuote(needle)}`,
+    `if [ -s "$pid_file" ]; then kill -s ${signal} "$(cat "$pid_file")" 2>/dev/null; fi`,
+    `for proc_dir in /proc/[0-9]*; do`,
+    `  [ -r "$proc_dir/environ" ] || continue`,
+    `  if tr '\\000' '\\n' < "$proc_dir/environ" 2>/dev/null | grep -qxF -- "$needle"; then`,
+    `    kill -s ${signal} "\${proc_dir#/proc/}" 2>/dev/null`,
+    `  fi`,
+    `done`,
+    `exit 0`,
+  ].join("\n");
+}
+
 export function createSandboxRunLogTailFactory(
   options: SandboxRunLogTailFactoryOptions,
 ): SandboxRunLogTailFactory {
@@ -102,6 +136,8 @@ export function createSandboxRunLogTailFactory(
     const stdoutLog = path.posix.join(options.logsDir, `${baseName}-stdout.log`);
     const stderrLog = path.posix.join(options.logsDir, `${baseName}-stderr.log`);
     const statusFile = path.posix.join(options.logsDir, `${baseName}-status`);
+    const pidFile = path.posix.join(options.logsDir, `${baseName}-pid`);
+    const processMarker = randomBytes(16).toString("hex");
 
     const streams: [TailStreamState, TailStreamState] = [
       { stream: "stdout", logFile: stdoutLog, offset: 0, decoder: new StringDecoder("utf8") },
@@ -215,7 +251,20 @@ export function createSandboxRunLogTailFactory(
 
     return {
       wrapCommand(command, args) {
-        const quotedInvocation = [command, ...args].map(shellQuote).join(" ");
+        // A small `sh -c` stub records its own pid and then execs the CLI, so
+        // the pid file names the CLI process itself while stdin stays the
+        // foreground stdin. The marker variable is inherited by every child.
+        const quotedInvocation = [
+          `${SANDBOX_RUN_PROCESS_MARKER_ENV}=${processMarker}`,
+          "sh",
+          "-c",
+          'printf \'%s\' "$$" > "$0"; exec "$@"',
+          pidFile,
+          command,
+          ...args,
+        ]
+          .map((part, index) => (index === 0 ? part : shellQuote(part)))
+          .join(" ");
         // Tee stdout/stderr into tailable log files while keeping both
         // streams flowing to the provider result. fd 3 carries the real
         // stdout out of the inner group so stderr can ride the inner pipe
@@ -228,7 +277,7 @@ export function createSandboxRunLogTailFactory(
           `mkdir -p ${shellQuote(options.logsDir)}`,
           `: > "$out_log"`,
           `: > "$err_log"`,
-          `rm -f "$status_file"`,
+          `rm -f "$status_file" ${shellQuote(pidFile)}`,
           `{`,
           `  { ${quotedInvocation} 3>&-; printf '%s' "$?" > "$status_file"; } 2>&1 1>&3 | tee -a "$err_log" >&2`,
           `} 3>&1 | tee -a "$out_log"`,
@@ -270,6 +319,19 @@ export function createSandboxRunLogTailFactory(
       },
       async abort() {
         await stopLoop();
+      },
+      async signalProcess(signal) {
+        const result = await options.runner.execute({
+          command: shellCommand,
+          args: shellCommandArgs(buildSignalScript(signal, pidFile, processMarker)),
+          cwd: options.remoteCwd,
+          env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE },
+          timeoutMs: tickTimeoutMs,
+        });
+        return !result.timedOut && result.exitCode === 0;
+      },
+      isStreaming() {
+        return !degraded;
       },
     };
   }

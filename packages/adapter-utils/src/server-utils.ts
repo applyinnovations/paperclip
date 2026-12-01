@@ -66,11 +66,35 @@ export interface RunProcessResult {
   // duplex control channel died before a clean completion.
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
+  // Set when a sandbox run was ended because the agent wrote no output for
+  // `idleAfterResultMs` after its terminal result. Such a result is reported as
+  // a clean exit (exitCode 0); `rawExitCode` keeps the code the stopped
+  // process actually returned.
+  idleAfterResult?: IdleAfterResultStopEvidence | null;
 }
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
   graceMs?: number;
+  /**
+   * Sandbox targets only. After the terminal result, stop the process when it
+   * writes no stdout/stderr for this many ms (SIGTERM, then SIGKILL after
+   * `graceSec`). Any output re-arms the timer, so a background task that wakes
+   * the agent inside the window keeps the run going. 0 or absent disables it.
+   */
+  idleAfterResultMs?: number;
+}
+
+export const IDLE_AFTER_RESULT_STOP_REASON = "idle_after_result";
+
+export interface IdleAfterResultStopEvidence {
+  kind: "idle_after_result";
+  stopped: true;
+  stopReason: typeof IDLE_AFTER_RESULT_STOP_REASON;
+  idleMs: number;
+  signal: "SIGTERM" | "SIGKILL";
+  forceKilled: boolean;
+  rawExitCode: number | null;
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =

@@ -518,6 +518,105 @@ describe("sandbox adapter execution targets", () => {
     expect(combinedStream(events, "stdout")).toContain("stdin=hello-through-wrapper");
   });
 
+  describe("idle after terminal result", () => {
+    const RESULT_LINE = JSON.stringify({ type: "result", subtype: "success", result: "done" });
+    const hasTerminalResult = ({ stdout }: { stdout: string }) =>
+      stdout.split("\n").some((line) => line.includes('"type":"result"'));
+
+    async function runIdleScenario(name: string, script: string, opts: { idleAfterResultMs: number }) {
+      const rootDir = await createSandboxRoot(`paperclip-idle-after-result-${name}-`);
+      const target: AdapterSandboxExecutionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "local-test",
+        remoteCwd: rootDir,
+        timeoutMs: 30_000,
+        streamRunLogs: true,
+        runner: createLocalSandboxRunner(),
+      };
+      const runLogTail = createSandboxRunLogTailFactory({
+        runner: target.runner!,
+        remoteCwd: rootDir,
+        logsDir: path.posix.join(rootDir, ".paperclip-runtime", "bridge", "logs"),
+        shellCommand: "bash",
+        pollIntervalMs: 25,
+      });
+      const events: Array<{ stream: "stdout" | "stderr"; chunk: string }> = [];
+      const startedAt = Date.now();
+      const result = await runAdapterExecutionTargetProcess(`run-idle-${name}`, target, process.execPath, ["-e", script], {
+        cwd: rootDir,
+        env: {},
+        timeoutSec: 20,
+        graceSec: 1,
+        runLogTail,
+        terminalResultCleanup: { hasTerminalResult, idleAfterResultMs: opts.idleAfterResultMs },
+        onLog: async (stream, chunk) => { events.push({ stream, chunk }); },
+      });
+      return { result, events, elapsedMs: Date.now() - startedAt };
+    }
+
+    function isAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it("ends a run that stays silent after its result and stops its detached background children", async () => {
+      // The agent prints its result, then a detached background child (its own
+      // process group, like a `run_in_background` poll loop) keeps it alive.
+      const script = [
+        "const { spawn } = require('node:child_process');",
+        "const bg = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });",
+        "process.stdout.write('bg=' + bg.pid + '\\n');",
+        `process.stdout.write(${JSON.stringify(RESULT_LINE + "\n")});`,
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+      const { result, events, elapsedMs } = await runIdleScenario("silent", script, { idleAfterResultMs: 300 });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.signal).toBeNull();
+      expect(result.timedOut).toBe(false);
+      expect(result.idleAfterResult).toMatchObject({
+        kind: "idle_after_result",
+        stopped: true,
+        stopReason: "idle_after_result",
+        idleMs: 300,
+      });
+      expect(result.idleAfterResult?.rawExitCode).not.toBe(0);
+      expect(elapsedMs).toBeLessThan(15_000);
+      expect(combinedStream(events, "stderr")).toContain("stop reason: idle_after_result");
+      const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
+      expect(bgPid).toBeGreaterThan(0);
+      await waitForCondition(() => !isAlive(bgPid), "background child survived the idle stop", 5_000);
+    }, 20_000);
+
+    it("keeps the run going while output continues after a result", async () => {
+      // A background task that finishes inside the window wakes the agent,
+      // which writes more output and then exits by itself.
+      const script = [
+        `process.stdout.write(${JSON.stringify(RESULT_LINE + "\n")});`,
+        "let n = 0;",
+        "const t = setInterval(() => { process.stdout.write('tick ' + (++n) + '\\n'); if (n === 8) { clearInterval(t); process.exit(0); } }, 150);",
+      ].join("\n");
+      const { result } = await runIdleScenario("busy", script, { idleAfterResultMs: 900 });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.idleAfterResult ?? null).toBeNull();
+      expect(result.stdout).toContain("tick 8");
+    }, 20_000);
+
+    it("never stops a run that has not produced a result", async () => {
+      const script = "setTimeout(() => { process.stdout.write('late\\n'); process.exit(3); }, 1200);";
+      const { result } = await runIdleScenario("no-result", script, { idleAfterResultMs: 200 });
+
+      expect(result.exitCode).toBe(3);
+      expect(result.idleAfterResult ?? null).toBeNull();
+    }, 20_000);
+  });
+
   it("creates the process session directories only in the launch exec, not in upfront makeDir execs", async () => {
     const rootDir = await createSandboxRoot("paperclip-process-session-makedir-");
     const childPath = path.join(rootDir, "noop-acp-child.mjs");

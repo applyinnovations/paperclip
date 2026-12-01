@@ -56,6 +56,7 @@ import {
   shapePaperclipWorkspaceEnvForExecution,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
+  IDLE_AFTER_RESULT_STOP_REASON,
 } from "@paperclipai/adapter-utils/server-utils";
 import { buildSkillLibraryManifestMarkdown } from "@paperclipai/adapter-utils/skill-library-manifest";
 import {
@@ -105,6 +106,9 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
+
+// Default quiet window after Claude's final `result` before a sandbox run ends.
+export const DEFAULT_IDLE_AFTER_RESULT_SEC = 300;
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -508,6 +512,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     0,
     asNumber(config.terminalResultCleanupGraceMs, 5_000),
   );
+  // Sandbox runs: end the run when Claude writes nothing for this long after
+  // its final `result` event. `claude --print` does not exit while a background
+  // task or ScheduleWakeup is pending, so without this the run holds its slot
+  // until the sandbox shuts down (APP-1422). 0 disables it.
+  const idleAfterResultSec = Math.max(0, asNumber(config.idleAfterResultSec, DEFAULT_IDLE_AFTER_RESULT_SEC));
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -998,6 +1007,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       settleRunDisposition: paperclipBridge?.settleRunDisposition,
       terminalResultCleanup: {
         graceMs: terminalResultCleanupGraceMs,
+        idleAfterResultMs: idleAfterResultSec * 1000,
         hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
       },
       localProcessSandbox,
@@ -1139,6 +1149,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
             : {}),
           ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+          ...(proc.idleAfterResult ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON, idleAfterResult: proc.idleAfterResult } : {}),
         },
         clearSession: Boolean(opts.clearSessionOnMissingSession),
       };
@@ -1283,6 +1294,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
       ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
       ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+      ...(proc.idleAfterResult && !failed && !claudeRefusal
+        ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON, idleAfterResult: proc.idleAfterResult }
+        : {}),
     };
 
     return {

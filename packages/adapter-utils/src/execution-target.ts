@@ -59,6 +59,7 @@ import {
 import {
   createSandboxRunLogTailFactory,
   type SandboxRunLogTailFactory,
+  type SandboxRunLogTailHandle,
 } from "./sandbox-run-log-stream.js";
 import {
   DEFAULT_DUPLEX_BROKER_BUDGETS,
@@ -80,6 +81,7 @@ import {
   ensureCommandResolvable,
   ensurePathInEnv,
   resolveCommandForLogs,
+  IDLE_AFTER_RESULT_STOP_REASON,
   runChildProcess,
   type RunProcessResult,
   type TerminalResultCleanupOptions,
@@ -923,6 +925,121 @@ function applyRunDispositionSeam(
   };
 }
 
+// Sandbox runs: end the process when the agent writes no output for
+// `terminalResultCleanup.idleAfterResultMs` after its terminal result. The
+// sandbox runner has no cancel, so the stop is a separate in-sandbox exec that
+// signals the wrapped CLI and its marked children (SIGTERM, then SIGKILL after
+// `graceSec`). Any output re-arms the timer, so a background task that wakes
+// the agent inside the window keeps the run going.
+function createIdleAfterResultMonitor(
+  runLogTail: SandboxRunLogTailHandle,
+  options: AdapterExecutionTargetProcessOptions,
+): {
+  onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  dispose: () => void;
+  applyTo: (result: RunProcessResult) => RunProcessResult;
+} | null {
+  const cleanup = options.terminalResultCleanup;
+  const idleMs = Math.max(0, Math.floor(cleanup?.idleAfterResultMs ?? 0));
+  if (!cleanup || idleMs <= 0 || !runLogTail.signalProcess) return null;
+  const signalProcess = runLogTail.signalProcess.bind(runLogTail);
+
+  let pendingStdout = "";
+  let resultSeen = false;
+  let disposed = false;
+  let stopSignal: "SIGTERM" | "SIGKILL" | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const note = async (line: string) => {
+    await options.onLog("stderr", `[paperclip] ${line}\n`).catch(() => undefined);
+  };
+
+  const sendSignal = async (signal: "TERM" | "KILL") => {
+    try {
+      if (!(await signalProcess(signal))) {
+        await note(`Idle-after-result stop: the SIG${signal} exec did not complete cleanly.`);
+      }
+    } catch (error) {
+      await note(`Idle-after-result stop: the SIG${signal} exec failed (${error instanceof Error ? error.message : String(error)}).`);
+    }
+  };
+
+  const onIdle = () => {
+    idleTimer = null;
+    if (disposed || stopSignal) return;
+    // A degraded tail no longer delivers live output, so silence proves nothing.
+    if (runLogTail.isStreaming && !runLogTail.isStreaming()) return;
+    stopSignal = "SIGTERM";
+    void (async () => {
+      await note(
+        `No agent output for ${Math.round(idleMs / 1000)}s after the final result; ending the run (stop reason: idle_after_result).`,
+      );
+      await sendSignal("TERM");
+      if (disposed) return;
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        if (disposed) return;
+        stopSignal = "SIGKILL";
+        void sendSignal("KILL");
+      }, Math.max(1, options.graceSec) * 1000);
+    })();
+  };
+
+  const armIdleTimer = () => {
+    if (disposed || stopSignal) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(onIdle, idleMs);
+  };
+
+  const detectResult = (stream: "stdout" | "stderr", chunk: string) => {
+    if (resultSeen || stream !== "stdout") return;
+    pendingStdout += chunk;
+    const lastNewline = pendingStdout.lastIndexOf("\n");
+    if (lastNewline < 0) return;
+    const completeLines = pendingStdout.slice(0, lastNewline + 1);
+    pendingStdout = pendingStdout.slice(lastNewline + 1);
+    try {
+      resultSeen = cleanup.hasTerminalResult({ stdout: completeLines, stderr: "" });
+    } catch {
+      resultSeen = false;
+    }
+    if (resultSeen) pendingStdout = "";
+  };
+
+  return {
+    async onLog(stream, chunk) {
+      detectResult(stream, chunk);
+      if (resultSeen) armIdleTimer();
+      await options.onLog(stream, chunk);
+    },
+    dispose() {
+      disposed = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      if (killTimer) clearTimeout(killTimer);
+      idleTimer = null;
+      killTimer = null;
+    },
+    applyTo(result) {
+      if (!stopSignal || result.timedOut) return result;
+      return {
+        ...result,
+        exitCode: 0,
+        signal: null,
+        idleAfterResult: {
+          kind: "idle_after_result",
+          stopped: true,
+          stopReason: IDLE_AFTER_RESULT_STOP_REASON,
+          idleMs,
+          signal: stopSignal,
+          forceKilled: stopSignal === "SIGKILL",
+          rawExitCode: result.exitCode,
+        },
+      };
+    },
+  };
+}
+
 export async function runAdapterExecutionTargetProcess(
   runId: string,
   target: AdapterExecutionTarget | null | undefined,
@@ -940,12 +1057,15 @@ export async function runAdapterExecutionTargetProcess(
     const runLogTail = options.runLogTail?.create() ?? null;
     let execCommand = command;
     let execArgs = args;
+    const idleMonitor = runLogTail
+      ? createIdleAfterResultMonitor(runLogTail, options)
+      : null;
     if (runLogTail) {
       ({ command: execCommand, args: execArgs } = runLogTail.wrapCommand(command, args));
-      runLogTail.start(options.onLog);
+      runLogTail.start(idleMonitor ? idleMonitor.onLog : options.onLog);
     }
     try {
-      const result = await runner.execute({
+      const rawResult = await runner.execute({
         command: execCommand,
         args: execArgs,
         cwd: target.remoteCwd,
@@ -961,6 +1081,8 @@ export async function runAdapterExecutionTargetProcess(
           ? async (meta) => options.onSpawn?.({ ...meta, processGroupId: null })
           : undefined,
       });
+      idleMonitor?.dispose();
+      const result = idleMonitor ? idleMonitor.applyTo(rawResult) : rawResult;
       // Settle the duplex run disposition synchronously at the clean-completion
       // boundary, before the run-log tail finishes. The atomic settle marks the
       // host-observed orderly completion in one broker step, so a gateway exit
@@ -974,6 +1096,7 @@ export async function runAdapterExecutionTargetProcess(
       }
       return settled;
     } catch (error) {
+      idleMonitor?.dispose();
       if (runLogTail) {
         await runLogTail.abort();
       }
