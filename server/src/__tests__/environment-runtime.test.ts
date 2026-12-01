@@ -926,6 +926,20 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect((await environmentService(db).getById(seeded.environment.id))?.config.timeoutMs).toBe(timeoutMs);
   });
 
+  it.each((["syncIn", "syncOut"] as const).flatMap(method =>
+    [{ defaultAcquireTimeoutMs: 900_000, atLeastMs: 900_000 }, { defaultAcquireTimeoutMs: undefined, atLeastMs: 300_000 }]
+      .map(c => ({ method, ...c }))))("gives an unconfigured $method RPC the driver acquire default (driver default $defaultAcquireTimeoutMs), not the 30 s RPC default", async ({ method, defaultAcquireTimeoutMs, atLeastMs }) => {
+    const seeded = await seedReusablePluginSandboxLease(null, { timeoutMs: null, defaultAcquireTimeoutMs });
+    const call = vi.fn(async (..._args: unknown[]) => ({ operations: [] }));
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: vi.fn(() => true), call,
+      getWorker: vi.fn(() => ({ supportedMethods: ["environmentSyncIn", "environmentSyncOut"] })),
+    } as unknown as PluginWorkerManager });
+    await runtime[method]({ environment: seeded.environment, lease: seeded.reusableLease, operations: [] });
+    expect(call.mock.calls[0]?.[2]).not.toHaveProperty("config.timeoutMs");
+    expect(call.mock.calls[0]?.[3]).toBeGreaterThanOrEqual(atLeastMs);
+  });
+
   it.each(["syncIn", "syncOut"] as const)("rejects invalid %s deadlines before a provider call", async method => {
     const seeded = await seedReusablePluginSandboxLease();
     const call = vi.fn();
