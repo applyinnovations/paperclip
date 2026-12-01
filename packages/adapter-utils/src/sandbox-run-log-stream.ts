@@ -58,6 +58,11 @@ export interface SandboxRunLogTailHandle {
    * marker, through a separate sandbox exec. Resolves true when the exec ran.
    */
   signalProcess?(signal: SandboxRunProcessSignal): Promise<boolean>;
+  /**
+   * Count the live processes carrying the run marker (the CLI and its
+   * children), through a separate sandbox exec. Null when it cannot be told.
+   */
+  countMarkedProcesses?(): Promise<number | null>;
   /** False once the tail loop degraded and stopped delivering live output. */
   isStreaming?(): boolean;
 }
@@ -113,6 +118,25 @@ function buildSignalScript(signal: SandboxRunProcessSignal, pidFile: string, pro
     `  fi`,
     `done`,
     `exit 0`,
+  ].join("\n");
+}
+
+// Prints how many live processes carry the run marker. Zombies expose an empty
+// environ, so a killed but unreaped process is not counted. Exits 3 when
+// `/proc` is unavailable, because then the count is unknown.
+function buildCountScript(processMarker: string): string {
+  const needle = `${SANDBOX_RUN_PROCESS_MARKER_ENV}=${processMarker}`;
+  return [
+    `needle=${shellQuote(needle)}`,
+    `[ -d /proc/self ] || exit 3`,
+    `count=0`,
+    `for proc_dir in /proc/[0-9]*; do`,
+    `  [ -r "$proc_dir/environ" ] || continue`,
+    `  if tr '\\000' '\\n' < "$proc_dir/environ" 2>/dev/null | grep -qxF -- "$needle"; then`,
+    `    count=$((count + 1))`,
+    `  fi`,
+    `done`,
+    `printf '%s\\n' "$count"`,
   ].join("\n");
 }
 
@@ -329,6 +353,18 @@ export function createSandboxRunLogTailFactory(
           timeoutMs: tickTimeoutMs,
         });
         return !result.timedOut && result.exitCode === 0;
+      },
+      async countMarkedProcesses() {
+        const result = await options.runner.execute({
+          command: shellCommand,
+          args: shellCommandArgs(buildCountScript(processMarker)),
+          cwd: options.remoteCwd,
+          env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE },
+          timeoutMs: tickTimeoutMs,
+        });
+        if (result.timedOut || result.exitCode !== 0) return null;
+        const count = Number.parseInt(result.stdout.trim(), 10);
+        return Number.isFinite(count) && count >= 0 ? count : null;
       },
       isStreaming() {
         return !degraded;

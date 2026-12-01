@@ -32,9 +32,21 @@ const IDLE_EVIDENCE = {
   signal: "SIGTERM",
   forceKilled: false,
   rawExitCode: 143,
+  cleanupConfirmed: true,
+  survivingProcesses: 0,
 } as const;
 
-function idleStoppedProcResult() {
+function idleStoppedProcResult(): {
+  exitCode: number;
+  signal: null;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  pid: number;
+  startedAt: string;
+  errorCode?: string;
+  idleAfterResult: Record<string, unknown>;
+} {
   return {
     // runAdapterExecutionTargetProcess reports an idle stop as a clean exit.
     exitCode: 0,
@@ -54,7 +66,7 @@ function idleStoppedProcResult() {
 function mockExecutionResult(result: ReturnType<typeof idleStoppedProcResult>) {
   runAdapterExecutionTargetProcess.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) =>
     args.includes("--version")
-      ? { ...result, idleAfterResult: undefined, stdout: "2.1.284 (Claude Code)" }
+      ? { ...result, exitCode: 0, errorCode: undefined, idleAfterResult: undefined, stdout: "2.1.284 (Claude Code)" }
       : result,
   );
 }
@@ -119,5 +131,29 @@ describe("claude_local idle after result (APP-1422)", () => {
       stopReason: "idle_after_result",
       idleAfterResult: IDLE_EVIDENCE,
     });
+  });
+
+  it("fails an idle-stopped run whose process cleanup was not confirmed, even after a success result", async () => {
+    const unconfirmed = {
+      ...IDLE_EVIDENCE,
+      signal: "SIGKILL",
+      forceKilled: true,
+      cleanupConfirmed: false,
+      survivingProcesses: 1,
+    };
+    mockExecutionResult({
+      ...idleStoppedProcResult(),
+      exitCode: 137,
+      errorCode: "idle_after_result_cleanup_failed",
+      idleAfterResult: unconfirmed,
+    });
+
+    const result = await execute(buildContext() as never);
+
+    expect(result.exitCode).toBe(137);
+    expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
+    expect(result.errorMessage).toMatch(/could not confirm/);
+    expect(result.resultJson?.stopReason).not.toBe("idle_after_result");
+    expect(result.resultJson).toMatchObject({ idleAfterResult: unconfirmed });
   });
 });

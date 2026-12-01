@@ -83,6 +83,7 @@ import {
   resolveCommandForLogs,
   IDLE_AFTER_RESULT_STOP_REASON,
   runChildProcess,
+  type IdleAfterResultStopEvidence,
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
@@ -931,11 +932,24 @@ function applyRunDispositionSeam(
 // signals the wrapped CLI and its marked children (SIGTERM, then SIGKILL after
 // `graceSec`). Any output re-arms the timer, so a background task that wakes
 // the agent inside the window keeps the run going.
+//
+// The CLI often exits on SIGTERM while a detached child (its own process
+// group, ignored stdio, a TERM handler) lives on without holding the wrapper's
+// pipes open. So the escalation is not tied to the CLI's lifetime: once a stop
+// started, `finish()` keeps checking for marked survivors until the grace
+// period ends, then sends SIGKILL and checks again. The caller awaits it before
+// it settles the run or restores the workspace. A stop whose cleanup cannot be
+// confirmed (a signal exec failed, or marked processes survive SIGKILL) is
+// reported as a failure, not a clean exit.
+const IDLE_AFTER_RESULT_SURVIVOR_POLL_MS = 500;
+export const IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE = "idle_after_result_cleanup_failed";
+
 function createIdleAfterResultMonitor(
   runLogTail: SandboxRunLogTailHandle,
   options: AdapterExecutionTargetProcessOptions,
 ): {
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  finish: () => Promise<void>;
   dispose: () => void;
   applyTo: (result: RunProcessResult) => RunProcessResult;
 } | null {
@@ -943,11 +957,20 @@ function createIdleAfterResultMonitor(
   const idleMs = Math.max(0, Math.floor(cleanup?.idleAfterResultMs ?? 0));
   if (!cleanup || idleMs <= 0 || !runLogTail.signalProcess) return null;
   const signalProcess = runLogTail.signalProcess.bind(runLogTail);
+  const countMarkedProcesses = runLogTail.countMarkedProcesses?.bind(runLogTail) ?? null;
+  const graceMs = Math.max(1, options.graceSec) * 1000;
 
   let pendingStdout = "";
   let resultSeen = false;
-  let disposed = false;
+  // Set once the CLI exited (or the run failed): no new stop may start.
+  let closed = false;
   let stopSignal: "SIGTERM" | "SIGKILL" | null = null;
+  let termSent: Promise<void> | null = null;
+  let termCompletedAt = 0;
+  let killSent: Promise<void> | null = null;
+  let signalFailed = false;
+  let cleanupConfirmed: boolean | null = null;
+  let survivors: number | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   let killTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -957,37 +980,53 @@ function createIdleAfterResultMonitor(
 
   const sendSignal = async (signal: "TERM" | "KILL") => {
     try {
-      if (!(await signalProcess(signal))) {
-        await note(`Idle-after-result stop: the SIG${signal} exec did not complete cleanly.`);
-      }
+      if (await signalProcess(signal)) return;
+      await note(`Idle-after-result stop: the SIG${signal} exec did not complete cleanly.`);
     } catch (error) {
       await note(`Idle-after-result stop: the SIG${signal} exec failed (${error instanceof Error ? error.message : String(error)}).`);
+    }
+    signalFailed = true;
+  };
+
+  const sendKill = (): Promise<void> => {
+    if (killTimer) clearTimeout(killTimer);
+    killTimer = null;
+    if (!killSent) {
+      stopSignal = "SIGKILL";
+      killSent = sendSignal("KILL");
+    }
+    return killSent;
+  };
+
+  const countSurvivors = async (): Promise<number | null> => {
+    if (!countMarkedProcesses) return null;
+    try {
+      return await countMarkedProcesses();
+    } catch {
+      return null;
     }
   };
 
   const onIdle = () => {
     idleTimer = null;
-    if (disposed || stopSignal) return;
+    if (closed || stopSignal) return;
     // A degraded tail no longer delivers live output, so silence proves nothing.
     if (runLogTail.isStreaming && !runLogTail.isStreaming()) return;
     stopSignal = "SIGTERM";
-    void (async () => {
+    termSent = (async () => {
       await note(
         `No agent output for ${Math.round(idleMs / 1000)}s after the final result; ending the run (stop reason: idle_after_result).`,
       );
       await sendSignal("TERM");
-      if (disposed) return;
-      killTimer = setTimeout(() => {
-        killTimer = null;
-        if (disposed) return;
-        stopSignal = "SIGKILL";
-        void sendSignal("KILL");
-      }, Math.max(1, options.graceSec) * 1000);
+      termCompletedAt = Date.now();
+      // Escalate while the CLI is still running. This timer is not cleared
+      // when the CLI exits; `finish()` takes over and shares the same send.
+      if (!killSent) killTimer = setTimeout(() => void sendKill(), graceMs);
     })();
   };
 
   const armIdleTimer = () => {
-    if (disposed || stopSignal) return;
+    if (closed || stopSignal) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(onIdle, idleMs);
   };
@@ -1007,35 +1046,79 @@ function createIdleAfterResultMonitor(
     if (resultSeen) pendingStdout = "";
   };
 
+  const closeIdleTimer = () => {
+    closed = true;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = null;
+  };
+
   return {
     async onLog(stream, chunk) {
       detectResult(stream, chunk);
       if (resultSeen) armIdleTimer();
       await options.onLog(stream, chunk);
     },
-    dispose() {
-      disposed = true;
-      if (idleTimer) clearTimeout(idleTimer);
+    // Called once the CLI exited. Completes the stop's process cleanup.
+    async finish() {
+      closeIdleTimer();
+      if (!stopSignal || !termSent) return;
+      await termSent;
+      const killDeadline = termCompletedAt + graceMs;
+      if (!killSent) {
+        // Marked children may still be shutting down on SIGTERM. Wait for
+        // them up to the grace period; without a survivor count, wait it out.
+        for (;;) {
+          survivors = await countSurvivors();
+          if (survivors === 0 || killSent) break;
+          const remainingMs = killDeadline - Date.now();
+          if (remainingMs <= 0) break;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(IDLE_AFTER_RESULT_SURVIVOR_POLL_MS, remainingMs)));
+        }
+      }
+      if (survivors !== 0 || killSent) {
+        await sendKill();
+        survivors = await countSurvivors();
+      }
       if (killTimer) clearTimeout(killTimer);
-      idleTimer = null;
+      killTimer = null;
+      cleanupConfirmed = !signalFailed && (survivors === 0 || (survivors === null && killSent !== null));
+      if (!cleanupConfirmed) {
+        await note(
+          survivors && survivors > 0
+            ? `Idle-after-result stop: ${survivors} marked process(es) survived SIGKILL; the run is reported as failed.`
+            : "Idle-after-result stop: process cleanup could not be confirmed; the run is reported as failed.",
+        );
+      }
+    },
+    // Error path: stop any further signalling without waiting.
+    dispose() {
+      closeIdleTimer();
+      if (killTimer) clearTimeout(killTimer);
       killTimer = null;
     },
     applyTo(result) {
       if (!stopSignal || result.timedOut) return result;
-      return {
-        ...result,
-        exitCode: 0,
-        signal: null,
-        idleAfterResult: {
-          kind: "idle_after_result",
-          stopped: true,
-          stopReason: IDLE_AFTER_RESULT_STOP_REASON,
-          idleMs,
-          signal: stopSignal,
-          forceKilled: stopSignal === "SIGKILL",
-          rawExitCode: result.exitCode,
-        },
+      const confirmed = cleanupConfirmed === true;
+      const evidence: IdleAfterResultStopEvidence = {
+        kind: "idle_after_result",
+        stopped: true,
+        stopReason: IDLE_AFTER_RESULT_STOP_REASON,
+        idleMs,
+        signal: stopSignal,
+        forceKilled: stopSignal === "SIGKILL",
+        rawExitCode: result.exitCode,
+        cleanupConfirmed: confirmed,
+        survivingProcesses: survivors,
       };
+      if (!confirmed) {
+        return {
+          ...result,
+          exitCode: result.exitCode !== null && result.exitCode !== 0 ? result.exitCode : 1,
+          errorCode: result.errorCode ?? IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE,
+          idleAfterResult: evidence,
+        };
+      }
+      return { ...result, exitCode: 0, signal: null, idleAfterResult: evidence };
     },
   };
 }
@@ -1081,7 +1164,10 @@ export async function runAdapterExecutionTargetProcess(
           ? async (meta) => options.onSpawn?.({ ...meta, processGroupId: null })
           : undefined,
       });
-      idleMonitor?.dispose();
+      // An idle-after-result stop may leave marked children shutting down
+      // after the CLI exited; finish their cleanup before the run settles and
+      // the workspace is restored.
+      await idleMonitor?.finish();
       const result = idleMonitor ? idleMonitor.applyTo(rawResult) : rawResult;
       // Settle the duplex run disposition synchronously at the clean-completion
       // boundary, before the run-log tail finishes. The atomic settle marks the
@@ -1096,7 +1182,9 @@ export async function runAdapterExecutionTargetProcess(
       }
       return settled;
     } catch (error) {
-      idleMonitor?.dispose();
+      // The run fails either way, but a stop already in progress still has to
+      // finish before the caller restores the workspace.
+      await idleMonitor?.finish().catch(() => idleMonitor?.dispose());
       if (runLogTail) {
         await runLogTail.abort();
       }

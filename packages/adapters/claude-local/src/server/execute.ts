@@ -1149,7 +1149,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
             : {}),
           ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-          ...(proc.idleAfterResult ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON, idleAfterResult: proc.idleAfterResult } : {}),
+          ...(proc.idleAfterResult
+            ? {
+                ...(proc.idleAfterResult.cleanupConfirmed ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON } : {}),
+                idleAfterResult: proc.idleAfterResult,
+              }
+            : {}),
         },
         clearSession: Boolean(opts.clearSessionOnMissingSession),
       };
@@ -1185,7 +1190,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const parsedIsError = asBoolean(parsed.is_error, false);
     const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
     const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
-    const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
+    // An idle-after-result stop whose process cleanup was not confirmed may
+    // have left a child writing to the workspace; never report that as done.
+    const idleStopCleanupFailed = proc.idleAfterResult?.cleanupConfirmed === false;
+    const failed = idleStopCleanupFailed || (!parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError));
     // Validate-before-persist guard: never persist a sessionId whose transcript
     // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
     // session id; if the last entry contains a non-`msg_`-prefixed
@@ -1211,7 +1219,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
       } as Record<string, unknown>)
       : null;
-    const errorMessage = failed
+    const errorMessage = idleStopCleanupFailed
+      ? "Idle-after-result stop could not confirm that the run's background processes were stopped"
+      : failed
       ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
       : null;
     const providerQuota =
@@ -1296,6 +1306,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
       ...(proc.idleAfterResult && !failed && !claudeRefusal
         ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON, idleAfterResult: proc.idleAfterResult }
+        : idleStopCleanupFailed
+        ? { idleAfterResult: proc.idleAfterResult }
         : {}),
     };
 

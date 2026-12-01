@@ -67,9 +67,11 @@ export interface RunProcessResult {
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
   // Set when a sandbox run was ended because the agent wrote no output for
-  // `idleAfterResultMs` after its terminal result. Such a result is reported as
-  // a clean exit (exitCode 0); `rawExitCode` keeps the code the stopped
-  // process actually returned.
+  // `idleAfterResultMs` after its terminal result. When the stop's process
+  // cleanup is confirmed the result is reported as a clean exit (exitCode 0);
+  // `rawExitCode` keeps the code the stopped process actually returned. When it
+  // is not confirmed, the exit code stays non-zero and `errorCode` is
+  // `idle_after_result_cleanup_failed`.
   idleAfterResult?: IdleAfterResultStopEvidence | null;
 }
 
@@ -95,6 +97,12 @@ export interface IdleAfterResultStopEvidence {
   signal: "SIGTERM" | "SIGKILL";
   forceKilled: boolean;
   rawExitCode: number | null;
+  // True once no process carrying the run marker is left (or, where survivors
+  // cannot be counted, every signal exec completed). False means a signal exec
+  // failed or marked processes survived SIGKILL.
+  cleanupConfirmed: boolean;
+  // Marked processes still alive after the final check; null when unknown.
+  survivingProcesses: number | null;
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
