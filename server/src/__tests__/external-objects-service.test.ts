@@ -260,6 +260,27 @@ describe("GitHub external object provider", () => {
     expect(JSON.stringify(result)).not.toContain("authorization");
   });
 
+  it("captures GitHub mergeability so approvals can classify CI / conflicts", async () => {
+    const fetch = vi.fn(async () => response({
+      state: "open", draft: false, merged: false, title: "Ship it", updated_at: "2026-04-24T01:02:03Z",
+      mergeable: false, mergeable_state: "dirty", additions: 12, deletions: 4, changed_files: 3,
+    }));
+    const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
+    const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+    const result = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(result).toEqual({
+      ok: true,
+      snapshot: expect.objectContaining({
+        data: expect.objectContaining({ mergeable: false, mergeableState: "dirty", additions: 12, deletions: 4, changedFiles: 3 }),
+      }),
+    });
+
+    fetch.mockImplementationOnce(async () => response({ state: "open", draft: false, merged: false, title: "Ship it" }));
+    const pending = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeable");
+    expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeableState");
+  });
+
   it.each([
     [
       "open",

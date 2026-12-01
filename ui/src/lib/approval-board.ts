@@ -21,10 +21,82 @@ const FENCE_RE = /^\s{0,3}(```|~~~)/;
 const REVIEWED_SHA_RE = /^\s*(?:[-*]\s*)?\**Reviewed-SHA\**\s*:/i;
 const BRIEF_HEADING_RE = /^\s*(?:#{1,6}\s*)?\**\s*Board Approval Brief\s*\**\s*:?\s*\**\s*$/i;
 
+const BULLET_PREFIX = String.raw`^\s*(?:[-*+]\s+|\d+[.)]\s+)?`;
+/** `Tests: 42 passed`, `**Verification:** ...`, `Commands run:` and similar audit labels. */
+const AUDIT_LABEL_RE = new RegExp(
+  BULLET_PREFIX +
+    String.raw`\**_?(?:tests?|test results?|test harness|harness(?: notes?)?|verification|verified|typecheck|type-check|lint|checks?|ci|commands?(?: run)?|evidence|audit(?: trail)?|technical (?:notes?|audit)|reviewed[- ]head|head(?: sha)?|commit(?: sha)?|sha)_?\**\s*:`,
+  "i",
+);
+const ISSUE_REF = String.raw`\[?\b[A-Z][A-Z0-9]*-\d+\b\]?(?:\([^)]*\))?`;
+/** `See APP-123`, `Related: APP-1, APP-2`, `Follow-up to APP-9.` */
+const CROSS_REF_RE = new RegExp(
+  BULLET_PREFIX +
+    String.raw`\**(?:see(?: also)?|refs?|references?|related(?: to)?|relates to|cross[- ]?ref(?:erence)?s?|follow[- ]?ups?(?: (?:to|on|for))?|supersedes|superseded by|blocks|blocked by|parent|child|duplicate of|tracked in)\**\s*:?\s*` +
+    ISSUE_REF,
+  "i",
+);
+/** A line that is nothing but issue references. */
+const ONLY_REFS_RE = new RegExp(BULLET_PREFIX + String.raw`(?:` + ISSUE_REF + String.raw`[\s,;.]*)+$`);
+
+const CROSS_REF_KEYWORD_RE =
+  /\b(?:see|refs?|references?|related|relates|cross[- ]?ref(?:erence)?s?|follow[- ]?ups?|supersedes?|superseded|blocks|blocked|parent|duplicate|tracked)\b/i;
+const ISSUE_REF_ANYWHERE_RE = /\b[A-Z][A-Z0-9]*-\d+\b/;
+
+function isTrailingAuditLine(line: string): boolean {
+  if (AUDIT_LABEL_RE.test(line) || CROSS_REF_RE.test(line) || ONLY_REFS_RE.test(line)) return true;
+  // Short reference notes such as "APP-123 is the parent ticket."
+  return line.trim().length <= 160 && ISSUE_REF_ANYWHERE_RE.test(line) && CROSS_REF_KEYWORD_RE.test(line);
+}
+
+/**
+ * Legacy briefs (no divider, no Reviewed-SHA) often end with test-harness
+ * notes and ticket cross-references. Walk back over trailing blank-line
+ * separated blocks: a block is audit when it starts with an audit label
+ * (`Tests:`, `Verification:` …) or every line is an audit line. Inside the
+ * first non-audit block, trailing audit lines are still split off. Returns
+ * the line where the audit starts, or -1. Brief prose is preserved, and the
+ * brief is never left empty.
+ */
+function findTrailingAuditStart(lines: readonly string[]): number {
+  // Collect blocks as [start, end) line ranges, skipping fenced code.
+  const blocks: Array<[number, number]> = [];
+  let blockStart = -1;
+  let inFence = false;
+  for (let i = 0; i <= lines.length; i += 1) {
+    const line = i < lines.length ? lines[i]! : "";
+    if (i < lines.length && FENCE_RE.test(line)) inFence = !inFence;
+    const blank = i === lines.length || (!inFence && !line.trim());
+    if (blank) {
+      if (blockStart !== -1) blocks.push([blockStart, i]);
+      blockStart = -1;
+    } else if (blockStart === -1) {
+      blockStart = i;
+    }
+  }
+
+  let start = -1;
+  for (let b = blocks.length - 1; b >= 0; b -= 1) {
+    const [from, to] = blocks[b]!;
+    const blockLines = lines.slice(from, to);
+    if (blockLines.some((l) => FENCE_RE.test(l))) break;
+    if (AUDIT_LABEL_RE.test(blockLines[0]!) || blockLines.every(isTrailingAuditLine)) {
+      start = from;
+      continue;
+    }
+    for (let i = to - 1; i > from && isTrailingAuditLine(lines[i]!); i -= 1) start = i;
+    break;
+  }
+  if (start === -1) return -1;
+  // Never move everything into the audit section.
+  return lines.slice(0, start).some((l) => l.trim()) ? start : -1;
+}
+
 /**
  * Split a Code Reviewer comment into the Board Approval Brief (above the first
  * `---` divider) and the technical audit trail (below it). Legacy briefs with
- * no divider are split at the first `Reviewed-SHA:` line. A leading
+ * no divider are split at the first `Reviewed-SHA:` line, or else before
+ * trailing test-harness notes / ticket cross-references. A leading
  * "Board Approval Brief" heading is dropped because the card labels it.
  */
 export function splitApprovalBrief(markdown: string | null | undefined): ApprovalBriefParts | null {
@@ -62,6 +134,11 @@ export function splitApprovalBrief(markdown: string | null | undefined): Approva
         break;
       }
     }
+  }
+
+  if (splitAt === -1) {
+    const trailing = findTrailingAuditStart(lines);
+    if (trailing !== -1) splitAt = trailing;
   }
 
   const briefLines = splitAt === -1 ? lines : lines.slice(0, splitAt);
@@ -177,6 +254,38 @@ const PR_BLOCKED_REASONS: Record<string, string> = {
   changes_requested: "PR has changes requested",
 };
 
+/** GitHub `mergeable_state` values that mean "mergeable and checks green". */
+const GREEN_MERGEABLE_STATES = new Set(["clean", "has_hooks"]);
+
+const MERGEABLE_STATE_REASONS: Record<string, string> = {
+  dirty: "PR has merge conflicts",
+  unstable: "PR checks failing or pending",
+  blocked: "PR blocked by required checks or reviews",
+  behind: "PR branch is behind base",
+  draft: "PR is still a draft",
+};
+
+export const PR_CI_UNKNOWN_REASON = "PR CI / mergeability not reported yet";
+
+export type PullRequestCiState = "passing" | "failing" | "conflicted" | "unknown";
+
+/** Short live CI / mergeability state for the target PR pill. */
+export function getPullRequestCiState(
+  pr: Pick<IssueExecutionStageApprovalPullRequest, "live"> | null | undefined,
+): PullRequestCiState {
+  const live = pr?.live;
+  if (!live) return "unknown";
+  if (live.mergeable === false || live.mergeableState === "dirty") return "conflicted";
+  if (live.mergeableState && GREEN_MERGEABLE_STATES.has(live.mergeableState)) return "passing";
+  if (live.mergeableState === "unstable" || live.mergeableState === "blocked") return "failing";
+  return "unknown";
+}
+
+/**
+ * Ready = open PR, no conflicts and checks green (or a non-PR approval).
+ * Anything we cannot confirm — missing snapshot, `unknown` mergeable state —
+ * is classified Blocked / Stale so the Board never approves on stale CI.
+ */
 export function getApprovalReadiness(approval: Pick<Approval, "type" | "payload">): ApprovalReadinessInfo {
   if (approval.type !== "issue_execution_stage") {
     return { readiness: "ready", reason: null, prResolved: false };
@@ -186,10 +295,24 @@ export function getApprovalReadiness(approval: Pick<Approval, "type" | "payload"
     return { readiness: "ready", reason: null, prResolved: false };
   }
   const { target } = selectTargetPullRequest(payload);
-  const status = target?.status ?? null;
+  if (!target) return { readiness: "ready", reason: null, prResolved: false };
+
+  const live = target.live ?? null;
+  // Live provider state is fresher than the work-product status when present.
+  const liveState = live?.state && live.state !== "open" && live.state !== "unknown" ? live.state : null;
+  const status = liveState ?? target.status ?? null;
   const prResolved = status === "merged" || status === "closed";
-  const reason = status ? (PR_BLOCKED_REASONS[status] ?? null) : null;
-  return { readiness: reason ? "blocked" : "ready", reason, prResolved };
+  const statusReason = status ? (PR_BLOCKED_REASONS[status] ?? null) : null;
+  if (statusReason) return { readiness: "blocked", reason: statusReason, prResolved };
+
+  if (!live) return { readiness: "blocked", reason: PR_CI_UNKNOWN_REASON, prResolved };
+  if (live.mergeable === false) return { readiness: "blocked", reason: MERGEABLE_STATE_REASONS.dirty!, prResolved };
+  const mergeableState = live.mergeableState;
+  if (mergeableState && GREEN_MERGEABLE_STATES.has(mergeableState)) {
+    return { readiness: "ready", reason: null, prResolved };
+  }
+  const reason = (mergeableState && MERGEABLE_STATE_REASONS[mergeableState]) ?? PR_CI_UNKNOWN_REASON;
+  return { readiness: "blocked", reason, prResolved };
 }
 
 export const PR_RESOLVED_NEXT_STEP = "Closes leftover approval stage (PR already merged/closed).";

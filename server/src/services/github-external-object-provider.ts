@@ -284,6 +284,8 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
   const additions = asNonNegativeInteger(body.additions);
   const deletions = asNonNegativeInteger(body.deletions);
   const changedFiles = asNonNegativeInteger(body.changed_files);
+  const mergeable = asBoolean(body.mergeable);
+  const mergeableState = asString(body.mergeable_state);
 
   let statusKey = state;
   let statusLabel = state === "open" ? "Open" : state === "closed" ? "Closed" : "Unknown";
@@ -345,6 +347,8 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
       ...(additions !== null ? { additions } : {}),
       ...(deletions !== null ? { deletions } : {}),
       ...(changedFiles !== null ? { changedFiles } : {}),
+      ...(mergeable !== null ? { mergeable } : {}),
+      ...(mergeableState ? { mergeableState } : {}),
     },
   };
 }

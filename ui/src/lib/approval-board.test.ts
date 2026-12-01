@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Approval } from "@paperclipai/shared";
+import type { Approval, IssueExecutionStageApprovalPullRequest } from "@paperclipai/shared";
 import {
   buildApprovalListEntry,
   compareApprovalEntries,
@@ -7,7 +7,9 @@ import {
   filterApprovalEntriesExceptReadiness,
   findExecutionStageApprovalByIdentifier,
   getApprovalReadiness,
+  getPullRequestCiState,
   isIssueIdentifierRef,
+  PR_CI_UNKNOWN_REASON,
   parseApprovalListPreferences,
   parseReviewWrapperTitle,
   selectTargetPullRequest,
@@ -15,7 +17,7 @@ import {
   DEFAULT_APPROVAL_LIST_PREFERENCES,
 } from "./approval-board";
 
-function pr(number: number, over: Record<string, unknown> = {}) {
+function pr(number: number, over: Record<string, unknown> = {}): IssueExecutionStageApprovalPullRequest {
   return {
     title: `acme/app#${number}`,
     url: `https://github.com/acme/app/pull/${number}`,
@@ -24,7 +26,7 @@ function pr(number: number, over: Record<string, unknown> = {}) {
     status: null,
     reviewState: null,
     ...over,
-  } as const;
+  } as IssueExecutionStageApprovalPullRequest;
 }
 
 function stage(over: Record<string, unknown> = {}, approvalOver: Partial<Approval> = {}): Approval {
@@ -84,6 +86,57 @@ describe("splitApprovalBrief", () => {
     expect(splitApprovalBrief(md)).toEqual({ brief: md, audit: null });
   });
 
+  it("splits legacy trailing test notes and cross-references without a marker", () => {
+    const parts = splitApprovalBrief(
+      [
+        "- **What this changes:** Adds the Approvals nav row.",
+        "- **Why it's needed:** Board needs one-click access.",
+        "- **Production impact:** UI only.",
+        "- **Risks & checks:** Low.",
+        "Tests: 42 passed.",
+        "",
+        "Related: APP-123",
+      ].join("\n"),
+    );
+    expect(parts?.brief).toBe(
+      [
+        "- **What this changes:** Adds the Approvals nav row.",
+        "- **Why it's needed:** Board needs one-click access.",
+        "- **Production impact:** UI only.",
+        "- **Risks & checks:** Low.",
+      ].join("\n"),
+    );
+    expect(parts?.audit).toBe("Tests: 42 passed.\n\nRelated: APP-123");
+  });
+
+  it("moves trailing labelled audit blocks and bare cross-reference lines", () => {
+    const parts = splitApprovalBrief(
+      [
+        "Ships the approvals toolbar.",
+        "",
+        "**Verification:**",
+        "- vitest: 2808 passed",
+        "- typecheck clean",
+        "",
+        "See APP-1154 and APP-1200.",
+        "APP-984",
+      ].join("\n"),
+    );
+    expect(parts?.brief).toBe("Ships the approvals toolbar.");
+    expect(parts?.audit).toContain("vitest: 2808 passed");
+    expect(parts?.audit).toContain("APP-984");
+  });
+
+  it("preserves legitimate brief prose that mentions tickets or tests mid-sentence", () => {
+    const text = [
+      "- **What this changes:** Replaces the APP-900 inline card with a link.",
+      "- **Risks & checks:** All tests pass; no migrations.",
+    ].join("\n");
+    expect(splitApprovalBrief(text)).toEqual({ brief: text, audit: null });
+    // A brief that is only audit-looking lines is never emptied.
+    expect(splitApprovalBrief("Tests: 42 passed.")).toEqual({ brief: "Tests: 42 passed.", audit: null });
+  });
+
   it("returns null for empty input", () => {
     expect(splitApprovalBrief("  ")).toBeNull();
     expect(splitApprovalBrief(null)).toBeNull();
@@ -124,16 +177,66 @@ describe("headline + target PR", () => {
   });
 });
 
+const GREEN = { state: "open", mergeable: true, mergeableState: "clean", additions: 10, deletions: 2, changedFiles: 3, lastResolvedAt: null };
+
 describe("readiness", () => {
-  it("treats non-PR and open-PR approvals as ready", () => {
+  it("treats non-PR approvals and open PRs with green CI as ready", () => {
     expect(getApprovalReadiness(stage()).readiness).toBe("ready");
-    expect(getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active" })] })).readiness).toBe("ready");
+    expect(
+      getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active", live: GREEN })] })).readiness,
+    ).toBe("ready");
+    expect(
+      getApprovalReadiness(
+        stage({ pullRequests: [pr(1, { status: "active", live: { ...GREEN, mergeableState: "has_hooks" } })] }),
+      ).readiness,
+    ).toBe("ready");
   });
 
   it("marks merged / closed target PRs as blocked leftovers", () => {
     const merged = getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "merged" })] }));
     expect(merged).toEqual({ readiness: "blocked", reason: "PR already merged", prResolved: true });
     expect(getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "draft" })] })).prResolved).toBe(false);
+    // Live provider state wins over a stale work-product status.
+    expect(
+      getApprovalReadiness(stage({ pullRequests: [pr(1, { status: "active", live: { ...GREEN, state: "merged" } })] })),
+    ).toEqual({ readiness: "blocked", reason: "PR already merged", prResolved: true });
+  });
+
+  it("classifies unknown, missing, pending/failing CI and conflicts as blocked", () => {
+    const reason = (p: ReturnType<typeof pr>) => getApprovalReadiness(stage({ pullRequests: [p] }));
+    expect(reason(pr(1, { status: "active" }))).toEqual({
+      readiness: "blocked",
+      reason: PR_CI_UNKNOWN_REASON,
+      prResolved: false,
+    });
+    expect(reason(pr(1, { status: null })).readiness).toBe("blocked");
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeable: null, mergeableState: "unknown" } })).reason).toBe(
+      PR_CI_UNKNOWN_REASON,
+    );
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: null } })).reason).toBe(
+      PR_CI_UNKNOWN_REASON,
+    );
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: "unstable" } })).reason).toBe(
+      "PR checks failing or pending",
+    );
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeableState: "blocked" } })).reason).toBe(
+      "PR blocked by required checks or reviews",
+    );
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeable: false, mergeableState: "dirty" } })).reason).toBe(
+      "PR has merge conflicts",
+    );
+    expect(reason(pr(1, { status: "active", live: { ...GREEN, mergeable: false } })).reason).toBe(
+      "PR has merge conflicts",
+    );
+  });
+
+  it("summarises the target PR CI state for the pill", () => {
+    expect(getPullRequestCiState(pr(1))).toBe("unknown");
+    expect(getPullRequestCiState(pr(1, { live: GREEN }))).toBe("passing");
+    expect(getPullRequestCiState(pr(1, { live: { ...GREEN, mergeableState: "unstable" } }))).toBe("failing");
+    expect(getPullRequestCiState(pr(1, { live: { ...GREEN, mergeable: false, mergeableState: "dirty" } }))).toBe(
+      "conflicted",
+    );
   });
 });
 

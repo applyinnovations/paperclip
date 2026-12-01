@@ -62,6 +62,16 @@ vi.mock("../context/ThemeContext", () => ({
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
+const GREEN_LIVE = {
+  state: "open",
+  mergeable: true,
+  mergeableState: "clean",
+  additions: 120,
+  deletions: 30,
+  changedFiles: 6,
+  lastResolvedAt: "2026-11-30T04:00:00.000Z",
+};
+
 function makeStageApproval(over: Partial<Approval> = {}): Approval {
   return {
     id: "issue-stage:issue-1:stage-board",
@@ -114,6 +124,7 @@ function makeStageApproval(over: Partial<Approval> = {}): Approval {
           number: 160,
           status: "open",
           reviewState: "approved",
+          live: GREEN_LIVE,
         },
       ],
       nextStepSummary:
@@ -529,5 +540,95 @@ describe("Approvals page unified execution-stage cards", () => {
       ).toBe("issue-stage:issue-1:stage-board");
     });
     expect(mockGetApproval).not.toHaveBeenCalled();
+  });
+  it("lists only green, non-conflicted PRs under Ready and moves failing, pending, missing CI and conflicts to Blocked / Stale", async () => {
+    const base = makeStageApproval().payload as Record<string, unknown>;
+    const basePr = (base.pullRequests as Array<Record<string, unknown>>)[0]!;
+    const variant = (key: string, live: Record<string, unknown> | null) =>
+      makeStageApproval({
+        id: `issue-stage:issue-${key}:stage`,
+        payload: {
+          ...base,
+          issueId: `issue-${key}`,
+          identifier: `APP-${key}`,
+          title: `CI ${key}`,
+          pullRequests: [{ ...basePr, live }],
+        },
+      });
+    mockListApprovals.mockResolvedValue([
+      variant("green", GREEN_LIVE),
+      variant("failing", { ...GREEN_LIVE, mergeableState: "unstable" }),
+      variant("pending", { ...GREEN_LIVE, mergeable: null, mergeableState: "unknown" }),
+      variant("missing", null),
+      variant("conflict", { ...GREEN_LIVE, mergeable: false, mergeableState: "dirty" }),
+    ]);
+    mounted = await renderApprovals();
+    const cards = () =>
+      [...mounted!.container.querySelectorAll('[data-testid="execution-stage-approval-card"]')].map((el) =>
+        el.getAttribute("data-issue-id"),
+      );
+    expect(cards()).toEqual(["issue-green"]);
+    const greenCard = mounted.container.querySelector('[data-testid="execution-stage-approval-card"]')!;
+    expect(greenCard.querySelector('[data-testid="approval-target-pr-ci"]')?.textContent).toBe("CI green");
+    expect(greenCard.querySelector('[data-testid="approval-target-pr-diff"]')?.textContent).toContain("+120");
+    expect(greenCard.querySelector('[data-testid="approval-blocked-reason"]')).toBeNull();
+
+    const blockedTab = mounted.container.querySelector('[data-testid="approvals-readiness-blocked"]') as HTMLButtonElement;
+    await act(async () => {
+      blockedTab.click();
+    });
+    expect(new Set(cards())).toEqual(new Set(["issue-failing", "issue-pending", "issue-missing", "issue-conflict"]));
+    const reasonFor = (key: string) =>
+      mounted!.container
+        .querySelector(`[data-issue-id="issue-${key}"] [data-testid="approval-blocked-reason"]`)
+        ?.textContent;
+    expect(reasonFor("failing")).toBe("PR checks failing or pending");
+    expect(reasonFor("pending")).toBe("PR CI / mergeability not reported yet");
+    expect(reasonFor("missing")).toBe("PR CI / mergeability not reported yet");
+    expect(reasonFor("conflict")).toBe("PR has merge conflicts");
+    expect(
+      mounted.container
+        .querySelector('[data-issue-id="issue-conflict"] [data-testid="approval-target-pr-ci"]')
+        ?.textContent,
+    ).toBe("Merge conflicts");
+  });
+
+  it("hides legacy trailing test notes and cross-references (no divider, no Reviewed-SHA) until expanded", async () => {
+    const base = makeStageApproval().payload as Record<string, unknown>;
+    mockListApprovals.mockResolvedValue([
+      makeStageApproval({
+        payload: {
+          ...base,
+          latestReview: {
+            ...(base.latestReview as Record<string, unknown>),
+            reviewedSha: null,
+            body: [
+              "- **What this changes:** Adds the Approvals nav row.",
+              "- **Why it's needed:** Board needs one-click access.",
+              "- **Production impact:** UI only; no migrations.",
+              "- **Risks & checks:** Low.",
+              "Tests: 42 passed.",
+              "",
+              "Related: APP-123",
+            ].join("\n"),
+          },
+        },
+      }),
+    ]);
+    mounted = await renderApprovals();
+    const brief = mounted.container.querySelector('[data-testid="approval-review-brief"]')!;
+    expect(brief.textContent).toContain("Board needs one-click access.");
+    expect(brief.textContent).toContain("UI only; no migrations.");
+    expect(brief.textContent).not.toContain("42 passed");
+    expect(brief.textContent).not.toContain("APP-123");
+    expect(mounted.container.querySelector('[data-testid="approval-audit"]')).toBeNull();
+
+    const toggle = mounted.container.querySelector('[data-testid="approval-audit-toggle"]') as HTMLButtonElement;
+    await act(async () => {
+      toggle.click();
+    });
+    const audit = mounted.container.querySelector('[data-testid="approval-audit"]')?.textContent ?? "";
+    expect(audit).toContain("Tests: 42 passed.");
+    expect(audit).toContain("APP-123");
   });
 });

@@ -31,7 +31,9 @@ import { cn } from "../lib/utils";
 import {
   deriveApprovalHeadline,
   getApprovalReadiness,
+  getPullRequestCiState,
   PR_RESOLVED_NEXT_STEP,
+  type PullRequestCiState,
   selectTargetPullRequest,
   splitApprovalBrief,
 } from "../lib/approval-board";
@@ -64,6 +66,25 @@ function formatPrStatus(status: string): string {
   if (status === "active" || status === "ready_for_review") return "Open";
   return status.charAt(0).toUpperCase() + status.slice(1).replace(/_/g, " ");
 }
+
+const PR_CI_PILLS: Record<PullRequestCiState, { label: string; className: string }> = {
+  passing: {
+    label: "CI green",
+    className: "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
+  },
+  failing: {
+    label: "CI not green",
+    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  conflicted: {
+    label: "Merge conflicts",
+    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  unknown: {
+    label: "CI unknown",
+    className: "border-border/70 bg-muted/40 text-muted-foreground",
+  },
+};
 
 const PRIORITY_BADGE_CLASSES: Record<string, string> = {
   critical: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
@@ -197,6 +218,11 @@ export function ExecutionStageApprovalCard({
   const { headline, isWrapper } = deriveApprovalHeadline(payload);
   const { target: targetPr, related: relatedPrs } = selectTargetPullRequest(payload);
   const readiness = getApprovalReadiness(approval);
+  const liveTargetState = targetPr?.live?.state;
+  const targetPrStatus =
+    liveTargetState && liveTargetState !== "open" && liveTargetState !== "unknown"
+      ? liveTargetState
+      : (targetPr?.status ?? null);
   const nextStepSummary = readiness.prResolved ? PR_RESOLVED_NEXT_STEP : payload.nextStepSummary;
 
   const pending = decisionMutation.isPending;
@@ -287,18 +313,38 @@ export function ExecutionStageApprovalCard({
                 </span>
                 <ArrowUpRight className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
               </a>
-              {targetPr.status && (
+              {targetPrStatus && (
                 <Badge
                   variant="outline"
                   data-testid="approval-target-pr-status"
                   className={cn(
                     "px-2 py-0.5 text-(length:--text-micro) font-medium",
-                    PR_STATUS_CLASSES[targetPr.status] ??
+                    PR_STATUS_CLASSES[targetPrStatus] ??
                       "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
                   )}
                 >
-                  {formatPrStatus(targetPr.status)}
+                  {formatPrStatus(targetPrStatus)}
                 </Badge>
+              )}
+              {!readiness.prResolved && (
+                <Badge
+                  variant="outline"
+                  data-testid="approval-target-pr-ci"
+                  data-ci-state={getPullRequestCiState(targetPr)}
+                  className={cn(
+                    "px-2 py-0.5 text-(length:--text-micro) font-medium",
+                    PR_CI_PILLS[getPullRequestCiState(targetPr)].className,
+                  )}
+                >
+                  {PR_CI_PILLS[getPullRequestCiState(targetPr)].label}
+                </Badge>
+              )}
+              {targetPr.live && (targetPr.live.additions !== null || targetPr.live.deletions !== null) && (
+                <span className="font-mono text-xs text-muted-foreground" data-testid="approval-target-pr-diff">
+                  <span className="text-green-700 dark:text-green-400">+{targetPr.live.additions ?? 0}</span>{" "}
+                  <span className="text-red-700 dark:text-red-400">−{targetPr.live.deletions ?? 0}</span>
+                  {targetPr.live.changedFiles !== null && ` · ${targetPr.live.changedFiles} files`}
+                </span>
               )}
               {relatedPrs.length > 0 && (
                 <span

@@ -9,6 +9,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  externalObjects,
   getEmbeddedPostgresTestSupport,
   issueComments,
   issueExecutionDecisions,
@@ -273,6 +274,48 @@ describePostgres("unified execution-stage approvals", () => {
     // Clean up for subsequent tests.
     await db.delete(issues).where(eq(issues.id, human.issueId));
     await db.delete(issues).where(eq(issues.id, agentOnly.issueId));
+  });
+
+  it("attaches live GitHub mergeability / CI state from cached snapshots to the PR payload", async () => {
+    const seeded = await seedPendingBoardIssue({
+      identifier: "AP-150",
+      title: "Live PR state",
+      withPrWorkProduct: true,
+    });
+    const listLive = async () => {
+      const res = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
+      expect(res.status).toBe(200);
+      const item = (res.body as Array<Record<string, any>>).find((entry) => entry.id === seeded.approvalId);
+      return item!.payload.pullRequests[0].live;
+    };
+
+    // No snapshot yet: live is null so the UI treats CI as unknown (Blocked / Stale).
+    expect(await listLive()).toBeNull();
+
+    const [snapshot] = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/platform#pull/42",
+      statusKey: "open",
+      statusLabel: "Open",
+      statusCategory: "open",
+      liveness: "fresh",
+      lastResolvedAt: new Date("2026-11-30T04:00:00.000Z"),
+      data: { provider: "github", state: "open", mergeable: false, mergeableState: "dirty", additions: 12, deletions: 4, changedFiles: 3 },
+    }).returning();
+    expect(await listLive()).toEqual({
+      state: "open",
+      mergeable: false,
+      mergeableState: "dirty",
+      additions: 12,
+      deletions: 4,
+      changedFiles: 3,
+      lastResolvedAt: "2026-11-30T04:00:00.000Z",
+    });
+
+    await db.delete(externalObjects).where(eq(externalObjects.id, snapshot!.id));
+    await db.delete(issues).where(eq(issues.id, seeded.issueId));
   });
 
   it("approving from /api/approvals/:id/approve updates executionState, records decision + activity, and clears the queue", async () => {

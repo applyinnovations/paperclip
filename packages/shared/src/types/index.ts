@@ -862,6 +862,7 @@ export type {
   IssueExecutionStageApprovalActor,
   IssueExecutionStageApprovalPayload,
   IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
   IssueExecutionStageApprovalReviewSummary,
 } from "./approval.js";
 export type {

@@ -15,6 +15,29 @@ export interface IssueExecutionStageApprovalPullRequest {
   number: number | null;
   status: string | null;
   reviewState: string | null;
+  /**
+   * Live provider state from the cached GitHub snapshot (external_objects),
+   * or null/absent when no snapshot exists yet. Readiness treats a missing
+   * snapshot as unknown CI/mergeability.
+   */
+  live?: IssueExecutionStageApprovalPullRequestLive | null;
+}
+
+export interface IssueExecutionStageApprovalPullRequestLive {
+  /** `open` | `closed` | `merged` | `draft` | provider-specific. */
+  state: string | null;
+  /** GitHub `mergeable`: false means merge conflicts; null means not computed. */
+  mergeable: boolean | null;
+  /**
+   * GitHub `mergeable_state`: `clean` / `has_hooks` (mergeable, checks green),
+   * `unstable` (checks failing or pending), `blocked` (required checks or
+   * reviews missing), `dirty` (conflicts), `behind`, `draft`, `unknown`.
+   */
+  mergeableState: string | null;
+  additions: number | null;
+  deletions: number | null;
+  changedFiles: number | null;
+  lastResolvedAt: string | null;
 }
 
 export interface IssueExecutionStageApprovalReviewSummary {

@@ -1264,6 +1264,7 @@ export type {
   IssueExecutionStageApprovalActor,
   IssueExecutionStageApprovalPayload,
   IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
   IssueExecutionStageApprovalReviewSummary,
   BudgetPolicy,
   BudgetPolicySummary,
