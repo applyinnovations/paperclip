@@ -130,6 +130,7 @@ export type WorktreeDiskWatermarkDeps = {
 
 const LOG_BUDGET_INTERVAL_MS = 10 * 60 * 1000;
 const WIP_CACHE_LIMIT = 4096;
+const EVICTION_RETRY_MS = 60 * 60 * 1000;
 
 export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermarkDeps) {
   const config = deps.config;
@@ -144,11 +145,25 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   // Worktree state (HEAD + dirty listing) last proven persisted, so an unchanged
   // idle tree costs one `git status` per sweep instead of a remote round trip.
   const wipSettled = new Map<string, string>();
+  // Workspaces that could not be evicted, kept out of the next sweeps until the
+  // retry time. Without it, the same unevictable oldest rows would fill every
+  // page and starve the rest of the table.
+  const evictionBackoff = new Map<string, number>();
   let lastLogBudgetAt = 0;
   let running = false;
 
-  async function listCandidates(input: { statuses: string[]; idleBefore: Date; limit: number; ranked: boolean }) {
+  async function listEvictionCandidates(input: { idleBefore: Date; limit: number }) {
+    const nowMs = now().getTime();
+    for (const [id, until] of evictionBackoff) if (until <= nowMs) evictionBackoff.delete(id);
+    const rows = await listCandidates({ statuses: Object.keys(WATERMARK_EVICTION_STATUS_RANK), idleBefore: input.idleBefore,
+      limit: input.limit, ranked: true, exclude: [...evictionBackoff.keys()] });
+    return rows;
+  }
+
+  async function listCandidates(input: { statuses: string[]; idleBefore: Date; limit: number; ranked: boolean; exclude?: string[] }) {
     if (input.statuses.length === 0 || input.limit <= 0) return [];
+    const exclude = input.exclude?.length
+      ? sql`AND NOT (ew.id = ANY(${`{${input.exclude.join(",")}}`}::uuid[]))` : sql``;
     const statusList = sql.join(input.statuses.map(status => sql`${status}`), sql`, `);
     const rank = sql.raw(`CASE i.status ${Object.entries(WATERMARK_EVICTION_STATUS_RANK)
       .map(([status, value]) => `WHEN '${status}' THEN ${value}`).join(" ")} ELSE 9 END`);
@@ -172,6 +187,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = ew.company_id
           AND r.id IN (i.checkout_run_id, i.execution_run_id) AND r.status IN ('queued', 'running'))
         AND greatest(ew.updated_at, ew.last_used_at, i.updated_at) <= ${input.idleBefore.toISOString()}::timestamptz
+        ${exclude}
       ORDER BY ${input.ranked ? sql`${rank}, ` : sql``}last_activity_at ASC, ew.id ASC
       LIMIT ${input.limit}`);
     return rows.map((row): WatermarkCandidate => ({
@@ -263,6 +279,8 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
       result.reclaimedBytes += expiration.reclaimedBytes;
       wipSettled.delete(candidate.id);
     } else {
+      if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
+      evictionBackoff.set(candidate.id, now().getTime() + EVICTION_RETRY_MS);
       const key = expiration.skipReason ?? (config.dryRun ? "dry_run" : "not_expired");
       result.skipped[key] = (result.skipped[key] ?? 0) + 1;
     }
@@ -303,13 +321,11 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         result.cleanupFailedRecovered = retried.recovered;
       }
 
-      const evictionStatuses = Object.keys(WATERMARK_EVICTION_STATUS_RANK);
       const evicting = new Set<string>();
       if (result.pressure) {
         const idleCutoff = new Date(now().getTime() - config.pressureMinIdleMs);
         let usage = result.usageBefore;
-        const candidates = await listCandidates({ statuses: evictionStatuses, idleBefore: idleCutoff,
-          limit: config.maxEvictionsPerSweep, ranked: true });
+        const candidates = await listEvictionCandidates({ idleBefore: idleCutoff, limit: config.maxEvictionsPerSweep });
         for (const candidate of candidates) {
           signal?.throwIfAborted();
           if (usage && usage.usedPercent < config.lowWaterPercent) break;
@@ -323,8 +339,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         }
       } else if (config.idleEvictionMs > 0) {
         const idleCutoff = new Date(now().getTime() - config.idleEvictionMs);
-        for (const candidate of await listCandidates({ statuses: evictionStatuses, idleBefore: idleCutoff,
-          limit: config.maxIdleEvictionsPerSweep, ranked: true })) {
+        for (const candidate of await listEvictionCandidates({ idleBefore: idleCutoff, limit: config.maxIdleEvictionsPerSweep })) {
           signal?.throwIfAborted();
           evicting.add(candidate.id);
           await evict(candidate, "idle_eviction", idleCutoff, result, signal);

@@ -120,6 +120,18 @@ describeDb("worktree disk watermark", () => {
     expect(Date.now() - cutoff.getTime()).toBeLessThan(DEFAULT_WORKTREE_DISK_WATERMARK.pressureMinIdleMs + 60_000);
   });
 
+  it("backs off unevictable worktrees so later sweeps reach the rest of the table", async () => {
+    const c = await company();
+    const stuck = await workspace(c.id, { status: "done", idleHours: 90 });
+    const next = await workspace(c.id, { status: "done", idleHours: 80 });
+    const expire = vi.fn(async (_db: unknown, row: { id: string }) => row.id === stuck.workspace.id
+      ? { ...expired(), expired: false, skipReason: "unique_ignored_files" } : expired());
+    const { svc } = service({ maxEvictionsPerSweep: 1 }, { usage: [90], expire });
+    await svc.sweep();
+    await svc.sweep();
+    expect(expire.mock.calls.map(call => (call[1] as { id: string }).id)).toEqual([stuck.workspace.id, next.workspace.id]);
+  });
+
   it("evicts only long-idle worktrees below the watermark", async () => {
     const c = await company();
     const stale = await workspace(c.id, { status: "blocked", idleHours: 6 });
