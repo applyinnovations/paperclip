@@ -3030,6 +3030,28 @@ describe("renderPaperclipWakePrompt", () => {
     expect(renderPaperclipWakePrompt({ ...payload, terminalBlockerStranded: undefined })).not.toContain("You are blocking other work");
   });
 
+  it("tells the owner's manager about a stalled blocker their report owns (APP-2066)", () => {
+    const payload = {
+      reason: "issue_terminal_blocker_stranded",
+      issue: { id: "review-1", identifier: "APP-658", title: "Review the fix", status: "in_review", priority: "high" },
+      terminalBlockerStranded: {
+        terminalIssueId: "review-1", terminalIssueIdentifier: "APP-658", terminalIssueStatus: "in_review",
+        blockedIssues: [{ id: "blocked-1", identifier: "APP-661", title: "Release it" }],
+        blockedIssueCount: 1, attempt: 0, maxAttempts: 2,
+        escalation: { ownerAgentId: "agent-1", ownerAgentName: "Code Reviewer", cause: "auto_wake_exhausted", ownerWakeAttempts: 2 },
+      },
+    };
+    const prompt = renderPaperclipWakePrompt(payload);
+    expect(prompt).toContain("## A report of yours is blocking other work");
+    expect(prompt).toContain("is owned by Code Reviewer, who reports to you. It blocks 1 open issue");
+    expect(prompt).toContain("- blocked: APP-661 Release it");
+    expect(prompt).toContain("Paperclip woke Code Reviewer 2× without progress. You are asked instead of the board.");
+    expect(prompt).not.toContain("## You are blocking other work");
+    const unwakeable = renderPaperclipWakePrompt({ ...payload, terminalBlockerStranded: { ...payload.terminalBlockerStranded,
+      escalation: { ...payload.terminalBlockerStranded.escalation, cause: "agent_unavailable", ownerWakeAttempts: 0 } } });
+    expect(unwakeable).toContain("Paperclip cannot move it by waking Code Reviewer.");
+  });
+
   it("tells the agent what it can do when a child or blocker stalls on the board", () => {
     const payload = {
       reason: "issue_blocker_stalled",

@@ -1,4 +1,4 @@
-import { interactionAttentionIssueCondition, recoveryActionAttentionCondition, recoveryActionSourceOpenCondition, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeHoldsCard, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
+import { interactionAttentionIssueCondition, recoveryActionAttentionCondition, recoveryActionSourceOpenCondition, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeHoldsCard, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
 import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -1565,13 +1565,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // An agent-owned terminal blocker is auto-woken before the board sees it
       // (APP-761); its card waits until a human is needed or attempts run out.
-      const [blockedWorkCounts, terminalAutoWake] = await Promise.all([
+      // Then it goes to the owner's manager, not the board, and a blocker that
+      // blocks nothing gets no card unless a user owns it (APP-2066).
+      const [blockedWorkCounts, terminalAutoWake, terminalRouting] = await Promise.all([
         blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]),
         loadTerminalBlockerAutoWakeStates(db, companyId, [...terminalCandidates.keys()]),
+        loadTerminalBlockerRouting(db, companyId, [...terminalCandidates.keys()]),
       ]);
       for (const [terminalIssueId, candidate] of terminalCandidates) {
         const autoWake = terminalAutoWake.get(terminalIssueId);
-        if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake)) continue;
+        if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake,
+          terminalRouting.get(terminalIssueId))) continue;
         const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
         const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
         const dedupKey = `blocker:${terminalIssueId}`;

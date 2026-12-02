@@ -22,9 +22,14 @@
  * the woken agent cannot read are redacted. State lives in wake rows, so a
  * restart rebuilds it. A pending wake registers its real deadline with the
  * sweep; an exhausted or human-owned blocker registers none.
+ *
+ * Once the owner's wakes are used up, or the owner cannot take a wake, the
+ * owner's manager (`agents.reportsTo`) is woken once per stall fingerprint
+ * instead of the board seeing a card (APP-2066). Only an owner with no
+ * reachable manager leaves the card to the board.
  */
 import { and, eq, gt, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
 import {
   ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
   type IssueTerminalBlockerStrandedWakeContext,
@@ -33,9 +38,12 @@ import { logActivity } from "../activity-log.js";
 import { authorizationService } from "../authorization.js";
 import {
   loadTerminalBlockerAutoWakeStates,
+  loadTerminalBlockerRouting,
   TERMINAL_BLOCKER_AUTO_WAKE,
+  terminalBlockerAutoWakeFingerprint,
   terminalBlockerAutoWakeKey,
   terminalBlockerIsStranded,
+  type TerminalBlockerHumanReason,
 } from "../attention-source-eligibility.js";
 import { issueService } from "../issues.js";
 import { logger } from "../../middleware/logger.js";
@@ -68,6 +76,8 @@ export type TerminalBlockerAutoWakeResult = {
   terminalIssueId: string | null;
   woken: boolean;
   exhausted: boolean;
+  /** The owner's manager was woken about the blocker (APP-2066). */
+  escalated: boolean;
   failed: boolean;
   /** When the sweep must look at this blocked issue again; null when nothing is pending. */
   retryAt: number | null;
@@ -134,7 +144,8 @@ async function readableBlockedIssues(db: Db, input: {
 export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: TerminalBlockerAutoWakeup,
   input: { companyId: string; blockedIssueId: string; now?: number }): Promise<TerminalBlockerAutoWakeResult> {
   const now = input.now ?? Date.now();
-  const result: TerminalBlockerAutoWakeResult = { terminalIssueId: null, woken: false, exhausted: false, failed: false, retryAt: null };
+  const result: TerminalBlockerAutoWakeResult = { terminalIssueId: null, woken: false, exhausted: false, escalated: false,
+    failed: false, retryAt: null };
   const [blocked] = await db.select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId,
     identifier: issues.identifier, title: issues.title, status: issues.status, executionRunId: issues.executionRunId,
     assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues)
@@ -154,7 +165,14 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
   result.terminalIssueId = terminalIssueId;
 
   const state = (await loadTerminalBlockerAutoWakeStates(db, input.companyId, [terminalIssueId], now)).get(terminalIssueId);
-  if (!state || state.kind === "human") return result;
+  if (!state) return result;
+  if (state.kind === "human") {
+    if (MANAGER_ESCALATION_REASONS.includes(state.reason)) {
+      await wakeOwnerManager(db, enqueueWakeup, { companyId: input.companyId, terminalIssueId, blockedIssueId: blocked.id,
+        cause: state.reason, attempts: 0, now }, result);
+    }
+    return result;
+  }
   if (state.kind === "active") {
     // A run or wake is in flight. Look again after it could have ended.
     result.retryAt = now + TERMINAL_BLOCKER_AUTO_WAKE.quietMs;
@@ -164,6 +182,8 @@ export async function wakeStrandedTerminalBlocker(db: Db, enqueueWakeup: Termina
     result.exhausted = true;
     await recordExhaustion(db, { companyId: input.companyId, terminalIssueId, agentId: state.agentId,
       fingerprint: state.fingerprint, attempts: state.attempts, blockedIssueId: blocked.id });
+    await wakeOwnerManager(db, enqueueWakeup, { companyId: input.companyId, terminalIssueId, blockedIssueId: blocked.id,
+      cause: "auto_wake_exhausted", attempts: state.attempts, now }, result);
     return result;
   }
   if (now < state.dueAt) { result.retryAt = state.dueAt; return result; }
@@ -263,5 +283,103 @@ async function recordExhaustion(db: Db, input: {
   });
   logger.warn({ event: "terminal_blocker_auto_wake_exhausted", companyId: input.companyId, issueId: input.terminalIssueId,
     agentId: input.agentId, attempts: input.attempts, fingerprint: input.fingerprint },
-  "auto-wake of stranded terminal blocker exhausted; surfacing to the board");
+  "auto-wake of stranded terminal blocker exhausted; escalating to the owner's manager or the board");
+}
+
+/**
+ * Why an agent-owned terminal blocker goes to its owner's manager: the owner
+ * was woken and did nothing, or cannot be woken, or the blocker is in a status
+ * an owner wake does not move. A human review or a blocker that blocks only a
+ * parent stays where it is.
+ */
+type ManagerEscalationCause = "auto_wake_exhausted" | TerminalBlockerHumanReason;
+const MANAGER_ESCALATION_REASONS: TerminalBlockerHumanReason[] = ["agent_unavailable", "agent_takes_no_wakes", "not_agent_recoverable"];
+
+/**
+ * One key per terminal blocker and stall fingerprint. It is not an auto-wake
+ * attempt key (`<reason>:<issueId>:…`), so it never counts as an owner attempt.
+ */
+export function terminalBlockerManagerWakeKey(issueId: string, fingerprint: string) {
+  return `${ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON}:manager:${issueId}:${fingerprint}`;
+}
+
+/**
+ * Route a stalled agent-owned terminal blocker to the owner's manager
+ * (`agents.reportsTo`) instead of the board (APP-2066). The Inbox hides the
+ * card exactly when a reachable manager exists (terminalBlockerRoutesToBoard),
+ * so the blocker is always in front of someone. One wake per stall
+ * fingerprint: a status change or reassignment starts a new one.
+ */
+async function wakeOwnerManager(db: Db, enqueueWakeup: TerminalBlockerAutoWakeup, input: {
+  companyId: string; terminalIssueId: string; blockedIssueId: string; cause: ManagerEscalationCause; attempts: number; now: number;
+}, result: TerminalBlockerAutoWakeResult) {
+  const [terminal] = await db.select({ ...sampleColumns, statusVersion: issues.statusVersion, hiddenAt: issues.hiddenAt,
+    responsibleUserId: issues.responsibleUserId }).from(issues)
+    .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.terminalIssueId)));
+  if (!terminal?.assigneeAgentId || terminal.assigneeUserId || terminal.hiddenAt) return;
+  const routing = (await loadTerminalBlockerRouting(db, input.companyId, [terminal.id])).get(terminal.id);
+  const managerAgentId = routing?.managerAgentId;
+  // No manager: the board is the manager and the Inbox card stays.
+  if (!managerAgentId || !routing.blocksTasks) return;
+  const ownerAgentId = terminal.assigneeAgentId;
+  const fingerprint = terminalBlockerAutoWakeFingerprint(terminal);
+  const idempotencyKey = terminalBlockerManagerWakeKey(terminal.id, fingerprint);
+  const alreadySent = async () => (await db.select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${terminal.id}`,
+      eq(agentWakeupRequests.reason, ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON),
+      eq(agentWakeupRequests.idempotencyKey, idempotencyKey))).limit(1)).length > 0;
+  if (await alreadySent()) return;
+
+  const [owner] = await db.select({ name: agents.name }).from(agents)
+    .where(and(eq(agents.companyId, input.companyId), eq(agents.id, ownerAgentId)));
+  const blockedIssues = await blockedIssueSample(db, input.companyId, terminal.id, terminal.parentId);
+  const visible = await readableBlockedIssues(db, { companyId: input.companyId, agentId: managerAgentId,
+    onBehalfOfUserId: terminal.responsibleUserId, sample: [terminal, ...blockedIssues.sample] });
+  const log = { issueId: terminal.id, issueIdentifier: terminal.identifier, agentId: managerAgentId, ownerAgentId,
+    cause: input.cause, fingerprint, blockedIssueCount: blockedIssues.count, companyId: input.companyId };
+  if (visible.entries[0]?.title === REDACTED_BLOCKED_ISSUE_TITLE) {
+    // A manager who cannot read the blocker cannot act on it; never wake it with the blocker's details.
+    logger.warn({ event: "terminal_blocker_manager_escalation_unreadable", ...log },
+      "owner's manager cannot read stalled terminal blocker; not escalating");
+    return;
+  }
+  const blockedEntries = visible.entries.slice(1);
+  const context: IssueTerminalBlockerStrandedWakeContext = {
+    terminalIssueId: terminal.id,
+    terminalIssueIdentifier: terminal.identifier,
+    terminalIssueStatus: terminal.status,
+    blockedIssues: blockedEntries,
+    blockedIssueCount: blockedIssues.count,
+    attempt: 0,
+    maxAttempts: TERMINAL_BLOCKER_AUTO_WAKE.maxAttempts,
+    escalation: { ownerAgentId, ownerAgentName: owner?.name ?? null, cause: input.cause, ownerWakeAttempts: input.attempts },
+  };
+  try {
+    const wake = await enqueueWakeup(managerAgentId, {
+      source: "automation", triggerDetail: "system", reason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+      payload: { issueId: terminal.id, terminalBlockerStranded: context }, idempotencyKey,
+      requestedByActorType: "system", requestedByActorId: ACTOR_ID,
+      contextSnapshot: { issueId: terminal.id, taskId: terminal.id, wakeReason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+        source: "issue.terminal_blocker_stranded", terminalBlockerStranded: context },
+      allowRunCoalescing: false,
+      // Only for the stall this decision saw: same status, version and owner.
+      issueStateGuard: { statuses: [terminal.status], assigneeAgentId: ownerAgentId, statusVersion: terminal.statusVersion,
+        oncePerIdempotencyKey: true },
+    });
+    if (!wake) { result.retryAt = input.now + TERMINAL_BLOCKER_AUTO_WAKE.quietMs; return; }
+    await logActivity(db, {
+      companyId: input.companyId, actorType: "system", actorId: ACTOR_ID,
+      action: "issue.terminal_blocker_manager_escalation", entityType: "issue", entityId: terminal.id,
+      agentId: managerAgentId, issueId: terminal.id,
+      details: { ownerAgentId, cause: input.cause, ownerWakeAttempts: input.attempts, fingerprint,
+        blockedIssueCount: blockedIssues.count, blockedIssuesWithheld: visible.withheld, visitedBlockedIssueId: input.blockedIssueId },
+    });
+    logger.info({ event: "terminal_blocker_manager_escalation", ...log }, "woke owner's manager about stalled terminal blocker");
+    result.escalated = true;
+  } catch (err) {
+    result.failed = true;
+    logger.warn({ err, event: "terminal_blocker_manager_escalation_failed", ...log },
+      "failed to wake owner's manager about stalled terminal blocker");
+  }
 }

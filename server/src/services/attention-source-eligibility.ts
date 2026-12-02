@@ -220,8 +220,93 @@ export function terminalBlockerIsStranded<T extends { state?: string; blockingTr
 export function terminalBlockerRequiresAttention<T extends { state?: string; blockingTreeLive?: boolean }>(
   attention: T | null | undefined,
   autoWake: TerminalBlockerAutoWakeState | null | undefined,
+  routing: TerminalBlockerRouting | null | undefined,
 ): attention is T & { state: "stalled" | "needs_attention" } {
-  return terminalBlockerIsStranded(attention) && !terminalBlockerAutoWakeHoldsCard(autoWake);
+  return terminalBlockerIsStranded(attention) && !terminalBlockerAutoWakeHoldsCard(autoWake)
+    && terminalBlockerRoutesToBoard(routing);
+}
+
+/** Who owns a terminal blocker and who hears about it when it stalls (APP-2066). */
+export type TerminalBlockerRouting = {
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  /**
+   * The owning agent's manager (`agents.reportsTo`) when it can take a wake.
+   * Null for a root agent or an unreachable manager: then the board is the
+   * manager and keeps the card.
+   */
+  managerAgentId: string | null;
+  /** The blocker has at least one open, visible issue in its `blocks` relations. */
+  blocksTasks: boolean;
+};
+
+/**
+ * Whether a stranded terminal blocker's card goes to the board (APP-2066).
+ *
+ * - A user-assigned blocker always does: that user is a human owner.
+ * - A blocker that blocks no task does not: there is nothing for the board to
+ *   unblock ("Blocks 0 tasks").
+ * - An agent-owned blocker does not when its owner has a reachable manager:
+ *   the recovery sweep wakes that manager instead (terminal-blocker-auto-wake.ts).
+ *   A human-owned `unblockDescriptor` on the blocked issue has its own card.
+ * - An unassigned blocker does.
+ *
+ * Unknown routing (the blocker row could not be read) keeps the card.
+ */
+export function terminalBlockerRoutesToBoard(routing: TerminalBlockerRouting | null | undefined) {
+  if (!routing) return true;
+  if (routing.assigneeUserId) return true;
+  if (!routing.blocksTasks) return false;
+  if (routing.assigneeAgentId) return routing.managerAgentId === null;
+  return true;
+}
+
+/** The manager that may take a wake about `agent`'s stalled work, or null. */
+export function reachableManager(agent: { reportsTo: string | null } | undefined,
+  managersById: ReadonlyMap<string, Pick<typeof agents.$inferSelect, "id" | "status" | "runtimeConfig">>) {
+  const manager = agent?.reportsTo ? managersById.get(agent.reportsTo) : undefined;
+  if (!manager || AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES.includes(manager.status)) return null;
+  return isHeartbeatWakeOnDemandEnabled(manager) ? manager : null;
+}
+
+/**
+ * Routing of each terminal blocker, from durable rows only, so the Inbox feed,
+ * its badge count and decision retention route a blocker the same way.
+ */
+export async function loadTerminalBlockerRouting(db: Db, companyId: string, issueIds: readonly string[]) {
+  const ids = [...new Set(issueIds)];
+  const routing = new Map<string, TerminalBlockerRouting>();
+  if (ids.length === 0) return routing;
+  const rows = await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
+    .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids)));
+  if (rows.length === 0) return routing;
+  const ownerIds = [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))];
+  const [owners, blocking] = await Promise.all([
+    ownerIds.length === 0 ? [] : db.select({ id: agents.id, reportsTo: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, ownerIds))),
+    // The same edges blockedWorkCountMap (attention.ts) starts from.
+    db.selectDistinct({ id: issueRelations.issueId }).from(issueRelations)
+      .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.issueId, rows.map(row => row.id)),
+        sql`${issueRelations.relatedIssueId} <> ${issueRelations.issueId}`,
+        notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt))),
+  ]);
+  const managerIds = [...new Set(owners.map(owner => owner.reportsTo).filter((id): id is string => Boolean(id)))];
+  const managers = managerIds.length === 0 ? [] : await db.select({ id: agents.id, status: agents.status, runtimeConfig: agents.runtimeConfig })
+    .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, managerIds)));
+  const ownersById = new Map(owners.map(owner => [owner.id, owner]));
+  const managersById = new Map(managers.map(manager => [manager.id, manager]));
+  const blockingIds = new Set(blocking.map(row => row.id));
+  for (const row of rows) {
+    const owner = row.assigneeAgentId ? ownersById.get(row.assigneeAgentId) : undefined;
+    routing.set(row.id, {
+      assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+      managerAgentId: reachableManager(owner, managersById)?.id ?? null,
+      blocksTasks: blockingIds.has(row.id),
+    });
+  }
+  return routing;
 }
 
 /**

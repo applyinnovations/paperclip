@@ -654,6 +654,16 @@ export interface IssueTerminalBlockerStrandedWakeContext {
   blockedIssueCount: number;
   attempt: number;
   maxAttempts: number;
+  /**
+   * Set when the woken agent is the blocker owner's manager, not its owner
+   * (APP-2066): the owner was woken without progress or cannot be woken.
+   */
+  escalation?: {
+    ownerAgentId: string;
+    ownerAgentName: string | null;
+    cause: string;
+    ownerWakeAttempts: number;
+  };
 }
 
 /**
