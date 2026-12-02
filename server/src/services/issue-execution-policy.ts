@@ -82,6 +82,14 @@ type TransitionInput = {
    * empty list. Left undefined (not checked) it fails closed like a linked PR.
    */
   linkedPullRequests?: readonly string[];
+  /**
+   * The return assignee's manager (`reportsTo`), resolved by the caller when
+   * it is an agent that can be woken (not paused, terminated or pending
+   * approval). When an agent review stage exhausts its changes-requested
+   * rounds, the issue is handed to this agent before falling back to the
+   * responsible human. Left undefined, rounds escalate to the human.
+   */
+  reviewEscalationManager?: IssueExecutionStagePrincipal | null;
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -107,8 +115,10 @@ type TransitionResult = {
 
 /**
  * Consecutive agent-initiated changes-requested rounds tolerated on one stage
- * before the pending review escalates to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions always reset the counter.
+ * before the review loop escalates: to the return assignee's agent manager
+ * when one can be woken, otherwise to the responsible human. Policies can
+ * override via `maxReviewRounds`; human decisions and manager escalations
+ * reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -608,6 +618,23 @@ function reviewEscalationUserId(issue: IssueLike): string | null {
   const creator = issue.createdByUserId?.trim();
   if (creator) return creator;
   return null;
+}
+
+/**
+ * The agent manager a review loop escalates to, when the caller resolved one
+ * that is neither the reviewer making the decision nor the implementer the
+ * loop keeps returning to.
+ */
+function reviewEscalationManager(
+  input: TransitionInput,
+  reviewer: IssueExecutionStagePrincipal | null,
+  returnAssignee: IssueExecutionStagePrincipal,
+): IssueExecutionStagePrincipal | null {
+  const manager = input.reviewEscalationManager;
+  if (manager?.type !== "agent" || !manager.agentId) return null;
+  if (returnAssignee.type !== "agent") return null;
+  if (principalsEqual(manager, reviewer) || principalsEqual(manager, returnAssignee)) return null;
+  return { type: "agent", agentId: manager.agentId, userId: null };
 }
 
 function findStageById(policy: IssueExecutionPolicy, stageId: string | null | undefined) {
@@ -1472,6 +1499,23 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
+          const manager = reviewEscalationManager(input, actor, existingState.returnAssignee);
+          if (manager) {
+            // Rounds exhausted: hand the issue to the implementer's manager
+            // rather than the Board. The stage stays in changes_requested
+            // with the implementer as return assignee, so the manager can
+            // re-scope, reassign back (the implementer's resubmission
+            // re-pends the review), or cancel. The counter restarts here so a
+            // handed-back loop gets its full rounds again.
+            patch.status = "in_progress";
+            Object.assign(patch, patchForPrincipal(manager));
+            patch.executionState = buildChangesRequestedState(existingState, activeStage, 0);
+            return {
+              patch,
+              decision,
+              workflowControlledAssignment: true,
+            };
+          }
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
             // Rounds exhausted: keep the stage pending but hand it to the
