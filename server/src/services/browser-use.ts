@@ -106,6 +106,12 @@ function publicResult(value: unknown) {
   const { paperclipBudgetHold: _internal, ...visible } = resultObject(value);
   return Object.keys(visible).length ? visible : null;
 }
+// Session leases are issued, renewed and fenced on the database clock only.
+// Mixing in the app clock lets skew between the two expire a lease as it is
+// taken (app behind) or stretch it past its window (app ahead).
+const sessionLeaseFree = () =>
+  or(isNull(sessions.leaseUntil), sql`${sessions.leaseUntil} <= clock_timestamp()`);
+const nextSessionLease = () => sql`clock_timestamp() + interval '180 seconds'`;
 
 export function browserUseService(
   db: Db,
@@ -561,10 +567,7 @@ export function browserUseService(
               eq(sessions.companyId, binding.companyId),
               eq(sessions.status, "idle"),
               isNull(sessions.stopRequested),
-              or(
-                isNull(sessions.leaseUntil),
-                lte(sessions.leaseUntil, new Date()),
-              ),
+              sessionLeaseFree(),
             ),
           )
           .returning();
@@ -732,10 +735,7 @@ export function browserUseService(
             eq(sessions.companyId, s.companyId),
             eq(sessions.status, "idle"),
             isNull(sessions.stopRequested),
-            or(
-              isNull(sessions.leaseUntil),
-              lte(sessions.leaseUntil, new Date()),
-            ),
+            sessionLeaseFree(),
           ),
         )
         .returning();
@@ -965,10 +965,7 @@ export function browserUseService(
           eq(sessions.status, "idle"),
           isNull(sessions.stopRequested),
           // The reconciler holds this lease while deciding whether to close.
-          or(
-            isNull(sessions.leaseUntil),
-            lte(sessions.leaseUntil, new Date(now)),
-          ),
+          sessionLeaseFree(),
         ),
       )
       .returning();
@@ -1460,10 +1457,7 @@ export function browserUseService(
           connectionId ? eq(sessions.connectionId, connectionId) : undefined,
           inArray(sessions.status, liveSessions),
           lte(sessions.nextPollAt, new Date()),
-          or(
-            isNull(sessions.leaseUntil),
-            lte(sessions.leaseUntil, new Date()),
-          ),
+          sessionLeaseFree(),
         ),
       )
       .limit(30);
@@ -1473,15 +1467,12 @@ export function browserUseService(
         .update(sessions)
         .set({
           leaseToken: token,
-          leaseUntil: new Date(Date.now() + 180_000),
+          leaseUntil: nextSessionLease(),
         })
         .where(
           and(
             eq(sessions.id, s.id),
-            or(
-              isNull(sessions.leaseUntil),
-              lte(sessions.leaseUntil, new Date()),
-            ),
+            sessionLeaseFree(),
           ),
         )
         .returning();
@@ -1491,7 +1482,7 @@ export function browserUseService(
       const renewal = setInterval(() => {
         void db
           .update(sessions)
-          .set({ leaseUntil: new Date(Date.now() + 180_000) })
+          .set({ leaseUntil: nextSessionLease() })
           .where(and(eq(sessions.id, s.id), eq(sessions.leaseToken, token)))
           .catch(() => {});
       }, 30_000);

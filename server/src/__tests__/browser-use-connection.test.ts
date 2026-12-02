@@ -1775,6 +1775,23 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         expect(await db.select().from(financeEvents).where(eq(financeEvents.companyId, f.company.id))).toHaveLength(2);
       } finally { vi.useRealTimers(); }
     });
+    it.each([
+      ["behind", "2001-01-31T23:59:59.900Z"],
+      ["behind", "2001-02-01T00:00:00.100Z"],
+      ["ahead of", "2099-12-31T23:59:59.900Z"],
+      ["ahead of", "2100-01-01T00:00:00.100Z"],
+    ])("reconciles and dates usage while the app clock is %s the database clock (%s)", async (_skew, at) => {
+      const f = await fixture();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(new Date(at));
+        await f.service.execute(f.binding, f.grant, randomUUID(), "browser_start", { task: "Skewed clock" });
+        f.usage("0.15"); f.complete(); await f.tick();
+        const events = await db.select({ cents: sql<string>`${costEvents.costCents}::text`, occurredAt: costEvents.occurredAt })
+          .from(costEvents).where(eq(costEvents.companyId, f.company.id));
+        expect(events).toEqual([{ cents: "15.0000000", occurredAt: new Date(at) }]);
+      } finally { vi.useRealTimers(); }
+    });
     it("caps paid work at the remaining hard budget and enforces reported spend", async () => {
       const f = await fixture();
       await budgetService(db).upsertPolicy(
