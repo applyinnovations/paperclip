@@ -134,7 +134,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
-import { processMetricsConfigFromEnv, startProcessMetricsServer } from "./process-metrics.js";
+import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
 import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
@@ -307,6 +307,7 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
 async function startConfiguredProcessMetrics(
   pluginWorkerManager: ReturnType<typeof createPluginWorkerManager>,
   db: Db,
+  bundledPluginKeys: () => readonly string[],
 ): Promise<void> {
   try {
     const config = processMetricsConfigFromEnv();
@@ -320,6 +321,8 @@ async function startConfiguredProcessMetrics(
           onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
         },
         pluginMetrics: getPluginMetricsBridge(),
+        pluginStatuses: () => readPluginStatuses(db),
+        bundledPluginKeys,
         pluginJobScheduler: activePluginJobSchedulerDiagnostics,
       },
     });
@@ -1003,7 +1006,10 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
-  await startConfiguredProcessMetrics(pluginWorkerManager, db as any);
+  // The metrics listener starts before createApp resolves the bundled plugin
+  // list; until then every plugin is reported as bundled="false".
+  let bundledPluginKeys: readonly string[] = [];
+  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -1102,6 +1108,7 @@ async function startServerWithDatabaseTeardown(
   process.env.PAPERCLIP_RUNTIME_API_CANDIDATES_JSON = JSON.stringify(runtimeApiCandidates);
   process.env.PAPERCLIP_API_URL = configuredApiUrl;
 
+  bundledPluginKeys = (app.locals.bundledPluginKeys as readonly string[] | undefined) ?? [];
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
   const deploymentHints = deploymentListenUrl !== null
     ? deploymentNotifications(db as any, deliveryWork, {
