@@ -52,6 +52,7 @@ import {
   withRecordedExecutionDecision,
 } from "./issue-execution-policy.js";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { linkedPullRequestsForReviewedShaWaiver } from "./issue-linked-pull-requests.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -757,6 +758,10 @@ export async function resolveExecutionStageApproval(
       },
       allowBoardOverride: input.allowBoardOverride,
       commentBody,
+      linkedPullRequests:
+        input.action === "approve"
+          ? await linkedPullRequestsForReviewedShaWaiver(tx as unknown as Db, locked, commentBody)
+          : undefined,
     });
 
     const updateFields: Record<string, unknown> = {

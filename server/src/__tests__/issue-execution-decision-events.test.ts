@@ -10,12 +10,15 @@ import {
   companies,
   companyMemberships,
   createDb,
+  externalObjectMentions,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issueExecutionDecisions,
   issueWorkProducts,
   issues,
+  pluginEntities,
+  plugins,
 } from "@paperclipai/db";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { errorHandler } from "../middleware/index.js";
@@ -66,6 +69,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
     await db.delete(issueExecutionDecisions);
     await db.delete(issueComments);
+    await db.delete(pluginEntities);
+    await db.delete(plugins);
     await db.delete(heartbeatRunEvents);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
@@ -257,9 +262,18 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       { name: "decision approve with a valid line", via: "patch", send: { decision: "approve", comment: `LGTM\n\nReviewed-SHA: ${REVIEWED_SHA}` }, ok: true },
       { name: "status done with a valid line", via: "patch", send: { status: "done", comment: `LGTM\nReviewed-SHA: ${REVIEWED_SHA}` }, ok: true },
       { name: "approving review comment with a valid line", via: "comment", send: { body: `## Review: APPROVED\n\nReviewed-SHA: ${REVIEWED_SHA}` }, ok: true },
-    ])("$name → recorded: $ok", async ({ via, send, ok }) => {
+    ])("PR-linked issue: $name → recorded: $ok", async ({ via, send, ok }) => {
       const seeded = await seedCompany("XRS");
       const { issueId, stageId } = await seedPendingReview({ ...seeded, identifier: "XRS-1", requireReviewedSha: true });
+      await db.insert(issueWorkProducts).values({
+        companyId: seeded.companyId,
+        issueId,
+        type: "pull_request",
+        provider: "github",
+        title: "example/repo#41",
+        url: "https://github.com/example/repo/pull/41",
+        status: "open",
+      });
       const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
       const client = request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)));
       const res = via === "patch"
@@ -285,6 +299,113 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
       expect(comments).toHaveLength(0);
       expect(decisionEvents()).toHaveLength(0);
+    });
+
+    describe("issue with no linked PR (APP-2025)", () => {
+      const PR_URL = "https://github.com/example/repo/pull/42";
+
+      it.each([
+        { name: "decision approve", via: "patch", send: { decision: "approve", comment: "RFC reads well." } },
+        { name: "status done", via: "patch", send: { status: "done", comment: "Design doc approved." } },
+        { name: "approving review comment", via: "comment", send: { body: "## Review: APPROVED\n\nOps runbook checked." } },
+      ])("$name without Reviewed-SHA or Reviewed-Target completes the stage", async ({ via, send }) => {
+        const seeded = await seedCompany("XAW");
+        const { issueId, stageId } = await seedPendingReview({
+          ...seeded,
+          identifier: "XAW-1",
+          requireReviewedSha: true,
+          description: "Write up the RFC for the new scheduler.",
+        });
+        await db.insert(issueComments).values({
+          companyId: seeded.companyId,
+          issueId,
+          authorAgentId: seeded.implementerAgentId,
+          body: "Draft is in the plan document; see https://github.com/example/repo/issues/9 for background.",
+        });
+        const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+        const client = request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)));
+        const res = via === "patch"
+          ? await client.patch(`/api/issues/${issueId}`).send(send)
+          : await client.post(`/api/issues/${issueId}/comments`).send(send);
+        expect(res.status, JSON.stringify(res.body)).toBe(via === "patch" ? 200 : 201);
+
+        const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ stageId, outcome: "approved" });
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue!.executionState).toMatchObject({ status: "completed" });
+        const [event] = await waitForDecisionEvents(1);
+        expect(event!.payload).toMatchObject({ stageId, outcome: "approved", reviewedSha: null });
+      });
+
+      it.each([
+        { name: "a PR URL in the title", linkedBy: "title" },
+        { name: "a PR URL in the description", linkedBy: "description" },
+        { name: "a PR URL in an earlier comment", linkedBy: "comment" },
+        { name: "a PR URL in the approval comment itself", linkedBy: "approval" },
+        { name: "a pull_request external object mention", linkedBy: "mention" },
+        { name: "an issue-scoped plugin pull request entity", linkedBy: "plugin_entity" },
+      ])("is treated as PR-backed (fail closed) with $name", async ({ linkedBy }) => {
+        const seeded = await seedCompany("XFC");
+        const { issueId, stageId } = await seedPendingReview({
+          ...seeded,
+          identifier: "XFC-1",
+          requireReviewedSha: true,
+          ...(linkedBy === "description" ? { description: `Implemented in ${PR_URL}` } : {}),
+        });
+        if (linkedBy === "title") {
+          await db.update(issues).set({ title: `Follow up on ${PR_URL}` }).where(eq(issues.id, issueId));
+        }
+        if (linkedBy === "comment") {
+          await db.insert(issueComments).values({
+            companyId: seeded.companyId,
+            issueId,
+            authorAgentId: seeded.implementerAgentId,
+            body: `PR is up: ${PR_URL}`,
+          });
+        }
+        if (linkedBy === "mention") {
+          await db.insert(externalObjectMentions).values({
+            companyId: seeded.companyId,
+            sourceIssueId: issueId,
+            sourceKind: "document",
+            providerKey: "github",
+            objectType: "pull_request",
+          });
+        }
+        if (linkedBy === "plugin_entity") {
+          const pluginId = randomUUID();
+          await db.insert(plugins).values({
+            id: pluginId,
+            pluginKey: `github-${pluginId}`,
+            packageName: "paperclip-plugin-github",
+            version: "1.0.0",
+            manifestJson: {} as never,
+            status: "ready",
+          });
+          await db.insert(pluginEntities).values({
+            pluginId,
+            companyId: seeded.companyId,
+            entityType: "github_pull_request",
+            scopeKind: "issue",
+            scopeId: issueId,
+            externalId: "example/repo#42",
+          });
+        }
+        const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+        const comment = linkedBy === "approval" ? `LGTM, see ${PR_URL}` : "LGTM";
+        const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
+          .patch(`/api/issues/${issueId}`)
+          .send({ decision: "approve", comment });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+        expect(res.body.details).toMatchObject({ code: "reviewed_sha_required", stageId, stageType: "review" });
+        expect(res.body.error).toContain("Reviewed-SHA: <sha>");
+        const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+        expect(rows).toHaveLength(0);
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue!.executionState).toMatchObject({ status: "pending", currentStageId: stageId });
+      });
     });
 
     describe("Reviewed-Target: no-pr attestation", () => {

@@ -7,17 +7,24 @@ import {
 import { unprocessable } from "../errors.js";
 
 /**
- * `Reviewed-Target: no-pr` on a `requireReviewedSha` review stage (APP-1750).
+ * A `requireReviewedSha` review stage on an issue with no pull request
+ * (APP-1750, APP-2025).
  *
  * Kept out of `issue-execution-policy.ts` so the upstream transition function
- * carries a single extra condition; everything about the attestation lives
- * here and in `issue-linked-pull-requests.ts` (the DB lookup).
+ * carries a single extra condition; everything about the waiver lives here and
+ * in `issue-linked-pull-requests.ts` (the DB lookup).
+ *
+ * An issue with nothing PR-shaped attached (an RFC, a design document, an
+ * operational task) has no commit to name, so the server waives the
+ * `Reviewed-SHA` line once it has verified the issue has no linked pull
+ * request. `Reviewed-Target: no-pr` is still accepted for compatibility but is
+ * no longer needed.
  */
 
 /** Appended to the stage's `reviewed_sha_required` message. */
 export const REVIEWED_TARGET_NO_PR_HINT =
-  `If the issue has no pull request (an RFC, a diagnosis, an operational task), add a line ` +
-  `\`${REVIEWED_TARGET_TRAILER_KEY}: ${REVIEWED_TARGET_NO_PR}\` instead; it is accepted only when the issue has no linked pull request.`;
+  "Issues with no linked pull request are approved without it; this issue has a linked or referenced pull request " +
+  "(a pull request work product, or a GitHub pull request URL in its title, description, comments or decisions).";
 
 const REVIEWED_TARGET_NO_PR_LINKED_MESSAGE =
   `\`${REVIEWED_TARGET_TRAILER_KEY}: ${REVIEWED_TARGET_NO_PR}\` was rejected because this issue has a linked pull request. ` +
@@ -25,22 +32,24 @@ const REVIEWED_TARGET_NO_PR_LINKED_MESSAGE =
   "hexadecimal head commit you reviewed), on a line of its own, in the same request as the approval.";
 
 /**
- * Decide whether an approval without a valid `Reviewed-SHA` is covered by a
- * `Reviewed-Target: no-pr` attestation.
+ * Decide whether an approval without a valid `Reviewed-SHA` is waived because
+ * the issue has no linked pull request.
  *
- * - No attestation: `false` (the caller raises its `reviewed_sha_required`).
- * - Attestation and the server verified an empty PR list: `true`.
- * - Attestation and any linked PR, or the list was never checked
- *   (`undefined`): throws 422 `reviewed_sha_required` with
+ * - The server verified an empty PR list: `true`, with or without a
+ *   `Reviewed-Target: no-pr` line.
+ * - Any linked PR, or the list was never checked (`undefined`), and no
+ *   attestation: `false` (the caller raises its `reviewed_sha_required`).
+ * - The same with a `Reviewed-Target: no-pr` attestation: throws 422
+ *   `reviewed_sha_required` with
  *   `reason: "reviewed_target_no_pr_has_pull_request"`. Fail closed.
  */
-export function acceptsReviewedTargetNoPr(
+export function waivesReviewedShaWithoutPullRequest(
   stage: { id: string; type: string },
   commentBody: string | null | undefined,
   linkedPullRequests: readonly string[] | undefined,
 ): boolean {
-  if (parseReviewedTarget(commentBody) !== REVIEWED_TARGET_NO_PR) return false;
   if (linkedPullRequests && linkedPullRequests.length === 0) return true;
+  if (parseReviewedTarget(commentBody) !== REVIEWED_TARGET_NO_PR) return false;
   throw unprocessable(REVIEWED_TARGET_NO_PR_LINKED_MESSAGE, {
     code: "reviewed_sha_required",
     reason: "reviewed_target_no_pr_has_pull_request",

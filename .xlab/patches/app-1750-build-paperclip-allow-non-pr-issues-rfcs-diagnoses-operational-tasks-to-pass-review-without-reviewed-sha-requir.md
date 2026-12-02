@@ -9,7 +9,7 @@ Extends `app-712-require-reviewed-sha.md`. Project defaults put a `requireReview
 - no `pull_request` work product, and
 - no GitHub PR reference anywhere it looks: the description (stored, or patched in the same request), any comment, any recorded decision, or the approval comment itself.
 
-PR references are matched fail-closed: scheme optional, host and path case-insensitive, `www.` allowed. If any PR is found, the server still answers 422 `reviewed_sha_required`, adding `reason: "reviewed_target_no_pr_has_pull_request"` and the `linkedPullRequests` it found. An approval with neither line is still rejected. The recorded decision has no reviewed SHA, so it can never satisfy a PR merge gate that compares the reviewed SHA with the PR head. No schema change.
+PR references are matched fail-closed: scheme optional, host and path case-insensitive, `www.` allowed. If any PR is found, the server still answers 422 `reviewed_sha_required`, adding `reason: "reviewed_target_no_pr_has_pull_request"` and the `linkedPullRequests` it found. An approval with neither line was still rejected; since `app-2025-require-reviewed-sha-only-with-linked-pr.md` the server waives `Reviewed-SHA` on its own when the issue has no linked pull request, so the attestation is optional. The recorded decision has no reviewed SHA, so it can never satisfy a PR merge gate that compares the reviewed SHA with the PR head. No schema change.
 
 ## Footprint (`keep-minimal`)
 

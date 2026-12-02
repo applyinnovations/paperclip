@@ -102,15 +102,38 @@ describe("Reviewed-Target: no-pr on a requireReviewedSha review stage", () => {
     });
   });
 
-  it("still requires the line itself on an issue with no linked PR", () => {
+  it("still requires the line on an issue with a linked PR and no attestation", () => {
     const policy = flaggedPolicy();
     const error = rejection(() =>
-      approve({ policy, commentBody: "LGTM", decision: "approve", linkedPullRequests: [] }),
+      approve({
+        policy,
+        commentBody: "LGTM",
+        decision: "approve",
+        linkedPullRequests: ["https://github.com/example/repo/pull/7"],
+      }),
     );
     expect(error.status).toBe(422);
     expect(error.details).toEqual({ code: "reviewed_sha_required", stageId: policy.stages[0]!.id, stageType: "review" });
     expect(error.message).toContain("Reviewed-SHA: <sha>");
-    expect(error.message).toContain("Reviewed-Target: no-pr");
+    expect(error.message).toContain("linked or referenced pull request");
+  });
+
+  it("still requires the line when the caller did not check for linked PRs", () => {
+    const policy = flaggedPolicy();
+    const error = rejection(() => approve({ policy, commentBody: "LGTM", decision: "approve" }));
+    expect(error.status).toBe(422);
+    expect(error.details).toEqual({ code: "reviewed_sha_required", stageId: policy.stages[0]!.id, stageType: "review" });
+  });
+
+  it("accepts a valid Reviewed-SHA on an issue with a linked PR", () => {
+    const policy = flaggedPolicy();
+    const result = approve({
+      policy,
+      commentBody: `LGTM\nReviewed-SHA: ${sha}`,
+      decision: "approve",
+      linkedPullRequests: ["https://github.com/example/repo/pull/7"],
+    });
+    expect(result.decision).toMatchObject({ outcome: "approved" });
   });
 
   it("prefers a valid Reviewed-SHA over the attestation", () => {
@@ -122,6 +145,25 @@ describe("Reviewed-Target: no-pr on a requireReviewedSha review stage", () => {
       linkedPullRequests: ["https://github.com/example/repo/pull/7"],
     });
     expect(result.decision).toMatchObject({ outcome: "approved" });
+  });
+});
+
+describe("requireReviewedSha on an issue with no linked PR (APP-2025)", () => {
+  it.each([
+    { name: "approve", decision: "approve" as const },
+    { name: "status done", status: "done" },
+  ])("$name without Reviewed-SHA or Reviewed-Target completes the stage", ({ decision, status }) => {
+    const policy = flaggedPolicy();
+    const result = approve({ policy, commentBody: "RFC reads well.", decision, requestedStatus: status, linkedPullRequests: [] });
+    expect(result.decision).toMatchObject({ stageType: "review", outcome: "approved", body: "RFC reads well." });
+    expect(result.patch.executionState).toMatchObject({ status: "completed" });
+  });
+
+  it("still requires a comment", () => {
+    const policy = flaggedPolicy();
+    const error = rejection(() => approve({ policy, decision: "approve", linkedPullRequests: [] }));
+    expect(error.status).toBe(422);
+    expect(error.details).toMatchObject({ code: "structured_review_decision_required" });
   });
 });
 
