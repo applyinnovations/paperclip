@@ -1,5 +1,6 @@
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission } from "./services/heartbeat/run-admission.js";
+import { readShutdownRunDrainTimeoutMs } from "./services/heartbeat/shutdown-run-wait.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
@@ -1325,6 +1326,10 @@ async function startServerWithDatabaseTeardown(
     runIds?: readonly string[] | null,
   ) => Promise<unknown>) | null = null;
   let drainHeartbeatExecutionFinalizers: (() => Promise<void>) | null = null;
+  let waitForHeartbeatRunsToFinish: ((input: {
+    signal: "SIGINT" | "SIGTERM";
+    timeoutMs: number;
+  }) => Promise<unknown>) | null = null;
   let prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<{
     skipDrain: boolean;
     drainRunIds?: string[];
@@ -1619,6 +1624,7 @@ async function startServerWithDatabaseTeardown(
     );
     drainHeartbeatExecutionFinalizers = () =>
       heartbeat.drainActiveRunExecutions();
+    waitForHeartbeatRunsToFinish = heartbeat.waitForRunningRunsToFinishForShutdown;
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
@@ -2178,6 +2184,19 @@ async function startServerWithDatabaseTeardown(
   ) => {
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
+    // Opt-in bounded wait (PAPERCLIP_SHUTDOWN_RUN_DRAIN_TIMEOUT_SEC): close run
+    // admission and let in-flight runs finish while everything they need (HTTP,
+    // health/readiness, workers, database) still runs. Runs left at the deadline
+    // go through the unchanged graceful drain below.
+    const runDrainTimeoutMs = readShutdownRunDrainTimeoutMs(process.env);
+    if (runDrainTimeoutMs > 0 && waitForHeartbeatRunsToFinish) {
+      closeProcessRunAdmission();
+      try {
+        await waitForHeartbeatRunsToFinish({ signal, timeoutMs: runDrainTimeoutMs });
+      } catch (err) {
+        logger.error({ err, signal }, "shutdown run drain wait failed; continuing shutdown");
+      }
+    }
     setStartupRecoveryPhase("draining");
     for (const client of liveEventsWebSocketServer.clients) client.close(1012, "Server restarting");
     liveEventsWebSocketServer.close();
