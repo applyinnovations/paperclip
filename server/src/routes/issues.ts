@@ -15156,7 +15156,10 @@ export function issueRoutes(
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
-        linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, existing, commentBody, updateFields.description),
+        linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, existing, commentBody, {
+          title: updateFields.title,
+          description: updateFields.description,
+        }),
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,

@@ -134,9 +134,10 @@ function policyRequiresReviewedSha(policy: unknown): boolean {
  * when the comment has no valid `Reviewed-SHA` and either the issue's stored
  * policy has a `requireReviewedSha` stage or the comment carries
  * `Reviewed-Target: no-pr`; otherwise undefined (the transition never needs it
- * then, and an unchecked list fails closed). `patchedDescription` is a
- * description set in the same request: both it and the stored one count, so
- * one request cannot drop a PR link to get the waiver.
+ * then, and an unchecked list fails closed). `patched` carries a title and
+ * description set in the same request: both the stored and the patched text
+ * count, so one request can neither drop a PR link nor add one to get the
+ * waiver.
  */
 export async function linkedPullRequestsForReviewedShaWaiver(
   db: Pick<Db, "select">,
@@ -148,7 +149,7 @@ export async function linkedPullRequestsForReviewedShaWaiver(
     executionPolicy?: unknown;
   },
   commentBody: string | null | undefined,
-  patchedDescription?: unknown,
+  patched?: { title?: unknown; description?: unknown },
 ): Promise<string[] | undefined> {
   if (parseReviewedSha(commentBody) !== null) return undefined;
   if (
@@ -160,10 +161,12 @@ export async function linkedPullRequestsForReviewedShaWaiver(
   return findIssueLinkedPullRequests(db, {
     companyId: issue.companyId,
     issueId: issue.id,
-    title: issue.title,
-    description: [issue.description, patchedDescription]
-      .filter((text): text is string => typeof text === "string")
-      .join("\n"),
+    title: joinText(issue.title, patched?.title),
+    description: joinText(issue.description, patched?.description),
     pendingComment: commentBody,
   });
+}
+
+function joinText(...texts: unknown[]): string {
+  return texts.filter((text): text is string => typeof text === "string").join("\n");
 }

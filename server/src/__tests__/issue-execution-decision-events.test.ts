@@ -345,7 +345,11 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         { name: "a PR URL in the approval comment itself", linkedBy: "approval" },
         { name: "a pull_request external object mention", linkedBy: "mention" },
         { name: "an issue-scoped plugin pull request entity", linkedBy: "plugin_entity" },
-      ])("is treated as PR-backed (fail closed) with $name", async ({ linkedBy }) => {
+        { name: "a PR URL added to the title in the approval request", linkedBy: "patched_title" },
+        { name: "a PR URL added to the description in the approval request", linkedBy: "patched_description" },
+        { name: "a PR URL in the title removed in the approval request", linkedBy: "title", patch: { title: "Scheduler RFC" } },
+        { name: "a PR URL in the description removed in the approval request", linkedBy: "description", patch: { description: "Scheduler RFC" } },
+      ] as Array<{ name: string; linkedBy: string; patch?: Record<string, string> }>)("is treated as PR-backed (fail closed) with $name", async ({ linkedBy, patch }) => {
         const seeded = await seedCompany("XFC");
         const { issueId, stageId } = await seedPendingReview({
           ...seeded,
@@ -396,7 +400,13 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         const comment = linkedBy === "approval" ? `LGTM, see ${PR_URL}` : "LGTM";
         const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
           .patch(`/api/issues/${issueId}`)
-          .send({ decision: "approve", comment });
+          .send({
+            ...(linkedBy === "patched_title" ? { title: `Ship ${PR_URL}` } : {}),
+            ...(linkedBy === "patched_description" ? { description: `Implemented in ${PR_URL}` } : {}),
+            ...patch,
+            decision: "approve",
+            comment,
+          });
 
         expect(res.status, JSON.stringify(res.body)).toBe(422);
         expect(res.body.details).toMatchObject({ code: "reviewed_sha_required", stageId, stageType: "review" });
@@ -405,6 +415,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         expect(rows).toHaveLength(0);
         const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
         expect(issue!.executionState).toMatchObject({ status: "pending", currentStageId: stageId });
+        if (linkedBy === "patched_title") expect(issue!.title).not.toContain(PR_URL);
+        if (linkedBy === "patched_description") expect(issue!.description ?? "").not.toContain(PR_URL);
       });
     });
 
