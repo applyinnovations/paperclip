@@ -3,6 +3,10 @@ import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
+import {
+  sandboxEndpointWaitFailure,
+  waitForSandboxEndpoints,
+} from "@paperclipai/adapter-utils/sandbox-endpoint-readiness";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -1661,6 +1665,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
     let executionError: unknown = null;
     try {
+      // Codex connects MCP servers only at session start. Do not launch it
+      // while the in-cluster Paperclip endpoints still refuse connections (the
+      // server is starting or restarting), or the whole session runs without them.
+      const endpointWait = await waitForSandboxEndpoints({
+        runId,
+        target: runtimeExecutionTarget,
+        urls: [...managedMcpGateways.map((gateway) => gateway.endpointPath), env.PAPERCLIP_GITHUB_BROKER_URL],
+        onLog,
+      });
+      const endpointWaitFailure = sandboxEndpointWaitFailure(endpointWait);
+      if (endpointWaitFailure) {
+        await onLog("stderr", `[paperclip] ${endpointWaitFailure.errorMessage}\n`);
+        return endpointWaitFailure;
+      }
       const initial = await runAttempt(sessionId);
       if (
         sessionId &&
