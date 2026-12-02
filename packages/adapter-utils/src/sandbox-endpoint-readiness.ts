@@ -79,21 +79,37 @@ export function buildSandboxEndpointWaitScript(input: {
   // The probe must test a direct TCP connect. Proxy settings inherited from
   // the sandbox would let a proxy answer (e.g. HTTP 502) for a destination that
   // refuses connections, so clear them and tell curl not to use one.
-  // curl exit 6/7/28 mean resolve failure, refused, or connect timeout; any
-  // other result (including an HTTP error) proves the TCP connect succeeded.
+  // curl counts as proof only with positive evidence of a connection: it
+  // reports the peer address (%{remote_ip}) only once a socket connected. `-q`
+  // ignores any .curlrc, which could otherwise make curl fail before it
+  // connects. Exit 6/7/28 mean resolve failure, refused, or connect timeout.
+  // Any other curl failure proves nothing, so the next tool is tried, and if
+  // there is none the script fails (never reports ready) so the caller retries
+  // and then fails the run visibly.
   return [
     "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY",
+    "probe_curl() {",
+    "  ip=$(curl -q -s -o /dev/null -w '%{remote_ip}' --noproxy '*' --connect-timeout 3 --max-time 5 \"http://$1:$2/\" 2>/dev/null)",
+    "  rc=$?",
+    "  case $rc in 6|7|28) return 1 ;; esac",
+    "  [ -n \"$ip\" ] && return 0",
+    "  curl_failure=\"curl exited $rc without connecting\"",
+    "  return 2",
+    "}",
     "probe() {",
     "  if command -v curl >/dev/null 2>&1; then",
-    "    curl -s -o /dev/null --noproxy '*' --connect-timeout 3 --max-time 5 \"http://$1:$2/\"",
-    "    case $? in 6|7|28) return 1 ;; *) return 0 ;; esac",
-    "  elif command -v node >/dev/null 2>&1; then",
+    "    probe_curl \"$1\" \"$2\"",
+    "    rc=$?",
+    "    [ \"$rc\" -ne 2 ] && return $rc",
+    "  fi",
+    "  if command -v node >/dev/null 2>&1; then",
     "    node -e 'const s=require(\"net\").connect({host:process.argv[1],port:Number(process.argv[2])});s.setTimeout(3000);s.on(\"connect\",()=>{s.destroy();process.exit(0)});s.on(\"timeout\",()=>process.exit(1));s.on(\"error\",()=>process.exit(1))' \"$1\" \"$2\"",
     "  elif command -v bash >/dev/null 2>&1; then",
     "    bash -c 'exec 3<>\"/dev/tcp/$0/$1\"' \"$1\" \"$2\" 2>/dev/null",
     "  elif command -v nc >/dev/null 2>&1; then",
     "    nc -z -w 3 \"$1\" \"$2\" >/dev/null 2>&1",
     "  else",
+    "    echo \"[paperclip] No working TCP probe in the sandbox${curl_failure:+ ($curl_failure)}.\" >&2",
     `    exit ${NO_PROBE_TOOL_EXIT}`,
     "  fi",
     "}",
@@ -117,6 +133,13 @@ export function buildSandboxEndpointWaitScript(input: {
     `  sleep ${intervalSec}`,
     "done",
   ].join("\n");
+}
+
+function noProbeToolDetail(stderr: string | undefined): string {
+  const curlFailure = /\((curl exited \d+ without connecting)\)/.exec(stderr ?? "")?.[1];
+  return curlFailure
+    ? `the sandbox has no working TCP probe: ${curlFailure} and none of node, bash or nc is available`
+    : "the sandbox has none of curl, node, bash or nc";
 }
 
 type ShellResult = Awaited<ReturnType<typeof runAdapterExecutionTargetShellCommand>>;
@@ -181,7 +204,7 @@ export async function waitForSandboxEndpoints(input: {
         return {
           status: "probe_failed",
           reason: "no_probe_tool",
-          detail: "the sandbox has none of curl, node, bash or nc",
+          detail: noProbeToolDetail(result.stderr),
           attempts,
         };
       }

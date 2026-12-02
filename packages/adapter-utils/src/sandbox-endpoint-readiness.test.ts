@@ -1,6 +1,9 @@
 import { execFile } from "node:child_process";
+import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "./execution-target.js";
@@ -30,14 +33,35 @@ function shellResult(exitCode: number, stdout = "") {
   return { exitCode, signal: null, timedOut: false, stdout, stderr: "", pid: null, startedAt: new Date().toISOString() };
 }
 
-async function runScript(script: string, env?: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string }> {
+async function runScript(
+  script: string,
+  env?: NodeJS.ProcessEnv,
+  shell = "sh",
+): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const { stdout } = await execFileAsync("sh", ["-c", script], { timeout: 30_000, env: env ?? process.env });
-    return { code: 0, stdout };
+    const { stdout, stderr } = await execFileAsync(shell, ["-c", script], { timeout: 30_000, env: env ?? process.env });
+    return { code: 0, stdout, stderr };
   } catch (error) {
-    const failed = error as { code?: number; stdout?: string };
-    return { code: failed.code ?? -1, stdout: failed.stdout ?? "" };
+    const failed = error as { code?: number; stdout?: string; stderr?: string };
+    return { code: failed.code ?? -1, stdout: failed.stdout ?? "", stderr: failed.stderr ?? "" };
   }
+}
+
+async function which(tool: string): Promise<string> {
+  const { stdout } = await execFileAsync("sh", ["-c", `command -v ${tool}`]);
+  return stdout.trim();
+}
+
+/**
+ * A directory to use as the whole PATH: the shell utilities the script needs,
+ * a `curl` that always fails before connecting, and optionally real tools.
+ */
+async function sandboxBin(realTools: string[]): Promise<{ dir: string; shell: string; close: () => Promise<void> }> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "endpoint-probe-bin-"));
+  for (const tool of ["date", "sleep", ...realTools]) await symlink(await which(tool), path.join(dir, tool));
+  await writeFile(path.join(dir, "curl"), "#!/bin/sh\necho 'curl: (1) Protocol \"http\" not supported' >&2\nexit 1\n");
+  await chmod(path.join(dir, "curl"), 0o755);
+  return { dir, shell: await which("sh"), close: () => rm(dir, { recursive: true, force: true }) };
 }
 
 async function listen(port = 0): Promise<{ port: number; close: () => Promise<void> }> {
@@ -194,6 +218,18 @@ describe("waitForSandboxEndpoints", () => {
     expect(result).toMatchObject({ status: "probe_failed", reason: "no_probe_tool", attempts: 1 });
     expect(clock.sleep).not.toHaveBeenCalled();
   });
+
+  it("says when curl was present but could not open a connection", async () => {
+    const runShell = vi.fn().mockResolvedValue({
+      ...shellResult(4),
+      stderr: "[paperclip] No working TCP probe in the sandbox (curl exited 1 without connecting).\n",
+    });
+    const result = await waitForSandboxEndpoints({
+      runId: "run-1", target: sandboxTarget, urls: SERVICE_URLS, runShell, onLog: async () => {}, ...fakeClock(),
+    });
+    expect(result).toMatchObject({ status: "probe_failed", reason: "no_probe_tool" });
+    expect(result.status === "probe_failed" && result.detail).toContain("curl exited 1 without connecting");
+  });
 });
 
 describe("sandboxEndpointWaitFailure", () => {
@@ -287,6 +323,69 @@ describe("buildSandboxEndpointWaitScript", () => {
       expect(proxy.hits()).toBe(1);
     } finally {
       await proxy.close();
+    }
+  }, 30_000);
+
+  it("ignores a curl configuration that makes curl fail before connecting", async () => {
+    const port = await refusedPort();
+    const curlHome = await mkdtemp(path.join(os.tmpdir(), "endpoint-probe-curlhome-"));
+    const server = await listen();
+    try {
+      // Restricting curl to https makes it reject the probe's http URL without
+      // opening a socket. Sanity: plain curl honours that config.
+      await writeFile(path.join(curlHome, ".curlrc"), 'proto = "=https"\n');
+      const env = { ...process.env, CURL_HOME: curlHome, HOME: curlHome, XDG_CONFIG_HOME: curlHome };
+      const plain = await runScript(`curl -s -o /dev/null http://127.0.0.1:${port}/`, env);
+      expect(plain.code).toBe(1);
+
+      const refused = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port }], waitSec: 2, intervalSec: 1,
+      }), env);
+      expect(refused.code).toBe(3);
+      expect(refused.stdout).toContain(`paperclip-endpoints-unreachable: 127.0.0.1:${port}`);
+
+      const reachable = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port: server.port }], waitSec: 2, intervalSec: 1,
+      }), env);
+      expect(reachable.code).toBe(0);
+    } finally {
+      await server.close();
+      await rm(curlHome, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("falls back to another probe when curl fails without connecting", async () => {
+    const port = await refusedPort();
+    const server = await listen();
+    const bin = await sandboxBin(["node"]);
+    try {
+      const env = { PATH: bin.dir };
+      const refused = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port }], waitSec: 2, intervalSec: 1,
+      }), env, bin.shell);
+      expect(refused.code).toBe(3);
+
+      const reachable = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port: server.port }], waitSec: 2, intervalSec: 1,
+      }), env, bin.shell);
+      expect(reachable.code).toBe(0);
+    } finally {
+      await server.close();
+      await bin.close();
+    }
+  }, 30_000);
+
+  it("never reports ready when curl fails without connecting and there is no fallback", async () => {
+    const port = await refusedPort();
+    const bin = await sandboxBin([]);
+    try {
+      const { code, stderr } = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port }], waitSec: 2, intervalSec: 1,
+      }), { PATH: bin.dir }, bin.shell);
+      expect(code).toBe(4);
+      expect(stderr).toContain("curl exited 1 without connecting");
+    } finally {
+      await bin.close();
     }
   }, 30_000);
 
