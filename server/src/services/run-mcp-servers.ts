@@ -309,6 +309,17 @@ export function createRunMcpTokenCache(deps: RunMcpTokenDeps = {}) {
   };
 }
 
+let sharedTokenCache: ReturnType<typeof createRunMcpTokenCache> | null = null;
+
+/**
+ * Process-wide upstream token cache, shared by the proxy route and readiness
+ * checks so a readiness check reuses the route's token instead of minting one.
+ */
+export function sharedRunMcpTokenCache(): ReturnType<typeof createRunMcpTokenCache> {
+  sharedTokenCache ??= createRunMcpTokenCache();
+  return sharedTokenCache;
+}
+
 let cachedServers: readonly RunMcpServerConfig[] | null = null;
 
 /**

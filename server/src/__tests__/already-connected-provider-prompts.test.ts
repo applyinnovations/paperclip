@@ -1,0 +1,229 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  activityLog,
+  agentWakeupRequests,
+  agents,
+  authUsers,
+  companies,
+  companyMemberships,
+  connectionIntentDeliveries,
+  createDb,
+  heartbeatRuns,
+  issueComments,
+  issueThreadInteractions,
+  issues,
+} from "@paperclipai/db";
+import type { RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
+import { connectionIntentService } from "../services/connection-intents.js";
+import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
+import { satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { setRuntimeProviderAccessDepsForTests } from "../services/runtime-provider-access.js";
+import type { RunMcpServerConfig } from "../services/run-mcp-servers.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// APP-2074: agents asked the board to "Connect" providers the company already
+// reaches: GitHub through the operator GitHub App (no tool connection row) and
+// Grafana through an operator-run MCP server (a Composio provider question).
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("prompts for already connected providers", () => {
+  let db!: ReturnType<typeof createDb>;
+  let cleanup: (() => Promise<void>) | undefined;
+  let companyId!: string;
+  let agentId!: string;
+  let issueId!: string;
+  let claims!: RuntimeToolsTokenClaims;
+  const owner = "provider-owner";
+
+  // Runtime access is process configuration; each test sets what is "connected".
+  let githubApp: "available" | "not_applicable" | "unavailable" = "not_applicable";
+  let grafanaServer = false;
+  let grafanaToken = true;
+  const grafana = (): RunMcpServerConfig => ({
+    name: "grafana", url: "https://grafana.example.test/mcp", companyIds: new Set([companyId]),
+    agentUrlKeys: new Set(["verifier"]), tokenUrl: "https://auth.example.test/token", clientId: "paperclip",
+    clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"],
+  });
+
+  beforeAll(async () => {
+    const temp = await startEmbeddedPostgresTestDatabase("paperclip-connected-provider-prompts-");
+    cleanup = temp.cleanup;
+    db = createDb(temp.connectionString);
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() });
+  }, 60_000);
+  afterAll(async () => { await cleanup?.(); });
+
+  beforeEach(async () => {
+    await db.execute(sql`truncate table companies cascade`);
+    githubApp = "not_applicable";
+    grafanaServer = false;
+    grafanaToken = true;
+    setRuntimeProviderAccessDepsForTests({
+      runMcpServers: () => grafanaServer ? [grafana()] : [],
+      runMcpTokens: { get: async () => grafanaToken ? { token: "upstream" } : { reason: "token_endpoint_unreachable" } },
+      githubApp: {
+        resolve: async () => githubApp === "available"
+          ? { status: "available", expiresAt: new Date(Date.now() + 3_600_000).toISOString(), appId: "1", installationId: "2",
+            credential: { token: "installation", source: "github_app", secretName: null } }
+          : githubApp === "unavailable" ? { status: "unavailable", error: "App key rejected" } : { status: "not_applicable" },
+      },
+    });
+    companyId = randomUUID();
+    agentId = randomUUID();
+    issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Connected providers", issuePrefix: `P${companyId.slice(0, 4).toUpperCase()}` });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, status: "active", membershipRole: "member" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Verifier", role: "qa", status: "active", adapterType: "codex_local",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Verify release", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, responsibleUserId: owner });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", responsibleUserId: owner, contextSnapshot: { issueId } });
+    claims = { sub: agentId, company_id: companyId, run_id: runId, responsible_user_id: owner, scope: "connection_intents", iat: 1, exp: 2, instance_id: "test" };
+  });
+  afterEach(() => { setRuntimeProviderAccessDepsForTests(null); });
+
+  const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+  const suppressed = () => db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "connection.request_suppressed")));
+  const providerQuestion = (slug = "grafana") => ({
+    kind: "ask_user_questions" as const,
+    idempotencyKey: `${slug}-provider:${randomUUID()}`,
+    payload: { version: 1 as const, questions: [{ id: `connection-provider:${slug}`, prompt: `Connect ${slug} through an external service?`,
+      selectionMode: "single" as const, required: true, options: [{ id: `via:composio:${slug}`, label: "Composio" }, { id: "none", label: "None for now" }] }] },
+  });
+  const createQuestion = (input = providerQuestion()) => issueThreadInteractionService(db).create({ id: issueId, companyId }, input, { agentId, runId: claims.run_id });
+
+  describe("GitHub tool request (connection_intent without purpose)", () => {
+    it("still creates the card when GitHub really is not connected", async () => {
+      for (const state of ["not_applicable", "unavailable"] as const) {
+        githubApp = state;
+        await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+        const result = await connectionIntentService(db).request(claims, "github");
+        expect(result).toMatchObject({ state: "needs_user_action", service: "github" });
+        expect(await cards()).toHaveLength(1);
+      }
+      expect(await suppressed()).toHaveLength(0);
+    });
+
+    it("returns an already-connected result instead of a board card and logs it", async () => {
+      githubApp = "available";
+      const result = await connectionIntentService(db).request(claims, "github");
+      expect(result).toMatchObject({ state: "ready", service: "github", connectionId: null, interactionId: null });
+      expect(result.instruction).toContain("operator GitHub App");
+      expect(result.instruction).toContain("runtime, MCP or credential fault");
+      expect(await cards()).toHaveLength(0);
+      expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "github", runtimeAccess: "github_app", reason: "provider_already_connected" });
+    });
+
+    it("retires a pending card once GitHub works and wakes the agent once", async () => {
+      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await cards())[0]!.status).toBe("pending");
+
+      githubApp = "available";
+      expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 1 });
+      const [card] = await cards();
+      expect(card).toMatchObject({ id: interactionId, status: "expired" });
+      expect(card!.result).toMatchObject({ outcome: "expired", connectionId: null });
+      expect((card!.result as { instruction?: string }).instruction).toContain("operator GitHub App");
+
+      const wakeup = vi.fn(async (_agent: string, opts: { idempotencyKey: string }) => {
+        await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey });
+        return null;
+      });
+      const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+      await delivery.deliver(interactionId!);
+      await delivery.deliver(interactionId!);
+      expect(wakeup).toHaveBeenCalledTimes(1);
+      expect(wakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({ requestedByActorType: "system", requestedByActorId: "connection-reconciliation" }));
+      const [row] = await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, interactionId!));
+      expect(row?.deliveredAt).not.toBeNull();
+    });
+
+    it("does not wake the agent if the access disappeared before delivery", async () => {
+      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      githubApp = "available";
+      await satisfiedConnectionIntentService(db).sweepPending();
+      githubApp = "unavailable";
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).deliver(interactionId!);
+      expect(wakeup).not.toHaveBeenCalled();
+    });
+
+    it("expires the card when its issue closes", async () => {
+      await connectionIntentService(db).request(claims, "github");
+      await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });
+      expect((await cards())[0]).toMatchObject({ status: "expired", result: { outcome: "expired" } });
+    });
+  });
+
+  describe("Grafana provider choice (connection-provider:grafana question)", () => {
+    it("still asks for a provider when Grafana really is not reachable", async () => {
+      for (const configured of [false, true]) {
+        grafanaServer = configured;
+        grafanaToken = false; // configured but the operator credential is broken: not usable
+        const search = await connectionIntentService(db).search(claims, "Grafana");
+        expect(search.providerQuestion?.id).toBe("connection-provider:grafana");
+      }
+      expect((await createQuestion()).status).toBe("pending");
+      expect(await suppressed()).toHaveLength(0);
+    });
+
+    it("does not offer or accept a provider question when the run MCP server is available", async () => {
+      grafanaServer = true;
+      const search = await connectionIntentService(db).search(claims, "Grafana");
+      expect(search.providerQuestion).toBeUndefined();
+      expect(search.results).toEqual([]);
+      expect(search.instruction).toContain("operator-run MCP server \"grafana\"");
+
+      await expect(createQuestion()).rejects.toMatchObject({ status: 409, details: { code: "interaction_provider_already_connected" } });
+      expect(await cards()).toHaveLength(0);
+      expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "grafana", runtimeAccess: "run_mcp_server", runMcpServer: "grafana" });
+    });
+
+    it("does not suppress the server for an agent it is not configured for", async () => {
+      grafanaServer = true;
+      await db.update(agents).set({ name: "Code Reviewer" }).where(eq(agents.id, agentId));
+      expect((await connectionIntentService(db).search(claims, "Grafana")).providerQuestion?.id).toBe("connection-provider:grafana");
+      expect((await createQuestion()).status).toBe("pending");
+    });
+
+    it("withdraws a pending question once Grafana is reachable, without recording a user decline", async () => {
+      const question = await createQuestion();
+      expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 0 });
+      expect((await cards())[0]!.status).toBe("pending");
+
+      grafanaServer = true;
+      expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 1 });
+      const [withdrawn] = await cards();
+      expect(withdrawn).toMatchObject({ id: question.id, status: "cancelled", resolvedByUserId: null, resolvedByAgentId: null,
+        result: { outcome: "withdrawn" } });
+      const [logged] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.action, "issue.thread_interaction_withdrawn")));
+      expect(logged).toMatchObject({ actorType: "system", actorId: "connection-reconciliation",
+        details: expect.objectContaining({ serviceSlug: "grafana", runtimeAccess: "run_mcp_server" }) });
+
+      // If access is later lost, the system withdrawal is not a "user declined" answer.
+      grafanaServer = false;
+      const search = await connectionIntentService(db).search(claims, "Grafana");
+      expect(search.instruction).not.toContain("declined");
+      expect(search.providerQuestion?.id).toBe("connection-provider:grafana");
+    });
+
+    it("expires the provider question when the issue is done, even when retained as history", async () => {
+      const question = await createQuestion();
+      const [ordinary] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "pending",
+        createdByAgentId: agentId, payload: { version: 1, questions: [{ id: "scope", prompt: "Which scope?", selectionMode: "single",
+          required: true, options: [{ id: "a", label: "A" }] }] } }).returning();
+      // A later human comment turns both into historical questions on completion.
+      await db.insert(issueComments).values({ companyId, issueId, authorUserId: owner, body: "Thanks", createdAt: new Date(Date.now() + 1000) });
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });
+      const rows = await cards();
+      expect(rows.find(row => row.id === question.id)).toMatchObject({ status: "expired", result: { outcome: "issue_closed" } });
+      expect(rows.find(row => row.id === ordinary!.id)?.status).toBe("pending");
+    });
+  });
+});
