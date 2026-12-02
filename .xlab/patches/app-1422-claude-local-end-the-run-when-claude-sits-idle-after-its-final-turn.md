@@ -1,0 +1,6 @@
+# Sandbox `claude_local` runs end when Claude is idle after its final result
+
+- Branch: `APP-1422-claude_local-end-the-run-when-claude-sits-idle-after-its-final-turn-200-slot-min-day-held-by-background-waits` ([#183](https://github.com/applyinnovations/paperclip/pull/183))
+- Upstream status: Not yet offered; generic, upstream candidate
+
+`claude --print` stays open while a `run_in_background` task or `ScheduleWakeup` is pending, so finished sandbox runs held their slot until the pod shut down (about 200 slot-min/day on 2026-11-30). After the `result` event, a sandbox run with no output for `idleAfterResultSec` (default 300; 0 disables) gets SIGTERM, then SIGKILL after `graceSec`, sent to the CLI and to every process that carries the run's marker env. It is recorded as a success with stop reason `idle_after_result`. The escalation continues after the CLI exits and must confirm no marked process is left before the run settles and the workspace is restored; an unconfirmed cleanup fails the run with `idle_after_result_cleanup_failed`. Local runs already stop after the result through `terminalResultCleanup`. Also adds a no-waiting-in-a-run rule to `skills/paperclip/SKILL.md`, and the sandbox test runner now takes `bash` from `PATH` so the suite runs in the Nix CI shell.

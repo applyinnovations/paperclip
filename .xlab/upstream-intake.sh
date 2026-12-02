@@ -2,7 +2,10 @@
 # Plan bringing the newest upstream stable release into xlab as a merge pull
 # request. Holds no credentials and writes nothing to GitHub: it writes a plan
 # to OUT_DIR, and .tekton/upstream-intake.yaml's publish task, which holds the
-# token and runs no repository code, carries it out.
+# token and runs no repository code, carries it out. Its GitHub API reads come
+# from LOOKUP_FILE, which the pipeline's lookup task writes with the run's
+# token (.xlab/intake_lookup.py); without one it makes them itself,
+# anonymously, as when run locally.
 #
 #   1. Check fork master can fast-forward to upstream master (the publisher
 #      re-checks and pushes it).
@@ -15,13 +18,14 @@
 #      release commit all passed.
 #      Otherwise the PR is labelled for review.
 #
-#   nix develop ./.xlab --command .xlab/upstream-intake.sh OUT_DIR
+#   nix develop ./.xlab --command .xlab/upstream-intake.sh OUT_DIR [LOOKUP_FILE]
 #
 # Plan files: tag (absent when there is nothing to open), body.md, labels
 # (one per line) and automerge (true or false).
 set -euo pipefail
 
-out=${1:?usage: upstream-intake.sh OUT_DIR}
+out=${1:?usage: upstream-intake.sh OUT_DIR [LOOKUP_FILE]}
+lookup=${2:-}
 fork=${FORK:-applyinnovations/paperclip}
 upstream=${UPSTREAM:-paperclipai/paperclip}
 base=${BASE_BRANCH:-xlab}
@@ -36,12 +40,16 @@ ci_re='^(\.tekton|\.xlab)/'
 mkdir -p "${out}"
 out=$(cd "${out}" && pwd)
 rm -f "${out}/tag" "${out}/body.md" "${out}/labels" "${out}/automerge"
+[ -z "${lookup}" ] || lookup=$(cd "$(dirname "${lookup}")" && pwd)/$(basename "${lookup}")
 cd "$(git rev-parse --show-toplevel)"
 
-# Both repositories are public; the two API reads need no token.
-github_api() {
-  curl -fsS --retry 3 -H "Accept: application/vnd.github+json" "https://api.github.com/$1"
-}
+cleanup=()
+trap 'rm -f "${cleanup[@]}"' EXIT
+if [ -z "${lookup}" ]; then
+  lookup=$(mktemp)
+  cleanup+=("${lookup}")
+  FORK=${fork} UPSTREAM=${upstream} python3 -I .xlab/intake_lookup.py "${lookup}"
+fi
 
 git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "https://github.com/${upstream}.git"
 git fetch --quiet origin "+refs/heads/${base}:refs/remotes/origin/${base}" "+refs/heads/master:refs/remotes/origin/master"
@@ -52,15 +60,19 @@ if ! git merge-base --is-ancestor origin/master upstream/master; then
   exit 1
 fi
 
-tag=$(github_api "repos/${upstream}/releases/latest" | jq -r .tag_name)
+tag=$(jq -r .tag "${lookup}")
 [[ ${tag} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected release tag '${tag}'" >&2; exit 1; }
 commit=$(git rev-parse "refs/tags/${tag}^{commit}")
+if [ "${commit}" != "$(jq -r .commit "${lookup}")" ]; then
+  echo "upstream tag ${tag} is ${commit} here but $(jq -r .commit "${lookup}") in the lookup" >&2
+  exit 1
+fi
 if git merge-base --is-ancestor "${commit}" "origin/${base}"; then
   echo "${base} already contains ${tag}"
   exit 0
 fi
 branch="upstream/${tag}"
-if [ "$(github_api "repos/${fork}/pulls?head=${fork%%/*}:${branch}&state=all" | jq length)" != 0 ]; then
+if [ "$(jq .pull_requests "${lookup}")" != 0 ]; then
   echo "a pull request for ${tag} already exists"
   exit 0
 fi
@@ -73,21 +85,14 @@ ci_changes=$(git diff --name-only "${merge_base}" "${commit}" | grep -E "${ci_re
 # full test suite runs there, on its own runners. Trust that result instead of
 # re-running the suite: any upstream check on the release commit that did not
 # pass (or no passing check at all) means a person looks first.
-upstream_checks=""
-page=1
-while :; do
-  runs=$(github_api "repos/${upstream}/commits/${commit}/check-runs?filter=latest&per_page=100&page=${page}")
-  upstream_checks+=$(jq -r '.check_runs[] | "\(.conclusion // .status)\t\(.name)"' <<<"${runs}")$'\n'
-  [ "$(jq '.check_runs | length' <<<"${runs}")" -lt 100 ] && break
-  page=$((page + 1))
-done
+upstream_checks=$(jq -r '.checks[]' "${lookup}")
 upstream_unverified=$(grep -vE $'^(success|skipped|neutral)\t|^$' <<<"${upstream_checks}" | sort -u || true)
 if ! grep -qE $'^success\t' <<<"${upstream_checks}"; then
   upstream_unverified="no passing upstream check on ${commit}"
 fi
 
 scratch=$(mktemp -d)
-trap 'git worktree remove --force "${scratch}" >/dev/null 2>&1 || true' EXIT
+trap 'git worktree remove --force "${scratch}" >/dev/null 2>&1 || true; rm -f "${cleanup[@]}"' EXIT
 git worktree add --quiet --detach "${scratch}" "origin/${base}"
 conflicts=""
 merge_log="${scratch}.merge.log"
