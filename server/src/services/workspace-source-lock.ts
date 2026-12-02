@@ -5,7 +5,7 @@ import path from "node:path";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
-import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import { WorkspaceLockLeaseLost, withBoundedLockLease } from "./native-runtime/native-workspace-lock-keepalive.js";
 import { logger } from "../middleware/logger.js";
 
 type SourceTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -13,6 +13,13 @@ type SourceLockScope = {
   db: Db; companyId: string; keys: Set<string>; transaction: SourceTransaction | null; active: boolean;
   /** In-process gates this scope owns, released when the scope ends. */
   gates: string[];
+  /** Aborts when the scope's lease is lost; work under it must stop. */
+  lease: AbortSignal | null;
+  /** Set when the lease was lost. Work that outlives that is fenced: its
+   * connection is closed and lock operations under it fail with this. */
+  lost: WorkspaceLockLeaseLost | null;
+  /** The scope's action, so a lost scope can keep its gates until it stops. */
+  work: Promise<unknown> | null;
 };
 const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
 // Every live scope enclosing the current async chain, including ones that
@@ -23,10 +30,14 @@ export class IsolatedRepositorySourceBusy extends Error {}
 /** The key is owned by a scope this async chain is running inside. When that
  * scope awaits this work, waiting would never end, so the wait is short. */
 export class WorkspaceSourceReentrant extends IsolatedRepositorySourceBusy {}
+export { WorkspaceLockLeaseLost };
 
 const DEFAULT_LOCK_WAIT_MS = 10 * 60_000;
 const DEFAULT_REENTRANT_WAIT_MS = 60_000;
 const LOCK_WAIT_WARN_MS = 30_000;
+const DEFAULT_MAX_HOLD_MS = 60 * 60_000;
+const DEFAULT_LOCK_IDLE_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_FENCE_GRACE_MS = 60_000;
 
 function envMs(name: string, fallback: number): number {
   const value = Number(process.env[name]);
@@ -36,6 +47,17 @@ function envMs(name: string, fallback: number): number {
  * failing with `workspace_source_busy`. */
 export function workspaceSourceLockWaitMs() { return envMs("PAPERCLIP_WORKSPACE_SOURCE_LOCK_WAIT_MS", DEFAULT_LOCK_WAIT_MS); }
 function workspaceSourceReentrantWaitMs() { return envMs("PAPERCLIP_WORKSPACE_SOURCE_REENTRANT_WAIT_MS", DEFAULT_REENTRANT_WAIT_MS); }
+/** How long a scope may hold its source locks before it is failed, its work
+ * aborted, and its connection closed. */
+export function workspaceSourceLockMaxHoldMs() { return envMs("PAPERCLIP_WORKSPACE_SOURCE_LOCK_MAX_HOLD_MS", DEFAULT_MAX_HOLD_MS); }
+/** Session-local `idle_in_transaction_session_timeout` for the lock
+ * connection, so the database reclaims it if this process stops answering
+ * even when the server-wide setting is 0. Probes keep a live holder busy. */
+function workspaceSourceLockIdleTimeoutMs() { return envMs("PAPERCLIP_WORKSPACE_SOURCE_LOCK_IDLE_TIMEOUT_MS", DEFAULT_LOCK_IDLE_TIMEOUT_MS); }
+/** After a scope loses its lease, how long its in-process gates stay held
+ * while its aborted work winds down (its subprocesses are signalled). Work
+ * that stops sooner releases them sooner. No connection is held meanwhile. */
+function workspaceSourceLockFenceGraceMs() { return envMs("PAPERCLIP_WORKSPACE_SOURCE_LOCK_FENCE_GRACE_MS", DEFAULT_FENCE_GRACE_MS); }
 
 // Postgres advisory locks are exclusive per transaction, so two scopes in one
 // process can never hold a key together. Queue them here first: a waiter then
@@ -75,6 +97,15 @@ async function claimGate(scope: SourceLockScope, key: string, deadline: { busyAt
   }
 }
 
+/** How many acquisitions are queued in this process for a source key held by
+ * another scope. They wait without a database connection, so this is the
+ * in-process counterpart of `wait_event = 'advisory'` sessions. */
+export function workspaceSourceLockWaiters(db: Db): number {
+  let waiting = 0;
+  for (const gate of gatesFor(db).values()) waiting += gate.wake.size;
+  return waiting;
+}
+
 function releaseGates(scope: SourceLockScope) {
   const gates = gatesFor(scope.db);
   for (const key of scope.gates.splice(0)) {
@@ -96,6 +127,22 @@ function isLockTimeout(error: unknown): boolean {
 function heldScope(): SourceLockScope | undefined {
   const scope = sourceLocks.getStore();
   return scope?.active ? scope : undefined;
+}
+
+/** Work running under a scope that lost its lease must not touch sources. */
+function assertNotFenced() {
+  const fenced = sourceLocks.getStore()?.lost ?? (sourceLockAncestry.getStore() ?? []).find(owner => owner.lost)?.lost;
+  if (fenced) throw fenced;
+}
+
+/** Aborts when any source scope enclosing the current work loses its lease.
+ * Pass it to subprocesses started under a source lock so they stop when the
+ * lock is reclaimed. */
+export function currentWorkspaceSourceSignal(): AbortSignal | undefined {
+  const signals = [...new Set([sourceLocks.getStore(), ...(sourceLockAncestry.getStore() ?? [])])]
+    .filter((owner): owner is SourceLockScope => Boolean(owner?.lease && (owner.active || owner.lost)))
+    .map(owner => owner.lease!);
+  return signals.length <= 1 ? signals[0] : AbortSignal.any(signals);
 }
 
 /** Acquires source locks in a new owner scope and ignores an inherited one.
@@ -123,6 +170,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     ...(input.projectIds ?? []).map(id => `managed_project_source:${input.companyId}:${id}`),
   ])].sort();
   if (keys.length > 128) throw new Error("workspace_source_scope_limit");
+  assertNotFenced();
   const held = heldScope();
   const startedAt = Date.now();
   const deadline = { busyAt: startedAt + workspaceSourceLockWaitMs(), reentrantAt: startedAt + workspaceSourceReentrantWaitMs() };
@@ -186,22 +234,68 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     await waited(async () => { await gate(held, nonblocking); await acquire(held, transaction, nonblocking); });
     return action(transaction);
   }
-  const scope: SourceLockScope = { db, companyId: input.companyId, transaction: null, keys: new Set<string>(), active: true, gates: [] };
+  const scope: SourceLockScope = {
+    db, companyId: input.companyId, transaction: null, keys: new Set<string>(), active: true, gates: [], lease: null, lost: null, work: null,
+  };
   try {
     await waited(() => gate(scope, tryOnly));
     return await withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
       scope.transaction = transaction;
       await waited(() => acquire(scope, transaction, tryOnly));
-      const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+      // Bound this session whatever the server defaults are: a statement
+      // cannot outlast the hold, and the server ends the session if this
+      // process stops probing it.
+      const maxHoldMs = workspaceSourceLockMaxHoldMs();
+      const [server] = await transaction.execute<{ idle_timeout_ms: string }>(
+        sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+      const serverIdleMs = Number(server?.idle_timeout_ms);
+      const idleTimeoutMs = Number.isFinite(serverIdleMs) && serverIdleMs > 0
+        ? Math.min(serverIdleMs, workspaceSourceLockIdleTimeoutMs()) : workspaceSourceLockIdleTimeoutMs();
+      await transaction.execute(sql`select set_config('idle_in_transaction_session_timeout', ${`${idleTimeoutMs}ms`}, true),
+        set_config('statement_timeout', ${`${maxHoldMs}ms`}, true)`);
       const ancestry = [...(sourceLockAncestry.getStore() ?? []).filter(owner => owner.active), scope];
-      return await withWorkspaceLockKeepalive(transaction, Number(rows[0]?.idle_timeout_ms),
-        () => sourceLockAncestry.run(ancestry, () => sourceLocks.run(scope, () => action(transaction))),
-        { label: "workspace_source", details: { keys: [...scope.keys] } });
+      return await withBoundedLockLease(transaction, idleTimeoutMs, signal => {
+        scope.lease = signal;
+        return scope.work = sourceLockAncestry.run(ancestry, () => sourceLocks.run(scope, () => action(transaction)));
+      }, {
+        label: "workspace_source", details: { keys: [...scope.keys] }, maxHoldMs,
+        onLost: async error => {
+          // Fence first: nothing under this scope may join or assert it now.
+          scope.lost = error;
+          scope.active = false;
+          // Closing the socket makes Postgres roll back and drop the advisory
+          // locks; queries the abandoned work still sends then fail.
+          await connection.$client.end({ timeout: 0 });
+        },
+      });
     }), { applicationName: "paperclip-workspace-source-lock" });
+  } catch (error) {
+    // Rolling back over the closed connection fails too; report the loss.
+    if (scope.lost) throw scope.lost;
+    throw error;
   } finally {
     scope.active = false;
-    releaseGates(scope);
+    if (scope.lost && scope.work) releaseGatesWhenStopped(scope, scope.work);
+    else releaseGates(scope);
   }
+}
+
+/** A lost scope's work was aborted but may still be running: it cannot reach
+ * the database or the lock API any more, but it could still touch files. Keep
+ * other in-process scopes out until it stops, for a bounded grace. Waiters
+ * hold no connection meanwhile and still fail at their own deadline. */
+function releaseGatesWhenStopped(scope: SourceLockScope, work: Promise<unknown>) {
+  const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<"grace">(resolve => { timer = setTimeout(() => resolve("grace"), workspaceSourceLockFenceGraceMs()); timer.unref?.(); });
+  void Promise.race([work.then(() => "stopped" as const, () => "stopped" as const), grace]).then(outcome => {
+    clearTimeout(timer);
+    if (outcome === "grace") {
+      logger.error({ keys: [...scope.keys], waitedMs: Date.now() - startedAt },
+        "workspace source lock holder ignored its lost lease; releasing its in-process gates anyway");
+    }
+    releaseGates(scope);
+  });
 }
 
 export async function managedProjectSourceIdentity(companyId: string, cwd: string): Promise<string | null> {
@@ -226,6 +320,7 @@ export async function isolatedTaskSourceIdentity(companyId: string, cwd: string)
 export async function retainManagedProjectSource(db: Db, companyId: string, cwd: string): Promise<void> {
   const projectId = await managedProjectSourceIdentity(companyId, cwd);
   if (!projectId) return;
+  assertNotFenced();
   if (heldScope()?.db !== db) throw new Error("workspace_source_admission_scope_required");
   await withWorkspaceSourceLocks(db, { companyId, projectIds: [projectId] }, async () => undefined, true);
 }
@@ -247,6 +342,7 @@ export async function workspaceSourceIdentities(companyId: string, cwd: string) 
 }
 
 export async function retainCurrentWorkspaceSource(cwd: string): Promise<void> {
+  assertNotFenced();
   const scope = heldScope();
   if (!scope) return;
   const identities = await workspaceSourceIdentities(scope.companyId, cwd);
@@ -254,6 +350,7 @@ export async function retainCurrentWorkspaceSource(cwd: string): Promise<void> {
 }
 
 export async function assertCurrentWorkspaceSourceHeld(cwd: string): Promise<void> {
+  assertNotFenced();
   const scope = heldScope();
   if (!scope) throw new Error("workspace_source_admission_scope_required");
   const identities = await workspaceSourceIdentities(scope.companyId, cwd);

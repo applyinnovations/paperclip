@@ -8,7 +8,7 @@ import { getStorageService } from "../storage/index.js";
 import type { StorageService } from "../storage/types.js";
 import { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
-import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { assertCurrentWorkspaceSourceHeld, currentWorkspaceSourceSignal, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
@@ -905,11 +905,12 @@ async function executeProcess(input: {
   }>((resolve, reject) => {
     // A deadline-bound command runs in its own process group, so its hooks and
     // helpers stop with it instead of holding the output pipes open.
+    const detached = input.timeoutMs !== undefined && process.platform !== "win32";
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
       env: input.env ?? process.env,
-      detached: input.timeoutMs !== undefined && process.platform !== "win32",
+      detached,
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
     const stderr = createProcessOutputCapture(input.maxStderrBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -921,9 +922,12 @@ async function executeProcess(input: {
     });
     let timedOut = false;
     let killTimer: ReturnType<typeof setTimeout> | null = null;
+    // A source lock that loses its lease stops the subprocesses it started.
+    const lease = currentWorkspaceSourceSignal();
+    let leaseLost = false;
     const signal = (name: NodeJS.Signals) => {
       try {
-        if (child.pid && process.platform !== "win32") process.kill(-child.pid, name);
+        if (child.pid && detached) process.kill(-child.pid, name);
         else child.kill(name);
       } catch { /* already exited */ }
     };
@@ -933,9 +937,20 @@ async function executeProcess(input: {
       settled = true;
       if (deadline) clearTimeout(deadline);
       if (killTimer) clearTimeout(killTimer);
-      if (timedOut) stderr.append(`\n${input.command} timed out after ${input.timeoutMs} ms`);
+      lease?.removeEventListener("abort", stopForLease);
+      if (leaseLost) stderr.append(`\n${input.command} stopped: its workspace source lock was lost`);
+      else if (timedOut) stderr.append(`\n${input.command} timed out after ${input.timeoutMs} ms`);
       resolve({ stdout, stderr, code: timedOut ? null : code });
     };
+    function stopForLease() {
+      if (settled || timedOut) return;
+      leaseLost = timedOut = true;
+      signal("SIGTERM");
+      killTimer = setTimeout(() => signal("SIGKILL"), 5_000);
+      killTimer.unref?.();
+    }
+    if (lease?.aborted) stopForLease();
+    else lease?.addEventListener("abort", stopForLease, { once: true });
     const deadline = input.timeoutMs === undefined ? null : setTimeout(() => {
       timedOut = true;
       signal("SIGTERM");

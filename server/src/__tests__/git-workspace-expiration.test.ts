@@ -20,7 +20,7 @@ import { materializeIsolatedRemoteWorkspaceSource } from "../services/isolated-r
 import { realizeExecutionWorkspace, ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { withExecutionWorkspaceLifecycleLock } from "../services/execution-workspace-lifecycle-lock.js";
-import { IsolatedRepositorySourceBusy, withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "../services/workspace-source-lock.js";
 import { prepareProjectRepositoryWorkspaces, mergeExecutionWorkspaceMetadataForPersistence } from "../services/heartbeat/workspaces.js";
 import { describeGitExpirationFailure, expireReconstructableGitWorkspace } from "../services/git-workspace-expiration.js";
 import { nestedWorktreeBranchPrefix, restoreNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "../services/nested-repository-worktrees.js";
@@ -224,7 +224,8 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     try {
       await vi.waitFor(async () => {
         const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(rows[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(await exists(f.cwd)).toBe(false);
     } finally { release(); await sourceOwner; restored = await restore; }
@@ -275,7 +276,8 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     try {
       await vi.waitFor(async () => {
         const waiting = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(waiting[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(waiting[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       }, { timeout: 5000 });
       const key = `execution_workspace_lifecycle:${f.workspaceId}`;
       const granted = await db.execute(sql`select count(*)::int n from pg_locks where locktype='advisory' and granted

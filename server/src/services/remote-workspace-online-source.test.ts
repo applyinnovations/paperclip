@@ -18,7 +18,7 @@ import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-wor
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { materializeManagedProjectWorkspace } from "./managed-repository-checkout.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
-import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "./workspace-source-lock.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { recordNativeFinalizationFailure } from "./native-runtime/native-run-finalizer.js";
 import { nativeProviderRecoveryEvidence, nativeSessionFailureDisposition } from "./native-runtime/native-session-executor.js";
@@ -224,7 +224,8 @@ describe.skipIf(!support.supported)("online ordinary physical source fence", () 
     try {
       await vi.waitFor(async () => {
         const waiting = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(waiting[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(waiting[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(mutated).toBe(false);
       const key = `execution_workspace_lifecycle:${f.workspaceId}`;
@@ -303,7 +304,8 @@ describe.skipIf(!support.supported)("online ordinary physical source fence", () 
       expect((await fs.stat(unrelated)).isDirectory()).toBe(true);
       await vi.waitFor(async () => {
         const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(rows[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(lifecycleEntered).toBe(false);
       expect(preparationEntered).toBe(false);
@@ -334,7 +336,8 @@ describe.skipIf(!support.supported)("online ordinary physical source fence", () 
     try {
       await vi.waitFor(async () => {
         const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(rows[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(moved).toBe(false);
     } finally { release(); await owner; await movement; }
@@ -380,7 +383,8 @@ describe.skipIf(!support.supported)("online ordinary physical source fence", () 
     try {
       await vi.waitFor(async () => {
         const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(rows[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(await fs.lstat(marker).catch(() => null)).toBeNull();
     } finally {
