@@ -131,7 +131,7 @@ fi
 # Pull requests run the test files they add or change. Import-graph selection
 # (vitest --changed) still picks most of the suite for any server change, and
 # the full suite takes hours on one pod, so it runs nightly from
-# .tekton/full-tests.yaml, spread over lanes, and before a deploy.
+# .xlab/tekton/test-full.yaml, spread over lanes, and before a deploy.
 if [ "$scope" = changed ]; then
   : "${CI_BASE_REF:?set CI_BASE_REF to the target branch ref}"
   diff_base=$CI_BASE_REF
