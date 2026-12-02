@@ -1,6 +1,6 @@
 # Plugin worker memory limits: per-worker V8 heap cap, memory samples, RSS ceiling and classified exits
 
-- Branch: `APP-2077-per-worker-v8-heap-cap-for-plugin-workers-in-plugin-worker-manager`
+- Branch: `APP-2077-per-worker-v8-heap-cap-for-plugin-workers-in-plugin-worker-manager` ([#228](https://github.com/applyinnovations/paperclip/pull/228))
 - Upstream status: Not yet offered; generic, to be offered upstream after merge
 - Disposition: upstream-pr
 
