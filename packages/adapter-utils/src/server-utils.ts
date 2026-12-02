@@ -66,43 +66,13 @@ export interface RunProcessResult {
   // duplex control channel died before a clean completion.
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
-  // Set when a sandbox run was ended because the agent wrote no output for
-  // `idleAfterResultMs` after its terminal result. When the stop's process
-  // cleanup is confirmed the result is reported as a clean exit (exitCode 0);
-  // `rawExitCode` keeps the code the stopped process actually returned. When it
-  // is not confirmed, the exit code stays non-zero and `errorCode` is
-  // `idle_after_result_cleanup_failed`.
-  idleAfterResult?: IdleAfterResultStopEvidence | null;
+  idleAfterResult?: import("./sandbox-idle-after-result.js").IdleAfterResultStopEvidence | null; // sandbox-idle-after-result.ts
 }
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
   graceMs?: number;
-  /**
-   * Sandbox targets only. After the terminal result, stop the process when it
-   * writes no stdout/stderr for this many ms (SIGTERM, then SIGKILL after
-   * `graceSec`). Any output re-arms the timer, so a background task that wakes
-   * the agent inside the window keeps the run going. 0 or absent disables it.
-   */
-  idleAfterResultMs?: number;
-}
-
-export const IDLE_AFTER_RESULT_STOP_REASON = "idle_after_result";
-
-export interface IdleAfterResultStopEvidence {
-  kind: "idle_after_result";
-  stopped: true;
-  stopReason: typeof IDLE_AFTER_RESULT_STOP_REASON;
-  idleMs: number;
-  signal: "SIGTERM" | "SIGKILL";
-  forceKilled: boolean;
-  rawExitCode: number | null;
-  // True only when every signal exec completed and a count found no process
-  // carrying the run marker. False means a signal exec failed, marked
-  // processes survived SIGKILL, or the survivors could not be counted.
-  cleanupConfirmed: boolean;
-  // Marked processes still alive after the final check; null when unknown.
-  survivingProcesses: number | null;
+  idleAfterResultMs?: number; // sandbox only; 0 or absent disables it (sandbox-idle-after-result.ts)
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =

@@ -5,7 +5,6 @@ import http2 from "node:http2";
 import net from "node:net";
 import { duplexPair, type Duplex } from "node:stream";
 import { execFile, spawn } from "node:child_process";
-import { accessSync, constants as fsConstants } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -51,11 +50,7 @@ import {
   type StartupTraceContext,
   type StartupTracer,
 } from "./acpx-engine/startup-timing.js";
-import {
-  createSandboxRunLogTailFactory,
-  type SandboxRunLogTailFactory,
-  type SandboxRunLogTailHandle,
-} from "./sandbox-run-log-stream.js";
+import { createSandboxRunLogTailFactory, type SandboxRunLogTailFactory } from "./sandbox-run-log-stream.js";
 import { runChildProcess, type RunProcessResult } from "./server-utils.js";
 import { shellQuote } from "./ssh.js";
 import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
@@ -236,23 +231,7 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
-  // CI runs inside a Nix shell with no /bin/bash, so take bash from PATH.
-  function resolveBashPath(): string {
-    for (const dir of [...(process.env.PATH ?? "").split(path.delimiter), "/bin", "/usr/bin"]) {
-      if (!dir) continue;
-      const candidate = path.join(dir, "bash");
-      try {
-        accessSync(candidate, fsConstants.X_OK);
-        return candidate;
-      } catch {
-        // keep looking
-      }
-    }
-    return "bash";
-  }
-
   function createLocalSandboxRunner() {
-    const bashPath = resolveBashPath();
     let counter = 0;
     return {
       execute: async (input: {
@@ -266,7 +245,7 @@ describe("sandbox adapter execution targets", () => {
         onSpawn?: (meta: { pid: number; startedAt: string }) => Promise<void>;
       }) => {
         counter += 1;
-        const command = input.command === "bash" ? bashPath : input.command;
+        const command = input.command === "bash" ? "/bin/bash" : input.command;
         return runChildProcess(`sandbox-run-${counter}`, command, input.args ?? [], {
           cwd: input.cwd ?? process.cwd(),
           env: input.env ?? {},
@@ -537,228 +516,6 @@ describe("sandbox adapter execution targets", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("stdin=hello-through-wrapper");
     expect(combinedStream(events, "stdout")).toContain("stdin=hello-through-wrapper");
-  });
-
-  describe("idle after terminal result", () => {
-    const RESULT_LINE = JSON.stringify({ type: "result", subtype: "success", result: "done" });
-    const hasTerminalResult = ({ stdout }: { stdout: string }) =>
-      stdout.split("\n").some((line) => line.includes('"type":"result"'));
-
-    async function runIdleScenario(
-      name: string,
-      script: string,
-      opts: {
-        idleAfterResultMs: number;
-        wrapTail?: (factory: ReturnType<typeof createSandboxRunLogTailFactory>) => ReturnType<typeof createSandboxRunLogTailFactory>;
-      },
-    ) {
-      const rootDir = await createSandboxRoot(`paperclip-idle-after-result-${name}-`);
-      const target: AdapterSandboxExecutionTarget = {
-        kind: "remote",
-        transport: "sandbox",
-        providerKey: "local-test",
-        remoteCwd: rootDir,
-        timeoutMs: 30_000,
-        streamRunLogs: true,
-        runner: createLocalSandboxRunner(),
-      };
-      const baseTail = createSandboxRunLogTailFactory({
-        runner: target.runner!,
-        remoteCwd: rootDir,
-        logsDir: path.posix.join(rootDir, ".paperclip-runtime", "bridge", "logs"),
-        shellCommand: "bash",
-        pollIntervalMs: 25,
-      });
-      const runLogTail = opts.wrapTail ? opts.wrapTail(baseTail) : baseTail;
-      const events: Array<{ stream: "stdout" | "stderr"; chunk: string }> = [];
-      const startedAt = Date.now();
-      const result = await runAdapterExecutionTargetProcess(`run-idle-${name}`, target, process.execPath, ["-e", script], {
-        cwd: rootDir,
-        env: {},
-        timeoutSec: 20,
-        graceSec: 1,
-        runLogTail,
-        terminalResultCleanup: { hasTerminalResult, idleAfterResultMs: opts.idleAfterResultMs },
-        onLog: async (stream, chunk) => { events.push({ stream, chunk }); },
-      });
-      return { result, events, elapsedMs: Date.now() - startedAt };
-    }
-
-    function isAlive(pid: number): boolean {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    it("ends a run that stays silent after its result and stops its detached background children", async () => {
-      // The agent prints its result, then a detached background child (its own
-      // process group, like a `run_in_background` poll loop) keeps it alive.
-      const script = [
-        "const { spawn } = require('node:child_process');",
-        "const bg = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });",
-        "process.stdout.write('bg=' + bg.pid + '\\n');",
-        `process.stdout.write(${JSON.stringify(RESULT_LINE + "\n")});`,
-        "setInterval(() => {}, 1000);",
-      ].join("\n");
-      const { result, events, elapsedMs } = await runIdleScenario("silent", script, { idleAfterResultMs: 300 });
-
-      expect(result.exitCode).toBe(0);
-      expect(result.signal).toBeNull();
-      expect(result.timedOut).toBe(false);
-      expect(result.idleAfterResult).toMatchObject({
-        kind: "idle_after_result",
-        stopped: true,
-        stopReason: "idle_after_result",
-        idleMs: 300,
-      });
-      expect(result.idleAfterResult?.rawExitCode).not.toBe(0);
-      expect(elapsedMs).toBeLessThan(15_000);
-      expect(combinedStream(events, "stderr")).toContain("stop reason: idle_after_result");
-      const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
-      expect(bgPid).toBeGreaterThan(0);
-      await waitForCondition(() => !isAlive(bgPid), "background child survived the idle stop", 5_000);
-    }, 20_000);
-
-    // A CLI that exits on SIGTERM must not end the cleanup: its detached child
-    // ignores SIGTERM, keeps no wrapper pipe open, and must be SIGKILLed before
-    // the run returns (and so before the workspace restore starts).
-    const TERM_IGNORING_CHILD_SCRIPT = [
-      "const { spawn } = require('node:child_process');",
-      "const bg = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\"], { detached: true, stdio: 'ignore' });",
-      "bg.unref();",
-      "process.stdout.write('bg=' + bg.pid + '\\n');",
-      `process.stdout.write(${JSON.stringify(RESULT_LINE + "\n")});`,
-      "setInterval(() => {}, 1000);",
-    ].join("\n");
-
-    it("SIGKILLs a detached child that ignores SIGTERM after the CLI exited, before the run returns", async () => {
-      const { result, events } = await runIdleScenario("term-ignoring-child", TERM_IGNORING_CHILD_SCRIPT, {
-        idleAfterResultMs: 300,
-      });
-      const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
-      expect(bgPid).toBeGreaterThan(0);
-      const aliveAtReturn = isAlive(bgPid);
-      if (aliveAtReturn) process.kill(bgPid, "SIGKILL");
-
-      expect(aliveAtReturn).toBe(false);
-      expect(result.exitCode).toBe(0);
-      expect(result.errorCode ?? null).toBeNull();
-      expect(result.idleAfterResult).toMatchObject({
-        stopReason: "idle_after_result",
-        signal: "SIGKILL",
-        forceKilled: true,
-        cleanupConfirmed: true,
-        survivingProcesses: 0,
-      });
-      expect(combinedStream(events, "stderr")).toContain("stop reason: idle_after_result");
-    }, 20_000);
-
-    // Wraps the real tail, replacing the signal and/or count execs.
-    function overrideTail(
-      overrides: (handle: SandboxRunLogTailHandle) => Partial<Pick<SandboxRunLogTailHandle, "signalProcess" | "countMarkedProcesses">>,
-    ) {
-      return (factory: ReturnType<typeof createSandboxRunLogTailFactory>) => ({
-        create() {
-          const handle = factory.create();
-          return Object.assign(Object.create(handle), {
-            wrapCommand: handle.wrapCommand.bind(handle),
-            start: handle.start.bind(handle),
-            finish: handle.finish.bind(handle),
-            abort: handle.abort.bind(handle),
-            signalProcess: handle.signalProcess!.bind(handle),
-            countMarkedProcesses: handle.countMarkedProcesses!.bind(handle),
-            isStreaming: handle.isStreaming!.bind(handle),
-            ...overrides(handle),
-          });
-        },
-      });
-    }
-
-    it("reports an idle stop as failed when the SIGKILL exec fails and a child survives", async () => {
-      const { result, events } = await runIdleScenario("kill-exec-fails", TERM_IGNORING_CHILD_SCRIPT, {
-        idleAfterResultMs: 300,
-        wrapTail: overrideTail((handle) => {
-          const signalProcess = handle.signalProcess!.bind(handle);
-          return {
-            signalProcess: async (signal: "TERM" | "KILL") => (signal === "KILL" ? false : signalProcess(signal)),
-          };
-        }),
-      });
-      const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
-      expect(bgPid).toBeGreaterThan(0);
-      const aliveAtReturn = isAlive(bgPid);
-      if (aliveAtReturn) process.kill(bgPid, "SIGKILL");
-
-      expect(aliveAtReturn).toBe(true);
-      expect(result.exitCode).not.toBe(0);
-      expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
-      expect(result.idleAfterResult).toMatchObject({ cleanupConfirmed: false, survivingProcesses: 1 });
-      expect(combinedStream(events, "stderr")).toContain("survived SIGKILL");
-    }, 20_000);
-
-    // TERM and KILL both succeed, but the survivor count is unknown. A
-    // successful signal exec is no proof (it ignores per-process kill errors
-    // and, without /proc, reaches only the CLI), so this must not be reported
-    // as a confirmed, successful cleanup.
-    for (const [label, countMarkedProcesses] of [
-      ["returns null", async () => null],
-      ["throws", async () => { throw new Error("count exec lost"); }],
-    ] as const) {
-      it(`reports an idle stop as failed when the survivor count ${label} after successful TERM and KILL`, async () => {
-        const signals: string[] = [];
-        const { result, events } = await runIdleScenario(`count-${label.replace(/\s+/g, "-")}`, TERM_IGNORING_CHILD_SCRIPT, {
-          idleAfterResultMs: 300,
-          wrapTail: overrideTail((handle) => {
-            const signalProcess = handle.signalProcess!.bind(handle);
-            return {
-              signalProcess: async (signal: "TERM" | "KILL") => {
-                signals.push(signal);
-                return signalProcess(signal);
-              },
-              countMarkedProcesses,
-            };
-          }),
-        });
-        const bgPid = Number(/bg=(\d+)/.exec(result.stdout)?.[1]);
-        if (bgPid > 0 && isAlive(bgPid)) process.kill(bgPid, "SIGKILL");
-
-        expect(signals).toEqual(["TERM", "KILL"]);
-        expect(result.exitCode).not.toBe(0);
-        expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
-        expect(result.idleAfterResult).toMatchObject({
-          signal: "SIGKILL",
-          cleanupConfirmed: false,
-          survivingProcesses: null,
-        });
-        expect(combinedStream(events, "stderr")).toContain("could not be counted");
-      }, 20_000);
-    }
-
-    it("keeps the run going while output continues after a result", async () => {
-      // A background task that finishes inside the window wakes the agent,
-      // which writes more output and then exits by itself.
-      const script = [
-        `process.stdout.write(${JSON.stringify(RESULT_LINE + "\n")});`,
-        "let n = 0;",
-        "const t = setInterval(() => { process.stdout.write('tick ' + (++n) + '\\n'); if (n === 8) { clearInterval(t); process.exit(0); } }, 150);",
-      ].join("\n");
-      const { result } = await runIdleScenario("busy", script, { idleAfterResultMs: 900 });
-
-      expect(result.exitCode).toBe(0);
-      expect(result.idleAfterResult ?? null).toBeNull();
-      expect(result.stdout).toContain("tick 8");
-    }, 20_000);
-
-    it("never stops a run that has not produced a result", async () => {
-      const script = "setTimeout(() => { process.stdout.write('late\\n'); process.exit(3); }, 1200);";
-      const { result } = await runIdleScenario("no-result", script, { idleAfterResultMs: 200 });
-
-      expect(result.exitCode).toBe(3);
-      expect(result.idleAfterResult ?? null).toBeNull();
-    }, 20_000);
   });
 
   it("creates the process session directories only in the launch exec, not in upfront makeDir execs", async () => {

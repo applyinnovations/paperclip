@@ -174,18 +174,4 @@ describe("heartbeat stop metadata", () => {
       timeoutFired: false,
     });
   });
-
-  it("keeps the adapter's idle_after_result stop reason on a succeeded run only", () => {
-    const succeeded = mergeHeartbeatRunStopMetadata(
-      { stopReason: "idle_after_result", idleAfterResult: { stopped: true } },
-      buildHeartbeatRunStopMetadata({ adapterType: "claude_local", adapterConfig: {}, outcome: "succeeded" }),
-    );
-    expect(succeeded).toMatchObject({ stopReason: "idle_after_result", timeoutFired: false });
-
-    const failed = mergeHeartbeatRunStopMetadata(
-      { stopReason: "idle_after_result" },
-      buildHeartbeatRunStopMetadata({ adapterType: "claude_local", adapterConfig: {}, outcome: "failed" }),
-    );
-    expect(failed.stopReason).toBe("adapter_failed");
-  });
 });

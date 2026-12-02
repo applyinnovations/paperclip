@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { runAdapterExecutionTargetProcess } = vi.hoisted(() => ({
   runAdapterExecutionTargetProcess: vi.fn(),
@@ -100,7 +100,21 @@ describe("claude_local idle after result (APP-1422)", () => {
     vi.clearAllMocks();
   });
 
-  it("asks the execution target to end the run after 5 min of silence following the result", async () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("leaves the idle stop off by default", async () => {
+    vi.stubEnv("PAPERCLIP_IDLE_AFTER_RESULT_SEC", "");
+    mockExecutionResult(idleStoppedProcResult());
+
+    await execute(buildContext() as never);
+
+    expect(lastClaudeInvocationOptions().terminalResultCleanup?.idleAfterResultMs).toBe(0);
+  });
+
+  it("takes the window from PAPERCLIP_IDLE_AFTER_RESULT_SEC", async () => {
+    vi.stubEnv("PAPERCLIP_IDLE_AFTER_RESULT_SEC", "300");
     mockExecutionResult(idleStoppedProcResult());
 
     await execute(buildContext() as never);
@@ -108,12 +122,15 @@ describe("claude_local idle after result (APP-1422)", () => {
     expect(lastClaudeInvocationOptions().terminalResultCleanup?.idleAfterResultMs).toBe(300_000);
   });
 
-  it("honours idleAfterResultSec, including 0 to disable", async () => {
+  it("lets idleAfterResultSec override the server default, including 0 to disable", async () => {
+    vi.stubEnv("PAPERCLIP_IDLE_AFTER_RESULT_SEC", "300");
     mockExecutionResult(idleStoppedProcResult());
 
     await execute(buildContext({ idleAfterResultSec: 0 }) as never);
-
     expect(lastClaudeInvocationOptions().terminalResultCleanup?.idleAfterResultMs).toBe(0);
+
+    await execute(buildContext({ idleAfterResultSec: 60 }) as never);
+    expect(lastClaudeInvocationOptions().terminalResultCleanup?.idleAfterResultMs).toBe(60_000);
   });
 
   it("reports an idle-stopped run as a success with stop reason idle_after_result", async () => {
