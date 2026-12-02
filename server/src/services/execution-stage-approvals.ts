@@ -246,8 +246,10 @@ export function extractPullRequestRefsFromText(
     let repository: string | null = null;
     if (owner) {
       repository = `${owner}/${name}`;
-    } else if (known.get(name)) {
-      repository = known.get(name)!;
+    } else if (known.has(name)) {
+      // Known name: use it, or skip if it is ambiguous (""). Never fall back
+      // to the default owner for a name we know belongs to several owners.
+      repository = known.get(name) || null;
     } else if (owners.length === 1) {
       repository = `${owners[0]}/${name}`;
     }

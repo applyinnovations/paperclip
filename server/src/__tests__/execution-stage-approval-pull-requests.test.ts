@@ -55,6 +55,13 @@ describe("approval pull request extraction", () => {
         defaultOwners: [],
       }),
     ).toEqual([]);
+    // A known-ambiguous name must not fall back to the single default owner.
+    expect(
+      extractPullRequestRefsFromText("Change (infrastructure#291)", {
+        knownRepositories: ["applyinnovations/infrastructure", "other/infrastructure"],
+        defaultOwners: ["applyinnovations"],
+      }),
+    ).toEqual([]);
   });
 
   it("does not treat URL fragments as shorthand refs", () => {
