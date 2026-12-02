@@ -104,6 +104,7 @@ import {
   validatePluginSecretRefsForCompany as validateConfigSecretRefsForCompany,
 } from "../services/plugin-config-apply.js";
 import type { PluginConfigFileManagedCheck } from "../services/plugin-config-file.js";
+import { recordPluginWebhookFailure } from "../services/plugin-webhook-failures.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -2865,6 +2866,7 @@ export function pluginRoutes(
           finishedAt,
         })
         .where(eq(pluginWebhookDeliveries.id, delivery.id));
+      recordPluginWebhookFailure({ pluginKey: plugin.pluginKey, endpointKey, deliveryId: delivery.id, headers: req.headers, durationMs, err });
 
       res.status(502).json({
         deliveryId: delivery.id,
