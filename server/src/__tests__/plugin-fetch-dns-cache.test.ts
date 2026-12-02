@@ -17,11 +17,14 @@ vi.mock("node:https", async (importOriginal) => ({
   request: mockHttpsRequest,
 }));
 
+import { buildHostServices } from "../services/plugin-host-services.js";
 import {
-  buildHostServices,
   clearPluginFetchDnsCache,
-  resolvePluginFetchHost,
-} from "../services/plugin-host-services.js";
+  resolvePluginFetchHost as resolveWithTimeout,
+} from "../services/plugin-fetch-dns-cache.js";
+
+// http.fetch passes its 5 s DNS_LOOKUP_TIMEOUT_MS.
+const resolvePluginFetchHost = (hostname: string) => resolveWithTimeout(hostname, 5_000);
 
 const GITHUB = [{ address: "140.82.112.6", family: 4 }];
 const GITHUB_NEW = [{ address: "140.82.112.5", family: 4 }];
