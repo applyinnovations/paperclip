@@ -1,0 +1,153 @@
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { logger } from "../middleware/logger.js";
+import { currentControllerBootId, currentProcessStartedAtMs } from "./controller-process-identity.js";
+import { currentLocalOwnerStamp, proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
+
+/**
+ * Durable fence for workspace source locks.
+ *
+ * The advisory lock can be released while its holder's work still runs: the
+ * holder's lease expires, or Postgres ends its session (for example its idle
+ * timeout fires while the process is stalled). Aborting that work only stops
+ * cooperative steps; plain filesystem calls already in flight cannot be
+ * cancelled. So the holder also writes a hold record next to the sources,
+ * outside the lock transaction, and removes it only after its work has
+ * stopped. The next owner takes the advisory lock and then reads the record:
+ * while the previous holder may still be running, the source stays
+ * quarantined and the acquisition fails instead of sharing the source.
+ *
+ * "Stopped" is proven, never assumed from elapsed time: in this process the
+ * holder's work has settled; in another process the owner-proof rules apply
+ * (`proveOwnerGone`), so a live or unprovable owner keeps the quarantine.
+ */
+export type WorkspaceSourceHoldRecord = {
+  version: 1;
+  key: string;
+  holderId: string;
+  owner: LocalOwnerStamp;
+  acquiredAt: string;
+  lostAt?: string | null;
+  lostReason?: string | null;
+};
+
+export type WorkspaceSourceHoldClaim =
+  | { claimed: true; tookOverFrom?: WorkspaceSourceHoldRecord; proof?: OwnerProof }
+  | { claimed: false; previous: WorkspaceSourceHoldRecord | null; reason: string };
+
+/** Holders in this process whose work has not stopped. */
+const runningHolders = new Set<string>();
+
+export function beginWorkspaceSourceHolder(holderId: string) { runningHolders.add(holderId); }
+export function endWorkspaceSourceHolder(holderId: string) { runningHolders.delete(holderId); }
+
+export function workspaceSourceHoldsDirectory(): string {
+  return path.join(resolvePaperclipInstanceRoot(), "workspace-source-holds");
+}
+
+function holdPath(key: string): string {
+  return path.join(workspaceSourceHoldsDirectory(), `${createHash("sha256").update(key).digest("hex")}.json`);
+}
+
+type ReadHold = { record: WorkspaceSourceHoldRecord } | { record: null; corrupt: boolean };
+
+async function readHold(key: string): Promise<ReadHold> {
+  let text: string;
+  try {
+    text = await fs.readFile(holdPath(key), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { record: null, corrupt: false };
+    throw error;
+  }
+  try {
+    const record = JSON.parse(text) as WorkspaceSourceHoldRecord;
+    if (record?.version === 1 && record.key === key && typeof record.holderId === "string"
+      && record.owner?.kind === "local") return { record };
+  } catch { /* fall through */ }
+  return { record: null, corrupt: true };
+}
+
+async function writeHold(record: WorkspaceSourceHoldRecord): Promise<void> {
+  const target = holdPath(record.key);
+  await fs.mkdir(path.dirname(target), { recursive: true });
+  const temporary = `${target}.${record.holderId}.tmp`;
+  await fs.writeFile(temporary, JSON.stringify(record));
+  await fs.rename(temporary, target);
+}
+
+/** Whether the holder that wrote `record` is proven to have stopped. */
+async function holderStopped(record: WorkspaceSourceHoldRecord): Promise<{ stopped: boolean; reason: string; proof?: OwnerProof }> {
+  if (record.owner.bootId === currentControllerBootId()) {
+    return runningHolders.has(record.holderId)
+      ? { stopped: false, reason: "holder_running" } : { stopped: true, reason: "holder_stopped" };
+  }
+  const proof = await proveOwnerGone(record.owner);
+  return { stopped: proof.verdict === "gone", reason: proof.reason, proof };
+}
+
+/**
+ * Records `holderId` as the holder of `key`. Call it only while holding the
+ * key's advisory lock. Refuses when an earlier holder may still be running.
+ */
+export async function claimWorkspaceSourceHold(key: string, holderId: string): Promise<WorkspaceSourceHoldClaim> {
+  const existing = await readHold(key);
+  let tookOverFrom: WorkspaceSourceHoldRecord | undefined;
+  let proof: OwnerProof | undefined;
+  if (existing.record && existing.record.holderId !== holderId) {
+    const verdict = await holderStopped(existing.record);
+    if (!verdict.stopped) return { claimed: false, previous: existing.record, reason: verdict.reason };
+    tookOverFrom = existing.record;
+    proof = verdict.proof;
+  } else if (!existing.record && "corrupt" in existing && existing.corrupt) {
+    // Fail closed: an unreadable record may name a holder that is still running.
+    return { claimed: false, previous: null, reason: "hold_record_unreadable" };
+  }
+  if (existing.record?.holderId !== holderId) {
+    // The start time makes the stamp provable from another process.
+    await currentProcessStartedAtMs().catch(() => null);
+    await writeHold({
+      version: 1, key, holderId, owner: { ...currentLocalOwnerStamp("workspace_source_hold"), touchedAt: new Date().toISOString() },
+      acquiredAt: new Date().toISOString(),
+    });
+  }
+  return { claimed: true, ...(tookOverFrom ? { tookOverFrom } : {}), ...(proof ? { proof } : {}) };
+}
+
+/** Notes on the holder's records that it lost its lock. Diagnostic only. */
+export async function markWorkspaceSourceHoldsLost(keys: Iterable<string>, holderId: string, reason: string): Promise<void> {
+  const lostAt = new Date().toISOString();
+  await Promise.all([...keys].map(async key => {
+    try {
+      const { record } = await readHold(key);
+      if (record?.holderId === holderId) await writeHold({ ...record, lostAt, lostReason: reason });
+    } catch (error) {
+      logger.warn({ key, holderId, err: error }, "could not mark workspace source hold as lost");
+    }
+  }));
+}
+
+/**
+ * Removes the holder's records. Call it only once the holder's work has
+ * stopped, and while the holder still counts as running in this process, so
+ * no successor can have replaced a record that this then deletes.
+ */
+export async function releaseWorkspaceSourceHolds(keys: Iterable<string>, holderId: string): Promise<void> {
+  await Promise.all([...keys].map(async key => {
+    try {
+      const { record } = await readHold(key);
+      if (record?.holderId === holderId) await fs.rm(holdPath(key), { force: true });
+    } catch (error) {
+      // The record stays: a successor in this process sees the holder stopped
+      // and takes over; another process keeps the source quarantined until
+      // this process is proven gone.
+      logger.error({ key, holderId, err: error }, "could not release workspace source hold");
+    }
+  }));
+}
+
+/** The hold record for `key`, for diagnostics and tests. */
+export async function readWorkspaceSourceHold(key: string): Promise<WorkspaceSourceHoldRecord | null> {
+  return (await readHold(key)).record;
+}
