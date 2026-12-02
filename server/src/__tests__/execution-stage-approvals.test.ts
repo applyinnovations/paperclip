@@ -376,8 +376,8 @@ describePostgres("unified execution-stage approvals", () => {
       .update(issues)
       .set({
         description: [
-          "Background: https://github.com/applyinnovations/infrastructure/pull/290",
-          "and https://github.com/applyinnovations/infrastructure/pull/289",
+          "Background: https://github.com/acme/infrastructure/pull/290",
+          "and https://github.com/acme/infrastructure/pull/289",
         ].join("\n"),
       })
       .where(eq(issues.id, seeded.issueId));
@@ -386,7 +386,7 @@ describePostgres("unified execution-stage approvals", () => {
         companyId,
         issueId: seeded.issueId,
         authorAgentId: engineerId,
-        body: "PR: https://github.com/applyinnovations/infrastructure/pull/291",
+        body: "PR: https://github.com/acme/infrastructure/pull/291",
       },
       {
         companyId,
@@ -399,7 +399,7 @@ describePostgres("unified execution-stage approvals", () => {
       companyId,
       providerKey: "github",
       objectType: "pull_request",
-      externalId: "applyinnovations/infrastructure#pull/291",
+      externalId: "acme/infrastructure#pull/291",
       statusKey: "open",
       statusLabel: "Open",
       statusCategory: "open",
@@ -411,12 +411,12 @@ describePostgres("unified execution-stage approvals", () => {
     const payload = approval!.payload as Record<string, any>;
     expect(payload.latestReview.reviewedSha).toBe(sha);
     expect(payload.pullRequests.map((pr: any) => `${pr.repository}#${pr.number}`)).toEqual([
-      "applyinnovations/infrastructure#291",
-      "applyinnovations/infrastructure#290",
-      "applyinnovations/infrastructure#289",
+      "acme/infrastructure#291",
+      "acme/infrastructure#290",
+      "acme/infrastructure#289",
     ]);
     expect(payload.pullRequests[0]).toMatchObject({
-      url: "https://github.com/applyinnovations/infrastructure/pull/291",
+      url: "https://github.com/acme/infrastructure/pull/291",
       live: { headSha: sha, state: "open" },
     });
 

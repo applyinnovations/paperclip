@@ -15,8 +15,8 @@ function ref(pr: { repository: string | null; number: number | null }) {
 
 describe("approval pull request extraction", () => {
   it("parses GitHub remotes into owner/repo", () => {
-    expect(parseGitHubRepository("https://github.com/ApplyInnovations/infrastructure.git")).toBe(
-      "applyinnovations/infrastructure",
+    expect(parseGitHubRepository("https://github.com/Acme/infrastructure.git")).toBe(
+      "acme/infrastructure",
     );
     expect(parseGitHubRepository("git@github.com:acme/app.git")).toBe("acme/app");
     expect(parseGitHubRepository("https://gitlab.com/acme/app")).toBeNull();
@@ -26,23 +26,23 @@ describe("approval pull request extraction", () => {
   it("extracts full URLs and shorthand refs in text order", () => {
     const prs = extractPullRequestRefsFromText(
       "Change (infrastructure#291) supersedes acme/other#4; see https://github.com/acme/app/pull/9.",
-      { knownRepositories: ["applyinnovations/infrastructure"], defaultOwners: [] },
+      { knownRepositories: ["acme/infrastructure"], defaultOwners: [] },
     );
     expect(prs.map(ref)).toEqual([
-      "applyinnovations/infrastructure#291",
+      "acme/infrastructure#291",
       "acme/other#4",
       "acme/app#9",
     ]);
-    expect(prs[0]!.url).toBe("https://github.com/applyinnovations/infrastructure/pull/291");
+    expect(prs[0]!.url).toBe("https://github.com/acme/infrastructure/pull/291");
   });
 
   it("resolves bare repo refs against a single project owner and skips ambiguous ones", () => {
     expect(
       extractPullRequestRefsFromText("Fixes deployments#12", {
         knownRepositories: [],
-        defaultOwners: ["applyinnovations"],
+        defaultOwners: ["acme"],
       }).map(ref),
-    ).toEqual(["applyinnovations/deployments#12"]);
+    ).toEqual(["acme/deployments#12"]);
     expect(
       extractPullRequestRefsFromText("Fixes deployments#12", {
         knownRepositories: [],
@@ -58,8 +58,8 @@ describe("approval pull request extraction", () => {
     // A known-ambiguous name must not fall back to the single default owner.
     expect(
       extractPullRequestRefsFromText("Change (infrastructure#291)", {
-        knownRepositories: ["applyinnovations/infrastructure", "other/infrastructure"],
-        defaultOwners: ["applyinnovations"],
+        knownRepositories: ["acme/infrastructure", "other/infrastructure"],
+        defaultOwners: ["acme"],
       }),
     ).toEqual([]);
   });
@@ -77,10 +77,10 @@ describe("buildApprovalPullRequests", () => {
   // APP-1974: description mentions #289/#290 as background; a comment posts
   // the full #291 URL; the review cites `infrastructure#291` at 0479cab.
   const description = [
-    "Follow-up to https://github.com/applyinnovations/infrastructure/pull/290",
-    "and https://github.com/applyinnovations/infrastructure/pull/289.",
+    "Follow-up to https://github.com/acme/infrastructure/pull/290",
+    "and https://github.com/acme/infrastructure/pull/289.",
   ].join("\n");
-  const comment = "PR opened: https://github.com/applyinnovations/infrastructure/pull/291";
+  const comment = "PR opened: https://github.com/acme/infrastructure/pull/291";
   const reviewBody = [
     "### Board Approval Brief",
     "- **Change (infrastructure#291):** tighten egress.",
@@ -107,16 +107,16 @@ describe("buildApprovalPullRequests", () => {
   it("puts the reviewed PR first and keeps description PRs as related (APP-1974)", () => {
     const prs = buildApprovalPullRequests(sources());
     expect(prs.map(ref)).toEqual([
-      "applyinnovations/infrastructure#291",
-      "applyinnovations/infrastructure#290",
-      "applyinnovations/infrastructure#289",
+      "acme/infrastructure#291",
+      "acme/infrastructure#290",
+      "acme/infrastructure#289",
     ]);
-    expect(prs[0]!.url).toBe("https://github.com/applyinnovations/infrastructure/pull/291");
+    expect(prs[0]!.url).toBe("https://github.com/acme/infrastructure/pull/291");
   });
 
   it("keeps the target PR from a comment even when the review cites no PR", () => {
     const prs = buildApprovalPullRequests(sources({ reviewBody: `Reviewed-SHA: ${REVIEWED_SHA}` }));
-    expect(prs.map(ref)[0]).toBe("applyinnovations/infrastructure#291");
+    expect(prs.map(ref)[0]).toBe("acme/infrastructure#291");
     expect(prs).toHaveLength(3);
   });
 
@@ -128,12 +128,12 @@ describe("buildApprovalPullRequests", () => {
     });
     const prs = buildApprovalPullRequests(
       sources({
-        reviewBody: `Approved after #290 discussion: https://github.com/applyinnovations/infrastructure/pull/290\nReviewed-SHA: ${REVIEWED_SHA.slice(0, 7)}`,
+        reviewBody: `Approved after #290 discussion: https://github.com/acme/infrastructure/pull/290\nReviewed-SHA: ${REVIEWED_SHA.slice(0, 7)}`,
         reviewedSha: REVIEWED_SHA.slice(0, 7),
-        liveByExternalId: new Map([["applyinnovations/infrastructure#pull/291", live]]),
+        liveByExternalId: new Map([["acme/infrastructure#pull/291", live]]),
       }),
     );
-    expect(prs.map(ref)[0]).toBe("applyinnovations/infrastructure#291");
+    expect(prs.map(ref)[0]).toBe("acme/infrastructure#291");
     expect(prs[0]!.live?.headSha).toBe(REVIEWED_SHA);
   });
 
@@ -143,7 +143,7 @@ describe("buildApprovalPullRequests", () => {
         workProducts: [
           {
             title: "Tighten egress",
-            url: "https://github.com/applyinnovations/infrastructure/pull/291",
+            url: "https://github.com/acme/infrastructure/pull/291",
             status: "open",
             reviewState: "approved",
           },
