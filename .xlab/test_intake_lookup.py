@@ -5,6 +5,7 @@ import io
 import json
 import pathlib
 import sys
+import tempfile
 import unittest
 import urllib.error
 from contextlib import redirect_stderr
@@ -41,45 +42,119 @@ class FakeAPI:
         return intake_lookup.GitHub(token, sleep=self.slept.append, now=lambda: NOW, urlopen=self)
 
 
-def routes(checks=(("success", "build"),), pulls=0, tag="v2026.1201.0", commit=SHA, pages=None):
-    up, fork = "/repos/paperclipai/paperclip", "/repos/applyinnovations/paperclip"
-    result = {
-        f"{up}/releases/latest": {"tag_name": tag},
-        f"{up}/commits/{tag}": {"sha": commit},
-        f"{fork}/pulls?head=applyinnovations:upstream/{tag}&state=all": [{}] * pulls,
-    }
-    pages = pages or [[{"conclusion": c, "status": "completed", "name": n} for c, n in checks]]
-    for number, runs in enumerate(pages, 1):
-        result[f"{up}/commits/{commit}/check-runs?filter=latest&per_page=100&page={number}"] = {"check_runs": runs}
+UP, FORK = "/repos/paperclipai/paperclip", "/repos/applyinnovations/paperclip"
+GREEN = [("completed", "success", "build"), ("completed", "skipped", "docs")]
+
+
+def ci_routes(sha, runs=GREEN, statuses=(), pages=None):
+    pages = pages or [[{"status": s, "conclusion": c, "name": n} for s, c, n in runs]]
+    result = {f"{UP}/commits/{sha}/status": {"state": "pending", "total_count": len(statuses),
+                                             "statuses": [{"state": st, "context": cx} for st, cx in statuses]}}
+    for number, page in enumerate(pages, 1):
+        result[f"{UP}/commits/{sha}/check-runs?filter=latest&per_page=100&page={number}"] = {"check_runs": page}
     return result
 
 
-class LookupTest(unittest.TestCase):
-    def test_reads_release_commit_pulls_and_checks_with_token(self):
-        api = FakeAPI(routes(checks=[("success", "build"), ("failure", "e2e")], pulls=1))
-        self.assertEqual(intake_lookup.lookup(api.github()), {
-            "tag": "v2026.1201.0", "commit": SHA, "pull_requests": 1,
-            "checks": ["success\tbuild", "failure\te2e"]})
-        self.assertTrue(all(r.get_header("Authorization") == "Bearer t0ken" for r in api.requests))
+def routes(commits, pulls=()):
+    """commits: [(sha, runs)] newest first."""
+    result = {
+        f"{UP}/commits?sha=master&per_page={intake_lookup.MAX_COMMITS}": [{"sha": sha} for sha, _ in commits],
+        f"{FORK}/pulls?state=all&base=xlab&sort=created&direction=desc&per_page=100": list(pulls),
+    }
+    for sha, runs in commits:
+        result.update(ci_routes(sha, runs))
+    return result
 
-    def test_anonymous_without_token(self):
-        api = FakeAPI(routes())
-        intake_lookup.lookup(api.github(token=None))
-        self.assertTrue(all(r.get_header("Authorization") is None for r in api.requests))
 
-    def test_pending_check_reports_status(self):
-        api = FakeAPI(routes(pages=[[{"conclusion": None, "status": "in_progress", "name": "e2e"}]]))
-        self.assertEqual(intake_lookup.lookup(api.github())["checks"], ["in_progress\te2e"])
+class CiSummaryTest(unittest.TestCase):
+    def summary(self, runs=GREEN, statuses=(), pages=None):
+        return intake_lookup.ci_summary(FakeAPI(ci_routes(SHA, runs, statuses, pages)).github(), SHA)
+
+    def test_green_counts_outcomes(self):
+        summary = self.summary()
+        self.assertTrue(summary["green"])
+        self.assertEqual(summary["checkRuns"], {"total": 2, "conclusions": {"skipped": 1, "success": 1}})
+        self.assertEqual(summary["statuses"], {"total": 0, "states": {}})
+
+    def test_not_green(self):
+        cases = {
+            "failure": ([("completed", "failure", "e2e"), *GREEN], (), "check runs: 1 failure"),
+            "cancelled": ([("completed", "cancelled", "e2e"), *GREEN], (), "check runs: 1 cancelled"),
+            "pending": ([("in_progress", None, "e2e"), *GREEN], (), "check runs: 1 in_progress"),
+            "no runs": ([], (), "no check runs"),
+            "only skipped": ([("completed", "skipped", "docs")], (), "no successful check run"),
+            "failed status": (GREEN, [("failure", "ci/x")], "statuses: 1 failure"),
+        }
+        for name, (runs, statuses, reason) in cases.items():
+            with self.subTest(name):
+                summary = self.summary(runs, statuses)
+                self.assertFalse(summary["green"])
+                self.assertEqual(summary["reason"], reason)
+
+    def test_successful_statuses_are_green(self):
+        self.assertTrue(self.summary(statuses=[("success", "ci/x")])["green"])
 
     def test_check_runs_paginate(self):
-        full = [{"conclusion": "success", "name": f"c{i}"} for i in range(100)]
-        api = FakeAPI(routes(pages=[full, [{"conclusion": "success", "name": "last"}]]))
-        self.assertEqual(len(intake_lookup.lookup(api.github())["checks"]), 101)
+        full = [{"status": "completed", "conclusion": "success", "name": f"c{i}"} for i in range(100)]
+        last = [{"status": "completed", "conclusion": "success", "name": "last"}]
+        self.assertEqual(self.summary(pages=[full, last])["checkRuns"]["total"], 101)
 
-    def test_rejects_unexpected_tag_or_commit(self):
-        for bad in (routes(tag="nightly"), routes(commit="main")):
-            with self.subTest(bad=bad), self.assertRaises(SystemExit):
-                intake_lookup.lookup(FakeAPI(bad).github())
+
+class LookupTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.pin_file = pathlib.Path(tmp.name) / "upstream-pin.txt"
+
+    def lookup(self, api, upstream_ref=None):
+        return intake_lookup.lookup(api.github(), upstream_ref, self.pin_file)
+
+    def test_newest_green_master_commit_with_token(self):
+        red = [("completed", "cancelled", "e2e"), *GREEN]
+        pulls = [{"head": {"ref": "intake/checkpoint-20261207", "sha": SHA}, "state": "open", "number": 9},
+                 {"head": {"ref": "fix/other", "sha": SHA}, "state": "open", "number": 8}]
+        api = FakeAPI(routes([("c" * 40, red), ("b" * 40, GREEN), (SHA, GREEN)], pulls))
+        result = self.lookup(api)
+        self.assertEqual(result["green"]["sha"], "b" * 40)
+        self.assertEqual(result["passed"], [{"sha": "c" * 40, "reason": "check runs: 1 cancelled"}])
+        self.assertIsNone(result["pin"])
+        self.assertEqual(result["pulls"], [{"branch": "intake/checkpoint-20261207", "sha": SHA,
+                                            "state": "open", "number": 9}])
+        self.assertTrue(all(r.get_header("Authorization") == "Bearer t0ken" for r in api.requests))
+        self.assertFalse(any(f"/commits/{SHA}/" in r.full_url for r in api.requests))
+
+    def test_anonymous_without_token(self):
+        api = FakeAPI(routes([(SHA, GREEN)]))
+        intake_lookup.lookup(api.github(token=None), None, self.pin_file)
+        self.assertTrue(all(r.get_header("Authorization") is None for r in api.requests))
+
+    def test_no_green_commit(self):
+        result = self.lookup(FakeAPI(routes([(SHA, [])])))
+        self.assertIsNone(result["green"])
+        self.assertEqual(result["passed"], [{"sha": SHA, "reason": "no check runs"}])
+
+    def test_upstream_ref_pin_wins_over_the_pin_file(self):
+        pinned = "d" * 40
+        self.pin_file.write_text(f"# expedited\n{'e' * 40}\n")
+        api = FakeAPI({**routes([(SHA, GREEN)]), **ci_routes(pinned, [("completed", "failure", "e2e")])})
+        pin = self.lookup(api, pinned)["pin"]
+        self.assertEqual((pin["sha"], pin["source"], pin["green"]), (pinned, "UPSTREAM_REF", False))
+
+    def test_pin_file_and_unset_placeholder(self):
+        pinned = "e" * 40
+        self.pin_file.write_text(f"# expedited: APP-1\n\n{pinned}  # the fix\n")
+        api = FakeAPI({**routes([(SHA, GREEN)]), **ci_routes(pinned)})
+        pin = self.lookup(api, "{{ UPSTREAM_REF }}")["pin"]
+        self.assertEqual((pin["sha"], pin["source"], pin["green"]), (pinned, ".xlab/upstream-pin.txt", True))
+
+    def test_rejects_a_pin_that_is_not_a_full_sha(self):
+        for ref in ("main", "abc1234", "A" * 40):
+            with self.subTest(ref), self.assertRaises(SystemExit):
+                self.lookup(FakeAPI(routes([(SHA, GREEN)])), ref)
+
+    def test_rejects_unexpected_commit(self):
+        with self.assertRaises(SystemExit):
+            self.lookup(FakeAPI(routes([("main", GREEN)])))
 
 
 class RetryTest(unittest.TestCase):
