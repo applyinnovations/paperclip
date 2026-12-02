@@ -10742,12 +10742,7 @@ export function issueRoutes(
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
-              linkedPullRequests: await linkedPullRequestsForNoPrAttestation(tx as unknown as Db, {
-                companyId: lockedIssue.companyId,
-                issueId: lockedIssue.id,
-                description: lockedIssue.description,
-                commentBody: resolutionNote ?? null,
-              }),
+              linkedPullRequests: await linkedPullRequestsForNoPrAttestation(tx as unknown as Db, lockedIssue, resolutionNote),
             });
             Object.assign(updateFields, transition.patch);
             if (transition.decision) {
@@ -15161,16 +15156,7 @@ export function issueRoutes(
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
-        linkedPullRequests: await linkedPullRequestsForNoPrAttestation(db, {
-          companyId: existing.companyId,
-          issueId: existing.id,
-          // Both the stored and any newly patched description count, so one
-          // request cannot drop a PR link while attesting `no-pr`.
-          description: [existing.description, updateFields.description]
-            .filter((text): text is string => typeof text === "string")
-            .join("\n"),
-          commentBody,
-        }),
+        linkedPullRequests: await linkedPullRequestsForNoPrAttestation(db, existing, commentBody, updateFields.description),
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
@@ -20044,12 +20030,7 @@ export function issueRoutes(
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
           commentBody: req.body.body,
-          linkedPullRequests: await linkedPullRequestsForNoPrAttestation(db, {
-            companyId: currentIssue.companyId,
-            issueId: currentIssue.id,
-            description: currentIssue.description,
-            commentBody: req.body.body,
-          }),
+          linkedPullRequests: await linkedPullRequestsForNoPrAttestation(db, currentIssue, req.body.body),
         });
         const decisionId = transition.decision ? randomUUID() : null;
         if (decisionId) {

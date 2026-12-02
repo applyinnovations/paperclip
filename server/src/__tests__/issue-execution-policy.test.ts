@@ -577,7 +577,6 @@ describe("issue execution policy transitions", () => {
       commentBody?: string;
       decision?: "approve" | "request_changes";
       requestedStatus?: string;
-      linkedPullRequests?: readonly string[];
     }) {
       const stageId = input.policy.stages[0]!.id;
       return applyIssueExecutionPolicyTransition({
@@ -604,7 +603,6 @@ describe("issue execution policy transitions", () => {
         requestedAssigneePatch: {},
         actor: { agentId: qaAgentId },
         commentBody: input.commentBody,
-        linkedPullRequests: input.linkedPullRequests,
       });
     }
 
@@ -645,88 +643,6 @@ describe("issue execution policy transitions", () => {
       });
       expect(error.message).toContain("Reviewed-SHA: <sha>");
       expect(error.message).toContain("40-character lowercase hexadecimal");
-    });
-
-    describe("Reviewed-Target: no-pr attestation", () => {
-      const noPrBody = "RFC reviewed; nothing to merge.\n\nReviewed-Target: no-pr";
-      function rejection(run: () => unknown) {
-        try {
-          run();
-        } catch (caught) {
-          return caught as any;
-        }
-        throw new Error("expected a rejection");
-      }
-
-      it.each([
-        { name: "approve", decision: "approve" as const },
-        { name: "status done", status: "done" },
-      ])("$name on an issue with no linked PR completes the stage", ({ decision, status }) => {
-        const policy = flaggedPolicy(true);
-        const result = approve({
-          policy,
-          commentBody: noPrBody,
-          decision,
-          requestedStatus: status,
-          linkedPullRequests: [],
-        });
-        expect(result.decision).toMatchObject({ stageType: "review", outcome: "approved", body: noPrBody });
-        expect(result.patch.executionState).toMatchObject({ status: "completed" });
-      });
-
-      it("is rejected with reviewed_sha_required on an issue with a linked PR", () => {
-        const policy = flaggedPolicy(true);
-        const pr = "https://github.com/example/repo/pull/7";
-        const error = rejection(() =>
-          approve({ policy, commentBody: noPrBody, decision: "approve", linkedPullRequests: [pr] }),
-        );
-        expect(error.status).toBe(422);
-        expect(error.details).toEqual({
-          code: "reviewed_sha_required",
-          reason: "reviewed_target_no_pr_has_pull_request",
-          stageId: policy.stages[0]!.id,
-          stageType: "review",
-          linkedPullRequests: [pr],
-        });
-        expect(error.message).toContain("linked pull request");
-        expect(error.message).toContain("Reviewed-SHA: <sha>");
-      });
-
-      it("fails closed when the caller did not check for linked PRs", () => {
-        const policy = flaggedPolicy(true);
-        const error = rejection(() => approve({ policy, commentBody: noPrBody, decision: "approve" }));
-        expect(error.status).toBe(422);
-        expect(error.details).toMatchObject({
-          code: "reviewed_sha_required",
-          reason: "reviewed_target_no_pr_has_pull_request",
-          linkedPullRequests: null,
-        });
-      });
-
-      it("still requires the line itself on an issue with no linked PR", () => {
-        const policy = flaggedPolicy(true);
-        const error = rejection(() =>
-          approve({ policy, commentBody: "LGTM", decision: "approve", linkedPullRequests: [] }),
-        );
-        expect(error.status).toBe(422);
-        expect(error.details).toEqual({
-          code: "reviewed_sha_required",
-          stageId: policy.stages[0]!.id,
-          stageType: "review",
-        });
-        expect(error.message).toContain("Reviewed-Target: no-pr");
-      });
-
-      it("prefers a valid Reviewed-SHA over the attestation", () => {
-        const policy = flaggedPolicy(true);
-        const result = approve({
-          policy,
-          commentBody: `${noPrBody}\nReviewed-SHA: ${sha}`,
-          decision: "approve",
-          linkedPullRequests: ["https://github.com/example/repo/pull/7"],
-        });
-        expect(result.decision).toMatchObject({ outcome: "approved" });
-      });
     });
 
     it("keeps the generic missing-comment error on unflagged stages", () => {

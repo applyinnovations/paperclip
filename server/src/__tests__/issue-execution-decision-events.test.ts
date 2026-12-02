@@ -324,13 +324,16 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         { name: "a PR URL in the description", linkedBy: "description" },
         { name: "a PR URL in an earlier comment", linkedBy: "comment" },
         { name: "a PR URL in the approval comment itself", linkedBy: "approval" },
-      ])("is rejected on an issue with $name", async ({ linkedBy }) => {
+        { name: "a mixed-case PR URL in the description", linkedBy: "description", text: "https://GitHub.com/example/repo/pull/42" },
+        { name: "a mixed-case PR URL in an earlier comment", linkedBy: "comment", text: "HTTP://WWW.GITHUB.COM/example/repo/PULL/42" },
+        { name: "a schemeless PR link in an earlier comment", linkedBy: "comment", text: "github.com/example/repo/pull/42" },
+      ])("is rejected on an issue with $name", async ({ linkedBy, text = PR_URL }) => {
         const seeded = await seedCompany("XNL");
         const { issueId, stageId } = await seedPendingReview({
           ...seeded,
           identifier: "XNL-1",
           requireReviewedSha: true,
-          ...(linkedBy === "description" ? { description: `Implemented in ${PR_URL}` } : {}),
+          ...(linkedBy === "description" ? { description: `Implemented in ${text}` } : {}),
         });
         if (linkedBy === "work_product") {
           await db.insert(issueWorkProducts).values({
@@ -348,7 +351,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
             companyId: seeded.companyId,
             issueId,
             authorAgentId: seeded.implementerAgentId,
-            body: `PR is up: ${PR_URL}`,
+            body: `PR is up: ${text}`,
           });
         }
         const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
