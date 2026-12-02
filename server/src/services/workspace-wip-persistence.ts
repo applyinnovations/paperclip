@@ -211,8 +211,9 @@ export async function persistWorkspaceWip(input: WorkspaceWipInput): Promise<Wor
 
     const push = (ref: string) => git(["push", "--porcelain", "--", input.repoUrl, `HEAD:${ref}`], { env: remoteEnv, configArgs });
     const issueRef = `refs/heads/${input.branchName}`;
-    const pushToIssueBranch = Boolean(input.branchName) && input.branchName !== input.baseRef
-      && !/^(main|master|xlab|develop|trunk)$/.test(input.branchName);
+    const baseBranch = input.baseRef?.replace(/^(refs\/heads\/|refs\/remotes\/[^/]+\/|origin\/)/, "") ?? null;
+    const pushToIssueBranch = Boolean(input.branchName) && input.branchName !== baseBranch
+      && !/^(main|master|develop|trunk)$/.test(input.branchName);
     if (pushToIssueBranch) {
       try {
         await push(issueRef);
