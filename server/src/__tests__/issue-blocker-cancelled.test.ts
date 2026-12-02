@@ -242,6 +242,42 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await blockerIdsOf(dependent.id)).toEqual([replacement.id]);
   });
 
+  // APP-1402 review: the re-point must read dependents under the graph lock.
+  // A repair that deletes `cancelled blocks dependent` while the cancel waits
+  // has unblocked that dependent; the cancel must not block it again.
+  it("does not re-point a dependent whose edge a concurrent repair removed", async () => {
+    const f = await fixture();
+    const blocker = await f.issue({ status: "todo" });
+    const replacement = await f.issue({ status: "todo" });
+    const dependent = await f.issue({ status: "blocked" });
+    await f.blocks(blocker, dependent);
+    const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
+      .where(and(eq(issueRelations.issueId, blocker.id), eq(issueRelations.relatedIssueId, dependent.id)));
+    const waitingAdvisoryLocks = async () => {
+      const rows = await db.execute(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`);
+      return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+    };
+    let releaseRepair!: () => void;
+    let repairLocked!: () => void;
+    const repairReleased = new Promise<void>((resolve) => { releaseRepair = resolve; });
+    const repairHoldsLock = new Promise<void>((resolve) => { repairLocked = resolve; });
+    const repair = db.transaction(async (tx) => {
+      await lockCompanyBlockingGraphForRepair(tx, f.companyId);
+      repairLocked();
+      await repairReleased;
+      // What repair does to the newest edge of a cycle, after the cancel queued.
+      await tx.delete(issueRelations).where(eq(issueRelations.id, edge!.id));
+    });
+    await repairHoldsLock;
+    const cancelled = cancel(blocker.id, { replacementIssueId: replacement.id });
+    await vi.waitFor(async () => expect(await waitingAdvisoryLocks()).toBe(1));
+    releaseRepair();
+    await repair;
+    expect((await cancelled)?.status).toBe("cancelled");
+    expect(await blockerIdsOf(dependent.id)).toEqual([]);
+    expect(await comments(dependent.id)).toHaveLength(0);
+  });
+
   it("a done replacement leaves the dependent dependency-ready", async () => {
     const f = await fixture();
     const blocker = await f.issue({ status: "todo" });

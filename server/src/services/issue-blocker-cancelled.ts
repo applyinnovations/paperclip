@@ -133,6 +133,11 @@ export async function repointDependentsOfCancelledIssue(tx: Tx, input: {
   if (replacementIssueId === cancelledIssueId) {
     throw unprocessable("An issue cannot replace itself");
   }
+  // Take the shared blocking-graph lock before reading any edge, and hold it
+  // through the writes. A cycle repair holding the exclusive lock may delete
+  // `cancelled blocks dependent`; reading dependents first would re-point a
+  // dependent the repair has just unblocked.
+  await lockCompanyBlockingGraph(tx, companyId);
   const [replacement] = await tx.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, replacementIssueId)));
   if (!replacement) {
@@ -152,9 +157,7 @@ export async function repointDependentsOfCancelledIssue(tx: Tx, input: {
     throw unprocessable("Issue cannot be blocked by itself");
   }
 
-  // Same lock order as `syncBlockedByIssueIds`: the shared blocking-graph
-  // lock (excludes cycle repair while edges change), then sorted issue rows.
-  await lockCompanyBlockingGraph(tx, companyId);
+  // Then sorted issue rows, the same order as `syncBlockedByIssueIds`.
   const lockedIssueIds = [...new Set([...dependentIds, replacementIssueId])].sort();
   await tx.execute(
     sql`SELECT ${issues.id} FROM ${issues}

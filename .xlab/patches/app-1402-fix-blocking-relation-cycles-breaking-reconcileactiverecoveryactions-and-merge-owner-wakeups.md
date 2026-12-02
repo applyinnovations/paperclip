@@ -14,6 +14,6 @@ The behaviour lives in fork-owned files: `server/src/services/issue-blocking-gra
 - `plugin-host-services.ts` `requestWakeup` and `requestWakeups`: the inline blocker check becomes `hasUnresolvedBlockersAfterCycleRepair`. This is the merge-owner wake gate from the incident. It is a local `throw` with no hook around it.
 - `company-portability.ts` relation import: one lock call, for the same reason as the other writers. `company-portability.test.ts` gains `execute` on its fake DB so that lock call runs. Without it, the existing upstream test breaks.
 
-The cancelled-blocker re-point in `app-1175-cancelling-a-blocker-wakes-its-dependents-can-re-point-them-and-lets-owners-close-them.md` takes the same shared lock. It has a test there.
+The cancelled-blocker re-point in `app-1175-cancelling-a-blocker-wakes-its-dependents-can-re-point-them-and-lets-owners-close-them.md` takes the same shared lock before it reads the cancelled issue's dependents, so a repair that removed a dependent's edge is seen and that dependent is not re-pointed. Its tests (lock wait, and a repair that deletes the edge while the cancel waits) are there.
 
 Upstream has the same bug and nothing equivalent. Follow-up: offer the change upstream and switch this record to `upstream-pr`, then drop it when upstream ships it.
