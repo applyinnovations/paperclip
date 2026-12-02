@@ -66,7 +66,7 @@ import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coo
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
-import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
+import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork, idleWorkSnapshot } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
@@ -133,6 +133,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, startProcessMetricsServer } from "./process-metrics.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
@@ -222,7 +223,10 @@ import { initializeAdapterSettings } from "./services/adapter-settings.js";
 import { migrateCloudConfiguration } from "./services/cloud-configuration-migration.js";
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
-import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceRunLogByteBudget, flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceWorkspaceOperationLogByteBudget } from "./services/workspace-operation-log-store.js";
+import { readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
+import { runningProcesses } from "./adapters/utils.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -1496,6 +1500,7 @@ async function startServerWithDatabaseTeardown(
     hasPending: () => caseHandoffDeliveries.hasPending(),
   });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
+  let wakeWorktreeDiskWatermark: (() => void) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
   let unsubscribeNativeWorkspaceFinalization: (() => void) | undefined;
   let unsubscribeRetainedNativeSessionCleanup: (() => void) | undefined;
@@ -1675,6 +1680,7 @@ async function startServerWithDatabaseTeardown(
       terminalWorkspaceWorkSettled: (hints) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints);
         gitRestorePointWorker.issuesChanged();
+        wakeWorktreeDiskWatermark?.();
       },
       sweepTerminalWorkspaces: async (limit, signal, options) => {
         const result = await terminalWorkspaces.sweepTerminalWorkspaces(limit, signal, options);
@@ -1689,6 +1695,53 @@ async function startServerWithDatabaseTeardown(
     }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
     await terminalWorkspaceWorker.ready;
+
+    // Keep the worktree volume under a hard watermark regardless of its size:
+    // cleanup_failed retries, WIP persistence to GitHub and LRU worktree
+    // eviction (see worktree-disk-watermark.ts). Producer-driven through the
+    // terminal-workspace notifications, plus the service's own deadlines.
+    {
+      const watermarkConfig = readWorktreeDiskWatermarkConfig(resolvePaperclipInstanceRoot());
+      if (watermarkConfig.enabled) {
+        const intervalSeconds = Number(process.env.PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS ?? "");
+        const watermarkService = worktreeDiskWatermarkService(db as any, {
+          config: watermarkConfig,
+          restorePoints: config.gitRestorePointsEnabled ? {
+            storage: storageService,
+            keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
+          } : undefined,
+          retryCleanupFailed: (limit, signal) => terminalWorkspaces.retryCleanupFailedWorkspaces(limit, signal),
+          enforceLogBudgets: async () => {
+            const [runLogs, operationLogs] = await Promise.all([enforceRunLogByteBudget(), enforceWorkspaceOperationLogByteBudget()]);
+            return { removedFiles: runLogs.removedFiles + operationLogs.removedFiles,
+              removedBytes: runLogs.removedBytes + operationLogs.removedBytes };
+          },
+        });
+        // The volume only fills while this process does work: running agent
+        // processes, or tracked work (requests, deliveries) other than the
+        // watermark's own run, which accounts for two generation steps.
+        let lastActivityGeneration = -1;
+        const watermarkWorker = registerWorktreeDiskWatermarkWork(deliveryWork, watermarkService, {
+          probeIntervalMs: Number.isFinite(intervalSeconds) && intervalSeconds >= 5 ? intervalSeconds * 1000 : 60_000,
+          hasLocalActivity: () => {
+            const { generation } = idleWorkSnapshot();
+            const active = runningProcesses.size > 0 || generation > lastActivityGeneration + 2;
+            lastActivityGeneration = generation;
+            return active;
+          },
+          onResult: (result) => {
+            if (result.evicted > 0 || result.wipPersisted > 0 || result.cleanupFailedRecovered > 0
+              || (result.logBudget?.removedFiles ?? 0) > 0 || result.pressure) {
+              logger.info(result, "disk watermark sweep");
+            }
+          },
+        });
+        wakeWorktreeDiskWatermark = () => {
+          watermarkService.workChanged();
+          watermarkWorker.wake();
+        };
+      }
+    }
 
     const adapterLoginReaper = createDeviceLoginReaper({
       store: createDbAdapterAuthSessionStore(db as any),
