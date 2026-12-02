@@ -34,6 +34,7 @@ import {
   getPullRequestCiState,
   PR_RESOLVED_NEXT_STEP,
   type PullRequestCiState,
+  reviewedCommitUrl,
   selectTargetPullRequest,
   splitApprovalBrief,
 } from "../lib/approval-board";
@@ -233,6 +234,7 @@ export function ExecutionStageApprovalCard({
         : null);
   const { headline, isWrapper } = deriveApprovalHeadline(payload);
   const { target: targetPr, related: relatedPrs } = selectTargetPullRequest(payload);
+  const reviewedShaUrl = reviewedCommitUrl(targetPr, payload.latestReview?.reviewedSha);
   const readiness = getApprovalReadiness(approval);
   const liveTargetState = targetPr?.live?.state;
   const targetPrStatus =
@@ -410,16 +412,30 @@ export function ExecutionStageApprovalCard({
                   : ""}
               </span>
             )}
-            {payload.latestReview?.reviewedSha && (
-              <span
-                className="inline-flex items-center gap-1 font-mono text-foreground/90"
-                title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
-                data-testid="approval-reviewed-sha"
-              >
-                <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                {payload.latestReview.reviewedSha.slice(0, 7)}
-              </span>
-            )}
+            {payload.latestReview?.reviewedSha &&
+              (reviewedShaUrl ? (
+                <a
+                  href={reviewedShaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-foreground/90 underline-offset-2 hover:text-foreground hover:underline"
+                  title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
+                  data-testid="approval-reviewed-sha"
+                >
+                  <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  {payload.latestReview.reviewedSha.slice(0, 7)}
+                  <ArrowUpRight className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                </a>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-1 font-mono text-foreground/90"
+                  title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
+                  data-testid="approval-reviewed-sha"
+                >
+                  <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  {payload.latestReview.reviewedSha.slice(0, 7)}
+                </span>
+              ))}
             <span>Waiting {timeAgo(approval.createdAt)}</span>
           </div>
         </div>
@@ -510,6 +526,9 @@ export function ExecutionStageApprovalCard({
               {footerSlot}
               <Link
                 to={issueHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="approval-open-issue"
                 className={cn(
                   buttonVariants({ variant: "ghost", size: "sm" }),
                   "h-auto px-2 py-1 text-xs text-muted-foreground",
