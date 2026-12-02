@@ -11,6 +11,14 @@ import {
   lockCompanyBlockingGraph,
   repairBlockingCycles,
 } from "./issue-blocking-cycles.js";
+import {
+  blockerCancelledCommentPresentation,
+  blockerReplacedCommentBody,
+  ISSUE_BLOCKER_REPLACED_ACTION,
+  issueMarkdownLabel,
+  openToCompanyIssueIds,
+  repointDependentsOfCancelledIssue,
+} from "./issue-blocker-cancelled.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -2162,6 +2170,12 @@ export type IssueDependencyReadiness = {
   unresolvedBlockerCount: number;
   /** Blockers whose status is `done` but whose execution workspace has not yet finalized. */
   pendingFinalizeBlockerIssueIds: string[];
+  /**
+   * Unresolved blockers that are `cancelled` (a subset of
+   * `unresolvedBlockerIssueIds`). They never resolve the issue, but an owner
+   * may close it while these are its only unresolved blockers.
+   */
+  cancelledBlockerIssueIds?: string[];
   allBlockersDone: boolean;
   isDependencyReady: boolean;
 };
@@ -2466,6 +2480,7 @@ function createIssueDependencyReadiness(
     unresolvedBlockerIssueIds: [],
     unresolvedBlockerCount: 0,
     pendingFinalizeBlockerIssueIds: [],
+    cancelledBlockerIssueIds: [],
     allBlockersDone: true,
     isDependencyReady: true,
   };
@@ -2781,6 +2796,9 @@ async function listIssueDependencyReadinessMap(
     // until an operator removes or replaces the blocker relationship explicitly.
     if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
+      if (row.blockerStatus === "cancelled") {
+        (current.cancelledBlockerIssueIds ??= []).push(row.blockerIssueId);
+      }
       current.unresolvedBlockerCount += 1;
       current.allBlockersDone = false;
       current.isDependencyReady = false;
@@ -7660,6 +7678,75 @@ export function issueService(db: Db) {
     }
   }
 
+  /**
+   * The re-point half of a cancel with `replacementIssueId` (APP-1133): swap
+   * the cancelled issue for its replacement on every open dependent and tell
+   * each one in a comment that names both. Runs in the cancel's transaction,
+   * so a rejected replacement leaves the cancel undone.
+   */
+  async function repointCancelledIssueDependents(
+    tx: any,
+    cancelled: typeof issues.$inferSelect,
+    replacementIssueId: string,
+    actor: { agentId: string | null; userId: string | null; runId: string | null },
+    publications: ActivityPublication[],
+  ) {
+    const repointed = await repointDependentsOfCancelledIssue(tx, {
+      companyId: cancelled.companyId,
+      cancelledIssueId: cancelled.id,
+      replacementIssueId,
+      actor,
+    });
+    if (repointed.length === 0) return;
+    const ids = [...new Set([replacementIssueId, ...repointed.flatMap((row) => [row.dependentIssueId, ...row.blockerIssueIds])])];
+    const rows: Array<{ id: string; identifier: string | null; status: string }> =
+      await tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.companyId, cancelled.companyId), inArray(issues.id, ids)));
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const replacement = byId.get(replacementIssueId)!;
+    // Each comment is seen by every reader of its dependent: name only issues
+    // open to the whole company.
+    const open = await openToCompanyIssueIds(tx, cancelled.companyId, [cancelled.id, replacementIssueId]);
+    const blockerLabel = issueMarkdownLabel({ identifier: cancelled.identifier, openToCompany: open.has(cancelled.id) });
+    const replacementLabel = issueMarkdownLabel({ identifier: replacement.identifier,
+      openToCompany: open.has(replacementIssueId) });
+    for (const { dependentIssueId, blockerIssueIds } of repointed) {
+      const dependent = byId.get(dependentIssueId);
+      if (!dependent) continue;
+      const stillBlocked = blockerIssueIds.some((blockerId) => byId.get(blockerId)?.status !== "done");
+      await service.addComment(dependentIssueId, blockerReplacedCommentBody({
+        blockerLabel,
+        replacementLabel,
+        stillBlocked,
+      }), {}, {
+        authorType: "system",
+        presentation: blockerCancelledCommentPresentation("Blocker replaced"),
+      }, tx);
+      await logActivity(tx as unknown as Db, {
+        companyId: cancelled.companyId,
+        actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
+        actorId: actor.agentId ?? actor.userId ?? "issue_service",
+        agentId: actor.agentId,
+        runId: actor.runId,
+        action: ISSUE_BLOCKER_REPLACED_ACTION,
+        entityType: "issue",
+        entityId: dependentIssueId,
+        details: {
+          cancelledBlockerIssueId: cancelled.id,
+          cancelledBlockerIdentifier: open.has(cancelled.id) ? cancelled.identifier ?? null : null,
+          cancelledBlockerStatusVersion: cancelled.statusVersion,
+          replacementIssueId,
+          replacementIdentifier: open.has(replacementIssueId) ? replacement.identifier ?? null : null,
+          blockerIssueIds,
+        },
+      }, publications);
+    }
+    await notifyIssueAttentionRetentionWork(tx, { companyId: cancelled.companyId, issueId: cancelled.id });
+    await notifyIssueRecovery(tx, { companyId: cancelled.companyId });
+    await notifyDeferredExecutionEligibility(tx, { companyId: cancelled.companyId });
+  }
+
   async function syncBlockedByIssueIds(
     issueId: string,
     companyId: string,
@@ -11301,6 +11388,11 @@ export function issueService(db: Db) {
       data: Partial<typeof issues.$inferInsert> & {
         labelIds?: string[];
         blockedByIssueIds?: string[];
+        /**
+         * Only with a move to `cancelled`: re-point every open dependent of this
+         * issue to the replacement in the same transaction (APP-1133).
+         */
+        replacementIssueId?: string;
         actorAgentId?: string | null;
         actorRunId?: string | null;
         /** Server-owned transfer being applied; never accepted from HTTP input. */
@@ -11407,6 +11499,7 @@ export function issueService(db: Db) {
       const {
         labelIds: nextLabelIds,
         blockedByIssueIds,
+        replacementIssueId,
         actorAgentId,
         actorRunId,
         caseHandoffId,
@@ -11428,6 +11521,11 @@ export function issueService(db: Db) {
         nextLabelIds !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
+      }
+      if (replacementIssueId !== undefined && (issueData.status !== "cancelled" || existing.status === "cancelled")) {
+        throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
+          code: "replacement_requires_cancel",
+        });
       }
       // An explicit edit claims the title, even if it keeps the same text.
       if (issueData.title !== undefined) issueData.titleNeedsGeneration = false;
@@ -12266,6 +12364,13 @@ export function issueService(db: Db) {
             },
             tx,
           );
+        }
+        if (replacementIssueId !== undefined && updated.status === "cancelled") {
+          await repointCancelledIssueDependents(tx, updated, replacementIssueId, {
+            agentId: actorAgentId ?? null,
+            userId: actorUserId ?? null,
+            runId: actorRunId ?? null,
+          }, activityPublications);
         }
         if (
           issueData.executionWorkspaceSettings !== undefined &&

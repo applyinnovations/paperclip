@@ -21,7 +21,11 @@ import {
   type ApprovalComment,
 } from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
-import { ExecutionStageApprovalCard, getApprovalDetailPath } from "../components/ExecutionStageApprovalCard";
+import { ExecutionStageApprovalCard } from "../components/ExecutionStageApprovalCard";
+import {
+  findExecutionStageApprovalByIdentifier,
+  isIssueIdentifierRef,
+} from "../lib/approval-board";
 
 export function ApprovalDetail() {
   const { approvalId } = useParams<{ approvalId: string }>();
@@ -34,27 +38,45 @@ export function ApprovalDetail() {
   const [error, setError] = useState<string | null>(null);
   const [showRawPayload, setShowRawPayload] = useState(false);
 
-  const parsedStageApproval = approvalId
-    ? parseIssueExecutionStageApprovalId(approvalId)
+  // `/approvals/APP-1154` is a short, shareable alias for that issue's active
+  // Board approval stage; resolve it from the company approvals list.
+  const identifierRef = isIssueIdentifierRef(approvalId) ? approvalId! : null;
+  const identifierListQuery = useQuery({
+    queryKey: queryKeys.approvals.list(selectedCompanyId ?? ""),
+    queryFn: () => approvalsApi.list(selectedCompanyId!),
+    enabled: !!identifierRef && !!selectedCompanyId,
+  });
+  const identifierApproval = identifierRef
+    ? findExecutionStageApprovalByIdentifier(identifierListQuery.data, identifierRef)
     : null;
 
-  const { data: approval, isLoading } = useQuery({
+  const parsedStageApproval = identifierApproval
+    ? parseIssueExecutionStageApprovalId(identifierApproval.id)
+    : approvalId
+      ? parseIssueExecutionStageApprovalId(approvalId)
+      : null;
+
+  const detailQuery = useQuery({
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
-    enabled: !!approvalId,
+    enabled: !!approvalId && !identifierRef,
   });
+  const approval = identifierRef ? (identifierApproval ?? undefined) : detailQuery.data;
+  const isLoading = identifierRef
+    ? !selectedCompanyId || identifierListQuery.isLoading
+    : detailQuery.isLoading;
   const resolvedCompanyId = approval?.companyId ?? selectedCompanyId;
 
   const { data: comments } = useQuery({
     queryKey: queryKeys.approvals.comments(approvalId!),
     queryFn: () => approvalsApi.listComments(approvalId!),
-    enabled: !!approvalId && !parsedStageApproval,
+    enabled: !!approvalId && !parsedStageApproval && !identifierRef,
   });
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
     queryFn: () => approvalsApi.listIssues(approvalId!),
-    enabled: !!approvalId && !parsedStageApproval,
+    enabled: !!approvalId && !parsedStageApproval && !identifierRef,
   });
 
   const { data: agents } = useQuery({
@@ -77,9 +99,9 @@ export function ApprovalDetail() {
   useEffect(() => {
     setBreadcrumbs([
       { label: "Approvals", href: "/approvals" },
-      { label: approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
+      { label: identifierRef ?? approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
     ]);
-  }, [setBreadcrumbs, approval, approvalId]);
+  }, [setBreadcrumbs, approval, approvalId, identifierRef]);
 
   const refresh = () => {
     if (!approvalId) return;
@@ -155,18 +177,27 @@ export function ApprovalDetail() {
   if (isLoading) return <PageSkeleton variant="detail" />;
   if (parsedStageApproval) {
     if (approval && isIssueExecutionStageApprovalPayload(approval.payload)) {
-      const issueHref = getApprovalDetailPath(approval);
       return (
         <div className="max-w-3xl">
           <ExecutionStageApprovalCard
             approval={approval}
             agents={agents}
-            onResolved={() => navigate(issueHref, { replace: true })}
+            onResolved={() => navigate("/approvals/pending", { replace: true })}
           />
         </div>
       );
     }
     return <Navigate to={`/issues/${encodeURIComponent(parsedStageApproval.issueId)}`} replace />;
+  }
+  if (identifierRef && !approval) {
+    return (
+      <div className="space-y-2 text-sm text-muted-foreground" data-testid="approval-identifier-not-found">
+        <p>No pending Board approval for {identifierRef}.</p>
+        <Link to={`/issues/${encodeURIComponent(identifierRef)}`} className="text-foreground underline">
+          Open {identifierRef}
+        </Link>
+      </div>
+    );
   }
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
 

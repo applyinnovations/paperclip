@@ -429,6 +429,13 @@ export const ISSUE_BLOCKER_STALLED_WAKE_REASON = "issue_blocker_stalled" as cons
  * it asks the board (APP-761).
  */
 export const ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON = "issue_terminal_blocker_stranded" as const;
+/**
+ * Wake reason for the agent that owns an open issue whose blocker was
+ * cancelled (APP-1133). A cancelled blocker never resolves a dependent
+ * (`issue_blockers_resolved` fires only for `done`), so the owner is told to
+ * re-point the dependency to its replacement, clear it, or close the issue.
+ */
+export const ISSUE_BLOCKER_CANCELLED_WAKE_REASON = "issue_blocker_cancelled" as const;
 export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
 export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 

@@ -170,12 +170,14 @@ export function allowsIssueInteractionWake(
 
 /**
  * Whether a wake may run while its issue still has unresolved blockers: a
- * verified comment interaction, or a stalled child or blocker
+ * verified comment interaction, a stalled child or blocker
  * (`issue_blocker_stalled`, once per stall), which the assignee must be able
- * to re-delegate, escalate or block on while that dependency is stuck. The
- * caller verifies the stall against server state (`verifyBlockerStallWake`);
- * the wake reason string alone never qualifies. Pause holds are separate and
- * do not use this rule.
+ * to re-delegate, escalate or block on while that dependency is stuck, or a
+ * cancelled blocker (`issue_blocker_cancelled`, once per cancel), which the
+ * assignee must be able to re-point, clear or close on. The caller verifies
+ * the cause against server state (`verifyDependencyBlockedExceptionWake`); the
+ * wake reason string alone never qualifies. Pause holds are separate and do
+ * not use this rule.
  */
 export function allowsDependencyBlockedWake(
   contextSnapshot: Record<string, unknown> | null | undefined,
