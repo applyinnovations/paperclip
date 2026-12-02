@@ -5,6 +5,10 @@
     fork_guard.py report [REV]        list the deny-list matches in the tree at
                                       REV (default HEAD) that upstream's release
                                       does not have; never fails
+    fork_guard.py patches [REV]       print the carried-patch table built from
+                                      .xlab/patches/ at REV (default HEAD) and
+                                      the upstream release it is based on;
+                                      never fails on content
 
 `check` compares HEAD with its merge base with BASE (the target branch) and
 fails when the pull request:
@@ -17,8 +21,13 @@ fails when the pull request:
      .tekton/ that contains a term from .xlab/fork-guard-denylist.txt, unless
      upstream's release has that same line in that file.
   3. patch record: changes anything outside .xlab/, .tekton/ and OWNERS
-     without changing .xlab/PATCHES.md. Not applied to an upstream intake,
-     which merges a release BASE does not contain yet.
+     without adding, editing or deleting a .xlab/patches/<slug>.md. Not
+     applied to an upstream intake, which merges a release BASE does not
+     contain yet. Always: every added or edited file under .xlab/patches/
+     must be <slug>.md with slug [a-z0-9-]+, one "# " title and non-empty
+     "Branch:" and "Upstream status:" lines, and the retired shared ledger
+     .xlab/PATCHES.md must not come back. Patch files are read with git show,
+     as data; nothing in them is executed.
 
 Upstream's release tags are fetched from FORK_GUARD_UPSTREAM_URL (default
 upstream on GitHub) into refs/fork-guard/upstream-tags/ unless
@@ -39,7 +48,9 @@ RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 MIGRATIONS = "packages/db/src/migrations/"
 FORK_DIRS = (".xlab/", ".tekton/")
 FORK_FILES = ("OWNERS",)
-PATCHES = ".xlab/PATCHES.md"
+PATCHES_DIR = ".xlab/patches/"
+PATCH_FILE_RE = re.compile(r"^\.xlab/patches/([a-z0-9-]+)\.md$")
+LEGACY_LEDGER = ".xlab/PATCHES.md"
 DENYLIST = ".xlab/fork-guard-denylist.txt"
 
 
@@ -177,8 +188,8 @@ def changed_paths(base, head):
     return [p for p in raw.decode(errors="surrogateescape").split("\0") if p]
 
 
-def added_paths(base, head):
-    raw = git("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", base, head).stdout
+def added_paths(base, head, diff_filter="A"):
+    raw = git("diff", "--name-only", "--no-renames", f"--diff-filter={diff_filter}", "-z", base, head).stdout
     return [p for p in raw.decode(errors="surrogateescape").split("\0") if p]
 
 
@@ -254,12 +265,64 @@ def check_names(merge_base, head, release, patterns):
     return problems
 
 
-def check_patches(changed):
+# --- patch files -------------------------------------------------------------
+
+def parse_patch(text):
+    """(title, branch, upstream status, why) from a patch file, leniently.
+
+    titles holds every "# " line outside code fences; a valid file has one.
+    """
+    titles, branch, status, why, fenced = [], None, None, [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("# "):
+            titles.append(line[2:].strip())
+            continue
+        field = re.match(r"^(?:[-*]\s+)?(Branch|Upstream status):(.*)$", stripped) if not fenced else None
+        if field and field.group(1) == "Branch" and branch is None:
+            branch = field.group(2).strip()
+        elif field and field.group(1) == "Upstream status" and status is None:
+            status = field.group(2).strip()
+        else:
+            why.append(stripped)
+    return titles, branch, status, " ".join(" ".join(why).split())
+
+
+def patch_file_problems(path, text):
+    if not PATCH_FILE_RE.match(path):
+        return [f"{path}: not a patch file; use {PATCHES_DIR}<slug>.md with a slug of [a-z0-9-]+"]
+    titles, branch, status, _ = parse_patch(text)
+    problems = []
+    if len(titles) != 1 or not titles[0]:
+        problems.append(f"{path}: needs exactly one non-empty '# ' title line, has {len(titles)}")
+    if not branch:
+        problems.append(f"{path}: needs a non-empty '- Branch:' line")
+    if not status:
+        problems.append(f"{path}: needs a non-empty '- Upstream status:' line")
+    return problems
+
+
+def show(rev, path):
+    return git("show", f"{rev}:{path}").stdout.decode(errors="replace")
+
+
+def check_patches(merge_base, head, changed, intake):
+    problems = []
+    if LEGACY_LEDGER in changed and git("cat-file", "-e", f"{head}:{LEGACY_LEDGER}", check=False).returncode == 0:
+        problems.append(f"{LEGACY_LEDGER}: the shared ledger is retired; take its deletion and record the change"
+                        f" in {PATCHES_DIR}<slug>.md instead (.xlab/README.md, 'Open PR conflicts on PATCHES.md')")
+    for path in added_paths(merge_base, head, "AM"):
+        if path.startswith(PATCHES_DIR):
+            problems += patch_file_problems(path, show(head, path))
     patched = [p for p in changed if not is_fork_path(p)]
-    if not patched or PATCHES in changed:
-        return []
-    listed = ", ".join(patched[:5]) + (f" and {len(patched) - 5} more" if len(patched) > 5 else "")
-    return [f"changes {listed} without updating {PATCHES}: add or update the change's row"]
+    recorded = any(PATCH_FILE_RE.match(p) for p in changed)
+    if patched and not recorded and not intake:
+        listed = ", ".join(patched[:5]) + (f" and {len(patched) - 5} more" if len(patched) > 5 else "")
+        problems.append(f"changes {listed} without recording it: add, update or delete the change's"
+                        f" {PATCHES_DIR}<slug>.md")
+    return problems
 
 
 def cmd_check(base, head):
@@ -272,14 +335,14 @@ def cmd_check(base, head):
 
     name = release[len(TAGS_NS):] if release else None
     if intake:
-        print(f"fork-guard: upstream intake of {name}; the patch-record rule does not apply")
+        print(f"fork-guard: upstream intake of {name}; no patch record is required")
     print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {name}")
 
     failed = False
     rules = [
         ("migrations", check_migrations(head, release, changed)),
         ("deployment names", check_names(merge_base, head, release, patterns)),
-        ("patch record", [] if intake else check_patches(changed)),
+        ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
     for rule, problems in rules:
         if problems:
@@ -328,12 +391,46 @@ def cmd_report(rev):
     return 0
 
 
+def cell(text):
+    return (text or "").replace("|", "\\|")
+
+
+def cmd_patches(rev):
+    try:
+        fetch_upstream_tags()
+        release = newest_release_in(rev)
+    except GitError as err:
+        print(f"fork-guard: {err}", file=sys.stderr)
+        release = None
+    rows = []
+    for path in sorted(tree_entries(rev, PATCHES_DIR)):
+        if not path.endswith(".md"):
+            continue
+        titles, branch, status, why = parse_patch(show(rev, path))
+        title = titles[0] if titles else path[len(PATCHES_DIR):]
+        rows.append((title, branch, why, status))
+    print("# Carried patches\n")
+    if release:
+        tag = release[len(TAGS_NS):]
+        print(f"Base: upstream [`{tag}`](https://github.com/paperclipai/paperclip/releases/tag/{tag}).\n")
+    else:
+        print("Base: unknown (no upstream release found in the history).\n")
+    print("| Change | Branch | Why we carry it | Upstream status |")
+    print("| --- | --- | --- | --- |")
+    for row in rows:
+        print("| " + " | ".join(cell(c) for c in row) + " |")
+    print(f"\n{len(rows)} carried patches in {PATCHES_DIR} at {rev}.")
+    return 0
+
+
 def main(argv):
     try:
         if len(argv) in (2, 3) and argv[0] == "check":
             return cmd_check(argv[1], argv[2] if len(argv) == 3 else "HEAD")
         if len(argv) in (1, 2) and argv[0] == "report":
             return cmd_report(argv[1] if len(argv) == 2 else "HEAD")
+        if len(argv) in (1, 2) and argv[0] == "patches":
+            return cmd_patches(argv[1] if len(argv) == 2 else "HEAD")
     except GitError as err:
         print(f"fork-guard: {err}", file=sys.stderr)
         return 2
