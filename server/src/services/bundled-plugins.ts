@@ -305,12 +305,13 @@ async function reconcileBundledPluginManifest(
     if (!verifiedManifest && !bundleManifestExists(install.localPath)) return;
     const bundleManifest = verifiedManifest ?? await deps.loader.loadManifest(install.localPath);
     if (!bundleManifest) return;
-    let requiresApproval = false;
+    let addedCapabilities: string[] = [];
     if (install.distribution) {
       assertDistributionManifestCapabilities(bundleManifest);
       const approved = new Set(existing.manifestJson.capabilities ?? []);
-      requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
+      addedCapabilities = bundleManifest.capabilities.filter((capability) => !approved.has(capability));
     }
+    const requiresApproval = addedCapabilities.length > 0;
     const rebindPackage = !preservePackagePath && install.distribution && existing.packagePath !== install.localPath && existing.status !== "uninstalled";
     const refreshDistribution = install.distribution && !isDeepStrictEqual(bundleManifest, existing.manifestJson);
     if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution) return;
@@ -331,7 +332,20 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    if (requiresApproval) return "upgrade_pending";
+    if (requiresApproval) {
+      // The plugin will not start until an operator approves the new
+      // capabilities. Say so at warn, with the capability list, so the cause
+      // is visible in the logs and an alert rule can match on it.
+      deps.logger.warn(
+        {
+          pluginKey: install.pluginKey,
+          version: bundleManifest.version,
+          addedCapabilities,
+        },
+        "bundled plugin requires approval for new capabilities; set to upgrade_pending and not started",
+      );
+      return "upgrade_pending";
+    }
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
