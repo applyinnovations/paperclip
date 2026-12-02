@@ -813,6 +813,49 @@ async function writeBridgeResponse(
   await client.rename(tempPath, responsePath);
 }
 
+/** The worker's steps for one bridge request, in order. `start` is before the
+ * first step; it is never reported. */
+type BridgeRequestPhase = "start" | "stat" | "read" | "authorize" | "forward" | "respond";
+
+/**
+ * Wall-clock time per phase of one bridge request. Each `enter` closes the
+ * current phase. `describe` gives the current phase and the time spent in
+ * each phase so far, e.g. `phase forward, 10003ms: stat 412ms, read 455ms,
+ * authorize 0ms, forward 9136ms`, so a slow or timed-out request says whether
+ * the forwarded API call or a sandbox exec took the time.
+ */
+interface BridgeRequestTiming {
+  enter(phase: BridgeRequestPhase): void;
+  elapsedMs(): number;
+  describe(): string;
+}
+
+function createBridgeRequestTiming(now: () => number = Date.now): BridgeRequestTiming {
+  const startedAt = now();
+  let phase: BridgeRequestPhase = "start";
+  let phaseStartedAt = startedAt;
+  const spent: Array<[BridgeRequestPhase, number]> = [];
+  const close = (at: number) => {
+    if (phase !== "start") spent.push([phase, at - phaseStartedAt]);
+  };
+  return {
+    enter(next) {
+      const at = now();
+      close(at);
+      phase = next;
+      phaseStartedAt = at;
+    },
+    elapsedMs: () => now() - startedAt,
+    describe() {
+      const at = now();
+      const phases = [...spent];
+      if (phase !== "start") phases.push([phase, at - phaseStartedAt]);
+      const detail = phases.map(([name, ms]) => `${name} ${ms}ms`).join(", ");
+      return `phase ${phase}, ${at - startedAt}ms${detail ? `: ${detail}` : ""}`;
+    },
+  };
+}
+
 export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
@@ -957,7 +1000,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  const processRequestFile = async (
+    fileName: string,
+    timing: BridgeRequestTiming = createBridgeRequestTiming(),
+  ) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1001,6 +1047,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         return;
       }
       guard.finalized = true;
+      timing.enter("respond");
       // This finalize now owns delivery for the request, so drop a pending
       // backstop timer. The handler settled inside the grace, so the backstop no
       // longer needs to wait; `finalize` delivers the terminal response itself,
@@ -1045,6 +1092,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       await writeAbortedHandlerBackstop(fileName, guard, lastWriteError);
     };
     try {
+      timing.enter("stat");
       // Bound the read and its encoded/parsed copies before allocating. Built-in
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
@@ -1070,6 +1118,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         return;
       }
       let raw: string;
+      timing.enter("read");
       try {
         raw = await input.client.readTextFile(requestPath, readLimit);
       } catch (error) {
@@ -1112,6 +1161,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           completedAt: new Date().toISOString() });
         return;
       }
+      timing.enter("authorize");
       const denialReason = await authorizeRequest(request);
       if (denialReason) {
         await finalize({
@@ -1137,6 +1187,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // claim, so `finalize` writes the real response.
       let response: SandboxCallbackBridgeResponse;
       let handlerReturned = false;
+      timing.enter("forward");
       try {
         const { bodyEncoding, ...forwardRequest } = request;
         const result = await input.handleRequest({ ...forwardRequest,
@@ -1567,6 +1618,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
         for (const fileName of actionableFileNames) {
           if (stopping && Date.now() >= stopDeadline) break;
           inFlight += 1;
+          // Per-phase timing for this attempt, read by the slow-request log and
+          // the timeout message below.
+          const requestTiming = createBridgeRequestTiming();
           try {
             // A request is run-time work, not startup work. Wrap it in a
             // `sandbox.callbackBridge.relayRequest` span, so its read, write, and
@@ -1580,15 +1634,22 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, requestTiming),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, requestTiming),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
             );
             lastSuccessfulIterationAt = Date.now();
+            if (requestTiming.elapsedMs() >= iterationTimeoutMs / 2) {
+              // Slow but inside the budget: log where the time went, so a
+              // latency rise shows before requests start to time out.
+              console.warn(
+                `[paperclip] sandbox callback bridge slow request ${fileName}: ${requestTiming.describe()}`,
+              );
+            }
           } catch (error) {
             // A single request attempt failed or hung. Run the same recovery
             // pass the loop previously died on — abort the in-flight handler
@@ -1598,7 +1659,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // loop serves the retry; the old terminal catch left every later
             // request to strand instead.
             const message = buildWorkerFailureMessage(error);
-            await surfaceRunError(new Error(message));
+            // The run trace and the server log name the phase the request was
+            // in and each phase's time, so a timeout tells a slow API forward
+            // from a slow sandbox exec. The caller's response keeps the plain
+            // message.
+            await surfaceRunError(new Error(`${message} (${requestTiming.describe()})`));
             try {
               await failPendingRequests(message, { abandonInFlight: true });
             } catch (failPendingError) {
