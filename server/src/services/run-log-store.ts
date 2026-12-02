@@ -10,6 +10,15 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+import { enforceDirectoryByteBudget, readByteBudgetEnv } from "./directory-byte-budget.js";
+
+/**
+ * Default byte budget for the local `data/run-logs` directory. Oldest finished
+ * logs are removed first once it is exceeded; logs mirrored to object storage
+ * stay readable from there. `PAPERCLIP_RUN_LOGS_MAX_BYTES` overrides it and
+ * `0` disables the cap.
+ */
+export const DEFAULT_RUN_LOGS_MAX_BYTES = 1024 * 1024 * 1024;
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -560,9 +569,26 @@ export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
 
 let cachedStore: RunLogStore | null = null;
 
+export function runLogBasePath() {
+  return process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+}
+
+/**
+ * Remove the oldest local run logs until `data/run-logs` fits its byte budget.
+ * Logs still being written (modified within the active grace window) are kept.
+ */
+export function enforceRunLogByteBudget(options: { now?: Date } = {}) {
+  return enforceDirectoryByteBudget(runLogBasePath(), {
+    maxBytes: readByteBudgetEnv("PAPERCLIP_RUN_LOGS_MAX_BYTES", DEFAULT_RUN_LOGS_MAX_BYTES),
+    now: options.now,
+    // Restore temporaries and in-flight writes are short-lived; never race them.
+    protect: filePath => filePath.endsWith(".restore"),
+  });
+}
+
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
-  const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+  const basePath = runLogBasePath();
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({

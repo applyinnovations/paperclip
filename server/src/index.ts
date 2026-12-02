@@ -133,6 +133,7 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, startProcessMetricsServer } from "./process-metrics.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
@@ -221,7 +222,9 @@ import { initializeAdapterSettings } from "./services/adapter-settings.js";
 import { migrateCloudConfiguration } from "./services/cloud-configuration-migration.js";
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
-import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceRunLogByteBudget, flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceWorkspaceOperationLogByteBudget } from "./services/workspace-operation-log-store.js";
+import { readWorktreeDiskWatermarkConfig, startWorktreeDiskWatermarkWorker, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -1494,6 +1497,7 @@ async function startServerWithDatabaseTeardown(
     hasPending: () => caseHandoffDeliveries.hasPending(),
   });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
+  let stopWorktreeDiskWatermark: (() => Promise<void>) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
   let unsubscribeNativeWorkspaceFinalization: (() => void) | undefined;
   let unsubscribeRetainedNativeSessionCleanup: (() => void) | undefined;
@@ -1687,6 +1691,40 @@ async function startServerWithDatabaseTeardown(
     }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
     await terminalWorkspaceWorker.ready;
+
+    // Keep the worktree volume under a hard watermark regardless of its size:
+    // log byte budgets, cleanup_failed retries, WIP persistence to GitHub and
+    // LRU worktree eviction (see worktree-disk-watermark.ts).
+    {
+      const watermarkConfig = readWorktreeDiskWatermarkConfig(resolvePaperclipInstanceRoot());
+      if (watermarkConfig.enabled) {
+        const intervalSeconds = Number(process.env.PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS ?? "");
+        const watermarkWorker = startWorktreeDiskWatermarkWorker({
+          service: worktreeDiskWatermarkService(db as any, {
+            config: watermarkConfig,
+            restorePoints: config.gitRestorePointsEnabled ? {
+              storage: storageService,
+              keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
+            } : undefined,
+            retryCleanupFailed: (limit, signal) => terminalWorkspaces.retryCleanupFailedWorkspaces(limit, signal),
+            enforceLogBudgets: async () => {
+              const [runLogs, operationLogs] = await Promise.all([enforceRunLogByteBudget(), enforceWorkspaceOperationLogByteBudget()]);
+              return { removedFiles: runLogs.removedFiles + operationLogs.removedFiles,
+                removedBytes: runLogs.removedBytes + operationLogs.removedBytes };
+            },
+          }),
+          intervalMs: Number.isFinite(intervalSeconds) && intervalSeconds >= 5 ? intervalSeconds * 1000 : 60_000,
+          canRun: () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
+          onResult: (result) => {
+            if (result.evicted > 0 || result.wipPersisted > 0 || result.cleanupFailedRecovered > 0
+              || (result.logBudget?.removedFiles ?? 0) > 0 || result.pressure) {
+              logger.info(result, "disk watermark sweep");
+            }
+          },
+        });
+        stopWorktreeDiskWatermark = () => watermarkWorker.stop();
+      }
+    }
 
     const adapterLoginReaper = createDeviceLoginReaper({
       store: createDbAdapterAuthSessionStore(db as any),
@@ -2151,6 +2189,9 @@ async function startServerWithDatabaseTeardown(
     const workspaceRecoveryStop = workspaceRecoveryWork.stop();
     await preDrain.run("workspace_recovery_stop", () => workspaceRecoveryStop);
     unregisterTerminalWorkspaceProbe?.();
+    await preDrain.run("worktree_disk_watermark_stop", async () => {
+      await stopWorktreeDiskWatermark?.();
+    });
     unsubscribeNativeWorkspaceSyncRetention?.();
 
     const prepareHotRestart = prepareHotRestartShutdown;

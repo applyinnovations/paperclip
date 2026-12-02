@@ -720,3 +720,64 @@ the old path. The workspace is
 rebuilt as a worktree of the shared clone at the standard location, with the saved commit
 and restore point imported and applied as before. Without a shared clone, the old
 behavior applies.
+
+## Disk watermark and worktree eviction
+
+Paperclip keeps the volume that holds `PAPERCLIP_HOME` below a hard watermark,
+however small that volume is. A background worker runs every minute
+(`PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS`, minimum 5) and, in order:
+
+1. **Caps log directories.** `data/run-logs` (default 1 GiB,
+   `PAPERCLIP_RUN_LOGS_MAX_BYTES`) and `data/workspace-operation-logs` (default
+   256 MiB, `PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES`) lose their oldest
+   files first once they pass the budget. Files written in the last 10 minutes
+   are kept. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap. Run logs
+   mirrored to object storage stay readable from the mirror. This runs every 10
+   minutes, and on every tick while the volume is above the high-water mark.
+2. **Retries `cleanup_failed` workspaces.** A cleanup that failed (for example
+   on a full disk) is retried after 30 minutes when the worktree is clean and
+   its HEAD is merged into the base or verified on the remote. Operators can
+   also retry one with `PATCH /api/execution-workspaces/:id`
+   `{"status":"archived"}`.
+3. **Evicts worktrees.** When `statfs` usage reaches
+   `PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT` (default 70), the worker ignores the
+   normal cooldowns and evicts least recently used idle worktrees, by issue
+   status: `done`/`cancelled`, then `backlog`, then `blocked`, then
+   `in_review`, until usage is below `PAPERCLIP_DISK_WATERMARK_LOW_PERCENT`
+   (default 50). Worktrees touched in the last
+   `PAPERCLIP_DISK_WATERMARK_MIN_IDLE_MINUTES` (default 10) are kept. Below the
+   watermark, worktrees with those statuses that have been idle for
+   `PAPERCLIP_WORKTREE_IDLE_EVICTION_MINUTES` (default 240; `0` disables) are
+   evicted. `todo` and `in_progress` worktrees, and any worktree with a queued
+   or running run, are never evicted.
+4. **Persists work in progress to GitHub.** Before an eviction, and for any
+   worktree idle for `PAPERCLIP_WORKTREE_WIP_GRACE_MINUTES` (default 15; `0`
+   disables the standalone pass), dirty or unpushed work is committed as
+   `wip(<ISSUE>): persist uncommitted work (...)` and pushed to the issue
+   branch, or to `wip/<ISSUE>-<sha>` when that push is rejected. Only agents
+   with the `write` GitHub token profile push; `review` and `read-only` roles
+   are skipped. Secret-like paths (`.env`, private keys, credential files),
+   files over 50 MB, added lines matching known token formats, a failing
+   repository hook, and a merge or rebase in progress all abort the commit
+   and leave the tree as it was. The base branch is never pushed to.
+
+Eviction uses the same verified expiration as
+[Git workspace restore points](#git-workspace-restore-points): it removes a
+worktree only when it can rebuild the exact contents from the shared `.git`
+store and GitHub, or from a restore point when
+`PAPERCLIP_GIT_RESTORE_POINTS_ENABLED=true`. The next run re-materializes
+the worktree. A dirty worktree that cannot be pushed and has no restore point
+stays on disk and is logged with its skip reason.
+
+Logs: `execution_workspace.disk_watermark_eviction`,
+`execution_workspace.wip_persistence`, and a `disk watermark sweep` summary
+with the usage before and after. When the volume stays above the high-water
+mark and nothing can be evicted, `execution_workspace.disk_watermark_exhausted`
+is logged. Set `PAPERCLIP_DISK_WATERMARK_DRY_RUN=true` to log candidates
+without changing anything, or `PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED=false`
+to turn the worker off. `PAPERCLIP_DISK_WATERMARK_PATH` overrides the measured
+path (default: the instance root).
+
+Log writes for workspace operations never fail the operation: on `ENOSPC`,
+`EDQUOT` or a read-only log volume, the log line goes to the server's stderr
+instead, so a cleanup can still free space on a full disk.
