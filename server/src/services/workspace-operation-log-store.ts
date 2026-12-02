@@ -3,6 +3,36 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { notFound } from "../errors.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { createDirectoryByteLedger, readByteBudgetEnv, type DirectoryByteLedger } from "./directory-byte-budget.js";
+
+/**
+ * Default byte budget for `data/workspace-operation-logs`. Oldest files are
+ * removed first once the directory grows past it, so the logs can never fill
+ * the volume. `PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES` overrides it; `0`
+ * disables the cap.
+ */
+export const DEFAULT_WORKSPACE_OPERATION_LOGS_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Errors that mean the log volume cannot take more bytes. Workspace operations
+ * (cleanup above all, because cleanup is what frees the disk) must keep running
+ * when they happen, so the store degrades to a best-effort stderr line instead
+ * of throwing.
+ */
+const LOG_WRITE_DEGRADE_CODES = new Set(["ENOSPC", "EDQUOT", "EROFS", "EMFILE", "ENFILE", "EIO", "EFBIG"]);
+
+export function isLogWriteDegradeError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && LOG_WRITE_DEGRADE_CODES.has(code);
+}
+
+function writeDegradedLogLine(line: string) {
+  try {
+    process.stderr.write(`[workspace-operation-log] ${line}\n`);
+  } catch {
+    // stderr is best-effort too.
+  }
+}
 
 export type WorkspaceOperationLogStoreType = "local_file";
 
@@ -50,7 +80,20 @@ function resolveWithin(basePath: string, relativePath: string) {
   return resolved;
 }
 
-function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceOperationLogStore {
+export function createLocalFileWorkspaceOperationLogStore(basePath: string,
+  options: { byteBudget?: DirectoryByteLedger } = {}): WorkspaceOperationLogStore {
+  // Log refs whose file could not be created or extended. Their operation keeps
+  // running; finalize reports the bytes that did land (or 0).
+  const degraded = new Set<string>();
+  const degrade = (logRef: string, error: unknown, detail: string) => {
+    if (!isLogWriteDegradeError(error)) throw error;
+    if (!degraded.has(logRef)) {
+      if (degraded.size >= 4096) degraded.delete(degraded.values().next().value!);
+      degraded.add(logRef);
+      writeDegradedLogLine(`log writes for ${logRef} degraded to stderr (${(error as NodeJS.ErrnoException).code}): ${detail}`);
+    }
+  };
+
   async function ensureDir(relativeDir: string) {
     const dir = resolveWithin(basePath, relativeDir);
     await fs.mkdir(dir, { recursive: true });
@@ -101,10 +144,14 @@ function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceO
       const operationId = safeSegments(input.operationId)[0]!;
       const relDir = companyId;
       const relPath = path.join(relDir, `${operationId}.ndjson`);
-      await ensureDir(relDir);
-
       const absPath = resolveWithin(basePath, relPath);
-      await fs.writeFile(absPath, "", "utf8");
+      try {
+        await ensureDir(relDir);
+        await fs.writeFile(absPath, "", "utf8");
+      } catch (error) {
+        // A full disk must never stop the operation (cleanup is what frees it).
+        degrade(relPath, error, "begin");
+      }
 
       return { store: "local_file", logRef: relPath };
     },
@@ -117,7 +164,26 @@ function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceO
         stream: event.stream,
         chunk: event.chunk,
       });
-      await fs.appendFile(absPath, `${line}\n`, "utf8");
+      if (degraded.has(handle.logRef)) {
+        writeDegradedLogLine(line);
+        return;
+      }
+      const persisted = `${line}\n`;
+      const bytes = Buffer.byteLength(persisted, "utf8");
+      // Over the hard byte cap the line goes to stderr, like a full disk.
+      if (options.byteBudget && !await options.byteBudget.admit(bytes)) {
+        degrade(handle.logRef, Object.assign(new Error("workspace-operation-logs byte budget reached"), { code: "EFBIG" }), "byte budget");
+        writeDegradedLogLine(line);
+        return;
+      }
+      try {
+        await fs.appendFile(absPath, persisted, "utf8");
+        options.byteBudget?.commit(bytes);
+      } catch (error) {
+        options.byteBudget?.release(bytes);
+        degrade(handle.logRef, error, "append");
+        writeDegradedLogLine(line);
+      }
     },
 
     async finalize(handle) {
@@ -126,7 +192,11 @@ function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceO
       }
       const absPath = resolveWithin(basePath, handle.logRef);
       const stat = await fs.stat(absPath).catch(() => null);
-      if (!stat) throw notFound("Workspace operation log not found");
+      if (!stat) {
+        if (degraded.delete(handle.logRef)) return { bytes: 0, compressed: false };
+        throw notFound("Workspace operation log not found");
+      }
+      degraded.delete(handle.logRef);
 
       const hash = await sha256File(absPath);
       return {
@@ -150,10 +220,28 @@ function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceO
 
 let cachedStore: WorkspaceOperationLogStore | null = null;
 
+export function workspaceOperationLogBasePath() {
+  return process.env.WORKSPACE_OPERATION_LOG_BASE_PATH
+    ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "workspace-operation-logs");
+}
+
+let operationLogLedger: DirectoryByteLedger | null = null;
+
+/** The hard byte cap on `data/workspace-operation-logs`, shared by appends and the oldest-first prune. */
+export function workspaceOperationLogByteLedger() {
+  operationLogLedger ??= createDirectoryByteLedger(workspaceOperationLogBasePath(), {
+    maxBytes: () => readByteBudgetEnv("PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES", DEFAULT_WORKSPACE_OPERATION_LOGS_MAX_BYTES),
+  });
+  return operationLogLedger;
+}
+
 export function getWorkspaceOperationLogStore() {
   if (cachedStore) return cachedStore;
-  const basePath = process.env.WORKSPACE_OPERATION_LOG_BASE_PATH
-    ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "workspace-operation-logs");
-  cachedStore = createLocalFileWorkspaceOperationLogStore(basePath);
+  cachedStore = createLocalFileWorkspaceOperationLogStore(workspaceOperationLogBasePath(), { byteBudget: workspaceOperationLogByteLedger() });
   return cachedStore;
+}
+
+/** Remove the oldest workspace operation logs until the directory fits its byte budget. */
+export function enforceWorkspaceOperationLogByteBudget() {
+  return workspaceOperationLogByteLedger().enforce();
 }

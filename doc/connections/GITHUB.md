@@ -271,7 +271,8 @@ host services, each behind its own capability:
   `X-GitHub-Delivery`, because a valid signature does not prevent replay.
 - `ctx.githubApp.recordPushEvidence({ headers, rawBody })`
   (`github.push-provenance.record`) records GitHub's own `push` evidence
-  (repository, ref, before and after SHAs, `forced`). The host re-verifies the
+  (repository, ref, before and after SHAs, `forced`, `sender.login`,
+  `sender.type`). The host re-verifies the
   signature and takes the company from the verified App. Redelivery is
   idempotent.
 - `ctx.githubApp.listBranchUpdates({ repository, ref, afterSha?, cursor?, limit? })`
@@ -303,6 +304,16 @@ runs, so pruning a run cannot erase what it pushed, and `isTerminal: true` with
 | `confirmed` | GitHub's evidence matches exactly one run's report. Only this state names a single `agentId`/`runId`/`issueId`. |
 | `unattributed` | GitHub reported it and no run did. Examples: the web UI, the REST API, an unmanaged client, or a report that failed. |
 | `ambiguous` | Two or more runs reported the same transition. All of them are listed in `pushers`. |
+
+Every update evidenced by GitHub also carries `githubSenderLogin` and
+`githubSenderType`: the `sender.login` and `sender.type` (`User`, `Bot`,
+`Organization`, ...) of the first verified `push` delivery for that transition.
+A later delivery never overwrites them. They are null before evidence arrives,
+when the payload has no usable sender, and for evidence recorded before the
+host stored senders. The sender is GitHub's account, not a Paperclip identity:
+a gate may use a `User` sender to accept an `unattributed` human push, but a
+null or `Bot` sender, or a login of one of the company's own agents, gives no
+such assurance.
 
 Pages are oldest first. `complete` is true only when `nextCursor` is null, and
 there is no silent cap. A merge gate must treat anything short of a complete
