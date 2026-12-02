@@ -1,6 +1,6 @@
 # Distribution catalog that changes at runtime (`PAPERCLIP_DISTRIBUTION_CATALOG_WATCH`) and a pinned-image sync for it
 
-- Branch: `APP-2268-build-plugin-pins-upgrade-the-running-server-no-pod-rollout`
+- Branch: `APP-2268-build-plugin-pins-upgrade-the-running-server-no-pod-rollout` ([#238](https://github.com/applyinnovations/paperclip/pull/238))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr
 
