@@ -91,6 +91,7 @@ ACP fields (only when engine="acp"):
 Operational fields:
 - timeoutSec (number, optional): run timeout in seconds
 - graceSec (number, optional): SIGTERM grace period in seconds
+- idleAfterResultSec (number, optional; default PAPERCLIP_IDLE_AFTER_RESULT_SEC, else 0 = off): sandbox CLI runs only. After Claude's final result event, end the run when Claude writes no further output for this many seconds (SIGTERM, then SIGKILL after graceSec). Pending background tasks or ScheduleWakeups otherwise keep \`claude --print\` open until the sandbox shuts down. The run succeeds with stop reason "idle_after_result".
 
 Notes:
 - Claude Opus 5.5 uses model ID \`claude-opus-5-5\` and requires Claude Code v2.1.280 or later.

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb } from "@paperclipai/db";
+import { agents, companies, companyMemberships, createDb } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
+import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { projectService } from "../services/projects.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -28,6 +29,7 @@ if (!support.supported) {
       { id: reviewerId, companyId, name: "Code Reviewer", adapterType: "process", status: "idle" },
       { id: engineerId, companyId, name: "Engineer", adapterType: "process", status: "idle" },
     ]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user-1", status: "active" });
     return { companyId, reviewerId, engineerId };
   }
 
@@ -90,6 +92,118 @@ if (!support.supported) {
       skipProjectDefaultExecutionStages: true,
     });
     expect((await issues.getById(agentAttempt.id))?.executionPolicy).toMatchObject(reviewBy(reviewerId));
+  });
+
+  describe("human-assigned issues", () => {
+    const shaReviewBy = (agentId: string) => ({
+      stages: [{ type: "review" as const, requireReviewedSha: true, participants: [{ type: "agent" as const, agentId }] }],
+    });
+
+    it.each([
+      ["no executionPolicy", {}],
+      ["executionPolicy: null", { executionPolicy: null }],
+    ])("does not inherit the project default when created with %s", async (_label, policyInput) => {
+      const { companyId, reviewerId, engineerId } = await fixture();
+      const project = await projectService(db).create(companyId, { name: "Build", executionWorkspacePolicy: policyWith(shaReviewBy(reviewerId)) });
+      const issues = issueService(db);
+      const handoff = await issues.create(companyId, {
+        title: "Board hand-off",
+        projectId: project.id,
+        assigneeUserId: "board-user-1",
+        createdByAgentId: engineerId,
+        status: "todo",
+        ...policyInput,
+      } as never);
+      expect((await issues.getById(handoff.id))?.executionPolicy ?? null).toBeNull();
+
+      const boardHandoff = await issues.create(companyId, {
+        title: "Board-created hand-off",
+        projectId: project.id,
+        assigneeUserId: "board-user-1",
+        createdByUserId: "board-user-1",
+        status: "todo",
+        ...policyInput,
+      } as never);
+      expect((await issues.getById(boardHandoff.id))?.executionPolicy ?? null).toBeNull();
+    });
+
+    it("keeps stages the caller passes explicitly", async () => {
+      const { companyId, reviewerId, engineerId } = await fixture();
+      const project = await projectService(db).create(companyId, { name: "Build", executionWorkspacePolicy: policyWith(shaReviewBy(reviewerId)) });
+      const issues = issueService(db);
+      const own = await issues.create(companyId, {
+        title: "Hand-off with its own approval",
+        projectId: project.id,
+        assigneeUserId: "board-user-1",
+        createdByAgentId: engineerId,
+        executionPolicy: { stages: [{ type: "approval", participants: [{ type: "agent", agentId: engineerId }] }] } as never,
+      });
+      const saved = await issues.getById(own.id);
+      expect(saved?.executionPolicy).toMatchObject({
+        stages: [{ type: "approval", participants: [{ agentId: engineerId }] }],
+      });
+      expect((saved?.executionPolicy as { stages: unknown[] }).stages).toHaveLength(1);
+    });
+
+    it("still gives agent-assigned issues the default stages", async () => {
+      const { companyId, reviewerId, engineerId } = await fixture();
+      const project = await projectService(db).create(companyId, { name: "Build", executionWorkspacePolicy: policyWith(shaReviewBy(reviewerId)) });
+      const issues = issueService(db);
+      const build = await issues.create(companyId, {
+        title: "Build it",
+        projectId: project.id,
+        assigneeAgentId: engineerId,
+        createdByAgentId: engineerId,
+      });
+      expect((await issues.getById(build.id))?.executionPolicy).toMatchObject(shaReviewBy(reviewerId));
+    });
+
+    it("moves straight to done without a review stage", async () => {
+      const { companyId, reviewerId, engineerId } = await fixture();
+      const project = await projectService(db).create(companyId, { name: "Build", executionWorkspacePolicy: policyWith(shaReviewBy(reviewerId)) });
+      const issues = issueService(db);
+      const handoff = await issues.create(companyId, {
+        title: "Board hand-off",
+        projectId: project.id,
+        assigneeUserId: "board-user-1",
+        createdByAgentId: engineerId,
+        status: "in_progress",
+      });
+      const existing = (await issues.getById(handoff.id))!;
+      const policy = normalizeIssueExecutionPolicy(existing.executionPolicy ?? null);
+      expect(policy).toBeNull();
+
+      const transition = applyIssueExecutionPolicyTransition({
+        issue: existing,
+        policy,
+        previousPolicy: policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: null, userId: "board-user-1" },
+      });
+      expect(transition.patch.status ?? "done").toBe("done");
+      expect(transition.patch.assigneeAgentId ?? null).not.toBe(reviewerId);
+      expect(transition.patch.executionState ?? null).toBeNull();
+      expect(transition.decision).toBeUndefined();
+
+      // Contrast: had the project default been applied, the same request
+      // would route to the Code Reviewer instead of closing.
+      const defaulted = applyIssueExecutionPolicyTransition({
+        issue: { ...existing, assigneeUserId: null, assigneeAgentId: engineerId },
+        policy: normalizeIssueExecutionPolicy(shaReviewBy(reviewerId)),
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: engineerId, userId: null },
+      });
+      expect(defaulted.patch.status).toBe("in_review");
+
+      const done = await issues.update(handoff.id, { status: "done", ...transition.patch });
+      expect(done?.status).toBe("done");
+      const saved = await issues.getById(handoff.id);
+      expect(saved?.status).toBe("done");
+      expect(saved?.assigneeAgentId ?? null).toBeNull();
+      expect(saved?.executionState ?? null).toBeNull();
+    });
   });
 
   it("initializes stage 0 cleanly when an issue is created directly in in_review", async () => {

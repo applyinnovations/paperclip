@@ -66,11 +66,13 @@ export interface RunProcessResult {
   // duplex control channel died before a clean completion.
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
+  idleAfterResult?: import("./sandbox-idle-after-result.js").IdleAfterResultStopEvidence | null; // sandbox-idle-after-result.ts
 }
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
   graceMs?: number;
+  idleAfterResultMs?: number; // sandbox only; 0 or absent disables it (sandbox-idle-after-result.ts)
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
