@@ -11,8 +11,10 @@ import path from "node:path";
  * mtime) until the total fits the budget.
  *
  * Files written within `activeGraceMs` are treated as live (a run still
- * appending to its log) and are never removed, even when the budget is still
- * exceeded afterwards. Symlinks are never followed or removed.
+ * appending to its log) and are never removed. Pruning alone therefore cannot
+ * bound a directory whose live files keep growing; writers enforce the hard cap
+ * through `createDirectoryByteLedger`, which refuses appends that would exceed
+ * the budget. Symlinks are never followed or removed.
  */
 export type DirectoryByteBudgetResult = {
   root: string;
@@ -50,6 +52,8 @@ export async function enforceDirectoryByteBudget(root: string, options: {
   maxBytes: number;
   now?: Date;
   activeGraceMs?: number;
+  /** Prune down to this many bytes instead of `maxBytes` (headroom for later writes). */
+  targetBytes?: number;
   /** Absolute paths that must never be removed (for example open log handles). */
   protect?: (filePath: string) => boolean;
 }): Promise<DirectoryByteBudgetResult> {
@@ -61,11 +65,12 @@ export async function enforceDirectoryByteBudget(root: string, options: {
   await collectFiles(root, files);
   result.totalBytes = files.reduce((sum, file) => sum + file.bytes, 0);
   result.remainingBytes = result.totalBytes;
-  if (result.totalBytes <= options.maxBytes) return result;
+  const target = Math.min(options.maxBytes, Math.max(0, options.targetBytes ?? options.maxBytes));
+  if (result.totalBytes <= target) return result;
   const activeAfter = (options.now ?? new Date()).getTime() - (options.activeGraceMs ?? DEFAULT_LOG_ACTIVE_GRACE_MS);
   files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
   for (const file of files) {
-    if (result.remainingBytes <= options.maxBytes) break;
+    if (result.remainingBytes <= target) break;
     if (file.mtimeMs > activeAfter) break;
     if (options.protect?.(file.path)) continue;
     try {
@@ -82,6 +87,96 @@ export async function enforceDirectoryByteBudget(root: string, options: {
     }
   }
   return result;
+}
+
+/**
+ * Hard write admission for a byte-budgeted directory.
+ *
+ * Every writer asks `admit(bytes)` before appending. The ledger keeps a running
+ * total (seeded by one directory scan and resynchronised by every prune). When
+ * a write would exceed `maxBytes` it prunes the oldest closed files down to
+ * `targetBytes`; if live files alone still fill the budget the write is refused
+ * and the caller drops it. The directory therefore never grows past
+ * `maxBytes` through admitted writers, however long a log keeps appending.
+ *
+ * A refused write does not rescan the directory again until `pruneCooldownMs`
+ * has passed, so a writer stuck at the cap costs no I/O per line.
+ */
+export type DirectoryByteLedger = {
+  readonly maxBytes: number;
+  admit(bytes: number): Promise<boolean>;
+  /** Return bytes that were admitted but never written (for example a failed append). */
+  release(bytes: number): void;
+  /** Prune oldest-first to the budget and resynchronise the running total. */
+  enforce(): Promise<DirectoryByteBudgetResult>;
+  usedBytes(): number | null;
+};
+
+export function createDirectoryByteLedger(root: string, options: {
+  maxBytes: number | (() => number);
+  /** Fraction of the budget a prune leaves in use. Defaults to 0.9. */
+  targetRatio?: number;
+  activeGraceMs?: number;
+  pruneCooldownMs?: number;
+  protect?: (filePath: string) => boolean;
+  now?: () => Date;
+}): DirectoryByteLedger {
+  const maxBytes = () => typeof options.maxBytes === "function" ? options.maxBytes() : options.maxBytes;
+  const now = options.now ?? (() => new Date());
+  const cooldownMs = options.pruneCooldownMs ?? 5_000;
+  let used: number | null = null;
+  let lastPruneAt = Number.NEGATIVE_INFINITY;
+  let pruning: Promise<DirectoryByteBudgetResult> | null = null;
+  let admittedDuringScan = 0;
+  const take = (bytes: number) => {
+    used! += bytes;
+    if (pruning) admittedDuringScan += bytes;
+    return true;
+  };
+
+  function prune(target?: number) {
+    pruning ??= (async () => {
+      const limit = maxBytes();
+      admittedDuringScan = 0;
+      try {
+        const result = await enforceDirectoryByteBudget(root, {
+          maxBytes: limit, targetBytes: target ?? limit, now: now(), activeGraceMs: options.activeGraceMs, protect: options.protect,
+        });
+        // Bytes admitted while the scan ran may or may not be in its total.
+        // Count them again: over-counting only makes the cap stricter.
+        used = result.remainingBytes + admittedDuringScan;
+        return result;
+      } finally {
+        lastPruneAt = now().getTime();
+        pruning = null;
+      }
+    })();
+    return pruning;
+  }
+
+  return {
+    get maxBytes() { return maxBytes(); },
+    async admit(bytes) {
+      const limit = maxBytes();
+      if (!(limit > 0)) return true;
+      if (bytes > limit) return false;
+      // A failed scan refuses the write (fail closed) until the cooldown passes.
+      if (used === null) {
+        if (now().getTime() - lastPruneAt < cooldownMs) return false;
+        if (!await prune().then(() => true, () => false) || used === null) return false;
+      }
+      if (used + bytes <= limit) return take(bytes);
+      if (now().getTime() - lastPruneAt < cooldownMs) return false;
+      await prune(Math.floor(limit * (options.targetRatio ?? 0.9))).catch(() => undefined);
+      if (used + bytes <= limit) return take(bytes);
+      return false;
+    },
+    release(bytes) {
+      if (used !== null) used = Math.max(0, used - bytes);
+    },
+    enforce: () => prune(),
+    usedBytes: () => used,
+  };
 }
 
 const SIZE_UNITS: Record<string, number> = {

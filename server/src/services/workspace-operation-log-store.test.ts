@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLocalFileWorkspaceOperationLogStore } from "./workspace-operation-log-store.js";
+import { createDirectoryByteLedger } from "./directory-byte-budget.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -49,5 +50,23 @@ describe("workspace operation log store on a full disk", () => {
     const store = createLocalFileWorkspaceOperationLogStore(root);
     vi.spyOn(fsp, "writeFile").mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }));
     await expect(store.begin({ companyId: "company", operationId: "x" })).rejects.toThrow("denied");
+  });
+});
+
+describe("workspace operation log byte cap", () => {
+  it("diverts appends beyond the hard cap to stderr so a live log cannot outgrow it", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "op-log-")); roots.push(root);
+    const store = createLocalFileWorkspaceOperationLogStore(root, {
+      byteBudget: createDirectoryByteLedger(root, { maxBytes: 2048, pruneCooldownMs: 0 }),
+    });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const handle = await store.begin({ companyId: "company", operationId: "long-op" });
+    for (let index = 0; index < 200; index += 1) {
+      await store.append(handle, { stream: "stdout", chunk: `line ${index} ${"y".repeat(60)}`, ts: "t" });
+    }
+    const summary = await store.finalize(handle);
+    expect(summary.bytes).toBeLessThanOrEqual(2048);
+    expect((await readFile(path.join(root, handle.logRef))).length).toBeLessThanOrEqual(2048);
+    expect(stderr.mock.calls.map(call => String(call[0])).join("")).toContain("line 199");
   });
 });

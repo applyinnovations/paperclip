@@ -42,6 +42,7 @@ export type WorkspaceWipOutcome =
   | "skipped_branch_mismatch"
   | "skipped_secret"
   | "skipped_large_file"
+  | "skipped_unverified_history"
   | "commit_rejected"
   | "failed";
 
@@ -70,6 +71,8 @@ export type WorkspaceWipInput = {
 
 export const WIP_COMMIT_AUTHOR = { name: "Paperclip", email: "paperclip-wip@users.noreply.github.com" } as const;
 const MAX_WIP_FILE_BYTES = 50 * 1024 * 1024;
+/** Outgoing commits inspected before a push; a longer unpublished range is refused rather than pushed unchecked. */
+export const MAX_WIP_OUTGOING_COMMITS = 500;
 
 const SECRET_PATH_PATTERNS: RegExp[] = [
   /^\.env(\..+)?$/i,
@@ -137,6 +140,36 @@ function errorDetail(error: unknown) {
   return text.replace(/https?:\/\/[^\s@]+@/g, "https://***@").slice(0, 500);
 }
 
+type Git = (args: string[], options?: { maxBuffer?: number }) => Promise<string>;
+
+/**
+ * Apply the secret-path, secret-content and size guards to every commit HEAD
+ * would publish. `exclude` lists commits already on the remote; everything
+ * reachable from HEAD but not from them is outgoing.
+ */
+export async function inspectOutgoingHistory(git: Git, exclude: string[]): Promise<WorkspaceWipResult | null> {
+  const range = ["HEAD", "--not", "--remotes", ...exclude, "--"];
+  const commits = (await git(["rev-list", `--max-count=${MAX_WIP_OUTGOING_COMMITS + 1}`, ...range])).split("\n").filter(Boolean);
+  if (commits.length === 0) return null;
+  if (commits.length > MAX_WIP_OUTGOING_COMMITS) {
+    return result("skipped_unverified_history", { detail: `more than ${MAX_WIP_OUTGOING_COMMITS} unpublished commits` });
+  }
+  // Merges are compared with their first parent so content they bring in is
+  // inspected too (over-inspecting already published content is harmless).
+  const logArgs = ["log", "--no-color", "--no-ext-diff", "--no-renames", "--diff-merges=first-parent", "--diff-filter=ACMRT"];
+  const paths = (await git([...logArgs, "--name-only", "--format=", "-z", ...range])).split("\0").map(file => file.trim()).filter(Boolean);
+  const secretPath = paths.find(isSecretLikePath);
+  if (secretPath) return result("skipped_secret", { detail: `unpublished commit adds secret-like path ${secretPath}` });
+  const patch = await git([...logArgs, "-p", "-U0", "--text", "--format=", ...range], { maxBuffer: 256 * 1024 * 1024 });
+  if (findSecretLikeAddedLine(patch)) return result("skipped_secret", { detail: "an unpublished commit adds lines matching a credential pattern" });
+  // Blobs at or above the limit are omitted from the object walk and printed as `~<sha>`.
+  const objects = await git(["rev-list", "--objects", `--filter=blob:limit=${MAX_WIP_FILE_BYTES + 1}`, "--filter-print-omitted", ...range],
+    { maxBuffer: 256 * 1024 * 1024 });
+  const large = objects.split("\n").find(line => line.startsWith("~"));
+  if (large) return result("skipped_large_file", { detail: `unpublished blob ${large.slice(1, 13)} exceeds ${MAX_WIP_FILE_BYTES} bytes` });
+  return null;
+}
+
 export async function persistWorkspaceWip(input: WorkspaceWipInput): Promise<WorkspaceWipResult> {
   if (input.tokenProfile !== "write") return result("skipped_read_only", { detail: `token profile ${input.tokenProfile}` });
   const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
@@ -198,16 +231,26 @@ export async function persistWorkspaceWip(input: WorkspaceWipInput): Promise<Wor
     const auth = await input.resolveGitAuth(input.repoUrl);
     const remoteEnv = { ...auth?.env };
     const configArgs = auth?.configArgs ?? [];
+    // Commits known to be on the remote; the outgoing-history guard skips them.
+    const publishedTips: string[] = [];
     const onRemote = input.isCommitOnRemote ?? (async (commit: string) => {
       const listed = await git(["ls-remote", "--heads", "--", input.repoUrl, `refs/heads/${input.branchName}`],
         { env: remoteEnv, configArgs });
       const remoteSha = listed.trim().split(/\s+/)[0];
       if (!remoteSha) return false;
+      if (/^[0-9a-f]{40,64}$/.test(remoteSha) && await git(["cat-file", "-e", `${remoteSha}^{commit}`]).then(() => true, () => false)) {
+        publishedTips.push(remoteSha);
+      }
       if (remoteSha === commit) return true;
       // The remote branch may already contain HEAD (someone pushed on top).
       return git(["merge-base", "--is-ancestor", commit, remoteSha]).then(() => true, () => false);
     });
-    if (!committed && await onRemote(headSha)) return result("already_on_remote", { headSha, remoteRef: `refs/heads/${input.branchName}` });
+    if (await onRemote(headSha)) {
+      if (!committed) return result("already_on_remote", { headSha, remoteRef: `refs/heads/${input.branchName}` });
+    } else {
+      const refused = await inspectOutgoingHistory(git, publishedTips);
+      if (refused) return { ...refused, committed, headSha };
+    }
 
     const push = (ref: string) => git(["push", "--porcelain", "--", input.repoUrl, `HEAD:${ref}`], { env: remoteEnv, configArgs });
     const issueRef = `refs/heads/${input.branchName}`;

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { notFound } from "../errors.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { enforceDirectoryByteBudget, readByteBudgetEnv } from "./directory-byte-budget.js";
+import { createDirectoryByteLedger, readByteBudgetEnv, type DirectoryByteLedger } from "./directory-byte-budget.js";
 
 /**
  * Default byte budget for `data/workspace-operation-logs`. Oldest files are
@@ -80,7 +80,8 @@ function resolveWithin(basePath: string, relativePath: string) {
   return resolved;
 }
 
-export function createLocalFileWorkspaceOperationLogStore(basePath: string): WorkspaceOperationLogStore {
+export function createLocalFileWorkspaceOperationLogStore(basePath: string,
+  options: { byteBudget?: DirectoryByteLedger } = {}): WorkspaceOperationLogStore {
   // Log refs whose file could not be created or extended. Their operation keeps
   // running; finalize reports the bytes that did land (or 0).
   const degraded = new Set<string>();
@@ -167,9 +168,18 @@ export function createLocalFileWorkspaceOperationLogStore(basePath: string): Wor
         writeDegradedLogLine(line);
         return;
       }
+      const persisted = `${line}\n`;
+      const bytes = Buffer.byteLength(persisted, "utf8");
+      // Over the hard byte cap the line goes to stderr, like a full disk.
+      if (options.byteBudget && !await options.byteBudget.admit(bytes)) {
+        degrade(handle.logRef, Object.assign(new Error("workspace-operation-logs byte budget reached"), { code: "EFBIG" }), "byte budget");
+        writeDegradedLogLine(line);
+        return;
+      }
       try {
-        await fs.appendFile(absPath, `${line}\n`, "utf8");
+        await fs.appendFile(absPath, persisted, "utf8");
       } catch (error) {
+        options.byteBudget?.release(bytes);
         degrade(handle.logRef, error, "append");
         writeDegradedLogLine(line);
       }
@@ -214,16 +224,23 @@ export function workspaceOperationLogBasePath() {
     ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "workspace-operation-logs");
 }
 
+let operationLogLedger: DirectoryByteLedger | null = null;
+
+/** The hard byte cap on `data/workspace-operation-logs`, shared by appends and the oldest-first prune. */
+export function workspaceOperationLogByteLedger() {
+  operationLogLedger ??= createDirectoryByteLedger(workspaceOperationLogBasePath(), {
+    maxBytes: () => readByteBudgetEnv("PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES", DEFAULT_WORKSPACE_OPERATION_LOGS_MAX_BYTES),
+  });
+  return operationLogLedger;
+}
+
 export function getWorkspaceOperationLogStore() {
   if (cachedStore) return cachedStore;
-  cachedStore = createLocalFileWorkspaceOperationLogStore(workspaceOperationLogBasePath());
+  cachedStore = createLocalFileWorkspaceOperationLogStore(workspaceOperationLogBasePath(), { byteBudget: workspaceOperationLogByteLedger() });
   return cachedStore;
 }
 
 /** Remove the oldest workspace operation logs until the directory fits its byte budget. */
-export function enforceWorkspaceOperationLogByteBudget(options: { now?: Date } = {}) {
-  return enforceDirectoryByteBudget(workspaceOperationLogBasePath(), {
-    maxBytes: readByteBudgetEnv("PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES", DEFAULT_WORKSPACE_OPERATION_LOGS_MAX_BYTES),
-    now: options.now,
-  });
+export function enforceWorkspaceOperationLogByteBudget() {
+  return workspaceOperationLogByteLedger().enforce();
 }

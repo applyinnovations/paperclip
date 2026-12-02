@@ -2,7 +2,8 @@ import { mkdtemp, mkdir, readdir, rm, utimes, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { enforceDirectoryByteBudget, parseByteSize, readByteBudgetEnv } from "./directory-byte-budget.js";
+import { appendFile, stat } from "node:fs/promises";
+import { createDirectoryByteLedger, enforceDirectoryByteBudget, parseByteSize, readByteBudgetEnv } from "./directory-byte-budget.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -60,6 +61,67 @@ describe("enforceDirectoryByteBudget", () => {
     const root = await mkdtemp(path.join(tmpdir(), "byte-budget-")); roots.push(root);
     await file(root, "a.ndjson", 100, 300, new Date());
     expect((await enforceDirectoryByteBudget(root, { maxBytes: 0 })).removedFiles).toBe(0);
+  });
+});
+
+async function directoryBytes(root: string) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  let total = 0;
+  for (const entry of entries) if (entry.isFile()) total += (await stat(path.join(entry.parentPath, entry.name))).size;
+  return total;
+}
+
+describe("createDirectoryByteLedger", () => {
+  it("keeps a continuously appended live log under the budget", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 4096, pruneCooldownMs: 0 });
+    const live = path.join(root, "live.ndjson");
+    const line = `${"x".repeat(99)}\n`;
+    let admitted = 0;
+    let refused = 0;
+    // Sustained writes far beyond the budget (40 KiB into 4 KiB).
+    for (let index = 0; index < 400; index += 1) {
+      if (await ledger.admit(line.length)) { await appendFile(live, line); admitted += 1; }
+      else refused += 1;
+      expect(await directoryBytes(root)).toBeLessThanOrEqual(4096);
+    }
+    expect(admitted).toBe(40);
+    expect(refused).toBe(360);
+    expect((await stat(live)).size).toBe(4000);
+  });
+
+  it("frees room by removing old closed logs before refusing a write", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    const now = new Date();
+    await file(root, "c/old.ndjson", 3000, 120, now);
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 4096, pruneCooldownMs: 0, now: () => now });
+    expect(await ledger.admit(1000)).toBe(true);
+    await file(root, "c/live.ndjson", 1000, 0, now);
+    expect(ledger.usedBytes()).toBe(4000);
+    // The next write does not fit: the closed log goes, the live write is admitted.
+    expect(await ledger.admit(500)).toBe(true);
+    expect(await listAll(root)).toEqual(["live.ndjson"]);
+    expect(ledger.usedBytes()).toBe(1500);
+  });
+
+  it("refuses without rescanning during the cooldown and releases failed writes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    let nowMs = Date.now();
+    await file(root, "live.ndjson", 900, 0, new Date(nowMs));
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 1000, pruneCooldownMs: 5_000, now: () => new Date(nowMs) });
+    expect(await ledger.admit(200)).toBe(false);
+    await file(root, "old.ndjson", 1, 600, new Date(nowMs));
+    expect(await ledger.admit(50)).toBe(true);
+    ledger.release(50);
+    expect(ledger.usedBytes()).toBe(900);
+    nowMs += 10_000;
+    expect(await ledger.admit(200)).toBe(false);
+  });
+
+  it("admits everything when the cap is disabled", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 0 });
+    expect(await ledger.admit(10 ** 9)).toBe(true);
   });
 });
 

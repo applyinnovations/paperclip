@@ -9,8 +9,8 @@ import { eq, sql } from "drizzle-orm";
 import { agents, applyPendingMigrations, companies, createDb, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, worktreeDiskWatermarkService,
-  type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
+import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
+  worktreeDiskWatermarkService, type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
 
@@ -66,7 +66,7 @@ describeDb("worktree disk watermark", () => {
   }
 
   async function workspace(companyId: string, input: { status: string; idleHours: number; agentId?: string | null;
-    cwd?: string; repoUrl?: string; runStatus?: string; workspaceStatus?: string }) {
+    cwd?: string; repoUrl?: string; runStatus?: string; workspaceStatus?: string; id?: string }) {
     const at = new Date(Date.now() - input.idleHours * HOUR);
     const [issue] = await db.insert(issues).values({ companyId, title: `${input.status} work`, status: input.status,
       assigneeAgentId: input.agentId ?? null, updatedAt: at, createdAt: at }).returning();
@@ -76,14 +76,15 @@ describeDb("worktree disk watermark", () => {
       await db.update(issues).set({ executionRunId: run!.id, updatedAt: at }).where(eq(issues.id, issue!.id));
     }
     const cwd = input.cwd ?? path.join(tmpdir(), `missing-${randomUUID()}`);
-    const [row] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issue!.id, name: issue!.title,
+    const [row] = await db.insert(executionWorkspaces).values({ ...(input.id ? { id: input.id } : {}), companyId, sourceIssueId: issue!.id, name: issue!.title,
       mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree", status: input.workspaceStatus ?? "active",
       cwd, providerRef: cwd, repoUrl: input.repoUrl ?? "https://github.com/example/repo", branchName: "feature", baseRef: "master",
       createdAt: at, updatedAt: at, lastUsedAt: at, openedAt: at }).returning();
     return { issue: issue!, workspace: row! };
   }
 
-  function service(config: Partial<WorktreeDiskWatermarkConfig>, deps: { usage: number[]; expire?: ReturnType<typeof vi.fn> }) {
+  function service(config: Partial<WorktreeDiskWatermarkConfig>, deps: { usage: number[]; expire?: ReturnType<typeof vi.fn>;
+    retryCleanupFailed?: ReturnType<typeof vi.fn> }) {
     const readings = [...deps.usage];
     const expire = deps.expire ?? vi.fn(async () => expired());
     const svc = worktreeDiskWatermarkService(db, {
@@ -91,6 +92,7 @@ describeDb("worktree disk watermark", () => {
       readUsage: async () => usage(readings.length > 1 ? readings.shift()! : readings[0]!),
       expire: expire as never,
       resolveGitAuth: () => async () => null,
+      retryCleanupFailed: deps.retryCleanupFailed as never,
     });
     return { svc, expire };
   }
@@ -106,7 +108,8 @@ describeDb("worktree disk watermark", () => {
     await workspace(c.id, { status: "todo", idleHours: 90 });
     await workspace(c.id, { status: "cancelled", idleHours: 40, agentId: agent!.id, runStatus: "running" });
     await workspace(c.id, { status: "done", idleHours: 0 }); // touched within the pressure minimum idle window
-    const { svc, expire } = service({}, { usage: [82, 75, 66, 49, 49] });
+    // Idle eviction is off so only the watermark acts here.
+    const { svc, expire } = service({ idleEvictionMs: 0 }, { usage: [82, 75, 66, 49, 49] });
 
     const result = await svc.sweep();
 
@@ -126,7 +129,7 @@ describeDb("worktree disk watermark", () => {
     const next = await workspace(c.id, { status: "done", idleHours: 80 });
     const expire = vi.fn(async (_db: unknown, row: { id: string }) => row.id === stuck.workspace.id
       ? { ...expired(), expired: false, skipReason: "unique_ignored_files" } : expired());
-    const { svc } = service({ maxEvictionsPerSweep: 1 }, { usage: [90], expire });
+    const { svc } = service({ maxEvictionsPerSweep: 1, idleEvictionMs: 0 }, { usage: [90], expire });
     await svc.sweep();
     await svc.sweep();
     expect(expire.mock.calls.map(call => (call[1] as { id: string }).id)).toEqual([stuck.workspace.id, next.workspace.id]);
@@ -189,6 +192,103 @@ describeDb("worktree disk watermark", () => {
     expect((await svc.sweep()).wipPersisted).toBe(0);
   });
 
+  it("reaches an eleventh dirty blocked workspace behind ten settled ones over successive sweeps", async () => {
+    const c = await company();
+    const [writer] = await db.insert(agents).values({ companyId: c.id, name: "Engineer", adapterType: "process" }).returning();
+    const [reader] = await db.insert(agents).values({ companyId: c.id, name: "Reviewer", adapterType: "process",
+      permissions: { githubTokenProfile: "read-only" } }).returning();
+    // Ten older dirty workspaces that are never evicted (in_progress/todo) or whose WIP is refused
+    // (read-only role), all ordered before the blocked one.
+    for (let index = 0; index < 10; index += 1) {
+      const r = await repo();
+      await writeFile(path.join(r.cwd, "wip.txt"), `stuck ${index}\n`);
+      await workspace(c.id, { status: index % 2 ? "in_progress" : "todo", idleHours: 90 - index, agentId: index < 5 ? reader!.id : writer!.id,
+        cwd: r.cwd, repoUrl: r.remote, id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}` });
+    }
+    const late = await repo();
+    await writeFile(path.join(late.cwd, "wip.txt"), "blocked work\n");
+    await workspace(c.id, { status: "blocked", idleHours: 1, agentId: writer!.id, cwd: late.cwd, repoUrl: late.remote,
+      id: "ffffffff-ffff-4fff-8fff-ffffffffffff" });
+    const { svc } = service({ idleEvictionMs: 0, wipGraceMs: 15 * 60 * 1000, maxWipPerSweep: 10 }, { usage: [10] });
+
+    const first = await svc.sweep();
+    expect(first).toMatchObject({ passProcessed: 10, passComplete: false });
+    await expect(git(late.remote, "rev-parse", "--verify", "refs/heads/feature")).rejects.toThrow();
+    expect(svc.nextDeadline()).toBeLessThanOrEqual(Date.now());
+
+    const second = await svc.sweep();
+    expect(second).toMatchObject({ passProcessed: 1, passComplete: true });
+    expect(await git(late.remote, "log", "-1", "--format=%s", "feature")).toContain("(issue blocked)");
+
+    // A producer wake starts a new fair pass; settled and refused rows no longer use the budget.
+    svc.workChanged();
+    expect(await svc.sweep()).toMatchObject({ passProcessed: 0, passComplete: true });
+  }, 120_000);
+
+  it("stays quiet with empty or settled history and reactivates on the first producer", async () => {
+    const retryCleanupFailed = vi.fn(async () => ({ retried: 0, recovered: 0 }));
+    const { svc: empty } = service({}, { usage: [10], retryCleanupFailed });
+    expect((await empty.sweep()).passComplete).toBe(true);
+    expect(empty.nextDeadline()).toBeNull();
+    const executeSpy = vi.spyOn(db, "execute");
+    const selectSpy = vi.spyOn(db, "select");
+    await empty.sweep();
+    expect(executeSpy).not.toHaveBeenCalled();
+    expect(selectSpy).not.toHaveBeenCalled();
+    expect(retryCleanupFailed).toHaveBeenCalledTimes(1);
+
+    // Retained, settled history: a done workspace already evicted-or-skipped, and a recent one with a real deadline.
+    const c = await company();
+    await workspace(c.id, { status: "done", idleHours: 90 });
+    empty.workChanged();
+    expect(empty.nextDeadline()).toBeLessThanOrEqual(Date.now());
+    await empty.sweep();
+    expect(executeSpy).toHaveBeenCalled();
+    executeSpy.mockClear(); selectSpy.mockClear();
+    expect(empty.nextDeadline()).toBeNull();
+    await empty.sweep();
+    expect(executeSpy).not.toHaveBeenCalled();
+    expect(selectSpy).not.toHaveBeenCalled();
+    expect(retryCleanupFailed).toHaveBeenCalledTimes(2);
+
+    const recent = await workspace(c.id, { status: "done", idleHours: 1 });
+    empty.workChanged();
+    await empty.sweep();
+    // The recent worktree is owed an idle eviction when its window ends; nothing earlier.
+    const due = recent.workspace.updatedAt.getTime() + DEFAULT_WORKTREE_DISK_WATERMARK.idleEvictionMs;
+    expect(empty.nextDeadline()).toBe(due);
+  });
+
+  it("schedules the next cleanup_failed retry from the oldest remaining row instead of dropping it", async () => {
+    const nextDueAt = Date.now() + 25 * 60 * 1000;
+    const retryCleanupFailed = vi.fn(async () => ({ retried: 0, recovered: 0, nextDueAt }));
+    const { svc } = service({}, { usage: [10], retryCleanupFailed });
+    await svc.sweep();
+    expect(svc.nextDeadline()).toBe(nextDueAt);
+    retryCleanupFailed.mockResolvedValueOnce({ retried: 0, recovered: 0, nextDueAt: null as never });
+    svc.workChanged();
+    await svc.sweep();
+    expect(svc.nextDeadline()).toBeNull();
+  });
+
+  it("registers on the shared coordinator and only probes statfs while there is local activity", async () => {
+    let task!: { run: (signal: AbortSignal) => Promise<unknown>; hasPending: () => Promise<boolean>; nextRunAt?: () => number | null };
+    const coordinator = { register: vi.fn((_queue: string, registered: typeof task) => { task = registered; return {} as never; }) };
+    let deadline: number | null = null;
+    let active = false;
+    registerWorktreeDiskWatermarkWork(coordinator as never, { sweep: vi.fn(async () => ({}) as never), nextDeadline: () => deadline },
+      { probeIntervalMs: 60_000, hasLocalActivity: () => active });
+    expect(coordinator.register.mock.calls[0]![0]).toBe("worktree-disk-watermark");
+    await task.hasPending();
+    expect(task.nextRunAt!()).toBeNull();
+    active = true;
+    await task.hasPending();
+    expect(task.nextRunAt!()).toBeGreaterThan(Date.now() + 50_000);
+    deadline = Date.now() + 1_000;
+    await task.hasPending();
+    expect(task.nextRunAt!()).toBe(deadline);
+  });
+
   it("reads watermark settings from the environment", () => {
     expect(readWorktreeDiskWatermarkConfig("/data", {})).toMatchObject({ enabled: true, highWaterPercent: 70, lowWaterPercent: 50, path: "/data" });
     expect(readWorktreeDiskWatermarkConfig("/data", { PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "60",
@@ -209,7 +309,9 @@ describeDb("worktree disk watermark", () => {
           aheadCount: 0, behindCount: 0, isMergedIntoBase: true, createdByRuntime: true, headSha: "a".repeat(40) } })) as never,
       });
       const outcome = await svc.retryCleanupFailedWorkspaces(10, undefined, { minAgeMs: 0 });
-      expect(outcome).toEqual({ retried: 2, recovered: 1 });
+      expect(outcome).toMatchObject({ retried: 2, recovered: 1 });
+      // The deferred row is still owed a retry; its deadline is reported, not polled for.
+      expect(outcome.nextDueAt).toEqual(expect.any(Number));
       const rows = new Map((await db.select().from(executionWorkspaces)).map(row => [row.id, row]));
       expect(rows.get(gone.workspace.id)!.status).toBe("archived");
       expect(rows.get(dirty.workspace.id)).toMatchObject({ status: "cleanup_failed",

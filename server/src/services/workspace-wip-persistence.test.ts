@@ -99,6 +99,40 @@ describe("persistWorkspaceWip", () => {
     expect(await git(f.cwd, "log", "-1", "--format=%s")).toBe("base");
   });
 
+  it("refuses a clean tree whose unpublished commit adds a secret, on both destinations", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.cwd, ".env.local"), "API_KEY=hunter2\n");
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "local secret");
+    // A later, safe edit must not launder the earlier commit either.
+    await writeFile(path.join(f.cwd, "safe.txt"), "fine\n");
+    const result = await persistWorkspaceWip(f.input());
+    expect(result).toMatchObject({ outcome: "skipped_secret", detail: expect.stringContaining(".env.local") });
+    await expect(git(f.remote, "rev-parse", "--verify", "refs/heads/APP-1-feature")).rejects.toThrow();
+    expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/wip/")).toBe("");
+  });
+
+  it("refuses a token introduced and deleted again before HEAD", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.cwd, "config.ts"), `export const token = "ghp_${"a".repeat(36)}";\n`);
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "add token");
+    await writeFile(path.join(f.cwd, "config.ts"), "export const token = process.env.TOKEN;\n");
+    await git(f.cwd, "commit", "-q", "-am", "remove token");
+    // Make the issue branch push fail so the wip/ fallback would be tried too.
+    const result = await persistWorkspaceWip(f.input({ branchName: "APP-1-feature" }));
+    expect(result).toMatchObject({ outcome: "skipped_secret", detail: expect.stringContaining("credential pattern") });
+    expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/")).toBe("refs/heads/master");
+  });
+
+  it("still pushes once the only unpublished commits are safe", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.cwd, ".env.example"), "API_KEY=\n");
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "template");
+    expect((await persistWorkspaceWip(f.input())).outcome).toBe("pushed");
+  });
+
   it("respects a failing pre-commit hook", async () => {
     const f = await fixture();
     const hook = path.join(f.cwd, ".git", "hooks", "pre-commit");

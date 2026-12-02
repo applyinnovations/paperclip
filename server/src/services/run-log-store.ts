@@ -10,7 +10,7 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
-import { enforceDirectoryByteBudget, readByteBudgetEnv } from "./directory-byte-budget.js";
+import { createDirectoryByteLedger, readByteBudgetEnv, type DirectoryByteLedger } from "./directory-byte-budget.js";
 
 /**
  * Default byte budget for the local `data/run-logs` directory. Oldest finished
@@ -120,6 +120,10 @@ function normalizeKeyPrefix(prefix: string | undefined): string {
 
 export interface DurableRunLogStoreOptions {
   basePath: string;
+  // Hard byte cap on the local directory. Appends the ledger refuses are
+  // dropped (one truncation notice per handle on stderr) so a log that keeps
+  // growing cannot fill the volume. Omitted: no cap.
+  byteBudget?: DirectoryByteLedger;
   // When provided, completed logs are mirrored to object storage on finalize and
   // served from there on read whenever the local file is missing (e.g. the pod
   // rolled and wiped the emptyDir). When omitted, the store is local-only (the
@@ -164,6 +168,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   const pendingAppends = new WeakMap<RunLogHandle, Set<Promise<void>>>();
   const closingHandles = new WeakSet<RunLogHandle>();
   const abandonedHandles = new WeakSet<RunLogHandle>();
+  const truncatedHandles = new WeakSet<RunLogHandle>();
 
   function s3Key(logRef: string): string {
     return s3Prefix ? `${s3Prefix}/${logRef}` : logRef;
@@ -394,6 +399,14 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         ...(typeof event.seq === "number" && Number.isFinite(event.seq) ? { seq: event.seq } : {}),
       });
       const persisted = `${line}\n`;
+      const persistedBytes = Buffer.byteLength(persisted, "utf8");
+      if (options.byteBudget && !await options.byteBudget.admit(persistedBytes)) {
+        if (!truncatedHandles.has(handle)) {
+          truncatedHandles.add(handle);
+          console.warn(`[run-log-store] ${handle.logRef}: run-logs byte budget reached; dropping further log lines for this run.`);
+        }
+        return 0;
+      }
       let pending = pendingAppends.get(handle);
       if (!pending) {
         pending = new Set();
@@ -401,6 +414,9 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       }
       const write = fs.appendFile(absPath, persisted, "utf8").then(() => {
         if (!closingHandles.has(handle)) noteInflightAppend(handle.logRef);
+      }, (error: unknown) => {
+        options.byteBudget?.release(persistedBytes);
+        throw error;
       });
       pending.add(write);
       try {
@@ -408,7 +424,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       } finally {
         pending.delete(write);
       }
-      return Buffer.byteLength(persisted, "utf8");
+      return persistedBytes;
     },
 
     async finalize(handle) {
@@ -573,23 +589,32 @@ export function runLogBasePath() {
   return process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
 }
 
+let runLogLedger: DirectoryByteLedger | null = null;
+
 /**
- * Remove the oldest local run logs until `data/run-logs` fits its byte budget.
- * Logs still being written (modified within the active grace window) are kept.
+ * The hard byte cap on `data/run-logs`, shared by the local store's appends and
+ * the periodic oldest-first prune. Logs still being written (modified within
+ * the active grace window) are never removed; once they alone fill the budget,
+ * further appends are refused.
  */
-export function enforceRunLogByteBudget(options: { now?: Date } = {}) {
-  return enforceDirectoryByteBudget(runLogBasePath(), {
-    maxBytes: readByteBudgetEnv("PAPERCLIP_RUN_LOGS_MAX_BYTES", DEFAULT_RUN_LOGS_MAX_BYTES),
-    now: options.now,
+export function runLogByteLedger() {
+  runLogLedger ??= createDirectoryByteLedger(runLogBasePath(), {
+    maxBytes: () => readByteBudgetEnv("PAPERCLIP_RUN_LOGS_MAX_BYTES", DEFAULT_RUN_LOGS_MAX_BYTES),
     // Restore temporaries and in-flight writes are short-lived; never race them.
     protect: filePath => filePath.endsWith(".restore"),
   });
+  return runLogLedger;
+}
+
+/** Remove the oldest local run logs until `data/run-logs` fits its byte budget. */
+export function enforceRunLogByteBudget() {
+  return runLogByteLedger().enforce();
 }
 
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
   const basePath = runLogBasePath();
-  const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
+  const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3(), byteBudget: runLogByteLedger() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
     provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",

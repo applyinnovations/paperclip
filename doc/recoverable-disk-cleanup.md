@@ -724,16 +724,42 @@ behavior applies.
 ## Disk watermark and worktree eviction
 
 Paperclip keeps the volume that holds `PAPERCLIP_HOME` below a hard watermark,
-however small that volume is. A background worker runs every minute
-(`PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS`, minimum 5) and, in order:
+however small that volume is. The worker runs on the shared delivery-work
+coordinator (queue `worktree-disk-watermark`) and does nothing on a timer
+unless an obligation is pending:
+
+- **Producers.** Every issue status change (for example to `blocked`) and
+  every execution workspace write already signals terminal-workspace work. Its
+  settlement wakes this worker, which starts a fresh pass over the workspace
+  table.
+- **Deadlines.** After a pass, the worker schedules its earliest real
+  obligation: the moment a workspace's WIP grace or idle window ends, a retry
+  for a refused push, eviction or `cleanup_failed` row (1 hour), or the end of
+  an unfinished pass. When none is owed, nothing is scheduled.
+- **Volume pressure (polling exception).** A filesystem gives no notification
+  when it fills, so while this process has local activity (a running agent
+  process, or tracked requests and deliveries) the worker re-reads `statfs`
+  every minute (`PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS`, minimum 5). That
+  probe is one local syscall: it makes no database query or network call
+  unless the volume is above the high-water mark or another obligation is due.
+  An idle server writes nothing, so cannot fill its volume. The probe stops with
+  the activity and does not keep the server awake. While usage stays above the
+  high-water mark the worker keeps retrying every minute, because that
+  obligation is still unmet.
+
+Each run, in order:
 
 1. **Caps log directories.** `data/run-logs` (default 1 GiB,
    `PAPERCLIP_RUN_LOGS_MAX_BYTES`) and `data/workspace-operation-logs` (default
-   256 MiB, `PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES`) lose their oldest
-   files first once they pass the budget. Files written in the last 10 minutes
-   are kept. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap. Run logs
-   mirrored to object storage stay readable from the mirror. This runs every 10
-   minutes, and on every tick while the volume is above the high-water mark.
+   256 MiB, `PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES`) are hard caps,
+   enforced on every write. When an append would pass the budget, the writer
+   first removes the oldest closed files (those not written in the last 10
+   minutes). If live logs alone still fill the budget, the append is refused:
+   the rest of that run log is dropped, with one warning, and operation log
+   lines go to stderr. However long a log keeps growing, the directory never
+   passes its cap. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap.
+   Run logs mirrored to object storage stay readable from the mirror. Under
+   volume pressure the worker also prunes both directories.
 2. **Retries `cleanup_failed` workspaces.** A cleanup that failed (for example
    on a full disk) is retried after 30 minutes when the worktree is clean and
    its HEAD is merged into the base or verified on the remote. Operators can
@@ -759,7 +785,17 @@ however small that volume is. A background worker runs every minute
    are skipped. Secret-like paths (`.env`, private keys, credential files),
    files over 50 MB, added lines matching known token formats, a failing
    repository hook, and a merge or rebase in progress all abort the commit
-   and leave the tree as it was. The base branch is never pushed to.
+   and leave the tree as it was. Before either push, every commit that is not
+   yet on the remote gets the same path, content and size checks. This covers
+   an earlier local commit, and a secret added and then deleted again. More
+   than 500 unpublished commits are refused rather than pushed unchecked. The
+   base branch is never pushed to.
+
+   The pass reads the table in id order, at most 10 git actions per run, and
+   continues where it stopped. A workspace whose WIP is pushed or refused (for
+   example a read-only role or a secret) is not inspected again until its
+   activity changes. A transient failure is retried after an hour. So old
+   `todo`/`in_progress` workspaces or refused rows cannot starve later ones.
 
 Eviction uses the same verified expiration as
 [Git workspace restore points](#git-workspace-restore-points): it removes a

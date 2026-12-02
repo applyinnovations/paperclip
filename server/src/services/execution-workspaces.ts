@@ -4308,16 +4308,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
      * row's `updatedAt`, which moves it to the back of the queue.
      */
     retryCleanupFailedWorkspaces: async (limit = 10, signal?: AbortSignal, options: { minAgeMs?: number } = {}) => {
-      const cutoff = new Date(now().getTime() - (options.minAgeMs ?? 30 * 60 * 1000));
-      const rows = await db.select().from(executionWorkspaces).where(and(
+      const minAgeMs = options.minAgeMs ?? 30 * 60 * 1000;
+      const cutoff = new Date(now().getTime() - minAgeMs);
+      const retryable = and(
         eq(executionWorkspaces.status, "cleanup_failed"),
         eq(executionWorkspaces.providerType, "git_worktree"),
         sql`(${executionWorkspaces.metadata}->'remoteWorkspace') IS NULL`,
         sql`(${executionWorkspaces.metadata}->'gitCacheExpiration') IS NULL`,
         sql`(${executionWorkspaces.metadata}->>${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
-        lte(executionWorkspaces.updatedAt, cutoff),
-      )).orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id)).limit(limit);
-      const outcome = { retried: 0, recovered: 0 };
+      );
+      const rows = await db.select().from(executionWorkspaces).where(and(retryable, lte(executionWorkspaces.updatedAt, cutoff)))
+        .orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id)).limit(limit);
+      // `nextDueAt`: when the oldest remaining row becomes retryable (null when none remain).
+      const outcome: { retried: number; recovered: number; nextDueAt?: number | null } = { retried: 0, recovered: 0 };
       const touch = (id: string, reason: string) => db.update(executionWorkspaces)
         .set({ cleanupReason: reason, updatedAt: now() })
         .where(and(eq(executionWorkspaces.id, id), eq(executionWorkspaces.status, "cleanup_failed")));
@@ -4366,6 +4369,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           logger.warn({ err: error, executionWorkspaceId: row.id }, "cleanup_failed workspace retry failed; a later sweep retries");
         }
       }
+      const [oldest] = await db.select({ at: sql<string | Date | null>`min(${executionWorkspaces.updatedAt})` })
+        .from(executionWorkspaces).where(retryable);
+      outcome.nextDueAt = oldest?.at ? new Date(oldest.at).getTime() + minAgeMs : null;
       return outcome;
     },
 
