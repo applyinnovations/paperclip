@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { assertDistributionManifestCapabilities, readDistributionPluginCatalog, type DistributionPlugin } from "./distribution-plugin-catalog.js";
-import { reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
+import { reportBundledPluginCapabilityApproval, reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
 
 /**
  * Bundled plugin auto-provisioning.
@@ -305,13 +305,12 @@ async function reconcileBundledPluginManifest(
     if (!verifiedManifest && !bundleManifestExists(install.localPath)) return;
     const bundleManifest = verifiedManifest ?? await deps.loader.loadManifest(install.localPath);
     if (!bundleManifest) return;
-    let addedCapabilities: string[] = [];
+    let requiresApproval = false;
     if (install.distribution) {
       assertDistributionManifestCapabilities(bundleManifest);
       const approved = new Set(existing.manifestJson.capabilities ?? []);
-      addedCapabilities = bundleManifest.capabilities.filter((capability) => !approved.has(capability));
+      requiresApproval = bundleManifest.capabilities.some((capability) => !approved.has(capability));
     }
-    const requiresApproval = addedCapabilities.length > 0;
     const rebindPackage = !preservePackagePath && install.distribution && existing.packagePath !== install.localPath && existing.status !== "uninstalled";
     const refreshDistribution = install.distribution && !isDeepStrictEqual(bundleManifest, existing.manifestJson);
     if (bundleManifest.version === existing.version && !rebindPackage && !requiresApproval && !refreshDistribution) return;
@@ -333,17 +332,7 @@ async function reconcileBundledPluginManifest(
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
     if (requiresApproval) {
-      // The plugin will not start until an operator approves the new
-      // capabilities. Say so at warn, with the capability list, so the cause
-      // is visible in the logs and an alert rule can match on it.
-      deps.logger.warn(
-        {
-          pluginKey: install.pluginKey,
-          version: bundleManifest.version,
-          addedCapabilities,
-        },
-        "bundled plugin requires approval for new capabilities; set to upgrade_pending and not started",
-      );
+      reportBundledPluginCapabilityApproval(deps.logger, install.pluginKey, bundleManifest, existing.manifestJson);
       return "upgrade_pending";
     }
   } catch (err) {

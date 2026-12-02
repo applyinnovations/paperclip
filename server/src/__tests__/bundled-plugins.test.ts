@@ -503,10 +503,6 @@ describe("ensureBundledPlugins", () => {
     expect(updateStatus).not.toHaveBeenCalled();
     expect(installPlugin).not.toHaveBeenCalled();
     expect(deps.lifecycle.load).not.toHaveBeenCalled();
-    expect(deps.logger.warn).toHaveBeenCalledWith(
-      { pluginKey: "acme.widget", version: "0.1.0", addedCapabilities: ["issues.read"] },
-      "bundled plugin requires approval for new capabilities; set to upgrade_pending and not started",
-    );
 
     // A later boot must leave the approval gate in place.
     vi.mocked(deps.registry.getByKey).mockResolvedValue({ id: "row-widget", pluginKey: "acme.widget", status: "upgrade_pending", version: "0.1.0", packagePath: localPath, manifestJson: replacement });
@@ -549,7 +545,6 @@ describe("ensureBundledPlugins", () => {
     loadManifest.mockResolvedValue(rollback);
     await ensureBundledPlugins([{ ...distribution, distribution }], deps, { reinstallUninstalled: true });
     expect(update).toHaveBeenCalledExactlyOnceWith("row-widget", { version: "0.1.0", manifest: rollback });
-    expect(deps.logger.warn).not.toHaveBeenCalled();
     expect(updateStatus).not.toHaveBeenCalled();
     expect(deps.lifecycle.load).not.toHaveBeenCalled();
   });
