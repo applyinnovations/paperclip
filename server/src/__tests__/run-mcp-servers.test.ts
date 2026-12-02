@@ -14,7 +14,7 @@ import {
 } from "../services/run-mcp-servers.js";
 
 const APPLY = "a9d886a3-e526-461c-95d6-d2d0d6b6c722";
-const CALILE = "0b6f3c0e-1c1d-4c39-9d43-6a3f9d1c2e01";
+const OTHER_COMPANY = "0b6f3c0e-1c1d-4c39-9d43-6a3f9d1c2e01";
 const AGENT = "7c2a5d4e-8f60-4b1a-a3c2-1d9e8f7a6b55";
 const RUN = "1d9e8f7a-6b55-4b1a-a3c2-7c2a5d4e8f60";
 const SECRET_FILE = "/var/run/paperclip-run-mcp/grafana/client-secret";
@@ -101,12 +101,12 @@ describe("run MCP server file changes", () => {
 
   it("re-reads the file only when it changes, so an allowlist edit applies without a restart", () => {
     const { file, source, readConfigFile } = fileSource();
-    expect(source()[0].companyIds.has(CALILE)).toBe(false);
+    expect(source()[0].companyIds.has(OTHER_COMPANY)).toBe(false);
     source();
     expect(readConfigFile).toHaveBeenCalledTimes(1);
     file.signature = "2";
-    file.text = JSON.stringify({ servers: [{ ...GRAFANA, companyIds: [APPLY, CALILE] }] });
-    expect(source()[0].companyIds.has(CALILE)).toBe(true);
+    file.text = JSON.stringify({ servers: [{ ...GRAFANA, companyIds: [APPLY, OTHER_COMPANY] }] });
+    expect(source()[0].companyIds.has(OTHER_COMPANY)).toBe(true);
     file.text = JSON.stringify({ servers: [{ ...GRAFANA, agents: ["engineer"] }] });
     file.signature = "3";
     expect(source()[0].agentUrlKeys.has("cycle-time-engineer")).toBe(false);
@@ -139,7 +139,7 @@ describe("run MCP servers for a run", () => {
   });
 
   it.each([
-    ["other company", { companyId: CALILE, agentUrlKey: "engineer" }],
+    ["other company", { companyId: OTHER_COMPANY, agentUrlKey: "engineer" }],
     ["agent not allowlisted", { companyId: APPLY, agentUrlKey: "ceo" }],
   ])("adds nothing for %s", (_label, input) => {
     expect(runMcpServersForRun(servers(), { ...input, runToken: "run-jwt", apiBaseUrl: "http://paperclip:3100" })).toEqual([]);
