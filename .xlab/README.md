@@ -60,6 +60,12 @@ follow-up to offer it.
    Ubuntu runner (FHS loader, the toolchain in `/usr/bin`, an unprivileged
    test user under a child reaper) rather than editing upstream's tests.
    When a test fails only in our CI, fix that environment first.
+   A push to the PR supersedes the previous head's run: it ends successfully
+   with `::: superseded:` when it starts, or `::: stopped:` within a minute
+   if it is already running ([superseded.sh](superseded.sh)). The
+   Repository's `concurrency_limit` makes Pipelines-as-Code ignore
+   `cancel-in-progress`, and a superseded run would otherwise hold one of the
+   two slots. Only the head's checks gate the merge.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →

@@ -6,6 +6,19 @@ cd "$(git rev-parse --show-toplevel)"
 export COREPACK_HOME="${COREPACK_HOME:-$PWD/.xlab/.cache/corepack}"
 export CI=true
 
+# A pull request run stops, successfully, once a newer push makes its commit
+# no longer the PR's head (APP-2281; .xlab/superseded.sh says why). The
+# watcher stops this script's children and signals USR1; the trap runs as
+# soon as the running step's process exits.
+if [ -n "${CI_PR_NUMBER:-}" ]; then
+  : "${CI_REPO_URL:?set CI_REPO_URL with CI_PR_NUMBER}" "${CI_REVISION:?set CI_REVISION with CI_PR_NUMBER}"
+  superseded=false
+  trap 'superseded=true; echo "::: stopped: a newer push to PR #${CI_PR_NUMBER} has its own run"; exit 0' USR1
+  .xlab/superseded.sh watch "$CI_REPO_URL" "$CI_PR_NUMBER" "$CI_REVISION" "$$" "${CI_SUPERSEDED_INTERVAL:-60}" &
+  superseded_watch=$!
+  trap '$superseded || kill "$superseded_watch" 2>/dev/null || true' EXIT
+fi
+
 # CI_TEST_SCOPE picks what runs:
 #   full (default)  everything below, then the whole suite in one process
 #   changed         everything below, then the test files the PR adds or changes
