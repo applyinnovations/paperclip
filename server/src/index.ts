@@ -135,6 +135,7 @@ import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { processMetricsConfigFromEnv, startProcessMetricsServer } from "./process-metrics.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
+import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
 import { setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import {
   StartupRefusalError,
@@ -315,6 +316,7 @@ async function startConfiguredProcessMetrics(
           onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
         },
         pluginMetrics: getPluginMetricsBridge(),
+        pluginJobScheduler: activePluginJobSchedulerDiagnostics,
       },
     });
     logger.info({ host: config.host, port: config.port }, "process metrics listening on /metrics");
