@@ -444,6 +444,25 @@ describe("Approvals page unified execution-stage cards", () => {
     expect(footer).not.toContain("Release Manager");
   });
 
+  it("links the reviewed commit and the issue in a new tab", async () => {
+    mockListApprovals.mockResolvedValue([makeStageApproval()]);
+    mounted = await renderApprovals();
+    const card = mounted.container.querySelector('[data-testid="execution-stage-approval-card"]')!;
+    const shaLink = card.querySelector('[data-testid="approval-reviewed-sha"]') as HTMLAnchorElement;
+    expect(shaLink.tagName).toBe("A");
+    expect(shaLink.getAttribute("href")).toBe(
+      "https://github.com/acme/platform/pull/160/commits/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    );
+    expect(shaLink.getAttribute("target")).toBe("_blank");
+    expect(shaLink.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(shaLink.textContent).toContain("a1b2c3d");
+    const targetPr = card.querySelector('[data-testid="approval-target-pr"]') as HTMLAnchorElement;
+    expect(targetPr.getAttribute("target")).toBe("_blank");
+    const openIssue = card.querySelector('[data-testid="approval-open-issue"]') as HTMLAnchorElement;
+    expect(openIssue.getAttribute("target")).toBe("_blank");
+    expect(openIssue.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
   it("sorts by priority by default and persists the chosen sort in localStorage", async () => {
     const base = makeStageApproval().payload;
     const low = makeStageApproval({
