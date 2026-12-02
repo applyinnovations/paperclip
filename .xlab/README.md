@@ -178,10 +178,16 @@ upstream publishes a new stable release (the GitHub "latest" release) it opens
 `upstream/<tag>` → `xlab` as a merge PR. `.xlab/upstream-intake.sh` plans this
 without credentials (run it locally to see the plan); the pipeline's publish
 task, which holds the GitHub token and the deploy key, pushes
-(`.xlab/intake-push.sh`) and opens the PR (`.xlab/intake_pr.py`). It runs
-those two scripts from its own checkout of the run's revision, which the plan
-task never mounts, so nothing the plan ran can change them. Their tests run in
-every pull request's checks:
+(`.xlab/intake-push.sh`) and opens the PR (`.xlab/intake_pr.py`). The plan's
+GitHub API reads (the latest release, an existing intake PR, upstream's checks
+on the release commit) come from the lookup task (`.xlab/intake_lookup.py`),
+which makes them with the run's App token before the plan starts and hands
+them over as `lookup.json`. Anonymous reads share GitHub's 60 an hour per
+address with every CI pod on the cluster, and the nightly run failed with 403s
+(APP-1635); run locally without a lookup file, the plan makes them anonymously.
+The publish and lookup tasks run their scripts from their own checkout of the
+run's revision, which the plan task never mounts, so nothing the plan ran can
+change them. Their tests run in every pull request's checks:
 `python3 -m unittest discover -s .xlab -p 'test_*.py'`.
 
 The publish task pushes `master` and `upstream/<tag>` over SSH with
