@@ -756,8 +756,10 @@ Each run, in order:
    first removes the oldest closed files (those not written in the last 10
    minutes). If live logs alone still fill the budget, the append is refused:
    the rest of that run log is dropped, with one warning, and operation log
-   lines go to stderr. However long a log keeps growing, the directory never
-   passes its cap. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap.
+   lines go to stderr. Each admitted append stays reserved until it lands on
+   disk, including across a prune that rescans the directory, so concurrent
+   writers cannot overshoot either. However long a log keeps growing, the
+   directory never passes its cap. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap.
    Run logs mirrored to object storage stay readable from the mirror. Under
    volume pressure the worker also prunes both directories.
 2. **Retries `cleanup_failed` workspaces.** A cleanup that failed (for example
@@ -787,7 +789,12 @@ Each run, in order:
    repository hook, and a merge or rebase in progress all abort the commit
    and leave the tree as it was. Before either push, every commit that is not
    yet on the remote gets the same path, content and size checks. This covers
-   an earlier local commit, and a secret added and then deleted again. More
+   an earlier local commit, and a secret added and then deleted again. "On the
+   remote" means reachable from a tip that an authenticated `ls-remote` of the
+   push destination just listed (its default branch, the base branch and the
+   issue branch). Local remote-tracking refs are not trusted, because they can
+   belong to another remote or outlive a deleted branch. If the destination
+   cannot be listed, nothing is pushed and the attempt is retried later. More
    than 500 unpublished commits are refused rather than pushed unchecked. The
    base branch is never pushed to.
 

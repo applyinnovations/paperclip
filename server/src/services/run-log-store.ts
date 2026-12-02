@@ -413,6 +413,7 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
         pendingAppends.set(handle, pending);
       }
       const write = fs.appendFile(absPath, persisted, "utf8").then(() => {
+        options.byteBudget?.commit(persistedBytes);
         if (!closingHandles.has(handle)) noteInflightAppend(handle.logRef);
       }, (error: unknown) => {
         options.byteBudget?.release(persistedBytes);

@@ -99,14 +99,26 @@ export async function enforceDirectoryByteBudget(root: string, options: {
  * and the caller drops it. The directory therefore never grows past
  * `maxBytes` through admitted writers, however long a log keeps appending.
  *
+ * Each admitted write is an outstanding reservation until the writer calls
+ * `commit(bytes)` (the bytes are now on disk) or `release(bytes)` (they never
+ * will be). A rescan sets the total to the scanned bytes plus every reservation
+ * still outstanding plus everything committed while the scan ran, so an append
+ * that is in flight across a prune is never forgotten. Counting a write that
+ * the scan already saw a second time only makes the cap stricter.
+ *
  * A refused write does not rescan the directory again until `pruneCooldownMs`
  * has passed, so a writer stuck at the cap costs no I/O per line.
  */
 export type DirectoryByteLedger = {
   readonly maxBytes: number;
+  /** Reserve `bytes` for one write. Every `true` must be followed by `commit` or `release`. */
   admit(bytes: number): Promise<boolean>;
+  /** The admitted bytes are now on disk. */
+  commit(bytes: number): void;
   /** Return bytes that were admitted but never written (for example a failed append). */
   release(bytes: number): void;
+  /** Bytes admitted whose write has neither committed nor been released. */
+  outstandingBytes(): number;
   /** Prune oldest-first to the budget and resynchronise the running total. */
   enforce(): Promise<DirectoryByteBudgetResult>;
   usedBytes(): number | null;
@@ -127,24 +139,28 @@ export function createDirectoryByteLedger(root: string, options: {
   let used: number | null = null;
   let lastPruneAt = Number.NEGATIVE_INFINITY;
   let pruning: Promise<DirectoryByteBudgetResult> | null = null;
-  let admittedDuringScan = 0;
+  // Admitted, not yet committed or released. Survives every rescan.
+  let outstanding = 0;
+  // Committed while a scan was running: the scan may have missed them.
+  let committedDuringScan = 0;
   const take = (bytes: number) => {
     used! += bytes;
-    if (pruning) admittedDuringScan += bytes;
+    outstanding += bytes;
     return true;
   };
 
   function prune(target?: number) {
     pruning ??= (async () => {
       const limit = maxBytes();
-      admittedDuringScan = 0;
+      committedDuringScan = 0;
       try {
         const result = await enforceDirectoryByteBudget(root, {
           maxBytes: limit, targetBytes: target ?? limit, now: now(), activeGraceMs: options.activeGraceMs, protect: options.protect,
         });
-        // Bytes admitted while the scan ran may or may not be in its total.
-        // Count them again: over-counting only makes the cap stricter.
-        used = result.remainingBytes + admittedDuringScan;
+        // Reservations still in flight (admitted before or during the scan)
+        // and writes that landed during the scan may or may not be in its
+        // total. Count them again: over-counting only makes the cap stricter.
+        used = result.remainingBytes + outstanding + committedDuringScan;
         return result;
       } finally {
         lastPruneAt = now().getTime();
@@ -171,9 +187,15 @@ export function createDirectoryByteLedger(root: string, options: {
       if (used + bytes <= limit) return take(bytes);
       return false;
     },
+    commit(bytes) {
+      outstanding = Math.max(0, outstanding - bytes);
+      if (pruning) committedDuringScan += bytes;
+    },
     release(bytes) {
+      outstanding = Math.max(0, outstanding - bytes);
       if (used !== null) used = Math.max(0, used - bytes);
     },
+    outstandingBytes: () => outstanding,
     enforce: () => prune(),
     usedBytes: () => used,
   };

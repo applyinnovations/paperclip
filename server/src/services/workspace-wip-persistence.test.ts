@@ -125,6 +125,42 @@ describe("persistWorkspaceWip", () => {
     expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/")).toBe("refs/heads/master");
   });
 
+  it("does not trust a remote-tracking ref of another remote, on both destinations", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.cwd, ".env.local"), "API_KEY=hunter2\n");
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "local secret");
+    await git(f.cwd, "update-ref", "refs/remotes/other/private", "HEAD");
+    // Issue branch absent on the destination: the issue push would succeed.
+    expect(await persistWorkspaceWip(f.input())).toMatchObject({ outcome: "skipped_secret" });
+    // Base branch as issue branch: only the wip/ fallback destination remains.
+    expect(await persistWorkspaceWip(f.input({ branchName: "APP-1-feature", baseRef: "APP-1-feature" })))
+      .toMatchObject({ outcome: "skipped_secret" });
+    expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/")).toBe("refs/heads/master");
+  });
+
+  it("does not trust a stale tracking ref after the destination branch was deleted, on both destinations", async () => {
+    const f = await fixture();
+    await git(f.cwd, "remote", "add", "origin", f.remote);
+    await writeFile(path.join(f.cwd, ".env.local"), "API_KEY=hunter2\n");
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "local secret");
+    // Published once, then deleted on the destination; the local tracking ref survives.
+    await git(f.cwd, "push", "-q", "origin", "APP-1-feature");
+    await git(f.remote, "update-ref", "-d", "refs/heads/APP-1-feature");
+    expect(await git(f.cwd, "rev-parse", "refs/remotes/origin/APP-1-feature")).toBe(await git(f.cwd, "rev-parse", "HEAD"));
+    expect(await persistWorkspaceWip(f.input())).toMatchObject({ outcome: "skipped_secret" });
+    expect(await persistWorkspaceWip(f.input({ baseRef: "APP-1-feature" }))).toMatchObject({ outcome: "skipped_secret" });
+    expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/")).toBe("refs/heads/master");
+  });
+
+  it("pushes nothing when the destination cannot be listed", async () => {
+    const f = await fixture();
+    await writeFile(path.join(f.cwd, "safe.txt"), "fine\n");
+    const result = await persistWorkspaceWip(f.input({ repoUrl: path.join(f.root, "missing.git") }));
+    expect(result).toMatchObject({ outcome: "committed_push_failed", detail: expect.stringContaining("cannot list destination refs") });
+  });
+
   it("still pushes once the only unpublished commits are safe", async () => {
     const f = await fixture();
     await writeFile(path.join(f.cwd, ".env.example"), "API_KEY=\n");

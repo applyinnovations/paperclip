@@ -81,7 +81,7 @@ describe("createDirectoryByteLedger", () => {
     let refused = 0;
     // Sustained writes far beyond the budget (40 KiB into 4 KiB).
     for (let index = 0; index < 400; index += 1) {
-      if (await ledger.admit(line.length)) { await appendFile(live, line); admitted += 1; }
+      if (await ledger.admit(line.length)) { await appendFile(live, line); ledger.commit(line.length); admitted += 1; }
       else refused += 1;
       expect(await directoryBytes(root)).toBeLessThanOrEqual(4096);
     }
@@ -97,6 +97,7 @@ describe("createDirectoryByteLedger", () => {
     const ledger = createDirectoryByteLedger(root, { maxBytes: 4096, pruneCooldownMs: 0, now: () => now });
     expect(await ledger.admit(1000)).toBe(true);
     await file(root, "c/live.ndjson", 1000, 0, now);
+    ledger.commit(1000);
     expect(ledger.usedBytes()).toBe(4000);
     // The next write does not fit: the closed log goes, the live write is admitted.
     expect(await ledger.admit(500)).toBe(true);
@@ -116,6 +117,41 @@ describe("createDirectoryByteLedger", () => {
     expect(ledger.usedBytes()).toBe(900);
     nowMs += 10_000;
     expect(await ledger.admit(200)).toBe(false);
+  });
+
+  it("keeps an append admitted before a rescan reserved across it", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 512, pruneCooldownMs: 0 });
+    const live = path.join(root, "live.ndjson");
+    // First append is admitted but its write has not landed yet.
+    expect(await ledger.admit(400)).toBe(true);
+    // The pressure worker reconciles independently of append completion.
+    await ledger.enforce();
+    expect(ledger.usedBytes()).toBe(400);
+    expect(ledger.outstandingBytes()).toBe(400);
+    // A second 400-byte append no longer fits the budget.
+    expect(await ledger.admit(400)).toBe(false);
+    await appendFile(live, Buffer.alloc(400, 1));
+    ledger.commit(400);
+    expect(ledger.outstandingBytes()).toBe(0);
+    await ledger.enforce();
+    expect(ledger.usedBytes()).toBe(400);
+    expect(await ledger.admit(400)).toBe(false);
+    expect(await directoryBytes(root)).toBeLessThanOrEqual(512);
+  });
+
+  it("counts an append that lands while a rescan is running", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "byte-ledger-")); roots.push(root);
+    const ledger = createDirectoryByteLedger(root, { maxBytes: 512, pruneCooldownMs: 0 });
+    expect(await ledger.admit(300)).toBe(true);
+    // Start the scan, then let the write land and commit before it settles.
+    const scan = ledger.enforce();
+    ledger.commit(300);
+    await scan;
+    await appendFile(path.join(root, "live.ndjson"), Buffer.alloc(300, 1));
+    expect(ledger.usedBytes()).toBeGreaterThanOrEqual(300);
+    expect(await ledger.admit(300)).toBe(false);
+    expect(await directoryBytes(root)).toBeLessThanOrEqual(512);
   });
 
   it("admits everything when the cap is disabled", async () => {

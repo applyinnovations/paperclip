@@ -178,6 +178,7 @@ export function createLocalFileWorkspaceOperationLogStore(basePath: string,
       }
       try {
         await fs.appendFile(absPath, persisted, "utf8");
+        options.byteBudget?.commit(bytes);
       } catch (error) {
         options.byteBudget?.release(bytes);
         degrade(handle.logRef, error, "append");

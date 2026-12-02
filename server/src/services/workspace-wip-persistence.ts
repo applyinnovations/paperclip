@@ -63,8 +63,6 @@ export type WorkspaceWipInput = {
   tokenProfile: GitHubTokenProfile;
   reason: WorkspaceWipReason;
   resolveGitAuth: GitRemoteAuthProvider;
-  /** Proves a commit is reachable on the remote. Defaults to `git ls-remote` + ancestry. */
-  isCommitOnRemote?: (commit: string) => Promise<boolean>;
   signal?: AbortSignal;
   now?: Date;
 };
@@ -144,11 +142,13 @@ type Git = (args: string[], options?: { maxBuffer?: number }) => Promise<string>
 
 /**
  * Apply the secret-path, secret-content and size guards to every commit HEAD
- * would publish. `exclude` lists commits already on the remote; everything
- * reachable from HEAD but not from them is outgoing.
+ * would publish. `exclude` lists commits just verified on the destination
+ * (tips listed by an authenticated `ls-remote` of it); everything reachable
+ * from HEAD but not from them is outgoing. Local remote-tracking refs are not
+ * trusted: they can belong to another remote or outlive a deleted branch.
  */
 export async function inspectOutgoingHistory(git: Git, exclude: string[]): Promise<WorkspaceWipResult | null> {
-  const range = ["HEAD", "--not", "--remotes", ...exclude, "--"];
+  const range = ["HEAD", "--not", ...exclude, "--"];
   const commits = (await git(["rev-list", `--max-count=${MAX_WIP_OUTGOING_COMMITS + 1}`, ...range])).split("\n").filter(Boolean);
   if (commits.length === 0) return null;
   if (commits.length > MAX_WIP_OUTGOING_COMMITS) {
@@ -231,30 +231,42 @@ export async function persistWorkspaceWip(input: WorkspaceWipInput): Promise<Wor
     const auth = await input.resolveGitAuth(input.repoUrl);
     const remoteEnv = { ...auth?.env };
     const configArgs = auth?.configArgs ?? [];
-    // Commits known to be on the remote; the outgoing-history guard skips them.
+    const issueRef = `refs/heads/${input.branchName}`;
+    const baseBranch = input.baseRef?.replace(/^(refs\/heads\/|refs\/remotes\/[^/]+\/|origin\/)/, "") ?? null;
+    // Ask the authenticated destination which commits it already has. If it
+    // cannot be asked, nothing is pushed (fail closed).
+    let listed: string;
+    try {
+      const patterns = ["HEAD", issueRef, ...(baseBranch ? [`refs/heads/${baseBranch}`] : [])];
+      listed = await git(["ls-remote", "--", input.repoUrl, ...patterns], { env: remoteEnv, configArgs });
+    } catch (error) {
+      // Transient (network, auth): reported like a failed push so it is retried.
+      return result(committed ? "committed_push_failed" : "push_failed",
+        { committed, headSha, detail: `cannot list destination refs: ${errorDetail(error)}` });
+    }
+    const remoteTips = new Map<string, string>();
+    for (const line of listed.split("\n")) {
+      const [sha, ref] = line.trim().split(/\s+/);
+      if (sha && ref && /^[0-9a-f]{40,64}$/.test(sha)) remoteTips.set(ref, sha);
+    }
+    // Only tips this clone has as commits can bound the outgoing range; an
+    // unknown tip just means more history is inspected.
     const publishedTips: string[] = [];
-    const onRemote = input.isCommitOnRemote ?? (async (commit: string) => {
-      const listed = await git(["ls-remote", "--heads", "--", input.repoUrl, `refs/heads/${input.branchName}`],
-        { env: remoteEnv, configArgs });
-      const remoteSha = listed.trim().split(/\s+/)[0];
-      if (!remoteSha) return false;
-      if (/^[0-9a-f]{40,64}$/.test(remoteSha) && await git(["cat-file", "-e", `${remoteSha}^{commit}`]).then(() => true, () => false)) {
-        publishedTips.push(remoteSha);
-      }
-      if (remoteSha === commit) return true;
+    for (const sha of new Set(remoteTips.values())) {
+      if (await git(["cat-file", "-e", `${sha}^{commit}`]).then(() => true, () => false)) publishedTips.push(sha);
+    }
+    const issueTip = remoteTips.get(issueRef);
+    const onIssueBranch = Boolean(issueTip) && (issueTip === headSha || (publishedTips.includes(issueTip!)
       // The remote branch may already contain HEAD (someone pushed on top).
-      return git(["merge-base", "--is-ancestor", commit, remoteSha]).then(() => true, () => false);
-    });
-    if (await onRemote(headSha)) {
-      if (!committed) return result("already_on_remote", { headSha, remoteRef: `refs/heads/${input.branchName}` });
+      && await git(["merge-base", "--is-ancestor", headSha, issueTip!]).then(() => true, () => false)));
+    if (onIssueBranch) {
+      if (!committed) return result("already_on_remote", { headSha, remoteRef: issueRef });
     } else {
       const refused = await inspectOutgoingHistory(git, publishedTips);
       if (refused) return { ...refused, committed, headSha };
     }
 
     const push = (ref: string) => git(["push", "--porcelain", "--", input.repoUrl, `HEAD:${ref}`], { env: remoteEnv, configArgs });
-    const issueRef = `refs/heads/${input.branchName}`;
-    const baseBranch = input.baseRef?.replace(/^(refs\/heads\/|refs\/remotes\/[^/]+\/|origin\/)/, "") ?? null;
     const pushToIssueBranch = Boolean(input.branchName) && input.branchName !== baseBranch
       && !/^(main|master|develop|trunk)$/.test(input.branchName);
     if (pushToIssueBranch) {
