@@ -75,7 +75,7 @@ import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { lookup as dnsLookup } from "node:dns/promises";
+import { resolvePluginFetchHost } from "./plugin-fetch-dns-cache.js";
 import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -192,18 +192,8 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   const originalHostname = parsed.hostname.replace(/^\[|\]$/g, ""); // strip IPv6 brackets
   const hostHeader = parsed.host; // includes port if non-default
 
-  // Race the DNS lookup against a timeout to prevent indefinite hangs
-  // when DNS is misconfigured or unresponsive.
-  const dnsPromise = dnsLookup(originalHostname, { all: true });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${originalHostname}`)),
-      DNS_LOOKUP_TIMEOUT_MS,
-    );
-  });
-
   try {
-    const results = await Promise.race([dnsPromise, timeoutPromise]);
+    const results = await resolvePluginFetchHost(originalHostname, DNS_LOOKUP_TIMEOUT_MS);
     if (results.length === 0) {
       throw new Error(`DNS resolution returned no results for ${originalHostname}`);
     }
