@@ -6,6 +6,8 @@
 
 Allowlisted agents query xlab Grafana (logs and metrics) through a server proxy authenticated by the run JWT; the server holds the Keycloak client and refreshes its token, so access lasts exactly the run
 
+The server re-reads the file when it changes (one `stat` per lookup) and keeps the last good list if an edit is invalid. Mount it from a ConfigMap with no name hash, so that a change to the allowlist takes effect without a rollout (APP-2261).
+
 ## Follow-up APP-2382: run-MCP servers at run start
 
 A run started while the server was still in startup recovery got no run MCP servers and nothing recorded it, because the CLI drops a server it cannot reach at start and the API base URL (the Service) had no ready endpoint. Before the legacy adapter starts the CLI, the run's applicable servers are decided first. An applicable server that cannot be built fails the run at once: reason `api_url_unconfigured` (no `PAPERCLIP_API_URL`) or `run_token_unavailable` (no run JWT). Otherwise each server is probed at `GET /api/run-mcp/<name>/probe` with the run JWT (the proxy's checks plus the upstream token, without contacting upstream) for up to a minute. A server still unavailable fails the run before dispatch with `run_mcp_unavailable`, logs `run MCP unavailable at run start` with `runId`, `agentId` and `server`, and counts `paperclip_run_mcp_unavailable_total{server, reason}`. The failure uses the existing bounded bootstrap retry. Holding new dispatch until the server is Ready was considered and not done: the probe covers it without changing queue admission, and the infrastructure side is closed by `publishNotReadyAddresses` on the Service (deployments#788).
