@@ -109,6 +109,9 @@ describePostgres("unified execution-stage approvals", () => {
     stageParticipantType?: "user" | "agent";
     status?: string;
     reviewBrief?: string;
+    description?: string;
+    boardStageType?: "approval" | "review";
+    requireReviewedSha?: boolean;
   }) {
     const issueId = randomUUID();
     const reviewStageId = randomUUID();
@@ -128,8 +131,9 @@ describePostgres("unified execution-stage approvals", () => {
         },
         {
           id: boardStageId,
-          type: "approval",
+          type: opts.boardStageType ?? "approval",
           approvalsNeeded: 1,
+          ...(opts.requireReviewedSha ? { requireReviewedSha: true } : {}),
           participants:
             participantType === "user"
               ? [{ id: randomUUID(), type: "user", agentId: null, userId: "board-user-1" }]
@@ -142,7 +146,7 @@ describePostgres("unified execution-stage approvals", () => {
       status: "pending",
       currentStageId: boardStageId,
       currentStageIndex: 1,
-      currentStageType: "approval",
+      currentStageType: opts.boardStageType ?? "approval",
       currentParticipant:
         participantType === "user"
           ? { type: "user", agentId: null, userId: "board-user-1" }
@@ -162,7 +166,7 @@ describePostgres("unified execution-stage approvals", () => {
       projectId,
       identifier: opts.identifier,
       title: opts.title,
-      description: `PR link: https://github.com/acme/platform/pull/42`,
+      description: opts.description ?? `PR link: https://github.com/acme/platform/pull/42`,
       priority: "high",
       status: (opts.status ?? "in_review") as any,
       assigneeUserId: participantType === "user" ? "board-user-1" : null,
@@ -415,6 +419,45 @@ describePostgres("unified execution-stage approvals", () => {
     expect((await sidebarBadgeService(db).get(companyId)).approvals).toBe(0);
 
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
+  });
+
+  it("Board approve on a requireReviewedSha review stage waives Reviewed-SHA only when the issue has no linked PR (APP-2025)", async () => {
+    const noPr = await seedPendingBoardIssue({
+      identifier: "AP-2025A",
+      title: "RFC: scheduler redesign",
+      description: "Design document for the scheduler; no code change.",
+      boardStageType: "review",
+      requireReviewedSha: true,
+      reviewBrief: "RFC reviewed; reads well.",
+    });
+    const okRes = await request(app)
+      .post(`/api/approvals/${encodeURIComponent(noPr.approvalId)}/approve`)
+      .send({});
+    expect(okRes.status, JSON.stringify(okRes.body)).toBe(200);
+    expect(okRes.body.status).toBe("approved");
+    const [approvedIssue] = await db.select().from(issues).where(eq(issues.id, noPr.issueId));
+    expect((approvedIssue!.executionState as any)?.status).toBe("completed");
+
+    const prBacked = await seedPendingBoardIssue({
+      identifier: "AP-2025B",
+      title: "Ship the scheduler",
+      boardStageType: "review",
+      requireReviewedSha: true,
+      withPrWorkProduct: true,
+    });
+    const rejected = await request(app)
+      .post(`/api/approvals/${encodeURIComponent(prBacked.approvalId)}/approve`)
+      .send({ decisionNote: "Looks good." });
+    expect(rejected.status, JSON.stringify(rejected.body)).toBe(422);
+    expect(rejected.body.details).toMatchObject({ code: "reviewed_sha_required", stageId: prBacked.boardStageId });
+
+    const accepted = await request(app)
+      .post(`/api/approvals/${encodeURIComponent(prBacked.approvalId)}/approve`)
+      .send({ decisionNote: `Looks good.\n\nReviewed-SHA: ${REVIEWED_SHA}` });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+
+    await db.delete(issues).where(eq(issues.id, noPr.issueId));
+    await db.delete(issues).where(eq(issues.id, prBacked.issueId));
   });
 
   it("requesting changes from /api/approvals/:id/request-revision requires a note and returns the issue to in_progress", async () => {

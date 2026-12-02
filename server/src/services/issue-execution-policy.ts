@@ -18,7 +18,7 @@ import {
   parseReviewedSha,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { REVIEWED_TARGET_NO_PR_HINT, acceptsReviewedTargetNoPr } from "./reviewed-target-no-pr.js";
+import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -77,10 +77,9 @@ type TransitionInput = {
   ineligibleParticipants?: ReadonlySet<string>;
   /**
    * Pull requests the server found linked to the issue (work products and
-   * GitHub PR URLs in its description, comments, decisions and this request's
-   * comment). Only consulted for a `Reviewed-Target: no-pr` approval, which is
-   * accepted on a `requireReviewedSha` stage only when this is an empty list.
-   * Left undefined (not checked) it fails closed like a linked PR.
+   * GitHub PR references on the issue and in this request's comment). A
+   * `requireReviewedSha` stage waives `Reviewed-SHA` only when this is an
+   * empty list. Left undefined (not checked) it fails closed like a linked PR.
    */
   linkedPullRequests?: readonly string[];
 };
@@ -1354,7 +1353,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           activeStage.type === "review" &&
           activeStage.requireReviewedSha === true &&
           parseReviewedSha(input.commentBody) === null &&
-          !acceptsReviewedTargetNoPr(activeStage, input.commentBody, input.linkedPullRequests)
+          !waivesReviewedShaWithoutPullRequest(activeStage, input.commentBody, input.linkedPullRequests)
         ) {
           throw unprocessable(`${REVIEWED_SHA_REQUIRED_MESSAGE} ${REVIEWED_TARGET_NO_PR_HINT}`, {
             code: "reviewed_sha_required",
