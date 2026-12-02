@@ -1,5 +1,5 @@
-// Regression tests for .xlab/patches/plugin-job-scheduler-deadlines.md: the
-// plugin job scheduler keeps ticking when a wait never settles, and a wait
+// Regression tests for plugin-job-scheduler-deadlines.ts: the plugin job
+// scheduler keeps ticking when a wait never settles, and a wait
 // that settles late cannot change state a newer tick or run settlement owns.
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";

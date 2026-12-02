@@ -1,4 +1,4 @@
-// Fork seam for plugin-job-scheduler.ts (.xlab/patches/plugin-job-scheduler-deadlines.md):
+// Kept apart from plugin-job-scheduler.ts:
 // client-side deadlines for scheduler waits, and the started scheduler's
 // diagnostics for `/metrics`.
 import type { SchedulerDiagnostics } from "./plugin-job-scheduler.js";
