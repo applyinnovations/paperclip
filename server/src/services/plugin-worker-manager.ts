@@ -28,6 +28,12 @@ import {
   SANDBOX_PROBE_MESSAGE_TYPE,
   type PluginWorkerSandboxPlan,
 } from "./plugin-worker-sandbox.js";
+import {
+  PluginWorkerMemoryMonitor,
+  pluginWorkerMemorySpawnArgs,
+  resolvePluginWorkerMemoryPolicy,
+  type PluginWorkerMemorySample,
+} from "./plugin-worker-memory.js";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -831,6 +837,8 @@ export interface WorkerDiagnostics {
   nextRestartAt: number | null;
   /** How the current worker process was sandboxed and what its startup probe saw. */
   sandbox?: WorkerSandboxReport | null;
+  /** The worker's last reported `process.memoryUsage()`, when sampling is on. */
+  memory?: PluginWorkerMemorySample | null;
 }
 
 /** One protected secret path the startup probe tried to open: `readable` or the error code. */
@@ -1004,6 +1012,8 @@ export function createPluginWorkerHandle(
   let startedAt: number | null = null;
   let stderrExcerpt = "";
   let sandboxReport: WorkerSandboxReport | null = null;
+  // Memory sampling, RSS ceiling and exit classification for the current process.
+  let memoryMonitor: PluginWorkerMemoryMonitor | null = null;
   let sandboxProbeArrived: Promise<void> = Promise.resolve();
 
   // Pending RPC requests awaiting a response
@@ -3149,8 +3159,16 @@ export function createPluginWorkerHandle(
     // operator secret files such as GitHub App private keys. See
     // plugin-worker-sandbox.ts and PLUGIN_SPEC.md §12.6.
     // Every plan carries the complete execArgv, including --disable-sigusr1.
-    const execArgv = sandbox.execArgv;
-    Object.assign(workerEnv, sandbox.env);
+    // Memory containment (plugin-worker-memory.ts): a V8 heap cap and the
+    // memory-sample preload, appended after the sandbox's flags.
+    const memoryPolicy = resolvePluginWorkerMemoryPolicy({
+      pluginId,
+      pluginKey: options.manifest.id,
+      execArgv: sandbox.execArgv,
+    });
+    const memoryArgs = pluginWorkerMemorySpawnArgs(memoryPolicy);
+    const execArgv = [...sandbox.execArgv, ...memoryArgs.execArgv];
+    Object.assign(workerEnv, sandbox.env, memoryArgs.env);
 
     const child = fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
@@ -3160,10 +3178,34 @@ export function createPluginWorkerHandle(
       detached: false,
     });
 
+    memoryMonitor = new PluginWorkerMemoryMonitor({
+      pluginId,
+      pluginKey: options.manifest.id,
+      policy: memoryPolicy,
+      log,
+      killForRssCeiling: () => {
+        // The exit is not intentional, so it takes the crash restart path.
+        if (childProcess !== child) return;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone; its exit event still runs the exit path.
+        }
+      },
+    });
+
     return child;
   }
 
   function attachStdioHandlers(child: ChildProcess): void {
+    const monitor = memoryMonitor;
+    if (monitor) {
+      child.on("message", (message) => monitor.handleMessage(message));
+      // `close` follows `exit` once stdio is drained, so the heap-exhaustion
+      // message on stderr has been seen by then.
+      child.once("close", () => monitor.reportExit());
+    }
+
     // Read NDJSON from stdout
     if (child.stdout) {
       readline = createInterface({ input: child.stdout });
@@ -3182,12 +3224,14 @@ export function createPluginWorkerHandle(
       stderrReadline = createInterface({ input: child.stderr });
       stderrReadline.on("line", (line: string) => {
         stderrExcerpt = appendStderrExcerpt(stderrExcerpt, line);
+        monitor?.noteStderrLine(line);
         log.warn({ stream: "stderr" }, `[plugin stderr] ${line}`);
       });
     }
 
     // Handle process exit
     child.on("exit", (code, signal) => {
+      monitor?.noteExit(code, signal, !intentionalStop && !retirementPending);
       handleProcessExit(code, signal);
     });
 
@@ -4075,6 +4119,7 @@ export function createPluginWorkerHandle(
         sandbox: sandboxReport
           ? { ...sandboxReport, protectedPathProbe: sandboxReport.protectedPathProbe?.map((r) => ({ ...r })) ?? null }
           : null,
+        memory: memoryMonitor?.sample ?? null,
       };
     },
   };

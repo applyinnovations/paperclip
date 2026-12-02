@@ -47,6 +47,24 @@ describe("process metrics", () => {
     expect(text).toMatch(/^paperclip_sandbox_transfers_limit 4$/m);
   });
 
+  it("exports each running worker's self-reported memory pools", async () => {
+    const memory = { rss: 500, heapTotal: 400, heapUsed: 300, external: 200, arrayBuffers: 100 };
+    const registry = createProcessMetricsRegistry({
+      pluginWorkers: () => [
+        { pluginId: "mac-lanes", pid: 101, memory },
+        { pluginId: "no-sample", pid: 102, memory: null },
+        { pluginId: "stopped", pid: null, memory },
+      ],
+      readProcessRssBytes: async () => null,
+    });
+    const text = await registry.metrics();
+    for (const [pool, value] of [["rss", 500], ["heap_total", 400], ["heap_used", 300], ["external", 200], ["array_buffers", 100]]) {
+      expect(text).toContain(`paperclip_plugin_worker_memory_bytes{plugin_id="mac-lanes",pool="${pool}"} ${value}`);
+    }
+    expect(text).not.toContain('plugin_id="no-sample"');
+    expect(text).not.toContain('plugin_id="stopped"');
+  });
+
   it("exports each installed plugin's status and marks bundled plugins", async () => {
     let rows = [
       { pluginKey: "example.github", status: "upgrade_pending" },

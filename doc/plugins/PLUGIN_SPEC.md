@@ -709,6 +709,36 @@ the keys and still answers RPCs, without exec access to the pod. Then:
   (`plugin worker sandbox probe did not report`). The permission flags still
   apply, but a missing report is not proof of denial.
 
+**Memory limits.** Workers share the server's memory limit, so the host limits
+each one (`server/src/services/plugin-worker-memory.ts`). Each setting takes a
+default plus optional per-plugin overrides, `<default>[,<plugin>=<value>...]`,
+where `<plugin>` is the plugin key (manifest `id`) or its database id. `0` or
+`off` turns a setting off:
+
+- `PAPERCLIP_PLUGIN_WORKER_MAX_OLD_SPACE_MB` (default `1024`): passed to the
+  worker as `--max-old-space-size`, unless the worker's execArgv already sets
+  one. A worker that fills its heap aborts on its own, and only that worker.
+- `PAPERCLIP_PLUGIN_WORKER_MEMORY_SAMPLE_MS` (default `30000`): a host-owned
+  preload (another `data:` URL `--import`, which deletes its env var before
+  plugin code runs) sends `process.memoryUsage()` over IPC on this interval. The
+  host logs each sample (`plugin worker memory sample`: rss, heapTotal,
+  heapUsed, external, arrayBuffers in MiB), keeps the last one in the worker's
+  diagnostics and exports it as `paperclip_plugin_worker_memory_bytes{plugin_id,pool}`.
+  The heap cap does not bound Buffers and ArrayBuffers (`external`), so these
+  pools show which one grows.
+- `PAPERCLIP_PLUGIN_WORKER_MAX_RSS_MB` (default `2048`; needs sampling on): a
+  worker whose sampled RSS stays above this for two samples in a row is killed.
+  Its exit goes through the normal crash restart with backoff. The check uses
+  the worker's own samples, so it can be late by up to two intervals.
+
+An unexpected exit also gets a log line that says why:
+`plugin worker exited: V8 heap exhausted (--max-old-space-size)`,
+`... killed by the host for RSS above its ceiling`,
+`... SIGKILL not sent by the host (likely the kernel OOM killer)` or
+`... unexpectedly`. Each carries `exitReason`, `code`, `signal`, the limits
+and `lastMemory`. The existing `worker process crashed` line and the restart
+backoff are unchanged.
+
 ## 13. Host-Worker Protocol
 
 The host must support the following worker RPC methods.
