@@ -379,6 +379,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
 
     /**
      * Mark a run as `running` and set its `startedAt` timestamp.
+     * A run that already reached a terminal status is left unchanged.
      *
      * @param runId - UUID of the run row
      */
@@ -390,7 +391,7 @@ export function pluginJobStore(db: PluginJobDatabase) {
             status: "running" as PluginJobRunStatus,
             startedAt: new Date(),
           })
-          .where(eq(pluginJobRuns.id, runId));
+          .where(and(eq(pluginJobRuns.id, runId), inArray(pluginJobRuns.status, ["pending", "queued"])));
       });
     },
 
