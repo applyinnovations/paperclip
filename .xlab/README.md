@@ -13,7 +13,7 @@ in the cluster.
 | Branch | Holds | Who writes |
 | --- | --- | --- |
 | `master` | exact mirror of `paperclipai/paperclip` master | the nightly intake job, fast-forward only |
-| `xlab` (default) | an upstream stable release plus the patches in [PATCHES.md](PATCHES.md) | pull requests only; merge commits; checks required |
+| `xlab` (default) | an upstream stable release plus the patches recorded in [patches/](patches/), one file each | pull requests only; merge commits; checks required |
 | `feat/*`, `fix/*` | one carried change each | you, as a PR into `xlab` |
 | `upstream/<tag>` | an upstream stable release being taken in | the intake job |
 | `legacy/*` | retired deployment branches, kept so deployed commits stay reachable | nobody (read-only) |
@@ -35,8 +35,9 @@ lowest layer that solves the problem:
 
 A carried change (layers 1 and 2) must be generic: it knows nothing about our
 companies, namespaces or cluster ([fork-guard](#carrying-a-change) enforces part
-of this). Its PATCHES.md row links the upstream PR in *Upstream status*; a row
-still "Not yet offered" when the change merges is a follow-up to offer it.
+of this). Its record in `.xlab/patches/<slug>.md` links the upstream PR in
+*Upstream status*; a record still "Not yet offered" when the change merges is a
+follow-up to offer it.
 
 ## Carrying a change
 
@@ -58,12 +59,32 @@ still "Not yet offered" when the change merges is a follow-up to offer it.
    Ubuntu runner (FHS loader, the toolchain in `/usr/bin`, an unprivileged
    test user under a child reaper) rather than editing upstream's tests.
    When a test fails only in our CI, fix that environment first.
-3. Add or update the change's row in [PATCHES.md](PATCHES.md).
+3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
+   `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
+   (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
+   `kubernetes-sandbox-v1beta1.md`). A follow-up to a carried change edits
+   that change's file instead. One file per change means parallel PRs never
+   edit the same file, so they do not conflict over the record. The format:
+
+   ```md
+   # <What the change does>
+
+   - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
+   - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
+
+   <Why we carry it, as prose. Name related changes by their file, e.g.
+   "Extends `per-company-github-apps.md`".>
+   ```
+
    `tekton-xlab / fork-guard-` (below) fails a PR that changes anything
-   outside `.xlab/`, `.tekton/` and `OWNERS` without changing it.
+   outside `.xlab/`, `.tekton/` and `OWNERS` without adding, editing or
+   deleting a patch file, and a PR whose patch file breaks the format. There
+   is no shared index: the table and the base release are built on demand
+   with `python3 .xlab/fork_guard.py patches [REV]` (for release notes and
+   reviews).
 4. If the change is general-purpose, offer it upstream and link the PR. Once
    upstream ships it, the next intake merge carries upstream's version; remove
-   ours and its row.
+   ours and delete its patch file.
 
 ## fork-guard: patches stay generic
 
@@ -96,10 +117,16 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    Only added lines count: existing fixtures that still carry our names do
    not block, until they are cleaned up.
 3. **Changes the fork without recording it.** Any change outside `.xlab/`,
-   `.tekton/` and `OWNERS` needs `.xlab/PATCHES.md` changed in the same PR
-   (add, update or remove the change's row). An upstream intake, a PR whose
+   `.tekton/` and `OWNERS` needs at least one `.xlab/patches/<slug>.md`
+   added, edited or deleted in the same PR. An upstream intake, a PR whose
    head contains an upstream release `xlab` does not, is exempt: the merge
    brings upstream's changes, and the intake PR is reviewed by its labels.
+   Every PR, intake or not, also fails when an added or edited file under
+   `.xlab/patches/` is not `<slug>.md` with a `[a-z0-9-]+` slug, does not have
+   exactly one `# ` title, or lacks a non-empty `Branch:` or
+   `Upstream status:` line, and when it brings back the retired
+   `.xlab/PATCHES.md` (see the recipe below). Patch files are read with
+   `git show` as data and never executed.
 
 Run it locally before opening the PR (it fetches upstream's tags into
 `refs/fork-guard/upstream-tags/`; `FORK_GUARD_NO_FETCH=1` skips that):
@@ -116,8 +143,33 @@ the cleanup of existing fixtures. It never fails:
 python3 .xlab/fork_guard.py report origin/xlab
 ```
 
+`patches` prints the carried-patch table (Change | Branch | Why | Upstream
+status) from `.xlab/patches/` at a revision (default `HEAD`), headed by the
+upstream release that revision is based on. It never fails on content:
+
+```sh
+python3 .xlab/fork_guard.py patches origin/xlab
+```
+
 Tests: `.xlab/test_fork_guard.py` (run with the other `.xlab` tests in every
 PR's checks).
+
+### Open PR conflicts on PATCHES.md
+
+`.xlab/PATCHES.md` was one shared table, so almost every open PR conflicted
+with every other on it. It is now split into `.xlab/patches/`. A branch that
+still adds a row to `PATCHES.md` gets one last conflict (modify/delete) when it
+merges `xlab`. Resolve it this way:
+
+1. Take the deletion: `git rm .xlab/PATCHES.md`.
+2. Move your row into `.xlab/patches/<slug>.md` in the format above (*Change*
+   becomes the title, *Branch* and *Upstream status* become the two lines,
+   *Why we carry it* becomes the prose). If your row changed an existing row,
+   edit that change's file instead.
+3. Commit the merge and run
+   `python3 .xlab/fork_guard.py check origin/xlab HEAD`.
+
+A branch that keeps `PATCHES.md` fails fork-guard with a pointer here.
 
 ## Taking upstream
 
