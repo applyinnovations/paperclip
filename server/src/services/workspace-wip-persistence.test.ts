@@ -34,7 +34,8 @@ async function fixture() {
   return { root, remote, cwd, input };
 }
 
-describe("persistWorkspaceWip", () => {
+// Each case drives real git processes against a local bare remote; leave headroom on loaded runners.
+describe("persistWorkspaceWip", { timeout: 60_000 }, () => {
   it("commits a dirty tree and pushes it to the issue branch", async () => {
     const f = await fixture();
     await writeFile(path.join(f.cwd, "README.md"), "changed\n");
@@ -152,6 +153,30 @@ describe("persistWorkspaceWip", () => {
     expect(await persistWorkspaceWip(f.input())).toMatchObject({ outcome: "skipped_secret" });
     expect(await persistWorkspaceWip(f.input({ baseRef: "APP-1-feature" }))).toMatchObject({ outcome: "skipped_secret" });
     expect(await git(f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/")).toBe("refs/heads/master");
+  });
+
+  it("fetches a destination base tip this clone lacks instead of treating published history as outgoing", async () => {
+    const f = await fixture();
+    // A file the guard would refuse, already published on the base branch.
+    await git(f.cwd, "checkout", "-q", "master");
+    await writeFile(path.join(f.cwd, ".env.local"), "API_KEY=published-long-ago\n");
+    await git(f.cwd, "add", "-A");
+    await git(f.cwd, "commit", "-q", "-m", "published base");
+    await git(f.cwd, "push", "-q", f.remote, "master");
+    await git(f.cwd, "checkout", "-q", "-B", "APP-1-feature");
+    // The base branch moves on the destination; this clone never fetches it.
+    const other = path.join(f.root, "other");
+    await execFile("git", ["clone", "-q", f.remote, other], { env: gitEnv });
+    await writeFile(path.join(other, "later.txt"), "later\n");
+    await git(other, "add", "-A");
+    await git(other, "commit", "-q", "-m", "later on base");
+    await git(other, "push", "-q", "origin", "master");
+    const remoteBase = await git(f.remote, "rev-parse", "master");
+    await expect(git(f.cwd, "cat-file", "-e", `${remoteBase}^{commit}`)).rejects.toThrow();
+    await writeFile(path.join(f.cwd, "safe.txt"), "fine\n");
+    expect((await persistWorkspaceWip(f.input())).outcome).toBe("pushed");
+    // Objects only: no local ref was created or moved.
+    expect(await git(f.cwd, "for-each-ref", "--format=%(refname)")).toBe("refs/heads/APP-1-feature\nrefs/heads/master");
   });
 
   it("pushes nothing when the destination cannot be listed", async () => {

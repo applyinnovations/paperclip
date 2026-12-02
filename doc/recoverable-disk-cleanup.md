@@ -793,7 +793,10 @@ Each run, in order:
    remote" means reachable from a tip that an authenticated `ls-remote` of the
    push destination just listed (its default branch, the base branch and the
    issue branch). Local remote-tracking refs are not trusted, because they can
-   belong to another remote or outlive a deleted branch. If the destination
+   belong to another remote or outlive a deleted branch. A listed branch tip
+   the clone does not have yet (for example a base branch that moved since the
+   worktree was created) is fetched as objects only, without moving any local
+   ref, so published history is not mistaken for outgoing. If the destination
    cannot be listed, nothing is pushed and the attempt is retried later. More
    than 500 unpublished commits are refused rather than pushed unchecked. The
    base branch is never pushed to.

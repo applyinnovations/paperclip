@@ -249,11 +249,21 @@ export async function persistWorkspaceWip(input: WorkspaceWipInput): Promise<Wor
       const [sha, ref] = line.trim().split(/\s+/);
       if (sha && ref && /^[0-9a-f]{40,64}$/.test(sha)) remoteTips.set(ref, sha);
     }
-    // Only tips this clone has as commits can bound the outgoing range; an
-    // unknown tip just means more history is inspected.
+    // Only tips this clone has as commits can bound the outgoing range. Fetch
+    // listed tips it lacks (typically a base branch that moved since the
+    // worktree was created) so the guard does not see all history as outgoing.
+    // A tip that still cannot be fetched just means more history is inspected.
+    const hasCommit = (sha: string) => git(["cat-file", "-e", `${sha}^{commit}`]).then(() => true, () => false);
+    const missingRefs = [...remoteTips].filter(([ref]) => ref.startsWith("refs/heads/"));
+    const toFetch: string[] = [];
+    for (const [ref, sha] of missingRefs) if (!await hasCommit(sha)) toFetch.push(ref);
+    if (toFetch.length > 0) {
+      await git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", input.repoUrl, ...toFetch],
+        { env: remoteEnv, configArgs }).catch(() => undefined);
+    }
     const publishedTips: string[] = [];
     for (const sha of new Set(remoteTips.values())) {
-      if (await git(["cat-file", "-e", `${sha}^{commit}`]).then(() => true, () => false)) publishedTips.push(sha);
+      if (await hasCommit(sha)) publishedTips.push(sha);
     }
     const issueTip = remoteTips.get(issueRef);
     const onIssueBranch = Boolean(issueTip) && (issueTip === headSha || (publishedTips.includes(issueTip!)
