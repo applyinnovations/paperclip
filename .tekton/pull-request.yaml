@@ -1,8 +1,13 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
 # frozen install, typecheck, build and the tests affected by the change, with
 # the .xlab toolchain.
-# Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
-# read-only clone token, which only the clone task sees.
+# Sandboxed Nix in its own store (nix-v1 clone mode): one pod that clones
+# into its own checkout and binds no volume, so it gets no affinity
+# assistant and goes to whichever worker has room. With a shared claim it was
+# pinned to the node its clone pod landed on and waited there up to the
+# pipeline timeout while the other worker had room (paperclip#153 waited 51
+# minutes; APP-918, APP-1949). PaC's read-only clone token is mounted only in
+# the clone step, never in a step that runs repository code.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -26,8 +31,6 @@ spec:
       securityContext:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
-      nodeSelector:
-        storage.xlab.now/fast-local: "true"
   taskRunSpecs:
     - pipelineTaskName: checks
       podTemplate:
@@ -48,32 +51,10 @@ spec:
       - name: target-branch
         type: string
     workspaces:
-      - name: source
       - name: git-auth
     tasks:
-      - name: clone
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - { name: kind, value: task }
-            - { name: name, value: git-clone-v1 }
-            - { name: namespace, value: tekton-pipelines }
-        params:
-          - { name: url, value: https://github.com/applyinnovations/paperclip.git }
-          - { name: revision, value: $(params.revision) }
-          - { name: expectedCommitSha, value: $(params.revision) }
-          - name: additionalRefspecs
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
-          # Full history (blobs stay lazy): ci.sh checks which upstream
-          # releases the change brings in.
-          - { name: depth, value: "0" }
-        workspaces:
-          - { name: output, workspace: source }
-          - { name: basic-auth, workspace: git-auth }
       - name: checks
         timeout: 80m
-        runAfter: [clone]
         taskRef:
           resolver: cluster
           params:
@@ -81,19 +62,19 @@ spec:
             - { name: name, value: nix-v1 }
             - { name: namespace, value: tekton-buildkit }
         params:
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+          # Full history (blobs stay lazy) and the target branch as
+          # origin/ci-base: ci.sh checks which upstream releases the change
+          # brings in and tests what differs from it.
+          - { name: CLONE_DEPTH, value: "0" }
+          - name: CLONE_REFSPECS
+            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
           - name: SCRIPT
             value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop ./.xlab --command .xlab/ci.sh
         workspaces:
-          - { name: source, workspace: source }
+          - { name: basic-auth, workspace: git-auth }
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 20Gi
     - name: git-auth
       secret:
         secretName: "{{ git_auth_secret }}"
