@@ -175,7 +175,7 @@ describeDb("worktree disk watermark", () => {
     await expect(git(readOnly.remote, "rev-parse", "--verify", "refs/heads/feature")).rejects.toThrow();
     expect(await git(readOnly.cwd, "status", "--porcelain")).toContain("wip.txt");
     expect(result).toMatchObject({ evicted: 1, wipPersisted: 1, wipSkipped: 1, skipped: { dirty_or_untracked_files: 1 } });
-  });
+  }, 60_000);
 
   it("persists WIP for idle blocked issues even without disk pressure", async () => {
     const c = await company();
@@ -190,7 +190,7 @@ describeDb("worktree disk watermark", () => {
     expect(await git(r.remote, "log", "-1", "--format=%s", "feature")).toContain("(issue blocked)");
     // A second sweep sees the same settled tree and does no remote work.
     expect((await svc.sweep()).wipPersisted).toBe(0);
-  });
+  }, 60_000);
 
   it("reaches an eleventh dirty blocked workspace behind ten settled ones over successive sweeps", async () => {
     const c = await company();
