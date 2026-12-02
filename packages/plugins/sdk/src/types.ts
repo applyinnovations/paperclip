@@ -779,6 +779,14 @@ export interface PluginBranchUpdate {
   firstSeenAt: string;
   /** When the host recorded GitHub's verified evidence, or null. */
   githubReceivedAt: string | null;
+  /**
+   * `sender.login` from GitHub's HMAC-verified `push` delivery that first evidenced this
+   * update, or null (no evidence yet, a payload without a sender, or evidence recorded before
+   * the host stored senders). The account GitHub attributes the push to, not a Paperclip identity.
+   */
+  githubSenderLogin: string | null;
+  /** `sender.type` from the same verified delivery (for example `User`, `Bot`, `Organization`), or null. */
+  githubSenderType: string | null;
 }
 
 /** A page of branch updates, oldest first. `complete` is true only when there is no further page. */
