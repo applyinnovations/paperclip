@@ -134,6 +134,44 @@ export async function runLocalGit(
   });
 }
 
+/**
+ * Thrown when a host workspace that should be the root of its own Git work
+ * tree no longer is: Git resolves it to a parent repository (for example a
+ * linked worktree under the managed clone whose `.git` file is gone) or to
+ * none at all.
+ */
+export class WorkspaceGitRootMismatchError extends Error {
+  readonly code = "workspace_git_root_mismatch";
+  constructor(readonly localDir: string, readonly resolvedRoot: string | null) {
+    super(resolvedRoot
+      ? `Refusing a host git write: ${localDir} is no longer the root of its git work tree (git resolves it to ${resolvedRoot}; its .git entry is missing or broken)`
+      : `Refusing a host git write: ${localDir} is no longer a git work tree (its .git entry is missing or broken)`);
+    this.name = "WorkspaceGitRootMismatchError";
+  }
+}
+
+/**
+ * Check that `localDir` is still the root of its own Git work tree before a
+ * host-side Git write. Without this, a work tree that lost its `.git` entry
+ * during a run makes Git walk up and run the write against whatever parent
+ * repository contains it (a linked worktree's managed clone), moving that
+ * repository's branch or resetting its index.
+ */
+export async function assertLocalGitWorkTreeRoot(localDir: string): Promise<void> {
+  let resolved: string;
+  try {
+    resolved = (await runLocalGit(localDir, ["rev-parse", "--show-toplevel"], { timeout: 10_000, maxBuffer: 16 * 1024 })).stdout.trim();
+  } catch (error) {
+    if (isNotAGitRepositoryError(error)) throw new WorkspaceGitRootMismatchError(localDir, null);
+    throw error;
+  }
+  const [workspacePath, repositoryPath] = await Promise.all([
+    fs.realpath(localDir),
+    resolved ? fs.realpath(resolved).catch(() => resolved) : Promise.resolve(""),
+  ]);
+  if (workspacePath !== repositoryPath) throw new WorkspaceGitRootMismatchError(localDir, resolved || null);
+}
+
 async function runExpensiveWorkspaceGit(
   localDir: string,
   args: string[],
@@ -624,6 +662,7 @@ export async function withShallowGitWorkspaceClone<T>(
   const cloneDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-workspace-"));
   const tempRef = `refs/paperclip/git-sync/import/${randomUUID()}`;
   try {
+    await assertLocalGitWorkTreeRoot(input.localDir);
     const originUrl = input.snapshot.originUrl !== undefined ? input.snapshot.originUrl : await readSanitizedOriginRemoteUrl(input.localDir);
     await runLocalGit(input.localDir, ["update-ref", tempRef, input.snapshot.headCommit], {
       timeout: 10_000,
@@ -748,6 +787,7 @@ export async function fetchGitBundleIntoLocalRef(input: {
       if (remaining <= 0) throw new Error("Git shallow history import timed out");
       return runLocalGit(cwd, args, { ...options, timeout: Math.min(options.timeout ?? 15_000, remaining) });
     };
+    await assertLocalGitWorkTreeRoot(input.localDir);
     const objectFormat = (await importGit(input.localDir, ["rev-parse", "--show-object-format"])).stdout.trim();
     const oid = objectFormat === "sha256" ? /^[a-f0-9]{64}$/ : /^[a-f0-9]{40}$/;
     if (!boundaries.every((boundary) => oid.test(boundary))) throw new GitShallowMetadataError(`Invalid Git shallow boundaries for host object format ${objectFormat}`);
@@ -815,6 +855,7 @@ export async function fetchGitBundleIntoLocalRef(input: {
       await fs.rm(staging, { recursive: true, force: true });
     }
   } else {
+    await assertLocalGitWorkTreeRoot(input.localDir);
     await runLocalGit(input.localDir, ["fetch", "--force", input.bundlePath, `${input.exportRef}:${input.importedRef}`], {
       timeout: 60_000,
       maxBuffer: 1024 * 1024,
@@ -1070,6 +1111,7 @@ export async function integrateImportedGitHead(input: {
   };
 
   for (let attempt = 0; attempt < 5; attempt += 1) {
+    await assertLocalGitWorkTreeRoot(input.localDir);
     const snapshot = {
       headCommit: (await runIntegrationGit("rev_parse", input.localDir, ["rev-parse", "HEAD"])).stdout.trim(),
       branchName: (await runIntegrationGit("symbolic_ref", input.localDir, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch((error) => {
@@ -1196,6 +1238,7 @@ export async function resetLocalGitIndexToHead(input: {
   localDir: string;
   checkWorkingTreeClean?: boolean;
 }): Promise<void> {
+  await assertLocalGitWorkTreeRoot(input.localDir);
   try {
     await runLocalGit(input.localDir, ["reset", "--quiet", "HEAD", "--", "."], {
       timeout: 60_000,

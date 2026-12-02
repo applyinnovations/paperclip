@@ -1,0 +1,7 @@
+# Host-side git writes refuse a workspace that is no longer its own git work-tree root
+
+- Branch: `APP-145-host-git-root-guard`
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr — a generic safety check in `packages/adapter-utils/src/git-workspace-sync.ts` (one new exported helper called at the top of four existing functions); nothing fork-specific
+
+Managed linked worktrees live under the managed clone (`<clone>/.paperclip/worktrees/<name>`). When a worktree loses its `.git` file during a run (APP-145, APP-1046: KIN-9 on 2026-11-23), Git walks up from the worktree path and runs the restore's host-side writes against the managed clone. The sandbox restore happened to stop on its branch check ("Workspace branch changed while remote work was running"), but the SSH restore integrates without a baseline, so `update-ref` would move the clone's checked-out branch, and the index reset, the shallow-clone `update-ref` and the bundle fetch had no check at all. `assertLocalGitWorkTreeRoot` now runs before each of those writes (`withShallowGitWorkspaceClone`, `fetchGitBundleIntoLocalRef`, each `integrateImportedGitHead` attempt, `resetLocalGitIndexToHead`) and throws `WorkspaceGitRootMismatchError` when `git rev-parse --show-toplevel` no longer resolves to the workspace itself, leaving the clone, its refs and the worktree registration untouched so worktree setup can repair the directory. Pairs with `app-145-worktree-setup-self-heal.md`. No schema change
