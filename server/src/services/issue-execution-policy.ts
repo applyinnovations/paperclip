@@ -13,9 +13,12 @@ import type {
 } from "@paperclipai/shared";
 import {
   REVIEWED_SHA_TRAILER_KEY,
+  REVIEWED_TARGET_NO_PR,
+  REVIEWED_TARGET_TRAILER_KEY,
   issueExecutionPolicySchema,
   issueExecutionStateSchema,
   parseReviewedSha,
+  parseReviewedTarget,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 
@@ -74,6 +77,14 @@ type TransitionInput = {
   participantLoads?: ReadonlyMap<string, number>;
   /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
   ineligibleParticipants?: ReadonlySet<string>;
+  /**
+   * Pull requests the server found linked to the issue (work products and
+   * GitHub PR URLs in its description, comments, decisions and this request's
+   * comment). Only consulted for a `Reviewed-Target: no-pr` approval, which is
+   * accepted on a `requireReviewedSha` stage only when this is an empty list.
+   * Left undefined (not checked) it fails closed like a linked PR.
+   */
+  linkedPullRequests?: readonly string[];
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -113,7 +124,13 @@ const REVIEWED_SHA_REQUIRED_MESSAGE =
   `This review stage requires the reviewed commit. Add a line \`${REVIEWED_SHA_TRAILER_KEY}: <sha>\` to the ` +
   "approval comment, where <sha> is the full 40-character lowercase hexadecimal commit id you reviewed " +
   `(for example \`${REVIEWED_SHA_TRAILER_KEY}: 0123456789abcdef0123456789abcdef01234567\`), on a line of its own. ` +
-  "Include it in the same request as the approval; prior comments are not considered.";
+  "Include it in the same request as the approval; prior comments are not considered. " +
+  `If the issue has no pull request (an RFC, a diagnosis, an operational task), add a line ` +
+  `\`${REVIEWED_TARGET_TRAILER_KEY}: ${REVIEWED_TARGET_NO_PR}\` instead; it is accepted only when the issue has no linked pull request.`;
+const REVIEWED_TARGET_NO_PR_LINKED_MESSAGE =
+  `\`${REVIEWED_TARGET_TRAILER_KEY}: ${REVIEWED_TARGET_NO_PR}\` was rejected because this issue has a linked pull request. ` +
+  `Name the reviewed commit with a line \`${REVIEWED_SHA_TRAILER_KEY}: <sha>\` (the full 40-character lowercase ` +
+  "hexadecimal head commit you reviewed), on a line of its own, in the same request as the approval.";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
 const STRUCTURED_DECISION_GUIDANCE =
   'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead of patching status directly.';
@@ -1346,11 +1363,27 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           activeStage.requireReviewedSha === true &&
           parseReviewedSha(input.commentBody) === null
         ) {
-          throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
-            code: "reviewed_sha_required",
-            stageId: activeStage.id,
-            stageType: activeStage.type,
-          });
+          // An explicit `Reviewed-Target: no-pr` stands in for the commit only
+          // when the server verified the issue has no linked pull request.
+          // Unchecked (undefined) counts as linked: fail closed.
+          if (parseReviewedTarget(input.commentBody) === REVIEWED_TARGET_NO_PR) {
+            const linked = input.linkedPullRequests;
+            if (!linked || linked.length > 0) {
+              throw unprocessable(REVIEWED_TARGET_NO_PR_LINKED_MESSAGE, {
+                code: "reviewed_sha_required",
+                reason: "reviewed_target_no_pr_has_pull_request",
+                stageId: activeStage.id,
+                stageType: activeStage.type,
+                linkedPullRequests: linked ? [...linked] : null,
+              });
+            }
+          } else {
+            throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
+              code: "reviewed_sha_required",
+              stageId: activeStage.id,
+              stageType: activeStage.type,
+            });
+          }
         }
         if (!input.commentBody?.trim()) {
           throw unprocessable(

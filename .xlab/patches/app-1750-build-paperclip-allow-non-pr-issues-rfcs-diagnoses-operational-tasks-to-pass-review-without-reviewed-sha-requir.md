@@ -1,0 +1,6 @@
+# A `requireReviewedSha` review stage accepts `Reviewed-Target: no-pr` on issues with no linked pull request
+
+- Branch: `APP-1750-build-paperclip-allow-non-pr-issues-rfcs-diagnoses-operational-tasks-to-pass-review-without-reviewed_sha_requir`
+- Upstream status: Not yet offered; generic, upstream candidate
+
+Extends `app-712-require-reviewed-sha.md`. Project defaults put a `requireReviewedSha` review stage on every issue, so an issue with no commit to name (an RFC, a diagnosis, an operational task) could never be approved: the reviewer got 422 `reviewed_sha_required`, agents cannot drop the flag, and the issue stalled until the board stepped in. The approval may now carry a line `Reviewed-Target: no-pr` instead of `Reviewed-SHA`. The server accepts it only after checking the issue has no linked pull request: no `pull_request` work product and no GitHub PR URL in the description (stored or patched in the same request), any comment, any recorded decision or the approval comment itself. Otherwise it keeps 422 `reviewed_sha_required`, adding `reason: "reviewed_target_no_pr_has_pull_request"` and the `linkedPullRequests` found. An approval without either line is still rejected. The recorded decision has no reviewed SHA, so it can never satisfy a PR merge gate that compares the reviewed SHA with the PR head. No schema change.
