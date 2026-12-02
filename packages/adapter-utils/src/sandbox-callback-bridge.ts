@@ -13,6 +13,7 @@ import {
   sandboxBridgeEnvelopeLimit,
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
+import { createBridgeRequestTiming, reportSlowBridgeRequest, withBridgeRequestTiming, type BridgeRequestTiming } from "./sandbox-callback-bridge-timing.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
 
 import {
@@ -813,49 +814,6 @@ async function writeBridgeResponse(
   await client.rename(tempPath, responsePath);
 }
 
-/** The worker's steps for one bridge request, in order. `start` is before the
- * first step; it is never reported. */
-type BridgeRequestPhase = "start" | "stat" | "read" | "authorize" | "forward" | "respond";
-
-/**
- * Wall-clock time per phase of one bridge request. Each `enter` closes the
- * current phase. `describe` gives the current phase and the time spent in
- * each phase so far, e.g. `phase forward, 10003ms: stat 412ms, read 455ms,
- * authorize 0ms, forward 9136ms`, so a slow or timed-out request says whether
- * the forwarded API call or a sandbox exec took the time.
- */
-interface BridgeRequestTiming {
-  enter(phase: BridgeRequestPhase): void;
-  elapsedMs(): number;
-  describe(): string;
-}
-
-function createBridgeRequestTiming(now: () => number = Date.now): BridgeRequestTiming {
-  const startedAt = now();
-  let phase: BridgeRequestPhase = "start";
-  let phaseStartedAt = startedAt;
-  const spent: Array<[BridgeRequestPhase, number]> = [];
-  const close = (at: number) => {
-    if (phase !== "start") spent.push([phase, at - phaseStartedAt]);
-  };
-  return {
-    enter(next) {
-      const at = now();
-      close(at);
-      phase = next;
-      phaseStartedAt = at;
-    },
-    elapsedMs: () => now() - startedAt,
-    describe() {
-      const at = now();
-      const phases = [...spent];
-      if (phase !== "start") phases.push([phase, at - phaseStartedAt]);
-      const detail = phases.map(([name, ms]) => `${name} ${ms}ms`).join(", ");
-      return `phase ${phase}, ${at - startedAt}ms${detail ? `: ${detail}` : ""}`;
-    },
-  };
-}
-
 export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
@@ -1618,8 +1576,6 @@ export async function startSandboxCallbackBridgeWorker(input: {
         for (const fileName of actionableFileNames) {
           if (stopping && Date.now() >= stopDeadline) break;
           inFlight += 1;
-          // Per-phase timing for this attempt, read by the slow-request log and
-          // the timeout message below.
           const requestTiming = createBridgeRequestTiming();
           try {
             // A request is run-time work, not startup work. Wrap it in a
@@ -1643,13 +1599,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
               `Sandbox callback bridge process request ${fileName}`,
             );
             lastSuccessfulIterationAt = Date.now();
-            if (requestTiming.elapsedMs() >= iterationTimeoutMs / 2) {
-              // Slow but inside the budget: log where the time went, so a
-              // latency rise shows before requests start to time out.
-              console.warn(
-                `[paperclip] sandbox callback bridge slow request ${fileName}: ${requestTiming.describe()}`,
-              );
-            }
+            reportSlowBridgeRequest(fileName, requestTiming, iterationTimeoutMs);
           } catch (error) {
             // A single request attempt failed or hung. Run the same recovery
             // pass the loop previously died on — abort the in-flight handler
@@ -1659,11 +1609,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // loop serves the retry; the old terminal catch left every later
             // request to strand instead.
             const message = buildWorkerFailureMessage(error);
-            // The run trace and the server log name the phase the request was
-            // in and each phase's time, so a timeout tells a slow API forward
-            // from a slow sandbox exec. The caller's response keeps the plain
-            // message.
-            await surfaceRunError(new Error(`${message} (${requestTiming.describe()})`));
+            await surfaceRunError(new Error(withBridgeRequestTiming(message, requestTiming)));
             try {
               await failPendingRequests(message, { abandonInFlight: true });
             } catch (failPendingError) {
