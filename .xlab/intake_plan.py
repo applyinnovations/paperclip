@@ -13,7 +13,8 @@ The checkpoint is, in order: the UPSTREAM_REF pin (the run's webhook
 parameter); the .xlab/upstream-pin.txt pin while xlab does not contain it;
 otherwise the newest green commit on upstream master. A pin must be on
 upstream master and green too. When xlab already contains the checkpoint, or a
-fork pull request already proposes it, it plans nothing.
+fork pull request already proposes it (its head contains it, including after
+the Engineer's resolution commits), it plans nothing.
 
 Otherwise it writes to OUT_DIR:
 
@@ -108,6 +109,21 @@ def choose(lookup, base_ref, upstream_ref):
     if not target.get("green"):
         raise PlanError(f"{source}: upstream CI on {sha} is not green ({target.get('reason')})")
     return target, source, notes
+
+
+def proposes(pull, sha):
+    """Whether an intake pull request already carries sha.
+
+    Its head starts at the checkpoint, then gains the Engineer's resolution and
+    checkpoint-record commits, so compare ancestry, not just the head SHA: with
+    the head commit when it is here (upstream-intake.sh fetches
+    origin/intake/*), else with the branch as fetched.
+    """
+    if pull.get("sha") == sha:
+        return True
+    heads = [pull.get("sha"), f"refs/remotes/origin/{pull.get('branch')}"]
+    return any(head and git("rev-parse", "--verify", "--quiet", f"{head}^{{commit}}", check=False).returncode == 0
+               and is_ancestor(sha, head) for head in heads)
 
 
 def branch_name(sha, pulls, existing_branches, today):
@@ -333,7 +349,7 @@ def plan(out_dir, lookup, base_ref=f"origin/{BASE}", upstream_ref="upstream/mast
         print(f"{BASE} already contains {sha} ({source})")
         return None
     for pull in lookup.get("pulls", []):
-        if pull["sha"] == sha:
+        if proposes(pull, sha):
             print(f"pull request #{pull['number']} ({pull['state']}) already proposes {sha}")
             return None
 

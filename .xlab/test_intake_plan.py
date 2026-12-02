@@ -184,6 +184,34 @@ class PlanTest(unittest.TestCase):
         self.assertIsNone(branch)
         self.assertIn("#4 (closed) already proposes", stdout)
 
+    def resolved_intake_branch(self, name):
+        """An intake branch at the checkpoint plus the Engineer's merge of xlab
+        and checkpoint-record commit, as origin/<name>."""
+        git(self.fork, "checkout", "--quiet", "-b", name, self.green)
+        git(self.fork, "merge", "--quiet", "--no-edit", "-X", "ours", "xlab")
+        self.write(self.fork, ".xlab/upstream-checkpoint.json", "{}\n")
+        head = self.commit(self.fork, "chore: record checkpoint")
+        git(self.fork, "checkout", "--quiet", "xlab")
+        git(self.fork, "update-ref", f"refs/remotes/origin/{name}", head)
+        return head
+
+    def test_pull_request_with_engineer_commits_still_proposes_its_checkpoint(self):
+        head = self.resolved_intake_branch("intake/checkpoint-20261207")
+        pulls = [{"branch": "intake/checkpoint-20261207", "sha": head, "state": "open", "number": 6}]
+        for run in range(2):  # repeat runs
+            with self.subTest(run=run):
+                branch, stdout = self.plan(self.lookup(pulls=pulls))
+                self.assertIsNone(branch)
+                self.assertIn(f"#6 (open) already proposes {self.green}", stdout)
+                self.assertEqual(self.files(), [])
+        # The same with only the fetched branch (the head commit not here).
+        pulls = [{"branch": "intake/checkpoint-20261207", "sha": "f" * 40, "state": "open", "number": 6}]
+        branch, _ = self.plan(self.lookup(pulls=pulls))
+        self.assertIsNone(branch)
+        # A newer checkpoint is not in that pull request: it gets its own.
+        branch, _ = self.plan(self.lookup(green=ci(self.newer), pulls=pulls))
+        self.assertEqual(branch, f"intake/checkpoint-20261207-{self.newer[:7]}")
+
     def test_taken_branch_name_gets_the_short_sha(self):
         pulls = [{"branch": "intake/checkpoint-20261207", "sha": self.base, "state": "open", "number": 5}]
         branch, _ = self.plan(self.lookup(pulls=pulls))

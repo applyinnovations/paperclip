@@ -46,10 +46,25 @@ UP, FORK = "/repos/paperclipai/paperclip", "/repos/applyinnovations/paperclip"
 GREEN = [("completed", "success", "build"), ("completed", "skipped", "docs")]
 
 
-def ci_routes(sha, runs=GREEN, statuses=(), pages=None):
+def combined_state(states):
+    """GitHub's aggregate: failure on any failure or error, pending on any
+    pending or on no statuses at all, else success."""
+    if {"failure", "error"} & set(states):
+        return "failure"
+    return "pending" if not states or "pending" in states else "success"
+
+
+def ci_routes(sha, runs=GREEN, statuses=(), pages=None, status_pages=None):
     pages = pages or [[{"status": s, "conclusion": c, "name": n} for s, c, n in runs]]
-    result = {f"{UP}/commits/{sha}/status": {"state": "pending", "total_count": len(statuses),
-                                             "statuses": [{"state": st, "context": cx} for st, cx in statuses]}}
+    statuses = [{"state": st, "context": cx} for st, cx in statuses]
+    state = combined_state([st["state"] for st in statuses])
+    result = {}
+    # The status endpoint returns at most 100 contexts a page (status_pages
+    # overrides it to model what a page leaves out).
+    chunks = status_pages or [statuses[i:i + 100] for i in range(0, len(statuses), 100)] or [[]]
+    for number, chunk in enumerate(chunks, 1):
+        result[f"{UP}/commits/{sha}/status?per_page=100&page={number}"] = {
+            "state": state, "total_count": len(statuses), "statuses": chunk}
     for number, page in enumerate(pages, 1):
         result[f"{UP}/commits/{sha}/check-runs?filter=latest&per_page=100&page={number}"] = {"check_runs": page}
     return result
@@ -67,14 +82,15 @@ def routes(commits, pulls=()):
 
 
 class CiSummaryTest(unittest.TestCase):
-    def summary(self, runs=GREEN, statuses=(), pages=None):
-        return intake_lookup.ci_summary(FakeAPI(ci_routes(SHA, runs, statuses, pages)).github(), SHA)
+    def summary(self, runs=GREEN, statuses=(), pages=None, status_pages=None):
+        return intake_lookup.ci_summary(FakeAPI(ci_routes(SHA, runs, statuses, pages, status_pages)).github(), SHA)
 
     def test_green_counts_outcomes(self):
         summary = self.summary()
         self.assertTrue(summary["green"])
         self.assertEqual(summary["checkRuns"], {"total": 2, "conclusions": {"skipped": 1, "success": 1}})
-        self.assertEqual(summary["statuses"], {"total": 0, "states": {}})
+        # No statuses: GitHub's aggregate "pending" means nothing.
+        self.assertEqual(summary["statuses"], {"total": 0, "states": {}, "combined": None})
 
     def test_not_green(self):
         cases = {
@@ -83,7 +99,8 @@ class CiSummaryTest(unittest.TestCase):
             "pending": ([("in_progress", None, "e2e"), *GREEN], (), "check runs: 1 in_progress"),
             "no runs": ([], (), "no check runs"),
             "only skipped": ([("completed", "skipped", "docs")], (), "no successful check run"),
-            "failed status": (GREEN, [("failure", "ci/x")], "statuses: 1 failure"),
+            "failed status": (GREEN, [("failure", "ci/x")], "statuses: 1 failure, combined failure"),
+            "pending status": (GREEN, [("pending", "ci/x")], "statuses: 1 pending, combined pending"),
         }
         for name, (runs, statuses, reason) in cases.items():
             with self.subTest(name):
@@ -92,7 +109,31 @@ class CiSummaryTest(unittest.TestCase):
                 self.assertEqual(summary["reason"], reason)
 
     def test_successful_statuses_are_green(self):
-        self.assertTrue(self.summary(statuses=[("success", "ci/x")])["green"])
+        summary = self.summary(statuses=[("success", "ci/x")])
+        self.assertTrue(summary["green"])
+        self.assertEqual(summary["statuses"], {"total": 1, "states": {"success": 1}, "combined": "success"})
+
+    def test_statuses_paginate_past_the_first_page(self):
+        for bad in ("failure", "pending", "error"):
+            with self.subTest(bad):
+                ok = [("success", f"ci/{i}") for i in range(100)]
+                summary = self.summary(statuses=[*ok, (bad, "ci/last")])
+                self.assertFalse(summary["green"])
+                self.assertEqual(summary["statuses"]["total"], 101)
+                self.assertIn(f"{bad}\tci/last", summary["notGreen"])
+        summary = self.summary(statuses=[("success", f"ci/{i}") for i in range(150)])
+        self.assertTrue(summary["green"])
+        self.assertEqual(summary["statuses"]["states"], {"success": 150})
+
+    def test_combined_state_covers_contexts_the_pages_miss(self):
+        # 30 successful contexts returned, a failing 31st not (the review's case).
+        for bad in ("failure", "pending"):
+            with self.subTest(bad):
+                statuses = [*[("success", f"ci/{i}") for i in range(30)], (bad, "ci/31")]
+                page = [{"state": "success", "context": f"ci/{i}"} for i in range(30)]
+                summary = self.summary(statuses=statuses, status_pages=[page])
+                self.assertFalse(summary["green"])
+                self.assertEqual(summary["reason"], f"statuses: combined {bad}, 30 of 31 read")
 
     def test_check_runs_paginate(self):
         full = [{"status": "completed", "conclusion": "success", "name": f"c{i}"} for i in range(100)]

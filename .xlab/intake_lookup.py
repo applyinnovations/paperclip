@@ -24,8 +24,9 @@ Writes OUT_FILE as JSON:
 
 Green: at least one check run, every check run (latest per name) completed
 as success, skipped or neutral and at least one success, and every commit
-status (when there are any) success. Pending, cancelled, failed or timed-out
-runs are not green: a run that did not finish verified nothing.
+status (when there are any; every page, and their combined state) success.
+Pending, cancelled, failed or timed-out runs are not green: a run that did not
+finish verified nothing.
 
 Without TOKEN_FILE it reads anonymously, as upstream-intake.sh does when run
 locally.
@@ -119,8 +120,18 @@ def ci_summary(github, sha):
         if len(batch) < 100:
             break
         page += 1
-    combined = github.get(f"/repos/{UPSTREAM}/commits/{sha}/status")
-    statuses = combined.get("statuses") or []
+    # The combined status pages its contexts; its aggregate state covers them
+    # all. With no contexts GitHub reports "pending", which means nothing here.
+    statuses, page = [], 1
+    while True:
+        combined = github.get(f"/repos/{UPSTREAM}/commits/{sha}/status?per_page=100&page={page}")
+        batch = combined.get("statuses") or []
+        statuses += batch
+        total = combined.get("total_count") or 0
+        if len(batch) < 100 or len(statuses) >= total:
+            break
+        page += 1
+    aggregate = combined.get("state") if total or statuses else None
 
     conclusions, not_green = {}, []
     for run in runs:
@@ -136,11 +147,19 @@ def ci_summary(github, sha):
         if state != "success":
             not_green.append(f"{state}\t{status.get('context')}")
 
+    # The aggregate covers every context, including any the pages missed.
+    extra = []
+    if aggregate not in (None, "success"):
+        extra.append(f"combined {aggregate}")
+    if total > len(statuses):
+        extra.append(f"{len(statuses)} of {total} read")
+    not_green += [f"{e}\tcommit statuses" for e in extra]
+
     if not runs:
         reason = "no check runs"
     elif not_green:
         reason = ", ".join(f"{n} {k}" for k, n in sorted(conclusions.items()) if k not in GREEN_CONCLUSIONS)
-        bad_states = ", ".join(f"{n} {k}" for k, n in sorted(states.items()) if k != "success")
+        bad_states = ", ".join([f"{n} {k}" for k, n in sorted(states.items()) if k != "success"] + extra)
         reason = "; ".join(filter(None, [reason and f"check runs: {reason}",
                                          bad_states and f"statuses: {bad_states}"]))
     elif not conclusions.get("success"):
@@ -152,7 +171,8 @@ def ci_summary(github, sha):
         "green": reason is None,
         "reason": reason,
         "checkRuns": {"total": len(runs), "conclusions": dict(sorted(conclusions.items()))},
-        "statuses": {"total": len(statuses), "states": dict(sorted(states.items()))},
+        "statuses": {"total": max(total, len(statuses)), "states": dict(sorted(states.items())),
+                     "combined": aggregate},
         "notGreen": sorted(not_green)[:100],
     }
 

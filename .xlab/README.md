@@ -195,11 +195,13 @@ endpoint line has day `1`). The run:
 2. Picks the checkpoint: the newest upstream `master` commit whose CI is
    green. Every check run (the latest per name) completed as `success`,
    `skipped` or `neutral` with at least one `success`, and every commit
-   status, if any, is `success`. A pending, cancelled, failed or timed-out
+   status, if any, is `success`: every page of contexts, and the combined
+   state, which covers them all. A pending, cancelled, failed or timed-out
    run is not green, since it verified nothing. The lookup walks back up to
    100 commits, and the report lists the newer ones it passed over and why.
 3. Does nothing more when `xlab` already contains that commit or a fork PR
-   already proposes it.
+   already proposes it: the PR's head contains it, also after the Engineer
+   adds resolution and checkpoint-record commits.
 4. Otherwise pushes the upstream commit as `intake/checkpoint-YYYYMMDD`
    (Brisbane date, with `-<short sha>` added if the name is taken). It
    trial-merges the commit into `xlab` and opens the PR into `xlab`, labelled
