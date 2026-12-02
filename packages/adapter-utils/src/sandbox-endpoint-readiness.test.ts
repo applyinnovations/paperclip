@@ -284,6 +284,25 @@ describe("buildSandboxEndpointWaitScript", () => {
     }
   });
 
+  it("counts an endpoint that accepts but never answers as reachable", async () => {
+    // curl connects, then exits 28 when --max-time expires. The connection is
+    // the evidence, so that timeout must not read as "connect timed out".
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((socket) => { sockets.add(socket); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      const { code, stdout } = await runScript(buildSandboxEndpointWaitScript({
+        endpoints: [{ host: "127.0.0.1", port }], waitSec: 2, intervalSec: 1,
+      }));
+      expect(stdout).not.toContain("paperclip-endpoints-unreachable");
+      expect(code).toBe(0);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }, 30_000);
+
   it("waits through refused connections until the endpoint comes up", async () => {
     const port = await refusedPort();
     const script = buildSandboxEndpointWaitScript({ endpoints: [{ host: "127.0.0.1", port }], waitSec: 20, intervalSec: 1 });

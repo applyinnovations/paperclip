@@ -79,20 +79,24 @@ export function buildSandboxEndpointWaitScript(input: {
   // The probe must test a direct TCP connect. Proxy settings inherited from
   // the sandbox would let a proxy answer (e.g. HTTP 502) for a destination that
   // refuses connections, so clear them and tell curl not to use one.
-  // curl counts as proof only with positive evidence of a connection: it
-  // reports the peer address (%{remote_ip}) only once a socket connected. `-q`
+  // curl counts as proof only with positive evidence of a connection: a
+  // non-zero TCP connect time (%{time_connect}) and the peer address
+  // (%{remote_ip}), both of which stay empty/zero unless a socket connected.
+  // That evidence wins over the exit code, so an endpoint that accepts but is
+  // slow to answer (exit 28 from --max-time) still counts as reachable. `-q`
   // ignores any .curlrc, which could otherwise make curl fail before it
-  // connects. Exit 6/7/28 mean resolve failure, refused, or connect timeout.
-  // Any other curl failure proves nothing, so the next tool is tried, and if
-  // there is none the script fails (never reports ready) so the caller retries
-  // and then fails the run visibly.
+  // connects. Without that evidence, exit 6/7/28 mean resolve failure,
+  // refused, or connect timeout. Any other curl failure proves nothing, so the
+  // next tool is tried, and if there is none the script fails (never reports
+  // ready) so the caller retries and then fails the run visibly.
   return [
     "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY",
     "probe_curl() {",
-    "  ip=$(curl -q -s -o /dev/null -w '%{remote_ip}' --noproxy '*' --connect-timeout 3 --max-time 5 \"http://$1:$2/\" 2>/dev/null)",
+    "  out=$(curl -q -s -o /dev/null -w '%{time_connect} %{remote_ip}' --noproxy '*' --connect-timeout 3 --max-time 5 \"http://$1:$2/\" 2>/dev/null)",
     "  rc=$?",
+    "  tc=${out%% *}; ip=${out#* }",
+    "  case $tc in *[1-9]*) [ -n \"$ip\" ] && [ \"$ip\" != \"$out\" ] && return 0 ;; esac",
     "  case $rc in 6|7|28) return 1 ;; esac",
-    "  [ -n \"$ip\" ] && return 0",
     "  curl_failure=\"curl exited $rc without connecting\"",
     "  return 2",
     "}",
