@@ -1,6 +1,11 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
 # frozen install, typecheck, build and the tests affected by the change, with
 # the .xlab toolchain.
+# Also runs on pull requests into any other branch (a PR stacked on another
+# PR's branch), always against xlab: a stacked PR is tested as the whole stack
+# it would bring into xlab, and gets its check without waiting for its base
+# to merge. The Repository sets pipelinerun_provenance: default_branch, so PaC
+# reads this file from xlab, never from the pull request.
 # Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
 # read-only clone token, which only the clone task sees.
 apiVersion: tekton.dev/v1
@@ -9,7 +14,7 @@ metadata:
   generateName: test-affected-
   annotations:
     pipelinesascode.tekton.dev/on-event: "[pull_request]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/on-target-branch: "[*]"
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
@@ -17,8 +22,6 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
-    - name: target-branch
-      value: "{{ target_branch }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -45,8 +48,6 @@ spec:
     params:
       - name: revision
         type: string
-      - name: target-branch
-        type: string
     workspaces:
       - name: source
       - name: git-auth
@@ -64,7 +65,7 @@ spec:
           - { name: revision, value: $(params.revision) }
           - { name: expectedCommitSha, value: $(params.revision) }
           - name: additionalRefspecs
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
           # Full history (blobs stay lazy): ci.sh checks which upstream
           # releases the change brings in.
           - { name: depth, value: "0" }

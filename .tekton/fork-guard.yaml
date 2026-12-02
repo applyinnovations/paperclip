@@ -1,8 +1,13 @@
-# Check "tekton-xlab / fork-guard-" on pull requests into xlab: carried
-# patches stay generic (.xlab/fork_guard.py; rules in .xlab/README.md).
-# The script and its deny-list come from the target branch (clone-base), not
-# the pull request, so a pull request cannot loosen the check it is held to.
-# Sandboxed Nix with python3 from the target branch's .xlab flake pin; no
+# Check "tekton-xlab / fork-guard-" on pull requests: carried patches stay
+# generic (.xlab/fork_guard.py; rules in .xlab/README.md).
+# Runs on pull requests into any branch, always against xlab: a PR stacked on
+# another PR's branch is checked as the whole stack it would bring into xlab.
+# The script and its deny-list come from xlab (clone-base), never the pull
+# request or the branch it targets (another PR's branch, which any PR author
+# can push), so a pull request cannot loosen the check it is held to. The
+# Repository sets pipelinerun_provenance: default_branch, so PaC reads this
+# file from xlab too.
+# Sandboxed Nix with python3 from xlab's .xlab flake pin; no
 # credentials beyond PaC's read-only clone token, which only the clone tasks
 # see.
 apiVersion: tekton.dev/v1
@@ -11,7 +16,7 @@ metadata:
   generateName: fork-guard-
   annotations:
     pipelinesascode.tekton.dev/on-event: "[pull_request]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/on-target-branch: "[*]"
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
@@ -19,8 +24,6 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
-    - name: target-branch
-      value: "{{ target_branch }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -45,8 +48,6 @@ spec:
     params:
       - name: revision
         type: string
-      - name: target-branch
-        type: string
     workspaces:
       - name: source
       - name: git-auth
@@ -64,14 +65,14 @@ spec:
           - { name: revision, value: $(params.revision) }
           - { name: expectedCommitSha, value: $(params.revision) }
           - name: additionalRefspecs
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
-          # Full history: the merge base with the target branch and which
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
+          # Full history: the merge base with xlab and which
           # upstream releases HEAD contains.
           - { name: depth, value: "0" }
         workspaces:
           - { name: output, workspace: source, subPath: pr }
           - { name: basic-auth, workspace: git-auth }
-      # The target branch's .xlab/: the script that judges the pull request.
+      # xlab's .xlab/: the script that judges the pull request.
       - name: clone-base
         timeout: 10m
         taskRef:
@@ -82,7 +83,7 @@ spec:
             - { name: namespace, value: tekton-pipelines }
         params:
           - { name: url, value: https://github.com/applyinnovations/paperclip.git }
-          - { name: revision, value: refs/heads/$(params.target-branch) }
+          - { name: revision, value: refs/heads/xlab }
           - { name: sparseCheckoutPatterns, value: /.xlab/ }
         workspaces:
           - { name: output, workspace: source, subPath: base }
