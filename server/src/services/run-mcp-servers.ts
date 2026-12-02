@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAgentUrlKey } from "@paperclipai/shared";
 import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
+import { logger } from "../middleware/logger.js";
 
 /**
  * Operator-run MCP servers that agent runs reach through this server.
@@ -283,47 +284,94 @@ export function createRunMcpTokenCache(deps: RunMcpTokenDeps = {}) {
   const now = deps.now ?? (() => Date.now());
   const cached = new Map<string, { token: string; refreshAt: number }>();
   const pending = new Map<string, Promise<RunMcpTokenResult>>();
+  // Keyed on everything that mints the token, so a reloaded entry with a new
+  // client, scope or token endpoint never reuses a token minted for the old one.
+  const keyOf = (server: RunMcpServerConfig) =>
+    JSON.stringify([server.name, server.tokenUrl, server.clientId, server.clientSecretFile, server.scopes]);
   return {
     async get(server: RunMcpServerConfig): Promise<RunMcpTokenResult> {
-      const hit = cached.get(server.name);
+      const key = keyOf(server);
+      const hit = cached.get(key);
       if (hit && now() < hit.refreshAt) return { token: hit.token, expiresInSeconds: (hit.refreshAt - now()) / 1000 };
-      let flight = pending.get(server.name);
+      let flight = pending.get(key);
       if (!flight) {
         flight = requestRunMcpToken(server, deps).then((result) => {
           if ("token" in result) {
             const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
-            cached.set(server.name, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
+            cached.set(key, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
           } else {
-            cached.delete(server.name);
+            cached.delete(key);
           }
           return result;
-        }).finally(() => pending.delete(server.name));
-        pending.set(server.name, flight);
+        }).finally(() => pending.delete(key));
+        pending.set(key, flight);
       }
       return flight;
     },
     /** Drop a token the upstream rejected; the next request obtains a new one. */
     invalidate(server: RunMcpServerConfig, token: string) {
-      if (cached.get(server.name)?.token === token) cached.delete(server.name);
+      const key = keyOf(server);
+      if (cached.get(key)?.token === token) cached.delete(key);
     },
   };
 }
 
-let cachedServers: readonly RunMcpServerConfig[] | null = null;
+type RunMcpServersFileDeps = {
+  /** Identity of the file's current contents, or null when it can't be read. */
+  statConfigFile?: (file: string) => string | null;
+  readConfigFile?: (file: string) => string;
+  logError?: (message: string) => void;
+};
+
+function statSignature(file: string): string | null {
+  try {
+    // stat follows the ConfigMap's `..data` symlink, so an update changes
+    // the inode and mtime even when the size stays the same.
+    const stat = statSync(file);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Servers configured for this process. The startup check has already validated
- * the file (a ConfigMap change restarts the pod); an invalid file read later
- * yields no servers rather than failing runs.
+ * The configured servers, re-read whenever the file changes (one `stat` per
+ * call), so an edit to a directory-mounted ConfigMap applies without a
+ * restart. The startup check has already validated the file; a later invalid
+ * or unreadable file keeps the last good list and logs once per change.
  */
-export function configuredRunMcpServers(env: NodeJS.ProcessEnv = process.env): readonly RunMcpServerConfig[] {
-  if (cachedServers === null) {
-    const result = readRunMcpServersConfig(env);
-    cachedServers = result.status === "enabled" ? result.servers : [];
-  }
-  return cachedServers;
+export function createRunMcpServersSource(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: RunMcpServersFileDeps = {},
+) {
+  const statConfigFile = deps.statConfigFile ?? statSignature;
+  const logError = deps.logError ?? ((message: string) => logger.error(message));
+  let current: { file: string; signature: string | null; servers: readonly RunMcpServerConfig[] } | null = null;
+  return (): readonly RunMcpServerConfig[] => {
+    const file = env[RUN_MCP_SERVERS_FILE_ENV]?.trim() ?? "";
+    if (!file) return [];
+    const signature = statConfigFile(file);
+    if (current && current.file === file && current.signature === signature) return current.servers;
+    const result = readRunMcpServersConfig(env, deps.readConfigFile);
+    if (result.status === "enabled") {
+      if (current) logger.info({ servers: result.servers.map((server) => server.name) }, `${RUN_MCP_SERVERS_FILE_ENV}: reloaded`);
+      current = { file, signature, servers: result.servers };
+    } else {
+      logError(`${RUN_MCP_SERVERS_FILE_ENV}: keeping the last good servers: ${result.status === "invalid" ? result.error : "disabled"}`);
+      current = { file, signature, servers: current?.servers ?? [] };
+    }
+    return current.servers;
+  };
+}
+
+let defaultSource: (() => readonly RunMcpServerConfig[]) | null = null;
+
+/** Servers configured for this process; see createRunMcpServersSource. */
+export function configuredRunMcpServers(): readonly RunMcpServerConfig[] {
+  defaultSource ??= createRunMcpServersSource();
+  return defaultSource();
 }
 
 export function resetRunMcpServersCacheForTests(): void {
-  cachedServers = null;
+  defaultSource = null;
 }

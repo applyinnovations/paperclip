@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { runMcpRoutes } from "../routes/run-mcp.js";
 import {
   checkRunMcpServersConfigAtStartup,
+  createRunMcpServersSource,
   createRunMcpTokenCache,
   parseRunMcpServersFile,
   readRunMcpServersConfig,
@@ -86,6 +87,51 @@ describe("run MCP server configuration", () => {
   });
 });
 
+describe("run MCP server file changes", () => {
+  function fileSource() {
+    const file = { signature: "1", text: JSON.stringify({ servers: [GRAFANA] }) };
+    const readConfigFile = vi.fn(() => file.text);
+    const logError = vi.fn();
+    const source = createRunMcpServersSource(
+      { PAPERCLIP_RUN_MCP_SERVERS_FILE: CONFIG_PATH },
+      { statConfigFile: () => file.signature, readConfigFile, logError },
+    );
+    return { file, source, readConfigFile, logError };
+  }
+
+  it("re-reads the file only when it changes, so an allowlist edit applies without a restart", () => {
+    const { file, source, readConfigFile } = fileSource();
+    expect(source()[0].companyIds.has(CALILE)).toBe(false);
+    source();
+    expect(readConfigFile).toHaveBeenCalledTimes(1);
+    file.signature = "2";
+    file.text = JSON.stringify({ servers: [{ ...GRAFANA, companyIds: [APPLY, CALILE] }] });
+    expect(source()[0].companyIds.has(CALILE)).toBe(true);
+    file.text = JSON.stringify({ servers: [{ ...GRAFANA, agents: ["engineer"] }] });
+    file.signature = "3";
+    expect(source()[0].agentUrlKeys.has("cycle-time-engineer")).toBe(false);
+    expect(readConfigFile).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the last good servers when a change is invalid or unreadable, and logs it once", () => {
+    const { file, source, logError } = fileSource();
+    const good = source();
+    file.signature = "2";
+    file.text = "{ not json";
+    expect(source()).toBe(good);
+    expect(source()).toBe(good);
+    expect(logError).toHaveBeenCalledTimes(1);
+    expect(logError.mock.calls[0][0]).toContain("not valid JSON");
+    file.signature = null as unknown as string;
+    expect(source()).toBe(good);
+    expect(logError).toHaveBeenCalledTimes(2);
+  });
+
+  it("serves no servers when the variable is unset", () => {
+    expect(createRunMcpServersSource({}, { statConfigFile: () => "1", readConfigFile: () => "{}" })()).toEqual([]);
+  });
+});
+
 describe("run MCP servers for a run", () => {
   it("points allowed agents at the proxy with the run token, never an upstream token", () => {
     const result = runMcpServersForRun(servers(), { companyId: APPLY, agentUrlKey: "cycle-time-engineer", runToken: "run-jwt", apiBaseUrl: "http://paperclip:3100/" });
@@ -144,6 +190,17 @@ describe("upstream token", () => {
     cache.invalidate(server, "up-2");
     expect(await cache.get(server)).toMatchObject({ token: "up-3" });
     expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("mints a new token when a reloaded entry changes its client or scope", async () => {
+    let n = 0;
+    const fetch = vi.fn(async () => tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 }));
+    const cache = createRunMcpTokenCache({ fetch: fetch as unknown as typeof globalThis.fetch, readSecretFile, now: () => 0 });
+    const [before] = servers();
+    const [after] = servers({ ...GRAFANA, scope: "read:agent-telemetry read:logs" });
+    expect(await cache.get(before)).toMatchObject({ token: "up-1" });
+    expect(await cache.get(after)).toMatchObject({ token: "up-2" });
+    expect(await cache.get(before)).toMatchObject({ token: "up-1" });
   });
 });
 
