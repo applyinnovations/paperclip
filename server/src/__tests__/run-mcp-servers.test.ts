@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { runMcpRoutes } from "../routes/run-mcp.js";
 import {
   checkRunMcpServersConfigAtStartup,
+  createRunMcpServersSource,
   createRunMcpTokenCache,
   parseRunMcpServersFile,
   readRunMcpServersConfig,
@@ -143,6 +144,77 @@ describe("upstream token", () => {
     expect(await cache.get(server)).toMatchObject({ token: "up-2" });
     cache.invalidate(server, "up-2");
     expect(await cache.get(server)).toMatchObject({ token: "up-3" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("run MCP server list reload", () => {
+  function source(initial: unknown) {
+    const file = { text: JSON.stringify(initial), ino: 1, mtimeMs: 1, missing: false };
+    const reads = vi.fn((path: string) => {
+      expect(path).toBe(CONFIG_PATH);
+      if (file.missing) throw new Error("ENOENT");
+      return file.text;
+    });
+    const statFile = vi.fn(() => {
+      if (file.missing) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return { ino: file.ino, size: file.text.length, mtimeMs: file.mtimeMs, ctimeMs: file.mtimeMs };
+    });
+    const log = { info: vi.fn(), warn: vi.fn() };
+    // A ConfigMap update swaps a symlink: the stat sees a new inode.
+    const write = (document: unknown) => { file.text = typeof document === "string" ? document : JSON.stringify(document); file.ino += 1; file.missing = false; };
+    const src = createRunMcpServersSource({ PAPERCLIP_RUN_MCP_SERVERS_FILE: CONFIG_PATH }, { statFile, readConfigFile: reads, log });
+    return { src, file, write, reads, statFile, log };
+  }
+  const SECOND_COMPANY = "5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b";
+  const names = (list: readonly RunMcpServerConfig[]) => list.map((server) => [server.name, [...server.agentUrlKeys]]);
+
+  it("reads once, stats per call, and re-reads only when the file changes", () => {
+    const { src, write, reads, statFile, log } = source({ servers: [GRAFANA] });
+    expect(names(src.servers())).toEqual([["grafana", ["engineer", "cycle-time-engineer"]]]);
+    src.servers();
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(statFile).toHaveBeenCalledTimes(2);
+    expect(log.info).not.toHaveBeenCalled();
+
+    write({ servers: [{ ...GRAFANA, companyIds: [APPLY, SECOND_COMPANY], agents: ["engineer"] }] });
+    const [server] = src.servers();
+    expect([...server.companyIds]).toEqual([APPLY, SECOND_COMPANY]);
+    expect([...server.agentUrlKeys]).toEqual(["engineer"]);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(log.info).toHaveBeenCalledWith(expect.objectContaining({ servers: ["grafana"] }), "PAPERCLIP_RUN_MCP_SERVERS_FILE: reloaded");
+  });
+
+  it("keeps the last good list when a changed file is invalid or missing, and logs once per change", () => {
+    const { src, file, write, reads, log } = source({ servers: [GRAFANA] });
+    src.servers();
+    write("{");
+    expect(names(src.servers())).toEqual([["grafana", ["engineer", "cycle-time-engineer"]]]);
+    src.servers();
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+    file.missing = true;
+    expect(src.servers()).toHaveLength(1);
+    src.servers();
+    expect(log.warn).toHaveBeenCalledTimes(2);
+    write({ servers: [{ ...GRAFANA, agents: ["engineer"] }] });
+    expect(names(src.servers())).toEqual([["grafana", ["engineer"]]]);
+  });
+
+  it("is empty when the variable is unset", () => {
+    const statFile = vi.fn();
+    expect(createRunMcpServersSource({}, { statFile }).servers()).toEqual([]);
+    expect(statFile).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a token across a reload that changes the client or scope", async () => {
+    let n = 0;
+    const fetch = vi.fn(async () => tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 }));
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => 0 });
+    expect(await cache.get(servers()[0])).toMatchObject({ token: "up-1" });
+    expect(await cache.get(servers()[0])).toMatchObject({ token: "up-1" });
+    expect(await cache.get(servers({ ...GRAFANA, clientId: "other-client" })[0])).toMatchObject({ token: "up-2" });
+    expect(await cache.get(servers({ ...GRAFANA, scope: "read:agent-telemetry profile" })[0])).toMatchObject({ token: "up-3" });
     expect(fetch).toHaveBeenCalledTimes(3);
   });
 });

@@ -4,3 +4,5 @@
 - Upstream status: Not yet offered
 
 Allowlisted agents query xlab Grafana (logs and metrics) through a server proxy authenticated by the run JWT; the server holds the Keycloak client and refreshes its token, so access lasts exactly the run
+
+The server re-reads the file when its `stat` changes (APP-2265), so a list edit needs no rollout; the upstream token cache is keyed on name, token URL, client, secret file and scopes so a reloaded entry never reuses another's token.

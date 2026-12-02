@@ -230,7 +230,7 @@ receive these servers.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PAPERCLIP_RUN_MCP_SERVERS_FILE` | (unset) | Path to a JSON file: `{"servers":[{"name","url","companyIds","agents","tokenUrl","clientId","clientSecretFile","scope"}]}`. `name` is the MCP server name agents see; `agents` is a required allowlist of agent URL keys (the agent name lowercased with dashes, e.g. `cycle-time-engineer`; renaming an agent changes its key); `tokenUrl` must be HTTPS; every scope in `scope` must be granted. Unknown keys, malformed values, duplicate names, or an unreadable or empty secret file refuse startup |
+| `PAPERCLIP_RUN_MCP_SERVERS_FILE` | (unset) | Path to a JSON file: `{"servers":[{"name","url","companyIds","agents","tokenUrl","clientId","clientSecretFile","scope"}]}`. `name` is the MCP server name agents see; `agents` is a required allowlist of agent URL keys (the agent name lowercased with dashes, e.g. `cycle-time-engineer`; renaming an agent changes its key); `tokenUrl` must be HTTPS; every scope in `scope` must be granted. Unknown keys, malformed values, duplicate names, or an unreadable or empty secret file refuse startup. The server re-reads the file when it changes (one `stat` per use), so editing a mounted ConfigMap needs no restart and logs `PAPERCLIP_RUN_MCP_SERVERS_FILE: reloaded`; a changed file that is invalid or unreadable keeps the last good list and logs a warning. Mount the ConfigMap as a directory (no `subPath`), or the pod never sees edits |
 
 ## Secrets
 

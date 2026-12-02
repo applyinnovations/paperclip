@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAgentUrlKey } from "@paperclipai/shared";
 import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
+import { logger } from "../middleware/logger.js";
 
 /**
  * Operator-run MCP servers that agent runs reach through this server.
@@ -21,7 +22,9 @@ import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
  * `agents` are URL keys (the agent name, lowercased, non-alphanumerics as
  * dashes: "Cycle Time Engineer" is "cycle-time-engineer"), so the list can be
  * written before the agents exist. Renaming an agent changes its key.
- * An invalid file refuses startup.
+ * An invalid file refuses startup. After startup the file is re-read when it
+ * changes (a mounted ConfigMap update), so a list edit needs no restart; a
+ * later invalid or unreadable file keeps the last good list.
  */
 export const RUN_MCP_SERVERS_FILE_ENV = "PAPERCLIP_RUN_MCP_SERVERS_FILE";
 export const RUN_MCP_ROUTE_PREFIX = "/api/run-mcp/";
@@ -285,45 +288,104 @@ export function createRunMcpTokenCache(deps: RunMcpTokenDeps = {}) {
   const pending = new Map<string, Promise<RunMcpTokenResult>>();
   return {
     async get(server: RunMcpServerConfig): Promise<RunMcpTokenResult> {
-      const hit = cached.get(server.name);
+      const key = tokenCacheKey(server);
+      const hit = cached.get(key);
       if (hit && now() < hit.refreshAt) return { token: hit.token, expiresInSeconds: (hit.refreshAt - now()) / 1000 };
-      let flight = pending.get(server.name);
+      let flight = pending.get(key);
       if (!flight) {
         flight = requestRunMcpToken(server, deps).then((result) => {
           if ("token" in result) {
             const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
-            cached.set(server.name, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
+            cached.set(key, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
           } else {
-            cached.delete(server.name);
+            cached.delete(key);
           }
           return result;
-        }).finally(() => pending.delete(server.name));
-        pending.set(server.name, flight);
+        }).finally(() => pending.delete(key));
+        pending.set(key, flight);
       }
       return flight;
     },
     /** Drop a token the upstream rejected; the next request obtains a new one. */
     invalidate(server: RunMcpServerConfig, token: string) {
-      if (cached.get(server.name)?.token === token) cached.delete(server.name);
+      const key = tokenCacheKey(server);
+      if (cached.get(key)?.token === token) cached.delete(key);
     },
   };
 }
 
-let cachedServers: readonly RunMcpServerConfig[] | null = null;
+/**
+ * Everything that determines which token the server would get. The list can
+ * be reloaded, so a server keeping its name but changing its token endpoint,
+ * client, secret file or scopes must not reuse the old token.
+ */
+function tokenCacheKey(server: RunMcpServerConfig): string {
+  return JSON.stringify([server.name, server.tokenUrl, server.clientId, server.clientSecretFile, server.scopes]);
+}
+
+export type RunMcpServersSourceDeps = {
+  /** Identity of the file's current contents; changes when the file is replaced or edited. Throws if absent. */
+  statFile?: (file: string) => { ino: number | bigint; size: number | bigint; mtimeMs: number | bigint; ctimeMs: number | bigint };
+  readConfigFile?: (file: string) => string;
+  log?: { info: (fields: Record<string, unknown>, message: string) => void; warn: (fields: Record<string, unknown>, message: string) => void };
+};
+
+/**
+ * The configured servers, re-read when PAPERCLIP_RUN_MCP_SERVERS_FILE changes.
+ * Each call costs one stat. Kubernetes updates a mounted ConfigMap by
+ * swapping a symlink, so the stat (which follows it) sees a new inode. A
+ * changed file that is invalid or unreadable keeps the last good list and
+ * logs once for that change. The kubelet applies a ConfigMap edit to the
+ * mount within its sync period (about a minute). Removing a company or agent
+ * applies at the next call; the proxy route calls this on every request. A
+ * reloaded entry's secret file is checked when its token is first requested,
+ * not at reload.
+ */
+export function createRunMcpServersSource(env: NodeJS.ProcessEnv = process.env, deps: RunMcpServersSourceDeps = {}) {
+  const statFile = deps.statFile ?? ((file: string) => statSync(file, { bigint: true }));
+  const log = deps.log ?? logger;
+  let servers: readonly RunMcpServerConfig[] = [];
+  let loadedKey: string | null = null;
+  return {
+    servers(): readonly RunMcpServerConfig[] {
+      const file = env[RUN_MCP_SERVERS_FILE_ENV]?.trim() ?? "";
+      if (!file) return [];
+      let key: string;
+      try {
+        const stat = statFile(file);
+        key = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      } catch (error) {
+        key = `unreadable:${(error as NodeJS.ErrnoException | null)?.code ?? "unknown"}`;
+      }
+      if (key === loadedKey) return servers;
+      const firstRead = loadedKey === null;
+      loadedKey = key;
+      const result = readRunMcpServersConfig(env, deps.readConfigFile);
+      if (result.status === "enabled") {
+        if (!firstRead) {
+          log.info({ file, servers: result.servers.map((server) => server.name) }, `${RUN_MCP_SERVERS_FILE_ENV}: reloaded`);
+        }
+        servers = result.servers;
+      } else if (result.status === "invalid") {
+        log.warn({ file, error: result.error, keptServers: servers.map((server) => server.name) }, `${RUN_MCP_SERVERS_FILE_ENV}: changed file is invalid; keeping the last good list`);
+      }
+      return servers;
+    },
+  };
+}
+
+let defaultSource: ReturnType<typeof createRunMcpServersSource> | null = null;
 
 /**
  * Servers configured for this process. The startup check has already validated
- * the file (a ConfigMap change restarts the pod); an invalid file read later
- * yields no servers rather than failing runs.
+ * the file; later edits are picked up without a restart (see
+ * createRunMcpServersSource).
  */
-export function configuredRunMcpServers(env: NodeJS.ProcessEnv = process.env): readonly RunMcpServerConfig[] {
-  if (cachedServers === null) {
-    const result = readRunMcpServersConfig(env);
-    cachedServers = result.status === "enabled" ? result.servers : [];
-  }
-  return cachedServers;
+export function configuredRunMcpServers(): readonly RunMcpServerConfig[] {
+  defaultSource ??= createRunMcpServersSource();
+  return defaultSource.servers();
 }
 
 export function resetRunMcpServersCacheForTests(): void {
-  cachedServers = null;
+  defaultSource = null;
 }
