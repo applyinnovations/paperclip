@@ -2,6 +2,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { issueRelations, type Db } from "@paperclipai/db";
 import { logActivity } from "./activity-log.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { logger } from "../middleware/logger.js";
 import {
   findCycleCreatingBlockers,
   planBlockingCycleRepair,
@@ -125,4 +126,41 @@ export async function repairBlockingCycles(
       })),
     };
   });
+}
+
+/** Candidate blockers that would close a cycle if added as blockers of `issueId`. */
+export async function findCycleCreatingBlockersInCompany(
+  db: DbReader,
+  companyId: string,
+  issueId: string,
+  candidateBlockerIssueIds: readonly string[],
+) {
+  if (candidateBlockerIssueIds.length === 0) return [];
+  return findCycleCreatingBlockers(await loadCompanyBlockingEdges(db, companyId), issueId, candidateBlockerIssueIds);
+}
+
+/**
+ * Whether an issue still waits on an unresolved blocker. A blocking cycle can
+ * never resolve, so a wake refused only because the issue waits on a cycle
+ * breaks that cycle and re-checks once.
+ */
+export async function hasUnresolvedBlockersAfterCycleRepair(
+  db: Db,
+  getRelationSummaries: (issueId: string) => Promise<{ blockedBy: Array<{ status: string }> }>,
+  input: { companyId: string; issueId: string; pluginId: string },
+) {
+  const isBlocked = async () =>
+    (await getRelationSummaries(input.issueId)).blockedBy.some((blocker) => blocker.status !== "done");
+  if (!(await isBlocked())) return false;
+  const repaired = await repairBlockingCycles(db, {
+    companyId: input.companyId,
+    issueIds: [input.issueId],
+    reason: "plugin_wakeup_blocked",
+  });
+  if (repaired.removed.length === 0) return true;
+  logger.warn(
+    { ...input, removed: repaired.removed },
+    "broke blocking-relation cycles holding a plugin-requested wake",
+  );
+  return isBlocked();
 }

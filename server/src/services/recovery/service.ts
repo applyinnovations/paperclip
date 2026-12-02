@@ -195,6 +195,7 @@ import {
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
+import { childrenNotWaitingOnSource, repairBlockingCyclesBeforeRecovery } from "./blocking-cycle-recovery.js";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DbOrTransaction = Db | DbTransaction;
@@ -3494,198 +3495,161 @@ export function recoveryService(
       escalated: 0,
       resolved: 0,
       skipped: 0,
-      failed: 0,
       blockerCycleEdgesRemoved: 0,
       issueIds: [] as string[],
     };
-    // A blocking cycle can never settle on its own and would make every blocker
-    // update of its members fail; break cycles upstream of these sources first.
-    const sourceIssueIdsByCompany = new Map<string, string[]>();
-    for (const { action } of rows) {
-      const list = sourceIssueIdsByCompany.get(action.companyId) ?? [];
-      list.push(action.sourceIssueId);
-      sourceIssueIdsByCompany.set(action.companyId, list);
-    }
-    for (const [companyId, issueIds] of sourceIssueIdsByCompany) {
-      const repaired = await issuesSvc.repairBlockingCycles({
-        companyId,
-        issueIds,
-        reason: "active_recovery_reconciliation",
-      });
-      if (repaired.removed.length > 0) {
-        result.blockerCycleEdgesRemoved += repaired.removed.length;
-        logger.warn(
-          { companyId, removed: repaired.removed },
-          "broke blocking-relation cycles during active recovery reconciliation",
-        );
-      }
-    }
-    const failures: unknown[] = [];
+    // APP-1402: a blocking cycle can never settle and makes blocker updates of
+    // its members fail; break cycles upstream of these sources first.
+    result.blockerCycleEdgesRemoved = await repairBlockingCyclesBeforeRecovery(db, rows);
     for (const { action, issue } of rows) {
-      try {
-        // Only the board's stop confirmation, or the resource's own release, settles this request:
-        // the reserved resource stays reserved however the task ends.
-        if (action.cause === OWNER_UNPROVABLE_CAUSE) {
-          result.skipped += 1;
-          continue;
-        }
-        if (await hasUnverifiedNativeWorkspaceFinalizationOwner(db, action)) {
-          result.skipped += 1;
-          continue;
-        }
-        if (issue.status === "done" || issue.status === "cancelled") {
-          const systemRecoveryState = readNonEmptyString(
-            parseObject(parseObject(action.evidence).systemRecovery).state,
-          );
-          if (systemRecoveryState && ["scheduled", "running", "awaiting_evidence"].includes(systemRecoveryState)) {
-            result.skipped += 1;
-            continue;
-          }
-          const resolved = await recoveryActionsSvc.resolveActiveForIssue({
-            companyId: action.companyId,
-            sourceIssueId: action.sourceIssueId,
-            actionId: action.id,
-            status: "resolved",
-            outcome: "restored",
-            resolutionNote: "source_terminal",
-          });
-          if (resolved) {
-            result.resolved += 1;
-            result.issueIds.push(issue.id);
-          }
-          continue;
-        }
-
-        const wakePolicy = parseObject(action.wakePolicy);
-        const wakePolicyType = readNonEmptyString(wakePolicy.type);
-        if (
-          wakePolicyType !== "bounded_recovery_owner" &&
-          wakePolicyType !== "bounded_owner_disposition_repair" &&
-          action.ownerType !== "board"
-        ) {
-          continue;
-        }
-
-        // A queued comment or healthy child cannot establish what the stopped
-        // provider already did. Only execution reconciliation can clear this hold.
-        if (requiresExecutionReconciliation(action.cause)
-          || isNativeWorkspaceExportRepairCause(action.cause)
-          || action.cause === "native_workspace_finalization_owner_unverified"
-          || action.cause === "native_workspace_sync_out_unsafe_archive") {
-          // A queued wake or healthy child does not export this accepted result.
-          // Only its native finalizer or an explicit board disposition can settle it.
-          result.skipped += 1;
-          continue;
-        }
-
-        const [sourceState, healthyChildren, hasNewSourcePath] =
-          await Promise.all([
-            readDispositionRepairDurableWaitingState(db, { issue }),
-            healthyOpenChildIssues(issue),
-            sourceHasNewPathOutsideRecoveryAction(action),
-          ]);
-        const durablePathRestored =
-          action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
-        // A child that already (transitively) waits on the source cannot carry
-        // it forward: blocking the source on that child would close a cycle,
-        // and the child itself is only waiting for the source. Such children
-        // never count as a restored path.
-        const childIds = healthyChildren.map((child) => child.id);
-        const cyclicChildIds = childIds.length > 0
-          ? new Set(await issuesSvc.findCycleCreatingBlockers(issue.companyId, issue.id, childIds))
-          : new Set<string>();
-        const usableChildIds = childIds.filter((id) => !cyclicChildIds.has(id));
-        if (
-          durablePathRestored ||
-          usableChildIds.length > 0 ||
-          hasNewSourcePath
-        ) {
-          if (usableChildIds.length > 0 && !sourceState.hasDurableWaitingPath) {
-            const blockerIds = await existingUnresolvedBlockerIssueIds(
-              issue.companyId,
-              issue.id,
-            );
-            await issuesSvc.update(issue.id, {
-              status: "blocked",
-              blockedByIssueIds: [...new Set([...blockerIds, ...usableChildIds])],
-            });
-          }
-          const resolved = await recoveryActionsSvc.resolveActiveForIssue({
-            companyId: action.companyId,
-            sourceIssueId: action.sourceIssueId,
-            actionId: action.id,
-            status: "resolved",
-            outcome: "restored",
-            resolutionNote: durablePathRestored
-              ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-              : usableChildIds.length > 0
-                ? "durable_path_restored:healthy_child"
-                : "new_source_execution_path",
-          });
-          if (resolved) {
-            result.resolved += 1;
-            result.issueIds.push(issue.id);
-          }
-          continue;
-        }
-
-        if (wakePolicyType === "bounded_owner_disposition_repair") {
-          if (
-            await isAutomaticRecoverySuppressedByPauseHold(
-              db,
-              issue.companyId,
-              issue.id,
-              treeControlSvc,
-            )
-          ) {
-            result.skipped += 1;
-            continue;
-          }
-
-          const latestRun = await latestRecoveryActionRun(action);
-          const persistedAttempt = Math.max(
-            action.attemptCount,
-            Math.max(
-              0,
-              Math.floor(asNumber(wakePolicy.attempt, action.attemptCount)),
-            ),
-          );
-          const outcome = await reconcileDispositionRepair(issue, latestRun, {
-            historicalAttemptCount: persistedAttempt,
-          });
-          if (outcome === "queued") {
-            result.requeued += 1;
-            result.issueIds.push(issue.id);
-          } else if (outcome === "escalated") {
-            result.escalated += 1;
-            result.issueIds.push(issue.id);
-          } else {
-            result.skipped += 1;
-          }
-          continue;
-        }
-
-        if (action.ownerType === "board") continue;
-
-        // Legacy takeover actions remain readable and resolvable, but recovery no
-        // longer schedules another agent-owned wake for them.
+      // Only the board's stop confirmation, or the resource's own release, settles this request:
+      // the reserved resource stays reserved however the task ends.
+      if (action.cause === OWNER_UNPROVABLE_CAUSE) {
         result.skipped += 1;
-      } catch (error) {
-        // One action must not keep every other action in the company from settling.
-        result.failed += 1;
-        failures.push(error);
-        logger.warn(
-          { err: error, companyId: action.companyId, actionId: action.id, sourceIssueId: action.sourceIssueId },
-          "active recovery action could not settle; continuing with remaining actions",
-        );
+        continue;
       }
+      if (await hasUnverifiedNativeWorkspaceFinalizationOwner(db, action)) {
+        result.skipped += 1;
+        continue;
+      }
+      if (issue.status === "done" || issue.status === "cancelled") {
+        const systemRecoveryState = readNonEmptyString(
+          parseObject(parseObject(action.evidence).systemRecovery).state,
+        );
+        if (systemRecoveryState && ["scheduled", "running", "awaiting_evidence"].includes(systemRecoveryState)) {
+          result.skipped += 1;
+          continue;
+        }
+        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+          companyId: action.companyId,
+          sourceIssueId: action.sourceIssueId,
+          actionId: action.id,
+          status: "resolved",
+          outcome: "restored",
+          resolutionNote: "source_terminal",
+        });
+        if (resolved) {
+          result.resolved += 1;
+          result.issueIds.push(issue.id);
+        }
+        continue;
+      }
+
+      const wakePolicy = parseObject(action.wakePolicy);
+      const wakePolicyType = readNonEmptyString(wakePolicy.type);
+      if (
+        wakePolicyType !== "bounded_recovery_owner" &&
+        wakePolicyType !== "bounded_owner_disposition_repair" &&
+        action.ownerType !== "board"
+      ) {
+        continue;
+      }
+
+      // A queued comment or healthy child cannot establish what the stopped
+      // provider already did. Only execution reconciliation can clear this hold.
+      if (requiresExecutionReconciliation(action.cause)
+        || isNativeWorkspaceExportRepairCause(action.cause)
+        || action.cause === "native_workspace_finalization_owner_unverified"
+        || action.cause === "native_workspace_sync_out_unsafe_archive") {
+        // A queued wake or healthy child does not export this accepted result.
+        // Only its native finalizer or an explicit board disposition can settle it.
+        result.skipped += 1;
+        continue;
+      }
+
+      const [sourceState, healthyChildren, hasNewSourcePath] =
+        await Promise.all([
+          readDispositionRepairDurableWaitingState(db, { issue }),
+          healthyOpenChildIssues(issue),
+          sourceHasNewPathOutsideRecoveryAction(action),
+        ]);
+      const durablePathRestored =
+        action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
+      // APP-1402: a child that already waits on the source cannot carry it forward.
+      const usableChildIds = await childrenNotWaitingOnSource(db, issue, healthyChildren);
+      if (
+        durablePathRestored ||
+        usableChildIds.length > 0 ||
+        hasNewSourcePath
+      ) {
+        if (usableChildIds.length > 0 && !sourceState.hasDurableWaitingPath) {
+          const blockerIds = await existingUnresolvedBlockerIssueIds(
+            issue.companyId,
+            issue.id,
+          );
+          await issuesSvc.update(issue.id, {
+            status: "blocked",
+            blockedByIssueIds: [
+              ...new Set([
+                ...blockerIds,
+                ...usableChildIds,
+              ]),
+            ],
+          });
+        }
+        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+          companyId: action.companyId,
+          sourceIssueId: action.sourceIssueId,
+          actionId: action.id,
+          status: "resolved",
+          outcome: "restored",
+          resolutionNote: durablePathRestored
+            ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
+            : usableChildIds.length > 0
+              ? "durable_path_restored:healthy_child"
+              : "new_source_execution_path",
+        });
+        if (resolved) {
+          result.resolved += 1;
+          result.issueIds.push(issue.id);
+        }
+        continue;
+      }
+
+      if (wakePolicyType === "bounded_owner_disposition_repair") {
+        if (
+          await isAutomaticRecoverySuppressedByPauseHold(
+            db,
+            issue.companyId,
+            issue.id,
+            treeControlSvc,
+          )
+        ) {
+          result.skipped += 1;
+          continue;
+        }
+
+        const latestRun = await latestRecoveryActionRun(action);
+        const persistedAttempt = Math.max(
+          action.attemptCount,
+          Math.max(
+            0,
+            Math.floor(asNumber(wakePolicy.attempt, action.attemptCount)),
+          ),
+        );
+        const outcome = await reconcileDispositionRepair(issue, latestRun, {
+          historicalAttemptCount: persistedAttempt,
+        });
+        if (outcome === "queued") {
+          result.requeued += 1;
+          result.issueIds.push(issue.id);
+        } else if (outcome === "escalated") {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
+
+      if (action.ownerType === "board") continue;
+
+      // Legacy takeover actions remain readable and resolvable, but recovery no
+      // longer schedules another agent-owned wake for them.
+      result.skipped += 1;
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
-    // Failed actions are retried by the recovery worker once the rest have settled.
-    if (failures.length > 0) {
-      throw new AggregateError(failures, `${failures.length} active recovery action(s) could not settle`);
-    }
     // A failed delivery is reported so the recovery worker retries this pass.
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: stalls.retryAt };

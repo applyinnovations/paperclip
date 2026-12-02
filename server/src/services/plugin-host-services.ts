@@ -91,6 +91,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { logger } from "../middleware/logger.js";
+import { hasUnresolvedBlockersAfterCycleRepair } from "./issue-blocking-cycles.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -836,25 +837,6 @@ export function buildHostServices(
   const interactions = issueThreadInteractionService(db);
   const scopedBus = eventBus.forPlugin(pluginKey);
   const lifecycleInbox = pluginLifecycleInbox(db, pluginId);
-
-  // A blocking cycle can never resolve, so a wake that is refused only because
-  // the issue waits on a cycle breaks that cycle and re-checks once.
-  async function hasUnresolvedBlockersAfterCycleRepair(companyId: string, issueId: string) {
-    const isBlocked = async () =>
-      (await issues.getRelationSummaries(issueId)).blockedBy.some((blocker) => blocker.status !== "done");
-    if (!(await isBlocked())) return false;
-    const repaired = await issues.repairBlockingCycles({
-      companyId,
-      issueIds: [issueId],
-      reason: "plugin_wakeup_blocked",
-    });
-    if (repaired.removed.length === 0) return true;
-    logger.warn(
-      { companyId, issueId, pluginId, removed: repaired.removed },
-      "broke blocking-relation cycles holding a plugin-requested wake",
-    );
-    return isBlocked();
-  }
 
   // --- Issue privacy for plugin-facing reads (PAP-16091 / PAP-16050) ---------
   // Plugins are non-member principals: they hold no company membership, issue
@@ -2538,7 +2520,7 @@ export function buildHostServices(
         if (["backlog", "done", "cancelled"].includes(issue.status)) {
           throw new Error(`Issue is not wakeable in status: ${issue.status}`);
         }
-        if (await hasUnresolvedBlockersAfterCycleRepair(companyId, issue.id)) {
+        if (await hasUnresolvedBlockersAfterCycleRepair(db, issues.getRelationSummaries, { companyId, issueId: issue.id, pluginId })) {
           throw new Error("Issue is blocked by unresolved blockers");
         }
         const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
@@ -2604,7 +2586,7 @@ export function buildHostServices(
           if (["backlog", "done", "cancelled"].includes(issue.status)) {
             throw new Error(`Issue is not wakeable in status: ${issue.status}`);
           }
-          if (await hasUnresolvedBlockersAfterCycleRepair(companyId, issue.id)) {
+          if (await hasUnresolvedBlockersAfterCycleRepair(db, issues.getRelationSummaries, { companyId, issueId: issue.id, pluginId })) {
             throw new Error("Issue is blocked by unresolved blockers");
           }
           const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
