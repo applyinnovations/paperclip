@@ -1,0 +1,96 @@
+# Check "tekton-xlab / test-full-passed-" on an xlab commit: the nightly
+# test-full passed on exactly this commit. The nightly itself runs outside
+# Pipelines-as-Code and posts no check (.xlab/tekton/test-full.yaml;
+# APP-2342), so deployments' paperclip-test-full-trigger fires this run
+# through the PaC incoming webhook, with TESTED_SHA set to the commit whose
+# test-full run it saw pass, and only while xlab's HEAD is still that commit.
+# deployments' bump_image.py and the promotion pipeline (.xlab/README.md)
+# read this check (APP-2363).
+#
+# It runs nothing from the repository: no clone, no workspace, no Secret.
+# Its one step fails unless TESTED_SHA is a commit sha equal to the revision
+# PaC resolved, so a check can only land on the commit that was tested. It
+# holds a PaC slot for seconds.
+#
+# The trigger lists this run by its labels (ci.xlab.now/nightly and PaC's
+# own pipelinesascode.tekton.dev/sha) so it fires once per commit; the
+# pruner keeps the newest passed one (prune_pipelineruns.py in deployments).
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: test-full-passed-
+  labels:
+    ci.xlab.now/nightly: paperclip-test-full-passed
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[incoming]"
+    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    pipelinesascode.tekton.dev/max-keep-runs: "10"
+spec:
+  params:
+    - name: revision
+      value: "{{ revision }}"
+    # Declared as an incoming param in deployments' repo-paperclip.yaml;
+    # empty when the request does not set it, which fails the check.
+    - name: tested-sha
+      value: "{{ TESTED_SHA }}"
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      automountServiceAccountToken: false
+  timeouts:
+    pipeline: 10m
+  pipelineSpec:
+    params:
+      - name: revision
+        type: string
+      - name: tested-sha
+        type: string
+    tasks:
+      - name: confirm
+        params:
+          - { name: revision, value: $(params.revision) }
+          - { name: tested-sha, value: $(params.tested-sha) }
+        taskSpec:
+          params:
+            - name: revision
+              type: string
+            - name: tested-sha
+              type: string
+          steps:
+            - name: compare
+              image: docker.io/curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b
+              computeResources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 32Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                # curlimages/curl names its user (curl_user); runAsNonRoot needs a uid.
+                runAsUser: 100
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              # Params as env, not substituted into the script, so a value
+              # is only ever compared, never run.
+              env:
+                - { name: REVISION, value: $(params.revision) }
+                - { name: TESTED_SHA, value: $(params.tested-sha) }
+              script: |
+                #!/bin/sh
+                set -eu
+                case "$TESTED_SHA" in
+                  *[!0-9a-f]*|"")
+                    echo "TESTED_SHA is missing or not a commit sha; no test-full result to report" >&2
+                    exit 1 ;;
+                esac
+                if [ "${#TESTED_SHA}" -ne 40 ]; then
+                  echo "TESTED_SHA is not a 40-character commit sha" >&2
+                  exit 1
+                fi
+                if [ "$TESTED_SHA" != "$REVISION" ]; then
+                  echo "test-full passed on $TESTED_SHA, but this run is for $REVISION: no check for an untested commit" >&2
+                  exit 1
+                fi
+                echo "test-full passed on $REVISION"
