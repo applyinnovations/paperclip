@@ -692,6 +692,12 @@ export interface ResolveExecutionStageApprovalInput {
   };
   allowBoardOverride: boolean;
   heartbeat: ReturnType<typeof heartbeatService>;
+  /**
+   * The pending projection the caller already loaded (the approvals route
+   * resolves it while authorizing the request). Passing it skips a second
+   * full projection read before the decision transaction.
+   */
+  beforeSnapshot?: Approval | null;
 }
 
 /**
@@ -710,11 +716,9 @@ export async function resolveExecutionStageApproval(
     throw unprocessable("A note is required when requesting changes.");
   }
 
-  const beforeSnapshot = await getPendingExecutionStageApproval(
-    db,
-    input.issueId,
-    input.expectedStageId,
-  );
+  const beforeSnapshot = input.beforeSnapshot !== undefined
+    ? input.beforeSnapshot
+    : await getPendingExecutionStageApproval(db, input.issueId, input.expectedStageId);
 
   const postCommitPublications: ActivityPublication[] = [];
   const postCommitIssueActions: IssuePostCommitAction[] = [];
@@ -862,7 +866,15 @@ export async function resolveExecutionStageApproval(
   for (const publication of postCommitPublications) {
     publishActivity(publication);
   }
-  await executeIssuePostCommitActions(db, postCommitIssueActions);
+  // The decision is committed: respond without waiting on run cancellation.
+  // executeIssuePostCommitActions leaves a durable marker for the recovery
+  // sweep when a cancellation fails, so nothing is lost by not awaiting it.
+  void executeIssuePostCommitActions(db, postCommitIssueActions).catch((err) => {
+    logger.warn(
+      { err, issueId: txResult.updated.id },
+      "failed to run post-commit actions for execution stage approval",
+    );
+  });
 
   // Queue downstream / next-stage / return-assignee wakeups asynchronously, matching PATCH /api/issues/:id.
   void (async () => {

@@ -174,6 +174,43 @@ describe("approval routes idempotent retries", () => {
     expect(mockLogActivity).not.toHaveBeenCalled();
   });
 
+  it("responds to approve without waiting on the requester wakeup", async () => {
+    const approval = {
+      id: "approval-slow-wake",
+      companyId: "company-1",
+      type: "hire_agent",
+      status: "approved",
+      payload: {},
+      requestedByAgentId: "agent-1",
+    };
+    mockApprovalService.getById.mockResolvedValue({ ...approval, status: "pending" });
+    mockApprovalService.approve.mockResolvedValue({ approval, applied: true });
+    // A wakeup that never settles stands in for a slow heartbeat dispatch.
+    mockHeartbeatService.wakeup.mockReturnValue(new Promise(() => {}));
+
+    const res = await request(await createApp())
+      .post("/api/approvals/approval-slow-wake/approve")
+      .send({})
+      .timeout(2_000);
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("approved");
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "approval.approved", entityId: "approval-slow-wake" }),
+    );
+    await vi.waitFor(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        "agent-1",
+        expect.objectContaining({ reason: "approval_approved" }),
+      );
+    });
+    expect(mockLogActivity).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "approval.requester_wakeup_queued" }),
+    );
+  });
+
   it("does not emit duplicate rejection logs when reject is already resolved", async () => {
     mockApprovalService.getById.mockResolvedValue({
       id: "approval-1",

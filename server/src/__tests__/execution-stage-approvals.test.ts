@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -26,6 +26,10 @@ import {
 import { errorHandler } from "../middleware/error-handler.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionService } from "../services/attention.js";
+import {
+  getPendingExecutionStageApproval,
+  resolveExecutionStageApproval,
+} from "../services/execution-stage-approvals.js";
 import { ISSUE_EXECUTION_DECISION_RECORDED_ACTION } from "../services/issue-execution-decisions.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
 
@@ -438,6 +442,42 @@ describePostgres("unified execution-stage approvals", () => {
 
     const afterList = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
     expect(afterList.body.some((item: any) => item.id === seeded.approvalId)).toBe(false);
+
+    await db.delete(issues).where(eq(issues.id, seeded.issueId));
+  });
+
+  it("commits the decision and returns without awaiting the downstream agent wakeup", async () => {
+    const seeded = await seedPendingBoardIssue({
+      identifier: "AP-107",
+      title: "Decision returns before slow wakeup",
+    });
+    const beforeSnapshot = await getPendingExecutionStageApproval(db, seeded.issueId, seeded.boardStageId);
+    expect(beforeSnapshot).not.toBeNull();
+
+    // A wakeup that never settles stands in for a slow heartbeat dispatch.
+    const wakeup = vi.fn(() => new Promise<never>(() => {}));
+    const result = await resolveExecutionStageApproval(db, {
+      issueId: seeded.issueId,
+      expectedStageId: seeded.boardStageId,
+      action: "request_changes",
+      decisionNote: "Please add a rollback note.",
+      actor: { actorType: "user", actorId: "board-user-1", agentId: null, runId: null },
+      allowBoardOverride: true,
+      heartbeat: { wakeup } as any,
+      beforeSnapshot,
+    });
+
+    expect(result.approval.status).toBe("revision_requested");
+    expect((result.approval.payload as any).title).toBe("Decision returns before slow wakeup");
+    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+    expect(updatedIssue!.status).toBe("in_progress");
+    expect((updatedIssue!.executionState as any)?.status).toBe("changes_requested");
+    await vi.waitFor(() => {
+      expect(wakeup).toHaveBeenCalledWith(
+        engineerId,
+        expect.objectContaining({ reason: "execution_changes_requested" }),
+      );
+    });
 
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
   });

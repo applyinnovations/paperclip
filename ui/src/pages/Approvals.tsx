@@ -13,6 +13,10 @@ import { Tabs } from "@/components/ui/tabs";
 import { Search, ShieldCheck } from "lucide-react";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { ExecutionStageApprovalCard } from "../components/ExecutionStageApprovalCard";
+import {
+  DismissibleApprovalRow,
+  useOptimisticApprovalDismissals,
+} from "../components/DismissibleApprovalRow";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { Badge } from "@/components/ui/badge";
@@ -31,6 +35,10 @@ import {
 } from "../lib/approval-board";
 
 type StatusFilter = "pending" | "all";
+
+function isOpenApproval(status: string) {
+  return status === "pending" || status === "revision_requested";
+}
 
 function readStoredPreferences(): ApprovalListPreferences {
   try {
@@ -73,6 +81,7 @@ export function Approvals() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [prefs, updatePrefs] = useApprovalListPreferences();
   const [search, setSearch] = useState("");
+  const dismissals = useOptimisticApprovalDismissals();
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Approvals" }]);
@@ -116,7 +125,15 @@ export function Approvals() {
   });
 
   // Entries are built once per data change; filters/sort run over them.
-  const entries = useMemo(() => (data ?? []).map(buildApprovalListEntry), [data]);
+  // Decided cards leave the list once their collapse finishes, even if a
+  // refetch that started before the decision still reports them pending.
+  const entries = useMemo(
+    () =>
+      (data ?? [])
+        .filter((approval) => !(dismissals.removed.has(approval.id) && isOpenApproval(approval.status)))
+        .map(buildApprovalListEntry),
+    [data, dismissals.removed],
+  );
   const pendingCount = useMemo(
     () => entries.filter((e) => e.approval.status === "pending" || e.approval.status === "revision_requested").length,
     [entries],
@@ -301,27 +318,35 @@ export function Approvals() {
       )}
 
       {filtered.length > 0 && (
-        <div className="grid gap-3">
+        <div className="flex flex-col" data-testid="approvals-list">
           {filtered.map((approval) =>
             approval.type === "issue_execution_stage" ? (
-              <ExecutionStageApprovalCard
+              <DismissibleApprovalRow
                 key={approval.id}
-                approval={approval}
-                agents={agents}
-              />
+                collapsed={statusFilter === "pending" && dismissals.collapsed.has(approval.id)}
+              >
+                <ExecutionStageApprovalCard
+                  approval={approval}
+                  agents={agents}
+                  onDecisionStart={() => dismissals.begin(approval.id)}
+                  onDecisionError={() => dismissals.restore(approval.id)}
+                  onResolved={() => dismissals.resolve(approval.id)}
+                />
+              </DismissibleApprovalRow>
             ) : (
-              <ApprovalCard
-                key={approval.id}
-                approval={approval}
-                requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
-                onApprove={() => approveMutation.mutate(approval.id)}
-                onReject={() => rejectMutation.mutate(approval.id)}
-                detailLink={`/approvals/${approval.id}`}
-                isPending={approveMutation.isPending || rejectMutation.isPending}
-                pendingAction={
-                  approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
-                }
-              />
+              <DismissibleApprovalRow key={approval.id} collapsed={false}>
+                <ApprovalCard
+                  approval={approval}
+                  requesterAgent={approval.requestedByAgentId ? (agents ?? []).find((a) => a.id === approval.requestedByAgentId) ?? null : null}
+                  onApprove={() => approveMutation.mutate(approval.id)}
+                  onReject={() => rejectMutation.mutate(approval.id)}
+                  detailLink={`/approvals/${approval.id}`}
+                  isPending={approveMutation.isPending || rejectMutation.isPending}
+                  pendingAction={
+                    approveMutation.isPending ? "approve" : rejectMutation.isPending ? "reject" : null
+                  }
+                />
+              </DismissibleApprovalRow>
             ),
           )}
         </div>

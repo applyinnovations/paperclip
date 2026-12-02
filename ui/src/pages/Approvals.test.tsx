@@ -279,6 +279,80 @@ describe("Approvals page unified execution-stage cards", () => {
     );
   });
 
+  function rowFor(container: HTMLElement, approvalId: string) {
+    const card = container.querySelector(`[data-approval-id="${approvalId}"]`);
+    return (card?.closest('[data-testid="dismissible-approval-row"]') ?? null) as HTMLElement | null;
+  }
+
+  function approveButtonFor(container: HTMLElement, approvalId: string) {
+    const row = rowFor(container, approvalId);
+    return row?.querySelector('[data-testid="execution-stage-approval-approve"]') as HTMLButtonElement | null;
+  }
+
+  it("collapses an approved card at once, keeps the next card actionable, and keeps decided cards out of stale refetches", async () => {
+    const first = makeStageApproval();
+    const second = makeStageApproval({ id: "issue-stage:issue-2:stage-board" });
+    // A background refetch that still reports both cards pending.
+    mockListApprovals.mockResolvedValue([first, second]);
+    let resolveFirst!: (value: Approval) => void;
+    mockApprove.mockImplementationOnce(
+      () => new Promise<Approval>((resolve) => { resolveFirst = resolve; }),
+    );
+    mockApprove.mockImplementationOnce(() => new Promise<Approval>(() => {}));
+
+    mounted = await renderApprovals();
+    const { container } = mounted;
+    expect(rowFor(container, first.id)?.dataset.collapsed).toBe("false");
+
+    await act(async () => {
+      approveButtonFor(container, first.id)!.click();
+    });
+
+    // Collapses before the server answers; the next card stays usable.
+    expect(rowFor(container, first.id)?.dataset.collapsed).toBe("true");
+    expect(rowFor(container, first.id)?.getAttribute("aria-hidden")).toBe("true");
+    expect(rowFor(container, second.id)?.dataset.collapsed).toBe("false");
+    const secondApprove = approveButtonFor(container, second.id)!;
+    expect(secondApprove.disabled).toBe(false);
+
+    await act(async () => {
+      secondApprove.click();
+    });
+    expect(mockApprove).toHaveBeenCalledTimes(2);
+    expect(rowFor(container, second.id)?.dataset.collapsed).toBe("true");
+
+    await act(async () => {
+      resolveFirst({ ...first, status: "approved" });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+
+    // The refetch still lists the first card as pending, but it stays gone.
+    expect(mockListApprovals.mock.calls.length).toBeGreaterThan(1);
+    expect(rowFor(container, first.id)).toBeNull();
+    expect(rowFor(container, second.id)?.dataset.collapsed).toBe("true");
+  });
+
+  it("restores the card in place and shows an error toast when the decision fails", async () => {
+    const stageApproval = makeStageApproval();
+    mockListApprovals.mockResolvedValue([stageApproval]);
+    mockApprove.mockRejectedValueOnce(new Error("Server exploded"));
+
+    mounted = await renderApprovals();
+    const { container } = mounted;
+
+    await act(async () => {
+      approveButtonFor(container, stageApproval.id)!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(rowFor(container, stageApproval.id)?.dataset.collapsed).toBe("false");
+    expect(mockPushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Could not approve", tone: "error" }),
+    );
+  });
+
   it("ApprovalDetail renders ExecutionStageApprovalCard for virtual stage IDs without calling UUID comment/issue endpoints and returns to the pending queue when resolved", async () => {
     const issueUuid = "11111111-1111-4111-8111-111111111111";
     const stageUuid = "22222222-2222-4222-8222-222222222222";
