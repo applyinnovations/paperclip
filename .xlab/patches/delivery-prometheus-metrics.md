@@ -2,7 +2,9 @@
 
 - Branch: `feat/delivery-prometheus-metrics`
 - Upstream status: Not yet offered; generic, upstream candidate
-- Disposition: upstream-pr
+- Disposition: keep-minimal
+
+Why `keep-minimal`: the carried code already sits in seams. Both services are fork-owned files (`server/src/services/plugin-metrics-bridge.ts`, `server/src/services/delivery-lifecycle-metrics.ts`), served only on the separate `/metrics` listener that stays off unless `PAPERCLIP_METRICS_PORT` is set, and the only touches to upstream files are one import in `server/src/index.ts` and one import plus one `record(...)` call in `server/src/services/plugin-host-services.ts`. It cannot become `decouple-plugin`: a plugin cannot open a Prometheus listener or read the issue, run and approval tables, so the host has to export these. It is not `upstream-pr` yet because it builds on `app-195-process-metrics.md` (also fork-only) and carries the fork GitHub plugin's `paperclip_github_approval_gate_prs` allowlist. Offer the generic bridge and lifecycle gauges upstream together with the process-metrics listener; drop the patch if upstream ships equivalent metrics.
 
 Plugins using `ctx.metrics.write` (such as the GitHub plugin emitting per-repository PR/commit/phase stats) previously persisted only to `plugin_logs` and were unreachable from Prometheus/Mimir, and Paperclip issue/run lifecycle phase queues lacked time-series history. `server/src/services/plugin-metrics-bridge.ts` exposes bounded, cardinality-capped, TTL-pruned gauges and counters from `ctx.metrics.write` on the opt-in `PAPERCLIP_METRICS_PORT` `/metrics` listener (skipping `plugin_logs` duplication when `_sink: "prometheus"`), and `server/src/services/delivery-lifecycle-metrics.ts` exports cached 30s aggregate gauges/counters for issue phases, assignee queues, and run statuses (zero PII or text). No schema change
 
