@@ -2,6 +2,7 @@ import {
   runAdapterExecutionTargetShellCommand,
   type AdapterExecutionTarget,
 } from "./execution-target.js";
+import type { AdapterExecutionResult } from "./types.js";
 
 // A sandbox reaches Paperclip-managed MCP servers and the GitHub broker
 // through the controller's in-cluster Service. While the controller is still
@@ -9,8 +10,9 @@ import {
 // refused. Agent CLIs connect to MCP servers once at session start and never
 // reconnect, so a run launched into that window silently loses those tools for
 // its whole session. Before launching the agent, wait (bounded) until each
-// endpoint accepts a TCP connection from inside the sandbox; if one never does,
-// the caller fails the run visibly instead of starting a crippled session.
+// endpoint accepts a TCP connection from inside the sandbox. If one never does,
+// or reachability cannot be established at all, the caller fails the run
+// visibly instead of starting a crippled session.
 
 export const DEFAULT_SANDBOX_ENDPOINT_WAIT_SEC = 300;
 export const DEFAULT_SANDBOX_ENDPOINT_PROBE_INTERVAL_SEC = 2;
@@ -30,7 +32,8 @@ export interface SandboxEndpoint {
 export type SandboxEndpointWaitResult =
   | { readonly status: "ready"; readonly endpoints: readonly SandboxEndpoint[] }
   | { readonly status: "skipped"; readonly reason: string }
-  | { readonly status: "unreachable"; readonly unreachable: readonly string[]; readonly waitedSec: number };
+  | { readonly status: "unreachable"; readonly unreachable: readonly string[]; readonly waitedSec: number }
+  | { readonly status: "probe_failed"; readonly reason: string; readonly detail: string; readonly attempts: number };
 
 /**
  * Distinct `host:port` pairs the sandbox must reach. Loopback hosts are local
@@ -73,17 +76,23 @@ export function buildSandboxEndpointWaitScript(input: {
   const targets = input.endpoints.map((e) => `${e.host}:${e.port}`).join(" ");
   const waitSec = Math.max(0, Math.floor(input.waitSec));
   const intervalSec = Math.max(1, Math.floor(input.intervalSec));
+  // The probe must test a direct TCP connect. Proxy settings inherited from
+  // the sandbox would let a proxy answer (e.g. HTTP 502) for a destination that
+  // refuses connections, so clear them and tell curl not to use one.
   // curl exit 6/7/28 mean resolve failure, refused, or connect timeout; any
   // other result (including an HTTP error) proves the TCP connect succeeded.
   return [
+    "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY",
     "probe() {",
     "  if command -v curl >/dev/null 2>&1; then",
-    "    curl -s -o /dev/null --connect-timeout 3 --max-time 5 \"http://$1:$2/\"",
+    "    curl -s -o /dev/null --noproxy '*' --connect-timeout 3 --max-time 5 \"http://$1:$2/\"",
     "    case $? in 6|7|28) return 1 ;; *) return 0 ;; esac",
     "  elif command -v node >/dev/null 2>&1; then",
     "    node -e 'const s=require(\"net\").connect({host:process.argv[1],port:Number(process.argv[2])});s.setTimeout(3000);s.on(\"connect\",()=>{s.destroy();process.exit(0)});s.on(\"timeout\",()=>process.exit(1));s.on(\"error\",()=>process.exit(1))' \"$1\" \"$2\"",
     "  elif command -v bash >/dev/null 2>&1; then",
     "    bash -c 'exec 3<>\"/dev/tcp/$0/$1\"' \"$1\" \"$2\" 2>/dev/null",
+    "  elif command -v nc >/dev/null 2>&1; then",
+    "    nc -z -w 3 \"$1\" \"$2\" >/dev/null 2>&1",
     "  else",
     `    exit ${NO_PROBE_TOOL_EXIT}`,
     "  fi",
@@ -110,6 +119,8 @@ export function buildSandboxEndpointWaitScript(input: {
   ].join("\n");
 }
 
+type ShellResult = Awaited<ReturnType<typeof runAdapterExecutionTargetShellCommand>>;
+
 export async function waitForSandboxEndpoints(input: {
   runId: string;
   target: AdapterExecutionTarget | null | undefined;
@@ -118,6 +129,8 @@ export async function waitForSandboxEndpoints(input: {
   waitSec?: number;
   intervalSec?: number;
   runShell?: typeof runAdapterExecutionTargetShellCommand;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }): Promise<SandboxEndpointWaitResult> {
   const target = input.target;
   if (target?.kind !== "remote" || target.transport !== "sandbox") {
@@ -125,46 +138,104 @@ export async function waitForSandboxEndpoints(input: {
   }
   const endpoints = sandboxEndpointsFromUrls(input.urls);
   if (endpoints.length === 0) return { status: "skipped", reason: "no_endpoints" };
-  const waitSec = input.waitSec ?? DEFAULT_SANDBOX_ENDPOINT_WAIT_SEC;
-  const script = buildSandboxEndpointWaitScript({
-    endpoints,
-    waitSec,
-    intervalSec: input.intervalSec ?? DEFAULT_SANDBOX_ENDPOINT_PROBE_INTERVAL_SEC,
-  });
+  const waitSec = Math.max(0, Math.floor(input.waitSec ?? DEFAULT_SANDBOX_ENDPOINT_WAIT_SEC));
+  const intervalSec = Math.max(1, Math.floor(input.intervalSec ?? DEFAULT_SANDBOX_ENDPOINT_PROBE_INTERVAL_SEC));
   const runShell = input.runShell ?? runAdapterExecutionTargetShellCommand;
-  let result: Awaited<ReturnType<typeof runAdapterExecutionTargetShellCommand>>;
-  try {
-    result = await runShell(input.runId, target, script, {
-      cwd: target.remoteCwd,
-      // The probe needs no run credentials.
-      env: {},
-      // Each probe is capped at 5s per endpoint; leave room for the last round.
-      timeoutSec: waitSec + 10 + endpoints.length * 6,
-      onLog: async (stream, chunk) => {
-        const visible = chunk.split("\n").filter((line) => !line.startsWith("paperclip-endpoints-unreachable:")).join("\n");
-        if (visible.trim()) await input.onLog(stream, visible.endsWith("\n") ? visible : `${visible}\n`);
-      },
-    });
-  } catch (error) {
-    // The probe could not run at all; it proves nothing about the endpoints,
-    // so do not block the run on it.
-    await input.onLog("stderr", `[paperclip] Could not check Paperclip endpoint reachability from the sandbox: ${error instanceof Error ? error.message : String(error)}\n`);
-    return { status: "skipped", reason: "probe_failed" };
+  const now = input.now ?? Date.now;
+  const sleep = input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + waitSec * 1000;
+
+  // A failed sandbox exec proves nothing about the endpoints, so it cannot
+  // count as ready. Retry it within the same bound, then fail visibly.
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    const remainingSec = Math.max(0, Math.ceil((deadline - now()) / 1000));
+    let result: ShellResult | null = null;
+    let failure: { reason: string; detail: string } | null = null;
+    try {
+      result = await runShell(input.runId, target, buildSandboxEndpointWaitScript({ endpoints, waitSec: remainingSec, intervalSec }), {
+        cwd: target.remoteCwd,
+        // The probe needs no run credentials.
+        env: {},
+        // Each probe is capped at 5s per endpoint; leave room for the last round.
+        timeoutSec: remainingSec + 10 + endpoints.length * 6,
+        onLog: async (stream, chunk) => {
+          const visible = chunk.split("\n").filter((line) => !line.startsWith("paperclip-endpoints-unreachable:")).join("\n");
+          if (visible.trim()) await input.onLog(stream, visible.endsWith("\n") ? visible : `${visible}\n`);
+        },
+      });
+    } catch (error) {
+      failure = { reason: "exec_error", detail: error instanceof Error ? error.message : String(error) };
+    }
+    if (result) {
+      if (result.exitCode === READY_EXIT && !result.timedOut) return { status: "ready", endpoints };
+      if (result.exitCode === UNREACHABLE_EXIT || result.timedOut) {
+        const marker = /paperclip-endpoints-unreachable:([^\n]*)/.exec(result.stdout ?? "");
+        const unreachable = marker?.[1]?.trim().split(/\s+/).filter(Boolean)
+          ?? endpoints.map((e) => `${e.host}:${e.port}`);
+        return { status: "unreachable", unreachable, waitedSec: waitSec };
+      }
+      if (result.exitCode === NO_PROBE_TOOL_EXIT) {
+        // Not transient: the sandbox image has no way to open a TCP connection.
+        return {
+          status: "probe_failed",
+          reason: "no_probe_tool",
+          detail: "the sandbox has none of curl, node, bash or nc",
+          attempts,
+        };
+      }
+      const stderr = (result.stderr ?? "").trim().split("\n").slice(-3).join(" ").slice(0, 300);
+      failure = {
+        reason: "unexpected_exit",
+        detail: `probe exited with ${result.exitCode ?? result.signal ?? "no status"}${stderr ? `: ${stderr}` : ""}`,
+      };
+    }
+    const failed = failure ?? { reason: "unexpected_exit", detail: "probe returned no result" };
+    const left = deadline - now();
+    if (left <= 0) return { status: "probe_failed", ...failed, attempts };
+    await input.onLog(
+      "stderr",
+      `[paperclip] Could not check Paperclip endpoint reachability from the sandbox (${failed.detail}); retrying.\n`,
+    );
+    await sleep(Math.min(intervalSec * 1000, left));
   }
-  if (result.exitCode === READY_EXIT && !result.timedOut) return { status: "ready", endpoints };
-  if (result.exitCode === UNREACHABLE_EXIT || result.timedOut) {
-    const marker = /paperclip-endpoints-unreachable:([^\n]*)/.exec(result.stdout ?? "");
-    const unreachable = marker?.[1]?.trim().split(/\s+/).filter(Boolean)
-      ?? endpoints.map((e) => `${e.host}:${e.port}`);
-    return { status: "unreachable", unreachable, waitedSec: waitSec };
-  }
-  const reason = result.exitCode === NO_PROBE_TOOL_EXIT ? "no_probe_tool" : "probe_failed";
-  await input.onLog("stderr", `[paperclip] Could not check Paperclip endpoint reachability from the sandbox (${reason}); continuing.\n`);
-  return { status: "skipped", reason };
 }
 
 export function sandboxEndpointUnreachableMessage(result: Extract<SandboxEndpointWaitResult, { status: "unreachable" }>): string {
   return `Paperclip endpoints ${result.unreachable.join(", ")} did not accept connections from the sandbox within ${result.waitedSec}s, ` +
     "so the agent was not started: its Paperclip MCP servers and GitHub broker would have been unavailable for the whole session. " +
     "The Paperclip server is likely still starting or restarting.";
+}
+
+export function sandboxEndpointProbeFailedMessage(result: Extract<SandboxEndpointWaitResult, { status: "probe_failed" }>): string {
+  return `Could not confirm from the sandbox that the Paperclip endpoints accept connections (${result.reason}: ${result.detail}; ` +
+    `${result.attempts} attempt${result.attempts === 1 ? "" : "s"}), so the agent was not started: ` +
+    "its Paperclip MCP servers and GitHub broker might have been unavailable for the whole session.";
+}
+
+/**
+ * The run result to return instead of launching the agent, or null when the
+ * agent may launch (endpoints ready, or no sandbox endpoints to wait for).
+ */
+export function sandboxEndpointWaitFailure(result: SandboxEndpointWaitResult): AdapterExecutionResult | null {
+  if (result.status === "ready" || result.status === "skipped") return null;
+  const errorMessage = result.status === "unreachable"
+    ? sandboxEndpointUnreachableMessage(result)
+    : sandboxEndpointProbeFailedMessage(result);
+  return {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorMessage,
+    errorCode: SANDBOX_ENDPOINT_UNREACHABLE_ERROR_CODE,
+    resultJson: {
+      stopReason: SANDBOX_ENDPOINT_UNREACHABLE_ERROR_CODE,
+      endpointCheck: result.status,
+      ...(result.status === "unreachable"
+        ? { unreachableEndpoints: [...result.unreachable] }
+        : { probeFailure: result.reason }),
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    },
+  };
 }

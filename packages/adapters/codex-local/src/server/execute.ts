@@ -4,8 +4,7 @@ import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexPro
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import {
-  SANDBOX_ENDPOINT_UNREACHABLE_ERROR_CODE,
-  sandboxEndpointUnreachableMessage,
+  sandboxEndpointWaitFailure,
   waitForSandboxEndpoints,
 } from "@paperclipai/adapter-utils/sandbox-endpoint-readiness";
 import { createHash } from "node:crypto";
@@ -1675,21 +1674,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         urls: [...managedMcpGateways.map((gateway) => gateway.endpointPath), env.PAPERCLIP_GITHUB_BROKER_URL],
         onLog,
       });
-      if (endpointWait.status === "unreachable") {
-        const errorMessage = sandboxEndpointUnreachableMessage(endpointWait);
-        await onLog("stderr", `[paperclip] ${errorMessage}\n`);
-        return {
-          exitCode: 1,
-          signal: null,
-          timedOut: false,
-          errorMessage,
-          errorCode: SANDBOX_ENDPOINT_UNREACHABLE_ERROR_CODE,
-          resultJson: {
-            stopReason: SANDBOX_ENDPOINT_UNREACHABLE_ERROR_CODE,
-            unreachableEndpoints: endpointWait.unreachable,
-            executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
-          },
-        };
+      const endpointWaitFailure = sandboxEndpointWaitFailure(endpointWait);
+      if (endpointWaitFailure) {
+        await onLog("stderr", `[paperclip] ${endpointWaitFailure.errorMessage}\n`);
+        return endpointWaitFailure;
       }
       const initial = await runAttempt(sessionId);
       if (
