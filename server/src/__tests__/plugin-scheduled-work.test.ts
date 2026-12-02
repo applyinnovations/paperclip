@@ -6,7 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import { createDb, plugins, pluginJobs, pluginJobRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
+import { createPluginJobScheduler, PluginJobSchedulerDeadlineError, activePluginJobSchedulerDiagnostics } from "../services/plugin-job-scheduler.js";
 import { pluginJobStore } from "../services/plugin-job-store.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -46,10 +46,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(errors).toEqual([]);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
-  async function start(maxConcurrentJobs = 10, settlementTimeoutMs = 30_000) {
+  async function start(maxConcurrentJobs = 10, settlementTimeoutMs = 30_000, tickTimeoutMs?: number) {
     const workerManager = { isRunning: () => available, call: rpc, getWorker: () => events } as unknown as PluginWorkerManager;
     scheduler = createPluginJobScheduler({ db, jobStore: pluginJobStore(db), workerManager,
-      isBackgroundWorkEnabled: () => !draining, maxConcurrentJobs, settlementTimeoutMs });
+      isBackgroundWorkEnabled: () => !draining, maxConcurrentJobs, settlementTimeoutMs, tickTimeoutMs });
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => !draining, canReconcile: () => true,
       onError: error => errors.push(error) });
     await scheduler.start(coordinator);
@@ -87,6 +87,62 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   }
 
   it("does not query repeatedly after an empty startup reconciliation", async () => { await start(); await quiet(); });
+  // Takes the scheduler deadline errors the coordinator reported, leaving any other error for afterEach.
+  function takeDeadlineErrors() {
+    const deadline = errors.filter(error => error instanceof PluginJobSchedulerDeadlineError);
+    errors.splice(0, errors.length, ...errors.filter(error => !(error instanceof PluginJobSchedulerDeadlineError)));
+    return deadline;
+  }
+  it("abandons a refresh whose database read never settles so later ticks still dispatch", async () => {
+    const row = await due();
+    // The first refresh reads the job list on a connection that never answers.
+    const hung = vi.spyOn(db, "select").mockImplementationOnce(
+      (() => ({ from: () => ({ where: () => new Promise(() => {}) }) })) as never);
+    await start(10, 30_000, 5_000);
+    expect(hung).toHaveBeenCalled();
+    hung.mockRestore();
+    expect(rpc).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await completed();
+    expect(rpc).toHaveBeenCalledOnce();
+    expect((await runs())[0]).toMatchObject({ jobId: row.id, status: "succeeded" });
+    expect(scheduler!.diagnostics()).toMatchObject({ tickTimeoutCount: 1, tickFailureCount: 1, activeJobCount: 0 });
+    expect(scheduler!.diagnostics().lastTickCompletedAt).not.toBeNull();
+    expect(takeDeadlineErrors()).toHaveLength(1);
+  });
+  it("retries a completion write that never settles without blocking the job or rerunning the plugin", async () => {
+    const row = await due();
+    const transaction = db.transaction.bind(db);
+    let hungWrites = 0;
+    // The first transaction after the plugin call is the completion write.
+    vi.spyOn(db, "transaction").mockImplementation(((...args: Parameters<typeof db.transaction>) => {
+      if (rpc.mock.calls.length > 0 && hungWrites === 0) { hungWrites++; return new Promise(() => {}); }
+      return transaction(...args);
+    }) as typeof db.transaction);
+    await start(10, 1_000);
+    await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(100); expect(hungWrites).toBe(1); }, { timeout: 5000 });
+    expect(scheduler!.diagnostics().activeJobIds).toEqual([row.id]);
+    // The client-side wait is settlementTimeoutMs plus 15s of grace.
+    await vi.advanceTimersByTimeAsync(16_000);
+    await completed();
+    expect(rpc).toHaveBeenCalledOnce();
+    expect((await runs())[0]).toMatchObject({ status: "succeeded" });
+    expect(scheduler!.diagnostics().activeJobCount).toBe(0);
+    expect((await pluginJobStore(db).getJobById(row.id))!.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
+    takeDeadlineErrors();
+  });
+  it("exposes per-job start and success times to the metrics endpoint while started", async () => {
+    await due();
+    expect(activePluginJobSchedulerDiagnostics()).toBeNull();
+    await start(); await completed();
+    const diagnostics = activePluginJobSchedulerDiagnostics()!;
+    expect(diagnostics.running).toBe(true);
+    expect(diagnostics.jobs).toEqual([expect.objectContaining({ pluginId, jobKey: "hourly" })]);
+    expect(diagnostics.jobs[0].lastSucceededAt).not.toBeNull();
+    expect(diagnostics.jobs[0].lastStartedAt! <= diagnostics.jobs[0].lastSucceededAt!).toBe(true);
+    await scheduler!.stop();
+    expect(activePluginJobSchedulerDiagnostics()).toBeNull();
+  });
   it("bounds full refreshes while many job status writes arrive sequentially", async () => {
     await pluginJobStore(db).syncJobDeclarations(pluginId, Array.from({ length: 40 }, (_, i) => ({ jobKey: `manual-${i}`, displayName: `Manual ${i}`, schedule: "" })));
     const jobs = await db.select().from(pluginJobs).where(eq(pluginJobs.pluginId, pluginId));
