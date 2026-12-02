@@ -29,6 +29,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { runAfterResponse } from "./run-after-response.js";
 import {
   persistActivity,
   publishActivity,
@@ -692,6 +693,12 @@ export interface ResolveExecutionStageApprovalInput {
   };
   allowBoardOverride: boolean;
   heartbeat: ReturnType<typeof heartbeatService>;
+  /**
+   * The pending projection the caller already loaded (the approvals route
+   * resolves it while authorizing the request). Passing it skips a second
+   * full projection read before the decision transaction.
+   */
+  beforeSnapshot?: Approval | null;
 }
 
 /**
@@ -710,11 +717,9 @@ export async function resolveExecutionStageApproval(
     throw unprocessable("A note is required when requesting changes.");
   }
 
-  const beforeSnapshot = await getPendingExecutionStageApproval(
-    db,
-    input.issueId,
-    input.expectedStageId,
-  );
+  const beforeSnapshot = input.beforeSnapshot !== undefined
+    ? input.beforeSnapshot
+    : await getPendingExecutionStageApproval(db, input.issueId, input.expectedStageId);
 
   const postCommitPublications: ActivityPublication[] = [];
   const postCommitIssueActions: IssuePostCommitAction[] = [];
@@ -862,7 +867,14 @@ export async function resolveExecutionStageApproval(
   for (const publication of postCommitPublications) {
     publishActivity(publication);
   }
-  await executeIssuePostCommitActions(db, postCommitIssueActions);
+  // The decision is committed: respond without waiting on run cancellation.
+  // executeIssuePostCommitActions leaves a durable marker for the recovery
+  // sweep when a cancellation fails, so nothing is lost by not awaiting it.
+  runAfterResponse(
+    "execution stage approval post-commit actions",
+    { issueId: txResult.updated.id },
+    () => executeIssuePostCommitActions(db, postCommitIssueActions),
+  );
 
   // Queue downstream / next-stage / return-assignee wakeups asynchronously, matching PATCH /api/issues/:id.
   void (async () => {
