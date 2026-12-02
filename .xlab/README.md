@@ -49,11 +49,18 @@ follow-up to offer it.
    changes, plus the suites [ci-test-map.txt](ci-test-map.txt) lists for the
    few high-fan-out sources it changes, such as `authorization.ts`; a stale
    rule fails the check). The full suite takes hours on one pod, so
-   `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
-   shards packed into the parallel lanes of
+   [tekton/test-full.yaml](tekton/test-full.yaml) runs it nightly on `xlab`,
+   as upstream's CI shards packed into the parallel lanes of
    [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
    `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
-   shipping. Run the
+   shipping. It is not a Pipelines-as-Code pipeline: deployments'
+   `paperclip-test-full-trigger` CronJob creates its run for `xlab`'s HEAD,
+   so it never holds one of this repository's two PaC slots, and pull request
+   checks (priority class `ci-check`) evict its lanes when they need the room
+   (APP-2342). A commit whose run did not pass runs again the next night.
+   It reports no GitHub check: a failure raises `PaperclipFullTestsFailed`,
+   and the run is the `test-full-*` PipelineRun in `tekton-buildkit`
+   labelled `ci.xlab.now/revision=<sha>`. Run the
    PR checks locally with
    `CI_TEST_SCOPE=changed CI_BASE_REF=origin/xlab nix develop ./.xlab --command .xlab/ci.sh`.
    In Tekton, `ci.sh` first makes the nixos/nix image look like upstream's
@@ -274,8 +281,10 @@ declaration PaC leaves the placeholder, and the lookup treats it as no pin.
 Weekly checkpoints, expedited pins and `xlab`-only expedited fixes all ship
 the same way once merged into `xlab`:
 
-1. **`test-full`** green on the exact `xlab` commit being shipped
-   (`.tekton/full-tests.yaml`).
+1. **`test-full`** passed on the exact `xlab` commit being shipped
+   ([tekton/test-full.yaml](tekton/test-full.yaml); the run labelled
+   `ci.xlab.now/revision=<sha>`, see deployments' runbook "Paperclip full
+   test suite").
 2. **`paperclip-staging` migration rehearsal** when the range changes
    `packages/db/src/migrations` (the report's migrations,
    `needs-review: db-migration`).

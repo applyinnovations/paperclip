@@ -29,6 +29,12 @@ spec:
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
+      # Priority 0 like any other pod, but it may evict the nightly test-full
+      # lanes (ci-background) when they hold the room it needs: a 10.5 GiB
+      # check pod had none on either worker while a 12.5 GiB lane ran
+      # (2 Dec 2026, APP-2342). It evicts nothing else (deployments
+      # manifests/tekton/ci-check-priority-class.yaml).
+      priorityClassName: ci-check
       automountServiceAccountToken: false
       securityContext:
         fsGroup: 1000
