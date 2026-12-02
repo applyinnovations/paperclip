@@ -1,6 +1,6 @@
 # Browser Use session leases use the database clock only
 
-- Branch: `APP-1721-fix-new-test-full-failures-run-trust-preset-and-browser-use-connection-date-dependent`
+- Branch: `APP-1721-fix-new-test-full-failures-run-trust-preset-and-browser-use-connection-date-dependent` ([#229](https://github.com/applyinnovations/paperclip/pull/229))
 - Upstream status: Not yet offered; generic upstream bug fix
 
 The Browser Use reconciler wrote a session's `lease_until` from the app clock
