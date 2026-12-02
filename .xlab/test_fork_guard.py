@@ -270,6 +270,69 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "merge v1.1.0")
         self.assertFails(self.check(), "deployment names", "src/video.ts:3: adds xlab")
 
+    # Upstream checkpoint intake (green master, not yet released)
+
+    def unreleased(self):
+        return git(self.up, "rev-parse", "master")
+
+    def test_checkpoint_merge_with_unreleased_migration_passes(self):
+        # A weekly checkpoint: upstream master past its newest release,
+        # bringing 0002 (released) and 0003 (not released yet).
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        result = self.check()
+        self.assertPasses(result)
+        name = f"master@{self.unreleased()[:12]}"
+        self.assertIn(f"upstream intake of {name}; no patch record is required", result.stdout)
+
+    def test_bare_checkpoint_branch_as_intake_passes(self):
+        # Like the intake's intake/checkpoint-YYYYMMDD PR head: the commit itself.
+        git(self.fork, "checkout", "--quiet", "-B", "pr", self.unreleased())
+        self.assertPasses(self.check())
+
+    def test_checkpoint_resolution_that_changes_an_unreleased_migration_fails(self):
+        git(self.fork, "merge", "--quiet", "--no-commit", self.unreleased())
+        self.write(self.fork, f"{MIG}/0003_next.sql", "create table c(x int);\n")
+        self.commit(self.fork, "merge checkpoint")
+        self.assertFails(self.check(), "migrations",
+                         f"{MIG}/0003_next.sql: adds or edits a migration that differs from upstream master@")
+
+    def test_fork_migration_after_a_checkpoint_fails(self):
+        # Once xlab is on a checkpoint, our own PRs still cannot author one.
+        git(self.fork, "checkout", "--quiet", "xlab")
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+        self.write(self.fork, f"{MIG}/0004_ours.sql", "create table ours();\n")
+        self.record("ours")
+        self.commit(self.fork, "migration")
+        result = self.check()
+        self.assertFails(result, "migrations", f"{MIG}/0004_ours.sql")
+        self.assertNotIn("upstream intake", result.stdout)
+
+    def test_release_off_master_stays_the_reference_until_a_newer_checkpoint(self):
+        # Upstream cuts releases on a branch off master: xlab on that release
+        # contains an older master commit, which must not replace it.
+        released = git(self.up, "rev-parse", "v1.0.0")
+        git(self.up, "checkout", "--quiet", "-b", "release", released)
+        self.write(self.up, f"{MIG}/0002_hotfix.sql", "create table h();\n")
+        self.commit(self.up, "v1.0.1")
+        git(self.up, "tag", "v1.0.1")
+        git(self.up, "checkout", "--quiet", "master")
+        git(self.fork, "fetch", "--quiet", str(self.up), "refs/tags/v1.0.1:refs/tags/v1.0.1")
+        git(self.fork, "merge", "--quiet", "--no-edit", "v1.0.1")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertIn("upstream intake of v1.0.1", result.stdout)
+
+    def test_without_upstream_master_falls_back_to_the_release(self):
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        self.run_guard("report")  # fetches the upstream refs
+        git(self.fork, "update-ref", "-d", fork_guard.MASTER_REF)
+        env_result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "check", "xlab", "HEAD"], cwd=self.fork,
+            env={**ENV, "FORK_GUARD_NO_FETCH": "1"}, capture_output=True, text=True)
+        self.assertFails(env_result, "migrations", f"{MIG}/0003_next.sql: adds or edits a migration that"
+                                                   f" differs from upstream v1.1.0")
+
     # Deployment names
 
     def test_added_deployment_name_fails(self):
