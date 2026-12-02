@@ -29,6 +29,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { runAfterResponse } from "./run-after-response.js";
 import {
   persistActivity,
   publishActivity,
@@ -869,12 +870,11 @@ export async function resolveExecutionStageApproval(
   // The decision is committed: respond without waiting on run cancellation.
   // executeIssuePostCommitActions leaves a durable marker for the recovery
   // sweep when a cancellation fails, so nothing is lost by not awaiting it.
-  void executeIssuePostCommitActions(db, postCommitIssueActions).catch((err) => {
-    logger.warn(
-      { err, issueId: txResult.updated.id },
-      "failed to run post-commit actions for execution stage approval",
-    );
-  });
+  runAfterResponse(
+    "execution stage approval post-commit actions",
+    { issueId: txResult.updated.id },
+    () => executeIssuePostCommitActions(db, postCommitIssueActions),
+  );
 
   // Queue downstream / next-stage / return-assignee wakeups asynchronously, matching PATCH /api/issues/:id.
   void (async () => {

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Approval } from "@paperclipai/shared";
 import { cn } from "../lib/utils";
 
 /** Matches `--motion-duration-base`, the collapse duration used below. */
@@ -35,21 +36,62 @@ export function DismissibleApprovalRow({
   );
 }
 
+function isOpenApproval(approval: Approval) {
+  return approval.status === "pending" || approval.status === "revision_requested";
+}
+
+function updatedAtMs(approval: Pick<Approval, "updatedAt"> | null | undefined) {
+  const ms = approval ? new Date(approval.updatedAt).getTime() : Number.NaN;
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+interface Dismissal {
+  /** The card as it was when the decision was sent; rendered while it collapses. */
+  snapshot: Approval;
+  /** Id of the card above it when the decision was sent, to keep its place. */
+  afterId: string | null;
+  index: number;
+  /** `exiting`: collapsing or waiting on the server. `gone`: decided and collapsed. */
+  phase: "exiting" | "gone";
+  /**
+   * The decision's generation. An open copy of this id whose `updatedAt` is
+   * not newer is this decision's card (a refetch that started before the
+   * commit). A newer one is a new decision cycle on the same stage (for
+   * example the stage is pending again after Request changes), so it shows.
+   */
+  watermarkMs: number;
+  /** Bumped by every `begin`, so a timer from an earlier decision is ignored. */
+  token: number;
+}
+
+export interface ApprovalDismissalHandlers {
+  onDecisionStart: () => void;
+  onDecisionError: () => void;
+  onResolved: (action: unknown, resolved: Approval) => void;
+}
+
 /**
- * Optimistic dismissal state for an approvals list.
+ * Optimistic dismissal for an approvals list.
  *
- * - `begin(id)` collapses the row as soon as a decision is sent.
- * - `resolve(id)` (decision succeeded) drops the row from the list once the
- *   collapse has finished. The id stays hidden for the rest of the session,
- *   so a refetch that started before the decision committed cannot bring the
- *   card back. Stage approval ids include the stage id, so a resolved id is
- *   never legitimately pending again.
- * - `restore(id)` (decision failed) expands the row back in place.
+ * - A decision collapses its row at once (`onDecisionStart`).
+ * - While it collapses, the row renders from a snapshot in its old place,
+ *   even if a fresh list no longer contains it, so the exit is never cut short.
+ * - Once the decision succeeds and the collapse has run, the row leaves. A
+ *   refetch that started before the commit cannot bring it back, but a newer
+ *   pending copy of the same id (a new decision cycle) is shown and actionable.
+ * - A failed decision expands the row back in place (`onDecisionError`).
+ *
+ * When `enabled` is false the list is passed through unchanged.
  */
-export function useOptimisticApprovalDismissals() {
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
-  const startedAt = useRef(new Map<string, number>());
+export function useApprovalListDismissals(
+  data: readonly Approval[] | undefined,
+  enabled: boolean,
+) {
+  const [dismissals, setDismissals] = useState<ReadonlyMap<string, Dismissal>>(() => new Map());
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const tokenRef = useRef(0);
+  const inFlight = useRef(new Map<string, { token: number; startedAt: number }>());
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
 
   useEffect(() => {
@@ -60,31 +102,108 @@ export function useOptimisticApprovalDismissals() {
     };
   }, []);
 
-  const begin = useCallback((id: string) => {
-    startedAt.current.set(id, Date.now());
-    setCollapsed((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
-  }, []);
-
-  const restore = useCallback((id: string) => {
-    startedAt.current.delete(id);
-    setCollapsed((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
+  const update = useCallback((id: string, fn: (prev: Dismissal | undefined) => Dismissal | undefined) => {
+    setDismissals((prev) => {
+      const current = prev.get(id);
+      const next = fn(current);
+      if (next === current) return prev;
+      const copy = new Map(prev);
+      if (next) copy.set(id, next);
+      else copy.delete(id);
+      return copy;
     });
   }, []);
 
-  const resolve = useCallback((id: string) => {
-    const started = startedAt.current.get(id) ?? Date.now();
-    startedAt.current.delete(id);
-    const remaining = Math.max(0, APPROVAL_DISMISS_COLLAPSE_MS - (Date.now() - started));
+  const begin = useCallback((approval: Approval) => {
+    const list = dataRef.current ?? [];
+    const index = list.findIndex((item) => item.id === approval.id);
+    const snapshot = index >= 0 ? list[index]! : approval;
+    tokenRef.current += 1;
+    const token = tokenRef.current;
+    const startedAt = Date.now();
+    inFlight.current.set(approval.id, { token, startedAt });
+    update(approval.id, () => ({
+      snapshot,
+      afterId: index > 0 ? list[index - 1]!.id : null,
+      index: Math.max(index, 0),
+      phase: "exiting",
+      watermarkMs: updatedAtMs(snapshot),
+      token,
+    }));
+  }, [update]);
+
+  const restore = useCallback((id: string) => {
+    const current = inFlight.current.get(id);
+    if (!current) return;
+    inFlight.current.delete(id);
+    update(id, (prev) => (prev?.token === current.token ? undefined : prev));
+  }, [update]);
+
+  const resolve = useCallback((id: string, resolved: Approval) => {
+    const current = inFlight.current.get(id);
+    if (!current) return;
+    inFlight.current.delete(id);
+    const { token, startedAt } = current;
+    const resolvedMs = updatedAtMs(resolved);
+    update(id, (prev) =>
+      prev?.token === token ? { ...prev, watermarkMs: Math.max(prev.watermarkMs, resolvedMs) } : prev);
+    const remaining = Math.max(0, APPROVAL_DISMISS_COLLAPSE_MS - (Date.now() - startedAt));
     const timer = setTimeout(() => {
       timers.current.delete(timer);
-      setRemoved((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+      update(id, (prev) => (prev?.token === token && prev.phase === "exiting" ? { ...prev, phase: "gone" } : prev));
     }, remaining);
     timers.current.add(timer);
-  }, []);
+  }, [update]);
 
-  return { collapsed, removed, begin, restore, resolve };
+  const approvals = useMemo(() => {
+    const list = data ?? [];
+    if (!enabled || dismissals.size === 0) return list;
+    const result: Approval[] = [];
+    const present = new Set<string>();
+    for (const approval of list) {
+      present.add(approval.id);
+      const dismissal = dismissals.get(approval.id);
+      if (
+        dismissal?.phase === "gone" &&
+        isOpenApproval(approval) &&
+        updatedAtMs(approval) <= dismissal.watermarkMs
+      ) {
+        continue;
+      }
+      result.push(approval);
+    }
+    // Rows still collapsing that the fresh list has dropped stay in their old place.
+    const retained = [...dismissals.entries()]
+      .filter(([id, dismissal]) => dismissal.phase === "exiting" && !present.has(id))
+      .sort((a, b) => a[1].index - b[1].index);
+    for (const [, dismissal] of retained) {
+      const anchor = dismissal.afterId === null
+        ? -1
+        : result.findIndex((item) => item.id === dismissal.afterId);
+      const at = anchor >= 0 || dismissal.afterId === null
+        ? anchor + 1
+        : Math.min(dismissal.index, result.length);
+      result.splice(at, 0, dismissal.snapshot);
+    }
+    return result;
+  }, [data, dismissals, enabled]);
+
+  const isCollapsed = useCallback(
+    (approval: Approval) => enabled && dismissals.get(approval.id)?.phase === "exiting",
+    [dismissals, enabled],
+  );
+
+  const handlersFor = useCallback(
+    (approval: Approval): Partial<ApprovalDismissalHandlers> => {
+      if (!enabled) return {};
+      return {
+        onDecisionStart: () => begin(approval),
+        onDecisionError: () => restore(approval.id),
+        onResolved: (_action, resolved) => resolve(approval.id, resolved),
+      };
+    },
+    [begin, enabled, resolve, restore],
+  );
+
+  return { approvals, isCollapsed, handlersFor };
 }

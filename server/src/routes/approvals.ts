@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { logger } from "../middleware/logger.js";
+import { runAfterResponse } from "../services/run-after-response.js";
 import {
   approvalService,
   accessService,
@@ -98,15 +99,6 @@ export function approvalRoutes(
     return new Set(linkedIssues
       .filter((issue) => attention.get(issue.id)?.state === "stalled")
       .map((issue) => issue.id));
-  }
-
-  /** Fire-and-forget post-commit work; failures are logged, never surfaced to the response. */
-  function runAfterResponse(label: string, approvalId: string, work: () => Promise<void>) {
-    void Promise.resolve()
-      .then(work)
-      .catch((err) => {
-        logger.warn({ err, approvalId }, `failed to run ${label} after approval decision`);
-      });
   }
 
   function approvalReviewPathContext(approvalId: string) {
@@ -428,7 +420,7 @@ export function approvalRoutes(
 
       // The decision and its audit row are committed; agent wakeups run after
       // the response so the Board never waits on heartbeat dispatch.
-      runAfterResponse("approval approved wakeups", approval.id, async () => {
+      runAfterResponse("approval approved wakeups", { approvalId: approval.id }, async () => {
         const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
         const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
           ? approvalReviewPathContext(approval.id)
@@ -542,7 +534,7 @@ export function approvalRoutes(
         entityId: approval.id,
         details: { type: approval.type },
       });
-      runAfterResponse("approval rejected wakeups", approval.id, async () => {
+      runAfterResponse("approval rejected wakeups", { approvalId: approval.id }, async () => {
         const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
         const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
         await queueAdditionalApprovalReviewPathWakes({
