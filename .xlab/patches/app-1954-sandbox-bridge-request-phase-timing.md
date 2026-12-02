@@ -1,6 +1,6 @@
 # Sandbox callback bridge logs each request's phase timings when it times out or runs past half its budget
 
-- Branch: `APP-1954-sandbox-callback-bridge-requests-still-time-out-at-10s-on-an-unthrottled-paperclip-server`
+- Branch: `APP-1954-sandbox-callback-bridge-requests-still-time-out-at-10s-on-an-unthrottled-paperclip-server` ([#219](https://github.com/applyinnovations/paperclip/pull/219))
 - Upstream status: Not yet offered; generic, to be offered upstream after merge
 - Disposition: upstream-pr
 
