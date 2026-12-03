@@ -100,6 +100,13 @@ const manifest: PaperclipPluginManifestV1 = {
             minimum: 1,
             description: "Hard ceiling on a single run's wall-clock time (default: 3600).",
           },
+          podTerminationGraceSec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 3600,
+            description:
+              "Sandbox pods: seconds a pod deleted mid-run (preemption, eviction, shutdown time) keeps its container after the run is stopped, so its workspace can be exported. Releasing the lease ends the wait early (default: 300).",
+          },
           adapterType: {
             type: "string",
             description:

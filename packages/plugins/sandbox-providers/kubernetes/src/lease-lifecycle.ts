@@ -376,6 +376,11 @@ export interface DestroyLeaseInput {
   backend: "sandbox-cr" | "job";
   podName: string | null;
   secretName: string | null;
+  /**
+   * Grace period for the explicit pod delete. Sandbox pods set a short one so
+   * a pod whose preStop hook holds it for a workspace export goes at once.
+   */
+  podGracePeriodSec?: number;
 }
 
 /**
@@ -399,6 +404,7 @@ export async function destroyLeaseResources(
       clients.core.deleteNamespacedPod({
         namespace: input.namespace,
         name: input.podName,
+        ...(input.podGracePeriodSec !== undefined ? { gracePeriodSeconds: input.podGracePeriodSec } : {}),
       }),
     );
   }

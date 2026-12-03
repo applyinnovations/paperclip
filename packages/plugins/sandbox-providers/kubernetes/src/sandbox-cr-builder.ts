@@ -15,6 +15,8 @@
  * also bounds its lifetime if the Paperclip server cannot release it.
  */
 
+import { DEFAULT_POD_TERMINATION_GRACE_SEC, SANDBOX_PRESTOP_SCRIPT } from "./sandbox-prestop.js";
+
 export interface BuildSandboxCrManifestInput {
   namespace: string;
   sandboxName: string;
@@ -36,6 +38,12 @@ export interface BuildSandboxCrManifestInput {
    * (a login lease) can bound the Sandbox at or before it and attest that time.
    */
   shutdownTime?: string;
+  /**
+   * `terminationGracePeriodSeconds`: how long a deleted pod's preStop hook may
+   * hold the container so the host can export its workspace. Releasing the
+   * lease ends it early.
+   */
+  terminationGraceSec?: number;
 }
 
 /**
@@ -94,6 +102,10 @@ export function buildSandboxCrManifest(
           // Sandbox controller requires restartPolicy: Always so the pod
           // stays running between exec calls.
           restartPolicy: "Always",
+          // A pod deleted mid-run keeps its container for this long, so the
+          // host can export the workspace (see the preStop hook below).
+          terminationGracePeriodSeconds:
+            input.terminationGraceSec ?? DEFAULT_POD_TERMINATION_GRACE_SEC,
           ...(input.runtimeClassName
             ? { runtimeClassName: input.runtimeClassName }
             : {}),
@@ -133,6 +145,14 @@ export function buildSandboxCrManifest(
                // and no output when HOME is unwritable, so set this explicitly.
               env: [{ name: "HOME", value: "/home/paperclip" }],
               envFrom: [{ secretRef: { name: input.envSecretName } }],
+              // Preemption, eviction and shutdownTime delete the pod mid-run.
+              // Stop the run and keep the container until the host has
+              // exported the workspace (sandbox-prestop.ts).
+              lifecycle: {
+                preStop: {
+                  exec: { command: ["/bin/sh", "-c", SANDBOX_PRESTOP_SCRIPT] },
+                },
+              },
               securityContext: {
                 runAsNonRoot: true,
                 runAsUser: 1000,

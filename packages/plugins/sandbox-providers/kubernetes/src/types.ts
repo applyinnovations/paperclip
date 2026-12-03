@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
+import { DEFAULT_POD_TERMINATION_GRACE_SEC } from "./sandbox-prestop.js";
 
 const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 
@@ -38,6 +39,13 @@ export const kubernetesProviderConfigSchema = z
      * timeouts so a cold start never fails the first command.
      */
     podStartTimeoutSec: z.number().int().positive().default(300),
+    /**
+     * Sandbox pods: how long a pod deleted mid-run (preemption, eviction,
+     * shutdownTime) keeps its container after the run is stopped, so the
+     * host can export the workspace. Releasing the lease ends it early, so
+     * this only bounds the wait when the export is slow or never comes.
+     */
+    podTerminationGraceSec: z.number().int().min(1).max(3600).default(DEFAULT_POD_TERMINATION_GRACE_SEC),
 
     /**
      * The adapter type that Jobs in this environment will run.
