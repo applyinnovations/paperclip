@@ -13,3 +13,15 @@ Board decision 2026-11-25 (APP-571): 4 concurrent runs per agent by day, 2 in th
 - `packages/shared/src/concurrency-schedule.ts` and `packages/shared/src/validators/concurrency-schedule.ts` for types and validation, hooked into the agent schemas with one call.
 
 The feature is generic and config-driven (off unless a schedule is set), so offer it upstream as is and drop this record once upstream ships an equivalent.
+
+## Upstream test edit (keep-minimal)
+
+`server/src/__tests__/server-startup-feedback-export.test.ts` gains one line: a `registerConcurrencyScheduleWork` stub in its `heartbeatService` mock. This one line is `keep-minimal`; the feature itself stays `upstream-pr`.
+
+That test replaces the whole `heartbeatService` with a hand-written object and boots `server/src/index.ts` with the scheduler on. With the scheduler on, startup calls `heartbeat.registerConcurrencyScheduleWork(...)` beside the other delivery workers, and without the stub the test fails with `TypeError: heartbeat.registerConcurrencyScheduleWork is not a function`. Every startup worker upstream registers this way has the same one-line stub in that mock, so any new startup worker needs one. It cannot move out:
+
+- A fork-owned test file cannot add a method to a mock that file defines inline through `vi.hoisted`.
+- Making startup tolerate a missing method (`heartbeat.registerConcurrencyScheduleWork?.(...)`) changes production code to suit a test, and would hide a real missing registration.
+- Registering the worker inside the upstream `registerRunDispatchWork` wrapper instead would remove the `index.ts` line but would put more fork code into an upstream function and change the return value and `stop()` of a worker that six upstream test files use.
+
+The line is part of the upstream PR: upstream needs the same stub once it takes the feature, so it goes away with this record.
