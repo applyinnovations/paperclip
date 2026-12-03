@@ -32,7 +32,7 @@ function issue(id: string, companyId: string): Issue {
 
 function decision(
   input: Partial<PluginIssueExecutionDecision> & Pick<PluginIssueExecutionDecision, "decisionId" | "createdAt" | "body">,
-): Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
+): Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShas" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
   reviewedSha?: string | null;
 } {
   const { reviewedSha: _omitted, ...rest } = {
@@ -68,6 +68,25 @@ describe("ctx.issues.listExecutionDecisions in the test harness", () => {
     expect(decisions.map((row) => [row.decisionId, row.outcome, row.reviewedSha, row.reviewedShaSource])).toEqual([
       ["d1", "changes_requested", null, null],
       ["d2", "approved", SHA, "body"],
+    ]);
+  });
+
+  it("derives reviewedShas from every Reviewed-SHA line, or the one attested SHA", async () => {
+    const other = "fedcba9876543210fedcba9876543210fedcba98";
+    const harness = createTestHarness({ manifest: manifest(["issues.read"]) });
+    harness.seed({
+      issues: [issue("issue-1", "company-1")],
+      issueExecutionDecisions: [
+        decision({ decisionId: "d1", createdAt: "2026-11-01T00:00:00.000Z", body: `Both.\nReviewed-SHA: ${other}\nReviewed-SHA: ${SHA}` }),
+        decision({ decisionId: "d2", createdAt: "2026-11-02T00:00:00.000Z", body: "no trailer", reviewedSha: other }),
+        decision({ decisionId: "d3", createdAt: "2026-11-03T00:00:00.000Z", body: "no trailer" }),
+      ],
+    });
+    const rows = await harness.ctx.issues.listExecutionDecisions("issue-1", "company-1");
+    expect(rows.map((row) => [row.decisionId, row.reviewedSha, row.reviewedShas])).toEqual([
+      ["d1", SHA, [other, SHA]],
+      ["d2", other, [other]],
+      ["d3", null, []],
     ]);
   });
 

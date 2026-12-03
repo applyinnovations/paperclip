@@ -1,16 +1,18 @@
 #!/bin/sh
-# Publish half of the nightly upstream intake (.tekton/upstream-intake.yaml):
-# fast-forward fork master to upstream master and, when the plan names a
-# release, push upstream/<tag> at upstream's release commit. Only the tag comes
-# from the plan; every commit comes from upstream, and GitHub refuses a
-# non-fast-forward master push.
+# Publish half of the weekly upstream checkpoint intake
+# (.tekton/upstream-intake.yaml): fast-forward fork master to upstream master
+# and, when the plan names a checkpoint, push intake/checkpoint-YYYYMMDD at
+# that upstream commit. Only the branch name and the SHA come from the plan,
+# and the SHA must be a commit on upstream master: every commit it pushes
+# comes from upstream, and GitHub refuses a non-fast-forward push.
 #
 #   intake-push.sh PLAN_DIR KEY_FILE WORK_DIR
 #
 # PLAN_DIR is upstream-intake.sh's output, KEY_FILE the fork's write deploy
 # key (read where it is, never copied), WORK_DIR scratch this script empties
-# on exit. When it pushes a release branch it leaves only WORK_DIR/pushed-tag,
-# for intake_pr.py. FORK_URL and UPSTREAM_URL override the remotes (tests).
+# on exit. When it pushes a checkpoint branch it leaves only
+# WORK_DIR/pushed-branch, for intake_pr.py. FORK_URL and UPSTREAM_URL override
+# the remotes (tests).
 #
 # POSIX sh: the publish step runs it in the alpine/git image, from a separate
 # checkout of the trusted revision, never from the plan task's workspace.
@@ -51,25 +53,32 @@ fi
 git push --quiet origin refs/remotes/upstream/master:refs/heads/master
 echo "master at $(git rev-parse upstream/master)"
 
-if [ ! -f "${plan}/tag" ]; then
-  echo "no release to take in"
+if [ ! -f "${plan}/branch" ]; then
+  echo "no checkpoint to take in"
   exit 0
 fi
-tag=$(cat "${plan}/tag")
-if ! printf '%s\n' "${tag}" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
-  echo "unexpected release tag in plan" >&2
+branch=$(cat "${plan}/branch")
+sha=$(cat "${plan}/sha")
+if ! printf '%s\n' "${branch}" | grep -Eqx 'intake/checkpoint-[0-9]{8}(-[0-9a-f]{7})?'; then
+  echo "unexpected checkpoint branch in plan" >&2
   exit 1
 fi
-git fetch --quiet --no-tags upstream "+refs/tags/${tag}:refs/tags/${tag}"
-commit=$(git rev-parse "refs/tags/${tag}^{commit}")
-if git merge-base --is-ancestor "${commit}" "origin/${base}"; then
-  echo "${base} already contains ${tag}"
+if ! printf '%s\n' "${sha}" | grep -Eqx '[0-9a-f]{40}'; then
+  echo "unexpected checkpoint sha in plan" >&2
+  exit 1
+fi
+if ! git merge-base --is-ancestor "${sha}" upstream/master 2>/dev/null; then
+  echo "checkpoint ${sha} is not a commit on upstream master" >&2
+  exit 1
+fi
+if git merge-base --is-ancestor "${sha}" "origin/${base}"; then
+  echo "${base} already contains ${sha}"
   exit 0
 fi
-git push --quiet origin "${commit}:refs/heads/upstream/${tag}"
-echo "pushed upstream/${tag} at ${commit}"
+git push --quiet origin "${sha}:refs/heads/${branch}"
+echo "pushed ${branch} at ${sha}"
 
-# Hand only the tag to intake_pr.py.
+# Hand only the branch name to intake_pr.py.
 wipe_work
-printf '%s\n' "${tag}" > "${work}/pushed-tag"
+printf '%s\n' "${branch}" > "${work}/pushed-branch"
 trap - EXIT

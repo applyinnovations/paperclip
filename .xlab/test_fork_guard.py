@@ -20,6 +20,11 @@ ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COM
 MIG = "packages/db/src/migrations"
 
 
+def patch_file(title, branch="`fix/a` ([#1](https://example.invalid/1))", status="Not yet offered",
+               why="Because."):
+    return f"# {title}\n\n- Branch: {branch}\n- Upstream status: {status}\n\n{why}\n"
+
+
 def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], env=ENV, check=True,
                           capture_output=True, text=True).stdout.strip()
@@ -53,6 +58,15 @@ class FindTermsTest(unittest.TestCase):
                          ["xlab", "apply innovations"])
 
 
+class MigratedPatchesTest(unittest.TestCase):
+    def test_every_carried_patch_file_is_valid(self):
+        files = sorted((HERE / "patches").glob("*"))
+        self.assertTrue(files)
+        for file in files:
+            path = f".xlab/patches/{file.name}"
+            self.assertEqual(fork_guard.patch_file_problems(path, file.read_text()), [], path)
+
+
 class ForkGuardTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -82,7 +96,7 @@ class ForkGuardTest(unittest.TestCase):
         git(self.fork, "checkout", "--quiet", "-b", "xlab")
         self.write(self.fork, ".xlab/fork-guard-denylist.txt",
                    (HERE / "fork-guard-denylist.txt").read_text())
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n")
+        self.write(self.fork, ".xlab/patches/existing.md", patch_file("Existing change"))
         self.write(self.fork, ".xlab/README.md", "Runs on xlab.\n")
         self.write(self.fork, "OWNERS", "approvers:\n  - someone-applyinnovations\n")
         self.write(self.fork, "src/fixture.ts", 'export const bot = "paperclip-xlab-now[bot]";\n')
@@ -93,6 +107,9 @@ class ForkGuardTest(unittest.TestCase):
         file = repo / path
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
+
+    def record(self, slug, text=None):
+        self.write(self.fork, f".xlab/patches/{slug}.md", text or patch_file(slug))
 
     def commit(self, repo, message):
         git(repo, "add", "-A")
@@ -122,23 +139,88 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "ci")
         self.assertPasses(self.check())
 
-    def test_patch_without_patches_row_fails(self):
+    def test_patch_without_record_fails(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
         self.commit(self.fork, "patch")
         self.assertFails(self.check(), "patch record", "src/app.ts")
 
-    def test_patch_with_patches_row_passes(self):
+    def test_patch_with_new_patch_file_passes(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| a is 2 |\n")
+        self.record("a-is-2")
         self.commit(self.fork, "patch")
         self.assertPasses(self.check())
+
+    def test_patch_with_edited_patch_file_passes(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("existing", patch_file("Existing change", why="Now also sets a to 2."))
+        self.commit(self.fork, "patch")
+        self.assertPasses(self.check())
+
+    def test_deleted_patch_file_passes(self):
+        # Upstream shipped it: ours goes, and so does its record.
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.commit(self.fork, "carried")
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+        self.write(self.fork, "src/app.ts", "export const a = 1;\n")
+        git(self.fork, "rm", "--quiet", ".xlab/patches/existing.md")
+        self.commit(self.fork, "drop")
+        self.assertPasses(self.check())
+
+    def test_patch_file_outside_the_record_format_does_not_count(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.write(self.fork, ".xlab/patches/notes.txt", "a is 2\n")
+        self.commit(self.fork, "patch")
+        result = self.check()
+        self.assertFails(result, "patch record", "without recording it")
+        self.assertIn(".xlab/patches/notes.txt: not a patch file", result.stdout)
+
+    def test_malformed_patch_files_fail(self):
+        self.record("no-title", "- Branch: `fix/a`\n- Upstream status: Not yet offered\n")
+        self.record("two-titles", patch_file("One") + "\n# Two\n")
+        self.record("no-branch", "# T\n\n- Upstream status: Not yet offered\n")
+        self.record("empty-status", "# T\n\n- Branch: `fix/a`\n- Upstream status:\n")
+        self.record("Bad_Slug", patch_file("Bad slug"))
+        self.commit(self.fork, "bad")
+        result = self.check()
+        self.assertFails(result, "patch record", ".xlab/patches/no-title.md: needs exactly one")
+        self.assertIn(".xlab/patches/two-titles.md: needs exactly one non-empty '# ' title line, has 2",
+                      result.stdout)
+        self.assertIn(".xlab/patches/no-branch.md: needs a non-empty '- Branch:' line", result.stdout)
+        self.assertIn(".xlab/patches/empty-status.md: needs a non-empty '- Upstream status:' line",
+                      result.stdout)
+        self.assertIn(".xlab/patches/Bad_Slug.md: not a patch file", result.stdout)
+
+    def test_title_inside_a_code_fence_is_not_a_title(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("fenced", patch_file("Fenced", why="Run:\n\n```sh\n# a comment\nmake\n```\n"))
+        self.commit(self.fork, "patch")
+        self.assertPasses(self.check())
+
+    def test_readded_patches_ledger_fails(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| a is 2 |\n")
+        self.commit(self.fork, "stale resolution")
+        self.assertFails(self.check(), "patch record", ".xlab/PATCHES.md: the shared ledger is retired")
+
+    def test_parallel_patch_files_merge_cleanly(self):
+        base = git(self.fork, "rev-parse", "HEAD")
+        self.record("one")
+        self.commit(self.fork, "one")
+        one = git(self.fork, "rev-parse", "HEAD")
+        git(self.fork, "checkout", "--quiet", "-b", "other", base)
+        self.record("two")
+        self.commit(self.fork, "two")
+        result = subprocess.run(["git", "-C", str(self.fork), "merge-tree", "--write-tree", one, "HEAD"],
+                                env=ENV, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     # Migrations
 
     def test_fork_authored_migration_fails(self):
         self.write(self.fork, f"{MIG}/0002_ours.sql", "create table ours();\n")
         self.write(self.fork, f"{MIG}/meta/_journal.json", '{"entries": [1, "ours"]}\n')
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| ours |\n")
+        self.record("ours")
         self.commit(self.fork, "migration")
         result = self.check()
         self.assertFails(result, "migrations", f"{MIG}/0002_ours.sql")
@@ -146,20 +228,20 @@ class ForkGuardTest(unittest.TestCase):
 
     def test_editing_an_upstream_migration_fails(self):
         self.write(self.fork, f"{MIG}/0001_init.sql", "create table a(x int);\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| edit |\n")
+        self.record("edit")
         self.commit(self.fork, "edit")
         self.assertFails(self.check(), "migrations", f"{MIG}/0001_init.sql")
 
     def test_deleting_an_upstream_migration_fails(self):
         git(self.fork, "rm", "--quiet", f"{MIG}/0001_init.sql")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| drop |\n")
+        self.record("drop")
         self.commit(self.fork, "drop")
         self.assertFails(self.check(), "migrations", "deletes")
 
     def test_unreleased_upstream_migration_copied_in_fails(self):
         # Byte-identical to upstream master, but no release HEAD contains has it.
         self.write(self.fork, f"{MIG}/0003_next.sql", "create table c();\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| early |\n")
+        self.record("early")
         self.commit(self.fork, "early")
         self.assertFails(self.check(), "migrations", "differs from upstream v1.0.0")
 
@@ -169,7 +251,7 @@ class ForkGuardTest(unittest.TestCase):
         git(self.fork, "merge", "--quiet", "--no-edit", "v1.1.0")
         result = self.check()
         self.assertPasses(result)
-        self.assertIn("upstream intake of v1.1.0", result.stdout)
+        self.assertIn("upstream intake of v1.1.0; no patch record is required", result.stdout)
 
     def test_bare_release_branch_as_intake_passes(self):
         # Like the intake's upstream/<tag> PR head: the release itself.
@@ -188,11 +270,74 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "merge v1.1.0")
         self.assertFails(self.check(), "deployment names", "src/video.ts:3: adds xlab")
 
+    # Upstream checkpoint intake (green master, not yet released)
+
+    def unreleased(self):
+        return git(self.up, "rev-parse", "master")
+
+    def test_checkpoint_merge_with_unreleased_migration_passes(self):
+        # A weekly checkpoint: upstream master past its newest release,
+        # bringing 0002 (released) and 0003 (not released yet).
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        result = self.check()
+        self.assertPasses(result)
+        name = f"master@{self.unreleased()[:12]}"
+        self.assertIn(f"upstream intake of {name}; no patch record is required", result.stdout)
+
+    def test_bare_checkpoint_branch_as_intake_passes(self):
+        # Like the intake's intake/checkpoint-YYYYMMDD PR head: the commit itself.
+        git(self.fork, "checkout", "--quiet", "-B", "pr", self.unreleased())
+        self.assertPasses(self.check())
+
+    def test_checkpoint_resolution_that_changes_an_unreleased_migration_fails(self):
+        git(self.fork, "merge", "--quiet", "--no-commit", self.unreleased())
+        self.write(self.fork, f"{MIG}/0003_next.sql", "create table c(x int);\n")
+        self.commit(self.fork, "merge checkpoint")
+        self.assertFails(self.check(), "migrations",
+                         f"{MIG}/0003_next.sql: adds or edits a migration that differs from upstream master@")
+
+    def test_fork_migration_after_a_checkpoint_fails(self):
+        # Once xlab is on a checkpoint, our own PRs still cannot author one.
+        git(self.fork, "checkout", "--quiet", "xlab")
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        git(self.fork, "checkout", "--quiet", "-B", "pr")
+        self.write(self.fork, f"{MIG}/0004_ours.sql", "create table ours();\n")
+        self.record("ours")
+        self.commit(self.fork, "migration")
+        result = self.check()
+        self.assertFails(result, "migrations", f"{MIG}/0004_ours.sql")
+        self.assertNotIn("upstream intake", result.stdout)
+
+    def test_release_off_master_stays_the_reference_until_a_newer_checkpoint(self):
+        # Upstream cuts releases on a branch off master: xlab on that release
+        # contains an older master commit, which must not replace it.
+        released = git(self.up, "rev-parse", "v1.0.0")
+        git(self.up, "checkout", "--quiet", "-b", "release", released)
+        self.write(self.up, f"{MIG}/0002_hotfix.sql", "create table h();\n")
+        self.commit(self.up, "v1.0.1")
+        git(self.up, "tag", "v1.0.1")
+        git(self.up, "checkout", "--quiet", "master")
+        git(self.fork, "fetch", "--quiet", str(self.up), "refs/tags/v1.0.1:refs/tags/v1.0.1")
+        git(self.fork, "merge", "--quiet", "--no-edit", "v1.0.1")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertIn("upstream intake of v1.0.1", result.stdout)
+
+    def test_without_upstream_master_falls_back_to_the_release(self):
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        self.run_guard("report")  # fetches the upstream refs
+        git(self.fork, "update-ref", "-d", fork_guard.MASTER_REF)
+        env_result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "check", "xlab", "HEAD"], cwd=self.fork,
+            env={**ENV, "FORK_GUARD_NO_FETCH": "1"}, capture_output=True, text=True)
+        self.assertFails(env_result, "migrations", f"{MIG}/0003_next.sql: adds or edits a migration that"
+                                                   f" differs from upstream v1.1.0")
+
     # Deployment names
 
     def test_added_deployment_name_fails(self):
         self.write(self.fork, "src/app.ts", 'export const a = 1;\nexport const host = "id.XLAB.now";\n')
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| host |\n")
+        self.record("host")
         self.commit(self.fork, "host")
         self.assertFails(self.check(), "deployment names", "src/app.ts:2: adds xlab, xlab.now")
 
@@ -200,32 +345,32 @@ class ForkGuardTest(unittest.TestCase):
         self.write(self.fork, "src/app.ts", "-- a\n")
         self.commit(self.fork, "dashes")
         self.write(self.fork, "src/app.ts", "++ b/xlab\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| pluses |\n")
+        self.record("pluses")
         self.commit(self.fork, "pluses")
         self.assertFails(self.check(), "deployment names", "src/app.ts:1: adds xlab")
 
     def test_words_that_only_contain_a_term_pass(self):
         self.write(self.fork, "src/app.ts", "export const checkboxLabel = 'replayable UxLab';\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| label |\n")
+        self.record("label")
         self.commit(self.fork, "label")
         self.assertPasses(self.check())
 
     def test_existing_names_are_not_blocking(self):
         self.write(self.fork, "src/fixture.ts", 'export const bot = "paperclip-xlab-now[bot]";\nexport const n = 1;\n')
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| n |\n")
+        self.record("n")
         self.commit(self.fork, "n")
         self.assertPasses(self.check())
 
     def test_deployment_file_name_fails(self):
         self.write(self.fork, "src/calile-apps.ts", "export {};\n")
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| apps |\n")
+        self.record("apps")
         self.commit(self.fork, "apps")
         self.assertFails(self.check(), "deployment names", "src/calile-apps.ts: file name contains calile")
 
     def test_denylist_comes_from_the_target_branch(self):
         self.write(self.fork, ".xlab/fork-guard-denylist.txt", "calile\n")
         self.write(self.fork, "src/app.ts", 'export const realm = "xlab";\n')
-        self.write(self.fork, ".xlab/PATCHES.md", "| Change |\n| realm |\n")
+        self.record("realm")
         self.commit(self.fork, "loosen")
         self.assertFails(self.check(), "deployment names", "src/app.ts:1: adds xlab")
 
@@ -240,6 +385,25 @@ class ForkGuardTest(unittest.TestCase):
         self.assertNotIn("OWNERS:", result.stdout)
         self.assertNotIn(".xlab/README.md", result.stdout)
         self.assertIn("1 lines in 1 files", result.stdout)
+
+    # Patches table
+
+    def test_patches_renders_the_tree(self):
+        self.record("pipes", patch_file("Choice `a | b`", branch="`feat/pipes`", status="Fork-only",
+                                        why="First line\nsecond line.\n\nSecond paragraph."))
+        self.write(self.fork, ".xlab/patches/broken.md", "no title at all\n")
+        self.commit(self.fork, "patches")
+        git(self.fork, "merge", "--quiet", "--no-edit", "v1.1.0")
+        result = self.run_guard("patches")
+        self.assertPasses(result)
+        self.assertIn("Base: upstream [`v1.1.0`]", result.stdout)
+        self.assertIn("| Change | Branch | Why we carry it | Upstream status |", result.stdout)
+        self.assertIn("| Existing change | `fix/a` ([#1](https://example.invalid/1)) | Because. | Not yet offered |",
+                      result.stdout)
+        self.assertIn("| Choice `a \\| b` | `feat/pipes` | First line second line. Second paragraph. | Fork-only |",
+                      result.stdout)
+        self.assertIn("| broken.md |  | no title at all |  |", result.stdout)
+        self.assertIn("3 carried patches", result.stdout)
 
     def test_usage_error(self):
         self.assertEqual(self.run_guard("bogus").returncode, 2)

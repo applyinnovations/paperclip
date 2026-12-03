@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
+  type Approval,
   createApprovalSchema,
   parseIssueExecutionStageApprovalId,
   requestApprovalRevisionSchema,
@@ -11,6 +12,7 @@ import {
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { logger } from "../middleware/logger.js";
+import { runAfterResponse } from "../services/run-after-response.js";
 import {
   approvalService,
   accessService,
@@ -67,6 +69,8 @@ export function approvalRoutes(
           res.status(404).json({ error: "Approval not found" });
           return;
         }
+        // Reused by the decision handlers so one request builds the projection once.
+        res.locals.executionStageApproval = projected;
         next();
         return;
       }
@@ -345,12 +349,15 @@ export function approvalRoutes(
     stageRef: { issueId: string; stageId: string },
     action: "approve" | "request_changes",
   ) {
-    const projected = await getPendingExecutionStageApproval(
-      db,
-      stageRef.issueId,
-      stageRef.stageId,
-      await issueReadSqlCondition(db, req.actor),
-    );
+    const cached = res.locals?.executionStageApproval as Approval | undefined;
+    const projected = cached?.id === req.params.id
+      ? cached
+      : await getPendingExecutionStageApproval(
+        db,
+        stageRef.issueId,
+        stageRef.stageId,
+        await issueReadSqlCondition(db, req.actor),
+      );
     if (!projected || !hasCompanyAccess(req, projected.companyId)) {
       res.status(404).json({ error: "Approval not found" });
       return;
@@ -372,6 +379,7 @@ export function approvalRoutes(
       },
       allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
       heartbeat,
+      beforeSnapshot: projected,
     });
     res.json(redactApprovalPayload(approval));
   }
@@ -395,10 +403,6 @@ export function approvalRoutes(
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
       const primaryIssueId = linkedIssueIds[0] ?? null;
-      const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
-      const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
-        ? approvalReviewPathContext(approval.id)
-        : null;
 
       await logActivity(db, {
         companyId: approval.companyId,
@@ -414,83 +418,91 @@ export function approvalRoutes(
         },
       });
 
-      let primaryReviewPathWakeCovered = false;
-      if (approval.requestedByAgentId) {
-        try {
-          const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
-            source: "automation",
-            triggerDetail: "system",
-            reason: "approval_approved",
-            payload: {
-              approvalId: approval.id,
-              approvalStatus: approval.status,
-              issueId: primaryIssueId,
-              issueIds: linkedIssueIds,
-              ...(primaryReviewPathContext ?? {}),
-            },
-            requestedByActorType: "user",
-            requestedByActorId: req.actor.userId ?? "board",
-            contextSnapshot: {
-              source: "approval.approved",
-              approvalId: approval.id,
-              approvalStatus: approval.status,
-              issueId: primaryIssueId,
-              issueIds: linkedIssueIds,
-              taskId: primaryIssueId,
-              wakeReason: "approval_approved",
-              ...(primaryReviewPathContext ?? {}),
-            },
-          });
-          primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
+      // The decision and its audit row are committed; agent wakeups run after
+      // the response so the Board never waits on heartbeat dispatch.
+      runAfterResponse("approval approved wakeups", { approvalId: approval.id }, async () => {
+        const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
+        const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
+          ? approvalReviewPathContext(approval.id)
+          : null;
+        let primaryReviewPathWakeCovered = false;
+        if (approval.requestedByAgentId) {
+          try {
+            const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "approval_approved",
+              payload: {
+                approvalId: approval.id,
+                approvalStatus: approval.status,
+                issueId: primaryIssueId,
+                issueIds: linkedIssueIds,
+                ...(primaryReviewPathContext ?? {}),
+              },
+              requestedByActorType: "user",
+              requestedByActorId: req.actor.userId ?? "board",
+              contextSnapshot: {
+                source: "approval.approved",
+                approvalId: approval.id,
+                approvalStatus: approval.status,
+                issueId: primaryIssueId,
+                issueIds: linkedIssueIds,
+                taskId: primaryIssueId,
+                wakeReason: "approval_approved",
+                ...(primaryReviewPathContext ?? {}),
+              },
+            });
+            primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
 
-          await logActivity(db, {
-            companyId: approval.companyId,
-            actorType: "user",
-            actorId: req.actor.userId ?? "board",
-            action: "approval.requester_wakeup_queued",
-            entityType: "approval",
-            entityId: approval.id,
-            details: {
-              requesterAgentId: approval.requestedByAgentId,
-              wakeRunId: wakeRun?.id ?? null,
-              linkedIssueIds,
-            },
-          });
-        } catch (err) {
-          logger.warn(
-            {
-              err,
-              approvalId: approval.id,
-              requestedByAgentId: approval.requestedByAgentId,
-            },
-            "failed to queue requester wakeup after approval",
-          );
-          await logActivity(db, {
-            companyId: approval.companyId,
-            actorType: "user",
-            actorId: req.actor.userId ?? "board",
-            action: "approval.requester_wakeup_failed",
-            entityType: "approval",
-            entityId: approval.id,
-            details: {
-              requesterAgentId: approval.requestedByAgentId,
-              linkedIssueIds,
-              error: err instanceof Error ? err.message : String(err),
-            },
-          });
+            await logActivity(db, {
+              companyId: approval.companyId,
+              actorType: "user",
+              actorId: req.actor.userId ?? "board",
+              action: "approval.requester_wakeup_queued",
+              entityType: "approval",
+              entityId: approval.id,
+              details: {
+                requesterAgentId: approval.requestedByAgentId,
+                wakeRunId: wakeRun?.id ?? null,
+                linkedIssueIds,
+              },
+            });
+          } catch (err) {
+            logger.warn(
+              {
+                err,
+                approvalId: approval.id,
+                requestedByAgentId: approval.requestedByAgentId,
+              },
+              "failed to queue requester wakeup after approval",
+            );
+            await logActivity(db, {
+              companyId: approval.companyId,
+              actorType: "user",
+              actorId: req.actor.userId ?? "board",
+              action: "approval.requester_wakeup_failed",
+              entityType: "approval",
+              entityId: approval.id,
+              details: {
+                requesterAgentId: approval.requestedByAgentId,
+                linkedIssueIds,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            });
+          }
         }
-      }
 
-      await queueAdditionalApprovalReviewPathWakes({
-        approvalId: approval.id,
-        approvalStatus: approval.status,
-        companyId: approval.companyId,
-        linkedIssues,
-        lostIssueIds: lostReviewIssueIds,
-        alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
-          ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
-          : null,
-        requestedByUserId: req.actor.userId ?? "board",
+        await queueAdditionalApprovalReviewPathWakes({
+          approvalId: approval.id,
+          approvalStatus: approval.status,
+          companyId: approval.companyId,
+          linkedIssues,
+          lostIssueIds: lostReviewIssueIds,
+          alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
+            ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
+            : null,
+          requestedByUserId: req.actor.userId ?? "board",
+        });
       });
     }
 
@@ -513,8 +525,6 @@ export function approvalRoutes(
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
-      const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
-      const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
       await logActivity(db, {
         companyId: approval.companyId,
         actorType: "user",
@@ -524,13 +534,17 @@ export function approvalRoutes(
         entityId: approval.id,
         details: { type: approval.type },
       });
-      await queueAdditionalApprovalReviewPathWakes({
-        approvalId: approval.id,
-        approvalStatus: approval.status,
-        companyId: approval.companyId,
-        linkedIssues,
-        lostIssueIds: lostReviewIssueIds,
-        requestedByUserId: req.actor.userId ?? "board",
+      runAfterResponse("approval rejected wakeups", { approvalId: approval.id }, async () => {
+        const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id);
+        const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
+        await queueAdditionalApprovalReviewPathWakes({
+          approvalId: approval.id,
+          approvalStatus: approval.status,
+          companyId: approval.companyId,
+          linkedIssues,
+          lostIssueIds: lostReviewIssueIds,
+          requestedByUserId: req.actor.userId ?? "board",
+        });
       });
     }
 
