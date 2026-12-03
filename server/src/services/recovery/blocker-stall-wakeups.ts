@@ -22,14 +22,16 @@
  *
  * A wake that did not deliver (refused, or its run failed before the agent
  * started) is retried with a doubling backoff. A run that failed for a reason
- * a retry cannot fix (an archived `reuse_existing` workspace, a missing
- * binding, denied project access) settles the stall for the waiter until the
- * waiter's workspace binding changes: APP-2521 saw one waiter woken 24 times
- * in 3.5 h, each run failing setup the same way. A waiter with a stall wake
- * still pending gets no second one until it settles.
+ * a retry cannot fix (an archived `reuse_existing` workspace, a missing model,
+ * denied project access) settles every stall for that waiter until one of the
+ * waiter's setup prerequisites changes (see `setupPrerequisitesKey`): APP-2521
+ * saw one waiter woken 24 times in 3.5 h, each run failing setup the same way.
+ * A waiter with a stall wake still pending gets no second one until it settles.
  */
-import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { createHash } from "node:crypto";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues,
+  projectAccessMembers, projects, projectWorkspaces, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, type IssueBlockerStalledWakeContext, type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
@@ -74,9 +76,52 @@ export function isDeterministicSetupFailureCode(errorCode: string | null | undef
     || errorCode === PROJECT_ACCESS_DENIED || errorCode.startsWith("low_trust_");
 }
 
-/** The waiter's workspace binding; a deterministic failure is retried only after it changes. */
-function workspaceBindingKey(issue: { executionWorkspaceId: string | null; executionWorkspacePreference: string | null }) {
-  return `${issue.executionWorkspaceId ?? ""}:${issue.executionWorkspacePreference ?? ""}`;
+type WaiterSetupInputs = {
+  assigneeAgentId: string | null; projectId: string | null;
+  executionWorkspaceId: string | null; executionWorkspacePreference: string | null;
+  executionWorkspaceSettings: Record<string, unknown> | null;
+};
+
+/**
+ * A digest of what a waiter's run setup depends on. A deterministic setup
+ * failure is not retried while it is unchanged; repairing any input lets the
+ * stall through again: the issue's workspace binding and settings, the bound
+ * workspace's status (unarchived), the assignee (reassigned), the agent's
+ * adapter, runtime configuration, environment and permissions (model or trust
+ * fixed), the project, its visibility, git authority and repositories, and
+ * the agent's access to it. Only fields a failed run does not itself touch are
+ * read, so a failure never invalidates its own suppression.
+ */
+export async function setupPrerequisitesKey(db: Db, companyId: string, waiter: WaiterSetupInputs) {
+  const [workspace] = waiter.executionWorkspaceId
+    ? await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
+      .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, waiter.executionWorkspaceId))).limit(1)
+    : [];
+  const [agent] = waiter.assigneeAgentId
+    ? await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
+      defaultEnvironmentId: agents.defaultEnvironmentId, permissions: agents.permissions }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, waiter.assigneeAgentId))).limit(1)
+    : [];
+  let project: unknown = null;
+  if (waiter.projectId) {
+    const [row] = await db.select({ visibility: projects.visibility, gitAuthorizedByUserId: projects.gitAuthorizedByUserId })
+      .from(projects).where(and(eq(projects.companyId, companyId), eq(projects.id, waiter.projectId))).limit(1);
+    const repositories = await db.select({ id: projectWorkspaces.id, sourceType: projectWorkspaces.sourceType,
+      cwd: projectWorkspaces.cwd, repoUrl: projectWorkspaces.repoUrl, repoRef: projectWorkspaces.repoRef,
+      remoteProvider: projectWorkspaces.remoteProvider, remoteWorkspaceRef: projectWorkspaces.remoteWorkspaceRef })
+      .from(projectWorkspaces).where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, waiter.projectId)))
+      .orderBy(asc(projectWorkspaces.id));
+    const [member] = waiter.assigneeAgentId
+      ? await db.select({ id: projectAccessMembers.id }).from(projectAccessMembers)
+        .where(and(eq(projectAccessMembers.projectId, waiter.projectId), eq(projectAccessMembers.subjectType, "agent"),
+          eq(projectAccessMembers.subjectId, waiter.assigneeAgentId))).limit(1)
+      : [];
+    project = { ...row, repositories, agentIsMember: Boolean(member) };
+  }
+  return createHash("sha256").update(JSON.stringify([
+    waiter.executionWorkspaceId, waiter.executionWorkspacePreference, waiter.executionWorkspaceSettings ?? null,
+    workspace?.status ?? null, waiter.assigneeAgentId, agent ?? null, waiter.projectId, project,
+  ])).digest("hex").slice(0, 32);
 }
 const NON_INVOKABLE_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 /** Company-wide passes resume after the last stall a capped pass reached, so every stall is visited. */
@@ -238,7 +283,8 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     for (;;) {
       const waiters = await db.select({ id: issues.id, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
         status: issues.status, responsibleUserId: issues.responsibleUserId,
-        executionWorkspaceId: issues.executionWorkspaceId, executionWorkspacePreference: issues.executionWorkspacePreference,
+        projectId: issues.projectId, executionWorkspaceId: issues.executionWorkspaceId,
+        executionWorkspacePreference: issues.executionWorkspacePreference, executionWorkspaceSettings: issues.executionWorkspaceSettings,
         relation: sql<"child" | "blocker">`case when ${issues.id} = ${stall.parentId ?? null} then 'child' else 'blocker' end` })
         .from(issues)
         .where(and(
@@ -262,14 +308,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         )).orderBy(issues.id).limit(MAX_WAITERS_PER_STALL);
       for (const waiter of waiters) {
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
-        const bindingKey = workspaceBindingKey(waiter);
+        let prerequisites: string | undefined;
+        const prerequisitesKey = async () => (prerequisites ??= await setupPrerequisitesKey(db, stall.companyId, waiter));
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.
         // A delivered or pending wake ends it. A refused one (wake-on-demand off,
         // agent paused, run failed before the agent started) is retried with a
         // doubling backoff, so re-enabling wakes still delivers the stall.
-        const attempts = await db.select({ status: agentWakeupRequests.status, requestedAt: agentWakeupRequests.requestedAt,
-          payload: agentWakeupRequests.payload, runErrorCode: heartbeatRuns.errorCode }).from(agentWakeupRequests)
-          .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
+        const attempts = await db.select({ status: agentWakeupRequests.status, requestedAt: agentWakeupRequests.requestedAt })
+          .from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
             eq(agentWakeupRequests.idempotencyKey, idempotencyKey)))
@@ -278,14 +324,24 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           result.alreadyWoken += 1;
           continue;
         }
+        // The waiter's latest stall wake that ran, for any stall or recovery
+        // action: if its setup failed in a way a retry cannot fix, every stall
+        // for this waiter would fail the same way until a prerequisite changes.
+        const [lastRun] = await db.select({ payload: agentWakeupRequests.payload, runErrorCode: heartbeatRuns.errorCode })
+          .from(agentWakeupRequests)
+          .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
+          .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
+            sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
+            sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_BLOCKER_STALLED_WAKE_REASON}:${waiter.id}:%`}`,
+            isNotNull(agentWakeupRequests.runId)))
+          .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+        if (lastRun && isDeterministicSetupFailureCode(lastRun.runErrorCode)
+          && (lastRun.payload as Record<string, unknown> | null)?.waiterSetupPrerequisites === await prerequisitesKey()) {
+          result.alreadyWoken += 1;
+          continue;
+        }
         const latest = attempts[0];
         if (latest) {
-          // Re-running it would fail the same way: wait for the binding to change.
-          if (isDeterministicSetupFailureCode(latest.runErrorCode)
-            && (latest.payload as Record<string, unknown> | null)?.waiterWorkspaceBinding === bindingKey) {
-            result.alreadyWoken += 1;
-            continue;
-          }
           const retryDueAt = latest.requestedAt.getTime() + refusedStallWakeRetryDelayMs(attempts.length);
           if (retryDueAt > Date.now()) {
             result.alreadyWoken += 1;
@@ -325,7 +381,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         try {
           const wake = await enqueueWakeup(waiter.assigneeAgentId!, {
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
-            payload: { issueId: waiter.id, ...context, waiterWorkspaceBinding: bindingKey }, idempotencyKey,
+            payload: { issueId: waiter.id, ...context, waiterSetupPrerequisites: await prerequisitesKey() }, idempotencyKey,
             requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               source: "issue.blocker_stalled", blockerStall: context },

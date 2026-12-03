@@ -274,6 +274,70 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(calls).toHaveLength(2);
   });
 
+  // Review of 6968aa54: suppression keyed on one stall let a second stalled
+  // child, or a replacement recovery action, re-run the same failing setup.
+  it("settles every stall for a waiter after a deterministic failure, until a prerequisite changes", async () => {
+    const f = await fixture();
+    await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" }).where(eq(issues.id, f.parent.id));
+    const [second] = await db.insert(issues).values({ companyId: f.companyId, title: "Second child", status: "blocked",
+      parentId: f.parent.id, assigneeAgentId: f.childAgent }).returning();
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: second.id, kind: "run_recovery",
+      status: "escalated", ownerType: "board", cause: "execution_recovery_budget_exhausted", fingerprint: "second", nextAction: "Retry" });
+    const { calls, enqueueWakeup } = wakeRecorder();
+    // Two stalled children: one wake, the other waits for it to settle.
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    await failWake(f.companyId, f.parentAgent, "workspace_validation_failed", 1);
+
+    // The other child's stall has no attempt of its own, but fails the same way: no wake.
+    const settled = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    expect(settled).toMatchObject({ woken: 0, alreadyWoken: 2, retryAt: null });
+
+    // A replacement recovery action is a new stall, but the waiter's setup has not changed: no wake.
+    const firstStalled = calls[0]!.input.contextSnapshot.blockerStall.stalledIssueId as string;
+    await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.sourceIssueId, firstStalled));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: firstStalled, kind: "run_recovery",
+      status: "escalated", ownerType: "board", cause: "execution_recovery_budget_exhausted", fingerprint: "replacement", nextAction: "Retry" });
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+
+    // The binding is cleared: one fresh attempt, the other stall waits for it.
+    await db.update(issues).set({ executionWorkspacePreference: null }).where(eq(issues.id, f.parent.id));
+    const retried = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+    expect(retried).toMatchObject({ woken: 1, deferred: 1 });
+  });
+
+  it("retries a deterministic failure after the agent's configuration is repaired or the waiter is reassigned", async () => {
+    const f = await fixture();
+    const { calls, enqueueWakeup } = wakeRecorder();
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    await failWake(f.companyId, f.parentAgent, "model_not_found", 60);
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+
+    // The model is corrected; the workspace binding is unchanged.
+    await db.update(agents).set({ adapterConfig: { model: "a-model-that-exists" } }).where(eq(agents.id, f.parentAgent));
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+    await failWake(f.companyId, f.parentAgent, "project_access_denied", 60);
+    // Agent status changes on every run and is not a prerequisite.
+    await db.update(agents).set({ status: "running", updatedAt: new Date() }).where(eq(agents.id, f.parentAgent));
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+
+    // The waiter is reassigned to a working agent; the workspace binding is unchanged.
+    const working = randomUUID();
+    await db.insert(agents).values({ id: working, companyId: f.companyId, name: "Working", role: "engineer", status: "idle" });
+    companyIdOf.set(working, f.companyId);
+    await db.update(issues).set({ assigneeAgentId: working }).where(eq(issues.id, f.parent.id));
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.agentId).toBe(working);
+  });
+
   it("backs off on repeated failed stall wakes, doubling the wait", async () => {
     expect([1, 2, 3, 4, 10].map(refusedStallWakeRetryDelayMs))
       .toEqual([10, 20, 40, 80, 360].map(minutes => minutes * 60_000));
