@@ -123,6 +123,7 @@ import {
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import { restoreInstructionsBundleBinding } from "./import-instructions-binding.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -843,31 +844,6 @@ const ADAPTER_DEFAULT_RULES_BY_TYPE: Record<string, Array<{ path: string[]; valu
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const INSTRUCTIONS_BUNDLE_CONFIG_KEYS = [
-  "instructionsBundleMode",
-  "instructionsRootPath",
-  "instructionsEntryFile",
-  "instructionsFilePath",
-  "agentsMdPath",
-] as const;
-
-/** An imported adapterConfig, keeping the existing agent's instruction bundle
- * keys that the import does not set itself. A replace import rewrites the
- * whole adapterConfig, and the bundle keys are only written back when the
- * bundle materializes. */
-function withExistingInstructionsBundleConfig(
-  next: Record<string, unknown>,
-  existing: unknown,
-): Record<string, unknown> {
-  if (!isPlainRecord(existing)) return next;
-  if (INSTRUCTIONS_BUNDLE_CONFIG_KEYS.some((key) => next[key] !== undefined)) return next;
-  const merged = { ...next };
-  for (const key of INSTRUCTIONS_BUNDLE_CONFIG_KEYS) {
-    if (existing[key] !== undefined) merged[key] = existing[key];
-  }
-  return merged;
 }
 
 function asString(value: unknown): string | null {
@@ -6002,16 +5978,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
           if (planAgent.action === "update" && planAgent.existingAgentId) {
             if (pauseAutomations) await agentsLifecycle.pauseAgent(planAgent.existingAgentId, "import");
-            // Keep the agent's instruction bundle binding until the bundle
-            // below is materialized. If that is refused (a changed entry
-            // must go through the canonical revision API), the agent keeps
-            // its existing instructions instead of running with none.
             let updated = await agents.update(planAgent.existingAgentId, {
               ...patch,
-              adapterConfig: withExistingInstructionsBundleConfig(
-                patch.adapterConfig,
-                existingImportAgent?.adapterConfig,
-              ),
             });
             if (updated) updated = await applyImportedCeoHiringDenial(targetCompany.id, updated, manifestAgent.permissions) ?? updated;
             if (!updated) {
@@ -6033,6 +6001,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               updated = await agents.update(updated.id, { adapterConfig: materialized.adapterConfig }) ?? updated;
             } catch (err) {
               warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
+              updated = await restoreInstructionsBundleBinding(agents, updated, existingImportAgent?.adapterConfig);
             }
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
