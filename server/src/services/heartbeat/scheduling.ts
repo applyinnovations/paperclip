@@ -264,6 +264,21 @@ export function createHeartbeatScheduling(
     ].join("\n");
   }
 
+  function monitorDispatchSkippedComment(input: {
+    issue: IssueMonitorDispatchRow;
+    reason: string;
+    nextAttemptCount: number;
+  }) {
+    const label = formatIssueIdentifierLink(input.issue.identifier, input.issue.id);
+    return [
+      `Paperclip cleared the scheduled monitor for ${label} because it could not be dispatched: ${input.reason}`,
+      "",
+      `- Attempt count: ${input.nextAttemptCount}`,
+      "",
+      "Next action: fix the assignee or reassign this issue, then restore an explicit execution or waiting path if more work remains.",
+    ].join("\n");
+  }
+
   async function findOpenIssueMonitorRecoveryIssue(
     claimed: IssueMonitorDispatchRow,
   ) {
@@ -870,11 +885,21 @@ export function createHeartbeatScheduling(
 
       return { outcome: "triggered" as const };
     } catch (err) {
+      const agentHold = temporaryAgentHoldCause(err);
+      if (agentHold) {
+        // The agent cannot run right now, but the monitor is still valid. Keep
+        // its due time and attempt count so it fires once the hold lifts;
+        // timeoutAt/maxAttempts still bound it through the normal exhaustion path.
+        await releaseIssueMonitorWithDiagnostic(claimed, input, {
+          action: "issue.monitor_deferred", reason: "agent_not_invokable", blockerCause: agentHold,
+        });
+        return { outcome: "skipped" as const, reason: "agent_not_invokable" };
+      }
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
         if (input.clearOnClientError) {
-          await db.transaction(async tx => {
+          const cleared = await db.transaction(async tx => {
             await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });
-            await tx
+            const rows = await tx
             .update(issues)
             .set({
               ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
@@ -885,8 +910,20 @@ export function createHeartbeatScheduling(
               })),
               updatedAt: new Date(),
             })
-            .where(issueMonitorClaimCondition(claimed));
+            .where(issueMonitorClaimCondition(claimed))
+            .returning({ id: issues.id });
+            // The monitor was the task's wake path. Leave a visible record so
+            // dropping it never goes unnoticed.
+            if (rows.length) {
+              await insertIssueComment(tx, {
+                companyId: claimed.companyId,
+                issueId: claimed.id,
+                body: monitorDispatchSkippedComment({ issue: claimed, reason: err.message, nextAttemptCount }),
+              });
+            }
+            return rows;
           });
+          if (cleared.length === 0) return { outcome: "skipped" as const, reason: "monitor_replaced" };
 
           await logActivity(db, {
             companyId: claimed.companyId,
@@ -916,6 +953,17 @@ export function createHeartbeatScheduling(
       });
       throw err;
     }
+  }
+
+  // Refusals that describe the agent's current state rather than the monitor:
+  // a pause, a pending approval or a budget block lifts without the monitor changing.
+  function temporaryAgentHoldCause(err: unknown): string | null {
+    if (!(err instanceof HttpError) || err.status !== 409) return null;
+    const details = parseObject(err.details);
+    const reason = readNonEmptyString(details.reason);
+    if (reason === "paused" || reason === "pending_approval") return `agent_${reason}`;
+    if (readNonEmptyString(details.scopeType)) return "budget_blocked";
+    return null;
   }
 
   function noActiveNativeMonitorRun() {
