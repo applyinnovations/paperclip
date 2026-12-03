@@ -376,7 +376,24 @@ export type ExecutionWorkspaceServiceOptions = {
   // before it re-checks the guard under the lifecycle lock.
   afterWorkspaceCompactionMove?: (workspace: ExecutionWorkspaceRow) => Promise<void>;
   inspectGitCloseReadiness?: typeof inspectGitCloseReadiness;
+  /**
+   * The current retention settings, when they can change while the server runs
+   * (PAPERCLIP_RELOADABLE_ENV_DIR). Each terminal-workspace sweep takes them at
+   * its start, so one sweep never mixes old and new values; a change also
+   * resets the sweep's in-memory schedule, as a restart would.
+   */
+  currentRetentionSettings?: () => ExecutionWorkspaceRetentionSettings;
 };
+
+export type ExecutionWorkspaceRetentionSettings = Pick<ExecutionWorkspaceServiceOptions,
+  "gitCacheExpirationEnabled" | "gitBaseExpirationEnabled" | "gitCacheExpirationDryRun"
+  | "isolatedSourceRehomeEnabled" | "isolatedSourceRehomeDryRun" | "gitRestorePoints" | "taskDirectoryRetention"
+  | "workspaceReaperCooldownDays">;
+
+/** Compares retention settings by value; the storage service is the same object for the process's life. */
+function retentionSettingsKey(settings: ExecutionWorkspaceRetentionSettings): string {
+  return JSON.stringify(settings, (key, value) => key === "storage" ? undefined : value);
+}
 
 function parseGitHubRepository(repoUrl: string | null) {
   if (!repoUrl) return null;
@@ -1507,7 +1524,11 @@ async function hasPendingTaskWorkspaceRecovery(tx: DbTransaction, input: {
 const WORKSPACE_COMPACTION_TRASH_STALE_MS = 60 * 60 * 1000;
 const WORKSPACE_COMPACTION_TRASH_PURGE_INTERVAL_MS = 30 * 60 * 1000;
 
-export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServiceOptions = {}) {
+export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspaceServiceOptions = {}) {
+  // A copy, so the retention settings can be replaced between sweeps.
+  const initialRetentionSettings = serviceOpts.currentRetentionSettings?.();
+  const opts: ExecutionWorkspaceServiceOptions = { ...serviceOpts, ...initialRetentionSettings };
+  let currentRetentionKey = initialRetentionSettings ? retentionSettingsKey(initialRetentionSettings) : null;
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
     ? opts.destroyRemoteWorkspaceLease(input)
     : import("./environment-runtime.js").then(({ environmentRuntimeService }) => environmentRuntimeService(db).destroyRemoteWorkspaceLease(input));
@@ -1874,10 +1895,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // archives the workspace. A value of 0 disables the cooldown, so the reaper
   // archives a terminal workspace on the same sweep. A negative value also
   // disables the cooldown.
-  const workspaceReaperCooldownMs = Math.max(
+  const reaperCooldownMs = () => Math.max(
     0,
     (opts.workspaceReaperCooldownDays ?? 1) * 24 * 60 * 60 * 1000,
   );
+  let workspaceReaperCooldownMs = reaperCooldownMs();
   const workspaceCompactionDelayMs = typeof opts.workspaceCompactionDelayMs === "number"
     ? Math.max(0, opts.workspaceCompactionDelayMs)
     : null;
@@ -2011,6 +2033,37 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // removes the upper bound and makes the scan chase newer churn again. This
   // flag lets only one sweep run at a time, so one sweep owns the shared state.
   let terminalSweepInProgress = false;
+
+  // Called at the start of a sweep, while no other sweep runs. On a change,
+  // forget every deadline and memo derived from the old settings, as a
+  // restart would; the compaction memos do not depend on them and stay.
+  function refreshRetentionSettings() {
+    const next = serviceOpts.currentRetentionSettings?.();
+    if (!next) return;
+    const key = retentionSettingsKey(next);
+    if (key === currentRetentionKey) return;
+    currentRetentionKey = key;
+    Object.assign(opts, next);
+    workspaceReaperCooldownMs = reaperCooldownMs();
+    terminalSweepCursor = null;
+    terminalSweepBoundary = null;
+    terminalSweepRescanRequested = false;
+    terminalInspections.clear();
+    terminalWorkspaceDeadlines.clear();
+    isolatedRehomeDeadlines.clear();
+    isolatedRehomeNotBefore.clear();
+    isolatedOrphanSweepDueAt = 0;
+    isolatedOrphanCursor = null;
+    isolatedOrphanKept = false;
+    taskDirectoryDeadlines.clear();
+    taskDirectoryWalkDueAt = 0;
+    taskDirectoryWalkCursor = null;
+    taskDirectoryWalkRetryAt = null;
+    taskDirectoryFolderDue.clear();
+    taskDirectoryHints.clear();
+    taskDirectoryRowSkips.clear();
+    logger.info({ event: "execution_workspace.retention_settings_changed" }, "Workspace retention settings changed; the reaper starts a new rotation");
+  }
 
   async function listWorkspaceIssueTree(workspace: Pick<ExecutionWorkspaceRow, "companyId" | "sourceIssueId">) {
     const sourceIssueId = workspace.sourceIssueId;
@@ -3523,6 +3576,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           compactionFailed: 0,
         };
       }
+      refreshRetentionSettings();
       const previousCursor = terminalSweepCursor;
       const previousBoundary = terminalSweepBoundary;
       terminalSweepInProgress = true;

@@ -1370,6 +1370,33 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       expect(await statusOf(seeded.executionWorkspaceId)).toBe("archived");
     }, 20_000);
 
+    it("takes a changed cooldown on the next sweep when the settings are live", async () => {
+      const seeded = await seedTerminalWorkspace({ mergedPr: true });
+      await db
+        .update(executionWorkspaces)
+        .set({ updatedAt: new Date(nowMs - DAY_MS) })
+        .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+      await db
+        .update(issues)
+        .set({ completedAt: new Date(nowMs - DAY_MS) })
+        .where(eq(issues.id, seeded.sourceIssueId));
+      let cooldownDays = 7;
+      const service = executionWorkspaceService(db, {
+        resolvePullRequestDetails: async (companyId, reference) =>
+          pullRequestDetailsByKey.get(`${companyId}:${reference.number}`)
+          ?? { state: "unknown" as const, headRef: null, headSha: null },
+        now: () => new Date(nowMs),
+        terminalWorkspaceInspectionBackoffMs: 300_000,
+        currentRetentionSettings: () => ({ workspaceReaperCooldownDays: cooldownDays }),
+      });
+
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedCooldown: 1 });
+      // The changed value applies on the next sweep, without a new service.
+      cooldownDays = 0;
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 1, skippedCooldown: 0 });
+      expect(await statusOf(seeded.executionWorkspaceId)).toBe("archived");
+    }, 40_000);
+
     it("falls back to updatedAt when completedAt is null and gates the archive", async () => {
       const seeded = await seedTerminalWorkspace({ mergedPr: true });
       // The done issue has no completedAt. The anchor falls back to updatedAt.

@@ -26,6 +26,30 @@ import { parseAdapterRegistryEnv } from "./adapter-registry-bootstrap.js";
 
 export type ExecutionPolicyBootstrapEnv = Record<string, string | undefined>;
 
+/**
+ * Keys that may change while the server runs (PAPERCLIP_RELOADABLE_ENV_DIR):
+ * a change re-runs the bootstrap, so leases made after it use the new values
+ * and running sandboxes keep theirs, as after a restart.
+ * `PAPERCLIP_EXECUTION_MODE` is not one of them: switching the mode is a
+ * once-per-instance decision checked against the managed-config document at
+ * startup. `PAPERCLIP_ADAPTERS` also stays restart-only (the adapter picker
+ * is reconciled from it at startup).
+ */
+export const EXECUTION_POLICY_RELOADABLE_ENV_KEYS = [
+  "PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS",
+  "PAPERCLIP_K8S_IN_CLUSTER",
+  "PAPERCLIP_K8S_BACKEND",
+  "PAPERCLIP_K8S_EGRESS_MODE",
+  "PAPERCLIP_K8S_RUNTIME_CLASS_NAME",
+  "PAPERCLIP_K8S_NAMESPACE_PREFIX",
+  "PAPERCLIP_K8S_IMAGE_REGISTRY",
+  "PAPERCLIP_K8S_DEFAULT_RESOURCES",
+  "PAPERCLIP_K8S_RPC_TIMEOUT_MS",
+  "PAPERCLIP_K8S_ADAPTER_TYPE",
+  "PAPERCLIP_K8S_EGRESS_ALLOW_FQDNS",
+  "PAPERCLIP_K8S_EGRESS_ALLOW_CIDRS",
+] as const;
+
 export interface ExecutionPolicyBootstrap {
   executionMode: Extract<InstanceExecutionMode, "kubernetes">;
   /** Sandbox providers also allowed (`PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS`). */

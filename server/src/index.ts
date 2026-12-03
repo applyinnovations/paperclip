@@ -132,6 +132,14 @@ import { createApp } from "./app.js";
 import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
+import { readWorkspaceRetentionConfig } from "./workspace-retention-config.js";
+import { createReloadableEnvFromEnv } from "./services/reloadable-env.js";
+import {
+  executionPolicyReloadConsumer,
+  recordReloadableEnvActivity,
+  RELOADABLE_ENV_KEYS,
+  workspaceRetentionReloadConsumer,
+} from "./services/reloadable-env-settings.js";
 import { logger } from "./middleware/logger.js";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
@@ -358,6 +366,12 @@ async function startServerWithDatabaseTeardown(
   // Error monitoring must be ready before the first request can fail — see
   // sentry.ts.
   await sentryReady;
+  // PAPERCLIP_RELOADABLE_ENV_DIR (off when unset): allowlisted settings from a
+  // directory, written into process.env before anything reads them. A rejected
+  // directory refuses startup; later changes apply once the consumers below
+  // are registered (see reloadableEnv.watch()).
+  const reloadableEnv = createReloadableEnvFromEnv(process.env, { allowedKeys: RELOADABLE_ENV_KEYS });
+  reloadableEnv?.loadAtStartup();
   const startupConfig = isCloudManagedInstance() ? loadCloudBootstrapConfig() : loadConfig();
   if ("deploymentMode" in startupConfig) {
     assertEphemeralServerConfig(startupConfig);
@@ -1280,6 +1294,10 @@ async function startServerWithDatabaseTeardown(
     logger.error({ err }, "failed to apply forced execution policy from environment");
     throw err;
   }
+  if (reloadableEnv) {
+    reloadableEnv.register(executionPolicyReloadConsumer(db as any));
+    reloadableEnv.onApplied(recordReloadableEnvActivity(db as any, reloadableEnv.dir));
+  }
 
   // Post-boot recovery of managed environments (re-ensuring a row when its
   // plugin worker becomes ready). Shutdown stops it before the database closes,
@@ -1626,28 +1644,37 @@ async function startServerWithDatabaseTeardown(
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
       wakeup: heartbeat.wakeup,
     });
+    // The retention settings may change while the server runs
+    // (PAPERCLIP_RELOADABLE_ENV_DIR); each sweep reads them at its start.
+    const keyDurable = config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim());
+    const currentRetentionSettings = () => {
+      const retention = readWorkspaceRetentionConfig(process.env);
+      return {
+        gitCacheExpirationEnabled: retention.gitCacheExpirationEnabled,
+        gitBaseExpirationEnabled: retention.gitBaseExpirationEnabled,
+        gitCacheExpirationDryRun: retention.gitCacheExpirationDryRun,
+        isolatedSourceRehomeEnabled: retention.isolatedSourceRehomeEnabled,
+        isolatedSourceRehomeDryRun: retention.isolatedSourceRehomeDryRun,
+        gitRestorePoints: retention.gitRestorePointsEnabled ? {
+          storage: storageService,
+          terminalDelayMs: retention.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
+          idleMs: retention.gitRestorePointIdleDays > 0 ? retention.gitRestorePointIdleDays * 24 * 60 * 60 * 1000 : null,
+          keyDurable,
+        } : undefined,
+        taskDirectoryRetention: retention.taskDirectoryRetentionEnabled ? {
+          dryRun: retention.taskDirectoryRetentionDryRun,
+          terminalDelayMs: retention.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
+          orphanGraceMs: retention.taskDirectoryOrphanGraceDays * 24 * 60 * 60 * 1000,
+        } : undefined,
+        workspaceReaperCooldownDays: retention.workspaceReaperCooldownDays,
+      };
+    };
     const terminalWorkspaces = executionWorkspaceService(db as any, {
       destroyRemoteWorkspaceLease: input => cleanupInspectionRuntime.destroyRemoteWorkspaceLease(input),
       pluginWorkerManager,
-      gitCacheExpirationEnabled: config.gitCacheExpirationEnabled,
-      gitBaseExpirationEnabled: config.gitBaseExpirationEnabled,
-      gitCacheExpirationDryRun: config.gitCacheExpirationDryRun,
-      isolatedSourceRehomeEnabled: config.isolatedSourceRehomeEnabled,
-      isolatedSourceRehomeDryRun: config.isolatedSourceRehomeDryRun,
       nestedCloneMigrationEnabled: config.nestedCloneMigrationEnabled,
       nestedCloneMigrationDryRun: config.nestedCloneMigrationDryRun,
-      gitRestorePoints: config.gitRestorePointsEnabled ? {
-        storage: storageService,
-        terminalDelayMs: config.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
-        idleMs: config.gitRestorePointIdleDays > 0 ? config.gitRestorePointIdleDays * 24 * 60 * 60 * 1000 : null,
-        keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
-      } : undefined,
-      taskDirectoryRetention: config.taskDirectoryRetentionEnabled ? {
-        dryRun: config.taskDirectoryRetentionDryRun,
-        terminalDelayMs: config.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
-        orphanGraceMs: config.taskDirectoryOrphanGraceDays * 24 * 60 * 60 * 1000,
-      } : undefined,
-      workspaceReaperCooldownDays: config.workspaceReaperCooldownDays,
+      currentRetentionSettings,
       workspaceCompactionDelayMs: config.workspaceCompactionDelayHours === null
         ? null
         : config.workspaceCompactionDelayHours * 60 * 60 * 1000,
@@ -1657,7 +1684,7 @@ async function startServerWithDatabaseTeardown(
       () => !isIdleTaskDrainActive() && !heartbeatSchedulerStopped && !isWarmStandby());
     const gitRestorePointWorker = registerGitRestorePointWork(deliveryWork, gitRestorePointRetentionService(db as any, {
       storage: storageService,
-      retentionDays: config.gitRestorePointRetentionDays,
+      retentionDays: () => readWorkspaceRetentionConfig(process.env).gitRestorePointRetentionDays,
       beforeExpire: (restorePoint) => markGitRestorePointExpired(db as any, restorePoint),
     }), (result) => {
       if (result.abandoned > 0 || result.expired > 0 || result.orphaned > 0 || result.deleted > 0 || result.failed > 0) {
@@ -1702,6 +1729,10 @@ async function startServerWithDatabaseTeardown(
     }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
     await terminalWorkspaceWorker.ready;
+    reloadableEnv?.register(workspaceRetentionReloadConsumer(() => {
+      terminalWorkspaceWorker.wake();
+      gitRestorePointWorker.wake();
+    }));
 
     // Keep the worktree volume under a hard watermark regardless of its size:
     // cleanup_failed retries, WIP persistence to GitHub and LRU worktree
@@ -1713,10 +1744,11 @@ async function startServerWithDatabaseTeardown(
         const intervalSeconds = Number(process.env.PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS ?? "");
         const watermarkService = worktreeDiskWatermarkService(db as any, {
           config: watermarkConfig,
-          restorePoints: config.gitRestorePointsEnabled ? {
-            storage: storageService,
-            keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
-          } : undefined,
+          get restorePoints() {
+            return readWorkspaceRetentionConfig(process.env).gitRestorePointsEnabled
+              ? { storage: storageService, keyDurable }
+              : undefined;
+          },
           retryCleanupFailed: (limit, signal) => terminalWorkspaces.retryCleanupFailedWorkspaces(limit, signal),
           enforceLogBudgets: async () => {
             const [runLogs, operationLogs] = await Promise.all([enforceRunLogByteBudget(), enforceWorkspaceOperationLogByteBudget()]);
@@ -2119,6 +2151,12 @@ async function startServerWithDatabaseTeardown(
       throw new Error(`Volume-free server packages are not eligible: ${qualification.blockers.map(blocker => blocker.code).join(", ")}`);
     }
   }
+  // Every reloadable-env consumer is registered: apply what changed in the
+  // directory since startup, then each later change.
+  if (reloadableEnv) {
+    reloadableEnv.watch();
+    void reloadableEnv.reload();
+  }
   markIdleStartupComplete({ scheduledBackups: config.databaseBackupEnabled });
   setStartupRecoveryPhase("ready");
   deploymentHints?.markReady();
@@ -2189,6 +2227,7 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("systemd_notify", () =>
       systemdNotify(["--stopping", `--status=Stopping after ${signal}`]));
     heartbeatSchedulerStopped = true;
+    reloadableEnv?.close();
     skillVersionRetentionWorker?.unsubscribe();
     await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
