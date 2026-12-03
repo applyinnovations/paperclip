@@ -1,6 +1,6 @@
 # End a lifecycle step that stays pending, name what it waits for, and let a resume supersede a pending pause (APP-2451)
 
-- Branch: `APP-2451-agent-pause-never-completes-for-agents-with-a-run-in-flight-retries-silently-for-hours-and-blocks-resume`
+- Branch: `APP-2451-agent-pause-never-completes-for-agents-with-a-run-in-flight-retries-silently-for-hours-and-blocks-resume` ([#243](https://github.com/applyinnovations/paperclip/pull/243))
 - Upstream status: Not yet offered; generic, upstream candidate
 
 A pause whose Stop could not be confirmed (an agent with a run in flight)
