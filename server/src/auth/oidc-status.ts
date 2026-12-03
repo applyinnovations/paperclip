@@ -2,7 +2,7 @@
  * Whether the configured OIDC sign-in provider is usable, for `/metrics`.
  *
  * The server starts without the provider when discovery fails and keeps
- * retrying (`oidcPlugin`), so a provider that stays down shows up here as
+ * retrying (`oidcSignIn`, `registerOidcDiscoveryWork`), so a provider that stays down shows up here as
  * `paperclip_auth_oidc_ready 0` rather than as a crash loop.
  */
 import { Gauge, type Registry } from "@prometheus-io/client";

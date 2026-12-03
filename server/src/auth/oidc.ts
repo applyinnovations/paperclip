@@ -10,9 +10,10 @@ const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token"
 
 const SIGNING_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 
-export async function discoverOidc(config: OidcConfig) {
+export async function discoverOidc(config: OidcConfig, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(5000);
   const response = await fetch(`${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`, {
-    signal: AbortSignal.timeout(5000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     redirect: "error",
   });
   if (!response.ok) throw new Error("OIDC discovery is unavailable.");
@@ -57,6 +58,23 @@ const DEFAULT_RETRY: Required<OidcRetryOptions> = { initialDelayMs: 1_000, maxDe
 
 export const OIDC_UNAVAILABLE_MESSAGE = "The sign-in provider is unavailable. Try again in a moment.";
 
+/**
+ * The retry obligation left by a failed discovery. It owns no timer: the
+ * server's shared work coordinator runs it at `nextRetryAt()`
+ * (`registerOidcDiscoveryWork`), and stopping that worker disposes it.
+ */
+export type OidcDiscoveryRetry = {
+  readonly maxDelayMs: number;
+  /** When the next discovery attempt is due; `null` once nothing waits on discovery. */
+  nextRetryAt(): number | null;
+  /** Retries discovery when due and registers the provider on success. Never rejects. */
+  retryIfDue(signal: AbortSignal): Promise<void>;
+  /** Notified when an auth context starts waiting on discovery. */
+  onScheduled(listener: () => void): () => void;
+  /** Stops all further discovery and releases the auth contexts waiting on it. */
+  dispose(): void;
+};
+
 type AuthInitContext = Parameters<NonNullable<BetterAuthPlugin["init"]>>[0];
 
 function hasProvider(ctx: Pick<AuthInitContext, "socialProviders">, providerId: string): boolean {
@@ -65,22 +83,27 @@ function hasProvider(ctx: Pick<AuthInitContext, "socialProviders">, providerId: 
 
 /**
  * A discovery failure never stops startup: the provider is unavailable (browser
- * sign-in answers 503) while discovery retries in the background with a
- * doubling, capped back-off, and the provider is registered on the live auth
- * context once discovery succeeds. Agent and API-key traffic never depends on it.
+ * sign-in answers 503) and `discoveryRetry` holds a doubling, capped retry
+ * deadline until discovery succeeds and the provider is registered on the live
+ * auth context. Agent and API-key traffic never depends on it.
  * `required` is set when password sign-in is disabled; it refuses linking,
  * which needs a password.
  */
-export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean; retry?: OidcRetryOptions } = {}): BetterAuthPlugin {
+export function oidcSignIn(
+  config: OidcConfig | null,
+  opts: { required?: boolean; retry?: OidcRetryOptions } = {},
+): { plugin: BetterAuthPlugin; discoveryRetry: OidcDiscoveryRetry | null } {
   const retry = { ...DEFAULT_RETRY, ...opts.retry };
   setOidcProviderReady(config ? { providerId: config.providerId, ready: false } : null);
   let discovery: OidcDiscovery | null = null;
   let inflight: Promise<OidcDiscovery> | null = null;
   // Better Auth contexts (an instance may have two) still waiting for the provider.
   const pending = new Set<AuthInitContext>();
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  const listeners = new Set<() => void>();
+  let nextAt: number | null = null;
   let delayMs = retry.initialDelayMs;
   let failures = 0;
+  let disposed = false;
 
   const discover = () => inflight ??= discoverOidc(config!)
     .then((result) => { discovery = result; return result; })
@@ -134,42 +157,61 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
 
   function markReady() {
     if (pending.size) return;
+    nextAt = null;
     setOidcProviderReady({ providerId: config!.providerId, ready: true });
     delayMs = retry.initialDelayMs;
     if (failures) logger.info({ issuer: config!.issuer, failedAttempts: failures }, "OIDC provider discovered; browser sign-in is available again");
     failures = 0;
   }
 
-  function scheduleRetry() {
-    if (timer || !pending.size) return;
+  /** Records a failure and the next deadline; returns the wait before it. */
+  function recordFailure(): number {
+    failures++;
     const waitMs = delayMs;
     delayMs = Math.min(delayMs * 2, retry.maxDelayMs);
-    timer = setTimeout(() => {
-      timer = null;
-      void (async () => {
-        try {
-          const found = await discover();
-          for (const ctx of [...pending]) {
-            if (!hasProvider(ctx, config!.providerId)) {
-              // Late registration: request handlers read `socialProviders` from this live context.
-              const { provider } = await buildProvider(ctx, found);
-              ctx.socialProviders.unshift(provider);
-            }
-            pending.delete(ctx);
-          }
-          markReady();
-        } catch (err) {
-          failures++;
-          logger.warn({ err, issuer: config!.issuer, failedAttempts: failures, nextRetryMs: delayMs },
-            "OIDC provider discovery still failing; browser sign-in stays unavailable");
-        }
-        scheduleRetry();
-      })();
-    }, waitMs);
-    timer.unref?.();
+    nextAt = Date.now() + waitMs;
+    return waitMs;
   }
 
-  return {
+  const discoveryRetry: OidcDiscoveryRetry = {
+    maxDelayMs: retry.maxDelayMs,
+    nextRetryAt: () => disposed || !pending.size ? null : nextAt,
+    async retryIfDue(signal) {
+      if (disposed || signal.aborted || !pending.size || nextAt === null || Date.now() < nextAt) return;
+      nextAt = null;
+      try {
+        const found = await discoverOidc(config!, signal);
+        discovery = found;
+        for (const ctx of [...pending]) {
+          if (disposed || signal.aborted) return;
+          if (!hasProvider(ctx, config!.providerId)) {
+            // Late registration: request handlers read `socialProviders` from this live context.
+            const { provider } = await buildProvider(ctx, found);
+            ctx.socialProviders.unshift(provider);
+          }
+          pending.delete(ctx);
+        }
+        markReady();
+      } catch (err) {
+        if (disposed || signal.aborted) return;
+        const nextRetryMs = recordFailure();
+        logger.warn({ err, issuer: config!.issuer, failedAttempts: failures, nextRetryMs },
+          "OIDC provider discovery still failing; browser sign-in stays unavailable");
+      }
+    },
+    onScheduled(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    dispose() {
+      disposed = true;
+      pending.clear();
+      listeners.clear();
+      nextAt = null;
+    },
+  };
+
+  const plugin: BetterAuthPlugin = {
     id: "paperclip-oidc",
     // Match Better Auth's credential-attempt policy before the linking hook verifies a password.
     rateLimit: config ? [{ pathMatcher: (path: string) => path === "/link-social", window: 10, max: 3 }] : [],
@@ -188,12 +230,15 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
         markReady();
         return result;
       } catch (err) {
-        failures++;
-        pending.add(ctx);
         setOidcProviderReady({ providerId: config.providerId, ready: false });
-        logger.warn({ err, issuer: config.issuer, failedAttempts: failures, nextRetryMs: delayMs },
+        if (disposed) return {};
+        pending.add(ctx);
+        // Another context's failure may already have set the deadline.
+        const nextRetryMs = nextAt === null ? recordFailure() : Math.max(0, nextAt - Date.now());
+        // The retry worker reads its own deadline after each attempt; only a new obligation wakes it.
+        for (const listener of [...listeners]) listener();
+        logger.warn({ err, issuer: config.issuer, failedAttempts: failures, nextRetryMs },
           "OIDC provider initialization failed; starting without it and retrying discovery in the background. Browser sign-in is unavailable until it succeeds; API and agent authentication are unaffected.");
-        scheduleRetry();
         return {};
       }
     },
@@ -241,6 +286,7 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
       }],
     },
   };
+  return { plugin, discoveryRetry: config ? discoveryRetry : null };
 }
 
 export function oidcAccountOptions(config: OidcConfig | null): Pick<BetterAuthOptions, "account" | "user" | "logger"> {
