@@ -194,6 +194,12 @@ describe("extractLinkedPullRequestUrls", () => {
     "https://github.com/example/repo/commit/0123456",
     "https://gitlab.com/example/repo/pull/42",
     "https://github.com/example/repo/pull/0",
+    // Short refs in prose are not PR links (APP-2388).
+    "paperclip#236",
+    "applyinnovations/paperclip#236",
+    "deployments#778",
+    "GH-236",
+    "#236",
   ])("ignores %s", (text) => {
     expect(extractLinkedPullRequestUrls([text, null, undefined])).toEqual([]);
   });
