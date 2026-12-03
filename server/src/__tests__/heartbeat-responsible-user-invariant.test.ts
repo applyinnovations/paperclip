@@ -53,8 +53,16 @@ vi.mock("../adapters/index.ts", async () => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+// Wall-clock deadlines, not attempt counts. On a loaded CI node this file runs
+// about 5x slower than alone (149s vs 31s in test-affected-sdqdj): 80 x 50ms
+// (4s) returned runs that were still "running", and a 5s wait for the adapter
+// to start expired before the claimed run was dispatched.
+const RUN_SETTLE_TIMEOUT_MS = 20_000;
+const ADAPTER_START_TIMEOUT_MS = 20_000;
+
 async function waitForRun(db: ReturnType<typeof createDb>, runId: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
     if (run && run.status !== "queued" && run.status !== "running") return run;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -83,7 +91,7 @@ async function deleteHeartbeatRunsAfterEvents(db: ReturnType<typeof createDb>) {
   }
 }
 
-describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
+describeEmbeddedPostgres("heartbeat responsible-user invariant", { timeout: 90_000 }, () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -300,7 +308,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const first = await heartbeat.wakeup(agentId, { payload: { issueId },
       requestedByActorType: "user", requestedByActorId: ownerUserId });
     try {
-      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: 5_000 });
+      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: ADAPTER_START_TIMEOUT_MS });
       await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: ownerUserId, body: "Pending work" });
       await db.insert(agentWakeupRequests).values({ id: queueId, companyId, agentId,
         source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
@@ -340,7 +348,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       requestedByActorType: "user", requestedByActorId: ownerUserId });
     let second: Awaited<ReturnType<typeof heartbeat.wakeup>>;
     try {
-      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: 5_000 });
+      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: ADAPTER_START_TIMEOUT_MS });
       second = await heartbeat.wakeup(agentId, { manualUserWake: true, source: "on_demand", triggerDetail: "manual",
         requestedByActorType: "user", requestedByActorId: operatorId });
       expect(second?.id).not.toBe(first!.id);

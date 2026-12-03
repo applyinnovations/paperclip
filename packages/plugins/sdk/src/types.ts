@@ -1663,6 +1663,15 @@ export interface PluginIssueExecutionDecisionRecordedPayload {
    */
   reviewedSha: string | null;
   /**
+   * Every commit the decision names as reviewed, in order and without
+   * duplicates; `reviewedSha` is the last one. A body can carry one
+   * `Reviewed-SHA:` line per pull request (for example one in each of two
+   * repositories), and all of them are listed (see `parseReviewedShas` in
+   * `@paperclipai/shared`). An attestation names one commit. Empty exactly
+   * when `reviewedSha` is `null`.
+   */
+  reviewedShas: string[];
+  /**
    * Where `reviewedSha` came from: `"body"` (a line in the decision body),
    * `"attestation"` (attested later by the decision's own actor through
    * `POST /api/issues/:issueId/execution-decisions/:decisionId/reviewed-sha`),

@@ -19,6 +19,7 @@ import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -1024,6 +1025,46 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     deps.canStartNewExternalBotWork.mockResolvedValue(true);
     expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
+  });
+
+  it.each(["wakeup_claimed", "execution_lock_stamp"] as const)("dispatches a run whose claim committed when the %s step then fails", async (step) => {
+    const { run, agent, issue } = await fixture("queued");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
+    // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
+    const serializationFailure = Object.assign(new Error("Failed query: update"), {
+      cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
+    });
+    const deps = callbacks(db);
+    const runIsRunning = async () =>
+      (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.status === "running";
+    if (step === "wakeup_claimed") {
+      deps.getAgent.mockResolvedValue(agent);
+      deps.setWakeupStatus.mockImplementation(async (_id, status) => {
+        if (status === "claimed") throw serializationFailure;
+      });
+    } else {
+      // The claim reads the agent before it commits; only the lookup for the
+      // post-commit execution-lock stamp sees the run already running.
+      deps.getAgent.mockImplementation(async () => {
+        if (await runIsRunning()) throw serializationFailure;
+        return agent;
+      });
+    }
+    const logged = vi.spyOn(logger, "error");
+    try {
+      expect(await createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id))
+        .toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
+      expect(logged).toHaveBeenCalledWith(
+        expect.objectContaining({ step, runId: run.id, agentId: agent.id, causeCode: "40001" }),
+        expect.any(String),
+      );
+    } finally {
+      logged.mockRestore();
+    }
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
+    expect(await runIsRunning()).toBe(true);
+    // The issue lock bound in the claim transaction still names the run that executes.
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].executionRunId).toBe(run.id);
   });
 
   it("rechecks the connection hold when Stop races the queue scan", async () => {
