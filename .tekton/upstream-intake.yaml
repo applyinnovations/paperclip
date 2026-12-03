@@ -7,7 +7,9 @@
 # lookup makes the GitHub API reads the plan needs with the run's PaC App
 # token (.xlab/intake_lookup.py): anonymous reads share GitHub's 60 an hour
 # per address with every other CI pod and failed with 403s (APP-1635).
-# plan runs .xlab/upstream-intake.sh in sandboxed Nix with no credentials and
+# plan runs .xlab/upstream-intake.sh in sandboxed Nix (nix-v1 clone mode, so
+# the checkout lives on pod-local executable emptyDir rather than a noexec
+# scratch-local PVC; only nix-v1's central clone step sees basic-auth) and
 # writes a plan; publish holds the GitHub token and the deploy key and takes
 # every commit it pushes from upstream master itself. Its scripts, and
 # lookup's (.xlab/intake-push.sh, .xlab/intake_pr.py, .xlab/intake_lookup.py,
@@ -70,32 +72,11 @@ spec:
         type: string
         default: ""
     workspaces:
-      - name: source
       - name: git-auth
       - name: intake-deploy-key
       - name: plan
       - name: trusted
     tasks:
-      - name: clone
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - { name: kind, value: task }
-            - { name: name, value: git-clone-v1 }
-            - { name: namespace, value: tekton-pipelines }
-        params:
-          - { name: url, value: https://github.com/applyinnovations/paperclip.git }
-          - { name: revision, value: $(params.revision) }
-          - { name: expectedCommitSha, value: $(params.revision) }
-          # The plan needs full history for merge bases and every blob for
-          # its trial merge: a blob:none clone would fetch missing blobs only
-          # from this fork, which lacks upstream's newer objects.
-          - { name: depth, value: "0" }
-          - { name: objectFilter, value: none }
-        workspaces:
-          - { name: output, workspace: source }
-          - { name: basic-auth, workspace: git-auth }
       # The publish task's scripts: the same revision, cloned into a
       # workspace only publish mounts.
       - name: clone-trusted
@@ -150,7 +131,7 @@ spec:
                 set -eu
                 exec python3 -I "$(workspaces.trusted.path)/.xlab/intake_lookup.py" "$(workspaces.plan.path)/lookup.json" "$(workspaces.git-auth.path)/git-provider-token"
       - name: plan
-        runAfter: [clone, lookup]
+        runAfter: [lookup]
         taskRef:
           resolver: cluster
           params:
@@ -158,10 +139,16 @@ spec:
             - { name: name, value: nix-v1 }
             - { name: namespace, value: tekton-buildkit }
         params:
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+          # Full history (blobs stay lazy; upstream-intake.sh registers
+          # upstream as a promisor remote too so trial_merge resolves both
+          # fork and upstream blobs).
+          - { name: DEPTH, value: "0" }
           - name: SCRIPT
             value: nix develop ./.xlab --command .xlab/upstream-intake.sh "${CI_ARTIFACTS_PATH}/intake" "${CI_ARTIFACTS_PATH}/lookup.json"
         workspaces:
-          - { name: source, workspace: source }
+          - { name: basic-auth, workspace: git-auth }
           - { name: artifacts, workspace: plan }
       - name: publish
         runAfter: [plan, clone-trusted]
@@ -232,14 +219,6 @@ spec:
                 set -eu
                 exec python3 -I "$(workspaces.trusted.path)/.xlab/intake_pr.py" "$(workspaces.plan.path)/intake" /work/pushed-branch "$(workspaces.git-auth.path)/git-provider-token"
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 5Gi
     - name: git-auth
       secret:
         secretName: "{{ git_auth_secret }}"
