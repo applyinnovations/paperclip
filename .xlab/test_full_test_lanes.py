@@ -73,6 +73,13 @@ class UpstreamShardsTest(unittest.TestCase):
             Shard("serialized", 1, 1),
         ])
 
+    def test_reads_the_self_hosted_default_after_a_hosted_one(self):
+        hosted = '{"include":[{"group":"general-chat","shard_index":0,"shard_count":1,"task":"ci:chat"}]}'
+        self_hosted = ('{"include":[{"group":"general-chat","shard_index":0,"shard_count":2,"task":"ci:chat"},'
+                       '{"group":"general-chat","shard_index":1,"shard_count":2,"task":"ci:chat"}]}')
+        text = self.workflow(hosted + "' || '" + self_hosted, '{"include":[]}')
+        self.assertEqual(lanes_module.upstream_shards(text), [Shard("general-chat", 1, 2), Shard("general-chat", 2, 2)])
+
     def test_missing_matrix_fails(self):
         with self.assertRaisesRegex(ValueError, "verify_serialized_server"):
             lanes_module.upstream_shards(self.workflow('{"include":[]}', "")
@@ -137,7 +144,7 @@ class PlanCliTest(unittest.TestCase):
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "static")
         label, argv = lines[1].split("\t")
-        self.assertEqual(label, "general-server-without-chat 1/12")
+        self.assertEqual(label, "general-server-without-chat 1/20")
         self.assertEqual(argv.split()[:3], ["pnpm", "test:run:general", "--"])
 
     def test_unknown_lane_fails(self):
