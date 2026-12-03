@@ -18,6 +18,7 @@ import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
+import { findEnvironmentLeaseAcquireFailure } from "../environment-run-orchestrator.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
@@ -1448,6 +1449,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nonRetryablePreflightCode ??
       "setup_failed";
+    // The environment refused the lease (for example a sandbox that never
+    // became Ready) before any adapter or provider work started. That is a
+    // platform failure, not evidence the agent is unhealthy: keep the agent
+    // invokable so recovery can re-wake its work once leases succeed again.
+    // A configuration gap still needs an operator and keeps its error status.
+    const environmentLeaseAcquireFailed = !providerDispatchStarted
+      && setupFailureErrorCode !== CONFIGURATION_INCOMPLETE_FAILURE_CODE
+      && findEnvironmentLeaseAcquireFailure(outerErr) !== null;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
@@ -1661,7 +1670,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || environmentLeaseAcquireFailed,
       }).catch(() => undefined);
     }
   }
