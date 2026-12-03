@@ -3,6 +3,7 @@
 python3 -m unittest discover -s .xlab -p 'test_*.py'
 """
 
+import json
 import os
 import pathlib
 import subprocess
@@ -17,12 +18,41 @@ import fork_guard  # noqa: E402
 
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
        "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+# commit and fetch otherwise start `git maintenance run --auto --detach`, a
+# background git that can outlive the test and race the fixture's cleanup.
+# Appended to any GIT_CONFIG_COUNT entries the caller already passes.
+_NO_BACKGROUND = {"maintenance.auto": "false", "gc.auto": "0", "gc.autoDetach": "false"}
+_count = int(ENV.get("GIT_CONFIG_COUNT") or 0)
+for _i, (_key, _value) in enumerate(_NO_BACKGROUND.items(), _count):
+    ENV[f"GIT_CONFIG_KEY_{_i}"], ENV[f"GIT_CONFIG_VALUE_{_i}"] = _key, _value
+ENV["GIT_CONFIG_COUNT"] = str(_count + len(_NO_BACKGROUND))
 MIG = "packages/db/src/migrations"
 
 
 def patch_file(title, branch="`fix/a` ([#1](https://example.invalid/1))", status="Not yet offered",
                why="Because."):
     return f"# {title}\n\n- Branch: {branch}\n- Upstream status: {status}\n\n{why}\n"
+
+
+def processes_in(root):
+    """(pid, command) of live processes whose cwd or command line is under root.
+
+    Linux only (reads /proc); elsewhere returns nothing.
+    """
+    root = os.path.realpath(root)
+    found = []
+    for pid in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:  # gone, or not ours to read
+            continue
+        if cwd == root or cwd.startswith(root + os.sep) or root in cmd:
+            found.append((int(pid), cmd))
+    return found
 
 
 def git(cwd, *args):
@@ -72,6 +102,9 @@ class ForkGuardTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = pathlib.Path(tmp.name)
+        # Runs before the cleanup: a git still running in the fixture would
+        # race the delete, so name it instead of failing on "not empty".
+        self.addCleanup(lambda: self.assertEqual(processes_in(self.dir), [], "still running in the fixture"))
         # Upstream: v1.0.0 has one migration; v1.1.0 adds a second and a line
         # that happens to contain a deny-list word; master then adds a third.
         self.up = self.dir / "upstream"
@@ -195,6 +228,21 @@ class ForkGuardTest(unittest.TestCase):
         self.record("fenced", patch_file("Fenced", why="Run:\n\n```sh\n# a comment\nmake\n```\n"))
         self.commit(self.fork, "patch")
         self.assertPasses(self.check())
+
+    def test_no_background_git(self):
+        # Commits and the guard's fetch must not start detached maintenance.
+        trace = self.dir / "trace2"
+        trace.mkdir()
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        env = {**ENV, "GIT_TRACE2_EVENT": str(trace)}
+        for args in (["add", "-A"], ["commit", "--quiet", "-m", "change"]):
+            subprocess.run(["git", "-C", str(self.fork), *args], env=env, check=True, capture_output=True)
+        subprocess.run([sys.executable, "-I", str(SCRIPT), "check", "xlab", "HEAD"], cwd=self.fork,
+                       env={**env, "FORK_GUARD_UPSTREAM_URL": f"file://{self.up}"}, capture_output=True)
+        started = [json.loads(line).get("argv", []) for file in trace.iterdir()
+                   for line in file.read_text().splitlines()]
+        self.assertIn(["fetch"], [argv[1:2] for argv in started if "fetch" in argv])
+        self.assertEqual([argv for argv in started if "maintenance" in argv or "gc" in argv], [])
 
     def test_readded_patches_ledger_fails(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
