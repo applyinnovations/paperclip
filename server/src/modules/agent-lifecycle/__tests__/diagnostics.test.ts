@@ -242,4 +242,23 @@ describe("pending lifecycle steps", () => {
       expect.any(Date), { pendingSince: since, retryRequired: true });
     await worker.stop();
   });
+
+  it.each([
+    ["the host step", { hostComplete: false, completedPluginIds: [] }, ["plugin"]],
+    ["an earlier plugin", { hostComplete: true, completedPluginIds: [] }, ["first", "plugin"]],
+  ])("gives a plugin its own ceiling after %s completes from an aged wait", async (_step, progress, pluginIds) => {
+    const { store, driver, pending, report, worker } = fixture();
+    const since = new Date(Date.now() - LIFECYCLE_PENDING_CEILING_MS - 60_000).toISOString();
+    store.claim.mockResolvedValue({ ...agent, lifecycleState: "terminating", lifecycleRequiredPluginIds: pluginIds,
+      lifecycleOperation: { ...agent.lifecycleOperation!, ...progress, pendingSince: since } });
+    driver.runPlugin.mockImplementation(async (_agent, pluginId) => pluginId === "plugin" ? "pending" : "complete");
+    await worker.process(agent.id);
+    expect(report).not.toHaveBeenCalled();
+    expect(pending).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stage: "plugin", pluginId: "plugin" }));
+    const options = store.defer.mock.lastCall![4] as { pendingSince: string; retryRequired?: boolean };
+    expect(store.defer.mock.lastCall![2]).toBeNull();
+    expect(options.retryRequired).toBeUndefined();
+    expect(Date.parse(options.pendingSince)).toBeGreaterThan(Date.parse(since) + LIFECYCLE_PENDING_CEILING_MS);
+    await worker.stop();
+  });
 });
