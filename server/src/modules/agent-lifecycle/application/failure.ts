@@ -14,7 +14,17 @@ const reasons = {
   test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
+  lifecycle_step_timed_out: "The step did not finish within 30 minutes, so Paperclip stopped retrying it. Choose Retry now to try again.",
 } as const;
+
+/** A pending step exceeded its ceiling. `waitingFor` is a fixed code naming what it waited for. */
+export class LifecycleStepTimedOut extends Error {
+  readonly code = "lifecycle_step_timed_out";
+  constructor(readonly waitingFor: string) {
+    super(`Lifecycle step still waiting for ${waitingFor} after the retry ceiling`);
+    this.name = "LifecycleStepTimedOut";
+  }
+}
 
 const transientCodes = new Set(["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "40001", "40P01", "53300", "57P01"]);
 const configurationFailures = new Set([
@@ -28,10 +38,40 @@ export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error
     && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3));
 }
 
+/** Search the error, its cause chain and aggregated errors (a driver or a
+ * connection pool can wrap the classified error several levels deep). */
 export function lifecycleFailureCode(error: unknown): string | undefined {
-  const candidate = error as { code?: unknown; cause?: { code?: unknown } } | null;
-  return [candidate?.code, candidate?.cause?.code].find((code): code is string =>
-    typeof code === "string" && (Object.hasOwn(reasons, code) || transientCodes.has(code)));
+  const queue: unknown[] = [error];
+  const seen = new Set<unknown>();
+  while (queue.length && seen.size < 16) {
+    const candidate = queue.shift();
+    if (!candidate || typeof candidate !== "object" || seen.has(candidate)) continue;
+    seen.add(candidate);
+    const { code, cause, errors } = candidate as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof code === "string" && (Object.hasOwn(reasons, code) || transientCodes.has(code))) return code;
+    queue.push(cause, ...(Array.isArray(errors) ? errors : []));
+  }
+  return undefined;
+}
+
+const safeName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+// Errno names (ECONNREFUSED) and SQLSTATE codes (40P01): identifiers, never provider text.
+const safeCode = /^(E[A-Z0-9_]{2,31}|[0-9A-Z]{5})$/;
+
+/** What an unclassified failure was, for logs: error class names and
+ * identifier-shaped codes along its cause chain, never messages. */
+export function lifecycleErrorShape(error: unknown): { errorNames?: string[]; errorCodes?: string[] } {
+  const names: string[] = [];
+  const codes: string[] = [];
+  let candidate = error;
+  for (let depth = 0; depth < 5 && candidate && typeof candidate === "object"; depth++) {
+    const { name, code, cause } = candidate as { name?: unknown; code?: unknown; cause?: unknown };
+    const label = typeof name === "string" && safeName.test(name) ? name : (candidate as object).constructor?.name;
+    if (typeof label === "string" && label !== "Object" && safeName.test(label)) names.push(label);
+    if (typeof code === "string" && safeCode.test(code)) codes.push(code);
+    candidate = cause;
+  }
+  return { ...(names.length ? { errorNames: names } : {}), ...(codes.length ? { errorCodes: codes } : {}) };
 }
 
 export function lifecycleFailureMessage(context: LifecycleFailure, error: unknown): string {
@@ -49,5 +89,6 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
   const reason = code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   return `${step} failed. ${reason}${lifecycleVerificationNeedsRetry(context, error)
-    ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}`;
+    ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}${
+    code === "lifecycle_step_timed_out" && context.phase === "pausing" ? " Resuming the agent cancels the pause." : ""}`;
 }
