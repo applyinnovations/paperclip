@@ -13,6 +13,14 @@ import type {
 
 type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
+type GitHubObjectResolver = Omit<ExternalObjectResolver, "resolve"> & {
+  resolve(input: {
+    companyId: string;
+    object: { externalId: string; sanitizedCanonicalUrl: string | null };
+    signal?: AbortSignal;
+  }): Promise<ExternalObjectResolveResult>;
+};
+
 export interface GitHubExternalObjectProviderOptions {
   fetch?: FetchLike;
   requestTimeoutMs?: number;
@@ -495,6 +503,8 @@ function pullRequestSnapshot(
       state,
       merged,
       draft,
+      title,
+      mergeable: asBoolean(body.mergeable),
       ...(authorLogin ? { authorLogin } : {}),
       ...(headRef ? { headRef } : {}),
       ...(headSha ? { headSha } : {}),
@@ -560,7 +570,7 @@ async function safeJson(response: Response) {
 export function createGitHubExternalObjectProvider(
   db: Db,
   opts: GitHubExternalObjectProviderOptions = {},
-): { detector: ExternalObjectDetector; resolvers: ExternalObjectResolver[] } {
+): { detector: ExternalObjectDetector; resolvers: GitHubObjectResolver[] } {
   const fetchImpl = opts.fetch ?? ghFetch;
   const secretNames = opts.secretNames ?? DEFAULT_GITHUB_TOKEN_SECRET_NAMES;
   // `credentialProvider` is the preferred seam; `tokenProvider` stays for callers that
@@ -691,7 +701,7 @@ export function createGitHubExternalObjectProvider(
     },
   };
 
-  function resolver(objectType: GitHubObjectIdentity["objectType"]): ExternalObjectResolver {
+  function resolver(objectType: GitHubObjectIdentity["objectType"]): GitHubObjectResolver {
     return {
       providerKey: "github",
       objectType,

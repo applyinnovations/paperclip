@@ -2,5 +2,6 @@
 
 - Branch: `APP-1175-cancelling-a-blocker-wakes-its-dependents-can-re-point-them-and-lets-owners-close-them`
 - Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr — generic issue-graph behaviour; at checkpoint f91e05406d0c it was re-applied on upstream's new recovery notification and attention `add()` interfaces
 
 On 2026-11-30 ten blocked issues waited on cancelled blockers until the weekly review (APP-1133): a cancelled blocker never fires `issue_blockers_resolved` (kept: cancelled is not done), the terminal-blocker auto-wake has no one to wake on a cancelled leaf, and an agent owner got 409 closing the dependent. A new company-scoped recovery worker (`cancelled-blockers` queue) posts one system comment per open dependent and cancel and wakes an agent owner with `issue_blocker_cancelled` (key: dependent, blocker, the cancel's `statusVersion`; admitted once per key under the issue lock, and verified so the cancelled blocker does not gate it); user-owned or unassigned dependents get an Inbox `blocker_attention` card. `PATCH status: "cancelled"` accepts `replacementIssueId` and re-points every open dependent in the cancel's transaction (same checks as `blockedByIssueIds`). An agent may move a blocked issue to `cancelled`/`done` when every unresolved blocker is cancelled. No schema change

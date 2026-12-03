@@ -54,3 +54,11 @@ it("passes only host GOOGLE_APPLICATION_CREDENTIALS through when the launch env 
   expect(codexShellEnvironmentKeys({}, {}, false)).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
   expect(codexShellEnvironmentKeys({}, {}, false, { GOOGLE_APPLICATION_CREDENTIALS: "" })).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
 });
+
+it.each([false, true])("keeps certificate-trust names allowed before sandbox values exist (identity %s)", (identity) => {
+  const names = codexShellEnvironmentKeys({}, {}, identity);
+  expect(names).toEqual(expect.arrayContaining([
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+  ]));
+  expect(names).not.toContain("OPENAI_API_KEY");
+});

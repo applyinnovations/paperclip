@@ -19,24 +19,32 @@
 #
 # lane  group                        shard
 1       static
-1       general-server-without-chat  1/12
-1       general-server-without-chat  2/12
-1       general-server-without-chat  3/12
+1       general-server-without-chat  1/20
+1       general-server-without-chat  2/20
+1       general-server-without-chat  3/20
+1       general-server-without-chat  4/20
+1       general-server-without-chat  5/20
 1       serialized                   3/9
 1       general-workspaces-c
-2       general-server-without-chat  4/12
-2       general-server-without-chat  5/12
-2       general-server-without-chat  6/12
+2       general-server-without-chat  6/20
+2       general-server-without-chat  7/20
+2       general-server-without-chat  8/20
+2       general-server-without-chat  9/20
+2       general-server-without-chat  10/20
 2       serialized                   1/9
 2       serialized                   9/9
-3       general-server-without-chat  7/12
-3       general-server-without-chat  8/12
-3       general-server-without-chat  9/12
+3       general-server-without-chat  11/20
+3       general-server-without-chat  12/20
+3       general-server-without-chat  13/20
+3       general-server-without-chat  14/20
+3       general-server-without-chat  15/20
 3       serialized                   2/9
 3       serialized                   4/9
-4       general-server-without-chat  10/12
-4       general-server-without-chat  11/12
-4       general-server-without-chat  12/12
+4       general-server-without-chat  16/20
+4       general-server-without-chat  17/20
+4       general-server-without-chat  18/20
+4       general-server-without-chat  19/20
+4       general-server-without-chat  20/20
 4       serialized                   5/9
 4       serialized                   6/9
 4       serialized                   7/9
@@ -45,5 +53,6 @@
 5       general-chat                 3/3
 5       general-workspaces-a         1/2
 5       general-workspaces-a         2/2
-5       general-workspaces-b
+5       general-workspaces-b         1/2
+5       general-workspaces-b         2/2
 5       serialized                   8/9

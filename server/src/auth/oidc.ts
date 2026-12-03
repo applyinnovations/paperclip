@@ -72,7 +72,6 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
           tokenEndpointAuth: { method: config.tokenEndpointAuth },
           authorizationUrl: discovery.authorizationUrl,
           tokenUrl: discovery.tokenUrl,
-          accountIssuer: config.issuer,
           accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
           redirectURI: `${config.baseUrl}/api/auth/callback/${config.providerId}`,
           scopes: ["openid", "profile", "email"],

@@ -21,6 +21,8 @@ import {
   type ApprovalComment,
 } from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import { ExecutionStageApprovalCard } from "../components/ExecutionStageApprovalCard";
 import {
   findExecutionStageApprovalByIdentifier,
@@ -286,7 +288,7 @@ export function ApprovalDetail() {
             See full request
           </button>
           {showRawPayload && (
-            <pre className="text-xs bg-muted/40 rounded-md p-3 overflow-x-auto">
+            <pre className={cn("text-xs bg-muted/40 rounded-md p-3 overflow-x-auto", ANALYTICS_MASK_CLASS)}>
               {JSON.stringify(payload, null, 2)}
             </pre>
           )}

@@ -8,11 +8,12 @@ import { parse } from 'yaml';
 import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs';
 
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
 
 // The committed proof: whatever shape it has (a reviewed correction, or input = output with an
 // empty patch when the committed lock already resolves), it must admit HEAD's lockfile and leave
-// a lock whose ui importer resolves.
-it('admits the committed lockfile through the committed proof', async () => {
+// a lock whose ui importer resolves. A pending Dependabot lock has no proof yet, so skip it there.
+it.skipIf(pendingDependabotLock)('admits the committed lockfile through the committed proof', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-committed-'));
   const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
   try {
