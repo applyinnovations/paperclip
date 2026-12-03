@@ -16,6 +16,10 @@
  *   their memory counts against the container but not this process's RSS.
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
+ * - `paperclip_environment_provider_unavailable_total`, environment provider
+ *   refusals before any agent work, by outcome (`requeued`/`exhausted`) and a
+ *   closed reason, so a provider outage (such as a Kubernetes API server
+ *   restart) is visible and alertable while it lasts.
  * - `paperclip_plugin_status`, 1 for each installed plugin labelled by its key,
  *   its registry status and whether it ships as a bundled plugin. A bundled
  *   plugin held in `upgrade_pending` after a deploy has no worker, jobs or
@@ -36,6 +40,7 @@ import { createServer, type Server } from "node:http";
 import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
+import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
@@ -177,6 +182,19 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     gauge("paperclip_sandbox_transfers_queued", "Native sandbox file transfers waiting for a slot.", (s) => s.queued);
     gauge("paperclip_sandbox_transfers_limit", "Maximum native sandbox file transfers that run at once.", (s) => s.concurrency);
   }
+
+  new Counter({
+    name: "paperclip_environment_provider_unavailable_total",
+    help: "Environment provider refusals before any agent work started, by retry outcome and errno or HTTP status.",
+    labelNames: ["outcome", "reason"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const entry of environmentProviderWaitCounts()) {
+        this.inc({ outcome: entry.outcome, reason: entry.reason }, entry.count);
+      }
+    },
+  });
 
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);

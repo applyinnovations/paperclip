@@ -15,7 +15,8 @@ import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import { settleEnvironmentProviderWait } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
@@ -1509,6 +1510,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
     };
+    let providerWaitRetryScheduled = false;
     const setupFailureWrite = await setRunStatusIfRunning(runId, "failed", {
       error: message,
       errorCode: setupFailureErrorCode,
@@ -1610,11 +1612,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = (livenessRun.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE
-            || livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
             || livenessRun.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE
             || livenessRun.errorCode === REVIEWED_CHAT_BINDING_NOT_READY)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
-          await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
+          const setupRetry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : scheduleBoundedRetryForRun(livenessRun, failedAgent)
@@ -1625,6 +1626,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               "failed to schedule interaction continuation retry after setup failure",
             );
           });
+          providerWaitRetryScheduled = await settleEnvironmentProviderWait({ run: livenessRun, unavailable: environmentProviderUnavailable, retry: setupRetry, appendRunEvent });
         }
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
@@ -1661,7 +1663,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || providerWaitRetryScheduled,
       }).catch(() => undefined);
     }
   }

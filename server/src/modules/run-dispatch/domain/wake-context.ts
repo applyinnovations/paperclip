@@ -20,6 +20,8 @@ export const WORKSPACE_BUSY_RETRY_REASON = "workspace_busy";
 export const AI_CONNECTION_POOL_WAIT_RETRY_REASON = "ai_connection_pool_wait";
 export const AI_CONNECTION_BUSY_RETRY_REASON = "ai_connection_busy";
 export const RUNNER_REVISION_WAIT_RETRY_REASON = "runner_revision_wait";
+// The environment provider wait lane (services/environment-provider-wait.ts).
+export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
 export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
 export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
@@ -203,6 +205,7 @@ export function isResolvedInteractionContinuationWakeContext(contextSnapshot: un
   return (
     (mutation === "interaction" && wakeReason === "issue_commented") ||
     (mutation === "interaction" && retryReason === RUNNER_REVISION_WAIT_RETRY_REASON) ||
+    (mutation === "interaction" && retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) ||
     wakeReason === INTERACTION_CONTINUATION_INFRA_WAKE_REASON ||
     retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
   );

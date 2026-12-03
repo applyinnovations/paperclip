@@ -33,6 +33,9 @@ import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error
 import { ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY } from "../environment-provider-wait.js";
+import { environmentProviderWaitCounts, resetEnvironmentProviderWaitCounts } from "../environment-provider-wait-metrics.js";
+import { isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
 import { workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { logger } from "../../middleware/logger.js";
 import { unprocessable } from "../../errors.js";
@@ -1294,6 +1297,68 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, RUNNER_REVISION_MISMATCH_RETRY);
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
+
+  // 2026-12-01: a Kubernetes upgrade stopped a cluster's only API server for about
+  // 45 s and 90 s. The kubernetes plugin's lease and sandbox-create calls got
+  // ECONNREFUSED on the kubernetes Service, exactly as recorded on run 5b4d9b40.
+  const kubernetesApiRefused = () => new JsonRpcCallError({ code: -32000,
+    message: "request to https://10.96.0.1/api/v1/namespaces/paperclip-company failed, reason: connect ECONNREFUSED 10.96.0.1:443",
+    data: { schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { errorCode: "ECONNREFUSED" } } });
+
+  // An answered question or accepted confirmation just before the API-server
+  // restart must ride out the outage on the provider wait lane, not on the
+  // two-attempt interaction continuation retry.
+  it("waits out an unreachable Kubernetes API on an answered interaction and keeps the interaction", async () => {
+    resetEnvironmentProviderWaitCounts();
+    const f = await fixture();
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agent.id));
+    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Answered before the outage",
+      status: "in_progress", assigneeAgentId: f.agent.id, responsibleUserId: "local-board" }).returning();
+    const interactionId = randomUUID();
+    const interaction = { interactionId, interactionStatus: "answered", interactionKind: "ask_user_questions",
+      continuationPolicy: "wake_assignee", mutation: "interaction", wakeReason: "issue_commented" };
+    const accounting = { version: 1, failureRetries: 1, maxTurnContinuations: 0 };
+    let [current] = await db.update(heartbeatRuns).set({ scopeKind: "issue", issueId: issue.id,
+      contextSnapshot: { issueId: issue.id, ...interaction, executionRetryAccounting: accounting } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    await db.update(issues).set({ executionRunId: current!.id, checkoutRunId: current!.id }).where(eq(issues.id, issue.id));
+    const heartbeat = heartbeatService(db);
+    // The real scheduler, so the persisted successor and wakeup are checked.
+    f.deps.scheduleBoundedRetryForRun.mockImplementation(async (run, _agent, opts) =>
+      (await heartbeat.scheduleBoundedRetry(run.id, opts)) as never);
+    const max = ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY.maxAttempts;
+    for (let attempt = 1; attempt <= max + 1; attempt++) {
+      await f.completion.failRunSetup({ ...f.setup(await acquireThroughOrchestrator(kubernetesApiRefused())), run: current!, runId: current!.id });
+      expect(await read(current!.id)).toMatchObject({ status: "failed", errorCode: "environment_provider_unavailable" });
+      expect(f.deps.finalizeAgentStatus).toHaveBeenLastCalledWith(f.agent.id, "failed", expect.any(String),
+        expect.objectContaining({ keepIdleOnFailure: attempt <= max }));
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, current!.id));
+      if (attempt > max) {
+        // The lane is bounded: the eleventh refusal fails the run and is reported.
+        expect(successor).toBeUndefined();
+        break;
+      }
+      expect(successor).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "environment_provider_wait",
+        scheduledRetryAttempt: attempt });
+      // The answer survives the wait, and the wait spends no failure retry.
+      expect(successor!.contextSnapshot).toMatchObject({ ...interaction, wakeReason: "environment_provider_retry",
+        retryReason: "environment_provider_wait", executionRetryAccounting: { failureRetries: 1 } });
+      expect(isResolvedInteractionContinuationWakeContext(successor!.contextSnapshot)).toBe(true);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
+      expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId,
+        interactionStatus: "answered", retryReason: "environment_provider_wait" });
+      [current] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "legacy", startedAt: new Date() })
+        .where(eq(heartbeatRuns.id, successor!.id)).returning();
+    }
+    expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    expect(environmentProviderWaitCounts()).toEqual(expect.arrayContaining([
+      { outcome: "requeued", reason: "ECONNREFUSED", count: max },
+      { outcome: "exhausted", reason: "ECONNREFUSED", count: 1 }]));
+    const exhausted = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, current!.id),
+      eq(heartbeatRunEvents.eventType, "lifecycle")));
+    expect(exhausted).toContainEqual(expect.objectContaining({ level: "error",
+      message: expect.stringContaining("no automatic retry is left") }));
+  }, 60_000);
 
   it("records a workspace provider's reason on the run and in the setup failure log without retrying", async () => {
     const f = await fixture();

@@ -1286,8 +1286,22 @@ specific recovery notice, and generic recovery does not grant another budget.
 
 An environment provider that refuses a new lease with a transient status (HTTP
 408, 425, 429, 500, 502, 503 or 504, or a closed connection errno) before provider
-dispatch uses the same bounded bootstrap budget (`environment_provider_unavailable`).
-The status comes only from structured fields: the worker's validated acquisition
+dispatch fails with `environment_provider_unavailable` and waits in its own retry
+lane (`environment_provider_wait`): up to 10 retries, 30 seconds apart, about 5
+minutes in all. The lane sizes for a short provider outage, such as a single
+Kubernetes API server restarting during an upgrade. Its waits do not spend the
+failure retry budget, and while a wait is scheduled the agent stays idle instead
+of `error`. Each wait counts on
+`paperclip_environment_provider_unavailable_total{outcome="requeued"}` (or
+`outcome="exhausted"` when none is left) on the opt-in `/metrics` listener, logs
+`environment provider unavailable; run re-queued` (`event:
+"environment_provider_wait"`, with `attempt` and `maxAttempts`), and adds a run
+event, so a long outage can be alerted on. A run that continues an accepted
+interaction (an answered question or accepted confirmation) takes the same
+lane instead of its two-attempt continuation retry: each successor keeps the
+interaction, and an exhausted lane escalates it as that retry would. The Kubernetes provider also
+keeps waiting for a Sandbox to become Ready while its API is unreachable, within
+the start-up budget (`podStartTimeoutSec`). The status comes only from structured fields: the worker's validated acquisition
 envelope or the in-process error's status; message text is never parsed, and
 other statuses stay `setup_failed`. Each retry is a new creation attempt with its
 own durable creation record and provider name. A provisional allocation whose

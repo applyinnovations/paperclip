@@ -44,6 +44,7 @@ import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
+import { isKubeApiUnavailableError, logKubeApiAvailability } from "./kube-api-availability.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -227,6 +228,7 @@ async function createAgentWorkspaceDir(
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, providerLeaseId, {
       timeoutMs: config.podStartTimeoutSec * 1000,
       pollMs: 1000,
+      onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, undefined, namespace, providerLeaseId, event),
     });
     readySandboxesByLease.add(providerLeaseId);
   }
@@ -579,14 +581,22 @@ const plugin = definePlugin({
         await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
           timeoutMs: config.podStartTimeoutSec * 1000,
           pollMs: 1000,
+          onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, params.runId, namespace, jobName, event),
         });
       } catch (readyError) {
         try {
           await orchestrator.release(clients, namespace, jobName);
         } catch (releaseError) {
+          // The host classifies an acquisition failure by the errno or status
+          // on the error's cause chain (environmentAcquireErrorData). Point the
+          // cause at whichever error shows the API server was unreachable, so a
+          // control-plane restart is re-queued as provider-unavailable rather
+          // than failing the run as an opaque setup failure.
+          const cause = [readyError, releaseError].find(isKubeApiUnavailableError) ?? readyError;
           throw new AggregateError(
             [readyError, releaseError],
             "Sandbox did not become Ready and could not be released",
+            { cause },
           );
         }
         throw readyError;
