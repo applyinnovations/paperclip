@@ -8,6 +8,7 @@ import { agentLifecycleCompanyDeletion } from "../company-deletion.js";
 import { requireServerAdapter } from "../../../adapters/index.js";
 import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
+import { createReusableLeaseHandoff } from "../../../services/environment-lease-handoff.js";
 import { approvalService } from "../../../services/approvals.js";
 import { updateAgentConfigurationInTransaction } from "../../../services/agent-configuration-transaction.js";
 import { agentService as agentConfiguration } from "../../../services/agents.js";
@@ -19,7 +20,7 @@ import { errorHandler } from "../../../middleware/error-handler.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, approvals, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
+import { agents, approvals, projects, issues, heartbeatRuns, heartbeatRunEvents, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
@@ -543,6 +544,85 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     },
   );
 
+  it("unblocks pausing and resume when a legacy run was cancelled during preparing with no execution evidence", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ adapterType: "claude_local", lifecycleState: "ready", lifecycleOperation: null, status: "idle" }).where(eq(agents.id, agent.id));
+    const startedAt = new Date(Date.now() - 120_000);
+    const finishedAt = new Date(Date.now() - 90_000);
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "assignment",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000),
+      startedAt,
+      finishedAt,
+      processPid: null,
+      processGroupId: null,
+      resultJson: {
+        executionCancellation: { state: "requested", requestedAt: finishedAt.toISOString() },
+      },
+    }).returning();
+
+    // Still blocked while the preparing controller lease is unexpired.
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    // Once the controller lease expires, pre-dispatch preparing runs with no execution evidence unblock pause/resume.
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 30_000) }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+
+    const driver = createLifecycleDriver(db, {} as never);
+    const work = worker(driver.runHost);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("paused");
+
+    await createAgentLifecycle(db).resumeAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+
+    // Execution-started evidence still blocks stop proof even if executionStage stayed "preparing".
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: run.id,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "adapter.invoke",
+      stream: "system",
+      level: "info",
+      message: "adapter invoked",
+    });
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  it("still requires stop proof for a cancelled legacy run that reached dispatching without acknowledgement", async () => {
+    const agent = await hire();
+    const now = new Date();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      executionStage: "dispatching",
+      controllerLeaseExpiresAt: new Date(0),
+      startedAt: now,
+      finishedAt: now,
+      processPid: null,
+      processGroupId: null,
+      resultJson: { executionCancellation: { state: "requested", requestedAt: now.toISOString() } },
+    }).returning();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    await db.update(heartbeatRuns).set({
+      resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt: now.toISOString() } },
+    }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
   it("does not cancel a reporting agent when its manager pauses", async () => {
     const parent = await hire();
     const [child] = await db.insert(agents).values({ companyId, name: "Report", reportsTo: parent.id,
@@ -698,6 +778,90 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.update(environmentLeases).set({ metadata: {
       remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "destroyed" }),
     } }).where(eq(environmentLeases.id, lease.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
+  it("resolves termination proof for a cancelled run's retired reusable remote lease via its destroyed successor", async () => {
+    const agent = await hire();
+    const [env] = await db.insert(environments).values({
+      name: "Remote sandbox",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "kubernetes" },
+    }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Reusable remote lease" }).returning();
+    const t1 = new Date(Date.now() - 120_000);
+    const t2 = new Date(Date.now() - 60_000);
+    const [priorRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "native",
+      startedAt: t1,
+      finishedAt: t2,
+    }).returning();
+    const [successorRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "succeeded",
+      invocationSource: "on_demand",
+      runtimeMode: "native",
+      startedAt: t2,
+      finishedAt: new Date(),
+    }).returning();
+    const [priorLease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: env.id,
+      issueId: issue.id,
+      heartbeatRunId: priorRun.id,
+      provider: "kubernetes",
+      providerLeaseId: "pc-reusable-1",
+      leasePolicy: "reuse_by_environment",
+      status: "expired",
+      cleanupStatus: "success",
+      acquiredAt: t1,
+      releasedAt: t2,
+      metadata: { agentId: agent.id },
+    }).returning();
+    const [successorLease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: env.id,
+      issueId: issue.id,
+      heartbeatRunId: successorRun.id,
+      provider: "kubernetes",
+      providerLeaseId: "pc-reusable-1",
+      leasePolicy: "reuse_by_environment",
+      status: "released",
+      cleanupStatus: "success",
+      acquiredAt: t2,
+      releasedAt: new Date(),
+      metadata: { agentId: agent.id },
+    }).returning();
+    const handoff = createReusableLeaseHandoff(priorLease, successorLease);
+    await db.update(environmentLeases).set({
+      metadata: { agentId: agent.id, reusableLeaseSuccessor: handoff },
+    }).where(eq(environmentLeases.id, priorLease.id));
+    await db.update(environmentLeases).set({
+      metadata: { agentId: agent.id, reusableLeasePredecessor: handoff },
+    }).where(eq(environmentLeases.id, successorLease.id));
+
+    // Successor has no destroy receipt yet -> still blocked.
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    // Once the successor tip records a destroyed termination receipt, the retired predecessor resolves cleanly.
+    await db.update(environmentLeases).set({
+      metadata: {
+        agentId: agent.id,
+        reusableLeasePredecessor: handoff,
+        remoteExecutionTermination: remoteTerminationReceipt(successorLease, {
+          providerLeaseId: successorLease.providerLeaseId,
+          state: "destroyed",
+        }),
+      },
+    }).where(eq(environmentLeases.id, successorLease.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
   });
 
