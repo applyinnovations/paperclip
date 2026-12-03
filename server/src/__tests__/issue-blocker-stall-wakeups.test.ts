@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db,
 } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { recoveryService } from "../services/recovery/service.js";
-import { issueBlockerStalledWakeKey, listStalledDependencies, recoveryActionSweepCondition, wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
+import { isDeterministicSetupFailureCode, issueBlockerStalledWakeKey, listStalledDependencies, recoveryActionSweepCondition,
+  refusedStallWakeRetryDelayMs, wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
@@ -77,7 +78,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(activity).toHaveLength(1);
     expect(activity[0]).toMatchObject({ entityId: f.parent.id, actorType: "system" });
 
-    // Unstalled, then stalled again: a new recovery action is a new stall.
+    // Unstalled, then stalled again (after the first wake ran): a new recovery action is a new stall.
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, f.companyId));
     await db.update(issueRecoveryActions).set({ status: "resolved", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, f.action.id));
     const [again] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.child.id,
       kind: "run_recovery", status: "escalated", ownerType: "board", cause: "execution_recovery_budget_exhausted",
@@ -196,8 +198,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: second.id, kind: "run_recovery",
       status: "escalated", ownerType: "board", cause: "execution_recovery_budget_exhausted", fingerprint: "second", nextAction: "Retry" });
     const { calls, enqueueWakeup } = wakeRecorder();
-    await recoveryService(db, { enqueueWakeup: enqueueWakeup as never }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    const service = recoveryService(db, { enqueueWakeup: enqueueWakeup as never });
+    await service.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    // One stall wake per waiter at a time: the second waits for the first to run.
+    expect(calls).toHaveLength(1);
+    await service.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, f.companyId));
+    await service.reconcileActiveRecoveryActions({ companyId: f.companyId });
     expect(calls).toHaveLength(2);
+    expect(new Set(calls.map(call => call.input.contextSnapshot.blockerStall.stalledIssueId))).toEqual(new Set([f.child.id, second.id]));
     for (const call of calls) {
       expect(call.input).toMatchObject({ allowRunCoalescing: false,
         issueStateGuard: { statuses: expect.not.arrayContaining(["backlog", "done", "cancelled"]), assigneeAgentId: f.parentAgent } });
@@ -225,6 +235,64 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 11 * 60_000) }).where(eq(agentWakeupRequests.id, refused.id));
     await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
     expect(calls).toHaveLength(1);
+  });
+
+  // APP-2521: a waiter whose `reuse_existing` workspace was archived failed
+  // setup on every stall wake, and each refusal was retried ten minutes later
+  // (24 runs in 3.5 h).
+  async function failWake(companyId: string, agentId: string, errorCode: string, minutesAgo: number) {
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation",
+      status: "failed", errorCode }).returning();
+    await db.update(agentWakeupRequests).set({ status: "failed", runId: run.id,
+      requestedAt: new Date(Date.now() - minutesAgo * 60_000) })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "queued")));
+  }
+
+  it("classifies setup failures a retry cannot fix", () => {
+    for (const code of ["workspace_validation_failed", "configuration_incomplete", "model_not_found", "project_access_denied",
+      "low_trust_boundary_mismatch"]) expect(isDeterministicSetupFailureCode(code)).toBe(true);
+    for (const code of ["setup_failed", "adapter_failed", "process_lost", "controller_lease_lost", null, undefined])
+      expect(isDeterministicSetupFailureCode(code)).toBe(false);
+  });
+
+  it("does not wake again after a deterministic setup failure until the waiter's workspace binding changes", async () => {
+    const f = await fixture();
+    await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" }).where(eq(issues.id, f.parent.id));
+    const { calls, enqueueWakeup } = wakeRecorder();
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    await failWake(f.companyId, f.parentAgent, "workspace_validation_failed", 24 * 60);
+
+    // A day later, the same binding still fails the same way: no wake.
+    const settled = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(1);
+    expect(settled).toMatchObject({ woken: 0, alreadyWoken: 1, retryAt: null });
+
+    // The board clears or repoints the binding: the stall is delivered again.
+    await db.update(issues).set({ executionWorkspaceId: null, executionWorkspacePreference: null }).where(eq(issues.id, f.parent.id));
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("backs off on repeated failed stall wakes, doubling the wait", async () => {
+    expect([1, 2, 3, 4, 10].map(refusedStallWakeRetryDelayMs))
+      .toEqual([10, 20, 40, 80, 360].map(minutes => minutes * 60_000));
+    const f = await fixture();
+    const { calls, enqueueWakeup } = wakeRecorder();
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    await failWake(f.companyId, f.parentAgent, "setup_failed", 11);
+    // One transient failure: retried after ten minutes.
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+    await failWake(f.companyId, f.parentAgent, "setup_failed", 11);
+    // Two failures: the next try waits twenty minutes after the latest.
+    const waiting = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(2);
+    expect(waiting.retryAt).toBeGreaterThan(Date.now() + 8 * 60_000);
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 21 * 60_000) })
+      .where(eq(agentWakeupRequests.companyId, f.companyId));
+    await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(calls).toHaveLength(3);
   });
 
   it("does not wake again while a resource-wait retry carries the stall", async () => {
@@ -264,6 +332,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       status: "escalated", ownerType: "board", cause: "c", fingerprint: "second", nextAction: "Retry" });
     const { calls, enqueueWakeup } = wakeRecorder();
     await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId, maxStalls: 1 });
+    // The first stall's wake ran, so the parent may take the second.
+    await db.update(agentWakeupRequests).set({ status: "completed" }).where(eq(agentWakeupRequests.companyId, f.companyId));
     await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId, maxStalls: 1 });
     expect(new Set(calls.map(call => call.input.contextSnapshot.blockerStall.stalledIssueId))).toEqual(new Set([f.child.id, second.id]));
   });
