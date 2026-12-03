@@ -28,6 +28,7 @@ import {
   createManagedMcpRunConfig,
   revokeHeartbeatRunGatewayTokens,
 } from "./run-preparation.js";
+import { holdDispatchDuringShutdown, SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
 import {
   WorkspaceValidationFailure,
   isWorkspaceValidationFailure,
@@ -864,6 +865,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      // Once shutdown has closed the listener, a provider started now would
+      // find no Paperclip server for its MCP tools. Leave the run to the drain.
+      await holdDispatchDuringShutdown({
+        signal: executionControl.controller.signal,
+        onHeld: () => onLog("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE),
+        isRunStillRunning: async () => (await getRun(run.id))?.status === "running",
+      });
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
