@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { assertDistributionManifestCapabilities, readDistributionPluginCatalog, type DistributionPlugin } from "./distribution-plugin-catalog.js";
+import { reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
 
 /**
  * Bundled plugin auto-provisioning.
@@ -439,7 +440,10 @@ export async function ensureBundledPlugins(
         // plugin. Distribution entries also replace a legacy/npm package path
         // before loadAll resolves the worker. Configuration and status stay put.
         const reconciledStatus = await reconcileBundledPluginManifest(existing, install, deps, bundleManifestExists, verifiedManifest, opts.preservePackagePath);
-        if (reconciledStatus === "upgrade_pending") continue;
+        if (reconciledStatus === "upgrade_pending" || existing.status === "upgrade_pending") {
+          reportBundledPluginUpgradePending(deps.logger, { pluginId: existing.id, pluginKey: install.pluginKey, previousStatus: existing.status });
+          continue;
+        }
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
           continue;

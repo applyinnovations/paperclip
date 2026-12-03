@@ -1,17 +1,25 @@
-# Nightly (xlab-deployments nightly-cron-trigger, PaC incoming webhook):
-# fast-forward master to upstream and open a PR merging upstream's newest
-# stable release into xlab. See .xlab/README.md.
+# Weekly upstream checkpoint (Mondays, Australia/Brisbane:
+# xlab-deployments nightly-cron-trigger, PaC incoming webhook, day 1) and
+# expedited pins: fast-forward master to upstream and open
+# intake/checkpoint-YYYYMMDD -> xlab at the newest green upstream master
+# commit, or at the pin (incoming-webhook parameter UPSTREAM_REF=<sha>, else
+# .xlab/upstream-pin.txt), with the factual intake report. See .xlab/README.md.
+# lookup makes the GitHub API reads the plan needs with the run's PaC App
+# token (.xlab/intake_lookup.py): anonymous reads share GitHub's 60 an hour
+# per address with every other CI pod and failed with 403s (APP-1635).
 # plan runs .xlab/upstream-intake.sh in sandboxed Nix with no credentials and
 # writes a plan; publish holds the GitHub token and the deploy key and takes
-# every commit it pushes from upstream itself. Its scripts (.xlab/intake-push.sh,
-# .xlab/intake_pr.py) come from clone-trusted, a separate checkout of this run's
-# revision that the plan task never mounts, so nothing plan ran can change them.
+# every commit it pushes from upstream master itself. Its scripts, and
+# lookup's (.xlab/intake-push.sh, .xlab/intake_pr.py, .xlab/intake_lookup.py,
+# .xlab/upstream-pin.txt), come from clone-trusted, a separate checkout of
+# this run's revision that the plan task never mounts, so nothing plan ran can
+# change them.
 # publish pushes with paperclip-intake-deploy-key, a write deploy key for this
 # fork: upstream changes .github/workflows/, which the PaC GitHub App may not
 # push (no workflows permission, by design), and the "master mirrors upstream"
 # ruleset lets only this key (and the App) update master. Actions is disabled
 # on the fork, so those workflow files never run here. The pull request is
-# opened with the run's PaC App token.
+# opened with the run's PaC App token and is never auto-merged.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -25,6 +33,11 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
+    # Expedited pin: a full upstream master SHA, from the incoming webhook's
+    # params (the Repository's incoming.params). Unset, PaC leaves the
+    # placeholder, which intake_lookup.py treats as no pin.
+    - name: upstream-ref
+      value: "{{ UPSTREAM_REF }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -38,12 +51,24 @@ spec:
     - pipelineTaskName: plan
       podTemplate:
         hostUsers: false
+      stepSpecs:
+        # Measured peak over the 14 days to 2 Dec 2026 (upstream-sync-*
+        # plan pods, step-run): working set 0.79 GiB, against the Task's
+        # 4Gi default request. Request about twice the peak; the 24Gi
+        # limit stays.
+        - name: run
+          computeResources:
+            requests: { cpu: "1", memory: 1536Mi }
+            limits: { memory: 24Gi }
   timeouts:
     pipeline: 30m
   pipelineSpec:
     params:
       - name: revision
         type: string
+      - name: upstream-ref
+        type: string
+        default: ""
     workspaces:
       - name: source
       - name: git-auth
@@ -89,8 +114,43 @@ spec:
         workspaces:
           - { name: output, workspace: trusted }
           - { name: basic-auth, workspace: git-auth }
+      # GitHub API reads for the plan, with the token; writes lookup.json
+      # into the plan workspace, which plan reads as data.
+      - name: lookup
+        runAfter: [clone-trusted]
+        timeout: 15m
+        workspaces:
+          - { name: plan, workspace: plan }
+          - { name: trusted, workspace: trusted }
+          - { name: git-auth, workspace: git-auth }
+        taskSpec:
+          workspaces:
+            - name: plan
+            - name: trusted
+              readOnly: true
+            - name: git-auth
+              readOnly: true
+          steps:
+            - name: lookup
+              image: python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
+              securityContext:
+                allowPrivilegeEscalation: false
+                runAsNonRoot: true
+                runAsUser: 65534
+                runAsGroup: 65534
+                capabilities:
+                  drop: [ALL]
+                seccompProfile:
+                  type: RuntimeDefault
+              env:
+                - name: UPSTREAM_REF
+                  value: $(params.upstream-ref)
+              script: |
+                #!/bin/sh
+                set -eu
+                exec python3 -I "$(workspaces.trusted.path)/.xlab/intake_lookup.py" "$(workspaces.plan.path)/lookup.json" "$(workspaces.git-auth.path)/git-provider-token"
       - name: plan
-        runAfter: [clone]
+        runAfter: [clone, lookup]
         taskRef:
           resolver: cluster
           params:
@@ -99,7 +159,7 @@ spec:
             - { name: namespace, value: tekton-buildkit }
         params:
           - name: SCRIPT
-            value: nix develop ./.xlab --command .xlab/upstream-intake.sh "${CI_ARTIFACTS_PATH}/intake"
+            value: nix develop ./.xlab --command .xlab/upstream-intake.sh "${CI_ARTIFACTS_PATH}/intake" "${CI_ARTIFACTS_PATH}/lookup.json"
         workspaces:
           - { name: source, workspace: source }
           - { name: artifacts, workspace: plan }
@@ -133,8 +193,8 @@ spec:
                       requests:
                         storage: 5Gi
           steps:
-            # Fast-forward master and push upstream/<tag> at the release
-            # commit (.xlab/intake-push.sh).
+            # Fast-forward master and push intake/checkpoint-YYYYMMDD at the
+            # upstream checkpoint commit (.xlab/intake-push.sh).
             - name: push
               image: docker.io/alpine/git:2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
               securityContext:
@@ -152,7 +212,7 @@ spec:
                 #!/bin/sh
                 set -eu
                 exec sh "$(workspaces.trusted.path)/.xlab/intake-push.sh" "$(workspaces.plan.path)/intake" "$(workspaces.deploy-key.path)/ssh-privatekey" /work
-            # Open the PR, label it and enable auto-merge as the plan says
+            # Open the PR with the intake report and label it
             # (.xlab/intake_pr.py).
             - name: pull-request
               image: python:3.13-alpine@sha256:2dd78ad5cf13a0b68f5134dc49aa9950203a8cf4b7463431b9f3b398287c5059
@@ -170,7 +230,7 @@ spec:
               script: |
                 #!/bin/sh
                 set -eu
-                exec python3 -I "$(workspaces.trusted.path)/.xlab/intake_pr.py" "$(workspaces.plan.path)/intake" /work/pushed-tag "$(workspaces.git-auth.path)/git-provider-token"
+                exec python3 -I "$(workspaces.trusted.path)/.xlab/intake_pr.py" "$(workspaces.plan.path)/intake" /work/pushed-branch "$(workspaces.git-auth.path)/git-provider-token"
   workspaces:
     - name: source
       volumeClaimTemplate:

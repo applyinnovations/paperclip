@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Open the upstream intake pull request that intake-push.sh prepared.
+"""Open the upstream checkpoint pull request that intake-push.sh prepared.
 
-Publish half of the nightly upstream intake (.tekton/upstream-intake.yaml):
-opens upstream/<tag> -> xlab, labels it and enables auto-merge as the plan
-says. Stdlib only; the publish step runs it with `python3 -I` from a separate
-checkout of the trusted revision, never from the plan task's workspace.
+Publish half of the weekly upstream intake (.tekton/upstream-intake.yaml):
+opens intake/checkpoint-YYYYMMDD -> xlab with the factual intake report as
+its body, and labels it. It never enables auto-merge: the Dependency Manager
+briefs every checkpoint and the Engineer lands it (paperclip-bootstrap
+docs/FORK.md). Stdlib only; the publish step runs it with `python3 -I` from a
+separate checkout of the trusted revision, never from the plan task's
+workspace.
 
-    intake_pr.py PLAN_DIR PUSHED_TAG_FILE TOKEN_FILE
+    intake_pr.py PLAN_DIR PUSHED_BRANCH_FILE TOKEN_FILE
 
-PLAN_DIR is upstream-intake.sh's output, PUSHED_TAG_FILE what intake-push.sh
-left (absent: nothing to open; deleted once read), TOKEN_FILE a GitHub token
-that may open pull requests and labels on the fork.
+PLAN_DIR is upstream-intake.sh's output, PUSHED_BRANCH_FILE what
+intake-push.sh left (absent: nothing to open; deleted once read), TOKEN_FILE a
+GitHub token that may open pull requests and labels on the fork.
 """
 
 import json
@@ -18,6 +21,7 @@ import pathlib
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 FORK, BASE = "applyinnovations/paperclip", "xlab"
@@ -25,10 +29,10 @@ LABELS = [
     "upstream",
     "needs-review: db-migration",
     "needs-review: conflict",
-    "needs-review: upstream-ci",
     "needs-review: ci-config",
 ]
-TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+BRANCH_RE = re.compile(r"intake/checkpoint-[0-9]{8}(-[0-9a-f]{7})?")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 BODY_LIMIT = 60000
 
 
@@ -36,24 +40,22 @@ def read_request(plan, pushed):
     """Return the validated pull request to open, or None if nothing was pushed."""
     if not pushed.exists():
         return None
-    tag = pushed.read_text().strip()
+    branch = pushed.read_text().strip()
     pushed.unlink()
-    if not TAG_RE.fullmatch(tag):
-        sys.exit("unexpected pushed tag")
-    if (plan / "tag").read_text().strip() != tag:
-        sys.exit("pushed tag does not match the plan")
+    if not BRANCH_RE.fullmatch(branch):
+        sys.exit("unexpected pushed branch")
+    if (plan / "branch").read_text().strip() != branch:
+        sys.exit("pushed branch does not match the plan")
+    sha = (plan / "sha").read_text().strip()
+    if not SHA_RE.fullmatch(sha):
+        sys.exit("unexpected checkpoint sha in plan")
     labels = [label for label in (plan / "labels").read_text().splitlines() if label]
     if not set(labels) <= set(LABELS) or "upstream" not in labels:
         sys.exit(f"unexpected labels in plan: {labels}")
-    automerge = (plan / "automerge").read_text().strip()
-    if automerge not in ("true", "false"):
-        sys.exit("unexpected automerge value in plan")
-    return {
-        "tag": tag,
-        "labels": labels,
-        "automerge": automerge == "true",
-        "body": (plan / "body.md").read_text()[:BODY_LIMIT],
-    }
+    body = (plan / "body.md").read_text()
+    if len(body) > BODY_LIMIT:
+        body = body[:BODY_LIMIT] + "\n\n(truncated; the full report is in the upstream-intake run's plan)\n"
+    return {"branch": branch, "sha": sha, "labels": labels, "body": body}
 
 
 class GitHub:
@@ -83,37 +85,28 @@ class GitHub:
 
 
 def publish(request, github):
-    tag = request["tag"]
-    branch = f"upstream/{tag}"
+    branch = request["branch"]
     owner = FORK.split("/")[0]
-    if github("GET", f"/repos/{FORK}/pulls?head={owner}:{branch}&state=all"):
-        print(f"a pull request for {tag} already exists")
+    head = urllib.parse.quote(f"{owner}:{branch}", safe=":/")
+    if github("GET", f"/repos/{FORK}/pulls?head={head}&state=all"):
+        print(f"a pull request from {branch} already exists")
         return
     for label in LABELS:
         github("POST", f"/repos/{FORK}/labels", {"name": label}, ok=(422,))
     pr = github("POST", f"/repos/{FORK}/pulls", {
-        "title": f"Merge upstream {tag} into {BASE}",
+        "title": f"Merge upstream checkpoint {request['sha'][:12]} into {BASE}",
         "head": branch, "base": BASE, "body": request["body"]})
     github("POST", f"/repos/{FORK}/issues/{pr['number']}/labels", {"labels": request["labels"]})
     print(f"opened {pr['html_url']}")
-    if request["automerge"]:
-        # GitHub merges once the ruleset's required checks pass; nothing can skip them.
-        result = github("POST", "/graphql", {
-            "query": "mutation($id: ID!) { enablePullRequestAutoMerge("
-                     "input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }",
-            "variables": {"id": pr["node_id"]}})
-        if result.get("errors"):
-            sys.exit(f"auto-merge: {result['errors']}")
-        print("auto-merge enabled")
 
 
 def main(argv):
     if len(argv) != 4:
-        sys.exit("usage: intake_pr.py PLAN_DIR PUSHED_TAG_FILE TOKEN_FILE")
+        sys.exit("usage: intake_pr.py PLAN_DIR PUSHED_BRANCH_FILE TOKEN_FILE")
     plan, pushed, token_file = (pathlib.Path(arg) for arg in argv[1:])
     request = read_request(plan, pushed)
     if request is None:
-        print("no release branch pushed; nothing to open")
+        print("no checkpoint branch pushed; nothing to open")
         return
     publish(request, GitHub(token_file.read_text().strip()))
 

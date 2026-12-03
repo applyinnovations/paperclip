@@ -18,6 +18,7 @@ import {
   parseReviewedSha,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -74,6 +75,13 @@ type TransitionInput = {
   participantLoads?: ReadonlyMap<string, number>;
   /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
   ineligibleParticipants?: ReadonlySet<string>;
+  /**
+   * Pull requests the server found linked to the issue (work products and
+   * GitHub PR references on the issue and in this request's comment). A
+   * `requireReviewedSha` stage waives `Reviewed-SHA` only when this is an
+   * empty list. Left undefined (not checked) it fails closed like a linked PR.
+   */
+  linkedPullRequests?: readonly string[];
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -1344,9 +1352,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         if (
           activeStage.type === "review" &&
           activeStage.requireReviewedSha === true &&
-          parseReviewedSha(input.commentBody) === null
+          parseReviewedSha(input.commentBody) === null &&
+          !waivesReviewedShaWithoutPullRequest(activeStage, input.commentBody, input.linkedPullRequests)
         ) {
-          throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
+          throw unprocessable(`${REVIEWED_SHA_REQUIRED_MESSAGE} ${REVIEWED_TARGET_NO_PR_HINT}`, {
             code: "reviewed_sha_required",
             stageId: activeStage.id,
             stageType: activeStage.type,

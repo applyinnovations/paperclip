@@ -85,7 +85,7 @@ import { githubApprovalsTokenSource } from "./github-approvals-token.js";
 import { isReservedActivityAction, logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { lookup as dnsLookup } from "node:dns/promises";
+import { resolvePluginFetchHost } from "./plugin-fetch-dns-cache.js";
 import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -188,7 +188,9 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   try {
     parsed = new URL(urlString);
   } catch {
-    throw new Error(`Invalid URL: ${urlString}`);
+    // The URL is plugin input and may carry `user:pass@` or `?token=`; never
+    // echo it into the host log or the JSON-RPC error (APP-335).
+    throw new Error("Invalid URL passed to http.fetch");
   }
 
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
@@ -203,18 +205,8 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   const originalHostname = parsed.hostname.replace(/^\[|\]$/g, ""); // strip IPv6 brackets
   const hostHeader = parsed.host; // includes port if non-default
 
-  // Race the DNS lookup against a timeout to prevent indefinite hangs
-  // when DNS is misconfigured or unresponsive.
-  const dnsPromise = dnsLookup(originalHostname, { all: true });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${originalHostname}`)),
-      DNS_LOOKUP_TIMEOUT_MS,
-    );
-  });
-
   try {
-    const results = await Promise.race([dnsPromise, timeoutPromise]);
+    const results = await resolvePluginFetchHost(originalHostname, DNS_LOOKUP_TIMEOUT_MS);
     if (results.length === 0) {
       throw new Error(`DNS resolution returned no results for ${originalHostname}`);
     }
@@ -254,7 +246,14 @@ function buildPinnedRequestOptions(
   target: ValidatedFetchTarget,
   init?: RequestInit,
 ): { options: HttpRequestOptions & { servername?: string }; body: string | undefined } {
-  const headers = new Headers(init?.headers);
+  let headers: Headers;
+  try {
+    headers = new Headers(init?.headers);
+  } catch {
+    // Header validation errors can quote the rejected name or value, which is
+    // often a credential; report the problem without the header (APP-335).
+    throw new Error("Invalid request headers passed to http.fetch");
+  }
   const method = init?.method ?? "GET";
   const body = init?.body === undefined || init?.body === null
     ? undefined

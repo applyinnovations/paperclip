@@ -56,6 +56,7 @@ import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions
 import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -10741,6 +10742,7 @@ export function issueRoutes(
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
+              linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(tx as unknown as Db, lockedIssue, resolutionNote),
             });
             Object.assign(updateFields, transition.patch);
             if (transition.decision) {
@@ -15154,6 +15156,10 @@ export function issueRoutes(
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
+        linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, existing, commentBody, {
+          title: updateFields.title,
+          description: updateFields.description,
+        }),
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
@@ -20027,6 +20033,7 @@ export function issueRoutes(
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
           commentBody: req.body.body,
+          linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, currentIssue, req.body.body),
         });
         const decisionId = transition.decision ? randomUUID() : null;
         if (decisionId) {
