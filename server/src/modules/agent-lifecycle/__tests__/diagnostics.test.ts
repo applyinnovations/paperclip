@@ -5,7 +5,8 @@ import type { LifecycleAgent, LifecycleStore, LifecycleDriver } from "../applica
 import { startAgentLifecycle } from "../index.js";
 import { createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
 import { logger } from "../../../middleware/logger.js";
-import { lifecycleFailureMessage, lifecycleVerificationNeedsRetry } from "../application/failure.js";
+import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleVerificationNeedsRetry } from "../application/failure.js";
+import { LIFECYCLE_PENDING_CEILING_MS } from "../application/worker.js";
 
 const agent: LifecycleAgent = { id: "agent", companyId: "company", lifecycleState: "verifying", lifecycleVersion: 3,
   lifecycleRequiredPluginIds: null, lifecycleError: null,
@@ -18,7 +19,8 @@ function fixture() {
   const driver = { requiredPluginIds: vi.fn().mockResolvedValue(["plugin"]), runHost: vi.fn().mockResolvedValue("complete"),
     runPlugin: vi.fn().mockResolvedValue("complete"), onReady: vi.fn().mockResolvedValue(undefined) } satisfies LifecycleDriver;
   const report = vi.fn();
-  return { store, driver, report, worker: createLifecycleWorker(store, driver, report) };
+  const pending = vi.fn();
+  return { store, driver, report, pending, worker: createLifecycleWorker(store, driver, report, () => true, pending) };
 }
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
@@ -175,7 +177,69 @@ describe("lifecycle failure diagnostics", () => {
     const log = vi.spyOn(logger, "warn").mockImplementation(() => {});
     const context = { stage: "host" as const, agentId: "agent", phase: "verifying" as const, operationId: "operation", version: 3 };
     createAgentLifecycleEffects().reportFailure(context, Object.assign(new Error("private provider detail"), details));
-    expect(log).toHaveBeenCalledExactlyOnceWith({ ...context, failureCode }, "Agent lifecycle operation failed");
+    expect(log).toHaveBeenCalledExactlyOnceWith({ ...context, failureCode, errorNames: ["Error"],
+      ...(failureCode === "40P01" ? { errorCodes: ["40P01"] } : {}) }, "Agent lifecycle operation failed");
     expect(JSON.stringify(log.mock.calls)).not.toContain("private");
+  });
+
+  it.each([
+    ["nested cause", Object.assign(new Error("query failed"), { cause: Object.assign(new Error("wrapped"), { cause: { code: "ECONNREFUSED" } }) })],
+    ["aggregate", Object.assign(new Error("connect failed"), { cause: new AggregateError([{ code: "ECONNREFUSED" }], "all failed") })],
+  ])("classifies a transient code wrapped in a %s", (_kind, error) => {
+    expect(lifecycleFailureCode(error)).toBe("ECONNREFUSED");
+  });
+});
+
+describe("pending lifecycle steps", () => {
+  const pausing: LifecycleAgent = { ...agent, lifecycleState: "pausing", lifecycleRequiredPluginIds: [] };
+
+  it("reports once what a pending stop waits for and remembers when the wait began", async () => {
+    const { store, driver, pending, report, worker } = fixture();
+    store.claim.mockResolvedValue(pausing);
+    driver.runHost.mockResolvedValue({ status: "pending", waitingFor: "controller_lease_held", runId: "run", runStatus: "cancelled" });
+    await worker.process(agent.id);
+    expect(store.defer).toHaveBeenCalledExactlyOnceWith(pausing, expect.any(String), null, expect.any(Date),
+      { pendingSince: expect.any(String) });
+    expect(pending).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stage: "host", phase: "pausing",
+      waitingFor: "controller_lease_held", runId: "run", runStatus: "cancelled", operationId: "operation" }));
+    expect(report).not.toHaveBeenCalled();
+
+    // Later attempts within the ceiling keep the original start and stay quiet.
+    const since = new Date(Date.now() - 60_000).toISOString();
+    store.claim.mockResolvedValue({ ...pausing, lifecycleOperation: { ...pausing.lifecycleOperation!, pendingSince: since } });
+    await worker.process(agent.id);
+    expect(store.defer).toHaveBeenLastCalledWith(expect.anything(), expect.any(String), null, expect.any(Date), { pendingSince: since });
+    expect(pending).toHaveBeenCalledOnce();
+    await worker.stop();
+  });
+
+  it("ends a step pending past the ceiling with a classified error instead of retrying", async () => {
+    const { store, driver, pending, report, worker } = fixture();
+    const since = new Date(Date.now() - LIFECYCLE_PENDING_CEILING_MS - 1_000).toISOString();
+    store.claim.mockResolvedValue({ ...pausing, lifecycleOperation: { ...pausing.lifecycleOperation!, pendingSince: since } });
+    driver.runHost.mockResolvedValue({ status: "pending", waitingFor: "run_not_terminal", runId: "run", runStatus: "running" });
+    await worker.process(agent.id);
+    expect(report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stage: "host", phase: "pausing",
+      waitingFor: "run_not_terminal", runId: "run" }), expect.objectContaining({ code: "lifecycle_step_timed_out" }));
+    expect(store.defer).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.any(String),
+      "Stopping agent execution failed. The step did not finish within 30 minutes, so Paperclip stopped retrying it. "
+        + "Choose Retry now to try again. Resuming the agent cancels the pause.",
+      expect.any(Date), { pendingSince: since, retryRequired: true });
+    expect(pending).not.toHaveBeenCalled();
+    await worker.stop();
+  });
+
+  it("applies the ceiling to a pending plugin step", async () => {
+    const { store, driver, report, worker } = fixture();
+    const since = new Date(Date.now() - LIFECYCLE_PENDING_CEILING_MS - 1_000).toISOString();
+    store.claim.mockResolvedValue({ ...agent, lifecycleState: "terminating", lifecycleRequiredPluginIds: ["plugin"],
+      lifecycleOperation: { ...agent.lifecycleOperation!, hostComplete: true, pendingSince: since } });
+    driver.runPlugin.mockResolvedValue("pending");
+    await worker.process(agent.id);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ stage: "plugin", pluginId: "plugin", waitingFor: "step_pending" }),
+      expect.objectContaining({ code: "lifecycle_step_timed_out" }));
+    expect(store.defer).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.stringContaining("did not finish within 30 minutes"),
+      expect.any(Date), { pendingSince: since, retryRequired: true });
+    await worker.stop();
   });
 });

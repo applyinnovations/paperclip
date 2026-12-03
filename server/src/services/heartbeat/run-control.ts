@@ -150,6 +150,7 @@ import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRecovery } from "./recovery.js";
 import type { createWakeQueue, PostCommitEffect as WakeQueuePostCommitEffect } from "../../modules/wake-queue/index.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import type { ExecutionStopBlocker } from "../agent-execution-stop.js";
 
 type ProcessRunCancellationSettlement = {
   settled: Promise<void>;
@@ -180,7 +181,11 @@ async function withBudgetStopDelivery<T>(db: Db, work: () => Promise<T>): Promis
 
 /** `preservePauseDeferred`: the stop comes from a pause, which keeps the
  * messages it deferred for delivery once the pause lifts. */
-export type StopInvocationOptions = { preservePauseDeferred?: boolean };
+export type StopInvocationOptions = {
+  preservePauseDeferred?: boolean;
+  /** Receives why execution has not stopped yet, whenever the Stop is still pending. */
+  onBlocked?: (blocker: ExecutionStopBlocker) => void;
+};
 
 /** Cancellation shares executor ownership and delegates lifecycle and admission effects. */
 
