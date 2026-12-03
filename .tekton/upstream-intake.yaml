@@ -51,6 +51,15 @@ spec:
     - pipelineTaskName: plan
       podTemplate:
         hostUsers: false
+      stepSpecs:
+        # Measured peak over the 14 days to 2 Dec 2026 (upstream-sync-*
+        # plan pods, step-run): working set 0.79 GiB, against the Task's
+        # 4Gi default request. Request about twice the peak; the 24Gi
+        # limit stays.
+        - name: run
+          computeResources:
+            requests: { cpu: "1", memory: 1536Mi }
+            limits: { memory: 24Gi }
   timeouts:
     pipeline: 30m
   pipelineSpec:
