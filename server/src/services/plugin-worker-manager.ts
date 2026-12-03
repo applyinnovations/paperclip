@@ -1007,7 +1007,6 @@ export function createPluginWorkerHandle(
   // Worker process state
   let childProcess: ChildProcess | null = null;
   let readline: ReadlineInterface | null = null;
-  let stderrReadline: ReadlineInterface | null = null;
   let status: WorkerStatus = "stopped";
   let startedAt: number | null = null;
   let stderrExcerpt = "";
@@ -3219,14 +3218,21 @@ export function createPluginWorkerHandle(
       child.stdin.on("close", () => {});
     }
 
-    // Capture stderr for logging
+    // Capture stderr for logging. The reader belongs to this process and lives
+    // until its stdio closes: Node can emit `exit` before stderr is drained, and
+    // V8's heap-exhaustion message often arrives in that gap. `handleProcessExit`
+    // must not close it, and a later process never shares it.
     if (child.stderr) {
-      stderrReadline = createInterface({ input: child.stderr });
-      stderrReadline.on("line", (line: string) => {
-        stderrExcerpt = appendStderrExcerpt(stderrExcerpt, line);
+      const stderrReader = createInterface({ input: child.stderr });
+      stderrReader.on("line", (line: string) => {
         monitor?.noteStderrLine(line);
+        // A replacement process has its own excerpt; keep this one's lines out.
+        if (childProcess === child || childProcess === null) {
+          stderrExcerpt = appendStderrExcerpt(stderrExcerpt, line);
+        }
         log.warn({ stream: "stderr" }, `[plugin stderr] ${line}`);
       });
+      child.once("close", () => stderrReader.close());
     }
 
     // Handle process exit
@@ -3265,10 +3271,6 @@ export function createPluginWorkerHandle(
     if (readline) {
       readline.close();
       readline = null;
-    }
-    if (stderrReadline) {
-      stderrReadline.close();
-      stderrReadline = null;
     }
     childProcess = null;
     startedAt = null;
