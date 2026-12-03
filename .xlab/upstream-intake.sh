@@ -44,6 +44,13 @@ if [ -z "${lookup}" ]; then
 fi
 
 git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "https://github.com/${upstream}.git"
+# In a blob:none partial clone (such as nix-v1 clone mode), mark upstream as a
+# promisor remote too so intake_plan.py's trial merge can lazily fetch blobs
+# that exist only in upstream rather than failing against origin alone.
+if [ "$(git config --bool --get remote.origin.promisor 2>/dev/null || echo false)" = "true" ]; then
+  git config remote.upstream.promisor true
+  git config remote.upstream.partialclonefilter blob:none
+fi
 git fetch --quiet --prune origin "+refs/heads/${base}:refs/remotes/origin/${base}" \
   "+refs/heads/master:refs/remotes/origin/master" "+refs/heads/intake/*:refs/remotes/origin/intake/*"
 git fetch --quiet --no-tags upstream "+refs/heads/master:refs/remotes/upstream/master"
