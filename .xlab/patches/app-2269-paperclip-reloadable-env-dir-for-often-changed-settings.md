@@ -1,6 +1,6 @@
 # Often-changed settings from a watched directory (`PAPERCLIP_RELOADABLE_ENV_DIR`), applied without a restart
 
-- Branch: `APP-2269-build-paperclip_reloadable_env_dir-for-often-changed-settings-app-279-build-1`
+- Branch: `APP-2269-build-paperclip_reloadable_env_dir-for-often-changed-settings-app-279-build-1` ([#249](https://github.com/applyinnovations/paperclip/pull/249))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: `upstream-pr` — nothing in it is fork-specific (any instance configured from a Kubernetes ConfigMap pays a rollout per setting change). The logic lives in new files (`server/src/services/reloadable-env.ts`, `server/src/services/reloadable-env-settings.ts`, `server/src/workspace-retention-config.ts`); the upstream edits are wiring: startup load, two consumer registrations, watch and close in `index.ts`, the retention parsing moved out of `loadConfig`, a per-sweep settings refresh in `execution-workspaces.ts`, and a lazily read retention period in `git-restore-point-ledger.ts`
 
