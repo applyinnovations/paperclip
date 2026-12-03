@@ -19,6 +19,7 @@ import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
@@ -1012,6 +1013,40 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].status).toBe("todo");
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect(deps.setRunStatus).not.toHaveBeenCalled();
+  });
+
+  it("still executes runs claimed earlier when a later claim hits a transient DB error", async () => {
+    const { company, agent: baseAgent, run } = await fixture("queued");
+    // Issue-less runs keep getAgent out of the post-commit execution-lock stamp,
+    // so the only lookup after the first run commits is the second claim's.
+    const [first] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user", contextSnapshot: {} })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } })
+      .where(eq(agents.id, baseAgent.id)).returning();
+    const [second] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "queued",
+      invocationSource: "on_demand", responsibleUserId: "queue-test-user", createdAt: new Date(first.createdAt.getTime() + 1000), contextSnapshot: {} }).returning();
+    // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
+    const serializationFailure = Object.assign(new Error("Failed query: update heartbeat_runs"), {
+      cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
+    });
+    const deps = callbacks(db);
+    // Fail only once the first run is claimed, i.e. while claiming the second.
+    deps.getAgent.mockImplementation(async () => {
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, first.id));
+      if (row?.status === "running") throw serializationFailure;
+      return agent;
+    });
+    const logged = vi.spyOn(logger, "error");
+    try {
+      await expect(createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id)).rejects.toBe(serializationFailure);
+      expect(logged).toHaveBeenCalledWith(expect.objectContaining({ runId: second.id, causeCode: "40001" }), expect.any(String));
+    } finally {
+      logged.mockRestore();
+    }
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(first.id);
+    const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.id, [first.id, second.id]));
+    expect(Object.fromEntries(rows.map(row => [row.id, row.status]))).toEqual({ [first.id]: "running", [second.id]: "queued" });
   });
 
   it("admits the same queued input after the external connection is repaired", async () => {
