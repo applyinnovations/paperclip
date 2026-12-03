@@ -1642,6 +1642,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const finishing = await seedQueuedIssueRunFixture();
     const failing = await seedQueuedIssueRunFixture();
     const stuck = await seedQueuedIssueRunFixture();
+    // A per-agent key satisfies the codex_local credential gate without a host login.
+    await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "test-placeholder" } } })
+      .where(inArray(agents.id, [finishing.agentId, failing.agentId, stuck.agentId]));
     let releaseFinishing!: () => void;
     let releaseFailing!: () => void;
     const finishingGate = new Promise<void>(resolve => { releaseFinishing = resolve; });
