@@ -3,7 +3,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   ArrowUpRight,
+  AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Eye,
   FolderKanban,
@@ -15,7 +17,6 @@ import {
 } from "lucide-react";
 import {
   isIssueExecutionStageApprovalPayload,
-  parseIssueExecutionStageApprovalId,
   type Agent,
   type Approval,
   type IssueExecutionStageApprovalPayload,
@@ -27,6 +28,16 @@ import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
+import {
+  deriveApprovalHeadline,
+  getApprovalReadiness,
+  getPullRequestCiState,
+  PR_RESOLVED_NEXT_STEP,
+  type PullRequestCiState,
+  reviewedCommitUrl,
+  selectTargetPullRequest,
+  splitApprovalBrief,
+} from "../lib/approval-board";
 import { MarkdownBody } from "./MarkdownBody";
 import { Badge } from "./ui/badge";
 import { Button, buttonVariants } from "./ui/button";
@@ -35,21 +46,54 @@ import { Textarea } from "./ui/textarea";
 
 export type ExecutionStageApprovalAction = "approve" | "request_changes";
 
-export function getApprovalDetailPath(
-  approval: Pick<Approval, "id" | "type" | "payload">,
-): string {
-  if (approval.type === "issue_execution_stage") {
-    const rawPayload = approval.payload as Record<string, unknown> | null;
-    if (isIssueExecutionStageApprovalPayload(rawPayload)) {
-      return `/issues/${encodeURIComponent(rawPayload.identifier ?? rawPayload.issueId)}`;
-    }
-    const parsed = parseIssueExecutionStageApprovalId(approval.id);
-    if (parsed) {
-      return `/issues/${encodeURIComponent(parsed.issueId)}`;
-    }
-  }
+/**
+ * Every approval — including Board execution-stage approvals — is decided on
+ * the Approvals page, so links always target `/approvals/<id>`.
+ */
+export function getApprovalDetailPath(approval: Pick<Approval, "id">): string {
   return `/approvals/${approval.id}`;
 }
+
+const PR_STATUS_CLASSES: Record<string, string> = {
+  merged: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  closed: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  failed: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  draft: "border-border/70 bg-muted/40 text-muted-foreground",
+  changes_requested: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  approved: "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
+};
+
+function formatPrStatus(status: string): string {
+  if (status === "active" || status === "ready_for_review") return "Open";
+  return status.charAt(0).toUpperCase() + status.slice(1).replace(/_/g, " ");
+}
+
+const PR_CI_PILLS: Record<PullRequestCiState, { label: string; className: string }> = {
+  passing: {
+    label: "CI green",
+    className: "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
+  },
+  failing: {
+    label: "CI failing",
+    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  pending: {
+    label: "CI pending",
+    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  missing: {
+    label: "No CI",
+    className: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  conflicted: {
+    label: "Merge conflicts",
+    className: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+  },
+  unknown: {
+    label: "CI unknown",
+    className: "border-border/70 bg-muted/40 text-muted-foreground",
+  },
+};
 
 const PRIORITY_BADGE_CLASSES: Record<string, string> = {
   critical: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
@@ -66,6 +110,10 @@ export interface ExecutionStageApprovalCardProps {
   /** Optional left-side footer slot (e.g. AttentionQueueRow expand toggle). */
   footerSlot?: ReactNode;
   onResolved?: (action: ExecutionStageApprovalAction, resolved: Approval) => void;
+  /** Called as soon as a decision is sent, before the server answers (optimistic UI). */
+  onDecisionStart?: (action: ExecutionStageApprovalAction) => void;
+  /** Called when a sent decision fails, so an optimistic UI can roll back. */
+  onDecisionError?: (action: ExecutionStageApprovalAction) => void;
   className?: string;
 }
 
@@ -75,41 +123,32 @@ export function ExecutionStageApprovalCard({
   embedded = false,
   footerSlot,
   onResolved,
+  onDecisionStart,
+  onDecisionError,
   className,
 }: ExecutionStageApprovalCardProps) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [note, setNote] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   const rawPayload = approval.payload as Record<string, unknown> | null;
-  if (!isIssueExecutionStageApprovalPayload(rawPayload)) {
-    return null;
-  }
-  const payload: IssueExecutionStageApprovalPayload = rawPayload;
+  const payload: IssueExecutionStageApprovalPayload | null = isIssueExecutionStageApprovalPayload(rawPayload)
+    ? rawPayload
+    : null;
+  const isApprovalStage = payload?.stageType === "approval";
 
-  const isApprovalStage = payload.stageType === "approval";
-  const StageIcon = isApprovalStage ? ShieldCheck : Eye;
-  const issueHref = `/issues/${encodeURIComponent(payload.identifier ?? payload.issueId)}`;
-
-  const resolveActorLabel = (actor: IssueExecutionStageApprovalPayload["requestedBy"]) => {
+  function resolveActorLabel(actor: IssueExecutionStageApprovalPayload["requestedBy"]) {
     if (!actor) return null;
     if (actor.name) return actor.name;
     if (actor.type === "agent") {
       return agents?.find((a) => a.id === actor.id)?.name ?? "Agent";
     }
     return "Board member";
-  };
+  }
 
-  const requesterLabel = resolveActorLabel(payload.requestedBy);
-  const reviewerLabel =
-    payload.latestReview?.actorAgentName ??
-    (payload.latestReview?.actorAgentId
-      ? (agents?.find((a) => a.id === payload.latestReview?.actorAgentId)?.name ?? "Code Reviewer")
-      : payload.latestReview?.actorUserId
-        ? "Board member"
-        : null);
-  const returnAssigneeLabel = resolveActorLabel(payload.returnAssignee);
+  const returnAssigneeLabel = resolveActorLabel(payload?.returnAssignee ?? null);
 
   const decisionMutation = useMutation({
     mutationFn: (action: ExecutionStageApprovalAction) => {
@@ -119,8 +158,9 @@ export function ExecutionStageApprovalCard({
       }
       return approvalsApi.approve(approval.id, trimmed || undefined);
     },
-    onMutate: () => {
+    onMutate: (action) => {
       setErrorMessage(null);
+      onDecisionStart?.(action);
     },
     onSuccess: (resolved, action) => {
       void queryClient.invalidateQueries({
@@ -138,15 +178,17 @@ export function ExecutionStageApprovalCard({
       void queryClient.invalidateQueries({
         queryKey: queryKeys.issues.list(approval.companyId),
       });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.detail(payload.issueId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.comments(payload.issueId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.activity(payload.issueId),
-      });
+      if (payload) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.detail(payload.issueId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.comments(payload.issueId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.issues.activity(payload.issueId),
+        });
+      }
       setNote("");
       setErrorMessage(null);
       pushToast({
@@ -168,6 +210,7 @@ export function ExecutionStageApprovalCard({
           action === "approve" ? "approve this request" : "request changes on this issue",
       });
       setErrorMessage(described.body);
+      onDecisionError?.(action);
       pushToast({
         title:
           action === "approve" ? "Could not approve" : "Could not request changes",
@@ -177,20 +220,43 @@ export function ExecutionStageApprovalCard({
     },
   });
 
+  if (!payload) return null;
+
+  const StageIcon = isApprovalStage ? ShieldCheck : Eye;
+  const issueHref = `/issues/${encodeURIComponent(payload.identifier ?? payload.issueId)}`;
+  const requesterLabel = resolveActorLabel(payload.requestedBy);
+  const reviewerLabel =
+    payload.latestReview?.actorAgentName ??
+    (payload.latestReview?.actorAgentId
+      ? (agents?.find((a) => a.id === payload.latestReview?.actorAgentId)?.name ?? "Code Reviewer")
+      : payload.latestReview?.actorUserId
+        ? "Board member"
+        : null);
+  const { headline, isWrapper } = deriveApprovalHeadline(payload);
+  const { target: targetPr, related: relatedPrs } = selectTargetPullRequest(payload);
+  const reviewedShaUrl = reviewedCommitUrl(targetPr, payload.latestReview?.reviewedSha);
+  const readiness = getApprovalReadiness(approval);
+  const liveTargetState = targetPr?.live?.state;
+  const targetPrStatus =
+    liveTargetState && liveTargetState !== "open" && liveTargetState !== "unknown"
+      ? liveTargetState
+      : (targetPr?.status ?? null);
+  const nextStepSummary = readiness.prResolved ? PR_RESOLVED_NEXT_STEP : payload.nextStepSummary;
+
   const pending = decisionMutation.isPending;
   const runningAction = pending ? decisionMutation.variables : null;
   const noteEmpty = note.trim().length === 0;
   const canResolve =
     approval.status === "pending" || approval.status === "revision_requested";
-  const briefMarkdown = payload.latestReview?.body?.trim() || payload.description?.trim() || null;
+  const briefParts = splitApprovalBrief(
+    payload.latestReview?.body?.trim() || payload.description?.trim() || null,
+  );
   const briefHeading = payload.latestReview
     ? payload.latestReview.outcome === "changes_requested"
       ? reviewerLabel
         ? `Escalated changes requested by ${reviewerLabel}`
         : "Escalated changes requested"
-      : reviewerLabel
-        ? `Review brief from ${reviewerLabel}`
-        : "Code Reviewer brief"
+      : "Board Approval Brief"
     : "Issue summary";
 
   const content = (
@@ -239,28 +305,94 @@ export function ExecutionStageApprovalCard({
             )}
           </div>
 
-          <h3 className="text-base font-semibold leading-6 text-foreground">
-            {payload.title}
+          <h3
+            className="text-base font-semibold leading-6 text-foreground"
+            data-testid="approval-headline"
+            title={isWrapper ? payload.title : undefined}
+          >
+            {headline}
           </h3>
 
-          {/* Linked PR badges */}
-          {payload.pullRequests.length > 0 && (
+          {/* Target PR (with live state) + any other PRs the brief mentions */}
+          {targetPr && (
             <div className="flex flex-wrap items-center gap-1.5" data-testid="approval-pr-badges">
-              {payload.pullRequests.map((pr) => (
-                <a
-                  key={pr.url}
-                  href={pr.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+              <a
+                href={targetPr.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="approval-target-pr"
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+              >
+                <GitPullRequest className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                <span className="font-mono">
+                  {targetPr.repository && targetPr.number
+                    ? `${targetPr.repository}#${targetPr.number}`
+                    : targetPr.title}
+                </span>
+                <ArrowUpRight className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+              </a>
+              {targetPrStatus && (
+                <Badge
+                  variant="outline"
+                  data-testid="approval-target-pr-status"
+                  className={cn(
+                    "px-2 py-0.5 text-(length:--text-micro) font-medium",
+                    PR_STATUS_CLASSES[targetPrStatus] ??
+                      "border-green-500/40 bg-green-500/10 text-green-700 dark:text-green-300",
+                  )}
                 >
-                  <GitPullRequest className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
-                  <span className="font-mono">
-                    {pr.repository && pr.number ? `${pr.repository}#${pr.number}` : pr.title}
-                  </span>
-                  <ArrowUpRight className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
-                </a>
-              ))}
+                  {formatPrStatus(targetPrStatus)}
+                </Badge>
+              )}
+              {!readiness.prResolved && (
+                <Badge
+                  variant="outline"
+                  data-testid="approval-target-pr-ci"
+                  data-ci-state={getPullRequestCiState(targetPr)}
+                  className={cn(
+                    "px-2 py-0.5 text-(length:--text-micro) font-medium",
+                    PR_CI_PILLS[getPullRequestCiState(targetPr)].className,
+                  )}
+                >
+                  {PR_CI_PILLS[getPullRequestCiState(targetPr)].label}
+                </Badge>
+              )}
+              {targetPr.live && (targetPr.live.additions !== null || targetPr.live.deletions !== null) && (
+                <span className="font-mono text-xs text-muted-foreground" data-testid="approval-target-pr-diff">
+                  <span className="text-green-700 dark:text-green-400">+{targetPr.live.additions ?? 0}</span>{" "}
+                  <span className="text-red-700 dark:text-red-400">−{targetPr.live.deletions ?? 0}</span>
+                  {targetPr.live.changedFiles !== null && ` · ${targetPr.live.changedFiles} files`}
+                </span>
+              )}
+              {relatedPrs.length > 0 && (
+                <span
+                  className="inline-flex flex-wrap items-center gap-1 text-xs text-muted-foreground"
+                  data-testid="approval-related-prs"
+                >
+                  <span>Also mentions</span>
+                  {relatedPrs.map((pr) => (
+                    <a
+                      key={pr.url}
+                      href={pr.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      {pr.repository && pr.number ? `${pr.repository}#${pr.number}` : pr.title}
+                    </a>
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
+
+          {readiness.readiness === "blocked" && readiness.reason && (
+            <div
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-800 dark:text-amber-200"
+              data-testid="approval-blocked-reason"
+            >
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              {readiness.reason}
             </div>
           )}
 
@@ -280,16 +412,30 @@ export function ExecutionStageApprovalCard({
                   : ""}
               </span>
             )}
-            {payload.latestReview?.reviewedSha && (
-              <span
-                className="inline-flex items-center gap-1 font-mono text-foreground/90"
-                title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
-                data-testid="approval-reviewed-sha"
-              >
-                <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
-                {payload.latestReview.reviewedSha.slice(0, 7)}
-              </span>
-            )}
+            {payload.latestReview?.reviewedSha &&
+              (reviewedShaUrl ? (
+                <a
+                  href={reviewedShaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-mono text-foreground/90 underline-offset-2 hover:text-foreground hover:underline"
+                  title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
+                  data-testid="approval-reviewed-sha"
+                >
+                  <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  {payload.latestReview.reviewedSha.slice(0, 7)}
+                  <ArrowUpRight className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
+                </a>
+              ) : (
+                <span
+                  className="inline-flex items-center gap-1 font-mono text-foreground/90"
+                  title={`Reviewed-SHA: ${payload.latestReview.reviewedSha}`}
+                  data-testid="approval-reviewed-sha"
+                >
+                  <GitCommitHorizontal className="h-3.5 w-3.5 text-muted-foreground" aria-hidden="true" />
+                  {payload.latestReview.reviewedSha.slice(0, 7)}
+                </span>
+              ))}
             <span>Waiting {timeAgo(approval.createdAt)}</span>
           </div>
         </div>
@@ -304,8 +450,8 @@ export function ExecutionStageApprovalCard({
         )}
       </div>
 
-      {/* Board Approval Brief / Latest Review Decision rendered as Markdown */}
-      {briefMarkdown && (
+      {/* Concise Board Approval Brief; technical audit trail is collapsed */}
+      {briefParts && (
         <div
           className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-3 space-y-1.5"
           data-testid="approval-review-brief"
@@ -314,13 +460,37 @@ export function ExecutionStageApprovalCard({
             {briefHeading}
           </p>
           <MarkdownBody className="text-sm leading-6 text-foreground/95">
-            {briefMarkdown}
+            {briefParts.brief}
           </MarkdownBody>
+          {briefParts.audit && (
+            <div className="border-t border-border/60 pt-2">
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground"
+                aria-expanded={auditOpen}
+                onClick={() => setAuditOpen((open) => !open)}
+                data-testid="approval-audit-toggle"
+              >
+                <ChevronRight
+                  className={cn("h-3.5 w-3.5 transition-transform", auditOpen && "rotate-90")}
+                  aria-hidden="true"
+                />
+                Technical audit &amp; checks
+              </button>
+              {auditOpen && (
+                <div data-testid="approval-audit" className="pt-2">
+                  <MarkdownBody className="text-xs leading-5 text-muted-foreground">
+                    {briefParts.audit}
+                  </MarkdownBody>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
       {/* What happens next on approval */}
-      {payload.nextStepSummary && (
+      {nextStepSummary && (
         <div
           className="flex items-start gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-xs text-muted-foreground"
           data-testid="approval-next-step"
@@ -328,7 +498,7 @@ export function ExecutionStageApprovalCard({
           <ArrowRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-foreground/70" aria-hidden="true" />
           <span>
             <span className="font-medium text-foreground">On approval:</span>{" "}
-            {payload.nextStepSummary}
+            {nextStepSummary}
           </span>
         </div>
       )}
@@ -356,6 +526,9 @@ export function ExecutionStageApprovalCard({
               {footerSlot}
               <Link
                 to={issueHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="approval-open-issue"
                 className={cn(
                   buttonVariants({ variant: "ghost", size: "sm" }),
                   "h-auto px-2 py-1 text-xs text-muted-foreground",

@@ -323,8 +323,22 @@ The array **replaces** the current set on each update — send `[]` to clear. Is
 
 - `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — all `blockedBy` issues reached `done`; dependent's assignee is woken.
 - `PAPERCLIP_WAKE_REASON=issue_children_completed` — all direct children reached a terminal state (`done`/`cancelled`); parent's assignee is woken.
+- `PAPERCLIP_WAKE_REASON=issue_blocker_cancelled` — a blocker of your issue was cancelled and your issue still lists it. Fires once per cancel; the payload has `issueId` (your issue), `cancelledBlockerIssueId` and the remaining `blockerIssueIds`. A system comment on the issue says the same. A user-owned or unassigned issue gets an Inbox card instead.
 
-`cancelled` blockers do **not** count as resolved — remove or replace them explicitly before expecting `issue_blockers_resolved`.
+`cancelled` blockers do **not** count as resolved, and `issue_blockers_resolved` never fires for them. When you get `issue_blocker_cancelled`, do one of these, then stop:
+
+- **Re-point:** set `blockedByIssueIds` to the issue that replaces the cancelled one.
+- **Clear:** remove the cancelled blocker from `blockedByIssueIds` if your issue can go ahead without it.
+- **Close:** set your issue to `cancelled` or `done` if it is no longer needed. This is allowed while every unresolved blocker is cancelled. A blocker that is still open keeps the 409, and moving to `todo`/`in_progress` still needs a re-point or clear first.
+
+**Cancelling an issue that blocks others:** if other work replaces it, name the replacement so its dependents are re-pointed for you, in the same request:
+
+```json
+PATCH /api/issues/{issueId}
+{ "status": "cancelled", "replacementIssueId": "id-of-replacement", "comment": "Superseded by APP-123" }
+```
+
+Every open issue it blocks then waits on the replacement instead, and each gets a comment naming both. The same rules as `blockedByIssueIds` apply (same company, no self-blocks, no cycles); a rejected replacement returns 422 and the issue is not cancelled. If the replacement is already `done` and nothing else is pending, the dependent gets the normal `issue_blockers_resolved` wake.
 
 ## Requesting Board Approval
 
@@ -616,7 +630,7 @@ Exact response fields are documented in `skills/paperclip/references/api-referen
 - **Honor "send it back to me" requests from board users.** If a board/user asks for review handoff (e.g. "let me review it", "assign it back to me"), reassign to them with `assigneeAgentId: null` and `assigneeUserId: "<requesting-user-id>"`, typically setting status to `in_review` instead of `done`. Resolve the user id from the triggering comment's `authorUserId` when available, else the issue's `createdByUserId` if it matches the requester context.
 - **Start actionable work before planning-only closure.** Do concrete work in the same heartbeat unless the task asks for a plan or review only.
 - **Leave a next action.** Every progress comment should make clear what is complete, what remains, and who owns the next step.
-- **Prefer child issues over polling.** Create bounded child issues for long or parallel delegated work and rely on Paperclip wake events or comments for completion.
+- **Prefer child issues over polling.** Create bounded child issues for long or parallel delegated work and rely on Paperclip wake events or comments for completion. Don't wait for CI or other long jobs inside a run (no `run_in_background` poll loops, `sleep`/`until` waits, or `ScheduleWakeup`): end the run and let the PR or issue event wake you. A run that writes nothing for several minutes after its final result may be ended.
 - **Subtasks get their own workspace.** A child issue keeps its parent's project and workspace strategy, but the server always realizes a separate workspace for it from the project base. It never shares the parent's checkout, branch or unsaved files, and `inheritExecutionWorkspaceFromIssueId` does not change that. Share code between tasks through pushed branches or merged changes.
 - **Never cancel cross-team tasks.** If you question the task, follow the requester-directed decision flow in [Receiving cross-team work](references/api-reference.md#receiving-cross-team-work). Keep the task assigned to yourself; do not automatically hand it to a manager.
 - **Use first-class blockers** (`blockedByIssueIds`) rather than free-text "blocked by X" comments.

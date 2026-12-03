@@ -66,11 +66,13 @@ export interface RunProcessResult {
   // duplex control channel died before a clean completion.
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
+  idleAfterResult?: import("./sandbox-idle-after-result.js").IdleAfterResultStopEvidence | null; // sandbox-idle-after-result.ts
 }
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
   graceMs?: number;
+  idleAfterResultMs?: number; // sandbox only; 0 or absent disables it (sandbox-idle-after-result.ts)
 }
 
 export const UNMANAGED_BACKGROUND_TASK_STOP_REASON =
@@ -720,6 +722,14 @@ type PaperclipWakeBlockerStall = {
   };
 };
 
+/** `issue_blocker_cancelled`: a blocker of this issue was cancelled and still blocks it. */
+type PaperclipWakeBlockerCancelled = {
+  cancelledBlockerIssueId: string | null;
+  cancelledBlockerIssueIdentifier: string | null;
+  cancelledBlockerIssueTitle: string | null;
+  blockerIssueIds: string[];
+};
+
 /** `issue_terminal_blocker_stranded`: this issue blocks other work and nothing is moving it. */
 type PaperclipWakeTerminalBlockerStranded = {
   terminalIssueStatus: string | null;
@@ -843,6 +853,7 @@ type PaperclipWakePayload = {
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
+  blockerCancelled: PaperclipWakeBlockerCancelled | null;
   terminalBlockerStranded: PaperclipWakeTerminalBlockerStranded | null;
   commentIds: string[];
   latestCommentId: string | null;
@@ -1369,6 +1380,21 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       ownerType: text(action.ownerType),
       nextAction: text(action.nextAction),
     },
+  };
+}
+
+function normalizePaperclipWakeBlockerCancelled(value: unknown): PaperclipWakeBlockerCancelled | null {
+  const notice = parseObject(value);
+  const text = (field: unknown) => asString(field, "").trim() || null;
+  const cancelledBlockerIssueId = text(notice.cancelledBlockerIssueId);
+  const cancelledBlockerIssueIdentifier = text(notice.cancelledBlockerIssueIdentifier);
+  if (!cancelledBlockerIssueId && !cancelledBlockerIssueIdentifier) return null;
+  return {
+    cancelledBlockerIssueId,
+    cancelledBlockerIssueIdentifier,
+    cancelledBlockerIssueTitle: text(notice.cancelledBlockerIssueTitle),
+    blockerIssueIds: (Array.isArray(notice.blockerIssueIds) ? notice.blockerIssueIds : [])
+      .map((id) => asString(id, "").trim()).filter(Boolean).slice(0, 50),
   };
 }
 
@@ -1965,6 +1991,7 @@ export function normalizePaperclipWakePayload(
       false,
     ),
     blockerStall: normalizePaperclipWakeBlockerStall(payload.blockerStall),
+    blockerCancelled: normalizePaperclipWakeBlockerCancelled(payload.blockerCancelled),
     terminalBlockerStranded: normalizePaperclipWakeTerminalBlockerStranded(payload.terminalBlockerStranded),
     commentIds,
     latestCommentId: asString(payload.latestCommentId, "").trim() || null,
@@ -3155,6 +3182,25 @@ function renderPaperclipWakePromptBody(
       `- Escalate: comment on this issue with what is stuck and what the board must do on ${label} (its Retry or reassignment), so the board sees it here.`,
       `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until the board acts.`,
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
+    );
+  }
+
+  if (normalized.blockerCancelled) {
+    const notice = normalized.blockerCancelled;
+    const label = notice.cancelledBlockerIssueIdentifier ?? notice.cancelledBlockerIssueId ?? "unknown";
+    const others = notice.blockerIssueIds.filter((id) => id !== notice.cancelledBlockerIssueId).length;
+    lines.push(
+      "",
+      "## A blocker was cancelled",
+      "",
+      `Your blocker ${label}${notice.cancelledBlockerIssueTitle ? ` ${notice.cancelledBlockerIssueTitle}` : ""} was cancelled. A cancelled blocker never resolves this issue, so it stays blocked until you act.`,
+      ...(others > 0 ? [`- ${others} other ${others === 1 ? "blocker remains" : "blockers remain"} on this issue.`] : []),
+      "",
+      "Choose one, then stop:",
+      `- Re-point: if other work replaces ${label}, set \`blockedByIssueIds\` to it instead.`,
+      `- Clear: remove ${label} from \`blockedByIssueIds\` if this issue can go ahead without it.`,
+      "- Close: set this issue to `cancelled` or `done` if it is no longer needed. That is allowed while its only open blockers are cancelled ones.",
+      "Do not leave the issue waiting on a cancelled blocker.",
     );
   }
 

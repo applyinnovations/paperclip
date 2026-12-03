@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import { shellQuote } from "./ssh.js";
+import { createSandboxRunProcessControl, type SandboxRunProcessControl } from "./sandbox-run-process-control.js";
 
 // Sandbox providers execute commands through batch RPCs, so agent CLI output
 // normally only reaches the host when the process exits. This module streams
@@ -45,6 +46,8 @@ export interface SandboxRunLogTailHandle {
   finish(finalBatch: { stdout: string; stderr: string }): Promise<void>;
   /** Stop the poll loop without emitting anything further (error path). */
   abort(): Promise<void>;
+  /** Stop and count the wrapped CLI and its children (sandbox-run-process-control.ts). */
+  processControl?: SandboxRunProcessControl;
 }
 
 export interface SandboxRunLogTailFactory {
@@ -111,6 +114,7 @@ export function createSandboxRunLogTailFactory(
     let sink: SandboxRunLogSink | null = null;
     let stopped = false;
     let degraded = false;
+    const processControl = createSandboxRunProcessControl({ runner: options.runner, shellCommand, remoteCwd: options.remoteCwd, logsDir: options.logsDir, baseName, env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE }, timeoutMs: tickTimeoutMs, isStreaming: () => !degraded });
     let loopPromise: Promise<void> | null = null;
     let wakeSleep: (() => void) | null = null;
 
@@ -215,7 +219,7 @@ export function createSandboxRunLogTailFactory(
 
     return {
       wrapCommand(command, args) {
-        const quotedInvocation = [command, ...args].map(shellQuote).join(" ");
+        const quotedInvocation = processControl.wrapInvocation(command, args);
         // Tee stdout/stderr into tailable log files while keeping both
         // streams flowing to the provider result. fd 3 carries the real
         // stdout out of the inner group so stderr can ride the inner pipe
@@ -271,6 +275,7 @@ export function createSandboxRunLogTailFactory(
       async abort() {
         await stopLoop();
       },
+      processControl,
     };
   }
 

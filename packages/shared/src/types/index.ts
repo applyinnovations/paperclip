@@ -727,6 +727,7 @@ export type {
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
   IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
   IssueScheduledRetry,
@@ -862,6 +863,10 @@ export type {
   IssueExecutionStageApprovalActor,
   IssueExecutionStageApprovalPayload,
   IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
   IssueExecutionStageApprovalReviewSummary,
 } from "./approval.js";
 export type {

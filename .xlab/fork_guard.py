@@ -3,26 +3,43 @@
 
     fork_guard.py check BASE [HEAD]   fail a pull request that breaks a rule
     fork_guard.py report [REV]        list the deny-list matches in the tree at
-                                      REV (default HEAD) that upstream's release
-                                      does not have; never fails
+                                      REV (default HEAD) that its upstream
+                                      reference does not have; never fails
+    fork_guard.py patches [REV]       print the carried-patch table built from
+                                      .xlab/patches/ at REV (default HEAD) and
+                                      the upstream commit it is based on;
+                                      never fails on content
+
+The upstream reference of a revision is the newest upstream commit it
+contains, from upstream's own history: the newest upstream master commit
+it contains (a weekly or expedited checkpoint), unless that is older than
+the newest upstream stable release it contains (release tags are cut on a
+branch off master), in which case that release. A revision with no master
+commit newer than its release, such as xlab before its first checkpoint,
+keeps the release.
 
 `check` compares HEAD with its merge base with BASE (the target branch) and
 fails when the pull request:
 
   1. migrations: adds, edits or deletes anything under MIGRATIONS (SQL,
-     journal, snapshots) unless the path then matches, byte for byte, the
-     newest upstream stable release HEAD contains. The fork never authors a
-     migration; an upstream intake brings upstream's unchanged.
+     journal, snapshots) unless the path then matches, byte for byte, HEAD's
+     upstream reference. The fork never authors a migration; an upstream
+     intake brings upstream's unchanged, released or not.
   2. deployment names: adds a line (or a file path) outside .xlab/ and
      .tekton/ that contains a term from .xlab/fork-guard-denylist.txt, unless
-     upstream's release has that same line in that file.
+     the upstream reference has that same line in that file.
   3. patch record: changes anything outside .xlab/, .tekton/ and OWNERS
-     without changing .xlab/PATCHES.md. Not applied to an upstream intake,
-     which merges a release BASE does not contain yet.
+     without adding, editing or deleting a .xlab/patches/<slug>.md. Not
+     applied to an upstream intake, whose upstream reference BASE does not
+     contain yet. Always: every added or edited file under .xlab/patches/
+     must be <slug>.md with slug [a-z0-9-]+, one "# " title and non-empty
+     "Branch:" and "Upstream status:" lines, and the retired shared ledger
+     .xlab/PATCHES.md must not come back. Patch files are read with git show,
+     as data; nothing in them is executed.
 
-Upstream's release tags are fetched from FORK_GUARD_UPSTREAM_URL (default
-upstream on GitHub) into refs/fork-guard/upstream-tags/ unless
-FORK_GUARD_NO_FETCH=1. The deny-list is read from BASE (falling back to HEAD
+Upstream's release tags and master are fetched from FORK_GUARD_UPSTREAM_URL
+(default upstream on GitHub) into refs/fork-guard/upstream-tags/ and
+MASTER_REF unless FORK_GUARD_NO_FETCH=1. The deny-list is read from BASE (falling back to HEAD
 when BASE predates it). Stdlib only. Exit status: 0 pass, 1 violations,
 2 usage or git errors.
 """
@@ -35,11 +52,14 @@ import sys
 
 UPSTREAM_URL = "https://github.com/paperclipai/paperclip.git"
 TAGS_NS = "refs/fork-guard/upstream-tags/"
+MASTER_REF = "refs/fork-guard/upstream-master"
 RELEASE_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 MIGRATIONS = "packages/db/src/migrations/"
 FORK_DIRS = (".xlab/", ".tekton/")
 FORK_FILES = ("OWNERS",)
-PATCHES = ".xlab/PATCHES.md"
+PATCHES_DIR = ".xlab/patches/"
+PATCH_FILE_RE = re.compile(r"^\.xlab/patches/([a-z0-9-]+)\.md$")
+LEGACY_LEDGER = ".xlab/PATCHES.md"
 DENYLIST = ".xlab/fork-guard-denylist.txt"
 
 
@@ -129,9 +149,10 @@ def fetch_upstream_tags():
     if os.environ.get("FORK_GUARD_NO_FETCH") == "1":
         return
     url = os.environ.get("FORK_GUARD_UPSTREAM_URL", UPSTREAM_URL)
-    # Trees only: the blobs compared below belong to a release HEAD contains,
-    # so the checkout already has them.
-    git("fetch", "--quiet", "--no-tags", "--filter=blob:none", url, f"+refs/tags/v*:{TAGS_NS}v*")
+    # Trees only: the blobs compared below belong to an upstream commit HEAD
+    # contains, so the checkout already has them.
+    git("fetch", "--quiet", "--no-tags", "--filter=blob:none", url, f"+refs/tags/v*:{TAGS_NS}v*",
+        f"+refs/heads/master:{MASTER_REF}")
 
 
 def releases():
@@ -148,6 +169,34 @@ def newest_release_in(rev):
     for ref in releases():
         if is_ancestor(ref, rev):
             return ref
+    return None
+
+
+class Reference:
+    """An upstream commit a revision contains, and how to name it."""
+
+    def __init__(self, rev, name):
+        self.rev, self.name = rev, name
+
+    def __str__(self):
+        return self.name
+
+
+def newest_master_commit_in(rev):
+    if git("rev-parse", "--verify", "--quiet", f"{MASTER_REF}^{{commit}}", check=False).returncode != 0:
+        return None
+    result = git("merge-base", rev, MASTER_REF, check=False)
+    return result.stdout.decode().strip() or None
+
+
+def upstream_reference(rev):
+    """The newest upstream commit rev contains (module docstring), or None."""
+    release = newest_release_in(rev)
+    checkpoint = newest_master_commit_in(rev)
+    if checkpoint and not (release and is_ancestor(checkpoint, release)):
+        return Reference(checkpoint, f"master@{checkpoint[:12]}")
+    if release:
+        return Reference(release, release[len(TAGS_NS):])
     return None
 
 
@@ -177,8 +226,8 @@ def changed_paths(base, head):
     return [p for p in raw.decode(errors="surrogateescape").split("\0") if p]
 
 
-def added_paths(base, head):
-    raw = git("diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", base, head).stdout
+def added_paths(base, head, diff_filter="A"):
+    raw = git("diff", "--name-only", "--no-renames", f"--diff-filter={diff_filter}", "-z", base, head).stdout
     return [p for p in raw.decode(errors="surrogateescape").split("\0") if p]
 
 
@@ -217,13 +266,13 @@ def unquote(path):
 
 # --- rules -----------------------------------------------------------------
 
-def check_migrations(head, release, changed):
+def check_migrations(head, reference, changed):
     touched = [p for p in changed if p.startswith(MIGRATIONS)]
     if not touched:
         return []
     ours = tree_entries(head, MIGRATIONS)
-    theirs = tree_entries(release, MIGRATIONS) if release else {}
-    where = release[len(TAGS_NS):] if release else "no upstream release (HEAD contains none)"
+    theirs = tree_entries(reference.rev, MIGRATIONS) if reference else {}
+    where = reference.name if reference else "no upstream commit (HEAD contains none)"
     problems = []
     for path in touched:
         if ours.get(path) != theirs.get(path):
@@ -232,7 +281,8 @@ def check_migrations(head, release, changed):
     return problems
 
 
-def check_names(merge_base, head, release, patterns):
+def check_names(merge_base, head, reference, patterns):
+    release = reference.rev if reference else None
     problems = []
     upstream_lines = {}
 
@@ -254,32 +304,83 @@ def check_names(merge_base, head, release, patterns):
     return problems
 
 
-def check_patches(changed):
+# --- patch files -------------------------------------------------------------
+
+def parse_patch(text):
+    """(title, branch, upstream status, why) from a patch file, leniently.
+
+    titles holds every "# " line outside code fences; a valid file has one.
+    """
+    titles, branch, status, why, fenced = [], None, None, [], False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("# "):
+            titles.append(line[2:].strip())
+            continue
+        field = re.match(r"^(?:[-*]\s+)?(Branch|Upstream status):(.*)$", stripped) if not fenced else None
+        if field and field.group(1) == "Branch" and branch is None:
+            branch = field.group(2).strip()
+        elif field and field.group(1) == "Upstream status" and status is None:
+            status = field.group(2).strip()
+        else:
+            why.append(stripped)
+    return titles, branch, status, " ".join(" ".join(why).split())
+
+
+def patch_file_problems(path, text):
+    if not PATCH_FILE_RE.match(path):
+        return [f"{path}: not a patch file; use {PATCHES_DIR}<slug>.md with a slug of [a-z0-9-]+"]
+    titles, branch, status, _ = parse_patch(text)
+    problems = []
+    if len(titles) != 1 or not titles[0]:
+        problems.append(f"{path}: needs exactly one non-empty '# ' title line, has {len(titles)}")
+    if not branch:
+        problems.append(f"{path}: needs a non-empty '- Branch:' line")
+    if not status:
+        problems.append(f"{path}: needs a non-empty '- Upstream status:' line")
+    return problems
+
+
+def show(rev, path):
+    return git("show", f"{rev}:{path}").stdout.decode(errors="replace")
+
+
+def check_patches(merge_base, head, changed, intake):
+    problems = []
+    if LEGACY_LEDGER in changed and git("cat-file", "-e", f"{head}:{LEGACY_LEDGER}", check=False).returncode == 0:
+        problems.append(f"{LEGACY_LEDGER}: the shared ledger is retired; take its deletion and record the change"
+                        f" in {PATCHES_DIR}<slug>.md instead (.xlab/README.md, 'Open PR conflicts on PATCHES.md')")
+    for path in added_paths(merge_base, head, "AM"):
+        if path.startswith(PATCHES_DIR):
+            problems += patch_file_problems(path, show(head, path))
     patched = [p for p in changed if not is_fork_path(p)]
-    if not patched or PATCHES in changed:
-        return []
-    listed = ", ".join(patched[:5]) + (f" and {len(patched) - 5} more" if len(patched) > 5 else "")
-    return [f"changes {listed} without updating {PATCHES}: add or update the change's row"]
+    recorded = any(PATCH_FILE_RE.match(p) for p in changed)
+    if patched and not recorded and not intake:
+        listed = ", ".join(patched[:5]) + (f" and {len(patched) - 5} more" if len(patched) > 5 else "")
+        problems.append(f"changes {listed} without recording it: add, update or delete the change's"
+                        f" {PATCHES_DIR}<slug>.md")
+    return problems
 
 
 def cmd_check(base, head):
     fetch_upstream_tags()
     merge_base = out("merge-base", base, head)
-    release = newest_release_in(head)
-    intake = release is not None and not is_ancestor(release, base)
+    reference = upstream_reference(head)
+    intake = reference is not None and not is_ancestor(reference.rev, base)
     changed = changed_paths(merge_base, head)
     patterns = compile_terms(load_denylist(base, head))
 
-    name = release[len(TAGS_NS):] if release else None
     if intake:
-        print(f"fork-guard: upstream intake of {name}; the patch-record rule does not apply")
-    print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {name}")
+        print(f"fork-guard: upstream intake of {reference}; no patch record is required")
+    print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {reference}")
 
     failed = False
     rules = [
-        ("migrations", check_migrations(head, release, changed)),
-        ("deployment names", check_names(merge_base, head, release, patterns)),
-        ("patch record", [] if intake else check_patches(changed)),
+        ("migrations", check_migrations(head, reference, changed)),
+        ("deployment names", check_names(merge_base, head, reference, patterns)),
+        ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
     for rule, problems in rules:
         if problems:
@@ -294,7 +395,8 @@ def cmd_check(base, head):
 
 def cmd_report(rev):
     fetch_upstream_tags()
-    release = newest_release_in(rev)
+    reference = upstream_reference(rev)
+    release = reference.rev if reference else None
     terms = load_denylist(rev)
     patterns = compile_terms(terms)
     excludes = [f":(exclude){d}" for d in FORK_DIRS] + [f":(exclude){f}" for f in FORK_FILES]
@@ -322,9 +424,43 @@ def cmd_report(rev):
             count += 1
             files.add(path)
             print(f"{path}:{lineno}: {', '.join(hits)}: {text.strip()[:160]}")
-    name = release[len(TAGS_NS):] if release else "none"
+    name = reference.name if reference else "none"
     print(f"fork-guard report: {count} lines in {len(files)} files at {rev} outside .xlab/, .tekton/ and OWNERS,"
           f" not counting lines upstream {name} has (not blocking)")
+    return 0
+
+
+def cell(text):
+    return (text or "").replace("|", "\\|")
+
+
+def cmd_patches(rev):
+    try:
+        fetch_upstream_tags()
+        reference = upstream_reference(rev)
+    except GitError as err:
+        print(f"fork-guard: {err}", file=sys.stderr)
+        reference = None
+    rows = []
+    for path in sorted(tree_entries(rev, PATCHES_DIR)):
+        if not path.endswith(".md"):
+            continue
+        titles, branch, status, why = parse_patch(show(rev, path))
+        title = titles[0] if titles else path[len(PATCHES_DIR):]
+        rows.append((title, branch, why, status))
+    print("# Carried patches\n")
+    if reference and reference.rev.startswith(TAGS_NS):
+        tag = reference.name
+        print(f"Base: upstream [`{tag}`](https://github.com/paperclipai/paperclip/releases/tag/{tag}).\n")
+    elif reference:
+        print(f"Base: upstream [`{reference}`](https://github.com/paperclipai/paperclip/commit/{reference.rev}).\n")
+    else:
+        print("Base: unknown (no upstream commit found in the history).\n")
+    print("| Change | Branch | Why we carry it | Upstream status |")
+    print("| --- | --- | --- | --- |")
+    for row in rows:
+        print("| " + " | ".join(cell(c) for c in row) + " |")
+    print(f"\n{len(rows)} carried patches in {PATCHES_DIR} at {rev}.")
     return 0
 
 
@@ -334,6 +470,8 @@ def main(argv):
             return cmd_check(argv[1], argv[2] if len(argv) == 3 else "HEAD")
         if len(argv) in (1, 2) and argv[0] == "report":
             return cmd_report(argv[1] if len(argv) == 2 else "HEAD")
+        if len(argv) in (1, 2) and argv[0] == "patches":
+            return cmd_patches(argv[1] if len(argv) == 2 else "HEAD")
     except GitError as err:
         print(f"fork-guard: {err}", file=sys.stderr)
         return 2

@@ -414,6 +414,7 @@ export {
   ISSUE_RECOVERY_ACTION_OWNER_TYPES,
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
   ISSUE_BLOCKER_STALL_RELATIONS,
   ISSUE_RECOVERY_ACTION_OUTCOMES,
   pluginOperationIssueOriginKind,
@@ -1142,6 +1143,7 @@ export type {
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
   IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   IssueWatchdog,
   IssueWatchdogStatus,
   IssueWatchdogSummary,
@@ -1264,6 +1266,10 @@ export type {
   IssueExecutionStageApprovalActor,
   IssueExecutionStageApprovalPayload,
   IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
   IssueExecutionStageApprovalReviewSummary,
   BudgetPolicy,
   BudgetPolicySummary,
@@ -1722,7 +1728,13 @@ export {
   parseIssueReferenceHref,
   type IssueReferenceMatch,
 } from "./issue-references.js";
-export { REVIEWED_SHA_TRAILER_KEY, parseReviewedSha } from "./reviewed-sha.js";
+export {
+  REVIEWED_SHA_TRAILER_KEY,
+  REVIEWED_TARGET_NO_PR,
+  REVIEWED_TARGET_TRAILER_KEY,
+  parseReviewedSha,
+  parseReviewedTarget,
+} from "./reviewed-sha.js";
 
 export {
   anchorSnapshotToSelector,
