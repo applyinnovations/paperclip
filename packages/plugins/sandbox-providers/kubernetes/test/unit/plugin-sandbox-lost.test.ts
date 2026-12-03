@@ -129,6 +129,27 @@ describe("onEnvironmentExecute when the sandbox pod is lost", () => {
     expect(h.execCalls).toBe(0);
   });
 
+  // APP-2720: the post-run git-delta export hit a pod that was already gone.
+  // The exec upgrade fails at once with a 404; that must come back as a
+  // sandbox loss, not as a `timedOut` result the host labels with the whole
+  // 600 s restore budget.
+  it("reports the loss, not a timeout, when the exec upgrade 404s because the pod is gone", async () => {
+    await execute("pc-lost-export-404");
+    h.execError = new Error("Unexpected server response: 404");
+    h.pod = null;
+    const result = await execute("pc-lost-export-404");
+    expect(result.exitCode).toBeNull();
+    expect(result.timedOut).toBe(false);
+    expect(result.stderr).toContain(SANDBOX_LOST_MARKER);
+    expect(result.metadata).toMatchObject({ sandboxLost: { workspaceExportable: false } });
+
+    // Later execs on the lease (the export's retries) fail fast without exec'ing.
+    const callsAfterLoss = h.execCalls;
+    const retry = await execute("pc-lost-export-404");
+    expect(retry.stderr).toContain(SANDBOX_LOST_MARKER);
+    expect(h.execCalls).toBe(callsAfterLoss);
+  });
+
   it("reports the loss when the exec WebSocket drops because the pod is terminating", async () => {
     await execute("pc-lost-terminating");
     h.execError = new Error("WebSocket closed");
