@@ -19,6 +19,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailab
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
+import { isSandboxLostRun, sandboxLostErrorCode } from "../sandbox-lost.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -491,7 +492,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
+            ? (sandboxLostErrorCode(adapterResult.errorMessage, output.stderrExcerpt) ??
+              adapterResult.errorCode ??
               recordedResponsibleUserDenialCode ??
               "adapter_failed")
             : null;
@@ -973,7 +975,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       } else if (
         outcome === "failed" &&
-        readTransientRecoveryContractFromRun(livenessRun)
+        (readTransientRecoveryContractFromRun(livenessRun) || isSandboxLostRun(livenessRun))
       ) {
         await scheduleBoundedRetryForRun(livenessRun, agent);
       } else if (
@@ -1151,6 +1153,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       nonRetryablePreflightFailureCode(err) ??
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
+      sandboxLostErrorCode(err) ??
       "adapter_failed";
     logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId }, "heartbeat execution failed");
 
@@ -1285,7 +1288,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ) {
         await finalizeIssueCommentPolicy(livenessRun, agent);
       }
-      await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+      if (isSandboxLostRun(livenessRun)) await scheduleBoundedRetryForRun(livenessRun, agent);
+      else await scheduleInteractionContinuationInfrastructureRetryIfEligible(
         livenessRun,
         agent,
       );
@@ -1438,6 +1442,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       repositoryCatalogUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
+      sandboxLostErrorCode(outerErr) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
       configurationIncompleteSetupFailure?.code ??

@@ -128,6 +128,19 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
+  it("gives every caller the sandbox-loss wait and reports its exhaustion", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), status: "failed", errorCode: "sandbox_lost", scheduledRetryReason: "sandbox_lost_wait", scheduledRetryAttempt: 10,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(run, { adapterType: "claude_local" } as Agent);
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      retryExhaustion: { retryReason: "sandbox_lost_wait", scheduledRetryAttempt: 10, maxAttempts: 10 },
+    }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it("leaves successor work to the committed case handoff without retry escalation", async () => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -389,6 +402,23 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(isResolvedInteractionContinuationWakeContext(successor!.contextSnapshot)).toBe(true);
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "runner_revision_wait" });
+  });
+
+  it("schedules a lost sandbox on its own long lane without spending failure retries", async () => {
+    const { run, agent } = await fixture();
+    const snapshot = { ...run.contextSnapshot, executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } };
+    // A conversation adapter's failed run carries the continuation policy, so
+    // the retry continues the conversation instead of replaying provider work.
+    const [failed] = await db.update(heartbeatRuns).set({ status: "failed", errorCode: "sandbox_lost", contextSnapshot: snapshot,
+      resultJson: { conversationContinuation: "continue_conversation_v1" } })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    // Both transient retries are already spent; a lost sandbox still waits.
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent, { now });
+    expect(result).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: 10 });
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "sandbox_lost_wait", scheduledRetryAttempt: 1 });
+    expect(successor!.scheduledRetryAt!.getTime()).toBe(now.getTime() + 120_000);
+    expect(successor!.contextSnapshot).toMatchObject({ wakeReason: "sandbox_lost_retry", executionRetryAccounting: { failureRetries: 2 } });
   });
 
   it("resolves current skills on a retry while retaining the failed attempt snapshot", async () => {

@@ -1,4 +1,5 @@
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
+import { SANDBOX_LOST_WAIT_RETRY_REASON } from "./sandbox-lost.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 
 /**
@@ -15,6 +16,8 @@ export const INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS = PROVIDER_ATTEMPT_CREDI
 const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", RUNNER_REVISION_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON,
+  // Waiting for a lost sandbox's replacement pod is a capacity wait, not a failure.
+  SANDBOX_LOST_WAIT_RETRY_REASON,
 ]);
 
 type RetryRun = {

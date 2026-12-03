@@ -1295,6 +1295,43 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
   });
 
+  // The scheduler puts a sandbox_lost run on its own lane (sandbox-lost-retry.test.ts).
+  describe("a lost sandbox", () => {
+    const lost = "[paperclip:sandbox_lost] Sandbox pod pc-abc was replaced (uid a -> b)";
+
+    it("classifies a failed adapter result from its stderr and waits on the sandbox-loss lane", async () => {
+      const f = await fixture();
+      f.input.output = { ...f.input.output, stderrExcerpt: `agent output\n${lost}\n` };
+      await f.completion.completeRun({ ...f.input, adapterResult: { exitCode: null, signal: null, timedOut: false,
+        errorMessage: "Process exited without an exit code", errorCode: "duplex_channel_lost" } });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    });
+
+    it("keeps an ordinary adapter failure as adapter_failed", async () => {
+      const f = await fixture();
+      await f.completion.completeRun({ ...f.input, adapterResult: { exitCode: 1, signal: null, timedOut: false, errorMessage: "exit 1" } });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    });
+
+    it("classifies a thrown adapter failure and waits on the sandbox-loss lane", async () => {
+      const f = await fixture();
+      await f.completion.failRun(f.failure(new Error("Plugin call failed", { cause: new Error(lost) })));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])("classifies a setup failure (provider dispatch started: %s) and waits on the sandbox-loss lane", async started => {
+      const f = await fixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+      await f.completion.failRunSetup(f.setup(new Error(lost), started));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    });
+  });
+
   it("records a workspace provider's reason on the run and in the setup failure log without retrying", async () => {
     const f = await fixture();
     const logged = vi.spyOn(logger, "error");
