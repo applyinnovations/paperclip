@@ -1,6 +1,6 @@
 # Wait for an unreachable OIDC provider or PostgreSQL at startup, and log the cause
 
-- Branch: `APP-2724-paperclip-server-exits-on-startup-when-oidc-discovery-or-postgres-is-briefly-unreachable-and-drops-the-cause`
+- Branch: `APP-2724-paperclip-server-exits-on-startup-when-oidc-discovery-or-postgres-is-briefly-unreachable-and-drops-the-cause` ([#261](https://github.com/applyinnovations/paperclip/pull/261))
 - Upstream status: Not yet offered; the database wait and cause logging are generic upstream candidates, the OIDC part follows `oidc-only-login.md`
 - Disposition: keep-minimal
 
