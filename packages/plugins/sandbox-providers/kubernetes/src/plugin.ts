@@ -1010,11 +1010,12 @@ const plugin = definePlugin({
       // After an exec failed without a command exit code, find out whether the
       // pod itself went away. Only a confirmed loss marks the lease; an API
       // error leaves the original result in place.
+      const leaseId = lease.providerLeaseId;
       const confirmSandboxLost = async (target: string): Promise<string | null> => {
         const identity = await checkPodIdentity(clients, namespace, target, expectedPodUid).catch(() => null);
         if (!identity || identity.ok) return null;
-        lostSandboxes.mark(lease.providerLeaseId, identity.reason);
-        readySandboxesByLease.delete(lease.providerLeaseId);
+        lostSandboxes.mark(leaseId, identity.reason);
+        readySandboxesByLease.delete(leaseId);
         return identity.reason;
       };
 
