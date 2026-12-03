@@ -1,5 +1,7 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+import { runUsedConversationAdapter } from "./conversation-continuation.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
@@ -13,12 +15,19 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
  * right before entering `adapter.execute(...)`. Once a preparing run is cancelled with `finishedAt`,
  * its controller lease is cleared or expired, and no process, post-run session, native coordinator,
  * or execution-started event exists, no adapter or provider work could have started.
+ *
+ * Only the shape this was written for is accepted: a control-plane cancellation
+ * that was requested and never acknowledged, with no environment lease, no
+ * outstanding workspace-restore obligation, and nothing that records native or
+ * remote execution or started provider work. Any other cancelled preparing run
+ * is left to upstream's evidence-based proof (`isCancelledNativeStartup`).
  */
 async function isCancelledLegacyPreparation(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
   coordinator: typeof nativeRunFinalizations.$inferSelect | undefined,
   now: Date,
+  hasLeases: boolean,
 ): Promise<boolean> {
   if (
     run.status !== "cancelled" ||
@@ -30,7 +39,17 @@ async function isCancelledLegacyPreparation(
     run.processGroupId ||
     run.processStartedAt ||
     run.sessionIdAfter ||
-    coordinator
+    coordinator ||
+    hasLeases ||
+    run.runtimeModeResolvedAt ||
+    run.nativeIssueId ||
+    run.nativeSessionId ||
+    (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "requested" ||
+    (run.resultJson?.executionRecovery as Record<string, unknown> | undefined)?.providerWorkStarted === true ||
+    hasRequiredWorkspaceRecovery(run.resultJson) ||
+    run.runnerProfileJson?.nativeExecutionInput != null ||
+    run.runnerProfileJson?.remoteWorkspace != null ||
+    run.runnerProfileJson?.nativeWorkspaceSync != null
   ) {
     return false;
   }
@@ -108,8 +127,8 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         !await isCancelledNativeStartup(db, run, coordinator)) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        run.executionStage !== "settled" &&
-        !await isCancelledLegacyPreparation(db, run, coordinator, checkNow) &&
+        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !await isCancelledLegacyPreparation(db, run, coordinator, checkNow, runLeases.length > 0) &&
         !await isCancelledNativeStartup(db, run, coordinator)) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.

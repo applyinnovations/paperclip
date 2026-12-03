@@ -18,7 +18,7 @@ describe("lifecycle host stop scope", () => {
       lifecycleVersion: 2, lifecycleRequiredPluginIds: [], lifecycleError: null, lifecycleOperation: null } as never)).toBe("complete");
     expect(update).toHaveBeenCalledOnce();
     // A pause keeps the messages it deferred (work-intent outbox).
-    expect(stop).toHaveBeenCalledWith(["target"], "Agent lifecycle stop requested", { preservePauseDeferred: true });
+    expect(stop).toHaveBeenCalledWith(["target"], "Agent lifecycle stop requested", expect.objectContaining({ preservePauseDeferred: true }));
     // Resuming continues only this agent's own stopped runs.
     expect(saveContinuations).toHaveBeenCalledWith(db, expect.objectContaining({ companyId: "company", agentId: "target",
       holds: ["manual"] }));

@@ -40,6 +40,7 @@ import { verifyBlockerCancelledWake } from "../issue-blocker-cancelled.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
+import { waiterStallWakeSetup } from "./stall-wake-setup-prerequisites.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"];
 /** Waiters that may be woken: not finished, and not parked in the backlog by the board. */
@@ -341,6 +342,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
             eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        // Fork (APP-2521): a setup failure a retry cannot fix settles every stall for this waiter.
+        const setup = waiterStallWakeSetup(db, stall.companyId, waiter);
+        if (await setup.settledByDeterministicFailure()) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
@@ -370,6 +374,8 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`)).limit(1);
         if (carried) { result.alreadyWoken += 1; continue; }
+        // Fork (APP-2521): one stall wake at a time per waiter.
+        if (await setup.hasPendingStallWake()) { result.deferred += 1; retryAt(Date.now() + 60_000); continue; }
         if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
           result.deferred += 1;
           retryAt(Date.now() + HELD_WORKSPACE_RECHECK_MS);
@@ -386,7 +392,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         try {
           const wake = await enqueueWakeup(waiter.assigneeAgentId!, {
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
-            payload: { issueId: waiter.id, ...context }, idempotencyKey,
+            payload: { issueId: waiter.id, ...context, waiterSetupPrerequisites: await setup.prerequisitesKey() }, idempotencyKey,
             requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               source: "issue.blocker_stalled", blockerStall: context },

@@ -28,7 +28,8 @@ const wakes = new WeakMap<Db, () => void>();
 const workers = new WeakMap<Db, ReturnType<typeof createLifecycleWorker>>();
 export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true) {
   assertRootDatabase(db);
-  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun);
+  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun,
+    context => effects.reportPending?.(context));
   workers.set(db, worker);
   return worker;
 }
@@ -234,4 +235,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
   };
 }
 
-export { lifecycleFailureCode } from "./application/failure.js";
+export { lifecycleFailureCode, lifecycleErrorShape } from "./application/failure.js";
