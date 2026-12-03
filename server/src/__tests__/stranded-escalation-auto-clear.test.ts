@@ -66,6 +66,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       resolutionNote: `source_run_succeeded:${succeeded.id}` });
   });
 
+  it("resolves a board escalation while a run started after it is running", async () => {
+    const f = await fixture();
+    await run(f, "running", new Date(createdAt.getTime() + 60_000));
+    expect((await reconcile(f.companyId)).resolved).toBe(1);
+    expect(await readAction(f.action.id)).toMatchObject({ status: "resolved",
+      resolutionNote: "new_source_execution_path" });
+  });
+
   it("keeps the escalation while the newest run since it failed again", async () => {
     const f = await fixture();
     await run(f, "succeeded", new Date(createdAt.getTime() + 60_000));
