@@ -60,6 +60,7 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "execution.workspaces.get": ["execution.workspaces.read"],
   "issues.list": ["issues.read"],
   "issues.get": ["issues.read"],
+  "issues.listExecutionDecisions": ["issues.read"],
   "issues.relations.get": ["issue.relations.read"],
   "issue.comments.list": ["issue.comments.read"],
   "issue.comments.get": ["issue.comments.read"],
@@ -131,6 +132,11 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "webhooks.receive": ["webhooks.receive"],
   "http.request": ["http.outbound"],
   "secrets.resolve": ["secrets.read-ref"],
+  "githubApp.getInstallationToken": ["github.app.token"],
+  "githubApp.verifyWebhook": ["github.app.webhooks.verify"],
+  "githubApp.getApprovalsToken": ["github.approvals.token"],
+  "githubApp.recordPushEvidence": ["github.push-provenance.record"],
+  "githubApp.listBranchUpdates": ["github.push-provenance.read"],
 
   // Agent tools
   "agent.tools.register": ["agent.tools.register"],

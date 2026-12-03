@@ -1416,6 +1416,7 @@ const RUNTIME_TOOLS_SECURITY: Array<Record<string, string[]>> = [
 
 const RUNTIME_TOOLS_OPERATIONS = new Set([
   "POST /runtime-tools/github/credentials",
+  "POST /runtime-tools/github/push-attempts",
   "GET /mcp/runtime-tools",
   "POST /mcp/runtime-tools",
   "POST /runtime-tools/connections/search",
@@ -1810,6 +1811,7 @@ function resolveOperationAuthLevel(
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
+  if (path === "/api/run-mcp/{name}") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -4114,6 +4116,27 @@ registry.registerPath({
     body: jsonBody(updateAgentPermissionsSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/grants",
+  tags: ["agents"],
+  summary: "List an agent's explicit permission grants (board only)",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/grants",
+  tags: ["agents"],
+  summary: "Replace an agent's explicit permission grants (board only)",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(updateMemberPermissionsSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -11784,6 +11807,11 @@ for (const route of [
   ["post", "/api/issues/{id}/documents/{key}/lock", "Lock an issue document"],
   [
     "post",
+    "/api/issues/{id}/execution-decisions/{decisionId}/reviewed-sha",
+    "Attest the reviewed commit of your own approved stage decision",
+  ],
+  [
+    "post",
     "/api/issues/{id}/documents/{key}/unlock",
     "Unlock an issue document",
   ],
@@ -12222,6 +12250,16 @@ for (const route of [
   });
 }
 
+for (const method of ["post", "get", "delete"] as const) {
+  registerCurrentRoute({
+    method,
+    path: "/api/run-mcp/{name}",
+    tags: ["projects"],
+    summary: "Operator-configured MCP server (PAPERCLIP_RUN_MCP_SERVERS_FILE) for an allowed agent run, proxied with the server's own credential",
+    responses: { 200: r.ok(), 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  });
+}
+
 // --- Connection intents ------------------------------------------------------
 
 registerCurrentRoute({
@@ -12249,6 +12287,31 @@ registerCurrentRoute({
     401: r.unauthorized,
     403: r.forbidden,
     409: r.conflict,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/runtime-tools/github/push-attempts",
+  tags: ["connection-intents"],
+  summary:
+    "Record the ref updates the active run's managed git push sent, using a run capability with github_credentials scope",
+  body: z.object({
+    repository: z.string(),
+    exitCode: z.number().int().nullable().optional(),
+    forced: z.boolean().optional(),
+    updates: z.array(z.object({
+      ref: z.string(),
+      before: z.string(),
+      after: z.string(),
+      result: z.enum(["ok", "ng", "unknown"]),
+    })).min(1).max(100),
+  }),
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
   },
 });
 

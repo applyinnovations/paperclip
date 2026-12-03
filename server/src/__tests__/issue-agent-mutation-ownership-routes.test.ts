@@ -3395,6 +3395,86 @@ describe("agent issue mutation checkout ownership", () => {
     });
   });
 
+  // APP-1133: a blocked issue whose only blockers are cancelled could not be
+  // closed by its agent owner, because cancelled blockers count as unresolved.
+  describe("closing an issue whose blockers are cancelled", () => {
+    const cancelledBlockerId = "77777777-7777-4777-8777-777777777771";
+    const openBlockerId = "77777777-7777-4777-8777-777777777772";
+    function readiness(blockers: Array<{ id: string; status: "cancelled" | "todo" }>) {
+      return {
+        issueId,
+        blockerIssueIds: blockers.map((blocker) => blocker.id),
+        unresolvedBlockerIssueIds: blockers.map((blocker) => blocker.id),
+        unresolvedBlockerCount: blockers.length,
+        cancelledBlockerIssueIds: blockers.filter((blocker) => blocker.status === "cancelled").map((blocker) => blocker.id),
+        pendingFinalizeBlockerIssueIds: [],
+        allBlockersDone: false,
+        isDependencyReady: false,
+      };
+    }
+
+    it.each(["cancelled", "done"])("lets the agent owner move it to %s when every unresolved blocker is cancelled", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: cancelledBlockerId, status: "cancelled" }]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining({ status }),
+        expect.anything(), undefined, expect.any(Array));
+    });
+
+    it.each(["cancelled", "done"])("keeps the 409 for %s while a blocker is still open", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([
+        { id: cancelledBlockerId, status: "cancelled" },
+        { id: openBlockerId, status: "todo" },
+      ]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it.each(["todo", "in_progress"])("still refuses to resume to %s past a cancelled blocker", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+      mockIssueService.getDependencyReadiness.mockResolvedValue(readiness([{ id: cancelledBlockerId, status: "cancelled" }]));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects replacementIssueId without a move to cancelled", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "done", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a replacement from another company before cancelling", async () => {
+      mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+        ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+        : makeIssue({ id, companyId: "99999999-9999-4999-8999-999999999999" }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.error).toBe("Replacement issue must belong to the same company");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes a same-company replacement to the cancel", async () => {
+      mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+        ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+        : makeIssue({ id, identifier: "PAP-1650", status: "todo" }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", replacementIssueId: openBlockerId });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(issueId,
+        expect.objectContaining({ status: "cancelled", replacementIssueId: openBlockerId }),
+        expect.anything(), undefined, expect.any(Array));
+    });
+  });
+
   describe("agent status change on a task another run is executing", () => {
     const liveRun = {
       id: ownerRunId,

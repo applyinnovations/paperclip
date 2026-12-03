@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { wakeStrandedTerminalBlocker, type TerminalBlockerAutoWakeup } from "./terminal-blocker-auto-wake.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -160,6 +161,7 @@ import {
 import {
   applyIssueMonitorPolicyTransition,
   normalizeIssueExecutionPolicy,
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
 import {
@@ -2800,6 +2802,7 @@ export function recoveryService(
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    nextActionOverride?: string;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -2848,8 +2851,8 @@ export function recoveryService(
       evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
         ? {}
         : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction:
-        recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
+      nextAction: input.nextActionOverride ??
+        (recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
           : recoveryCause === "process_lost"
             ? RETRY_FROM_SAVED_WORK_NEXT_ACTION
@@ -2896,7 +2899,7 @@ export function recoveryService(
                       : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry."
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION),
       wakePolicy: isProviderQuotaWait
         ? {
             type: "monitor_only",
@@ -4398,6 +4401,9 @@ export function recoveryService(
       latestRun: input.latestRun,
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
+      // A review that can never complete carries its own, cause-specific fix.
+      nextActionOverride:
+        recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined,
     }, tx);
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const retryOffered = !(executionBlocker && executionBlocker.canRetry === false);
@@ -5641,7 +5647,7 @@ export function recoveryService(
               issue,
               previousStatus: "in_review",
               latestRun: participantLatestRun,
-              notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+              notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
               recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             });
             if (updated) {
@@ -5717,7 +5723,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5739,7 +5745,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5801,7 +5807,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -6575,6 +6581,15 @@ export function recoveryService(
       // Counted with the dependency wakes, so the worker retries a failed one.
       result.enqueueFailed += stalls.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
+      // A stranded agent-owned terminal blocker: wake its owner before the
+      // board card appears (terminal-blocker-auto-wake.ts). Per blocked issue
+      // only, so the pass is bounded by the issues this worker already visits.
+      if (opts?.issueId && opts.companyId) {
+        const autoWake = await wakeStrandedTerminalBlocker(db, deps.enqueueWakeup as TerminalBlockerAutoWakeup,
+          { companyId: opts.companyId, blockedIssueId: opts.issueId });
+        if (autoWake.failed) result.enqueueFailed += 1;
+        if (autoWake.retryAt !== null) opts.onDeferredDeadline?.(autoWake.retryAt);
+      }
     }
     if (opts?.blockerIssueId) {
       try {

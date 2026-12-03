@@ -76,7 +76,7 @@ import { assertEphemeralServerConfig, assertEphemeralServerData } from "./servic
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
 import { registerTerminalWorkspaceWork, TERMINAL_WORKSPACE_RETRY_MS } from "./services/terminal-workspace-work.js";
-import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork } from "./services/task-admission.js";
+import { isIdleTaskDrainActive, readTaskDrain, beginIdleTrackedWork, trackIdleWork, registerTaskDrainExpiryWork, idleWorkSnapshot } from "./services/task-admission.js";
 import { markIdleStartupComplete, registerIdleLocalWorkProbe } from "./services/idle-local-work.js";
 import { idleBackupWakeMarker } from "./services/idle-database-backup.js";
 import { createDatabaseBackupOwner } from "./services/database-backup-owner.js";
@@ -137,6 +137,7 @@ import {
   closeCheckpointDb,
   closeFileStorageDb,
   closeDedicatedDbConnections,
+  type Db,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
@@ -146,6 +147,10 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
+import { resolvePaperclipInstanceRoot } from "./home-paths.js";
+import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
+import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
+import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -211,6 +216,8 @@ import { createFeedbackTraceShareClientFromConfig } from "./services/feedback-sh
 import { buildRuntimeApiCandidateUrls, choosePrimaryRuntimeApiUrl, resolveLocalRuntimeApiUrl } from "./runtime-api.js";
 import { isLoopbackHost, rewriteLoopbackUrlPort } from "./url-utils.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
+import { checkGitHubApprovalsAppAtStartup, checkGitHubAppsConfigAtStartup } from "./services/github-app-config.js";
+import { checkRunMcpServersConfigAtStartup } from "./services/run-mcp-servers.js";
 import { createStorageServiceFromConfig } from "./storage/index.js";
 import { abortInFlightMultipartUploads } from "./storage/s3-multipart.js";
 import { printStartupBanner } from "./startup-banner.js";
@@ -240,7 +247,10 @@ import { initializeAdapterSettings } from "./services/adapter-settings.js";
 import { migrateCloudConfiguration } from "./services/cloud-configuration-migration.js";
 import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-configuration-qualification.js";
 import { systemdNotify } from "./services/systemd-notify.js";
-import { flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceRunLogByteBudget, flushInFlightRunLogMirrors } from "./services/run-log-store.js";
+import { enforceWorkspaceOperationLogByteBudget } from "./services/workspace-operation-log-store.js";
+import { readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
+import { runningProcesses } from "./adapters/utils.js";
 import {
   createEmbeddedPostgresSupervisor,
   type EmbeddedPostgresSupervisor,
@@ -310,6 +320,39 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   }
   if (process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE === undefined) {
     process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = config.secretsMasterKeyFilePath;
+  }
+}
+
+/**
+ * Starts the opt-in `/metrics` listener when `PAPERCLIP_METRICS_PORT` is set.
+ * A bad port or a bind failure is logged and the server keeps starting:
+ * metrics are for diagnosis and must not take the server down.
+ */
+async function startConfiguredProcessMetrics(
+  pluginWorkerManager: ReturnType<typeof createPluginWorkerManager>,
+  db: Db,
+  bundledPluginKeys: () => readonly string[],
+): Promise<void> {
+  try {
+    const config = processMetricsConfigFromEnv();
+    if (!config) return;
+    await startProcessMetricsServer({
+      config,
+      sources: {
+        pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid }) => ({ pluginId, pid })),
+        db,
+        deliveryLifecycle: {
+          onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
+        },
+        pluginMetrics: getPluginMetricsBridge(),
+        pluginStatuses: () => readPluginStatuses(db),
+        bundledPluginKeys,
+        pluginJobScheduler: activePluginJobSchedulerDiagnostics,
+      },
+    });
+    logger.info({ host: config.host, port: config.port }, "process metrics listening on /metrics");
+  } catch (error) {
+    logger.error({ err: error }, "process metrics listener failed to start; continuing without it");
   }
 }
 
@@ -818,6 +861,30 @@ async function startServerWithDatabaseTeardown(
   if (config.deploymentMode === "local_trusted" && config.deploymentExposure !== "private") {
     throw new Error("local_trusted mode only supports private exposure");
   }
+
+  if (config.authDisablePasswordLogin && config.deploymentMode !== "authenticated") {
+    throw new Error("PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true requires authenticated deployment mode and OIDC sign-in.");
+  }
+
+  // Per-company GitHub Apps fail closed: a bad mapping or unreadable key stops startup.
+  const githubApps = await checkGitHubAppsConfigAtStartup();
+  if (githubApps.status === "warning") {
+    logger.warn({ error: githubApps.error }, "GitHub App configuration is invalid; GitHub App credentials are unavailable");
+  } else if (githubApps.status === "enabled") {
+    logger.info({ source: githubApps.source, apps: githubApps.apps }, "GitHub App credentials configured");
+  }
+  // The shared approvals App never stops startup; a broken entry fails each token request.
+  const approvalsApp = await checkGitHubApprovalsAppAtStartup();
+  if (approvalsApp.status === "warning") {
+    logger.warn({ error: approvalsApp.error }, "GitHub approvals App is misconfigured; approvals tokens are unavailable");
+  } else if (approvalsApp.status === "enabled") {
+    logger.info({ appId: approvalsApp.appId, companies: approvalsApp.companies }, "GitHub approvals App configured");
+  }
+  // Run-scoped MCP server tokens fail closed: a bad file or unreadable client secret stops startup.
+  const runMcpServers = await checkRunMcpServersConfigAtStartup();
+  if (runMcpServers.status === "enabled") {
+    logger.info({ servers: runMcpServers.servers }, "Run-scoped MCP servers configured");
+  }
   
   if (config.deploymentMode === "authenticated") {
     if (config.authBaseUrlMode === "explicit" && !config.authPublicBaseUrl) {
@@ -894,6 +961,12 @@ async function startServerWithDatabaseTeardown(
       "Authenticated mode auth origin configuration",
     );
     const auth = createBetterAuthInstance(db as any, config, effectiveTrustedOrigins);
+    if (config.authDisablePasswordLogin) {
+      // Await OIDC discovery now: with password sign-in disabled, a provider that
+      // cannot initialize must stop startup rather than leave no sign-in method.
+      await auth.ready();
+      logger.info("Password sign-in is disabled; OIDC is the only interactive sign-in method");
+    }
     betterAuthHandler = createBetterAuthHandler(auth);
     resolveSession = (req) => resolveBetterAuthSession(auth, req);
     resolveSessionFromHeaders = (headers) => resolveBetterAuthSessionFromHeaders(auth, headers);
@@ -978,6 +1051,10 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
+  // The metrics listener starts before createApp resolves the bundled plugin
+  // list; until then every plugin is reported as bundled="false".
+  let bundledPluginKeys: readonly string[] = [];
+  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -1036,6 +1113,7 @@ async function startServerWithDatabaseTeardown(
     authPublicBaseUrl: config.authPublicBaseUrl,
     chatWebhookPublicBaseUrl: config.chatWebhookPublicBaseUrl,
     authReady,
+    passwordLoginDisabled: config.authDisablePasswordLogin,
     companyDeletionEnabled: config.companyDeletionEnabled,
     announcements: { enabled: config.announcementsEnabled, feedUrl: config.announcementsFeedUrl },
     pluginMigrationDb: pluginMigrationDb as any,
@@ -1080,6 +1158,7 @@ async function startServerWithDatabaseTeardown(
   process.env.PAPERCLIP_RUNTIME_API_CANDIDATES_JSON = JSON.stringify(runtimeApiCandidates);
   process.env.PAPERCLIP_API_URL = configuredApiUrl;
 
+  bundledPluginKeys = (app.locals.bundledPluginKeys as readonly string[] | undefined) ?? [];
   const deliveryWork = app.locals.deliveryWork as ReturnType<typeof createDeliveryWorkCoordinator>;
   const deploymentHints = deploymentListenUrl !== null
     ? deploymentNotifications(db as any, deliveryWork, {
@@ -1511,7 +1590,7 @@ async function startServerWithDatabaseTeardown(
     ...(heartbeat ? [
       { queue: DELIVERY_QUEUES.executionReplacement, run: () => reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession: run => verifyStoppedNativeSessionForAutomaticReplacement(db, run) }), next: executionSchedule.replacement, onSettled: () => invalidateNativeReplacementDiscovery(db), settleEmptyWhilePaused: true },
       { queue: DELIVERY_QUEUES.executionContinuation, run: async () => {
-        await deliverReconciledExecutions(db, heartbeat.wakeup);
+        await deliverReconciledExecutions(db, heartbeat.wakeup, heartbeat.releaseIssueExecutionAndPromote);
         await deliverPendingPauseResumes(db, heartbeat.wakeup);
         await deliverBudgetResumeContinuations(db, { ...budgetResumeDelivery,
           resumeTaskRetry: (companyId, requestId) => heartbeat.resumeTaskRetry(companyId, requestId) });
@@ -1543,6 +1622,7 @@ async function startServerWithDatabaseTeardown(
     hasPending: () => caseHandoffDeliveries.hasPending(),
   });
   let unregisterTerminalWorkspaceProbe: (() => void) | undefined;
+  let wakeWorktreeDiskWatermark: (() => void) | undefined;
   let unsubscribeNativeResponsePresentation: (() => void) | undefined;
   let unsubscribeNativeWorkspaceFinalization: (() => void) | undefined;
   let unsubscribeRetainedNativeSessionCleanup: (() => void) | undefined;
@@ -1740,6 +1820,7 @@ async function startServerWithDatabaseTeardown(
       terminalWorkspaceWorkSettled: (hints, options) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
+        wakeWorktreeDiskWatermark?.();
       },
       sweepTerminalWorkspaces: async (limit, signal, options) => {
         const result = await terminalWorkspaces.sweepTerminalWorkspaces(limit, signal, options);
@@ -1754,6 +1835,53 @@ async function startServerWithDatabaseTeardown(
     }, () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
     unregisterTerminalWorkspaceProbe = registerIdleLocalWorkProbe(() => terminalWorkspaceWorker.hasUnrecoveredWork() ? "present" : "none");
     trackHeartbeatSchedulerWork(startupTimeline.background("terminal_workspaces", () => terminalWorkspaceWorker.ready));
+
+    // Keep the worktree volume under a hard watermark regardless of its size:
+    // cleanup_failed retries, WIP persistence to GitHub and LRU worktree
+    // eviction (see worktree-disk-watermark.ts). Producer-driven through the
+    // terminal-workspace notifications, plus the service's own deadlines.
+    {
+      const watermarkConfig = readWorktreeDiskWatermarkConfig(resolvePaperclipInstanceRoot());
+      if (watermarkConfig.enabled) {
+        const intervalSeconds = Number(process.env.PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS ?? "");
+        const watermarkService = worktreeDiskWatermarkService(db as any, {
+          config: watermarkConfig,
+          restorePoints: config.gitRestorePointsEnabled ? {
+            storage: storageService,
+            keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
+          } : undefined,
+          retryCleanupFailed: (limit, signal) => terminalWorkspaces.retryCleanupFailedWorkspaces(limit, signal),
+          enforceLogBudgets: async () => {
+            const [runLogs, operationLogs] = await Promise.all([enforceRunLogByteBudget(), enforceWorkspaceOperationLogByteBudget()]);
+            return { removedFiles: runLogs.removedFiles + operationLogs.removedFiles,
+              removedBytes: runLogs.removedBytes + operationLogs.removedBytes };
+          },
+        });
+        // The volume only fills while this process does work: running agent
+        // processes, or tracked work (requests, deliveries) other than the
+        // watermark's own run, which accounts for two generation steps.
+        let lastActivityGeneration = -1;
+        const watermarkWorker = registerWorktreeDiskWatermarkWork(deliveryWork, watermarkService, {
+          probeIntervalMs: Number.isFinite(intervalSeconds) && intervalSeconds >= 5 ? intervalSeconds * 1000 : 60_000,
+          hasLocalActivity: () => {
+            const { generation } = idleWorkSnapshot();
+            const active = runningProcesses.size > 0 || generation > lastActivityGeneration + 2;
+            lastActivityGeneration = generation;
+            return active;
+          },
+          onResult: (result) => {
+            if (result.evicted > 0 || result.wipPersisted > 0 || result.cleanupFailedRecovered > 0
+              || (result.logBudget?.removedFiles ?? 0) > 0 || result.pressure) {
+              logger.info(result, "disk watermark sweep");
+            }
+          },
+        });
+        wakeWorktreeDiskWatermark = () => {
+          watermarkService.workChanged();
+          watermarkWorker.wake();
+        };
+      }
+    }
 
     const adapterLoginReaper = createDeviceLoginReaper({
       store: createDbAdapterAuthSessionStore(db as any),

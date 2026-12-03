@@ -1,3 +1,4 @@
+import type { Logger } from "pino";
 import { HttpError } from "../errors.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
@@ -72,4 +73,19 @@ export async function releaseDecisionHeldExecution(tx: object, scope: { companyI
     payload: sql`${agentWakeupRequests.payload} - 'executionWait'`,
     updatedAt: new Date(),
   }).where(and(held, inArray(agentWakeupRequests.id, receipts.map(receipt => receipt.id))));
+}
+
+/**
+ * Log a wake producer's error. A refusal whose request was saved (for example
+ * a wake refused while its agent is paused) is not a lost wake: it is logged
+ * at info level, never as "failed to wake".
+ */
+export function logWakeError(
+  log: Pick<Logger, "warn" | "info">, err: unknown, fields: Record<string, unknown>, message: string,
+) {
+  if (err instanceof PersistedExecutionWaitRefusal) {
+    log.info({ ...fields, refusal: err.message, details: err.details }, "wake saved until its hold lifts");
+    return;
+  }
+  log.warn({ err, ...fields }, message);
 }

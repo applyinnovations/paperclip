@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { composeRunLogStore, createDurableRunLogStore } from "./run-log-store.js";
 import { objectLogFixture } from "./heartbeat/__tests__/object-log-fixture.js";
+import { createDirectoryByteLedger } from "./directory-byte-budget.js";
 import type { StorageProvider } from "../storage/types.js";
 
 // In-memory StorageProvider stand-in: durable, survives the "pod roll" (local
@@ -134,6 +135,23 @@ describe("createDurableRunLogStore", () => {
     const store = createDurableRunLogStore({ basePath: baseDir, s3: { provider } });
     const handle = await store.begin(begin);
     expect(handle.store).toBe("local_file");
+  });
+
+  it("stops appending once the run-logs hard byte cap is reached, however long the run keeps logging", async () => {
+    const store = createDurableRunLogStore({ basePath: baseDir,
+      byteBudget: createDirectoryByteLedger(baseDir, { maxBytes: 8192, pruneCooldownMs: 0 }) });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const handle = await store.begin(begin);
+    let written = 0;
+    for (let index = 0; index < 500; index += 1) {
+      written += await store.append(handle, { stream: "stdout", chunk: `chunk ${index} ${"z".repeat(80)}`, ts: "t" });
+    }
+    const size = (await fs.stat(path.join(baseDir, handle.logRef))).size;
+    expect(size).toBe(written);
+    expect(size).toBeLessThanOrEqual(8192);
+    expect(size).toBeGreaterThan(7000);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 
   it("appends locally and reads back during a run WITHOUT hitting S3 (fast live tail)", async () => {

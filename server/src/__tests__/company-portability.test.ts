@@ -5,8 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { CompanyPortabilityFileEntry } from "@paperclipai/shared";
+import {
+  portabilityProjectDefaultExecutionPolicySchema,
+  type CompanyPortabilityFileEntry,
+} from "@paperclipai/shared";
 import { runnerApiResponseReservations } from "@paperclipai/db";
+import { normalizeProjectDefaultExecutionPolicy } from "../services/project-default-execution-policy.js";
 
 const runnerTarget = vi.hoisted(() => ({ driver: "local", platform: "linux", architecture: "x64" }));
 
@@ -48,6 +52,7 @@ const projectSvc = {
   update: vi.fn(),
   createWorkspace: vi.fn(),
   listWorkspaces: vi.fn(),
+  updateWorkspace: vi.fn(),
 };
 
 const issueSvc = {
@@ -1548,6 +1553,153 @@ describe("company portability", () => {
     ]), undefined, undefined);
   });
 
+  it("re-imports a project whose package slug differs from its name into the same project and workspace", async () => {
+    const portability = companyPortabilityService({} as any);
+
+    projectSvc.list.mockResolvedValue([
+      {
+        id: "project-1",
+        name: "Launch",
+        urlKey: "launch",
+        description: "Ship it",
+        leadAgentId: "agent-1",
+        targetDate: "2026-03-31",
+        color: "#123456",
+        icon: "rocket",
+        status: "planned",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultMode: "shared_workspace",
+          defaultProjectWorkspaceId: "workspace-1",
+          workspaceStrategy: {
+            type: "project_primary",
+          },
+        },
+        workspaces: [
+          {
+            id: "workspace-1",
+            companyId: "company-1",
+            projectId: "project-1",
+            name: "Main Repo",
+            sourceType: "git_repo",
+            cwd: "/Users/dotta/paperclip",
+            repoUrl: "https://github.com/paperclipai/paperclip.git",
+            repoRef: "main",
+            defaultRef: "main",
+            visibility: "default",
+            setupCommand: "pnpm install",
+            cleanupCommand: "rm -rf .paperclip-tmp",
+            remoteProvider: null,
+            remoteWorkspaceRef: null,
+            sharedWorkspaceKey: null,
+            metadata: {
+              language: "typescript",
+            },
+            isPrimary: true,
+            createdAt: new Date("2026-03-01T00:00:00Z"),
+            updatedAt: new Date("2026-03-01T00:00:00Z"),
+          },
+          {
+            id: "workspace-2",
+            companyId: "company-1",
+            projectId: "project-1",
+            name: "Local Scratch",
+            sourceType: "local_path",
+            cwd: "/tmp/paperclip-local",
+            repoUrl: null,
+            repoRef: null,
+            defaultRef: null,
+            visibility: "advanced",
+            setupCommand: null,
+            cleanupCommand: null,
+            remoteProvider: null,
+            remoteWorkspaceRef: null,
+            sharedWorkspaceKey: null,
+            metadata: null,
+            isPrimary: false,
+            createdAt: new Date("2026-03-01T00:00:00Z"),
+            updatedAt: new Date("2026-03-01T00:00:00Z"),
+          },
+        ],
+        archivedAt: null,
+      },
+    ]);
+    issueSvc.list.mockResolvedValue([
+      {
+        id: "issue-1",
+        identifier: "PAP-1",
+        title: "Write launch task",
+        description: "Task body",
+        projectId: "project-1",
+        projectWorkspaceId: "workspace-1",
+        assigneeAgentId: "agent-1",
+        status: "todo",
+        priority: "medium",
+        labelIds: [],
+        billingCode: null,
+        executionWorkspaceSettings: {
+          mode: "shared_workspace",
+        },
+        assigneeAdapterOverrides: null,
+      },
+    ]);
+
+    const exported = await portability.exportBundle("company-1", {
+      include: {
+        company: true,
+        agents: false,
+        projects: true,
+        issues: true,
+      },
+    });
+
+    // A hand-written package gives the project a slug that differs from the
+    // URL key its name derives.
+    const files = Object.fromEntries(Object.entries(exported.files).map(([path, body]) => {
+      if (typeof body !== "string") return [path, body];
+      if (path === "projects/launch/PROJECT.md") return [path, body.replace(/^---\n/, "---\nslug: launch-pkg\n")];
+      if (path === ".paperclip.yaml") return [path, body.replace(/^(\s+)launch:$/m, "$1launch-pkg:")];
+      return [path, body];
+    }));
+    expect(asTextFile(files["projects/launch/PROJECT.md"])).toContain("slug: launch-pkg");
+
+
+    agentSvc.list.mockResolvedValue([]);
+    projectSvc.list.mockResolvedValue([{ id: "project-existing", name: "Launch", urlKey: "launch" }]);
+    projectSvc.update.mockImplementation(async (projectId: string, data: Record<string, unknown>) => ({
+      id: projectId,
+      name: "Launch",
+      urlKey: "launch",
+      ...data,
+    }));
+    projectSvc.listWorkspaces.mockResolvedValue([
+      { id: "workspace-existing", projectId: "project-existing", name: "Main Repo", repoUrl: "https://github.com/paperclipai/paperclip.git", isPrimary: true },
+    ]);
+    projectSvc.updateWorkspace.mockImplementation(async (projectId: string, workspaceId: string, data: Record<string, unknown>) => ({
+      id: workspaceId,
+      projectId,
+      ...data,
+    }));
+    projectSvc.createWorkspace.mockClear();
+    projectSvc.create.mockClear();
+    issueSvc.create.mockResolvedValue({ id: "issue-imported", title: "Write launch task" });
+
+    await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files },
+      include: { company: false, agents: false, projects: true, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      collisionStrategy: "replace",
+    }, "user-1");
+
+    expect(projectSvc.create).not.toHaveBeenCalled();
+    expect(projectSvc.update).toHaveBeenCalledWith("project-existing", expect.objectContaining({ name: "Launch" }));
+    expect(projectSvc.createWorkspace).not.toHaveBeenCalled();
+    expect(projectSvc.updateWorkspace).toHaveBeenCalledWith("project-existing", "workspace-existing", expect.objectContaining({
+      name: "Main Repo",
+      repoUrl: "https://github.com/paperclipai/paperclip.git",
+    }));
+  });
+
   it("normalizes invalid imported project icon names to null", async () => {
     const portability = companyPortabilityService({} as any);
 
@@ -1597,6 +1749,349 @@ describe("company portability", () => {
     expect(projectSvc.create).toHaveBeenCalledWith("company-imported", expect.objectContaining({
       icon: null,
     }));
+  });
+
+  it("imports a project default execution policy, resolving agent slugs in the target company", async () => {
+    const portability = companyPortabilityService({} as any);
+
+    const reviewerId = "6f1c2b8e-3d4a-4e5f-9a6b-7c8d9e0f1a2b";
+    agentSvc.list.mockResolvedValue([{ id: reviewerId, name: "Code Reviewer", status: "idle" }]);
+    projectSvc.list.mockResolvedValue([]);
+    projectSvc.create.mockResolvedValue({ id: "project-imported", name: "Launch", urlKey: "launch" });
+    projectSvc.create.mockClear();
+
+    const files = {
+      "COMPANY.md": ["---", 'schema: "agentcompanies/v1"', 'name: "Imported Paperclip"', "---", ""].join("\n"),
+      "projects/launch/PROJECT.md": ["---", 'name: "Launch"', "---", ""].join("\n"),
+      ".paperclip.yaml": [
+        'schema: "paperclip/v1"',
+        "projects:",
+        "  launch:",
+        "    executionWorkspacePolicy:",
+        "      enabled: true",
+        "      defaultIssueExecutionPolicy:",
+        "        stages:",
+        "          - type: review",
+        "            requireReviewedSha: true",
+        "            participants:",
+        "              - agentSlug: code-reviewer",
+        "              - agentSlug: nobody",
+        "          - type: approval",
+        "            participants:",
+        "              - agentSlug: nobody",
+        "",
+      ].join("\n"),
+    };
+
+    const result = await portability.importBundle({
+      source: { type: "inline", rootPath: "paperclip-demo", files },
+      include: { company: false, agents: false, projects: true, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      collisionStrategy: "replace",
+    }, "user-1");
+
+    expect(projectSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      executionWorkspacePolicy: {
+        enabled: true,
+        defaultIssueExecutionPolicy: {
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerId }], requireReviewedSha: true }],
+        },
+      },
+    }));
+    expect(result.warnings).toContainEqual(expect.stringContaining("names agent nobody"));
+  });
+
+  it("exports a project default execution policy with agents named by slug", async () => {
+    const portability = companyPortabilityService({} as any);
+    projectSvc.list.mockResolvedValue([
+      {
+        id: "project-1",
+        name: "Launch",
+        urlKey: "launch",
+        description: null,
+        leadAgentId: null,
+        targetDate: null,
+        color: null,
+        status: "planned",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultIssueExecutionPolicy: {
+            stages: [{
+              id: "stage-1",
+              type: "review",
+              approvalsNeeded: 1,
+              requireReviewedSha: true,
+              participants: [
+                { id: "p-1", type: "agent", agentId: "agent-1", userId: null },
+                { id: "p-2", type: "user", agentId: null, userId: "user-1" },
+              ],
+            }],
+          },
+        },
+        workspaces: [],
+        archivedAt: null,
+      },
+    ]);
+    issueSvc.list.mockResolvedValue([]);
+
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: true, agents: true, projects: true, issues: false },
+    });
+
+    const extension = asTextFile(exported.files[".paperclip.yaml"]);
+    expect(extension).toContain("defaultIssueExecutionPolicy:");
+    expect(extension).toContain('agentSlug: "claudecoder"');
+    expect(extension).not.toContain("user-1");
+    expect(extension).not.toContain("stage-1");
+    expect(exported.manifest.projects.find((project) => project.slug === "launch")?.executionWorkspacePolicy).toEqual({
+      enabled: true,
+      defaultIssueExecutionPolicy: {
+        stages: [{ type: "review", participants: [{ agentSlug: "claudecoder" }], requireReviewedSha: true }],
+      },
+    });
+    expect(exported.warnings).toContainEqual(expect.stringContaining("only exported agents are portable"));
+  });
+
+  it("round-trips full project default execution policy settings across export and import", async () => {
+    const portability = companyPortabilityService({} as any);
+    const fullPolicy = {
+      mode: "normal" as const,
+      commentRequired: true,
+      maxReviewRounds: 4,
+      requiredQualityReview: {
+        version: 1 as const,
+        deliverables: [
+          { key: "spec", label: "Architecture Spec" },
+          { key: "verification", label: "Verification Report" },
+        ],
+      },
+      reviewPreset: {
+        id: "low_trust_review" as const,
+        version: 1 as const,
+        rawOutputDisposition: "quarantine" as const,
+      },
+      authorizationPolicy: {
+        trustPreset: "low_trust_review" as const,
+        assignmentPolicy: { mode: "protected" as const },
+      },
+      stages: [
+        {
+          id: "stage-review",
+          type: "review" as const,
+          approvalsNeeded: 1 as const,
+          participants: [
+            { id: "part-1", type: "agent" as const, agentId: "agent-1", userId: null },
+          ],
+        },
+      ],
+    };
+
+    projectSvc.list.mockResolvedValue([
+      {
+        id: "project-1",
+        name: "Launch",
+        urlKey: "launch",
+        description: null,
+        leadAgentId: null,
+        targetDate: null,
+        color: null,
+        status: "planned",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultIssueExecutionPolicy: fullPolicy,
+        },
+        workspaces: [],
+        archivedAt: null,
+      },
+    ]);
+    issueSvc.list.mockResolvedValue([]);
+
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: true, agents: true, projects: true, issues: false },
+    });
+
+    const exportedPolicy = exported.manifest.projects.find((project) => project.slug === "launch")
+      ?.executionWorkspacePolicy?.defaultIssueExecutionPolicy;
+    expect(exportedPolicy).toEqual({
+      mode: "normal",
+      commentRequired: true,
+      maxReviewRounds: 4,
+      requiredQualityReview: fullPolicy.requiredQualityReview,
+      reviewPreset: fullPolicy.reviewPreset,
+      authorizationPolicy: fullPolicy.authorizationPolicy,
+      stages: [{ type: "review", participants: [{ agentSlug: "claudecoder" }] }],
+    });
+    expect(portabilityProjectDefaultExecutionPolicySchema.safeParse(exportedPolicy).success).toBe(true);
+
+    const targetReviewerId = "6f1c2b8e-3d4a-4e5f-9a6b-7c8d9e0f1a2b";
+    agentSvc.list.mockResolvedValue([{ id: targetReviewerId, name: "ClaudeCoder", status: "idle" }]);
+    projectSvc.list.mockResolvedValue([]);
+    projectSvc.create.mockResolvedValue({ id: "project-imported", name: "Launch", urlKey: "launch" });
+    projectSvc.create.mockClear();
+
+    const imported = await portability.importBundle({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include: { company: false, agents: false, projects: true, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      collisionStrategy: "replace",
+    }, "user-1");
+
+    expect(imported.warnings).toEqual([]);
+    expect(projectSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      executionWorkspacePolicy: {
+        enabled: true,
+        defaultIssueExecutionPolicy: {
+          mode: "normal",
+          commentRequired: true,
+          maxReviewRounds: 4,
+          requiredQualityReview: fullPolicy.requiredQualityReview,
+          reviewPreset: fullPolicy.reviewPreset,
+          authorizationPolicy: fullPolicy.authorizationPolicy,
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: targetReviewerId }] }],
+        },
+      },
+    }));
+
+    const importedDefaults = projectSvc.create.mock.calls[0]?.[1]?.executionWorkspacePolicy?.defaultIssueExecutionPolicy;
+    expect(normalizeProjectDefaultExecutionPolicy(importedDefaults)).toMatchObject({
+      mode: "normal",
+      commentRequired: true,
+      maxReviewRounds: 4,
+      requiredQualityReview: fullPolicy.requiredQualityReview,
+      reviewPreset: fullPolicy.reviewPreset,
+      authorizationPolicy: fullPolicy.authorizationPolicy,
+      stages: [{
+        type: "review",
+        approvalsNeeded: 1,
+        participants: [{ type: "agent", agentId: targetReviewerId, userId: null }],
+      }],
+    });
+  });
+
+  it("omits nonportable monitor and company-scoped trustBoundary settings with warnings on export and import", async () => {
+    const portability = companyPortabilityService({} as any);
+    const sourceCompanyId = "11111111-1111-4111-8111-111111111111";
+    const sourceAgentId = "22222222-2222-4222-8222-222222222222";
+    projectSvc.list.mockResolvedValue([
+      {
+        id: "project-1",
+        name: "Launch",
+        urlKey: "launch",
+        description: null,
+        leadAgentId: null,
+        targetDate: null,
+        color: null,
+        status: "planned",
+        executionWorkspacePolicy: {
+          enabled: true,
+          defaultIssueExecutionPolicy: {
+            mode: "auto",
+            commentRequired: true,
+            maxReviewRounds: 5,
+            monitor: {
+              nextCheckAt: "2099-01-01T00:00:00.000Z",
+              notes: "wait for ci",
+              scheduledBy: "assignee",
+            },
+            authorizationPolicy: {
+              trustPreset: "low_trust_review",
+              trustBoundary: {
+                mode: "low_trust_review",
+                companyId: sourceCompanyId,
+                allowedAgentIds: [sourceAgentId],
+                allowedToolClasses: ["read"],
+              },
+            },
+            stages: [{
+              id: "stage-1",
+              type: "review",
+              approvalsNeeded: 1,
+              participants: [{ id: "p-1", type: "agent", agentId: "agent-1", userId: null }],
+            }],
+          },
+        },
+        workspaces: [],
+        archivedAt: null,
+      },
+    ]);
+    issueSvc.list.mockResolvedValue([]);
+
+    const exported = await portability.exportBundle("company-1", {
+      include: { company: true, agents: true, projects: true, issues: false },
+    });
+
+    expect(exported.manifest.projects.find((project) => project.slug === "launch")?.executionWorkspacePolicy).toEqual({
+      enabled: true,
+      defaultIssueExecutionPolicy: {
+        mode: "auto",
+        commentRequired: true,
+        maxReviewRounds: 5,
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+        },
+        stages: [{ type: "review", participants: [{ agentSlug: "claudecoder" }] }],
+      },
+    });
+    expect(exported.warnings).toContainEqual(expect.stringContaining("monitor was omitted from export"));
+    expect(exported.warnings).toContainEqual(expect.stringContaining("authorizationPolicy.trustBoundary was omitted from export"));
+
+    const reviewerId = "6f1c2b8e-3d4a-4e5f-9a6b-7c8d9e0f1a2b";
+    agentSvc.list.mockResolvedValue([{ id: reviewerId, name: "Code Reviewer", status: "idle" }]);
+    projectSvc.list.mockResolvedValue([]);
+    projectSvc.create.mockResolvedValue({ id: "project-imported", name: "Launch", urlKey: "launch" });
+    projectSvc.create.mockClear();
+
+    const imported = await portability.importBundle({
+      source: {
+        type: "inline",
+        rootPath: "paperclip-demo",
+        files: {
+          "COMPANY.md": ["---", 'schema: "agentcompanies/v1"', 'name: "Imported Paperclip"', "---", ""].join("\n"),
+          "projects/launch/PROJECT.md": ["---", 'name: "Launch"', "---", ""].join("\n"),
+          ".paperclip.yaml": [
+            'schema: "paperclip/v1"',
+            "projects:",
+            "  launch:",
+            "    executionWorkspacePolicy:",
+            "      enabled: true",
+            "      defaultIssueExecutionPolicy:",
+            "        mode: normal",
+            "        maxReviewRounds: 4",
+            "        monitor:",
+            '          nextCheckAt: "2099-01-01T00:00:00.000Z"',
+            "        authorizationPolicy:",
+            "          trustPreset: low_trust_review",
+            "          trustBoundary:",
+            "            mode: low_trust_review",
+            `            companyId: "${sourceCompanyId}"`,
+            "        stages:",
+            "          - type: review",
+            "            participants:",
+            "              - agentSlug: code-reviewer",
+            "",
+          ].join("\n"),
+        },
+      },
+      include: { company: false, agents: false, projects: true, issues: false },
+      target: { mode: "existing_company", companyId: "company-1" },
+      collisionStrategy: "replace",
+    }, "user-1");
+
+    expect(projectSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+      executionWorkspacePolicy: {
+        enabled: true,
+        defaultIssueExecutionPolicy: {
+          mode: "normal",
+          maxReviewRounds: 4,
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+          },
+          stages: [{ type: "review", participants: [{ type: "agent", agentId: reviewerId }] }],
+        },
+      },
+    }));
+    expect(imported.warnings).toContainEqual(expect.stringContaining("monitor was omitted from import"));
+    expect(imported.warnings).toContainEqual(expect.stringContaining("authorizationPolicy.trustBoundary was omitted from import"));
   });
 
   it("infers portable git metadata from a local checkout without task warning fan-out", async () => {
@@ -1833,6 +2328,23 @@ describe("company portability", () => {
     });
     const importedId = agentSvc.updatePermissions.mock.calls[0]![0];
     expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith(expect.any(String), "agent", importedId, "agents:create", false, null);
+  });
+
+  it("round-trips an agent's GitHub token profile through .paperclip.yaml", async () => {
+    const source = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([{ ...source[0], permissions: { canCreateAgents: false, canCreateSkills: true, githubTokenProfile: "review" } }]);
+    const portability = companyPortabilityService({} as any);
+    const include = { company: true, agents: true, projects: false, issues: false, skills: false };
+    const exported = await portability.exportBundle("company-1", { include });
+    expect(asTextFile(exported.files[".paperclip.yaml"])).toMatch(/githubTokenProfile: "?review"?/);
+
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ ...input, id: `imported-${input.name}` }));
+    await portability.importBundle({ source: { type: "inline", files: exported.files, rootPath: exported.rootPath }, include,
+      target: { mode: "new_company", newCompanyName: "Imported reviewer" }, collisionStrategy: "rename", agents: "all" }, "user-1");
+    expect(agentSvc.create).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      permissions: expect.objectContaining({ githubTokenProfile: "review" }),
+    }), expect.anything());
   });
 
   it("asks the importing actor for hiring authority before an import creates agents", async () => {

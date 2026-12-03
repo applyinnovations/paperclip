@@ -6,6 +6,7 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMA
 import { normalizeIssueIdentifier } from "../issue-references.js";
 
 import {
+  ISSUE_EXECUTION_DECISION_INPUTS,
   ISSUE_EXECUTION_DECISION_OUTCOMES,
   ISSUE_EXECUTION_MONITOR_CLEAR_REASONS,
   ISSUE_EXECUTION_MONITOR_KINDS,
@@ -491,6 +492,15 @@ export const issueExecutionStageSchema = z.object({
   type: z.enum(ISSUE_EXECUTION_STAGE_TYPES),
   approvalsNeeded: z.literal(1).optional().default(1),
   participants: z.array(issueExecutionStageParticipantSchema).default([]),
+  requireReviewedSha: z.boolean().optional(),
+}).superRefine((value, ctx) => {
+  if (value.requireReviewedSha && value.type !== "review") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "requireReviewedSha is only supported on review stages",
+      path: ["requireReviewedSha"],
+    });
+  }
 });
 
 export const issueExecutionMonitorPolicySchema = z.object({
@@ -536,6 +546,11 @@ export const issueExecutionMonitorPolicySchema = z.object({
     .nullable()
     .default(null),
 });
+
+/** Issue update body that only schedules or clears the execution-policy monitor. */
+export const issueExecutionMonitorOnlyPolicyUpdateSchema = z.object({
+  monitor: issueExecutionMonitorPolicySchema.nullable(),
+}).strict();
 
 export const requiredQualityReviewSchema = z.object({
   version: z.literal(1),
@@ -631,6 +646,8 @@ export const issueExecutionStateSchema = z.object({
   lastDecisionOutcome: z.enum(ISSUE_EXECUTION_DECISION_OUTCOMES).nullable(),
   monitor: issueExecutionMonitorStateSchema.optional().nullable(),
   changesRequestedCount: z.number().int().nonnegative().optional().default(0),
+  completionRequested: z.boolean().optional(),
+  cycleDecisionIds: z.array(z.string().guid()).optional(),
 });
 
 export const issueRecoveryActionReadModelSchema = z.object({
@@ -709,6 +726,18 @@ export const retryWorkspaceExportSchema = z.object({
   runId: z.string().guid(),
   repairNote: z.string().trim().min(20).max(12000),
 }).strict();
+
+/**
+ * Body of `POST /api/issues/:id/execution-decisions/:decisionId/reviewed-sha`.
+ * The SHA is a full 40-character lowercase hex commit id, as
+ * `parseReviewedSha` accepts; the comment says why it is attested late.
+ */
+export const attestExecutionDecisionReviewedShaSchema = z.object({
+  reviewedSha: z.string().regex(/^[0-9a-f]{40}$/, "reviewedSha must be a full 40-character lowercase hex commit id"),
+  comment: z.string().trim().min(1).max(12000),
+}).strict();
+
+export type AttestExecutionDecisionReviewedSha = z.infer<typeof attestExecutionDecisionReviewedShaSchema>;
 
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
@@ -1088,10 +1117,20 @@ export const updateIssueSchema = objectWithoutDefaults(
     expectedStatusVersion: z.number().int().nonnegative().optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
+    /**
+     * A body of only `{ monitor }` sets or clears the wait and keeps the rest
+     * of the stored policy, including any pending review stage. Any other
+     * body replaces the policy.
+     */
+    executionPolicy: z
+      .union([issueExecutionMonitorOnlyPolicyUpdateSchema, issueExecutionPolicySchema])
+      .optional()
+      .nullable(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
     comment: multilineTextSchema.pipe(z.string().min(1)).optional(),
+    decision: z.enum(ISSUE_EXECUTION_DECISION_INPUTS).optional(),
     commentClientRequestId: z.string().uuid().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
@@ -1105,7 +1144,21 @@ export const updateIssueSchema = objectWithoutDefaults(
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
+    /**
+     * Board-only administrative close. With `status: "done"` or `"cancelled"`
+     * and a comment, closes directly without starting or waiting for the
+     * execution policy's review/approval stages, clears `executionState` and
+     * wakes no reviewer. Agents get 403.
+     */
+    skipExecutionPolicy: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
+    /**
+     * Only with `status: "cancelled"`: the issue that replaces this one. Every
+     * open issue this one blocks is re-pointed to it in the same transaction,
+     * with the same checks as `blockedByIssueIds` (no cycles, no self-blocks,
+     * same company). A failed check leaves the cancel undone.
+     */
+    replacementIssueId: z.string().guid().optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

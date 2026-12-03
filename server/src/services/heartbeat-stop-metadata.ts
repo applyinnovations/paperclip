@@ -10,6 +10,9 @@ export type HeartbeatRunStopReason =
   | "max_turns_exhausted"
   | "process_lost"
   | "unmanaged_background_task_stopped"
+  // A successful run the adapter ended because the agent wrote nothing for the
+  // idle window after its final result (pending background waits; APP-1422).
+  | "idle_after_result"
   | "adapter_failed";
 
 export interface HeartbeatRunTimeoutPolicy {
@@ -121,6 +124,11 @@ export function mergeHeartbeatRunStopMetadata(
   metadata: HeartbeatRunStopMetadata,
 ): Record<string, unknown> {
   const existingMaxTurnStopReason = normalizeMaxTurnStopReason(resultJson?.stopReason);
+  // A completed run keeps the adapter's more specific idle-after-result reason.
+  const existingIdleAfterResult =
+    metadata.stopReason === "completed" && resultJson?.stopReason === "idle_after_result"
+      ? ("idle_after_result" as const)
+      : null;
   // Only a complete, valid adapter resolution overrides the config fallback.
   // Older adapters and persisted rows retain their existing interpretation.
   const resolution = resultJson?.adapterExecutionTimeout;
@@ -139,7 +147,7 @@ export function mergeHeartbeatRunStopMetadata(
   }
   return {
     ...(resultJson ?? {}),
-    stopReason: existingMaxTurnStopReason ?? metadata.stopReason,
+    stopReason: existingMaxTurnStopReason ?? existingIdleAfterResult ?? metadata.stopReason,
     effectiveTimeoutSec: timeoutPolicy.effectiveTimeoutSec,
     timeoutConfigured: timeoutPolicy.timeoutConfigured,
     timeoutSource: timeoutPolicy.timeoutSource,

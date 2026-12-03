@@ -66,6 +66,7 @@ import type {
   PluginIssueRelationSummary,
   PluginIssueSubtree,
   PluginIssueAttachmentContent,
+  PluginIssueExecutionDecision,
   PluginIssueWakeupBatchResult,
   PluginIssueWakeupResult,
   PluginJobContext,
@@ -83,6 +84,11 @@ import type {
   PluginAuthorizationDecisionResult,
   PluginAuthorizationPolicyRecord,
   PluginAuthorizationPolicySummary,
+  PluginGitHubAppInstallationToken,
+  PluginGitHubAppWebhookVerification,
+  PluginGitHubApprovalsToken,
+  PluginBranchUpdatePage,
+  PluginPushEvidenceResult,
 } from "./types.js";
 import type {
   PluginHealthDiagnostics,
@@ -1806,6 +1812,35 @@ export interface WorkerToHostMethods {
     result: string,
   ];
 
+  // Operator-owned GitHub Apps
+  "githubApp.getInstallationToken": [
+    params: { companyId?: string },
+    result: PluginGitHubAppInstallationToken | null,
+  ];
+  "githubApp.verifyWebhook": [
+    params: { headers: Record<string, string | string[]>; rawBody: string },
+    result: PluginGitHubAppWebhookVerification,
+  ];
+  "githubApp.getApprovalsToken": [
+    params: { repository: string; companyId?: string },
+    result: PluginGitHubApprovalsToken | null,
+  ];
+  "githubApp.recordPushEvidence": [
+    params: { headers: Record<string, string | string[]>; rawBody: string },
+    result: PluginPushEvidenceResult,
+  ];
+  "githubApp.listBranchUpdates": [
+    params: {
+      repository: string;
+      ref: string;
+      afterSha?: string;
+      cursor?: string | null;
+      limit?: number;
+      companyId?: string;
+    },
+    result: PluginBranchUpdatePage,
+  ];
+
   // Activity
   "activity.log": [
     params: {
@@ -2133,6 +2168,10 @@ export interface WorkerToHostMethods {
   "issues.listComments": [
     params: { issueId: string; companyId: string },
     result: IssueComment[],
+  ];
+  "issues.listExecutionDecisions": [
+    params: { issueId: string; companyId: string },
+    result: PluginIssueExecutionDecision[],
   ];
   "issues.createComment": [
     params: {

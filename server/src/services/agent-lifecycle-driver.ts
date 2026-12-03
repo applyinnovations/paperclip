@@ -2,6 +2,7 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { pendingFailedNativeRetryCancellationCondition } from "./native-runtime/native-cancellation-request.js";
 import { CANCELLABLE_HEARTBEAT_RUN_STATUSES } from "./heartbeat/recovery.js";
 import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
+import { savePauseStopContinuations } from "./heartbeat/pause-wake-intents.js";
 import { agents, companies, environments, heartbeatRuns, plugins, pluginCompanySettings, type Db } from "@paperclipai/db";
 import { instanceSettingsService } from "./instance-settings.js";
 import { pluginHasAgentEnvironments, pluginServesAgentEnvironment } from "./plugin-environment-driver.js";
@@ -90,6 +91,15 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
           }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
             or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), pendingFailedNativeRetryCancellationCondition()),
             sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop')`));
+          // A manual pause interrupts the task; resuming continues it once.
+          // Saved before the Stop, so a run that ends mid-sweep still has it.
+          await savePauseStopContinuations(db, {
+            companyId: agent.companyId, agentId: agent.id,
+            holds: cause?.holds ?? agent.lifecycleHolds ?? [],
+            // undefined: read the company's current pause reason.
+            companyPauseReason: cause ? cause.companyPauseReason ?? null : undefined,
+            runStatuses: CANCELLABLE_HEARTBEAT_RUN_STATUSES,
+          });
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",

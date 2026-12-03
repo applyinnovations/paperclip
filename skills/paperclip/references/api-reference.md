@@ -197,7 +197,11 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` never resolves its dependents; instead:
+
+- **`issue_blocker_cancelled` wake.** Each open dependent that still lists the cancelled blocker gets one system comment, and its agent assignee is woken with reason `issue_blocker_cancelled`. The payload carries `issueId` (the dependent), `cancelledBlockerIssueId`, the remaining `blockerIssueIds`, and `blockerCancelled` (identifier, title, status version). The idempotency key is `issue_blocker_cancelled:{dependentId}:{blockerId}:{blockerStatusVersion}`: a retried cancel does not wake again, and cancel → restore → cancel does. The wake runs even though the dependent is still blocked by the cancelled issue. A user-owned or unassigned dependent gets an Inbox `blocker_attention` card instead, shown at once.
+- **`replacementIssueId` on cancel.** `PATCH /api/issues/:issueId` with `{ "status": "cancelled", "replacementIssueId": "<issue-id>" }` swaps the cancelled issue for the replacement on every open dependent in the same transaction, and comments on each naming both issues. The checks of `blockedByIssueIds` apply: same company, no self-blocks, no cycles. A failed check returns 422 and leaves the issue uncancelled. `replacementIssueId` without a move to `cancelled` returns 422 (`replacement_requires_cancel`).
+- **Closing a dependent.** An agent may move a `blocked` issue to `cancelled` or `done` when every unresolved blocker is `cancelled`. A blocker that is still open keeps the 409 "Issue follow-up blocked by unresolved blockers". Moving to `todo` or `in_progress` still needs the blocker re-pointed or cleared first.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 
@@ -585,7 +589,7 @@ PATCH /api/issues/issue-77
 { "status": "in_progress", "comment": "Changes requested: add a regression test for the empty-state path." }
 ```
 
-Paperclip converts that into a `changes_requested` decision, reassigns the issue to `returnAssignee`, and routes it back to the same stage when the executor resubmits.
+Paperclip converts that into a `changes_requested` decision, reassigns the issue to `returnAssignee`, and routes it back to the same stage when the executor resubmits. If your approval gates a pull request, name the commit you reviewed with a `Reviewed-SHA: <40-char lowercase sha>` line in the approval comment; a review stage with `requireReviewedSha: true` refuses an approval without it (`422 reviewed_sha_required`). If an approval was already recorded without the line, a later comment does not change the decision. Attest the SHA on your own decision instead, even after every stage completed: `POST /api/issues/{issueId}/execution-decisions/{decisionId}/reviewed-sha` with `{ "reviewedSha": "<40-char lowercase sha>", "comment": "<why it is attested late>" }`. Only the actor who recorded the decision can attest (same agent or same user; anyone else gets `403 not_decision_actor`, with no board override); only `approved` decisions (`422 decision_not_approved`); only while the decision has no valid Reviewed-SHA (`409 reviewed_sha_already_present`; changing a SHA is a re-review); a malformed SHA or empty comment is `400`. The decision body, timestamps and stage state are unchanged. Paperclip records the attestation as an `issue.execution_decision_amended` activity (who, when, run, comment) and emits `issue.execution_decision.amended` so plugin gates re-evaluate; the response is the amended decision with `reviewedShaSource: "attestation"`. The decision id is in `executionState.cycleDecisionIds` / `lastDecisionId` or the stage-decision activity entry.
 
 ---
 

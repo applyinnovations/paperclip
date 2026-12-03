@@ -32,6 +32,12 @@ export const kubernetesProviderConfigSchema = z
 
     jobTtlSecondsAfterFinished: z.number().int().nonnegative().default(900),
     podActivityDeadlineSec: z.number().int().positive().default(3600),
+    /**
+     * How long acquiring a Sandbox lease waits for its pod to become Ready
+     * (scheduling, image pull, container start). Kept apart from command
+     * timeouts so a cold start never fails the first command.
+     */
+    podStartTimeoutSec: z.number().int().positive().default(300),
 
     /**
      * The adapter type that Jobs in this environment will run.
@@ -57,7 +63,7 @@ export const kubernetesProviderConfigSchema = z
      * The sandbox backend to use.
      *
      * - `"sandbox-cr"` (default, alpha) — uses the kubernetes-sigs/agent-sandbox
-     *   Sandbox CRD (agents.x-k8s.io/v1alpha1). Creates a long-lived pod that
+     *   Sandbox CRD (agents.x-k8s.io/v1beta1). Creates a long-lived pod that
      *   paperclip-server can exec into for multi-command adapter-install workflows.
      *   Requires the agent-sandbox controller to be installed in the cluster.
      *

@@ -93,16 +93,17 @@ export const DEFAULT_LOCAL_PLUGIN_DIR = path.join(
 const DEV_TSX_LOADER_PATH = path.resolve(__dirname, "../../../cli/node_modules/tsx/dist/loader.mjs");
 
 /**
- * Model-provider API keys that sandbox-provider plugins (e.g.
+ * Model-provider credentials that sandbox-provider plugins (e.g.
  * `@paperclipai/plugin-kubernetes`) are allowed to read from the
  * server's process environment so they can inject them into per-run
  * pod Secrets. All other host env vars remain stripped from plugin
  * workers (see `PluginWorkerManager.spawnProcess`). The passthrough
  * is gated on the plugin manifest declaring
  * `environment.drivers.register` — non-sandbox plugins never receive
- * these keys.
+ * these credentials.
  */
 const ADAPTER_ENV_PASSTHROUGH = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "GOOGLE_API_KEY",
@@ -300,6 +301,13 @@ export interface PluginLoaderOptions {
     /** Persisted grants, supplied before a runtime manifest refresh is saved. */
     previousManifest?: PaperclipPluginManifestV1;
   }) => DistributionPlugin | void;
+  /**
+   * Called on every activation after the manifest is refreshed and before the
+   * plugin's stored company configs are read and its worker starts, so config
+   * written here is what the worker receives at startup. Failures are logged
+   * and never block activation. Used by PAPERCLIP_PLUGIN_CONFIG_FILE.
+   */
+  beforeWorkerStart?: (plugin: PluginRecord) => Promise<void>;
   /**
    * Path to the local plugin directory to scan.
    * Defaults to ~/.paperclip/plugins/
@@ -1212,6 +1220,7 @@ export function pluginLoader(
     assertPackageActivation,
     resolvePackageRoot,
     prebuiltOnly = false,
+    beforeWorkerStart,
     activationTimeoutRetryDelaysMs = DEFAULT_ACTIVATION_TIMEOUT_RETRY_DELAYS_MS,
     activationTimeoutOnDemandIntervalMs = DEFAULT_ACTIVATION_TIMEOUT_ON_DEMAND_INTERVAL_MS,
   } = options;
@@ -2420,6 +2429,20 @@ export function pluginLoader(
       // (eventSubscriptions: 0) for the worker's life (LOOA-695). The same rows
       // drive startup config delivery in step 5b below. Listing is best-effort:
       // if it fails the worker still starts, just with no proactive access.
+      if (beforeWorkerStart) {
+        try {
+          await beforeWorkerStart(activePlugin);
+        } catch (hookErr) {
+          log.error(
+            { pluginId, pluginKey, err: hookErr instanceof Error ? hookErr.message : String(hookErr) },
+            "plugin-loader: beforeWorkerStart hook failed",
+          );
+        }
+      }
+      // Read before the rows: a scope set written after this point (a config
+      // saved between the read below and the worker start) is newer than the
+      // rows, and the worker manager starts the worker with it instead.
+      const proactiveCompanyScopesGeneration = workerManager.proactiveScopeGeneration?.(pluginId);
       let configRows: Awaited<ReturnType<typeof registry.listConfigs>> = [];
       try {
         configRows = await registry.listConfigs(pluginId);
@@ -2460,6 +2483,7 @@ export function pluginLoader(
         // set is exactly the plugin's configured companies — proactive access
         // never reaches an unconfigured company.
         proactiveCompanyScopes: configRows.map((row) => row.companyId),
+        proactiveCompanyScopesGeneration,
       };
 
       if (prebuiltOnly) {

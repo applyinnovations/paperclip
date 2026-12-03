@@ -40,7 +40,6 @@ import {
 import type { ComposioAppSnapshot, ToolApplication, ToolConnection } from "@paperclipai/shared";
 import { isConnectionAvailableToAgents } from "./connection-identity";
 import {
-  getAppDefinitionForUrl,
   getAppDefinitionForApplicationKey,
   isMemoryConnectorId,
   getAppStoreDefinition,
@@ -120,6 +119,7 @@ import {
   appDefinitionSlug,
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
+import { createGalleryEndpointSlugMatcher } from "./gallery-endpoint-matcher";
 import {
   appSourceConnectHref,
   appSourceResumeHref,
@@ -396,6 +396,12 @@ function connectorAction(
         href: additionalConnectionHref(row.entry, applicationId),
       };
     }
+    if (row.entry) {
+      return {
+        label: "Add account",
+        href: connectHrefFor(row.entry),
+      };
+    }
     return {
       label: "Add account",
       href: applicationId ? `/apps/app/${applicationId}/permissions` : null,
@@ -669,6 +675,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       appSupportsToolCatalogSetup(definition)
     );
   }), [galleryQuery.data, memoryConnectorsEnabled, connectorEnabled, chatConnectorsEnabled]);
+  const matchGalleryEndpointSlug = useMemo(
+    () => createGalleryEndpointSlugMatcher(gallery),
+    [gallery],
+  );
   const userProfileById = useMemo(
     () => buildCompanyUserProfileMap(userDirectoryQuery.data?.users),
     [userDirectoryQuery.data],
@@ -676,6 +686,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const connectionById = useMemo(() => new Map((connectionsQuery.data?.connections ?? []).map(connection => [connection.id, connection])), [connectionsQuery.data]);
 
   const rows = useMemo<ConnectorRowModel[]>(() => {
+    const allApplications = applicationsQuery.data?.applications ?? [];
     const activeConnections = (connectionsQuery.data?.connections ?? []).filter(
       (connection) =>
         connection.status !== "archived" &&
@@ -683,22 +694,29 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         connection.connectionPurpose !== "channel",
     );
     const pendingOnlyApplicationIds = pendingFirstSignInOnlyApplicationIds(connectionsQuery.data?.connections ?? []);
-    const activeApplications = (
-      applicationsQuery.data?.applications ?? []
-    ).filter(
-      (application) =>
-        application.status !== "archived" &&
-        !pendingOnlyApplicationIds.has(application.id) &&
-        application.type !== "chat" &&
-        application.metadata?.purpose !== "channel",
-    );
     const connectionsByApplicationId = new Map<string, ToolConnection[]>();
     for (const connection of activeConnections) {
-      connectionsByApplicationId.set(connection.applicationId, [
-        ...(connectionsByApplicationId.get(connection.applicationId) ?? []),
-        connection,
-      ]);
+      const list = connectionsByApplicationId.get(connection.applicationId);
+      if (list) list.push(connection);
+      else connectionsByApplicationId.set(connection.applicationId, [connection]);
     }
+    const excludedChannelApplicationIds = new Set(
+      allApplications
+        .filter(
+          (application) =>
+            application.type === "chat" ||
+            application.metadata?.purpose === "channel",
+        )
+        .map((application) => application.id),
+    );
+    // Archived applications stay listed while they still hold an active connection.
+    const activeApplications = allApplications.filter(
+      (application) =>
+        !excludedChannelApplicationIds.has(application.id) &&
+        !pendingOnlyApplicationIds.has(application.id) &&
+        (application.status !== "archived" ||
+          connectionsByApplicationId.has(application.id)),
+    );
 
     const gallerySlugs = new Set(
       gallery.map((entry) => appDefinitionSlug(entry)),
@@ -801,38 +819,40 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         return false;
       });
       if (ungroupedCount > 0 && appConnections.length === 0) continue;
-      const configuredConnectionSlug = appConnections
-        .map(
-          (connection) =>
-            connection.config?.sourceTemplateKey ??
-            connection.transportConfig?.sourceTemplateKey,
-        )
-        .find(
-          (value): value is string =>
-            typeof value === "string" && gallerySlugs.has(value),
-        );
-      const endpointMatchedSlug = appConnections
-        .flatMap((connection) => [
-          connection.config?.url,
-          connection.transportConfig?.url,
-        ])
-        .map((value) =>
-          typeof value === "string"
-            ? appDefinitionSlug(getAppDefinitionForUrl(value, gallery)) || null
-            : null,
-        )
-        .find((value): value is string => Boolean(value));
-      const resolvedSlug =
+      let resolvedSlug: string | null =
         applicationSlug &&
         applicationSlug !== "link" &&
         gallerySlugs.has(applicationSlug)
           ? applicationSlug
-          : (configuredConnectionSlug ??
-            endpointMatchedSlug ??
-            gallerySlugByName.get(
-              application.name.trim().toLocaleLowerCase(),
-            ) ??
-            null);
+          : null;
+      if (!resolvedSlug) {
+        for (const connection of appConnections) {
+          const configured =
+            connection.config?.sourceTemplateKey ??
+            connection.transportConfig?.sourceTemplateKey;
+          if (typeof configured === "string" && gallerySlugs.has(configured)) {
+            resolvedSlug = configured;
+            break;
+          }
+        }
+      }
+      if (!resolvedSlug) {
+        for (const connection of appConnections) {
+          const matched =
+            matchGalleryEndpointSlug(connection.config?.url) ??
+            matchGalleryEndpointSlug(connection.transportConfig?.url);
+          if (matched) {
+            resolvedSlug = matched;
+            break;
+          }
+        }
+      }
+      if (!resolvedSlug) {
+        resolvedSlug =
+          gallerySlugByName.get(
+            application.name.trim().toLocaleLowerCase(),
+          ) ?? null;
+      }
       const galleryRow = resolvedSlug ? rowsBySlug.get(resolvedSlug) : null;
       if (galleryRow) {
         galleryRow.applications.push(application);
@@ -851,6 +871,55 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         entry: null,
         applications: [application],
         connections: appConnections,
+        chatEndpoints: [],
+      });
+    }
+
+    const knownApplicationIds = new Set(
+      allApplications.map((application) => application.id),
+    );
+    const orphanedConnectionsByApplicationId = new Map<string, ToolConnection[]>();
+    for (const connection of activeConnections) {
+      if (knownApplicationIds.has(connection.applicationId)) continue;
+      const sourceSlug = appConnectionSourceSlug(connection);
+      let resolvedSlug: string | null =
+        sourceSlug && rowsBySlug.has(sourceSlug) ? sourceSlug : null;
+      if (!resolvedSlug) {
+        const configuredSlug =
+          connection.config?.sourceTemplateKey ??
+          connection.transportConfig?.sourceTemplateKey;
+        if (typeof configuredSlug === "string" && gallerySlugs.has(configuredSlug)) {
+          resolvedSlug = configuredSlug;
+        }
+      }
+      if (!resolvedSlug) {
+        resolvedSlug =
+          matchGalleryEndpointSlug(connection.config?.url) ??
+          matchGalleryEndpointSlug(connection.transportConfig?.url);
+      }
+      const galleryRow = resolvedSlug ? rowsBySlug.get(resolvedSlug) : null;
+      if (galleryRow) {
+        galleryRow.connections.push(connection);
+        continue;
+      }
+      const orphanGroup = orphanedConnectionsByApplicationId.get(
+        connection.applicationId,
+      );
+      if (orphanGroup) orphanGroup.push(connection);
+      else orphanedConnectionsByApplicationId.set(connection.applicationId, [connection]);
+    }
+    for (const [applicationId, orphanConnections] of orphanedConnectionsByApplicationId) {
+      const first = orphanConnections[0]!;
+      const fallbackSlug = appConnectionSourceSlug(first) ?? applicationId;
+      customRows.push({
+        key: `application:${applicationId}`,
+        slug: fallbackSlug,
+        name: first.name,
+        description: "A custom connector configured for this organization.",
+        brandKey: fallbackSlug,
+        entry: null,
+        applications: [],
+        connections: orphanConnections,
         chatEndpoints: [],
       });
     }
@@ -980,6 +1049,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     tailscaleConnections.canManage,
     gallery,
     galleryQuery.data,
+    matchGalleryEndpointSlug,
     googleWorkspaceConnectorEnabled,
     cloudManaged,
     managedCatalog,

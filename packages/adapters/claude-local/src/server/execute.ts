@@ -3,6 +3,10 @@ import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
+import {
+  sandboxEndpointWaitFailure,
+  waitForSandboxEndpoints,
+} from "@paperclipai/adapter-utils/sandbox-endpoint-readiness";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +34,7 @@ import {
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
+  adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   asString,
@@ -107,6 +112,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
+import { IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE, idleAfterResultJsonFields, isIdleAfterResultCleanupFailure, resolveIdleAfterResultMs } from "@paperclipai/adapter-utils/sandbox-idle-after-result";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -313,6 +319,10 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env[key] = value;
   }
 
+  // Always disable claude.ai cloud MCP connectors in Paperclip-managed runs,
+  // unconditionally overriding any inherited host environment or agent config value.
+  env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
+
   if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
     env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
   }
@@ -320,11 +330,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env.PAPERCLIP_API_KEY = authToken;
   }
 
-  const runtimeEnv = Object.fromEntries(
-    Object.entries(ensurePathInEnv({ ...process.env, ...env })).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string",
-    ),
-  );
+  const runtimeEnv = adapterExecutionTargetCommandEnv(executionTarget, env);
   const timeoutSec = resolveAdapterExecutionTargetTimeoutSec(
     executionTarget,
     asNumber(config.timeoutSec, 0),
@@ -408,6 +414,13 @@ export async function runClaudeLogin(input: {
     proc,
     loginUrl: loginMeta.loginUrl,
   });
+}
+
+/** True when the CLI was killed by a signal rather than exiting on its own. */
+export function wasClaudeProcessKilled(proc: { exitCode: number | null; signal: string | null }): boolean {
+  if (proc.signal) return true;
+  // 128 + signal number: 137 = SIGKILL (OOM killer), 143 = SIGTERM.
+  return proc.exitCode === 137 || proc.exitCode === 143;
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
@@ -692,6 +705,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       executionTargetIsRemote,
       executionCwd: effectiveExecutionCwd,
     });
+    // Re-enforce after workspace env refresh so config.env can never re-enable
+    // claude.ai cloud MCP connectors.
+    env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
     const effectivePromptBundleAddDir = executionTargetIsRemote
       ? preparedExecutionTargetRuntime?.assetDirs.skills ??
         path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
@@ -901,9 +917,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (attemptInstructionsFilePath && !resumeSessionId) {
         args.push("--append-system-prompt-file", attemptInstructionsFilePath);
       }
-      if (runtimeMcpServers.length > 0) {
-        args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
-      }
+      // Always enforce strict MCP allowlisting so undeclared user/project/cloud
+      // MCP servers can never load — even when the agent has zero allowlisted
+      // servers (`{"mcpServers":{}}`).
+      args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
       args.push("--add-dir", effectivePromptBundleAddDir);
       if (extraArgs.length > 0) args.push(...extraArgs);
       return args;
@@ -1014,6 +1031,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         settleRunDisposition: paperclipBridge?.settleRunDisposition,
         terminalResultCleanup: {
           graceMs: terminalResultCleanupGraceMs,
+          idleAfterResultMs: resolveIdleAfterResultMs(config.idleAfterResultSec),
           hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
         },
         localProcessSandbox,
@@ -1034,11 +1052,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
     ): AdapterExecutionResult => {
       const { proc, parsedStream, parsed } = attempt;
-      const loginMeta = detectClaudeLoginRequired({
+      const detectedLogin = detectClaudeLoginRequired({
         parsed,
         stdout: proc.stdout,
         stderr: proc.stderr,
       });
+      // A process killed by a signal (OOM kill: exit 137, SIGKILL/SIGTERM) never
+      // reached an auth decision. Classifying it claude_auth_required revokes the
+      // account for every agent that shares it (APP-199).
+      const loginMeta = wasClaudeProcessKilled(proc)
+        ? { ...detectedLogin, requiresLogin: false }
+        : detectedLogin;
       const errorMeta =
         loginMeta.loginUrl != null
           ? {
@@ -1149,6 +1173,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
               : {}),
             ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+            ...idleAfterResultJsonFields(proc, true),
           },
           clearSession: Boolean(opts.clearSessionOnMissingSession),
         };
@@ -1185,7 +1210,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const parsedIsError = asBoolean(parsed.is_error, false);
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
-      const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
+      const failed = isIdleAfterResultCleanupFailure(proc) || (!parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError));
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
       // session id; if the last entry contains a non-`msg_`-prefixed
@@ -1212,7 +1237,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)
         : null;
-      const errorMessage = promptBlockedReason
+      const errorMessage = isIdleAfterResultCleanupFailure(proc) ? IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE : promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
         : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
@@ -1302,6 +1327,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        ...idleAfterResultJsonFields(proc, !failed && !claudeRefusal),
       };
 
       return {
@@ -1409,6 +1435,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] Claude CLI in the environment does not advertise --effort; omitting configured effort "${effort}". Upgrade the environment CLI/image to restore reasoning-effort control.\n`,
         );
       }
+    }
+
+    // Claude Code connects MCP servers only at session start. Do not launch it
+    // while the in-cluster Paperclip endpoints still refuse connections (the
+    // server is starting or restarting), or the whole session runs without them.
+    const endpointWait = await waitForSandboxEndpoints({
+      runId,
+      target: runtimeExecutionTarget,
+      urls: [...runtimeMcpServers.map((server) => server.url), env.PAPERCLIP_GITHUB_BROKER_URL],
+      onLog,
+    });
+    const endpointWaitFailure = sandboxEndpointWaitFailure(endpointWait);
+    if (endpointWaitFailure) {
+      await onLog("stderr", `[paperclip] ${endpointWaitFailure.errorMessage}\n`);
+      return endpointWaitFailure;
     }
 
     const initial = await runAttempt(sessionId ?? null);

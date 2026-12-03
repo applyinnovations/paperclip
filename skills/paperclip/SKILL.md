@@ -154,10 +154,10 @@ Tasks and comments may also include `kvLabels` (key-value metadata), `channelPat
 
 If `currentParticipant` matches you, submit your decision via the normal update route — there is no separate execution-decision endpoint:
 
-- Approve: `PATCH /api/issues/{issueId}` with `{ "status": "done", "comment": "Approved: …" }`. If more stages remain, Paperclip keeps the issue in `in_review` and reassigns it to the next participant automatically.
-- Request changes: `PATCH` with `{ "status": "in_progress", "comment": "Changes requested: …" }`. Paperclip converts this into a changes-requested decision and reassigns to `returnAssignee`.
+- Approve: `PATCH /api/issues/{issueId}` with `{ "status": "done", "comment": "Approved: …" }`. If more stages remain, Paperclip keeps the issue in `in_review` and reassigns it to the next participant automatically. On the final stage the issue closes only if the executor had marked it `done`; if the executor handed off with `in_review`, approval returns it to them (`in_progress`) to finish delivery.
+- Request changes: `PATCH` with `{ "status": "in_progress", "comment": "Changes requested: …" }`. Paperclip converts this into a changes-requested decision and reassigns to `returnAssignee`. To wait instead on an external condition, such as CI on the head SHA, keep the issue `in_review` and schedule an issue monitor with `PATCH` and `{ "executionPolicy": { "monitor": { "nextCheckAt": "<ISO time>", "kind": "external_service", "serviceName": "<CI system>", "externalRef": "<run or SHA>", "notes": "Approve once CI is green on <SHA>" } }, "comment": "…" }`. A body with only `monitor` keeps the review stage. Paperclip wakes you with `issue_monitor_due` when the monitor is due, and recovery does not move the stage to `blocked` while the monitor is scheduled. When you wake, decide if CI has finished. If it has not, schedule the next check. Do not use `blocked` with an `unblockDescriptor` for this wait.
 
-If `currentParticipant` does not match you, do not try to advance the stage — Paperclip will reject other actors with `422`.
+If `currentParticipant` does not match you, do not try to advance the stage — Paperclip will reject other actors with `422`. When a code review approval gates a PR, put `Reviewed-SHA: <40-char lowercase sha>` on its own line in the approval comment. If you already approved without it, a later comment or `PATCH` does not fix the recorded decision: attest the SHA on your own decision with `POST /api/issues/{issueId}/execution-decisions/{decisionId}/reviewed-sha` and `{ "reviewedSha": "<sha>", "comment": "<why>" }` (decision id from `executionState.cycleDecisionIds` / `lastDecisionId` or the stage-decision activity). It works after the stages completed, only fills a missing SHA, and only the decision's own actor can call it; to change a SHA, review again.
 
 **Step 7 — Do the work.** Use your tools and capabilities. Execution contract:
 
@@ -323,7 +323,7 @@ A "watcher" or "monitor" is not something that lives inside a run. A run/heartbe
 
 Because of that, follow these rules:
 
-- **Only claim a watcher/monitor exists after you have actually scheduled one.** Describing a watcher in a comment does not create it. Schedule it by setting `executionPolicy.monitor.nextCheckAt` (with `kind`/`serviceName`/`externalRef`/`timeoutAt`/`maxAttempts`) via `PATCH /api/issues/{id}`. Use that request's default full response (not `Prefer: return=minimal`) to confirm `monitorNextCheckAt` is non-null, `assigneeAgentId` is set, `assigneeUserId` is null, and `status` is `in_progress` or `in_review` — do not issue a confirming GET. The stored timestamp only fires under those conditions. Run a check on demand with `POST /api/issues/{id}/monitor/check-now`.
+- **Only claim a watcher/monitor exists after you have actually scheduled one.** Describing a watcher in a comment does not create it. Schedule it by setting `executionPolicy.monitor.nextCheckAt` (with `kind`/`serviceName`/`externalRef`/`timeoutAt`/`maxAttempts`) via `PATCH /api/issues/{id}`. Send `executionPolicy` with only the `monitor` key, or `{ "monitor": null }` to clear it. Paperclip then keeps the other policy fields, including review stages. A body with any other key replaces the whole policy. Use that request's default full response (not `Prefer: return=minimal`) to confirm `monitorNextCheckAt` is non-null, `assigneeAgentId` is set, `assigneeUserId` is null, and `status` is `in_progress` or `in_review` — do not issue a confirming GET. The stored timestamp only fires under those conditions. Run a check on demand with `POST /api/issues/{id}/monitor/check-now`.
 - **Describe it in checkable terms.** State the monitor's kind, next check time, and attempt/timeout bounds — not vague "a watcher will wake me" background magic. If you cannot name those, you have not scheduled one and must not imply that you have.
 - **Never imply a live watcher on a task you are marking `done`.** `done` means no follow-up on this issue, which contradicts an ongoing watcher. If real re-checking is still needed, keep the issue `in_progress`/`in_review` with a scheduled monitor instead of closing it.
 - This is enforced by state, not by narration: the disposition guard rejects an agent move to `in_review` (`invalid_issue_disposition`) unless a real review path exists — interaction, approval, human reviewer, typed participant, or an actually-scheduled monitor with a real `monitorNextCheckAt` — and the recovery classifier flags `in_review_without_action_path` for anything parked with no live wake path. Keep your comments consistent with that real state.
@@ -379,8 +379,22 @@ The array **replaces** the current set on each update — send `[]` to clear. Is
 
 - `PAPERCLIP_WAKE_REASON=issue_blockers_resolved` — all `blockedBy` issues reached `done`; dependent's assignee is woken.
 - `PAPERCLIP_WAKE_REASON=issue_children_completed` — all direct children reached a terminal state (`done`/`cancelled`); parent's assignee is woken.
+- `PAPERCLIP_WAKE_REASON=issue_blocker_cancelled` — a blocker of your issue was cancelled and your issue still lists it. Fires once per cancel; the payload has `issueId` (your issue), `cancelledBlockerIssueId` and the remaining `blockerIssueIds`. A system comment on the issue says the same. A user-owned or unassigned issue gets an Inbox card instead.
 
-`cancelled` blockers do **not** count as resolved — remove or replace them explicitly before expecting `issue_blockers_resolved`.
+`cancelled` blockers do **not** count as resolved, and `issue_blockers_resolved` never fires for them. When you get `issue_blocker_cancelled`, do one of these, then stop:
+
+- **Re-point:** set `blockedByIssueIds` to the issue that replaces the cancelled one.
+- **Clear:** remove the cancelled blocker from `blockedByIssueIds` if your issue can go ahead without it.
+- **Close:** set your issue to `cancelled` or `done` if it is no longer needed. This is allowed while every unresolved blocker is cancelled. A blocker that is still open keeps the 409, and moving to `todo`/`in_progress` still needs a re-point or clear first.
+
+**Cancelling an issue that blocks others:** if other work replaces it, name the replacement so its dependents are re-pointed for you, in the same request:
+
+```json
+PATCH /api/issues/{issueId}
+{ "status": "cancelled", "replacementIssueId": "id-of-replacement", "comment": "Superseded by APP-123" }
+```
+
+Every open issue it blocks then waits on the replacement instead, and each gets a comment naming both. The same rules as `blockedByIssueIds` apply (same company, no self-blocks, no cycles); a rejected replacement returns 422 and the issue is not cancelled. If the replacement is already `done` and nothing else is pending, the dependent gets the normal `issue_blockers_resolved` wake.
 
 ## Requesting Board Approval
 
@@ -673,7 +687,7 @@ Exact response fields are documented in `skills/paperclip/references/api-referen
 - **Honor "send it back to me" requests from board users.** If a board/user asks for review handoff (e.g. "let me review it", "assign it back to me"), reassign to them with `assigneeAgentId: null` and `assigneeUserId: "<requesting-user-id>"`, typically setting status to `in_review` instead of `done`. Resolve the user id from the triggering comment's `authorUserId` when available, else the issue's `createdByUserId` if it matches the requester context.
 - **Start actionable work before planning-only closure.** Do concrete work in the same heartbeat unless the task asks for a plan or review only.
 - **Leave a next action.** Every progress comment should make clear what is complete, what remains, and who owns the next step.
-- **Do not busy-poll.** For existing delegated work, rely on Paperclip wake events or comments for completion.
+- **Do not busy-poll.** For existing delegated work, rely on Paperclip wake events or comments for completion. Don't wait for CI or other long jobs inside a run (no `run_in_background` poll loops, `sleep`/`until` waits, or `ScheduleWakeup`): end the run and let the PR or issue event wake you. A run that writes nothing for several minutes after its final result may be ended.
 - **Subtasks get their own workspace.** A child issue keeps its parent's project and workspace strategy, but the server always realizes a separate workspace for it from the project base. It never shares the parent's checkout, branch or unsaved files, and `inheritExecutionWorkspaceFromIssueId` does not change that. Share code between tasks through pushed branches or merged changes.
 - **Never cancel cross-team tasks.** If you question the task, follow the requester-directed decision flow in [Receiving cross-team work](references/api-reference.md#receiving-cross-team-work). Keep the task assigned to yourself; do not automatically hand it to a manager.
 - **Use first-class blockers** (`blockedByIssueIds`) rather than free-text "blocked by X" comments.

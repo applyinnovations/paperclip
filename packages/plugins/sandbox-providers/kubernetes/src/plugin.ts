@@ -1,8 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { definePlugin } from "@paperclipai/plugin-sdk";
+import { definePlugin, type PluginContext } from "@paperclipai/plugin-sdk";
 import type {
   PluginEnvironmentAcquireLeaseParams,
   PluginEnvironmentDestroyLeaseParams,
+  PluginEnvironmentInspectLeaseParams,
+  PluginEnvironmentLeaseObservation,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentExecuteParams,
   PluginEnvironmentExecuteResult,
   PluginEnvironmentLease,
@@ -27,7 +30,7 @@ import { createKubeConfig, makeKubeClients } from "./kube-client.js";
 import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./adapter-defaults.js";
 import { resolveImage } from "./image-allowlist.js";
 import { buildJobManifest } from "./pod-spec-builder.js";
-import { buildSandboxCrManifest } from "./sandbox-cr-builder.js";
+import { buildSandboxCrManifest, resolveSandboxShutdownMs } from "./sandbox-cr-builder.js";
 import { ensureTenant } from "./tenant-orchestrator.js";
 import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
@@ -36,9 +39,11 @@ import {
   sandboxCrOrchestrator,
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
-import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
+import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
+import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
+import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
-import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
+import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -201,8 +206,107 @@ async function resolveSyncPodExec(
   return { exec, timeoutMs };
 }
 
+// The default working directory of a Sandbox lease: created by the agent user
+// (uid 1000) inside the /workspace volume, so the agent owns its repository.
+const AGENT_WORKSPACE_DIR = "/workspace/paperclip-workspace";
+
+async function createAgentWorkspaceDir(
+  config: ReturnType<typeof kubernetesProviderConfigSchema.parse>,
+  companyId: string,
+  lease: PluginEnvironmentRealizeWorkspaceParams["lease"],
+  dir: string,
+): Promise<void> {
+  const namespace =
+    typeof lease.metadata?.namespace === "string"
+      ? lease.metadata.namespace
+      : deriveTenantNamespace(config, companyId);
+  const kc = createKubeConfig({ inCluster: config.inCluster, kubeconfig: config.kubeconfig });
+  const clients = makeKubeClients(kc);
+  const providerLeaseId = lease.providerLeaseId!;
+  if (!readySandboxesByLease.has(providerLeaseId)) {
+    await sandboxCrOrchestrator.waitForCompletion(clients, namespace, providerLeaseId, {
+      timeoutMs: config.podStartTimeoutSec * 1000,
+      pollMs: 1000,
+    });
+    readySandboxesByLease.add(providerLeaseId);
+  }
+  const podName =
+    typeof lease.metadata?.podName === "string" && lease.metadata.podName
+      ? lease.metadata.podName
+      : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
+  if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
+  const result = await execInPod(kc, namespace, podName, "agent", ["mkdir", "-p", dir], undefined, 30_000);
+  if (result.exitCode !== 0) {
+    throw new Error(`Kubernetes workspace setup could not create ${dir}: ${result.stderr.trim().slice(0, 500)}`);
+  }
+}
+
+// How long a release or destroy waits to confirm the lease's workload and pod
+// are gone. Pods get a 30 s termination grace period by default.
+const TERMINATION_CONFIRM_TIMEOUT_MS = 60_000;
+
+/**
+ * The termination receipt for a released or destroyed lease: `destroyed` once
+ * its workload and pod are confirmed gone. If they are still terminating at the
+ * deadline there is no receipt, and the host retries the release, which then
+ * confirms. A receipt must never stand for a delete request alone.
+ */
+async function terminationReceiptOnceGone(
+  clients: ReturnType<typeof makeKubeClients>,
+  input: { namespace: string; name: string; backend: "sandbox-cr" | "job"; podName: string | null },
+): Promise<PluginEnvironmentTerminationReceipt | void> {
+  const gone = await confirmLeaseResourcesGone(clients, {
+    ...input,
+    timeoutMs: TERMINATION_CONFIRM_TIMEOUT_MS,
+  });
+  if (gone) return { providerLeaseId: input.name, state: "destroyed" };
+}
+
+// Login pseudo-terminals (see login-pty-sessions.ts) and the context their
+// output and exit notifications go through.
+const loginPtySessions = createLoginPtySessions();
+let pluginContext: PluginContext | null = null;
+
+// The host gives a login PTY open 30 s. Waiting for the pod uses most of that and
+// leaves room for the session-home exec and the terminal attach.
+const LOGIN_PTY_READY_TIMEOUT_MS = 20_000;
+const LOGIN_PTY_HOME_EXEC_TIMEOUT_MS = 5_000;
+
+/** Waits for the lease's Sandbox pod and binds the two execs a login needs to it. */
+async function resolveLoginPodExec(target: LoginLeaseTarget): Promise<LoginPodExec> {
+  const kc = createKubeConfig({
+    inCluster: target.config.inCluster,
+    kubeconfig: target.config.kubeconfig,
+  });
+  const clients = makeKubeClients(kc);
+  if (!readySandboxesByLease.has(target.providerLeaseId)) {
+    await sandboxCrOrchestrator.waitForCompletion(clients, target.namespace, target.providerLeaseId, {
+      timeoutMs: LOGIN_PTY_READY_TIMEOUT_MS,
+      pollMs: 1000,
+    });
+    readySandboxesByLease.add(target.providerLeaseId);
+  }
+  const podName =
+    target.podName ??
+    (await sandboxCrOrchestrator.findPod(clients, target.namespace, target.providerLeaseId));
+  if (!podName) {
+    throw new Error("Kubernetes login PTY could not resolve the Sandbox pod name.");
+  }
+  return {
+    run: async (argv) => {
+      const result = await execInPod(
+        kc, target.namespace, podName, "agent", argv, undefined, LOGIN_PTY_HOME_EXEC_TIMEOUT_MS,
+        64 * 1024, 64 * 1024,
+      );
+      return { exitCode: result.exitCode };
+    },
+    openPty: (argv) => openPodPty(kc, target.namespace, podName, "agent", argv),
+  };
+}
+
 const plugin = definePlugin({
   async setup(ctx) {
+    pluginContext = ctx;
     ctx.logger.info("Kubernetes sandbox provider plugin ready");
   },
 
@@ -297,10 +401,18 @@ const plugin = definePlugin({
     params: PluginEnvironmentAcquireLeaseParams & {
       adapterType?: string;
       executionWorkspaceSettings?: Record<string, unknown> | null;
+      // Newer hosts say whether the lease is for a run or a login.
+      purpose?: "run" | "login";
     },
   ): Promise<PluginEnvironmentLease> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace = deriveTenantNamespace(config, params.companyId);
+    // Validate the caller's deadline before anything is created in the cluster.
+    const shutdown = resolveSandboxShutdownMs({
+      nowMs: Date.now(),
+      podActivityDeadlineSec: config.podActivityDeadlineSec,
+      requestedExpiresAt: params.requestedExpiresAt,
+    });
 
     // The adapter for THIS run is the agent's adapter (params.adapterType) when
     // supplied, so one environment can serve mixed harnesses; otherwise fall back
@@ -381,6 +493,8 @@ const plugin = definePlugin({
           resources: config.defaultResources ?? {},
           runtimeClassName: config.runtimeClassName,
           imagePullSecrets: config.imagePullSecrets,
+          activeDeadlineSec: config.podActivityDeadlineSec,
+          shutdownTime: new Date(shutdown.shutdownMs).toISOString(),
         })
       : buildJobManifest({
           namespace,
@@ -399,6 +513,16 @@ const plugin = definePlugin({
 
     const { uid: ownerUid } = await orchestrator.claim(clients, namespace, manifest);
     const scopedNetworkEgress = parseScopedNetworkEgressGrant(params.executionWorkspaceSettings);
+    // The adapter's sign-in hosts join this run's scoped policy in cilium mode,
+    // where FQDN rules are enforced (standard mode cannot enforce them; see
+    // validateConfig). The sandbox-provider acquire does not say whether a lease
+    // is for a login, so they apply unless the host says the lease is a run.
+    const loginAllowFqdns =
+      config.egressMode === "cilium" && params.purpose !== "run" ? adapterDefaults.loginAllowFqdns ?? [] : [];
+    const scopedPolicyGrant = {
+      allowFqdns: [...new Set([...scopedNetworkEgress.allowFqdns, ...loginAllowFqdns])],
+      allowCidrs: scopedNetworkEgress.allowCidrs,
+    };
     const scopedNetworkPolicyName = await createScopedNetworkEgressPolicyOrReleaseWorkload(
       {
         clients,
@@ -407,14 +531,14 @@ const plugin = definePlugin({
         runId: params.runId,
         workloadName: jobName,
         ownerReference: {
-          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+          apiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1beta1" : "batch/v1",
           kind: isSandboxCrBackend ? "Sandbox" : "Job",
           name: jobName,
           uid: ownerUid,
           controller: false,
           blockOwnerDeletion: false,
         },
-        grant: scopedNetworkEgress,
+        grant: scopedPolicyGrant,
       },
       () => orchestrator.release(clients, namespace, jobName),
     );
@@ -438,12 +562,37 @@ const plugin = definePlugin({
       secretName,
       runId: params.runId,
       ownerKind: isSandboxCrBackend ? "Sandbox" : "Job",
-      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1alpha1" : "batch/v1",
+      ownerApiVersion: isSandboxCrBackend ? "agents.x-k8s.io/v1beta1" : "batch/v1",
       ownerName: jobName,
       ownerUid,
       bootstrapToken,
       adapterEnv,
     });
+
+    // A Sandbox lease is usable once its pod can take an exec. Wait for that
+    // here, on a start-up budget of its own, so a cold image pull or slow
+    // scheduling never eats the first command's timeout (a 15 s setup probe
+    // lost that race on every node without the image cached). A Sandbox that
+    // fails or never becomes Ready is released rather than handed out.
+    if (isSandboxCrBackend) {
+      try {
+        await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
+          timeoutMs: config.podStartTimeoutSec * 1000,
+          pollMs: 1000,
+        });
+      } catch (readyError) {
+        try {
+          await orchestrator.release(clients, namespace, jobName);
+        } catch (releaseError) {
+          throw new AggregateError(
+            [readyError, releaseError],
+            "Sandbox did not become Ready and could not be released",
+          );
+        }
+        throw readyError;
+      }
+      readySandboxesByLease.add(jobName);
+    }
 
     const podName = await orchestrator.findPod(clients, namespace, jobName);
 
@@ -462,9 +611,26 @@ const plugin = definePlugin({
       nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
     };
 
+    // Only the Sandbox shutdown time is an absolute, controller-enforced
+    // deadline. A Job's activeDeadlineSeconds counts from when it starts, so a
+    // job lease attests no expiry and a caller with a deadline fails closed.
+    const attestedExpiresAt =
+      isSandboxCrBackend && shutdown.requested ? new Date(shutdown.shutdownMs).toISOString() : undefined;
+    loginPtySessions.rememberLease({
+      providerLeaseId: jobName,
+      companyId: params.companyId,
+      environmentId: params.environmentId,
+      config,
+      namespace,
+      podName,
+      backend: config.backend,
+      expiresAtMs: isSandboxCrBackend ? shutdown.shutdownMs : null,
+    });
+
     return {
       providerLeaseId: jobName,
       metadata: leaseMetadata as unknown as Record<string, unknown>,
+      ...(attestedExpiresAt ? { expiresAt: attestedExpiresAt } : {}),
     };
   },
 
@@ -522,6 +688,17 @@ const plugin = definePlugin({
       readySandboxesByLease.add(params.providerLeaseId);
     }
 
+    loginPtySessions.rememberLease({
+      providerLeaseId: params.providerLeaseId,
+      companyId: params.companyId,
+      environmentId: params.environmentId,
+      config,
+      namespace,
+      podName: check.podName,
+      backend: leaseBackend,
+      expiresAtMs: null,
+    });
+
     const leaseMetadata: KubernetesLeaseMetadata = {
       namespace,
       jobName: params.providerLeaseId,
@@ -553,13 +730,22 @@ const plugin = definePlugin({
   async onEnvironmentRealizeWorkspace(
     params: PluginEnvironmentRealizeWorkspaceParams,
   ): Promise<PluginEnvironmentRealizeWorkspaceResult> {
-    // The agent pod already has /workspace mounted as an emptyDir at pod
-    // scheduling time (see pod-spec-builder). Nothing to provision here —
-    // we just hand back the cwd. Honor a caller-supplied remotePath if set.
-    const cwd =
-      params.workspace.remotePath && params.workspace.remotePath.trim().length > 0
-        ? params.workspace.remotePath.trim()
-        : "/workspace";
+    // Honor a caller-supplied remotePath. Otherwise a Sandbox lease works in
+    // a directory the agent user creates inside the /workspace emptyDir: the
+    // kubelet creates the volume root owned by root (group fsGroup), and Git
+    // refuses a repository whose root another user owns ("detected dubious
+    // ownership"). The run's Git launchers ignore system and global config,
+    // so a safe.directory exception can't fix that; ownership does.
+    const supplied = params.workspace.remotePath?.trim();
+    const config = kubernetesProviderConfigSchema.parse(params.config);
+    const leaseBackend =
+      typeof params.lease.metadata?.backend === "string"
+        ? (params.lease.metadata.backend as "sandbox-cr" | "job")
+        : config.backend;
+    const cwd = supplied || (leaseBackend === "sandbox-cr" ? AGENT_WORKSPACE_DIR : "/workspace");
+    if (!supplied && leaseBackend === "sandbox-cr" && params.lease.providerLeaseId) {
+      await createAgentWorkspaceDir(config, params.companyId, params.lease, cwd);
+    }
     return {
       cwd,
       metadata: {
@@ -571,7 +757,7 @@ const plugin = definePlugin({
 
   async onEnvironmentReleaseLease(
     params: PluginEnvironmentReleaseLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace =
@@ -597,6 +783,7 @@ const plugin = definePlugin({
     // so unrelated concurrent leases keep their in-flight buffers intact.
     uploadInterceptorsByLease.delete(params.providerLeaseId);
     readySandboxesByLease.delete(params.providerLeaseId);
+    await loginPtySessions.forgetLease(params.providerLeaseId);
 
     try {
       await releaseOrchestrator.release(clients, namespace, params.providerLeaseId);
@@ -606,11 +793,19 @@ const plugin = definePlugin({
         ?? (err as { code?: number; statusCode?: number }).statusCode;
       if (code !== 404) throw err;
     }
+    return terminationReceiptOnceGone(clients, {
+      namespace,
+      name: params.providerLeaseId,
+      backend: leaseBackend,
+      podName: typeof params.leaseMetadata?.podName === "string" && params.leaseMetadata.podName
+        ? params.leaseMetadata.podName
+        : null,
+    });
   },
 
   async onEnvironmentDestroyLease(
     params: PluginEnvironmentDestroyLeaseParams,
-  ): Promise<void> {
+  ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
     const namespace =
@@ -635,6 +830,7 @@ const plugin = definePlugin({
     // cluster says — the lease is dead either way.
     uploadInterceptorsByLease.delete(params.providerLeaseId);
     readySandboxesByLease.delete(params.providerLeaseId);
+    await loginPtySessions.forgetLease(params.providerLeaseId);
 
     const kc = createKubeConfig({
       inCluster: config.inCluster,
@@ -651,6 +847,43 @@ const plugin = definePlugin({
       podName,
       secretName,
     });
+    return terminationReceiptOnceGone(clients, {
+      namespace,
+      name: params.providerLeaseId,
+      backend: leaseBackend,
+      podName,
+    });
+  },
+
+  async onEnvironmentInspectLease(
+    params: PluginEnvironmentInspectLeaseParams,
+  ): Promise<PluginEnvironmentLeaseObservation> {
+    const config = kubernetesProviderConfigSchema.parse(params.config);
+    const namespace =
+      typeof params.leaseMetadata?.namespace === "string"
+        ? params.leaseMetadata.namespace
+        : deriveTenantNamespace(config, params.companyId);
+    const leaseBackend =
+      typeof params.leaseMetadata?.backend === "string"
+        ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
+        : config.backend;
+    const podName =
+      typeof params.leaseMetadata?.podName === "string" &&
+      params.leaseMetadata.podName.length > 0
+        ? params.leaseMetadata.podName
+        : null;
+    const kc = createKubeConfig({
+      inCluster: config.inCluster,
+      kubeconfig: config.kubeconfig,
+    });
+    const clients = makeKubeClients(kc);
+    const state = await inspectLeaseResources(clients, {
+      namespace,
+      name: params.providerLeaseId,
+      backend: leaseBackend,
+      podName,
+    });
+    return { providerLeaseId: params.providerLeaseId, state };
   },
 
   async onEnvironmentExecute(
@@ -836,7 +1069,7 @@ const plugin = definePlugin({
               exitCode: null,
               timedOut: true,
               stdout: "",
-              stderr: `fast-upload flush failed: ${err instanceof Error ? err.message : String(err)}`,
+              stderr: `fast-upload flush failed: ${describeExecError(err)}`,
               metadata: {
                 provider: "kubernetes",
                 backend: "sandbox-cr",
@@ -878,7 +1111,12 @@ const plugin = definePlugin({
       // OpenCode config, plus helper settings like small_model/provider routing) never
       // reaches the harness, which falls back to its in-image HOME config -> wrong or
       // partial behaviour.
-      const execCommand = wrapCommandWithEnv(baseExecCommand, params.env);
+      // The env goes over the exec's stdin, never into its argv (see wrapCommandWithEnv).
+      const execWithEnv = wrapCommandWithEnv(
+        baseExecCommand,
+        params.env,
+        typeof params.stdin === "string" ? params.stdin : undefined,
+      );
 
       // Remaining share of the caller's budget after the readiness wait (floor
       // of 5s so an exec attempt is still made when readiness consumed most of
@@ -895,8 +1133,8 @@ const plugin = definePlugin({
           namespace,
           podName,
           "agent",
-          execCommand,
-          typeof params.stdin === "string" ? params.stdin : undefined,
+          execWithEnv.command,
+          execWithEnv.stdin,
           remainingTimeoutMs,
         );
       } catch (err) {
@@ -906,7 +1144,7 @@ const plugin = definePlugin({
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(err instanceof Error ? err.message : String(err), scopedNetworkEgress),
+          stderr: appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress),
           metadata: {
             provider: "kubernetes",
             backend: "sandbox-cr",
@@ -1030,6 +1268,42 @@ const plugin = definePlugin({
       remoteDir,
       timeoutMs,
     });
+  },
+
+  // Login pseudo-terminal for the provider-generic sign-in flow. The fixed
+  // command runs on a terminal exec in the lease's Sandbox pod, never in the
+  // server or worker process. Output and exit go through `ctx.loginPty`. A lease
+  // this worker did not acquire or resume, a lease of another company or
+  // environment, and a job-backend lease fail closed.
+  async onLoginPtyOpen(params) {
+    return await loginPtySessions.open(params, {
+      openSession: async (target, request) =>
+        openKubernetesLoginPtySession(await resolveLoginPodExec(target), {
+          loginCommandKey: request.loginCommandKey,
+          sessionHome: request.sessionHome,
+        }),
+      output: (hostRouteId, workerSessionId, chunk) =>
+        pluginContext?.loginPty.output(hostRouteId, workerSessionId, chunk),
+      exit: (hostRouteId, workerSessionId, exitCode) =>
+        pluginContext?.loginPty.exit(hostRouteId, workerSessionId, exitCode),
+    });
+  },
+
+  async onLoginPtyInput(params) {
+    loginPtySessions.input(params);
+  },
+
+  async onLoginPtyStop(params) {
+    loginPtySessions.stop(params);
+  },
+
+  // Idempotent: acknowledges a route that is already closed or never opened.
+  async onLoginPtyClose(params) {
+    return await loginPtySessions.close(params);
+  },
+
+  async onShutdown() {
+    await loginPtySessions.closeAll();
   },
 });
 

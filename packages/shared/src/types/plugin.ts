@@ -791,8 +791,21 @@ export interface PaperclipPluginManifestV1 {
    * Prefer `ui.launchers` for new manifests.
    */
   launchers?: PluginLauncherDeclaration[];
+  /**
+   * Worker filesystem sandbox declarations (PLUGIN_SPEC.md §12.6, "Read grants").
+   * `fsRead` lists absolute paths the worker may additionally read. The host
+   * honours it only for plugins installed from a trusted plugin root and never
+   * for a path at, above, or beside an operator secret file.
+   */
+  sandbox?: PluginSandboxDeclaration;
   /** UI bundle declarations. Requires `entrypoints.ui` when populated. */
   ui?: PluginUiDeclaration;
+}
+
+/** See {@link PaperclipPluginManifestV1.sandbox}. */
+export interface PluginSandboxDeclaration {
+  /** Read-only grants: absolute, normalised paths; at most 16. */
+  fsRead?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -915,10 +928,34 @@ export interface PluginConfig {
   configJson: Record<string, unknown>;
   /** Most recent config validation error, if any. */
   lastError: string | null;
+  /**
+   * Set when the config comes from a file the server manages
+   * (`PAPERCLIP_PLUGIN_CONFIG_FILE`): the API refuses writes and the UI shows
+   * it read-only. Absent otherwise.
+   */
+  managedBy?: "file";
   /** Timestamp when the config row was created. */
   createdAt: Date;
   /** Timestamp of the most recent config update. */
   updatedAt: Date;
+}
+
+/**
+ * `GET /api/plugins/:pluginId/config` for a (plugin, company) pair that
+ * `PAPERCLIP_PLUGIN_CONFIG_FILE` manages but that has no stored config yet
+ * (its entry has not applied: it failed validation, or the file has not been
+ * read). Read-only like any managed config; there is no row, so no id or
+ * timestamps.
+ */
+export interface PluginConfigManagedWithoutRow {
+  id: null;
+  pluginId: string;
+  companyId: string;
+  configJson: Record<string, never>;
+  lastError: null;
+  managedBy: "file";
+  createdAt: null;
+  updatedAt: null;
 }
 
 /**

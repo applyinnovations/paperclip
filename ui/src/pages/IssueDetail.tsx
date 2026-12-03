@@ -271,6 +271,7 @@ import {
   IssueMonitorComposerStrip,
   hasVisibleMonitorSurface,
 } from "../components/IssueMonitorBanner";
+import { ExecutionStageApprovalBanner } from "../components/ExecutionStageApprovalBanner";
 import { IssueScheduledRetryCard } from "../components/IssueScheduledRetryCard";
 import { ExternallyConnectedTaskBanner } from "../components/chat/ExternallyConnectedTaskBanner";
 import {
@@ -8912,6 +8913,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
+                      <ExecutionStageApprovalBanner
+                        issue={issue}
+                        currentUserId={currentUserId}
+                        className={hasVisibleMonitorSurface(issue) ? "mb-2" : undefined}
+                      />
                       {hasVisibleMonitorSurface(issue) ? (
                         <IssueMonitorComposerStrip
                           issue={issue}

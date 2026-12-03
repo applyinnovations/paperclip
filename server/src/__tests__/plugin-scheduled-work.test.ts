@@ -475,4 +475,61 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   it("deleting the last job cancels its future deadline", async () => {
     await job(); await start(); await settled(); await pluginJobStore(db).deleteAllJobs(pluginId); await quiet();
   });
+
+  it("reaps an already-stale orphaned run left behind by a dead process and resumes scheduling", async () => {
+    const row = await due();
+    const orphan = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "schedule" });
+    await pluginJobStore(db).markRunning(orphan.id);
+    // Backdate the orphaned run past staleRunTimeoutMs (default 6.5m).
+    const staleStart = new Date(Date.now() - 10 * 60_000);
+    await db.update(pluginJobRuns)
+      .set({ startedAt: staleStart, createdAt: staleStart })
+      .where(eq(pluginJobRuns.id, orphan.id));
+
+    await start();
+    await completed(2);
+    const all = await runs();
+    const reaped = all.find(r => r.id === orphan.id);
+    const fresh = all.find(r => r.id !== orphan.id);
+    expect(reaped).toMatchObject({ status: "failed", error: "Orphaned plugin job run timed out after server restart or worker exit" });
+    expect(fresh).toMatchObject({ status: "succeeded" });
+    expect(rpc).toHaveBeenCalledOnce();
+  });
+
+  it("reaps a recently-abandoned foreign run once staleRunTimeoutMs elapses without breaking idle quietness", async () => {
+    const row = await due();
+    const orphan = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "schedule" });
+    await pluginJobStore(db).markRunning(orphan.id);
+    await start();
+    // Still fresh (< 6.5m): must not run yet and must stay quiet over the 3-minute idle window.
+    await quiet();
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Advance past the default staleRunTimeoutMs (6.5m total -> +4m more).
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    await completed(2);
+    const all = await runs();
+    expect(all.find(r => r.id === orphan.id)?.status).toBe("failed");
+    expect(all.find(r => r.id !== orphan.id)?.status).toBe("succeeded");
+    expect(rpc).toHaveBeenCalledOnce();
+  });
+
+  it("reaps a stale orphaned run on manual triggerJob so operators can recover stuck jobs", async () => {
+    const row = await job("manual", "");
+    const orphan = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "manual" });
+    await pluginJobStore(db).markRunning(orphan.id);
+    const staleStart = new Date(Date.now() - 10 * 60_000);
+    await db.update(pluginJobRuns)
+      .set({ startedAt: staleStart, createdAt: staleStart })
+      .where(eq(pluginJobRuns.id, orphan.id));
+
+    await start();
+    await quiet();
+    const triggered = await scheduler!.triggerJob(row.id);
+    await completed(2);
+    const all = await runs();
+    expect(all.find(r => r.id === orphan.id)?.status).toBe("failed");
+    expect(all.find(r => r.id === triggered.runId)?.status).toBe("succeeded");
+    expect(rpc).toHaveBeenCalledOnce();
+  });
 });

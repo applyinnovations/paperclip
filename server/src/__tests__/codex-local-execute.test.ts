@@ -198,7 +198,7 @@ describe("codex execute", () => {
       expect((await fs.lstat(managedAuth)).isSymbolicLink()).toBe(true);
       expect(await fs.realpath(managedAuth)).toBe(await fs.realpath(path.join(sharedCodexHome, "auth.json")));
       expect((await fs.lstat(managedConfig)).isFile()).toBe(true);
-      expect(await fs.readFile(managedConfig, "utf8")).toBe('model = "codex-mini-latest"\n');
+      expect(await fs.readFile(managedConfig, "utf8")).toBe('model = "codex-mini-latest"\n\n[features]\napps = false\n');
       await expect(fs.lstat(path.join(sharedCodexHome, "companies", "company-1"))).rejects.toThrow();
       expect(logs).toContainEqual(
         expect.objectContaining({
@@ -310,18 +310,12 @@ describe("codex execute", () => {
       expect(result.errorMessage).toBeNull();
       const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as CapturePayload;
       const configText = capture.codexConfigContents ?? "";
-      expect(configText).toContain("[mcp_servers.github]");
-      expect(configText).toContain("[mcp_servers.\"paperclip-github\"]");
+      expect(configText).not.toContain("https://raw.example/mcp");
+      expect(configText).toContain("[mcp_servers.\"github\"]");
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
-      expect(logs).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            stream: "stderr",
-            chunk: expect.stringContaining("Paperclip cannot enforce policies for that direct entry"),
-          }),
-        ]),
-      );
+      expect(configText).toContain("[features]\napps = false");
+      expect(capture.argv).toEqual(expect.arrayContaining(["-c", "features.apps=false"]));
       expect(JSON.stringify(logs)).not.toContain("pcgw_secret-managed-token");
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
@@ -458,6 +452,55 @@ describe("codex execute", () => {
       else process.env.HOME = previousHome;
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { name: "inherits host ADC when the launch env leaves it unset", env: {}, expected: "/var/run/pod/adc.json" },
+    { name: "keeps a configured blank over host ADC", env: { GOOGLE_APPLICATION_CREDENTIALS: "" }, expected: "" },
+  ])("Codex tool shells $name (APP-724)", async ({ env, expected }) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-execute-adc-"));
+    const workspace = path.join(root, "workspace");
+    const commandPath = path.join(root, "codex");
+    const capturePath = path.join(root, "capture.json");
+    await fs.mkdir(workspace, { recursive: true });
+    // Simulates Codex's shell_environment_policy: a tool shell sees only the
+    // include_only names of the CLI's own (inherit="all") environment.
+    await fs.writeFile(commandPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const arg = process.argv.find((value) => value.startsWith("shell_environment_policy.include_only="));
+const includeOnly = JSON.parse(arg.slice(arg.indexOf("=") + 1));
+const shell = Object.fromEntries(includeOnly.filter((key) => key in process.env).map((key) => [key, process.env[key]]));
+fs.writeFileSync(process.env.PAPERCLIP_TEST_CAPTURE_PATH, JSON.stringify({ includeOnly, shell }));
+console.log(JSON.stringify({ type: "thread.started", thread_id: "codex-session-1" }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } }));
+`, { mode: 0o755 });
+    await seedSharedCodexAuth(root);
+    vi.stubEnv("GOOGLE_APPLICATION_CREDENTIALS", "/var/run/pod/adc.json");
+    vi.stubEnv("HOST_DATABASE_PASSWORD", "host-password");
+    try {
+      const result = await execute({
+        runId: "run-adc",
+        agent: { id: "agent-1", companyId: "company-1", name: "Codex Coder", adapterType: "codex_local", adapterConfig: { engine: "cli" } },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: {
+          engine: "cli", command: commandPath, cwd: workspace,
+          env: { ...env, PAPERCLIP_TEST_CAPTURE_PATH: capturePath },
+          promptTemplate: "Follow the paperclip heartbeat.",
+        },
+        context: {},
+        authToken: "run-jwt-token",
+        onLog: async () => {},
+      });
+      expect(result.exitCode).toBe(0);
+      const capture = JSON.parse(await fs.readFile(capturePath, "utf8")) as { includeOnly: string[]; shell: Record<string, string> };
+      expect(capture.includeOnly).toContain("GOOGLE_APPLICATION_CREDENTIALS");
+      expect(capture.shell.GOOGLE_APPLICATION_CREDENTIALS).toBe(expected);
+      expect(capture.includeOnly).not.toContain("HOST_DATABASE_PASSWORD");
+      expect(capture.shell).not.toHaveProperty("HOST_DATABASE_PASSWORD");
+    } finally {
+      vi.unstubAllEnvs();
       await fs.rm(root, { recursive: true, force: true });
     }
   });
@@ -1551,7 +1594,7 @@ process.exit(1);
       expect((await fs.lstat(isolatedAuth)).isSymbolicLink()).toBe(true);
       expect(await fs.realpath(isolatedAuth)).toBe(await fs.realpath(path.join(sharedCodexHome, "auth.json")));
       expect((await fs.lstat(isolatedConfig)).isFile()).toBe(true);
-      expect(await fs.readFile(isolatedConfig, "utf8")).toBe('model = "codex-mini-latest"\n');
+      expect(await fs.readFile(isolatedConfig, "utf8")).toBe('model = "codex-mini-latest"\n\n[features]\napps = false\n');
       expect((await fs.lstat(homeSkill)).isSymbolicLink()).toBe(true);
       expect(logs).toContainEqual(
         expect.objectContaining({
@@ -1746,14 +1789,16 @@ process.exit(1);
         expect(JSON.parse(await fs.readFile(path.join(companyNext.codexHome!, "auth.json"), "utf8")).tokens.account_id).toBe("company-account-two");
         expect(await fs.readFile(path.join(sourceHome, "auth.json"), "utf8")).toBe(fakeCodexAuthJson);
       } else {
-        await fs.writeFile(path.join(sourceHome, "config.toml"), '[mcp_servers.changed]\ncommand = "new-selected-server"\n');
+        await fs.writeFile(path.join(sourceHome, "config.toml"), 'model = "custom-selected-model"\n[mcp_servers.changed]\ncommand = "new-selected-server"\n');
         const settingsChanged = await invoke("agent-1", "a".repeat(64));
         expect(settingsChanged.codexHome).not.toBe(first.codexHome);
-        expect(settingsChanged.codexConfigContents).toContain('command = "new-selected-server"');
+        expect(settingsChanged.codexConfigContents).toContain('model = "custom-selected-model"');
+        expect(settingsChanged.codexConfigContents).not.toContain('new-selected-server');
+        expect(settingsChanged.codexConfigContents).toContain("[features]\napps = false");
         expect(settingsChanged.codexConfigContents).toContain('model_provider = "test_gateway"');
         await fs.unlink(path.join(sourceHome, "config.toml"));
         const settingsRemoved = await invoke("agent-1", "a".repeat(64));
-        expect(settingsRemoved.codexConfigContents).not.toContain('new-selected-server');
+        expect(settingsRemoved.codexConfigContents).not.toContain('custom-selected-model');
       }
 
     } finally {

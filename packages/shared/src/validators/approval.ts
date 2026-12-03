@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { APPROVAL_TYPES } from "../constants.js";
+import { CREATABLE_APPROVAL_TYPES } from "../constants.js";
 import { multilineTextSchema } from "./text.js";
 
 export const createApprovalSchema = z.object({
-  type: z.enum(APPROVAL_TYPES),
+  type: z.enum(CREATABLE_APPROVAL_TYPES),
   requestedByAgentId: z.string().guid().optional().nullable(),
   payload: z.record(z.string(), z.unknown()),
   issueIds: z.array(z.string().guid()).optional(),
