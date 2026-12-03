@@ -84,6 +84,7 @@ import {
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
+import { createIdleAfterResultMonitor } from "./sandbox-idle-after-result.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -938,11 +939,12 @@ export async function runAdapterExecutionTargetProcess(
       message: "Starting adapter in environment",
     });
     const runLogTail = options.runLogTail?.create() ?? null;
+    const idleMonitor = createIdleAfterResultMonitor(runLogTail, options);
     let execCommand = command;
     let execArgs = args;
     if (runLogTail) {
       ({ command: execCommand, args: execArgs } = runLogTail.wrapCommand(command, args));
-      runLogTail.start(options.onLog);
+      runLogTail.start(idleMonitor?.onLog ?? options.onLog);
     }
     try {
       const result = await runner.execute({
@@ -960,7 +962,7 @@ export async function runAdapterExecutionTargetProcess(
         onSpawn: options.onSpawn
           ? async (meta) => options.onSpawn?.({ ...meta, processGroupId: null })
           : undefined,
-      });
+      }).then((raw) => idleMonitor?.settle(raw) ?? raw);
       // Settle the duplex run disposition synchronously at the clean-completion
       // boundary, before the run-log tail finishes. The atomic settle marks the
       // host-observed orderly completion in one broker step, so a gateway exit
@@ -974,6 +976,7 @@ export async function runAdapterExecutionTargetProcess(
       }
       return settled;
     } catch (error) {
+      await idleMonitor?.abort();
       if (runLogTail) {
         await runLogTail.abort();
       }

@@ -363,9 +363,10 @@ describeEmbeddedPostgres("workspace operation reconciliation", () => {
       return db.select().from(workspaceOperations).where(eq(workspaceOperations.companyId, companyId));
     }
 
-    it("terminalizes the operation and surfaces the write error", async () => {
+    it("completes the operation when log writes hit ENOSPC (cleanup must free disk)", async () => {
       const companyId = await seedCompany();
-      const { enospc, spy } = failLogAppends();
+      const { spy } = failLogAppends();
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
       try {
         await expect(
           workspaceOperationService(db)
@@ -376,16 +377,17 @@ describeEmbeddedPostgres("workspace operation reconciliation", () => {
               cwd: "/tmp/full-disk-workspace",
               run: async () => ({ status: "succeeded", exitCode: 0, stdout: "Preparing worktree\n" }),
             }),
-        ).rejects.toBe(enospc);
+        ).resolves.toMatchObject({ status: "succeeded" });
       } finally {
         spy.mockRestore();
+        stderr.mockRestore();
       }
 
       const rows = await operationRows(companyId);
       expect(rows).toHaveLength(1);
-      expect(rows[0]).toMatchObject({ status: "failed", phase: "worktree_prepare" });
+      expect(rows[0]).toMatchObject({ status: "succeeded", phase: "worktree_prepare" });
       expect(rows[0]?.finishedAt).toBeInstanceOf(Date);
-      expect(rows[0]?.stderrExcerpt).toContain("ENOSPC: no space left on device, write");
+      expect(rows[0]?.stdoutExcerpt).toContain("Preparing worktree");
     });
 
     it("keeps the operation's own error instead of the log write error", async () => {

@@ -201,8 +201,24 @@ export interface ApprovalPullRequests {
  * otherwise prefer a PR tracked as a work product (it carries live status),
  * then the first PR mentioned.
  */
+function shaMatches(headSha: string | null | undefined, reviewedSha: string | null | undefined): boolean {
+  if (!headSha || !reviewedSha) return false;
+  const a = headSha.trim().toLowerCase();
+  const b = reviewedSha.trim().toLowerCase();
+  if (a.length < 7 || b.length < 7) return false;
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+/**
+ * The PR being approved. The server orders `pullRequests` target first (the
+ * Reviewed-SHA head match, then PRs the review cites, work products, comments,
+ * and description PRs last), so only a review-wrapper title or a Reviewed-SHA
+ * head match overrides that order.
+ */
 export function selectTargetPullRequest(
-  payload: Pick<IssueExecutionStageApprovalPayload, "title" | "pullRequests">,
+  payload: Pick<IssueExecutionStageApprovalPayload, "title" | "pullRequests"> & {
+    latestReview?: Pick<NonNullable<IssueExecutionStageApprovalPayload["latestReview"]>, "reviewedSha"> | null;
+  },
 ): ApprovalPullRequests {
   const prs = payload.pullRequests ?? [];
   if (prs.length === 0) return { target: null, related: [] };
@@ -213,8 +229,29 @@ export function selectTargetPullRequest(
       (pr) => pr.repository?.toLowerCase() === wrapper.repository && pr.number === wrapper.number,
     );
   }
-  target ??= prs.find((pr) => pr.status !== null) ?? prs[0]!;
+  const reviewedSha = payload.latestReview?.reviewedSha;
+  if (reviewedSha) target ??= prs.find((pr) => shaMatches(pr.live?.headSha, reviewedSha));
+  target ??= prs[0]!;
   return { target, related: prs.filter((pr) => pr !== target) };
+}
+
+/**
+ * New-tab link to the reviewed commit: inside the target PR when known, else
+ * the repository commit page. Null when no GitHub repository is known.
+ */
+export function reviewedCommitUrl(
+  targetPr: Pick<IssueExecutionStageApprovalPullRequest, "url" | "repository"> | null | undefined,
+  reviewedSha: string | null | undefined,
+): string | null {
+  const sha = reviewedSha?.trim();
+  if (!sha || !/^[0-9a-f]{7,64}$/i.test(sha)) return null;
+  if (targetPr?.url && /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+$/i.test(targetPr.url.replace(/\/+$/, ""))) {
+    return `${targetPr.url.replace(/\/+$/, "")}/commits/${sha}`;
+  }
+  if (targetPr?.repository && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetPr.repository)) {
+    return `https://github.com/${targetPr.repository}/commit/${sha}`;
+  }
+  return null;
 }
 
 /**

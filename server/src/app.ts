@@ -1410,6 +1410,9 @@ export async function createApp(
   // Manifest ids the managed auto-install list resolves to; the managed
   // environments bootstrap checks plugin entries against them.
   app.locals.managedBundledPluginKeys = managedBundledPluginKeys;
+  // Every bundled plugin this instance ensures (managed or self-hosted); the
+  // `paperclip_plugin_status` metric labels them bundled="true".
+  app.locals.bundledPluginKeys = bundledPluginInstalls.map((install) => install.pluginKey);
   void bundledPluginsStartup.then(() => { lifecyclePluginsReady = true; resourceLifecycleDelivery.wake(); agentLifecycleDelivery.wake(); }).catch(() => logger.warn("Agent lifecycle recovery failed; retrying."));
   // The shutdown hook runs at most once. It caches the in-flight promise, so a
   // second caller (for example the `exit` handler) awaits the same completion
