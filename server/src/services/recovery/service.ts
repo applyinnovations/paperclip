@@ -3472,6 +3472,42 @@ export function recoveryService(
     return Boolean(run || wake);
   }
 
+  /**
+   * A stranded-issue board escalation outlives its cause once the source has
+   * moved on: it left `blocked`, or its newest run since the escalation
+   * succeeded. Transient runtime outages otherwise leave one stale board card
+   * per task after the runtime recovers. Returns the resolution note, or null
+   * while the escalation still stands.
+   */
+  async function strandedEscalationRecoveredNote(
+    action: typeof issueRecoveryActions.$inferSelect,
+    issue: { status: string },
+  ): Promise<string | null> {
+    if (action.kind !== "stranded_assigned_issue") return null;
+    if (readNonEmptyString(parseObject(action.wakePolicy).type) !== "board_escalation") return null;
+    const systemRecoveryState = readNonEmptyString(
+      parseObject(parseObject(action.evidence).systemRecovery).state,
+    );
+    if (systemRecoveryState && ["scheduled", "running", "awaiting_evidence"].includes(systemRecoveryState)) {
+      return null;
+    }
+    if (issue.status !== "blocked") return `source_unblocked:${issue.status}`;
+    const latestRun = await db
+      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, action.companyId),
+          sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${action.sourceIssueId}`,
+          gt(heartbeatRuns.createdAt, action.createdAt),
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    return latestRun?.status === "succeeded" ? `source_run_succeeded:${latestRun.id}` : null;
+  }
+
   async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
     const rows = await db
       .select({
@@ -3591,6 +3627,23 @@ export function recoveryService(
             : healthyChildren.length > 0
               ? "durable_path_restored:healthy_child"
               : "new_source_execution_path",
+        });
+        if (resolved) {
+          result.resolved += 1;
+          result.issueIds.push(issue.id);
+        }
+        continue;
+      }
+
+      const strandedRecoveryNote = await strandedEscalationRecoveredNote(action, issue);
+      if (strandedRecoveryNote) {
+        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+          companyId: action.companyId,
+          sourceIssueId: action.sourceIssueId,
+          actionId: action.id,
+          status: "resolved",
+          outcome: "restored",
+          resolutionNote: strandedRecoveryNote,
         });
         if (resolved) {
           result.resolved += 1;
