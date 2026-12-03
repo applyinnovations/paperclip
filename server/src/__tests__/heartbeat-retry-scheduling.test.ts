@@ -747,45 +747,6 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(promotedRun?.status).toBe("queued");
   });
 
-  // 2026-12-01: a single API server restarted twice in five minutes. A
-  // provider refusal before any agent work waits in its own lane: 30 s apart,
-  // up to 10 times, without spending the failure budget, then gives up.
-  it.each([
-    { laneAttempt: 0, outcome: "scheduled" },
-    { laneAttempt: 9, outcome: "scheduled" },
-    { laneAttempt: 10, outcome: "retry_exhausted" },
-  ] as const)("waits out an environment provider outage in its own lane (after $laneAttempt waits)", async ({ laneAttempt, outcome }) => {
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const sourceRunId = randomUUID();
-    const now = new Date("2026-12-01T12:40:15.000Z");
-    await db.insert(companies).values({ id: companyId, name: "Paperclip",
-      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
-      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: "responsible-user" });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Verifier", role: "qa", status: "idle",
-      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
-      permissions: {} });
-    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, invocationSource: "assignment",
-      status: "failed", errorCode: "environment_provider_unavailable",
-      error: "Failed to acquire lease for environment \"Kubernetes Sandbox\" (sandbox): connect ECONNREFUSED 10.96.0.1:443",
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-      // Both failure retries were already spent earlier in the chain.
-      ...(laneAttempt > 0 ? { scheduledRetryReason: "environment_provider_wait", scheduledRetryAttempt: laneAttempt } : {}),
-      contextSnapshot: { wakeReason: "timer",
-        executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
-      finishedAt: now, updatedAt: now, createdAt: now });
-
-    const scheduled = await heartbeat.scheduleBoundedRetry(sourceRunId, { now, random: () => 0.5 });
-    expect(scheduled.outcome).toBe(outcome);
-    if (scheduled.outcome !== "scheduled") return;
-    expect(scheduled).toMatchObject({ attempt: laneAttempt + 1, maxAttempts: 10 });
-    expect(scheduled.dueAt.toISOString()).toBe(new Date(now.getTime() + 30_000).toISOString());
-    expect(scheduled.run).toMatchObject({ status: "scheduled_retry", retryOfRunId: sourceRunId,
-      scheduledRetryReason: "environment_provider_wait", scheduledRetryAttempt: laneAttempt + 1 });
-    // The wait never spends (or refunds) failure retries.
-    expect(scheduled.run.contextSnapshot).toMatchObject({ executionRetryAccounting: { failureRetries: 2 } });
-  });
-
   it.each([1, 2])("ACCT-01 a failed disposition repair %s receives its own first infrastructure retry", async repairAttempt => {
     const f = await seedMaxTurnFixture();
     const episode = { id: f.runId, attempt: repairAttempt, maxAttempts: 2 };

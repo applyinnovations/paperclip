@@ -1,5 +1,4 @@
 import { RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
-import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-unavailable-error.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 
 /**
@@ -15,7 +14,7 @@ export const INTERRUPTED_PREPARATION_RETRY_MAX_ATTEMPTS = PROVIDER_ATTEMPT_CREDI
 /** Retry lanes that keep their own counter and never spend failures. */
 const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", RUNNER_REVISION_WAIT_RETRY_REASON,
-  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON,
+  INTERRUPTED_PREPARATION_RETRY_REASON, "environment_provider_wait",
 ]);
 
 type RetryRun = {

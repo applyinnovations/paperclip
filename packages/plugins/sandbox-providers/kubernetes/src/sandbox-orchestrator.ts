@@ -1,5 +1,5 @@
 import type { KubeClients } from "./kube-client.js";
-import type { KubeApiAvailabilityEvent } from "./sandbox-cr-orchestrator.js";
+import type { KubeApiAvailabilityEvent } from "./kube-api-availability.js";
 
 export interface SandboxStatus {
   phase: "Pending" | "Running" | "Succeeded" | "Failed";

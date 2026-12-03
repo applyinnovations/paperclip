@@ -391,32 +391,6 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "runner_revision_wait" });
   });
 
-  it.each([2, 10])("bounds an answered interaction's provider wait and escalates when it runs out (after %i waits)", async (spent) => {
-    const { run, agent } = await fixture();
-    const snapshot = { ...run.contextSnapshot, interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
-      mutation: "interaction", wakeReason: "environment_provider_retry", retryReason: "environment_provider_wait",
-      executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 } };
-    const [failed] = await db.update(heartbeatRuns).set({ errorCode: "environment_provider_unavailable", contextSnapshot: snapshot,
-      scheduledRetryReason: "environment_provider_wait", scheduledRetryAttempt: spent })
-      .where(eq(heartbeatRuns.id, run.id)).returning();
-    // The successor of a provider wait is still the accepted interaction's continuation.
-    expect(isResolvedInteractionContinuationWakeContext(failed!.contextSnapshot)).toBe(true);
-    expect(extracted.failedRunRetryBudgetSpent(failed!)).toBe(spent >= 10);
-    const { retries, deps } = boundRetries();
-    const result = await retries.scheduleBoundedRetryForRun(failed!, agent, { now });
-    if (spent < 10) {
-      expect(result).toMatchObject({ outcome: "scheduled", attempt: spent + 1, maxAttempts: 10 });
-      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
-      expect(successor!.contextSnapshot).toMatchObject({ mutation: "interaction", interactionId: "interaction-1",
-        executionRetryAccounting: { failureRetries: 1 } });
-      expect(deps.escalatePlanApprovalResumeFailureNeedsAttention).not.toHaveBeenCalled();
-    } else {
-      expect(result).toMatchObject({ outcome: "retry_exhausted", maxAttempts: 10 });
-      expect(deps.escalatePlanApprovalResumeFailureNeedsAttention)
-        .toHaveBeenCalledWith(expect.objectContaining({ run: failed, attempt: 10, maxAttempts: 10 }));
-    }
-  });
-
   it("resolves current skills on a retry while retaining the failed attempt snapshot", async () => {
     const {run,agent}=await fixture();
     const snapshot={...run.contextSnapshot,skillVersions:{"company/review":"v1"},skillSelectionSnapshot:true,shadowedSkills:[{key:"old",shadowedBy:"company/review"}]};

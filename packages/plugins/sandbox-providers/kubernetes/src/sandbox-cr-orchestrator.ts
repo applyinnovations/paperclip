@@ -23,7 +23,7 @@
 
 import type { KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
-import { kubeApiUnavailableReason } from "./kube-api-availability.js";
+import { kubeApiUnavailableReason, type KubeApiAvailabilityEvent } from "./kube-api-availability.js";
 
 const SANDBOX_GROUP = "agents.x-k8s.io";
 const SANDBOX_VERSION = "v1beta1";
@@ -247,15 +247,6 @@ export async function deleteSandboxCr(
     propagationPolicy: "Foreground",
   });
 }
-
-/**
- * A change in whether the Kubernetes API server could be reached while waiting
- * for a Sandbox. Reported once when the API becomes unreachable and once when
- * it is reachable again, never for every poll.
- */
-export type KubeApiAvailabilityEvent =
-  | { available: false; reason: string }
-  | { available: true; unavailableForMs: number };
 
 /**
  * Wait until the Sandbox CR's pod reaches Ready phase (i.e., the pod is up and

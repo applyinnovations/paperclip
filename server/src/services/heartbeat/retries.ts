@@ -29,7 +29,9 @@ import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "../workspace-git-operation-sched
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../environment-provider-unavailable-error.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitBudgetSpent, isEnvironmentProviderWaitForInteraction, isEnvironmentProviderWaitReason,
+  withEnvironmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unavailable-error.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
@@ -155,13 +157,11 @@ export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS =
   BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length;
 
 export function failedRunRetryBudgetSpent(run: Parameters<typeof executionFailureRetryCount>[0] & { errorCode?: string | null }): boolean {
-  if (run.errorCode === RUNNER_REVISION_MISMATCH_CODE) {
-    return executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts;
-  }
-  if (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) {
-    return executionRetryAttemptCount(run, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) >= ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY.maxAttempts;
-  }
-  return executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS;
+  const providerWaitSpent = environmentProviderWaitBudgetSpent(run);
+  if (providerWaitSpent !== null) return providerWaitSpent;
+  return run.errorCode === RUNNER_REVISION_MISMATCH_CODE
+    ? executionRetryAttemptCount(run, RUNNER_REVISION_WAIT_RETRY_REASON) >= RUNNER_REVISION_MISMATCH_RETRY.maxAttempts
+    : executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS;
 }
 
 const INTERACTION_CONTINUATION_INFRA_MAX_ATTEMPTS = 2;
@@ -463,7 +463,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
     }
     if (!opts?.retryReason && run.errorCode === RUNNER_REVISION_MISMATCH_CODE) opts = { ...RUNNER_REVISION_MISMATCH_RETRY, ...opts };
-    if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) opts = { ...ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY, ...opts };
+    opts = withEnvironmentProviderWaitRetry(run, opts);
     if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
       reason: "The durable case handoff owns successor work.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (["openai_dot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
@@ -566,11 +566,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
-      // An accepted interaction whose provider wait ran out needs a person,
-      // exactly as when its own continuation retry runs out.
-      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON
-          || (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
-            && isResolvedInteractionContinuationWakeContext(run.contextSnapshot))) {
+      if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || isEnvironmentProviderWaitForInteraction(retryReason, run.contextSnapshot)) {
         await escalatePlanApprovalResumeFailureNeedsAttention({
           run,
           issueId,
@@ -681,13 +677,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     }
     const taskKey = deriveTaskKeyWithHeartbeatFallback(contextSnapshot, null);
     const sessionBefore = await resolveSessionBeforeForWakeup(agent, taskKey);
-    // An uncharged wait lane that interrupted an accepted interaction carries
-    // the interaction to its successor, so the answer is not lost.
-    const interactionUnchargedWait = (retryReason === RUNNER_REVISION_WAIT_RETRY_REASON
-      || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON)
-      && isResolvedInteractionContinuationWakeContext(run.contextSnapshot);
+    const interactionRunnerWait = retryReason === RUNNER_REVISION_WAIT_RETRY_REASON
+      && isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
+      || isEnvironmentProviderWaitForInteraction(retryReason, run.contextSnapshot);
     const interactionContinuationPayload =
-      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || interactionUnchargedWait
+      retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || interactionRunnerWait
         ? {
             mutation: "interaction",
             interactionId: readNonEmptyString(contextSnapshot.interactionId),
@@ -717,7 +711,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         retryOfRunId: run.id,
         wakeReason,
         retryReason,
-        ...(interactionUnchargedWait ? { mutation: "interaction" } : {}),
+        ...(interactionRunnerWait ? { mutation: "interaction" } : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
               failureRetriesBeforeWorkspaceWait:
@@ -1074,8 +1068,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         const scheduledRunId = randomUUID();
         if (contextSnapshot.explicitUserContinuation) {
-          const continuation = issueId && (retryReason === "transient_failure" || retryReason === RUNNER_REVISION_WAIT_RETRY_REASON
-            || retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) ? await admitExplicitContinuationRetry({
+          const continuation = issueId && (retryReason === "transient_failure" || retryReason === RUNNER_REVISION_WAIT_RETRY_REASON || isEnvironmentProviderWaitReason(retryReason)) ? await admitExplicitContinuationRetry({
             db: tx as unknown as Db, companyId: run.companyId, issueId, agentId: run.agentId,
             parentRunId: run.id, successorRunId: scheduledRunId, now,
           }) : null;

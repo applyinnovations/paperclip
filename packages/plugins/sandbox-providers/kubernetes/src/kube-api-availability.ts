@@ -1,3 +1,5 @@
+import type { PluginLogger } from "@paperclipai/plugin-sdk";
+
 /**
  * Whether a Kubernetes client error means the API server could not be reached
  * or refused the request for a moment, rather than that the request was wrong.
@@ -40,4 +42,34 @@ export function kubeApiUnavailableReason(error: unknown): string | null {
 
 export function isKubeApiUnavailableError(error: unknown): boolean {
   return kubeApiUnavailableReason(error) !== null;
+}
+
+/**
+ * A change in whether the Kubernetes API server could be reached while waiting
+ * for a Sandbox. Reported once when the API becomes unreachable and once when
+ * it is reachable again, never for every poll.
+ */
+export type KubeApiAvailabilityEvent =
+  | { available: false; reason: string }
+  | { available: true; unavailableForMs: number };
+
+// One line when the Kubernetes API stops answering a Sandbox readiness wait and
+// one when it answers again, so a control-plane restart shows in the logs with
+// its duration without a line for every poll.
+export function logKubeApiAvailability(
+  logger: Pick<PluginLogger, "info" | "warn"> | undefined,
+  runId: string | undefined,
+  namespace: string,
+  sandbox: string,
+  event: KubeApiAvailabilityEvent,
+): void {
+  if (!logger) return;
+  const meta = { event: "kubernetes_api_availability", runId: runId ?? null, namespace, sandbox };
+  if (event.available) {
+    logger.info("Kubernetes API reachable again; still waiting for the Sandbox to be Ready",
+      { ...meta, available: true, unavailableForMs: event.unavailableForMs });
+  } else {
+    logger.warn("Kubernetes API unreachable while waiting for the Sandbox to be Ready; waiting on the start-up budget",
+      { ...meta, available: false, reason: event.reason });
+  }
 }

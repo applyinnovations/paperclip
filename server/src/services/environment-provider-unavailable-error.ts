@@ -12,23 +12,6 @@ import type { ProviderFailure } from "@paperclipai/shared";
  */
 export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unavailable";
 
-export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
-
-/**
- * Retry lane for a provider refusal before any agent work started. It waits
- * out a short provider outage, such as a single Kubernetes API server
- * restarting during an upgrade (about 45 s and 90 s on 2026-12-01). The wait
- * spends queued time, not the failure budget: 10 attempts 30 s apart cover
- * about 5 minutes. A longer outage exhausts the lane and the run fails as
- * before, with the agent in `error`.
- */
-export const ENVIRONMENT_PROVIDER_UNAVAILABLE_RETRY = {
-  retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
-  wakeReason: "environment_provider_retry",
-  maxAttempts: 10,
-  delayMs: 30_000,
-} as const;
-
 const TRANSIENT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Connection-level failures only. ENOTFOUND (a wrong host) and ABORT_ERR (our
 // own cancellation) are excluded: retrying cannot repair either.
