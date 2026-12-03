@@ -13,6 +13,7 @@ import { RUN_MCP_UNAVAILABLE_CODE } from "./run-mcp-availability.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 import { KUBERNETES_API_UNAVAILABLE_CODE } from "./kubernetes-api-unavailable-error.js";
+import { SANDBOX_LOST_CODE } from "./sandbox-lost.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -24,6 +25,7 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   REPOSITORY_CATALOG_UNAVAILABLE_CODE, REVIEWED_CHAT_BINDING_NOT_READY,
   STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE,
   RUN_MCP_UNAVAILABLE_CODE, KUBERNETES_API_UNAVAILABLE_CODE,
+  SANDBOX_LOST_CODE,
 ];
 
 export function isTransientWorkspacePreparationCode(code: string | null | undefined): boolean {

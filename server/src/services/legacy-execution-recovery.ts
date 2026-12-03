@@ -16,6 +16,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-un
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { KUBERNETES_API_UNAVAILABLE_CODE } from "./kubernetes-api-unavailable-error.js";
+import { SANDBOX_LOST_CODE } from "./sandbox-lost.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { claimedAdapterType, hasConversationContinuationPolicy } from "./conversation-continuation.js";
@@ -95,7 +96,7 @@ export function legacyExecutionNeedsReconciliation(
       || run.errorCode === WORKSPACE_STORAGE_PENDING_CODE
       || run.errorCode === RUNNER_REVISION_MISMATCH_CODE || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
       || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === RUN_MCP_UNAVAILABLE_CODE
-      || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE) &&
+      || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE || run.errorCode === SANDBOX_LOST_CODE) &&
       evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false) return false;
   // A server restart or replacement stopped this setup before dispatch: no
   // provider action happened, so there is nothing to reconcile. Its
