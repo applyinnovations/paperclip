@@ -564,7 +564,11 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     // A database that is restarting refuses connections for a while; wait
     // for it instead of exiting. The migration check opens the first connection.
-    migrationSummary = await waitForStartupDependency("database", () => ensureMigrations(migrationUrl, "PostgreSQL"));
+    // The wait shares one startup deadline with the OIDC discovery wait, and
+    // reserves the postgres.js default connect timeout (30 s) per attempt.
+    migrationSummary = await waitForStartupDependency("database", () => ensureMigrations(migrationUrl, "PostgreSQL"), {
+      attemptTimeoutMs: 30_000,
+    });
 
     db = createDb(startupConfig.databaseUrl);
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;

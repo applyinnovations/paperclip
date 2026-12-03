@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { discoverOidc, OidcDiscoveryUnavailableError } from "../auth/oidc.js";
 import type { OidcConfig } from "../auth/oidc-config.js";
 import {
+  createStartupDeadline,
   describeErrorCause,
   isTransientNetworkError,
   STARTUP_DEPENDENCY_WAIT_MESSAGE,
@@ -79,6 +80,63 @@ describe("waitForStartupDependency", () => {
     expect(startupDependencyMaxWaitMs({})).toBe(300_000);
     expect(startupDependencyMaxWaitMs({ PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS: "0" })).toBe(0);
     expect(() => startupDependencyMaxWaitMs({ PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS: "soon" })).toThrow("non-negative");
+  });
+});
+
+describe("shared startup deadline", () => {
+  it("bounds a late database recovery followed by an OIDC outage by one allowance, not one per dependency", async () => {
+    let clock = 0;
+    const sleeps: number[] = [];
+    const warn = vi.fn();
+    const shared = {
+      now: () => clock,
+      sleep: async (ms: number) => { sleeps.push(ms); clock += ms; },
+      logger: { warn },
+    };
+    const deadline = createStartupDeadline(300_000, shared.now);
+
+    // PostgreSQL refuses connections for 280 s, then recovers.
+    await waitForStartupDependency("database", async () => {
+      if (clock < 280_000) throw errno("connect ECONNREFUSED 10.98.117.124:5432", "ECONNREFUSED");
+      return "migrated";
+    }, { ...shared, deadline });
+    const databaseReadyAt = clock;
+    expect(databaseReadyAt).toBeGreaterThanOrEqual(280_000);
+
+    // Then the identity provider never answers; each attempt takes its 5 s timeout.
+    const oidcAttempt = vi.fn(async () => {
+      clock += 5_000;
+      throw new TypeError("fetch failed", { cause: errno("Connect Timeout Error", "UND_ERR_CONNECT_TIMEOUT") });
+    });
+    await expect(waitForStartupDependency("oidc", oidcAttempt, { ...shared, deadline, attemptTimeoutMs: 5_000 }))
+      .rejects.toThrow("fetch failed");
+
+    // Both waits together, including the final in-flight attempt, stay inside the one allowance.
+    expect(clock).toBeLessThanOrEqual(300_000);
+    expect(oidcAttempt.mock.calls.length).toBeGreaterThan(1);
+    const oidcLogs = warn.mock.calls.filter(([fields]) => fields.dependency === "oidc").map(([fields]) => fields);
+    expect(oidcLogs[0]).toMatchObject({ attempt: 1, elapsedMs: 5_000, startupElapsedMs: databaseReadyAt + 5_000, maxWaitMs: 300_000 });
+  });
+
+  it("gives the second dependency only one attempt when the first used the whole allowance", async () => {
+    let clock = 0;
+    const options = { now: () => clock, sleep: async (ms: number) => { clock += ms; }, logger: { warn: vi.fn() } };
+    const deadline = createStartupDeadline(10_000, options.now);
+    clock = 10_000;
+    const attempt = vi.fn(async () => { throw refused(); });
+    await expect(waitForStartupDependency("oidc", attempt, { ...options, deadline })).rejects.toThrow("fetch failed");
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves the longest attempt seen so far before starting another", async () => {
+    let clock = 0;
+    const sleeps: number[] = [];
+    const options = { now: () => clock, sleep: async (ms: number) => { sleeps.push(ms); clock += ms; }, logger: { warn: vi.fn() } };
+    // Attempts take 4 s each: 0-4, sleep 1 -> 5-9, sleep 2 -> 11-15, then 15 + 4 + 4 > 20 stops.
+    await expect(waitForStartupDependency("database", async () => { clock += 4_000; throw errno("timeout", "CONNECT_TIMEOUT"); },
+      { ...options, maxWaitMs: 20_000 })).rejects.toThrow("timeout");
+    expect(sleeps).toEqual([1000, 2000]);
+    expect(clock).toBeLessThanOrEqual(20_000);
   });
 });
 

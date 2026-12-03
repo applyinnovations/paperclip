@@ -84,10 +84,12 @@ Startup fails closed. Paperclip refuses to start when the flag is on and:
 
 While the provider is only unreachable (connection refused or reset, a
 timeout, or HTTP 408, 429 or 5xx from discovery), startup waits for it: it
-retries discovery with a back-off from 1 to 15 seconds for up to
+retries discovery with a back-off from 1 to 15 seconds within
 `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` (default 5 minutes), and logs each
 attempt as `Paperclip server waiting for startup dependency` with
-`dependency: "oidc"` and the cause. After that it exits with the last cause,
+`dependency: "oidc"` and the cause. That allowance is shared with the wait for
+an external PostgreSQL earlier in startup, so the two together never wait
+longer than it, including the time of a last attempt. After that it exits with the last cause,
 and your process supervisor restarts it. An invalid discovery document fails at
 once.
 

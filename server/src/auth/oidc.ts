@@ -27,11 +27,14 @@ export class OidcDiscoveryUnavailableError extends Error {
   }
 }
 
+/** Discovery request timeout; also what a startup retry reserves per attempt. */
+const DISCOVERY_TIMEOUT_MS = 5000;
+
 export async function discoverOidc(config: OidcConfig) {
   const url = `${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`;
   let response: Response;
   try {
-    response = await fetch(url, { signal: AbortSignal.timeout(5000), redirect: "error" });
+    response = await fetch(url, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: "error" });
   } catch (error) {
     const message = `OIDC discovery request to ${url} failed: ${describeErrorCause(error)}`;
     if (isTransientNetworkError(error)) throw new OidcDiscoveryUnavailableError(message, { cause: error });
@@ -85,7 +88,8 @@ export async function discoverOidc(config: OidcConfig) {
  * initialization failure then rejects Better Auth's context, and startup
  * refuses to continue, instead of leaving the instance with no sign-in method.
  * While the provider is only unreachable (`OidcDiscoveryUnavailableError`),
- * discovery is retried for up to `startupWait.maxWaitMs` before that.
+ * discovery is retried within the shared startup deadline
+ * (`PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS`, also used by the database wait).
  */
 export function oidcPlugin(
   config: OidcConfig | null,
@@ -107,6 +111,7 @@ export function oidcPlugin(
       try {
         const discovery = opts.required
           ? await waitForStartupDependency("oidc", () => discoverOidc(config), {
+            attemptTimeoutMs: DISCOVERY_TIMEOUT_MS,
             ...opts.startupWait,
             isTransient: (error) => error instanceof OidcDiscoveryUnavailableError,
           })

@@ -10,9 +10,53 @@ export const STARTUP_DEPENDENCY_WAIT_MESSAGE = "Paperclip server waiting for sta
 
 export type StartupDependency = "oidc" | "database";
 
+/**
+ * One allowance shared by every dependency wait in a process start. The
+ * database wait and the later OIDC wait draw from the same deadline, so their
+ * sum stays inside `maxWaitMs` and the startup probe keeps headroom for the
+ * rest of the boot.
+ */
+export type StartupDeadline = {
+  readonly maxWaitMs: number;
+  /** Time since the first dependency wait started. */
+  elapsedMs(): number;
+};
+
+export function createStartupDeadline(maxWaitMs: number, now: () => number = Date.now): StartupDeadline {
+  const startedAt = now();
+  return { maxWaitMs, elapsedMs: () => now() - startedAt };
+}
+
+let processStartupDeadline: StartupDeadline | undefined;
+
+/**
+ * The process-wide startup deadline, started by the first dependency wait and
+ * bounded by `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS`.
+ */
+export function processStartupDependencyDeadline(): StartupDeadline {
+  processStartupDeadline ??= createStartupDeadline(startupDependencyMaxWaitMs());
+  return processStartupDeadline;
+}
+
+/** Forgets the process-wide deadline so the next wait starts a new one (tests). */
+export function resetProcessStartupDependencyDeadline(): void {
+  processStartupDeadline = undefined;
+}
+
 export type StartupWaitOptions = {
+  /**
+   * Deadline to draw from. Defaults to `maxWaitMs` from this call when that is
+   * given, otherwise to the process-wide `processStartupDependencyDeadline()`.
+   */
+  deadline?: StartupDeadline;
   /** Total time to keep retrying, from the first attempt. 0 disables retries. */
   maxWaitMs?: number;
+  /**
+   * Longest a single attempt can take (its connect or request timeout). A
+   * retry is only started when the deadline still has room for the backoff
+   * and an attempt of this length, or of the longest attempt seen so far.
+   */
+  attemptTimeoutMs?: number;
   initialDelayMs?: number;
   maxDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -111,9 +155,10 @@ export function describeErrorCause(error: unknown): string {
 }
 
 /**
- * Runs `attempt` until it succeeds, a non-transient error occurs, or the next
- * retry would pass `maxWaitMs`; then the last error is thrown unchanged. Each
- * failed attempt is logged with `STARTUP_DEPENDENCY_WAIT_MESSAGE`.
+ * Runs `attempt` until it succeeds, a non-transient error occurs, or the
+ * deadline has no room for another backoff plus attempt; then the last error is
+ * thrown unchanged. Each failed attempt is logged with
+ * `STARTUP_DEPENDENCY_WAIT_MESSAGE`.
  */
 export async function waitForStartupDependency<T>(
   dependency: StartupDependency,
@@ -121,21 +166,37 @@ export async function waitForStartupDependency<T>(
   options: StartupWaitOptions & { isTransient?: (error: unknown) => boolean } = {},
 ): Promise<T> {
   const isTransient = options.isTransient ?? isTransientNetworkError;
-  const maxWaitMs = options.maxWaitMs ?? startupDependencyMaxWaitMs();
+  const now = options.now ?? Date.now;
+  const deadline = options.deadline
+    ?? (options.maxWaitMs !== undefined ? createStartupDeadline(options.maxWaitMs, now) : processStartupDependencyDeadline());
+  const { maxWaitMs } = deadline;
   const maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const now = options.now ?? Date.now;
   const log = options.logger ?? defaultLogger;
-  const startedAt = now();
+  let attemptBudgetMs = options.attemptTimeoutMs ?? 0;
   let delayMs = options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
+  const waitStartedAt = now();
   for (let attemptNumber = 1; ; attemptNumber++) {
+    const attemptStartedAt = now();
     try {
       return await attempt();
     } catch (error) {
-      const elapsedMs = now() - startedAt;
-      if (!isTransient(error) || elapsedMs + delayMs > maxWaitMs) throw error;
+      attemptBudgetMs = Math.max(attemptBudgetMs, now() - attemptStartedAt);
+      const startupElapsedMs = deadline.elapsedMs();
+      if (!isTransient(error) || startupElapsedMs + delayMs + attemptBudgetMs > maxWaitMs) throw error;
       log.warn(
-        { dependency, attempt: attemptNumber, elapsedMs, retryInMs: delayMs, maxWaitMs, cause: describeErrorCause(error), err: error },
+        {
+          dependency,
+          attempt: attemptNumber,
+          // Time this dependency has been waited for.
+          elapsedMs: now() - waitStartedAt,
+          // Time all startup dependency waits have used of `maxWaitMs`.
+          startupElapsedMs,
+          retryInMs: delayMs,
+          maxWaitMs,
+          cause: describeErrorCause(error),
+          err: error,
+        },
         STARTUP_DEPENDENCY_WAIT_MESSAGE,
       );
       await sleep(delayMs);

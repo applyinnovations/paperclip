@@ -13,6 +13,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import type { Config } from "../config.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { startOidcProvider } from "./helpers/oidc-provider.js";
+import { resetProcessStartupDependencyDeadline } from "../startup-dependency-wait.js";
 
 const ORIGIN = "http://127.0.0.1:41999";
 const PASSWORD = "correct-horse-battery-staple";
@@ -64,6 +65,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.endpointQuery = false;
     provider.state.authMethod = "client_secret_basic";
     delete process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS;
+    resetProcessStartupDependencyDeadline();
   });
 
   function app(disableSignUp = false, disablePasswordLogin = false) {
