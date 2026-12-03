@@ -137,7 +137,7 @@ class PlanCliTest(unittest.TestCase):
         lines = result.stdout.splitlines()
         self.assertEqual(lines[0], "static")
         label, argv = lines[1].split("\t")
-        self.assertEqual(label, "general-server-without-chat 1/12")
+        self.assertEqual(label, "general-server-without-chat 1/20")
         self.assertEqual(argv.split()[:3], ["pnpm", "test:run:general", "--"])
 
     def test_unknown_lane_fails(self):

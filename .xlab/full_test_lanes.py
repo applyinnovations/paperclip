@@ -96,10 +96,12 @@ def upstream_shards(workflow_text):
     shards = []
     for job in UPSTREAM_MATRICES:
         line = next((l for l in workflow_text.splitlines() if f".jobs.{job}.matrix)" in l), None)
-        match = line and re.search(r"'(\{\"include\":.*?\})'\)", line)
-        if not match:
+        # The expression's last literal is the default (self-hosted fleet)
+        # matrix; an earlier one, if any, is the ubuntu-latest hosted fallback.
+        literals = re.findall(r"'(\{\"include\":[^']*\})'", line or "")
+        if not literals:
             raise ValueError(f"no default matrix for {job} in the workflow")
-        for entry in json.loads(match[1])["include"]:
+        for entry in json.loads(literals[-1])["include"]:
             group = entry.get("group", SERIALIZED if entry.get("task") == "ci:serialized" else None)
             if group is None:
                 raise ValueError(f"{job}: matrix entry without a group: {entry}")
