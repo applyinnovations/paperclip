@@ -15,7 +15,11 @@
  * also bounds its lifetime if the Paperclip server cannot release it.
  */
 
-import { DEFAULT_POD_TERMINATION_GRACE_SEC, SANDBOX_PRESTOP_SCRIPT } from "./sandbox-prestop.js";
+import {
+  DEFAULT_POD_TERMINATION_GRACE_SEC,
+  SANDBOX_KEEPER_COMMAND,
+  SANDBOX_PRESTOP_SCRIPT,
+} from "./sandbox-prestop.js";
 
 export interface BuildSandboxCrManifestInput {
   namespace: string;
@@ -131,13 +135,16 @@ export function buildSandboxCrManifest(
               imagePullPolicy: "IfNotPresent",
               // sleep infinity keeps the pod running; paperclip-server execs
               // commands into it via Kubernetes exec API. Tini as PID 1 for
-              // proper signal forwarding and zombie reaping.
+              // proper signal forwarding and zombie reaping. `exec` makes the
+              // keeper one process on every shell: dash on Ubuntu 22.04 would
+              // otherwise keep the shell and fork sleep, a layout the preStop
+              // hook must then tell apart from a run (sandbox-prestop.ts).
               command: [
                 "/usr/bin/tini",
                 "--",
                 "/bin/sh",
                 "-c",
-                "sleep infinity",
+                SANDBOX_KEEPER_COMMAND,
               ],
               // HOME must point at a writable mount; the image's default
                // HOME=/home/node is inside the readOnly root filesystem.
