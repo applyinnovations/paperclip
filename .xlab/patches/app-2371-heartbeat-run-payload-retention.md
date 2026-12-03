@@ -1,6 +1,6 @@
 # Slim finished heartbeat runs' payload columns after a retention window
 
-- Branch: `APP-2371-paperclip-keeps-every-run-forever-heartbeat_runs-is-823-mb-85-kb-run-of-excerpt-context-snapshot-add-retention-`
+- Branch: `APP-2371-paperclip-keeps-every-run-forever-heartbeat_runs-is-823-mb-85-kb-run-of-excerpt-context-snapshot-add-retention-` ([#242](https://github.com/applyinnovations/paperclip/pull/242))
 - Upstream status: Not yet offered
 
 Upstream keeps every `heartbeat_runs` row whole forever: a 32 KB
