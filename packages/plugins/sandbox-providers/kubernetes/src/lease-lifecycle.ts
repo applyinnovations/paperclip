@@ -21,6 +21,7 @@ import { deleteJob, findPodForJob, getJobStatus } from "./job-orchestrator.js";
 import {
   deleteSandboxCr,
   findPodForSandbox,
+  getSandboxCrStatus,
   waitForSandboxReady,
 } from "./sandbox-cr-orchestrator.js";
 
@@ -147,6 +148,210 @@ export async function checkLeaseResumable(
     podName,
     phase: status.phase === "Running" ? "Running" : "Pending",
   };
+}
+
+export interface ConfirmGoneInput {
+  namespace: string;
+  /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+  name: string;
+  backend: "sandbox-cr" | "job";
+  /** The lease's pod, when known; checked as well as the workload. */
+  podName: string | null;
+  timeoutMs: number;
+  pollMs?: number;
+}
+
+/**
+ * Wait until the lease's workload, and its pod when known, no longer exist.
+ * Both backends delete with Foreground propagation, so the API server removes
+ * the Sandbox CR or Job only after its pods are gone: the workload's 404 means
+ * nothing of the lease can still execute. Returns false if anything is still
+ * present at the deadline (the caller then gives no termination receipt and
+ * the host retries the release). Errors other than 404 propagate.
+ */
+export async function confirmLeaseResourcesGone(
+  clients: KubeClients,
+  input: ConfirmGoneInput,
+): Promise<boolean> {
+  const exists = async (read: () => Promise<unknown>) => {
+    try {
+      await read();
+      return true;
+    } catch (err) {
+      if (isKubeNotFoundError(err)) return false;
+      throw err;
+    }
+  };
+  const deadline = Date.now() + input.timeoutMs;
+  for (;;) {
+    const workload = await exists(() =>
+      input.backend === "sandbox-cr"
+        ? getSandboxCrStatus(clients, input.namespace, input.name)
+        : getJobStatus(clients, input.namespace, input.name),
+    );
+    const pod = !workload && input.podName
+      ? await exists(() => clients.core.readNamespacedPod({ namespace: input.namespace, name: input.podName! }))
+      : workload;
+    if (!workload && !pod) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, input.pollMs ?? 1000));
+  }
+}
+
+export interface InspectLeaseInput {
+  namespace: string;
+  /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
+  name: string;
+  backend: "sandbox-cr" | "job";
+  /** The lease's pod, when known; checked when the workload is already gone or terminal. */
+  podName: string | null;
+}
+
+type JobStatusBody = {
+  status?: {
+    active?: number;
+    terminating?: number;
+    succeeded?: number;
+    failed?: number;
+    conditions?: Array<{
+      type?: string;
+      status?: string;
+    }>;
+  };
+};
+
+type PodLike = {
+  metadata?: {
+    name?: string;
+    deletionTimestamp?: unknown;
+  };
+  status?: {
+    phase?: string;
+    containerStatuses?: Array<{ state?: { running?: unknown } }>;
+    initContainerStatuses?: Array<{ state?: { running?: unknown } }>;
+  };
+};
+
+function isPodTerminallyStopped(pod: PodLike): boolean {
+  const phase = pod.status?.phase;
+  if (phase !== "Succeeded" && phase !== "Failed") return false;
+  const statuses = [
+    ...(pod.status?.initContainerStatuses ?? []),
+    ...(pod.status?.containerStatuses ?? []),
+  ];
+  if (statuses.some((status) => Boolean(status.state?.running))) return false;
+  return true;
+}
+
+async function listPodsForJob(
+  clients: KubeClients,
+  namespace: string,
+  jobName: string,
+): Promise<PodLike[]> {
+  try {
+    const result = await clients.core.listNamespacedPod({
+      namespace,
+      labelSelector: `job-name=${jobName}`,
+    });
+    const items = (result as { items?: PodLike[] } | null | undefined)?.items;
+    return Array.isArray(items) ? items : [];
+  } catch (err) {
+    if (isKubeNotFoundError(err)) return [];
+    throw err;
+  }
+}
+
+async function readPodIfPresent(
+  clients: KubeClients,
+  namespace: string,
+  podName: string,
+): Promise<PodLike | null> {
+  try {
+    return (await clients.core.readNamespacedPod({
+      namespace,
+      name: podName,
+    })) as PodLike | null;
+  } catch (err) {
+    if (isKubeNotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Read-only observation of a lease's Kubernetes workload and backing pod(s).
+ * Returns `"destroyed"` only when both the workload and any backing pods return
+ * 404 / empty (so nothing of the lease can still execute). For the Job backend,
+ * returns `"stopped"` only when the Job carries an authoritative terminal
+ * condition (`Complete=True` or `Failed=True`), reports `active === 0` and
+ * `terminating === 0`, and backing pod inspection confirms no pod can still
+ * execute. Otherwise fails closed with `"active"`. Non-404 API errors propagate.
+ */
+export async function inspectLeaseResources(
+  clients: KubeClients,
+  input: InspectLeaseInput,
+): Promise<"active" | "stopped" | "destroyed"> {
+  if (input.backend === "sandbox-cr") {
+    let workloadPresent = true;
+    try {
+      await getSandboxCrStatus(clients, input.namespace, input.name);
+    } catch (err) {
+      if (isKubeNotFoundError(err)) workloadPresent = false;
+      else throw err;
+    }
+    if (workloadPresent) return "active";
+    if (input.podName) {
+      const recordedPod = await readPodIfPresent(clients, input.namespace, input.podName);
+      if (recordedPod) return "active";
+    }
+    return "destroyed";
+  }
+
+  let job: JobStatusBody | null = null;
+  try {
+    job = (await clients.batch.readNamespacedJobStatus({
+      namespace: input.namespace,
+      name: input.name,
+    })) as JobStatusBody | null;
+  } catch (err) {
+    if (!isKubeNotFoundError(err)) throw err;
+  }
+  if (!job) {
+    if (input.podName) {
+      const recordedPod = await readPodIfPresent(clients, input.namespace, input.podName);
+      if (recordedPod) return "active";
+    }
+    const listedPods = await listPodsForJob(clients, input.namespace, input.name);
+    if (listedPods.length > 0) return "active";
+    return "destroyed";
+  }
+
+  const status = job.status ?? {};
+  const conditions = Array.isArray(status.conditions) ? status.conditions : [];
+  const hasTerminalCondition = conditions.some(
+    (c) => (c.type === "Complete" || c.type === "Failed") && c.status === "True",
+  );
+  const active = typeof status.active === "number" ? status.active : 0;
+  const terminating = typeof status.terminating === "number" ? status.terminating : 0;
+  if (!hasTerminalCondition || active !== 0 || terminating !== 0) {
+    return "active";
+  }
+
+  const listedPods = await listPodsForJob(clients, input.namespace, input.name);
+  if (listedPods.some((pod) => !isPodTerminallyStopped(pod))) {
+    return "active";
+  }
+
+  if (
+    input.podName &&
+    !listedPods.some((pod) => pod.metadata?.name === input.podName)
+  ) {
+    const recordedPod = await readPodIfPresent(clients, input.namespace, input.podName);
+    if (recordedPod && !isPodTerminallyStopped(recordedPod)) {
+      return "active";
+    }
+  }
+
+  return "stopped";
 }
 
 export interface DestroyLeaseInput {

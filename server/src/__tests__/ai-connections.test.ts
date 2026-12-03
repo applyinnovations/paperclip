@@ -1631,6 +1631,33 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     } finally { fetchSpy.mockRestore(); }
   });
 
+  it("revokes a shared grant after a failed run only when the provider also rejects the credential (APP-199)", async () => {
+    const secret = "shared-revoke-check-secret";
+    const account = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, secret);
+    const generation = createHash("sha256").update(secret).digest("hex").slice(0, 16);
+    const fail = () => service.markAuthenticationFailed({ companyId, agentId, runStartedAt: new Date(), attribution: {
+      provider: "anthropic", method: "subscription", connectionId: account.connectionId, grantId: account.grantId,
+      mode: "shared", responsibleUserId: null, identity: `${account.grantId}:shared:${generation}`,
+    } as never });
+    const status = async () => (await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0].status;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      // The credential still works: one failed run must not take the company offline.
+      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 42 } })));
+      await fail();
+      expect(await status()).toBe("active");
+      expect(fetchSpy).toHaveBeenCalledWith("https://api.anthropic.com/api/oauth/usage", expect.anything());
+      // The provider is unreachable: the failure is unconfirmed, so keep the grant.
+      fetchSpy.mockImplementation(async () => new Response("unavailable", { status: 503 }));
+      await fail();
+      expect(await status()).toBe("active");
+      // The provider rejects the credential too: revoke.
+      fetchSpy.mockImplementation(async () => new Response("unauthorized", { status: 401 }));
+      await fail();
+      expect(await status()).toBe("needs_reauthorization");
+    } finally { fetchSpy.mockRestore(); }
+  });
+
   it("vaults routed credentials, enforces compatibility and access, and configures both Codex runners", async () => {
     const routing = { kind: "openrouter", protocol: "responses", auth: "bearer", models: [{ id: "openai/gpt-5.4" }] } as const;
     const saved = await service.save(companyId, "alice", { provider: "openrouter", method: "api_key", name: "Routed test", ownership: "personal", apiKey: "fixture", allAgents: true, agentIds: [], routing: { ...routing, models: [...routing.models] } }, "fixture-routed-credential");
@@ -1892,7 +1919,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const subscription = await service.save(companyId, subscriptionUser, { provider, method: "subscription", ownership: "personal", name: "Subscription", loginSessionId: "fixture", allAgents: true, agentIds: [] }, token);
     const api = await service.save(companyId, apiUser, { provider, method: "api_key", ownership: "personal", name: "API", apiKey: "fixture", allAgents: true, agentIds: [] }, "fixture-api");
     // This is the exact same saved bot config, including a legacy setup method.
-    const bot = { ...input, adapterType, binding: { provider, method: "subscription", mode: "responsible_user" } as const, config: { model: "unchanged-model", env: { [apiEnv]: "ambient", CLAUDE_CODE_OAUTH_TOKEN: "ambient" } } };
+    const bot = { ...input, adapterType, binding: { provider, method: "subscription", mode: "responsible_user" } as const, config: { model: "unchanged-model", env: { [apiEnv]: "ambient", CLAUDE_CODE_OAUTH_TOKEN: "ambient", GOOGLE_APPLICATION_CREDENTIALS: "/configured/adc.json", GOOGLE_API_KEY: "ambient" } } };
     const original = structuredClone(bot);
     const [subRun, apiRun] = await Promise.all([subscriptionUser, apiUser].map(responsibleUserId => prepareManagedAiRuntime(db, { ...bot, responsibleUserId })));
     try {
@@ -1908,6 +1935,12 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       } else {
         expect(await readFile(path.join(subEnv.CODEX_HOME, "auth.json"), "utf8")).toBe(token);
         expect(JSON.parse(await readFile(path.join(apiEnvValues.CODEX_HOME, "auth.json"), "utf8"))).toEqual({ OPENAI_API_KEY: "fixture-api" });
+      }
+      for (const env of [subEnv, apiEnvValues]) {
+        // Neither CLI reads Google ADC as AI auth, so the host's value reaches tools like sops;
+        // a value configured on the agent is still dropped, and other Google AI keys stay blank.
+        expect(env).not.toHaveProperty("GOOGLE_APPLICATION_CREDENTIALS");
+        expect(env.GOOGLE_API_KEY).toBe("");
       }
       expect(subEnv.HOME).not.toBe(apiEnvValues.HOME);
       expect(subRun.identity).not.toBe(apiRun.identity);
@@ -2303,7 +2336,9 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     // Claude writes no auth file back to the grant, so two runs share no
     // mutable state and must not wait for each other.
     const subscription = { ...input, binding: { ...binding, method: "subscription" as const }, responsibleUserId: "alice", config: { model: "same-model" } };
-    const account = (await service.list(companyId, "alice")).find(account => account.provider === "anthropic" && account.method === "subscription")!;
+    const account = (await service.list(companyId, "alice")).find(
+      account => account.provider === "anthropic" && account.method === "subscription" && account.ownership === "personal" && account.status === "connected",
+    )!;
     await service.setDefault(companyId, "alice", account.grantId);
     const [first, second] = await Promise.all([prepareManagedAiRuntime(db, subscription), prepareManagedAiRuntime(db, subscription)]);
     try {
@@ -2947,7 +2982,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const target = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "daytona", runner: { execute: vi.fn(async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: null })) } } as const;
     const resolveTarget = vi.spyOn(targetModule, "resolveEnvironmentExecutionTarget").mockResolvedValue(target);
     const release = vi.fn(async () => undefined);
-    const acquire = vi.fn(async () => ({ lease: { id: randomUUID(), provider: "daytona", providerLeaseId: "test-sandbox", metadata: {} }, leaseContext: {} }));
+    const acquire = vi.fn(async () => ({ lease: { id: randomUUID(), provider: "daytona", providerLeaseId: "test-sandbox", metadata: { remoteCwd: "/workspace" } }, leaseContext: {} }));
     const runtime = vi.spyOn(runtimeModule, "environmentRuntimeService").mockReturnValue({ acquireRunLease: acquire, realizeWorkspace: vi.fn(async () => ({ cwd: "/workspace" })), getDriver: () => ({ releaseRunLease: release }) } as any);
     const probe = vi.spyOn(requireServerAdapter("paperclip_runner"), "testEnvironment").mockImplementation(async context => ({ adapterType: "paperclip_runner", status: context.executionTarget ? "pass" : "fail", testedAt: new Date().toISOString(), checks: [{ code: context.executionTarget ? "codex_hello_probe_passed" : "host_probe_failed", level: context.executionTarget ? "info" : "error", message: "fixture" }] }));
     const app = express();
@@ -3109,6 +3144,142 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await db.execute(sql`DROP FUNCTION reject_test_ai_install()`);
     }
   }, 30000);
+
+  it("reactivates an archived provider tool_application when a new AI account is connected after all prior connections were archived", async () => {
+    const isolatedCompanyId = randomUUID();
+    const userId = `reactivate-user-${randomUUID()}`;
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: "Reactivate AI app",
+      issuePrefix: `RA${isolatedCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const first = await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Initial Claude key",
+        apiKey: "sk-ant-first-fixture",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-first-fixture",
+    );
+    const [firstConnection] = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.id, first.connectionId));
+    expect(firstConnection).toBeDefined();
+
+    await toolAccessService(db).archiveConnection(first.connectionId, isolatedCompanyId, {
+      actorType: "user",
+      actorId: userId,
+    });
+    const [archivedApp] = await db
+      .select()
+      .from(toolApplications)
+      .where(eq(toolApplications.id, firstConnection!.applicationId));
+    expect(archivedApp?.status).toBe("archived");
+    expect(archivedApp?.archivedAt).not.toBeNull();
+
+    const second = await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Replacement Claude key",
+        apiKey: "sk-ant-second-fixture",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-second-fixture",
+    );
+    const [secondConnection] = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.id, second.connectionId));
+    expect(secondConnection?.applicationId).toBe(firstConnection!.applicationId);
+    const [reactivatedApp] = await db
+      .select()
+      .from(toolApplications)
+      .where(eq(toolApplications.id, firstConnection!.applicationId));
+    expect(reactivatedApp?.status).toBe("active");
+    expect(reactivatedApp?.archivedAt).toBeNull();
+  });
+
+  it("reactivates an archived parent tool_application when reconnecting an existing AI connection", async () => {
+    const isolatedCompanyId = randomUUID();
+    const userId = `reconnect-reactivate-${randomUUID()}`;
+    await db.insert(companies).values({
+      id: isolatedCompanyId,
+      name: "Reconnect reactivate AI app",
+      issuePrefix: `RR${isolatedCompanyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId: isolatedCompanyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+
+    const initial = await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Reconnectable Claude key",
+        apiKey: "sk-ant-initial-fixture",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-initial-fixture",
+    );
+    const [conn] = await db
+      .select()
+      .from(toolConnections)
+      .where(eq(toolConnections.id, initial.connectionId));
+    await db
+      .update(toolApplications)
+      .set({ status: "archived", archivedAt: new Date(), updatedAt: new Date() })
+      .where(eq(toolApplications.id, conn!.applicationId));
+
+    await service.save(
+      isolatedCompanyId,
+      userId,
+      {
+        connectionId: initial.connectionId,
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "shared",
+        name: "Reconnectable Claude key",
+        apiKey: "sk-ant-rotated-fixture",
+        agentIds: [],
+        allAgents: true,
+      },
+      "sk-ant-rotated-fixture",
+    );
+    const [reactivatedApp] = await db
+      .select()
+      .from(toolApplications)
+      .where(eq(toolApplications.id, conn!.applicationId));
+    expect(reactivatedApp?.status).toBe("active");
+    expect(reactivatedApp?.archivedAt).toBeNull();
+  });
 
 });
 

@@ -3,6 +3,10 @@ import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
+import {
+  sandboxEndpointWaitFailure,
+  waitForSandboxEndpoints,
+} from "@paperclipai/adapter-utils/sandbox-endpoint-readiness";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -14,6 +18,7 @@ import { copyBackCodexAuth } from "./codex-auth-copyback.js";
 import { prepareCodexSshSessionState } from "./ssh-session-state.js";
 import { readCodexSshHostHome, readCodexSshHostProfile, buildCodexSshHostRuntimeInstall } from "./ssh-host-runtime.js";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
+import type { SandboxManagedRuntimeAsset } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import {
   ensureCodexAuthCacheEntryDir,
   isCodexAuthCacheEnabled,
@@ -41,6 +46,7 @@ import {
   runAdapterExecutionTargetProcess,
   runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
+  adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
 import {
   asString,
@@ -50,7 +56,6 @@ import {
   buildInvocationEnvForLogs,
   ensureAbsoluteDirectory,
   ensurePaperclipSkillSymlink,
-  ensurePathInEnv,
   refreshPaperclipWorkspaceEnvForExecution,
   isPaperclipSkillSourceMissing,
   readPaperclipRuntimeSkillEntries,
@@ -870,6 +875,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let effectiveExecutionCwd = targetWorkspaceRealization?.mode === "in_place"
       ? targetWorkspaceRealization.authoritativeRoot
       : adapterExecutionTargetRemoteCwd(executionTarget, cwd);
+    // The agent's instructions bundle (AGENTS.md and the files it references,
+    // e.g. ETHOS.md or skills) lives on the host. A remote run gets the whole
+    // directory as its own asset, so relative references resolve inside the
+    // sandbox the way they do for local runs and for claude_local's prompt
+    // bundle; prepending AGENTS.md alone left its siblings unreachable.
+    const instructionsBundleDir = await (async () => {
+      const file = asString(config.instructionsFilePath, "").trim();
+      if (!file || !executionTargetIsRemote) return null;
+      const dir = path.dirname(file);
+      const stat = await fs.stat(dir).catch(() => null);
+      return stat?.isDirectory() ? dir : null;
+    })();
     const preparedExecutionTargetRuntime = executionTargetIsRemote
       ? await (async () => {
           await onLog(
@@ -901,8 +918,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             detectCommand: command,
             onProgress: (line) => onLog("stdout", line),
             onRuntimeProgress: ctx.onRuntimeProgress,
-            assets: stagedCodexHomeDir ? [
-              {
+            assets: [...(stagedCodexHomeDir ? [
+              <SandboxManagedRuntimeAsset>{
                 key: "home",
                 localDir: stagedCodexHomeDir,
                 followSymlinks: true,
@@ -944,7 +961,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
                 // ONLY the allowlisted files (auth/config/skills), so there is
                 // nothing to filter out.
               },
-            ] : [],
+            ] : []),
+              ...(instructionsBundleDir
+                ? [{ key: "instructions", localDir: instructionsBundleDir, followSymlinks: true }]
+                : []),
+            ],
           });
           try {
             if (sshHostHome) {
@@ -1144,11 +1165,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] Confining Codex with ${scopes} scope.\n`,
         );
       }
-      const runtimeEnv = Object.fromEntries(
-        Object.entries(ensurePathInEnv(effectiveEnv)).filter(
-          (entry): entry is [string, string] => typeof entry[1] === "string",
-        ),
-      );
+      const runtimeEnv = adapterExecutionTargetCommandEnv(executionTarget, env);
       await ensureAdapterExecutionTargetRuntimeCommandInstalled({
         runId,
         target: executionTarget,
@@ -1219,14 +1236,24 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         );
       }
       const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
-      const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
+      const remoteInstructionsDir = instructionsBundleDir
+        ? preparedExecutionTargetRuntime?.assetDirs.instructions ?? null
+        : null;
+      // Where the run sees the bundle: the synced copy for a remote run, the
+      // host directory otherwise.
+      const instructionsLocation = remoteInstructionsDir && instructionsFilePath
+        ? path.posix.join(remoteInstructionsDir, path.basename(instructionsFilePath))
+        : instructionsFilePath;
+      const instructionsDir = remoteInstructionsDir
+        ? `${remoteInstructionsDir}/`
+        : instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
       let instructionsPrefix = "";
       if (instructionsFilePath) {
         try {
           const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
           instructionsPrefix =
             `${instructionsContents}\n\n` +
-            `The above agent instructions were loaded from ${instructionsFilePath}. ` +
+            `The above agent instructions were loaded from ${instructionsLocation}. ` +
             `Resolve any relative file references from ${instructionsDir}.\n\n`;
         } catch (err) {
           const reason = err instanceof Error ? err.message : String(err);
@@ -1364,7 +1391,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         if (observabilityProfile) replaceCodexProfileArgs(args, observabilityProfile.name);
         else if (observabilityPreparationFailed) disableCodexObservabilityArgs(args);
         const pricingContext = execArgs.fastModeApplied ? { serviceTier: "fast" } : undefined;
-        const shellKeys = codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity));
+        const shellKeys = codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity),
+          executionTargetIsRemote ? undefined : process.env);
         args.unshift("-c", "features.shell_snapshot=false", "-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=true",
           "-c", `shell_environment_policy.include_only=${JSON.stringify(shellKeys)}`);
         const commandNotesWithFastMode =
@@ -1712,6 +1740,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         };
       };
 
+      // Codex connects MCP servers only at session start. Do not launch it
+      // while the in-cluster Paperclip endpoints still refuse connections (the
+      // server is starting or restarting), or the whole session runs without them.
+      const endpointWait = await waitForSandboxEndpoints({
+        runId,
+        target: runtimeExecutionTarget,
+        urls: [...managedMcpGateways.map((gateway) => gateway.endpointPath), env.PAPERCLIP_GITHUB_BROKER_URL],
+        onLog,
+      });
+      const endpointWaitFailure = sandboxEndpointWaitFailure(endpointWait);
+      if (endpointWaitFailure) {
+        await onLog("stderr", `[paperclip] ${endpointWaitFailure.errorMessage}\n`);
+        return endpointWaitFailure;
+      }
       const initial = await runAttempt(sessionId);
       if (
         sessionId &&

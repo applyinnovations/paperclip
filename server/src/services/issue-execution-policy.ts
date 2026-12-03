@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
   IssueExecutionDecision,
+  IssueExecutionDecisionInput,
   IssueExecutionMonitorClearReason,
   IssueExecutionMonitorPolicy,
   IssueExecutionMonitorState,
@@ -10,8 +11,14 @@ import type {
   IssueExecutionState,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
-import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
+import {
+  REVIEWED_SHA_TRAILER_KEY,
+  issueExecutionPolicySchema,
+  issueExecutionStateSchema,
+  parseReviewedSha,
+} from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -47,12 +54,49 @@ type TransitionInput = {
   policy: IssueExecutionPolicy | null;
   previousPolicy?: IssueExecutionPolicy | null;
   requestedStatus?: string;
+  decision?: IssueExecutionDecisionInput;
   requestedAssigneePatch: RequestedAssigneePatch;
   actor: ActorLike;
   allowBoardOverride?: boolean;
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /**
+   * Board administrative close (`skipExecutionPolicy`): close directly to the
+   * requested terminal status without starting or advancing any stage. The
+   * caller owns authorization; this only defines the transition.
+   */
+  administrativeClose?: boolean;
+  /**
+   * Current open work per stage participant, keyed by `stageParticipantKey`.
+   * When present, multi-participant stages pick the least-loaded eligible
+   * participant instead of always the first one.
+   */
+  participantLoads?: ReadonlyMap<string, number>;
+  /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
+  ineligibleParticipants?: ReadonlySet<string>;
+  /**
+   * Pull requests the server found linked to the issue (work products and
+   * GitHub PR references on the issue and in this request's comment). A
+   * `requireReviewedSha` stage waives `Reviewed-SHA` only when this is an
+   * empty list. Left undefined (not checked) it fails closed like a linked PR.
+   */
+  linkedPullRequests?: readonly string[];
+};
+
+export type ExecutionPolicyDecisionLike = {
+  id?: string | null;
+  stageId: string;
+  outcome: "approved" | "changes_requested" | string;
+  createdAt?: Date | string | null;
+};
+
+export type UnsatisfiedExecutionStageSummary = {
+  stageId: string;
+  stageType: "review" | "approval";
+  approvalsNeeded: number;
+  approvalsRecorded: number;
+  lastOutcome: "approved" | "changes_requested" | null;
 };
 
 type TransitionResult = {
@@ -73,7 +117,14 @@ const PENDING_STATUS: IssueExecutionState["status"] = "pending";
 const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_requested";
 const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
+const REVIEWED_SHA_REQUIRED_MESSAGE =
+  `This review stage requires the reviewed commit. Add a line \`${REVIEWED_SHA_TRAILER_KEY}: <sha>\` to the ` +
+  "approval comment, where <sha> is the full 40-character lowercase hexadecimal commit id you reviewed " +
+  `(for example \`${REVIEWED_SHA_TRAILER_KEY}: 0123456789abcdef0123456789abcdef01234567\`), on a line of its own. ` +
+  "Include it in the same request as the approval; prior comments are not considered.";
 const STAGE_DECISION_COMMENT_HINT = "Include the decision comment in the same PATCH request; prior comments are not considered.";
+const STRUCTURED_DECISION_GUIDANCE =
+  'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead of patching status directly.';
 export const REDACTED_ISSUE_MONITOR_EXTERNAL_REF = "[redacted]";
 
 function normalizeMonitorNotes(notes: string | null | undefined) {
@@ -127,6 +178,105 @@ function blankExecutionState(): IssueExecutionState {
     lastDecisionId: null,
     lastDecisionOutcome: null,
     monitor: null,
+    cycleDecisionIds: [],
+  };
+}
+
+function inheritCycleDecisionIds(previous: IssueExecutionState | null): string[] | undefined {
+  if (!previous || previous.status === "idle") return [];
+  if (previous.cycleDecisionIds !== undefined) return [...previous.cycleDecisionIds];
+  if (previous.completedStageIds.length === 0) {
+    return previous.lastDecisionId ? [previous.lastDecisionId] : [];
+  }
+  return undefined;
+}
+
+export function hydrateLegacyCycleDecisionIds(input: {
+  executionState: IssueExecutionState | null;
+  decisions: ReadonlyArray<ExecutionPolicyDecisionLike>;
+  policy?: IssueExecutionPolicy | null;
+}): string[] {
+  const state = input.executionState;
+  if (!state || state.status === "idle") return [];
+  if (state.cycleDecisionIds !== undefined) return [...state.cycleDecisionIds];
+  if (state.completedStageIds.length === 0) {
+    return state.lastDecisionId ? [state.lastDecisionId] : [];
+  }
+
+  const ordered = sortExecutionDecisionsChronologically(input.decisions);
+  const stageById = new Map(
+    (input.policy?.stages ?? []).map((stage) => [stage.id, stage]),
+  );
+  const hydratedIds = new Set<string>();
+
+  for (const stageId of state.completedStageIds) {
+    const stageDecisions = ordered.filter(
+      (decision) =>
+        decision.stageId === stageId &&
+        typeof decision.id === "string" &&
+        decision.id.length > 0,
+    );
+    let lastChangesRequestedIndex = -1;
+    for (let i = stageDecisions.length - 1; i >= 0; i -= 1) {
+      if (stageDecisions[i]!.outcome === "changes_requested") {
+        lastChangesRequestedIndex = i;
+        break;
+      }
+    }
+    const trailingApprovals = stageDecisions
+      .slice(lastChangesRequestedIndex + 1)
+      .filter((decision) => decision.outcome === "approved");
+    if (trailingApprovals.length > 0) {
+      const configuredStage = stageById.get(stageId);
+      const selectedApprovals = configuredStage
+        ? trailingApprovals.slice(-Math.max(1, configuredStage.approvalsNeeded ?? 1))
+        : trailingApprovals;
+      for (const decision of selectedApprovals) {
+        if (typeof decision.id === "string") {
+          hydratedIds.add(decision.id);
+        }
+      }
+    } else if (lastChangesRequestedIndex >= 0) {
+      const latestChangesRequested = stageDecisions[lastChangesRequestedIndex];
+      if (typeof latestChangesRequested?.id === "string") {
+        hydratedIds.add(latestChangesRequested.id);
+      }
+    }
+  }
+
+  if (
+    state.lastDecisionId &&
+    ordered.some((decision) => decision.id === state.lastDecisionId)
+  ) {
+    hydratedIds.add(state.lastDecisionId);
+  }
+
+  return Array.from(hydratedIds);
+}
+
+export function withRecordedExecutionDecision(
+  state: IssueExecutionState,
+  decisionId: string,
+  hydratedCycleDecisionIds?: ReadonlyArray<string>,
+): IssueExecutionState {
+  const baseCycleDecisionIds =
+    state.cycleDecisionIds !== undefined
+      ? state.cycleDecisionIds
+      : hydratedCycleDecisionIds !== undefined
+        ? hydratedCycleDecisionIds
+        : state.completedStageIds.length === 0
+          ? state.lastDecisionId
+            ? [state.lastDecisionId]
+            : []
+          : undefined;
+  const cycleDecisionIds =
+    baseCycleDecisionIds !== undefined
+      ? Array.from(new Set([...baseCycleDecisionIds, decisionId]))
+      : undefined;
+  return {
+    ...state,
+    lastDecisionId: decisionId,
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -376,6 +526,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
         type: stage.type,
         approvalsNeeded: 1 as const,
         participants: dedupedParticipants,
+        ...(stage.requireReviewedSha ? { requireReviewedSha: true } : {}),
       };
     })
     .filter((stage): stage is NonNullable<typeof stage> => stage !== null);
@@ -479,12 +630,27 @@ function nextPendingStageAfter(
   return policy.stages.find((stage, index) => index > completedIndex && !completed.has(stage.id)) ?? null;
 }
 
-function selectStageParticipant(
+export function stageParticipantKey(principal: Pick<IssueExecutionStagePrincipal, "type" | "agentId" | "userId">): string {
+  return principal.type === "agent" ? `agent:${principal.agentId ?? ""}` : `user:${principal.userId ?? ""}`;
+}
+
+export type StageParticipantSelectionOptions = {
+  preferred?: IssueExecutionStagePrincipal | null;
+  exclude?: IssueExecutionStagePrincipal | null;
+  loads?: ReadonlyMap<string, number> | null;
+  ineligible?: ReadonlySet<string> | null;
+};
+
+/**
+ * Picks who works a stage next. `preferred` wins when it is a participant (so a
+ * review returns to the same reviewer after changes are requested). Otherwise
+ * ineligible participants are skipped while an eligible one remains, and the
+ * lowest load wins, with ties going to the order in `stage.participants`.
+ * Without loads or ineligibility data this is the first non-excluded participant.
+ */
+export function selectStageParticipant(
   stage: IssueExecutionStage,
-  opts?: {
-    preferred?: IssueExecutionStagePrincipal | null;
-    exclude?: IssueExecutionStagePrincipal | null;
-  },
+  opts?: StageParticipantSelectionOptions,
 ): IssueExecutionStagePrincipal | null {
   const participants = stage.participants.filter((participant) => !principalsEqual(participant, opts?.exclude ?? null));
   if (participants.length === 0) return null;
@@ -492,13 +658,166 @@ function selectStageParticipant(
     const preferred = participants.find((participant) => principalsEqual(participant, opts.preferred ?? null));
     if (preferred) return preferred;
   }
-  const first = participants[0];
-  return first ? { type: first.type, agentId: first.agentId ?? null, userId: first.userId ?? null } : null;
+  const ineligible = opts?.ineligible;
+  const eligible = ineligible && ineligible.size > 0
+    ? participants.filter((participant) => !ineligible.has(stageParticipantKey(participant)))
+    : participants;
+  const candidates = eligible.length > 0 ? eligible : participants;
+  const loads = opts?.loads;
+  let chosen = candidates[0];
+  if (loads && loads.size > 0) {
+    let chosenLoad = loads.get(stageParticipantKey(chosen)) ?? 0;
+    for (const candidate of candidates.slice(1)) {
+      const load = loads.get(stageParticipantKey(candidate)) ?? 0;
+      if (load < chosenLoad) {
+        chosen = candidate;
+        chosenLoad = load;
+      }
+    }
+  }
+  return chosen ? { type: chosen.type, agentId: chosen.agentId ?? null, userId: chosen.userId ?? null } : null;
+}
+
+function participantLoadOptions(input: TransitionInput): Pick<StageParticipantSelectionOptions, "loads" | "ineligible"> {
+  return { loads: input.participantLoads ?? null, ineligible: input.ineligibleParticipants ?? null };
 }
 
 function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecutionStagePrincipal | null): boolean {
   if (!participant) return false;
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
+}
+
+export type UnreachableExecutionStage = {
+  stageId: string;
+  /** Zero-based position of the stage in `policy.stages`. */
+  stageIndex: number;
+  stageType: IssueExecutionStage["type"];
+  /**
+   * `executor_is_only_participant`: every participant is the executor, which
+   * separation of duties excludes. `no_participants`: the stage lists nobody.
+   */
+  reason: "executor_is_only_participant" | "no_participants";
+  executor: IssueExecutionStagePrincipal | null;
+};
+
+function principalLabel(principal: IssueExecutionStagePrincipal) {
+  return principal.type === "agent" ? `agent ${principal.agentId ?? "(unknown)"}` : `user ${principal.userId ?? "(unknown)"}`;
+}
+
+/**
+ * Explains why a stage has no eligible participant. Call it only for a stage
+ * where `selectStageParticipant(stage, { exclude: executor })` returned null.
+ */
+export function describeUnreachableExecutionStage(input: {
+  policy: IssueExecutionPolicy;
+  stage: IssueExecutionStage;
+  executor: IssueExecutionStagePrincipal | null;
+}): UnreachableExecutionStage {
+  return {
+    stageId: input.stage.id,
+    stageIndex: input.policy.stages.findIndex((candidate) => candidate.id === input.stage.id),
+    stageType: input.stage.type,
+    reason: input.stage.participants.length === 0 ? "no_participants" : "executor_is_only_participant",
+    executor: input.executor,
+  };
+}
+
+/**
+ * Finds the first stage at or after `fromStageIndex` (default 0) that is not
+ * completed and has no participant other than the executor.
+ * Such a stage can never be approved, because the executor may not approve
+ * their own work, so a review cycle that would reach it must not start.
+ */
+export function findUnreachableExecutionStage(input: {
+  policy: IssueExecutionPolicy;
+  fromStageIndex?: number;
+  completedStageIds?: readonly string[] | null;
+  executor: IssueExecutionStagePrincipal | null;
+}): UnreachableExecutionStage | null {
+  const completed = new Set(input.completedStageIds ?? []);
+  const fromIndex = Math.max(input.fromStageIndex ?? 0, 0);
+  for (const [index, stage] of input.policy.stages.entries()) {
+    if (index < fromIndex || completed.has(stage.id)) continue;
+    if (selectStageParticipant(stage, { exclude: input.executor })) continue;
+    return describeUnreachableExecutionStage({ policy: input.policy, stage, executor: input.executor });
+  }
+  return null;
+}
+
+/**
+ * Detects a pending review cycle that has already entered the deadlock: some
+ * stage at or after the active one has no participant besides the executor.
+ * Recovery uses it to name the cause instead of blaming the reviewer runtime.
+ */
+export function findUnreachableExecutionStageForIssue(issue: {
+  executionPolicy?: unknown;
+  executionState?: unknown;
+}): UnreachableExecutionStage | null {
+  const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+  const state = parseIssueExecutionState(issue.executionState);
+  if (!policy || !state || state.status !== PENDING_STATUS || !state.returnAssignee) return null;
+  const activeIndex = policy.stages.findIndex((stage) => stage.id === state.currentStageId);
+  return findUnreachableExecutionStage({
+    policy,
+    fromStageIndex: activeIndex,
+    completedStageIds: state.completedStageIds,
+    executor: state.returnAssignee,
+  });
+}
+
+export function formatUnreachableExecutionStage(gap: UnreachableExecutionStage): string {
+  const stageName = `stage ${gap.stageIndex + 1} (${gap.stageType})`;
+  if (gap.reason === "no_participants" || !gap.executor) {
+    return `Execution ${stageName} has no participants, so it can never be completed. ` +
+      "Add a participant to that stage in the execution policy.";
+  }
+  return `The executor (${principalLabel(gap.executor)}) is the only participant of execution ${stageName}, ` +
+    "and the executor cannot approve their own work, so that stage can never be completed. " +
+    "Add another participant to that stage in the execution policy, or hand the work to a different executor " +
+    "before requesting review.";
+}
+
+export const UNREACHABLE_EXECUTION_STAGE_CODE = "execution_stage_unreachable";
+
+function unreachableExecutionStageError(gap: UnreachableExecutionStage, prefix?: string) {
+  const message = formatUnreachableExecutionStage(gap);
+  return unprocessable(prefix ? `${prefix}: ${message}` : message, {
+    code: UNREACHABLE_EXECUTION_STAGE_CODE,
+    stageId: gap.stageId,
+    stageIndex: gap.stageIndex,
+    stageType: gap.stageType,
+    reason: gap.reason,
+  });
+}
+
+/** Keeps the historical message prefix and adds the cause and the fix. */
+function noEligibleParticipantError(
+  policy: IssueExecutionPolicy,
+  stage: IssueExecutionStage,
+  executor: IssueExecutionStagePrincipal | null,
+) {
+  return unreachableExecutionStageError(
+    describeUnreachableExecutionStage({ policy, stage, executor }),
+    `No eligible ${stage.type} participant is configured for this issue`,
+  );
+}
+
+function assertLaterStagesReachable(input: {
+  policy: IssueExecutionPolicy;
+  stage: IssueExecutionStage;
+  completedStageIds: readonly string[];
+  executor: IssueExecutionStagePrincipal | null;
+  action: string;
+}) {
+  const gap = findUnreachableExecutionStage({
+    policy: input.policy,
+    fromStageIndex: input.policy.stages.findIndex((candidate) => candidate.id === input.stage.id) + 1,
+    completedStageIds: input.completedStageIds,
+    executor: input.executor,
+  });
+  if (gap) {
+    throw unreachableExecutionStageError(gap, input.action);
+  }
 }
 
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
@@ -512,6 +831,7 @@ function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
 
 function buildCompletedState(previous: IssueExecutionState | null, currentStage: IssueExecutionStage): IssueExecutionState {
   const completedStageIds = Array.from(new Set([...(previous?.completedStageIds ?? []), currentStage.id]));
+  const cycleDecisionIds = inheritCycleDecisionIds(previous);
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
@@ -525,6 +845,8 @@ function buildCompletedState(previous: IssueExecutionState | null, currentStage:
     lastDecisionOutcome: "approved",
     monitor: previous?.monitor ?? null,
     changesRequestedCount: 0,
+    ...(previous?.completionRequested !== undefined ? { completionRequested: previous.completionRequested } : {}),
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -533,6 +855,7 @@ function buildStateWithCompletedStages(input: {
   completedStageIds: string[];
   returnAssignee: IssueExecutionStagePrincipal | null;
 }): IssueExecutionState {
+  const cycleDecisionIds = inheritCycleDecisionIds(input.previous);
   return {
     status: input.previous?.status ?? PENDING_STATUS,
     currentStageId: input.previous?.currentStageId ?? null,
@@ -545,6 +868,7 @@ function buildStateWithCompletedStages(input: {
     lastDecisionId: input.previous?.lastDecisionId ?? null,
     lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
     monitor: input.previous?.monitor ?? null,
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -553,6 +877,7 @@ function buildSkippedStageCompletedState(input: {
   completedStageIds: string[];
   returnAssignee: IssueExecutionStagePrincipal | null;
 }): IssueExecutionState {
+  const cycleDecisionIds = inheritCycleDecisionIds(input.previous);
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
@@ -565,6 +890,7 @@ function buildSkippedStageCompletedState(input: {
     lastDecisionId: input.previous?.lastDecisionId ?? null,
     lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
     monitor: input.previous?.monitor ?? null,
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -576,7 +902,10 @@ function buildPendingState(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  completionRequested?: boolean;
 }): IssueExecutionState {
+  const completionRequested = input.completionRequested ?? input.previous?.completionRequested;
+  const cycleDecisionIds = inheritCycleDecisionIds(input.previous);
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
@@ -590,6 +919,8 @@ function buildPendingState(input: {
     lastDecisionOutcome: input.previous?.lastDecisionOutcome ?? null,
     monitor: input.previous?.monitor ?? null,
     changesRequestedCount: input.changesRequestedCount ?? input.previous?.changesRequestedCount ?? 0,
+    ...(completionRequested !== undefined ? { completionRequested } : {}),
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -598,6 +929,7 @@ function buildChangesRequestedState(
   currentStage: IssueExecutionStage,
   changesRequestedCount: number,
 ): IssueExecutionState {
+  const cycleDecisionIds = inheritCycleDecisionIds(previous);
   return {
     ...previous,
     status: CHANGES_REQUESTED_STATUS,
@@ -606,6 +938,7 @@ function buildChangesRequestedState(
     reviewRequest: null,
     lastDecisionOutcome: "changes_requested",
     changesRequestedCount,
+    ...(cycleDecisionIds !== undefined ? { cycleDecisionIds } : {}),
   };
 }
 
@@ -618,6 +951,7 @@ function buildPendingStagePatch(input: {
   returnAssignee: IssueExecutionStagePrincipal | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
+  completionRequested?: boolean;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -629,6 +963,7 @@ function buildPendingStagePatch(input: {
     returnAssignee: input.returnAssignee,
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
+    completionRequested: input.completionRequested,
   });
 }
 
@@ -645,11 +980,183 @@ function clearExecutionStatePatch(input: {
   }
 }
 
+export function getRequiredExecutionStages(
+  policy: IssueExecutionPolicy | null | undefined,
+): IssueExecutionStage[] {
+  if (!policy) return [];
+  return policy.stages.filter(
+    (stage) =>
+      (stage.type === "review" || stage.type === "approval") &&
+      stage.participants.length > 0,
+  );
+}
+
+function participantKeys(stage: IssueExecutionStage): Set<string> {
+  const keys = new Set<string>();
+  for (const participant of stage.participants) {
+    if (participant.type === "agent" && participant.agentId) {
+      keys.add(`agent:${participant.agentId}`);
+    } else if (participant.type === "user" && participant.userId) {
+      keys.add(`user:${participant.userId}`);
+    }
+  }
+  return keys;
+}
+
+function stagePreserved(
+  previousStage: IssueExecutionStage,
+  nextStage: IssueExecutionStage | undefined,
+): boolean {
+  if (!nextStage) return false;
+  if (nextStage.type !== previousStage.type) return false;
+  if ((nextStage.approvalsNeeded ?? 1) < (previousStage.approvalsNeeded ?? 1)) return false;
+  // Dropping the Reviewed-SHA requirement weakens the stage just like
+  // lowering approvalsNeeded does.
+  if (previousStage.requireReviewedSha === true && nextStage.requireReviewedSha !== true) return false;
+  const prevKeys = participantKeys(previousStage);
+  const nextKeys = participantKeys(nextStage);
+  if (prevKeys.size !== nextKeys.size) return false;
+  for (const key of prevKeys) {
+    if (!nextKeys.has(key)) return false;
+  }
+  return true;
+}
+
+export function hasRemovedRequiredExecutionStages(
+  previousPolicy: IssueExecutionPolicy | null | undefined,
+  nextPolicy: IssueExecutionPolicy | null | undefined,
+): IssueExecutionStage[] {
+  const previousRequired = getRequiredExecutionStages(previousPolicy);
+  if (previousRequired.length === 0) return [];
+  const nextById = new Map(
+    getRequiredExecutionStages(nextPolicy).map((stage) => [stage.id, stage]),
+  );
+  return previousRequired.filter((stage) => !stagePreserved(stage, nextById.get(stage.id)));
+}
+
+function decisionTimestampMs(value: Date | string | null | undefined): number {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+  return 0;
+}
+
+function sortExecutionDecisionsChronologically(
+  decisions: ReadonlyArray<ExecutionPolicyDecisionLike>,
+): ExecutionPolicyDecisionLike[] {
+  return decisions
+    .map((decision, index) => ({ decision, index }))
+    .sort((left, right) => {
+      const timeDiff =
+        decisionTimestampMs(left.decision.createdAt) -
+        decisionTimestampMs(right.decision.createdAt);
+      if (timeDiff !== 0) return timeDiff;
+      const leftId = left.decision.id ?? "";
+      const rightId = right.decision.id ?? "";
+      if (leftId !== rightId) return leftId.localeCompare(rightId);
+      return left.index - right.index;
+    })
+    .map((entry) => entry.decision);
+}
+
+export function evaluateExecutionPolicyStageSatisfaction(input: {
+  policy: IssueExecutionPolicy | null | undefined;
+  decisions: ReadonlyArray<ExecutionPolicyDecisionLike>;
+  executionState?: IssueExecutionState | null;
+  pendingDecision?: Pick<IssueExecutionDecision, "stageId" | "outcome"> | null;
+}): {
+  satisfied: boolean;
+  unsatisfiedStages: UnsatisfiedExecutionStageSummary[];
+} {
+  const requiredStages = getRequiredExecutionStages(input.policy);
+  if (requiredStages.length === 0) {
+    return { satisfied: true, unsatisfiedStages: [] };
+  }
+
+  let scopedPersistedDecisions: ReadonlyArray<ExecutionPolicyDecisionLike>;
+  if (input.executionState === undefined) {
+    scopedPersistedDecisions = input.decisions;
+  } else if (input.executionState === null || input.executionState.status === "idle") {
+    // No stages have been completed in the current review cycle (for example a
+    // fresh issue or an issue reopened from done/cancelled). Historical rows in
+    // `issue_execution_decisions` from previous cycles must not satisfy it.
+    scopedPersistedDecisions = [];
+  } else if (Array.isArray(input.executionState.cycleDecisionIds)) {
+    const cycleDecisionIds = new Set(input.executionState.cycleDecisionIds);
+    scopedPersistedDecisions = input.decisions.filter(
+      (decision) => typeof decision.id === "string" && cycleDecisionIds.has(decision.id),
+    );
+  } else {
+    // Legacy state persisted before `cycleDecisionIds` existed: only stages
+    // recorded as completed in this execution state may draw on persisted rows.
+    const completedStageIds = new Set(input.executionState.completedStageIds);
+    scopedPersistedDecisions = input.decisions.filter((decision) =>
+      completedStageIds.has(decision.stageId),
+    );
+  }
+
+  const orderedPersisted = sortExecutionDecisionsChronologically(scopedPersistedDecisions);
+
+  const orderedAll: ExecutionPolicyDecisionLike[] = input.pendingDecision
+    ? [
+        ...orderedPersisted,
+        {
+          stageId: input.pendingDecision.stageId,
+          outcome: input.pendingDecision.outcome,
+        },
+      ]
+    : orderedPersisted;
+
+  const unsatisfiedStages: UnsatisfiedExecutionStageSummary[] = [];
+
+  for (const stage of requiredStages) {
+    const approvalsNeeded = stage.approvalsNeeded ?? 1;
+    let approvalsRecorded = 0;
+    let lastOutcome: "approved" | "changes_requested" | null = null;
+    for (const decision of orderedAll) {
+      if (decision.stageId !== stage.id) continue;
+      if (decision.outcome === "changes_requested") {
+        approvalsRecorded = 0;
+        lastOutcome = "changes_requested";
+      } else if (decision.outcome === "approved") {
+        approvalsRecorded += 1;
+        lastOutcome = "approved";
+      }
+    }
+    if (approvalsRecorded < approvalsNeeded || lastOutcome !== "approved") {
+      unsatisfiedStages.push({
+        stageId: stage.id,
+        stageType: stage.type,
+        approvalsNeeded,
+        approvalsRecorded,
+        lastOutcome,
+      });
+    }
+  }
+
+  return {
+    satisfied: unsatisfiedStages.length === 0,
+    unsatisfiedStages,
+  };
+}
+
 function canAutoSkipPendingStage(input: {
   stage: IssueExecutionStage;
   returnAssignee: IssueExecutionStagePrincipal | null;
   requestedStatus?: string;
+  existingState?: IssueExecutionState | null;
 }) {
+  if (
+    input.existingState?.status === CHANGES_REQUESTED_STATUS ||
+    input.existingState?.lastDecisionOutcome === "changes_requested"
+  ) {
+    return false;
+  }
   if (input.requestedStatus !== "done" || input.stage.type !== "review" || !input.returnAssignee) {
     return false;
   }
@@ -667,10 +1174,32 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const explicitAssignee = assigneePrincipal(input.requestedAssigneePatch);
   const currentStage = input.policy ? findStageById(input.policy, existingState?.currentStageId) : null;
   const requestedStatus = input.requestedStatus;
+  const requestedDecision = input.decision;
   const activeStage = currentStage && existingState?.status === PENDING_STATUS ? currentStage : null;
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
+
+  if (requestedDecision !== undefined) {
+    if (!activeStage) {
+      throw unprocessable(
+        "Submitting a structured review decision requires an active review or approval stage",
+        { code: "no_active_execution_stage" },
+      );
+    }
+    if (requestedDecision === "approve" && requestedStatus !== undefined && requestedStatus !== "done") {
+      throw unprocessable(
+        'decision "approve" cannot be combined with a non-done status',
+        { code: "conflicting_execution_decision" },
+      );
+    }
+    if (requestedDecision === "request_changes" && requestedStatus === "done") {
+      throw unprocessable(
+        'decision "request_changes" cannot be combined with status "done"',
+        { code: "conflicting_execution_decision" },
+      );
+    }
+  }
 
   if (!input.policy) {
     if (existingState) {
@@ -725,11 +1254,25 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     const currentParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
+        ...participantLoadOptions(input),
         exclude: existingState?.returnAssignee ?? null,
       });
     if (!currentParticipant) {
-      throw unprocessable(`No eligible ${activeStage.type} participant is configured for this issue`);
+      throw noEligibleParticipantError(input.policy, activeStage, existingState?.returnAssignee ?? null);
     }
+    // A re-pend that a caller's status or assignee change triggers must not
+    // put the issue back into a cycle that a later stage can never finish.
+    const requestCanRepend = requestedStatus !== undefined || requestedAssigneePatchProvided;
+    const assertRependReachable = () => {
+      if (!requestCanRepend) return;
+      assertLaterStagesReachable({
+        policy: input.policy!,
+        stage: activeStage,
+        completedStageIds: existingState?.completedStageIds ?? [],
+        executor: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        action: "Cannot re-open this review",
+      });
+    };
 
     // An escalated review is deliberately held by a human who is not in the
     // stage's configured participants. Re-selecting a configured (agent)
@@ -747,6 +1290,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // advance" rule below — and a drifted assignee must be re-asserted
       // rather than left pointing away from the escalated human.
       const attemptedAdvanceDuringHold =
+        requestedDecision !== undefined ||
         (requestedStatus !== undefined && requestedStatus !== "in_review") ||
         (requestedAssigneePatchProvided && !principalsEqual(explicitAssignee, currentParticipant));
       if (attemptedAdvanceDuringHold) {
@@ -771,6 +1315,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
     if (!escalatedHold && !stageHasParticipant(activeStage, currentParticipant)) {
       const participant = selectStageParticipant(activeStage, {
+        ...participantLoadOptions(input),
         preferred: explicitAssignee ?? existingState?.currentParticipant ?? null,
         exclude: existingState?.returnAssignee ?? null,
       });
@@ -784,6 +1329,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         return { patch };
       }
 
+      assertRependReachable();
       buildPendingStagePatch({
         patch,
         previous: existingState,
@@ -800,9 +1346,26 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
 
     if (principalsEqual(currentParticipant, actor)) {
-      if (requestedStatus === "done") {
+      if (requestedDecision === "approve" || requestedStatus === "done") {
+        // A flagged review stage reports the missing Reviewed-SHA line first,
+        // so an omitted comment gets the specific error and the line format.
+        if (
+          activeStage.type === "review" &&
+          activeStage.requireReviewedSha === true &&
+          parseReviewedSha(input.commentBody) === null &&
+          !waivesReviewedShaWithoutPullRequest(activeStage, input.commentBody, input.linkedPullRequests)
+        ) {
+          throw unprocessable(`${REVIEWED_SHA_REQUIRED_MESSAGE} ${REVIEWED_TARGET_NO_PR_HINT}`, {
+            code: "reviewed_sha_required",
+            stageId: activeStage.id,
+            stageType: activeStage.type,
+          });
+        }
         if (!input.commentBody?.trim()) {
-          throw unprocessable(`Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
+          throw unprocessable(
+            `Approving a review or approval stage requires a comment. ${STAGE_DECISION_COMMENT_HINT} ${STRUCTURED_DECISION_GUIDANCE}`,
+            { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
+          );
         }
         const approvedState = buildCompletedState(existingState, activeStage);
         // Only stages after the stage being approved are advance candidates.
@@ -812,25 +1375,40 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // approval into an endless re-review loop (#7893).
         const nextStage = nextPendingStageAfter(input.policy, activeStage, approvedState);
 
+        const decision = {
+          stageId: activeStage.id,
+          stageType: activeStage.type,
+          outcome: "approved" as const,
+          body: input.commentBody.trim(),
+        };
+
         if (!nextStage) {
           patch.executionState = approvedState;
-          return {
-            patch,
-            decision: {
-              stageId: activeStage.id,
-              stageType: activeStage.type,
-              outcome: "approved",
-              body: input.commentBody.trim(),
-            },
-          };
+          if (existingState?.completionRequested === true) {
+            // The executor explicitly marked the work complete and this was the
+            // last gate: the reviewer's approval closes the issue.
+            if (requestedStatus === undefined) {
+              patch.status = "done";
+            }
+            return { patch, decision };
+          }
+          // The executor only asked for review; delivery (merge, release,
+          // verification, ...) is still theirs. Approval clears the gate and
+          // hands the issue back instead of closing it. The executor closes
+          // it later with `done`, which a completed state lets through.
+          const returnAssignee = existingState?.returnAssignee ?? null;
+          patch.status = returnAssignee ? "in_progress" : "todo";
+          Object.assign(patch, patchForPrincipal(returnAssignee));
+          return { patch, decision, workflowControlledAssignment: true };
         }
 
         const participant = selectStageParticipant(nextStage, {
+          ...participantLoadOptions(input),
           preferred: explicitAssignee,
           exclude: existingState?.returnAssignee ?? null,
         });
         if (!participant) {
-          throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue`);
+          throw noEligibleParticipantError(input.policy, nextStage, existingState?.returnAssignee ?? null);
         }
 
         buildPendingStagePatch({
@@ -844,18 +1422,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         });
         return {
           patch,
-          decision: {
-            stageId: activeStage.id,
-            stageType: activeStage.type,
-            outcome: "approved",
-            body: input.commentBody.trim(),
-          },
+          decision,
           workflowControlledAssignment: true,
         };
       }
 
       if (
         input.allowBoardOverride &&
+        requestedDecision === undefined &&
         requestedStatus &&
         requestedStatus !== "in_review" &&
         requestedStatus !== "in_progress"
@@ -864,9 +1438,25 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         return { patch };
       }
 
-      if (requestedStatus && requestedStatus !== "in_review") {
+      if (
+        !input.allowBoardOverride &&
+        requestedDecision === undefined &&
+        requestedStatus !== undefined &&
+        requestedStatus !== "in_review" &&
+        requestedStatus !== "in_progress"
+      ) {
+        throw unprocessable(
+          `Cannot patch status to "${requestedStatus}" while an active ${activeStage.type} stage is pending. ${STRUCTURED_DECISION_GUIDANCE}`,
+          { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
+        );
+      }
+
+      if (requestedDecision === "request_changes" || (requestedStatus && requestedStatus !== "in_review")) {
         if (!input.commentBody?.trim()) {
-          throw unprocessable(`Requesting changes requires a comment. ${STAGE_DECISION_COMMENT_HINT}`);
+          throw unprocessable(
+            `Requesting changes requires a comment. ${STAGE_DECISION_COMMENT_HINT} ${STRUCTURED_DECISION_GUIDANCE}`,
+            { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
+          );
         }
         if (!existingState?.returnAssignee) {
           throw unprocessable("This execution stage has no return assignee");
@@ -891,7 +1481,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             // counter), or re-scopes.
             buildPendingStagePatch({
               patch,
-              previous: existingState,
+              previous: {
+                ...existingState,
+                lastDecisionOutcome: "changes_requested",
+              },
               policy: input.policy,
               stage: activeStage,
               participant: { type: "user", agentId: null, userId: escalationUserId },
@@ -918,6 +1511,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
 
     const attemptedStageAdvance =
+      requestedDecision !== undefined ||
       (requestedStatus !== undefined && requestedStatus !== "in_review") ||
       (requestedAssigneePatchProvided && !principalsEqual(explicitAssignee, currentParticipant));
     const stageStateDrifted =
@@ -938,6 +1532,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // silently replaced by the stage-membership repair on the next
       // transition.
       if (explicitAssignee && stageHasParticipant(activeStage, explicitAssignee)) {
+        // Re-pending keeps the same returnAssignee, so the board must not be
+        // able to restore a cycle that a later stage can never finish.
+        assertRependReachable();
         buildPendingStagePatch({
           patch,
           previous: existingState,
@@ -956,11 +1553,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       return { patch };
     }
 
-    if (attemptedStageAdvance && !stageStateDrifted) {
-      throw unprocessable("Only the active reviewer or approver can advance the current execution stage");
+    if ((attemptedStageAdvance && !stageStateDrifted) || requestedStatus === "done" || requestedDecision !== undefined) {
+      throw unprocessable(
+        `Only the active reviewer or approver can advance the current execution stage. ${STRUCTURED_DECISION_GUIDANCE}`,
+        { code: "active_reviewer_required", stageId: activeStage.id, stageType: activeStage.type },
+      );
     }
 
     if (stageStateDrifted) {
+      assertRependReachable();
       buildPendingStagePatch({
         patch,
         previous: existingState,
@@ -1002,13 +1603,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
+    ...participantLoadOptions(input),
     preferred:
       existingState?.status === CHANGES_REQUESTED_STATUS
         ? explicitAssignee ?? existingState.currentParticipant ?? null
         : explicitAssignee,
     exclude: returnAssignee,
   });
-  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus })) {
+  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(
       input.policy,
@@ -1027,6 +1629,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       return { patch };
     }
     participant = selectStageParticipant(pendingStage, {
+      ...participantLoadOptions(input),
       preferred:
         existingState?.status === CHANGES_REQUESTED_STATUS
           ? explicitAssignee ?? existingState.currentParticipant ?? null
@@ -1035,8 +1638,17 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     });
   }
   if (!participant) {
-    throw unprocessable(`No eligible ${pendingStage.type} participant is configured for this issue`);
+    throw noEligibleParticipantError(input.policy, pendingStage, returnAssignee);
   }
+  // Reject up front, before the reviewer does any work, when a later stage
+  // would have nobody left once the executor is excluded.
+  assertLaterStagesReachable({
+    policy: input.policy,
+    stage: pendingStage,
+    completedStageIds: skippedStageIds,
+    executor: returnAssignee,
+    action: "Cannot start this review",
+  });
 
   buildPendingStagePatch({
     patch,
@@ -1053,6 +1665,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     participant,
     returnAssignee,
     reviewRequest: input.reviewRequest ?? null,
+    // Recomputed on every executor hand-off (including resubmission after
+    // changes requested): only an explicit `done` counts as completion.
+    completionRequested: requestedStatus === "done",
   });
   return {
     patch,
@@ -1246,6 +1861,23 @@ export function buildIssueMonitorClearedPatch(input: {
 }
 
 export function applyIssueExecutionPolicyTransition(input: TransitionInput): TransitionResult {
+  if (input.administrativeClose) {
+    if (input.requestedStatus !== "done" && input.requestedStatus !== "cancelled") {
+      throw unprocessable('skipExecutionPolicy requires status "done" or "cancelled"', {
+        code: "administrative_close_status_required",
+      });
+    }
+    if (input.decision !== undefined) {
+      throw unprocessable("skipExecutionPolicy cannot be combined with a review decision", {
+        code: "conflicting_execution_decision",
+      });
+    }
+    // Monitor bookkeeping still runs (a closed task keeps no wait), but no
+    // stage state survives: the close is not a review outcome.
+    const patch = applyMonitorTransition(input, { executionState: null });
+    patch.executionState = null;
+    return { patch };
+  }
   const stageResult = applyIssueExecutionStageTransition(input);
   const monitorPatch = applyMonitorTransition(input, stageResult.patch);
   Object.assign(stageResult.patch, monitorPatch);

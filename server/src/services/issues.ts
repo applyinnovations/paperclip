@@ -8,6 +8,14 @@ import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-re
 import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import {
+  blockerCancelledCommentPresentation,
+  blockerReplacedCommentBody,
+  ISSUE_BLOCKER_REPLACED_ACTION,
+  issueMarkdownLabel,
+  openToCompanyIssueIds,
+  repointDependentsOfCancelledIssue,
+} from "./issue-blocker-cancelled.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -21,7 +29,10 @@ import { notifyNativeRunProjection } from "./native-run-projection-notifications
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
 import { notifyNativeWorkspaceFinalization } from "./native-workspace-finalization-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
-import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "./unsafe-workspace-export-notifications.js";
+import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
+import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
+import { notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -100,6 +111,7 @@ import {
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "./stage-participant-loads.js";
 import {
   activityLog,
   chatActions,
@@ -225,6 +237,7 @@ import {
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
 } from "./issue-execution-policy.js";
+import { applyProjectDefaultExecutionPolicy } from "./project-default-execution-policy.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { redactCurrentUserText } from "../log-redaction.js";
@@ -2087,6 +2100,11 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
    * under the privacy-tree lock differs, the create is rejected, not written.
    */
   expectedParentId?: string | null;
+  /**
+   * The caller asked for no execution stages (`executionPolicy: null`), so the
+   * project's default stages are not added.
+   */
+  skipProjectDefaultExecutionStages?: boolean;
   workspaceSelection?: TaskWorkspaceSelection;
   workspaceSelectionSource?: "explicit" | "channel";
   workspaceSelectionActor?: AuthorizationActor;
@@ -2200,6 +2218,12 @@ export type IssueDependencyReadiness = {
   unresolvedBlockerCount: number;
   /** Blockers whose status is `done` but whose execution workspace has not yet finalized. */
   pendingFinalizeBlockerIssueIds: string[];
+  /**
+   * Unresolved blockers that are `cancelled` (a subset of
+   * `unresolvedBlockerIssueIds`). They never resolve the issue, but an owner
+   * may close it while these are its only unresolved blockers.
+   */
+  cancelledBlockerIssueIds?: string[];
   allBlockersDone: boolean;
   isDependencyReady: boolean;
 };
@@ -2508,6 +2532,7 @@ function createIssueDependencyReadiness(
     unresolvedBlockerIssueIds: [],
     unresolvedBlockerCount: 0,
     pendingFinalizeBlockerIssueIds: [],
+    cancelledBlockerIssueIds: [],
     allBlockersDone: true,
     isDependencyReady: true,
   };
@@ -2855,6 +2880,9 @@ export async function listIssueDependencyReadinessMap(
     // until an operator removes or replaces the blocker relationship explicitly.
     if (row.blockerStatus !== "done") {
       current.unresolvedBlockerIssueIds.push(row.blockerIssueId);
+      if (row.blockerStatus === "cancelled") {
+        (current.cancelledBlockerIssueIds ??= []).push(row.blockerIssueId);
+      }
       current.unresolvedBlockerCount += 1;
       current.allBlockersDone = false;
       current.isDependencyReady = false;
@@ -7758,8 +7786,12 @@ export function issueService(db: Db) {
     });
   }
 
-  async function assertAssignableUser(companyId: string, userId: string) {
-    const membership = await db
+  async function assertAssignableUser(
+    companyId: string,
+    userId: string,
+    dbOrTx: DbReader = db,
+  ) {
+    const membership = await dbOrTx
       .select({ id: companyMemberships.id })
       .from(companyMemberships)
       .where(
@@ -8035,6 +8067,78 @@ export function issueService(db: Db) {
         }
       }
     }
+  }
+
+  /**
+   * The re-point half of a cancel with `replacementIssueId` (APP-1133): swap
+   * the cancelled issue for its replacement on every open dependent and tell
+   * each one in a comment that names both. Runs in the cancel's transaction,
+   * so a rejected replacement leaves the cancel undone.
+   */
+  async function repointCancelledIssueDependents(
+    tx: any,
+    cancelled: typeof issues.$inferSelect,
+    replacementIssueId: string,
+    actor: { agentId: string | null; userId: string | null; runId: string | null },
+    publications: ActivityPublication[],
+  ) {
+    const repointed = await repointDependentsOfCancelledIssue(tx, {
+      companyId: cancelled.companyId,
+      cancelledIssueId: cancelled.id,
+      replacementIssueId,
+      actor,
+    });
+    if (repointed.length === 0) return;
+    const ids = [...new Set([replacementIssueId, ...repointed.flatMap((row) => [row.dependentIssueId, ...row.blockerIssueIds])])];
+    const rows: Array<{ id: string; identifier: string | null; status: string }> =
+      await tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.companyId, cancelled.companyId), inArray(issues.id, ids)));
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const replacement = byId.get(replacementIssueId)!;
+    // Each comment is seen by every reader of its dependent: name only issues
+    // open to the whole company.
+    const open = await openToCompanyIssueIds(tx, cancelled.companyId, [cancelled.id, replacementIssueId]);
+    const blockerLabel = issueMarkdownLabel({ identifier: cancelled.identifier, openToCompany: open.has(cancelled.id) });
+    const replacementLabel = issueMarkdownLabel({ identifier: replacement.identifier,
+      openToCompany: open.has(replacementIssueId) });
+    for (const { dependentIssueId, blockerIssueIds } of repointed) {
+      const dependent = byId.get(dependentIssueId);
+      if (!dependent) continue;
+      const stillBlocked = blockerIssueIds.some((blockerId) => byId.get(blockerId)?.status !== "done");
+      await service.addComment(dependentIssueId, blockerReplacedCommentBody({
+        blockerLabel,
+        replacementLabel,
+        stillBlocked,
+      }), {}, {
+        authorType: "system",
+        presentation: blockerCancelledCommentPresentation("Blocker replaced"),
+      }, tx);
+      await logActivity(tx as unknown as Db, {
+        companyId: cancelled.companyId,
+        actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
+        actorId: actor.agentId ?? actor.userId ?? "issue_service",
+        agentId: actor.agentId,
+        runId: actor.runId,
+        action: ISSUE_BLOCKER_REPLACED_ACTION,
+        entityType: "issue",
+        entityId: dependentIssueId,
+        details: {
+          cancelledBlockerIssueId: cancelled.id,
+          cancelledBlockerIdentifier: open.has(cancelled.id) ? cancelled.identifier ?? null : null,
+          cancelledBlockerStatusVersion: cancelled.statusVersion,
+          replacementIssueId,
+          replacementIdentifier: open.has(replacementIssueId) ? replacement.identifier ?? null : null,
+          blockerIssueIds,
+        },
+      }, publications);
+    }
+    await notifyIssueAttentionRetentionWork(tx, { companyId: cancelled.companyId, issueId: cancelled.id });
+    // Each re-pointed dependent's blockers changed: re-check that task's graph.
+    for (const { dependentIssueId } of repointed) {
+      await notifyIssueGraphRecovery(tx, { companyId: cancelled.companyId, issueId: dependentIssueId });
+    }
+    await notifyDeferredExecutionEligibility(tx, { companyId: cancelled.companyId });
   }
 
   /**
@@ -10726,6 +10830,7 @@ export function issueService(db: Db) {
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
+        skipProjectDefaultExecutionStages,
         ...issueData
       } = data;
       // The parent the caller asked for. It still drives provenance, privacy and
@@ -11240,11 +11345,28 @@ export function issueService(db: Db) {
 
         if (issueData.projectId) {
           const selectedProject = await tx
-            .select({ visibility: projects.visibility })
+            .select({ visibility: projects.visibility, executionWorkspacePolicy: projects.executionWorkspacePolicy })
             .from(projects)
             .where(and(eq(projects.id, issueData.projectId), eq(projects.companyId, companyId)))
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
+          // The project's default stages (e.g. review) apply unless the issue
+          // brings stages of its own, or the issue is assigned to a person at
+          // creation: a hand-off to a human has no build to review, so it
+          // keeps only the stages the caller gave it (none means null).
+          // Read from the stored policy, not the gated one: these defaults
+          // apply whether or not isolated workspaces are enabled.
+          const projectIssueDefaults =
+            parseProjectExecutionWorkspacePolicy(selectedProject.executionWorkspacePolicy)?.defaultIssueExecutionPolicy;
+          const canSkipProjectDefaultStages =
+            (Boolean(skipProjectDefaultExecutionStages) && !issueData.createdByAgentId) ||
+            Boolean(issueData.assigneeUserId);
+          if (projectIssueDefaults && !canSkipProjectDefaultStages) {
+            issueData.executionPolicy = applyProjectDefaultExecutionPolicy(
+              issueData.executionPolicy,
+              projectIssueDefaults,
+            ) as Record<string, unknown> | null;
+          }
           if (selectedProject.visibility === "private") {
             visibility = "private";
             if (!privacyRootIssueId) {
@@ -11356,17 +11478,68 @@ export function issueService(db: Db) {
         if (values.status === "cancelled") {
           values.cancelledAt = new Date();
         }
-        Object.assign(
-          values,
-          buildInitialIssueMonitorFields({
-            policy: normalizeIssueExecutionPolicy(
-              issueData.executionPolicy ?? null,
-            ),
-            status: values.status ?? "backlog",
-            assigneeAgentId: values.assigneeAgentId ?? null,
-            assigneeUserId: values.assigneeUserId ?? null,
-          }),
+        const normalizedExecutionPolicy = normalizeIssueExecutionPolicy(
+          issueData.executionPolicy ?? null,
         );
+        if (
+          values.status === "in_review" &&
+          normalizedExecutionPolicy &&
+          normalizedExecutionPolicy.stages.length > 0 &&
+          values.executionState == null
+        ) {
+          const initialAssignee = values.assigneeAgentId
+            ? { type: "agent" as const, agentId: values.assigneeAgentId, userId: null }
+            : values.assigneeUserId
+              ? { type: "user" as const, agentId: null, userId: values.assigneeUserId }
+              : null;
+          const firstStage = normalizedExecutionPolicy.stages[0];
+          const assigneeIsOnlyStageParticipant =
+            Boolean(initialAssignee) &&
+            firstStage.participants.length > 0 &&
+            firstStage.participants.every((participant) =>
+              participant.type === initialAssignee!.type &&
+              (participant.type === "agent"
+                ? participant.agentId === initialAssignee!.agentId
+                : participant.userId === initialAssignee!.userId),
+            );
+          const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as unknown as Db, companyId, normalizedExecutionPolicy)),
+            issue: {
+              status: "todo",
+              assigneeAgentId: assigneeIsOnlyStageParticipant ? null : (values.assigneeAgentId ?? null),
+              assigneeUserId: assigneeIsOnlyStageParticipant ? null : (values.assigneeUserId ?? null),
+              responsibleUserId: values.responsibleUserId ?? null,
+              createdByUserId: values.createdByUserId ?? null,
+              executionPolicy: normalizedExecutionPolicy,
+              executionState: null,
+            },
+            policy: normalizedExecutionPolicy,
+            previousPolicy: null,
+            requestedStatus: "in_review",
+            requestedAssigneePatch: assigneeIsOnlyStageParticipant
+              ? {
+                  assigneeAgentId: values.assigneeAgentId ?? null,
+                  assigneeUserId: values.assigneeUserId ?? null,
+                }
+              : {},
+            actor: {
+              agentId: values.createdByAgentId ?? null,
+              userId: values.createdByUserId ?? null,
+            },
+            monitorExplicitlyUpdated: Boolean(normalizedExecutionPolicy.monitor),
+          });
+          Object.assign(values, transition.patch);
+        } else {
+          Object.assign(
+            values,
+            buildInitialIssueMonitorFields({
+              policy: normalizedExecutionPolicy,
+              status: values.status ?? "backlog",
+              assigneeAgentId: values.assigneeAgentId ?? null,
+              assigneeUserId: values.assigneeUserId ?? null,
+            }),
+          );
+        }
 
         if (values.parentId || values.executionWorkspaceId || values.status === "done" || values.status === "cancelled") {
           await notifyTerminalWorkspaceWork(tx, values.executionWorkspaceId ? `workspace:${values.executionWorkspaceId}`
@@ -11814,11 +11987,22 @@ export function issueService(db: Db) {
           lockedPatch: Partial<typeof issues.$inferInsert>,
         ) => Promise<void>;
         blockedByIssueIds?: string[];
+        /**
+         * Only with a move to `cancelled`: re-point every open dependent of this
+         * issue to the replacement in the same transaction (APP-1133).
+         */
+        replacementIssueId?: string;
         actorAgentId?: string | null;
         actorRunId?: string | null;
         /** Server-owned transfer being applied; never accepted from HTTP input. */
         caseHandoffId?: string;
         actorRunStopId?: string | null;
+        /**
+         * Server-owned: the actor run is handing this issue to an execution
+         * stage participant and keeps running. Its later writes to the issue
+         * are refused. Never accepted from HTTP input.
+         */
+        actorRunHandsOffIssue?: boolean;
         actorUserId?: string | null;
         companyGuard?: string;
         workspaceSelectionActor?: AuthorizationActor;
@@ -11842,7 +12026,14 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: {
+        bindRuntimeSharedWorkspace?: boolean;
+        /**
+         * The recovery action this caller resolves itself in the same
+         * transaction; the terminal-close settlement leaves it to the caller.
+         */
+        callerResolvesRecoveryActionId?: string | null;
+      } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
@@ -11921,10 +12112,12 @@ export function issueService(db: Db) {
         kvLabelsPatch,
         beforeLockedUpdate,
         blockedByIssueIds,
+        replacementIssueId,
         actorAgentId,
         actorRunId,
         caseHandoffId,
         actorRunStopId,
+        actorRunHandsOffIssue,
         actorUserId,
         companyGuard,
         workspaceSelectionActor,
@@ -11942,6 +12135,11 @@ export function issueService(db: Db) {
         nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
+      }
+      if (replacementIssueId !== undefined && (issueData.status !== "cancelled" || existing.status === "cancelled")) {
+        throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
+          code: "replacement_requires_cancel",
+        });
       }
       // An explicit edit claims the title, even if it keeps the same text.
       if (issueData.title !== undefined) issueData.titleNeedsGeneration = false;
@@ -11971,7 +12169,7 @@ export function issueService(db: Db) {
         }
       }
       const isolatedWorkspacesEnabled = (
-        await instanceSettings.getExperimental()
+        await instanceSettings.getExperimental({ db: dbOrTx })
       ).enableIsolatedWorkspaces;
       if (options.bindRuntimeSharedWorkspace) {
         const workspaceId = issueData.executionWorkspaceId ?? existing.executionWorkspaceId;
@@ -12110,6 +12308,7 @@ export function issueService(db: Db) {
         await assertAssignableUser(
           existing.companyId,
           issueData.assigneeUserId,
+          dbOrTx,
         );
       }
       let nextProjectId =
@@ -12205,6 +12404,16 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        if (
+          (receiptExisting.status === "done" || receiptExisting.status === "cancelled") &&
+          patch.status &&
+          patch.status !== "done" &&
+          patch.status !== "cancelled" &&
+          issueData.executionState === undefined &&
+          receiptExisting.executionState != null
+        ) {
+          patch.executionState = null;
+        }
         if (Object.keys(issueData).length || nextLabelIds !== undefined || blockedByIssueIds !== undefined) await assertAgentInteraction(tx as unknown as Db, {
           companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: id,
           texts: [
@@ -12273,6 +12482,7 @@ export function issueService(db: Db) {
         if (expectedStatusVersion !== undefined) {
           const policy = normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null);
           const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as Db, receiptExisting.companyId, policy)),
             issue: receiptExisting,
             policy,
             previousPolicy: policy,
@@ -12451,8 +12661,12 @@ export function issueService(db: Db) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: `Task was marked ${issueData.status}`, agentTransfersOnly: issueData.status === "done", publications: activityPublications });
         }
-        if ((issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId)
-          || (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId)) {
+        const statusChangedInUpdate =
+          patch.status !== undefined && patch.status !== receiptExisting.status;
+        const assigneeChangedInUpdate =
+          (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== receiptExisting.assigneeAgentId) ||
+          (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== receiptExisting.assigneeUserId);
+        if (assigneeChangedInUpdate) {
           await cancelCaseHandoffsForIssue(tx, { companyId: receiptExisting.companyId, issueId: id,
             reason: "Task assignment changed", exceptId: caseHandoffId, publications: activityPublications });
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
@@ -12475,6 +12689,93 @@ export function issueService(db: Db) {
               sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId',
                 ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId') = ${id}`));
+        }
+        // Never leave a never-started queued run (especially `issue_reopened_via_comment`)
+        // stranded after a status transition or reassignment: a stale queued run
+        // would re-lock `executionRunId` and defer every future wakeup.
+        if (statusChangedInUpdate || assigneeChangedInUpdate) {
+          const resolvedNextAssigneeAgentId =
+            issueData.assigneeAgentId !== undefined
+              ? issueData.assigneeAgentId
+              : receiptExisting.assigneeAgentId;
+          const queuedRuns: Array<typeof heartbeatRuns.$inferSelect> = await tx
+            .select()
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.companyId, receiptExisting.companyId),
+              eq(heartbeatRuns.status, "queued"),
+              receiptExisting.executionRunId
+                ? or(
+                    eq(heartbeatRuns.id, receiptExisting.executionRunId),
+                    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${id}`,
+                  )
+                : sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${id}`,
+            ));
+          for (const queuedRun of queuedRuns) {
+            const manualHold = await nativeManualAdmissionHoldsExecution(
+              tx as unknown as Db,
+              { companyId: receiptExisting.companyId, runId: queuedRun.id, issueId: id },
+            );
+            if (manualHold) continue;
+            const differentAssignee =
+              assigneeChangedInUpdate &&
+              (resolvedNextAssigneeAgentId === null || queuedRun.agentId !== resolvedNextAssigneeAgentId);
+            const wakeReason =
+              queuedRun.contextSnapshot &&
+              typeof queuedRun.contextSnapshot === "object" &&
+              typeof (queuedRun.contextSnapshot as Record<string, unknown>).wakeReason === "string"
+                ? ((queuedRun.contextSnapshot as Record<string, unknown>).wakeReason as string)
+                : null;
+            const supersededReopenedComment = wakeReason === "issue_reopened_via_comment";
+            if (!differentAssignee && !supersededReopenedComment) continue;
+            await notifyInstructionCollection(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
+            await notifyExternalAgentSettlement(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
+            await notifyCancelledWorkspacePreservation(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
+            await notifyUnsafeWorkspaceExportRunChange(tx, queuedRun);
+            await notifyChatRunMilestones(tx, { companyId: queuedRun.companyId, issueId: id });
+            const cancelNow = new Date();
+            const cancelError = differentAssignee
+              ? "Execution lock released after issue reassigned to a different agent"
+              : "Queued reopened-via-comment wake superseded by issue transition";
+            const cancelErrorCode = differentAssignee
+              ? "lock_released_on_reassignment"
+              : "issue_status_changed";
+            const cancelledRows = await tx
+              .update(heartbeatRuns)
+              .set({
+                status: "cancelled",
+                finishedAt: cancelNow,
+                error: cancelError,
+                errorCode: cancelErrorCode,
+                updatedAt: cancelNow,
+              })
+              .where(and(
+                eq(heartbeatRuns.id, queuedRun.id),
+                eq(heartbeatRuns.status, "queued"),
+              ))
+              .returning({ id: heartbeatRuns.id });
+            if (cancelledRows.length > 0) {
+              if (queuedRun.wakeupRequestId) {
+                await tx
+                  .update(agentWakeupRequests)
+                  .set({
+                    status: "cancelled",
+                    finishedAt: cancelNow,
+                    error: cancelError,
+                    updatedAt: cancelNow,
+                  })
+                  .where(and(
+                    eq(agentWakeupRequests.id, queuedRun.wakeupRequestId),
+                    notInArray(agentWakeupRequests.status, ["completed", "failed", "cancelled", "skipped"]),
+                  ));
+              }
+              if (receiptExisting.executionRunId === queuedRun.id) {
+                patch.executionRunId = null;
+                patch.executionAgentNameKey = null;
+                patch.executionLockedAt = null;
+              }
+            }
+          }
         }
         // Reasserting Blocked or changing its blockers is a fresh decision even
         // when the status string stays the same. Invalidate recovery's prior
@@ -12570,6 +12871,15 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (actorRunHandsOffIssue && actorAgentId && actorRunId && updated.assigneeAgentId !== actorAgentId) {
+          // Fence the outgoing run in the same commit that moves ownership,
+          // so no later write from it can land on the participant's issue.
+          await tx.update(heartbeatRuns).set({
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ issueHandoffIssueId: updated.id })}::jsonb`,
+            updatedAt: new Date(),
+          }).where(and(eq(heartbeatRuns.companyId, updated.companyId), eq(heartbeatRuns.id, actorRunId),
+            eq(heartbeatRuns.agentId, actorAgentId)));
+        }
         if (updated.status === "done") {
           await completeTerminalCaseHandoffsForIssue(tx, { companyId: updated.companyId, issueId: updated.id,
             publications: activityPublications });
@@ -12714,6 +13024,24 @@ export function issueService(db: Db) {
                 }
               }
             }
+            // Settle the open recovery action in this transaction, so the
+            // action resolved is the one open at the close and its resolution
+            // rolls back with the status change.
+            const { settleRecoveryActionsForTerminalIssue } =
+              await import("./terminal-issue-recovery-settlement.js");
+            await settleRecoveryActionsForTerminalIssue(
+              tx as unknown as Db,
+              updated,
+              {
+                agentId: actorAgentId ?? null,
+                userId: actorUserId ?? null,
+                runId: actorRunId ?? null,
+              },
+              {
+                callerResolvesActionId: options.callerResolvesRecoveryActionId ?? null,
+                publications: activityPublications,
+              },
+            );
             for (const interaction of expiredInteractions) {
               await logActivity(tx as unknown as Db, {
                 companyId: updated.companyId,
@@ -12768,6 +13096,13 @@ export function issueService(db: Db) {
             },
             tx,
           );
+        }
+        if (replacementIssueId !== undefined && updated.status === "cancelled") {
+          await repointCancelledIssueDependents(tx, updated, replacementIssueId, {
+            agentId: actorAgentId ?? null,
+            userId: actorUserId ?? null,
+            runId: actorRunId ?? null,
+          }, activityPublications);
         }
         const enteredBlocked = updated.status === "blocked" && receiptExisting.status !== "blocked";
         emitTaskStatusTransitionAfterCommit({

@@ -11,7 +11,13 @@ import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { deriveOriginatingActor, INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine } from "@paperclipai/shared";
+import {
+  deriveOriginatingActor,
+  INBOX_MINE_ISSUE_STATUS_FILTER,
+  isHeartbeatRunVisibleInMine,
+  isIssueExecutionStageApprovalPayload,
+  parseIssueExecutionStageApprovalId,
+} from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { accessApi } from "../api/access";
@@ -99,6 +105,7 @@ import {
 } from "../components/IssueColumns";
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
+import { ExecutionStageApprovalCard, getApprovalDetailPath } from "../components/ExecutionStageApprovalCard";
 import { BlockedInboxView } from "../components/BlockedInboxView";
 import { SwipeToArchive } from "../components/SwipeToArchive";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
@@ -145,6 +152,7 @@ import {
   buildGroupedInboxSections,
   buildInboxIssueGroupCreateDefaults,
   buildInboxKeyboardNavEntries,
+  filterIssuesForInboxCategory,
   getAvailableInboxIssueColumns,
   getInboxWorkItemKey,
   getApprovalsForTab,
@@ -606,7 +614,7 @@ function ApprovalInboxRow({
           </span>
         ) : null}
         <Link
-          to={`/approvals/${approval.id}`}
+          to={getApprovalDetailPath(approval)}
           className={cn(
             "flex min-w-0 flex-1 items-start gap-2 no-underline text-inherit transition-colors",
             selected ? "hover:bg-transparent" : "hover:bg-accent/50",
@@ -1561,8 +1569,6 @@ function StreamlinedInbox({
   }, [approvals, tab, allApprovalFilter, currentUserId, dismissedAtByKey]);
   const showJoinRequestsCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "join_requests";
-  const showTouchedCategory =
-    allCategoryFilter === "everything" || allCategoryFilter === "issues_i_touched";
   const showApprovalsCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "approvals";
   const showFailedRunsCategory =
@@ -1587,12 +1593,30 @@ function StreamlinedInbox({
   const workItemsToRender = useMemo(
     () =>
       getInboxWorkItems({
-        issues: tab === "all" && !showTouchedCategory ? [] : issuesToRender,
+        issues:
+          tab === "all"
+            ? filterIssuesForInboxCategory(
+                issuesToRender,
+                allCategoryFilter,
+                currentUserId,
+                allApprovalFilter,
+              )
+            : issuesToRender,
         approvals: tab === "all" && !showApprovalsCategory ? [] : approvalsToRender,
         failedRuns: failedRunsForTab,
         joinRequests: joinRequestsForTab,
       }),
-    [approvalsToRender, issuesToRender, showApprovalsCategory, showTouchedCategory, tab, failedRunsForTab, joinRequestsForTab],
+    [
+      allApprovalFilter,
+      allCategoryFilter,
+      approvalsToRender,
+      currentUserId,
+      failedRunsForTab,
+      issuesToRender,
+      joinRequestsForTab,
+      showApprovalsCategory,
+      tab,
+    ],
   );
 
   const filteredWorkItems = useMemo(() => {
@@ -1992,7 +2016,9 @@ function StreamlinedInbox({
     onSuccess: (_approval, id) => {
       setActionError(null);
       queryClient.invalidateQueries({ queryKey: queryKeys.approvals.list(selectedCompanyId!) });
-      navigate(`/approvals/${id}?resolved=approved`);
+      if (!parseIssueExecutionStageApprovalId(id)) {
+        navigate(`/approvals/${id}?resolved=approved`);
+      }
     },
     onError: (err) => {
       setActionError(describeError(err, { action: "approve this request" }).body);
@@ -2621,7 +2647,7 @@ function StreamlinedInbox({
               void prefetchIssueDetailForNavigation(queryClient, pathId, { issue: item.issue, history: true });
               act.navigate(createIssueDetailPath(pathId), { state: detailState });
             } else if (item.kind === "approval") {
-              act.navigate(`/approvals/${item.approval.id}`);
+              act.navigate(getApprovalDetailPath(item.approval));
             } else if (item.kind === "failed_run") {
               act.navigate(`/agents/${item.run.agentId}/runs/${item.run.id}`);
             }
@@ -3460,7 +3486,34 @@ function StreamlinedInbox({
                     if (item.kind === "approval") {
                       const approvalKey = `approval:${item.approval.id}`;
                       const isArchiving = archivingNonIssueIds.has(approvalKey);
-                      const row = (
+                      const isExecutionStageApproval =
+                        item.approval.type === "issue_execution_stage" &&
+                        isIssueExecutionStageApprovalPayload(item.approval.payload);
+                      const row = isExecutionStageApproval ? (
+                        <div
+                          key={approvalKey}
+                          className={cn(
+                            "py-3 pl-4 pr-3",
+                            isArchiving
+                              ? "pointer-events-none -translate-x-4 scale-(--s-0_98) opacity-0 transition-all duration-200 ease-out"
+                              : "transition-all duration-200 ease-out",
+                          )}
+                        >
+                          <ExecutionStageApprovalCard
+                            approval={item.approval}
+                            agents={agents}
+                            embedded
+                            footerSlot={
+                              canArchiveFromTab ? (
+                                <InboxArchiveButton
+                                  onArchive={() => handleArchiveNonIssue(approvalKey)}
+                                  disabled={isArchiving}
+                                />
+                              ) : undefined
+                            }
+                          />
+                        </div>
+                      ) : (
                         <ApprovalInboxRow
                           key={approvalKey}
                           approval={item.approval}

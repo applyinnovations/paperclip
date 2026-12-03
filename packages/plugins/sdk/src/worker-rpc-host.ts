@@ -682,6 +682,42 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      githubApp: {
+        async getInstallationToken(options = {}) {
+          return callHost("githubApp.getInstallationToken", {
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+        async verifyWebhook(input) {
+          return callHost("githubApp.verifyWebhook", {
+            headers: input.headers,
+            rawBody: input.rawBody,
+          });
+        },
+        async getApprovalsToken(options) {
+          return callHost("githubApp.getApprovalsToken", {
+            repository: options.repository,
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+        async recordPushEvidence(input) {
+          return callHost("githubApp.recordPushEvidence", {
+            headers: input.headers,
+            rawBody: input.rawBody,
+          });
+        },
+        async listBranchUpdates(options) {
+          return callHost("githubApp.listBranchUpdates", {
+            repository: options.repository,
+            ref: options.ref,
+            ...(options.afterSha !== undefined ? { afterSha: options.afterSha } : {}),
+            ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+            ...(options.limit !== undefined ? { limit: options.limit } : {}),
+            ...(options.companyId ? { companyId: options.companyId } : {}),
+          });
+        },
+      },
+
       environmentTasks: {
         async reportStartupStage(input): Promise<void> {
           await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });
@@ -980,6 +1016,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
 
         async listComments(issueId: string, companyId: string) {
           return callHost("issues.listComments", { issueId, companyId });
+        },
+
+        async listExecutionDecisions(issueId: string, companyId: string) {
+          return callHost("issues.listExecutionDecisions", { issueId, companyId });
         },
 
         async createComment(

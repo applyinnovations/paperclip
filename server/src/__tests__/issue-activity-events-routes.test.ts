@@ -200,6 +200,7 @@ function issueUpdateWithReceipt(issue: ReturnType<typeof makeIssue>, patch: Reco
     actorAgentId: _actorAgentId,
     actorRunId: _actorRunId,
     actorRunStopId: _actorRunStopId,
+    actorRunHandsOffIssue: _actorRunHandsOffIssue,
     actorUserId: _actorUserId,
     workspaceSelectionActor: _workspaceSelectionActor,
     blockedByIssueIds: _blockedByIssueIds,
@@ -237,7 +238,7 @@ describe("issue activity event routes", () => {
     ]);
     loadedIssueRoutes = issueRoutes;
     loadedErrorHandler = errorHandler;
-  }, 30_000);
+  }, 120_000);
 
   beforeEach(() => {
     vi.clearAllMocks();

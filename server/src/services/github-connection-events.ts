@@ -285,7 +285,13 @@ export function githubConnectionEventService(
       statusTone: snapshot.statusTone,
       statusIconKey: snapshot.statusIconKey,
       isTerminal: snapshot.merged || snapshot.state === "closed",
-      data: sql`${externalObjects.data} || ${JSON.stringify(snapshot.data)}::jsonb`,
+      // A new head invalidates the previous head's CI and mergeability; drop
+      // them so nothing reads the untested head as green until it refreshes.
+      data: snapshot.data.headSha
+        ? sql`(case when ${externalObjects.data}->>'headSha' is distinct from ${snapshot.data.headSha}::text
+            then ${externalObjects.data} - 'checks' - 'mergeable' - 'mergeableState'
+            else ${externalObjects.data} end) || ${JSON.stringify(snapshot.data)}::jsonb`
+        : sql`${externalObjects.data} || ${JSON.stringify(snapshot.data)}::jsonb`,
       remoteVersion: snapshot.remoteVersion,
       lastResolvedAt: appliedAt,
       lastChangedAt: appliedAt,

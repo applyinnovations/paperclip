@@ -36,6 +36,7 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type I
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
+import { verifyBlockerCancelledWake } from "../issue-blocker-cancelled.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -452,4 +453,21 @@ export async function verifyBlockerStallWake(db: Db, input: {
     .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
       eq(issueRelations.issueId, stalledIssueId), eq(issueRelations.relatedIssueId, input.issueId))).limit(1);
   return Boolean(edge);
+}
+
+/**
+ * Whether a wake may run past its issue's unresolved blockers because the
+ * server verified its cause: a stalled child or blocker
+ * (`issue_blocker_stalled`) or a cancelled blocker (`issue_blocker_cancelled`).
+ * Each owner must be able to re-delegate, re-point, clear or close while the
+ * dependency is stuck; a wake that reports a blocker must not be held by it.
+ */
+export async function verifyDependencyBlockedExceptionWake(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  contextSnapshot: Record<string, unknown> | null | undefined;
+  requestedByActorType: string | null | undefined;
+}): Promise<boolean> {
+  if (input.contextSnapshot?.blockerCancelled) return verifyBlockerCancelledWake(db, input);
+  return verifyBlockerStallWake(db, input);
 }

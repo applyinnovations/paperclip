@@ -31,6 +31,13 @@ export interface GitHubExternalObjectProviderOptions {
    */
   credentialProvider?: (companyId: string) => Promise<GitHubApiCredential | null> | GitHubApiCredential | null;
   secretNames?: readonly string[];
+  /**
+   * Commit-status / check-run contexts that are the Paperclip approval gate.
+   * They are excluded from the CI verdict so a PR awaiting Board approval is
+   * not reported as failing CI. Defaults to `PAPERCLIP_APPROVAL_GATE_CONTEXTS`
+   * (comma-separated) or `approval`.
+   */
+  approvalGateContexts?: readonly string[];
 }
 
 interface GitHubObjectIdentity {
@@ -279,7 +286,156 @@ async function probeRepoVisibility(
   }
 }
 
-function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string, unknown>, etag: string | null): ExternalObjectResolverSnapshot {
+export const DEFAULT_APPROVAL_GATE_CONTEXTS: readonly string[] = ["approval"];
+
+function defaultApprovalGateContexts(): readonly string[] {
+  const raw = process.env.PAPERCLIP_APPROVAL_GATE_CONTEXTS;
+  if (!raw) return DEFAULT_APPROVAL_GATE_CONTEXTS;
+  const parsed = raw.split(",").map((entry) => entry.trim()).filter(Boolean);
+  return parsed.length > 0 ? parsed : DEFAULT_APPROVAL_GATE_CONTEXTS;
+}
+
+export interface GitHubBranchRulesSummary {
+  /** Every required status-check context, including any approval gate. */
+  requiredContexts: string[];
+  requiredApprovingReviewCount: number;
+}
+
+export type PullRequestChecksSummary = {
+  headSha: string | null;
+  state: "passing" | "failing" | "pending" | "none";
+  passed: number;
+  failed: number;
+  pending: number;
+  failedNames: string[];
+  pendingNames: string[];
+  requiredContexts: string[] | null;
+  requiredApprovingReviewCount: number | null;
+  approvalGate: "success" | "failure" | "pending" | "missing" | null;
+  approvalGateRequired: boolean;
+};
+
+type CheckOutcome = "passed" | "failed" | "pending";
+
+const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+function checkRunOutcome(run: Record<string, unknown>): CheckOutcome {
+  if (asString(run.status) !== "completed") return "pending";
+  const conclusion = asString(run.conclusion);
+  return conclusion && PASSING_CHECK_CONCLUSIONS.has(conclusion) ? "passed" : "failed";
+}
+
+function commitStatusOutcome(status: Record<string, unknown>): CheckOutcome {
+  const state = asString(status.state);
+  if (state === "success") return "passed";
+  if (state === "pending") return "pending";
+  return "failed";
+}
+
+/** Parse `GET /repos/{o}/{r}/rules/branches/{branch}` into required checks/reviews. */
+export function summarizeGitHubBranchRules(body: unknown): GitHubBranchRulesSummary | null {
+  if (!Array.isArray(body)) return null;
+  const requiredContexts = new Set<string>();
+  let requiredApprovingReviewCount = 0;
+  for (const entry of body) {
+    const rule = asRecord(entry);
+    const parameters = rule ? asRecord(rule.parameters) : null;
+    if (!rule || !parameters) continue;
+    if (rule.type === "required_status_checks" && Array.isArray(parameters.required_status_checks)) {
+      for (const check of parameters.required_status_checks) {
+        const context = asString(asRecord(check)?.context);
+        if (context) requiredContexts.add(context);
+      }
+    }
+    if (rule.type === "pull_request") {
+      const count = asNonNegativeInteger(parameters.required_approving_review_count);
+      if (count !== null) requiredApprovingReviewCount = Math.max(requiredApprovingReviewCount, count);
+    }
+  }
+  return { requiredContexts: [...requiredContexts], requiredApprovingReviewCount };
+}
+
+/**
+ * Project current-head check runs and commit statuses into a CI verdict that is
+ * independent of GitHub's aggregate `mergeable_state`. The approval gate is
+ * reported separately so an outstanding Board approval never reads as red CI.
+ */
+export function summarizePullRequestChecks(input: {
+  headSha: string | null;
+  checkRuns: ReadonlyArray<Record<string, unknown>>;
+  statuses: ReadonlyArray<Record<string, unknown>>;
+  rules: GitHubBranchRulesSummary | null;
+  approvalGateContexts?: readonly string[];
+}): PullRequestChecksSummary {
+  const gateContexts = new Set(input.approvalGateContexts ?? DEFAULT_APPROVAL_GATE_CONTEXTS);
+  const outcomes = new Map<string, CheckOutcome>();
+  const record = (name: string | null, outcome: CheckOutcome) => {
+    if (!name) return;
+    const previous = outcomes.get(name);
+    // Same name reported twice (status + check run): the worst outcome wins.
+    if (!previous || previous === "passed" || (previous === "pending" && outcome === "failed")) {
+      outcomes.set(name, outcome);
+    }
+  };
+  for (const run of input.checkRuns) record(asString(run.name), checkRunOutcome(run));
+  for (const status of input.statuses) record(asString(status.context), commitStatusOutcome(status));
+
+  const requiredAll = input.rules?.requiredContexts ?? null;
+  const approvalGateRequired = Boolean(requiredAll?.some((context) => gateContexts.has(context)));
+  let approvalGate: PullRequestChecksSummary["approvalGate"] = null;
+  for (const context of gateContexts) {
+    const outcome = outcomes.get(context);
+    if (!outcome) continue;
+    const state = outcome === "passed" ? "success" : outcome === "failed" ? "failure" : "pending";
+    if (approvalGate === null || approvalGate === "success" || (approvalGate === "pending" && state === "failure")) {
+      approvalGate = state;
+    }
+  }
+  if (approvalGate === null && approvalGateRequired) approvalGate = "missing";
+
+  const failedNames: string[] = [];
+  const pendingNames: string[] = [];
+  let passed = 0;
+  for (const [name, outcome] of outcomes) {
+    if (gateContexts.has(name)) continue;
+    if (outcome === "passed") passed += 1;
+    else if (outcome === "failed") failedNames.push(name);
+    else pendingNames.push(name);
+  }
+  const requiredContexts = requiredAll ? requiredAll.filter((context) => !gateContexts.has(context)) : null;
+  for (const context of requiredContexts ?? []) {
+    if (!outcomes.has(context)) pendingNames.push(context);
+  }
+
+  const state: PullRequestChecksSummary["state"] = failedNames.length > 0
+    ? "failing"
+    : pendingNames.length > 0
+    ? "pending"
+    : passed === 0
+    ? "none"
+    : "passing";
+
+  return {
+    headSha: input.headSha,
+    state,
+    passed,
+    failed: failedNames.length,
+    pending: pendingNames.length,
+    failedNames: failedNames.sort(),
+    pendingNames: pendingNames.sort(),
+    requiredContexts,
+    requiredApprovingReviewCount: input.rules ? input.rules.requiredApprovingReviewCount : null,
+    approvalGate,
+    approvalGateRequired,
+  };
+}
+
+function pullRequestSnapshot(
+  identity: GitHubObjectIdentity,
+  body: Record<string, unknown>,
+  etag: string | null,
+  checks: PullRequestChecksSummary | null = null,
+): ExternalObjectResolverSnapshot {
   const title = asString(body.title);
   const state = asString(body.state) ?? "unknown";
   const draft = asBoolean(body.draft) ?? false;
@@ -292,6 +448,8 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
   const additions = asNonNegativeInteger(body.additions);
   const deletions = asNonNegativeInteger(body.deletions);
   const changedFiles = asNonNegativeInteger(body.changed_files);
+  const mergeable = asBoolean(body.mergeable);
+  const mergeableState = asString(body.mergeable_state);
 
   let statusKey = state;
   let statusLabel = state === "open" ? "Open" : state === "closed" ? "Closed" : "Unknown";
@@ -355,6 +513,9 @@ function pullRequestSnapshot(identity: GitHubObjectIdentity, body: Record<string
       ...(additions !== null ? { additions } : {}),
       ...(deletions !== null ? { deletions } : {}),
       ...(changedFiles !== null ? { changedFiles } : {}),
+      ...(mergeable !== null ? { mergeable } : {}),
+      ...(mergeableState ? { mergeableState } : {}),
+      ...(checks ? { checks } : {}),
     },
   };
 }
@@ -433,6 +594,8 @@ export function createGitHubExternalObjectProvider(
   // reused after the company rotates its credentials — that would freeze a
   // reference as "probe-verified not-found" using an out-of-date result.
 
+  const approvalGateContexts = opts.approvalGateContexts ?? defaultApprovalGateContexts();
+
   const probeCache = new Map<string, { outcome: RepoProbeOutcome; expiresAt: number }>();
   async function cachedProbeRepoVisibility(
     companyId: string,
@@ -449,6 +612,72 @@ export function createGitHubExternalObjectProvider(
       probeCache.set(key, { outcome, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
     }
     return outcome;
+  }
+
+  // Branch rules change rarely; share one read per repo+branch+credential per TTL.
+  const rulesCache = new Map<string, { rules: GitHubBranchRulesSummary; expiresAt: number }>();
+
+  async function fetchJson(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<unknown> {
+    try {
+      const response = await fetchImpl(url, { headers, signal });
+      if (!response.ok) return null;
+      return await response.json();
+    } catch {
+      return null;
+    }
+  }
+
+  async function cachedBranchRules(
+    companyId: string,
+    identity: GitHubObjectIdentity,
+    branch: string,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<GitHubBranchRulesSummary | null> {
+    const credentialFingerprint = createHash("sha256").update(headers.authorization ?? "anonymous").digest("hex");
+    const key = `${companyId}\u0000${credentialFingerprint}\u0000${identity.owner.toLowerCase()}\u0000${identity.repo.toLowerCase()}\u0000${branch}`;
+    const cached = rulesCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.rules;
+    const repoBase = `${gitHubApiBase(identity.host)}/repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}`;
+    const rules = summarizeGitHubBranchRules(
+      await fetchJson(`${repoBase}/rules/branches/${encodeURIComponent(branch)}?per_page=100`, headers, signal),
+    );
+    if (rules) rulesCache.set(key, { rules, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
+    return rules;
+  }
+
+  /**
+   * Read current-head CI for an open PR. Any read failure returns null so the
+   * approval board treats CI as unknown (blocked) instead of guessing.
+   */
+  async function fetchPullRequestChecks(
+    companyId: string,
+    identity: GitHubObjectIdentity,
+    body: Record<string, unknown>,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<PullRequestChecksSummary | null> {
+    const headSha = asNestedString(body, "head", "sha");
+    const baseRef = asNestedString(body, "base", "ref");
+    const merged = (asBoolean(body.merged) ?? false) || Boolean(asString(body.merged_at));
+    if (!headSha || asString(body.state) !== "open" || merged) return null;
+    const repoBase = `${gitHubApiBase(identity.host)}/repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}`;
+    const sha = encodeURIComponent(headSha);
+    const [checkRunsBody, statusBody, rules] = await Promise.all([
+      fetchJson(`${repoBase}/commits/${sha}/check-runs?per_page=100`, headers, signal),
+      fetchJson(`${repoBase}/commits/${sha}/status?per_page=100`, headers, signal),
+      baseRef ? cachedBranchRules(companyId, identity, baseRef, headers, signal) : Promise.resolve(null),
+    ]);
+    const checkRuns = asRecord(checkRunsBody)?.check_runs;
+    const statuses = asRecord(statusBody)?.statuses;
+    if (!Array.isArray(checkRuns) || !Array.isArray(statuses)) return null;
+    return summarizePullRequestChecks({
+      headSha,
+      checkRuns: checkRuns.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== null),
+      statuses: statuses.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== null),
+      rules,
+      approvalGateContexts,
+    });
   }
 
   const detector: ExternalObjectDetector = {
@@ -638,7 +867,7 @@ export function createGitHubExternalObjectProvider(
         return {
           ok: true,
           snapshot: objectType === "pull_request"
-            ? pullRequestSnapshot(identity, body, etag)
+            ? pullRequestSnapshot(identity, body, etag, await fetchPullRequestChecks(companyId, identity, body, headers, signal))
             : issueSnapshot(identity, body, etag),
         };
       },

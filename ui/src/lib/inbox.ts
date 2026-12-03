@@ -807,6 +807,40 @@ export function approvalActivityTimestamp(approval: Approval): number {
   return normalizeTimestamp(approval.createdAt);
 }
 
+export function isIssuePendingUserExecutionStage(
+  issue: Pick<Issue, "executionState">,
+  currentUserId?: string | null,
+): boolean {
+  const state = issue.executionState;
+  if (!state || state.status !== "pending") return false;
+  if (state.currentStageType !== "approval" && state.currentStageType !== "review") {
+    return false;
+  }
+  if (state.currentParticipant?.type !== "user") return false;
+  if (currentUserId) {
+    return state.currentParticipant.userId === currentUserId;
+  }
+  return Boolean(state.currentParticipant.userId);
+}
+
+export function filterIssuesForInboxCategory(
+  issues: Issue[],
+  category: InboxCategoryFilter,
+  currentUserId?: string | null,
+  approvalFilter: InboxApprovalFilter = "all",
+): Issue[] {
+  if (category === "everything" || category === "issues_i_touched") {
+    return issues;
+  }
+  if (category === "approvals") {
+    if (approvalFilter === "resolved") return [];
+    return issues.filter((issue) =>
+      isIssuePendingUserExecutionStage(issue, currentUserId),
+    );
+  }
+  return [];
+}
+
 export function getInboxWorkItems({
   issues,
   approvals,
@@ -818,13 +852,22 @@ export function getInboxWorkItems({
   failedRuns?: HeartbeatRun[];
   joinRequests?: JoinRequest[];
 }): InboxWorkItem[] {
+  const listedIssueIds = new Set(issues.map((issue) => issue.id));
+  const dedupedApprovals = approvals.filter((approval) => {
+    if (approval.type !== "issue_execution_stage") return true;
+    const issueId =
+      approval.payload && typeof approval.payload.issueId === "string"
+        ? approval.payload.issueId
+        : null;
+    return !issueId || !listedIssueIds.has(issueId);
+  });
   return [
     ...issues.map((issue) => ({
       kind: "issue" as const,
       timestamp: issueLastActivityTimestamp(issue),
       issue,
     })),
-    ...approvals.map((approval) => ({
+    ...dedupedApprovals.map((approval) => ({
       kind: "approval" as const,
       timestamp: approvalActivityTimestamp(approval),
       approval,

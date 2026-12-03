@@ -55,7 +55,7 @@ import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../..
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
-import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
+import { verifyDependencyBlockedExceptionWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
@@ -516,8 +516,9 @@ export function createPostgresRunDispatchAdapter(
     const readiness = dependencyReadiness.get(issueId);
     // A verified stall wake runs while its stalled dependency is unresolved,
     // including after a resource wait replaced it with a scheduled retry.
-    const stallAdmitted = readiness && !readiness.isDependencyReady && input.contextSnapshot.blockerStall
-      ? await verifyBlockerStallWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
+    const stallAdmitted = readiness && !readiness.isDependencyReady
+      && (input.contextSnapshot.blockerStall || input.contextSnapshot.blockerCancelled)
+      ? await verifyDependencyBlockedExceptionWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
           requestedByActorType: input.wakeupRequestId ? await db.select({ actor: agentWakeupRequests.requestedByActorType })
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
@@ -712,8 +713,9 @@ export function createPostgresRunDispatchAdapter(
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
-      (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
-        contextSnapshot: context, requestedByActorType: null })) ||
+      ((context.blockerStall || context.blockerCancelled)
+        && await verifyDependencyBlockedExceptionWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
+          contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
     )
       ? null : replacementReadiness;

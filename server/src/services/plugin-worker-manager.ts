@@ -24,6 +24,12 @@ import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.
  */
 
 import { fork, type ChildProcess } from "node:child_process";
+import {
+  planPluginWorkerSandbox,
+  PluginWorkerSandboxError,
+  SANDBOX_PROBE_MESSAGE_TYPE,
+  type PluginWorkerSandboxPlan,
+} from "./plugin-worker-sandbox.js";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -70,6 +76,7 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
+import { redactPluginHostErrorMessage } from "./plugin-host-error-redaction.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
@@ -472,6 +479,14 @@ export interface WorkerStartOptions {
    */
   proactiveCompanyScopes?: readonly string[];
   /**
+   * `proactiveScopeGeneration(pluginId)` as the caller read it before it
+   * computed `proactiveCompanyScopes`. When the manager has received a newer
+   * set through `setProactiveCompanyScopes` since then (a config written
+   * between the caller's read and this start), that newer set is used instead,
+   * so a stale startup read never replaces it. Omitted: the given set is used.
+   */
+  proactiveCompanyScopesGeneration?: number;
+  /**
    * Callback for stream notifications from the worker (streams.open/emit/close).
    * The host wires this to the PluginStreamBus to fan out events to SSE clients.
    */
@@ -817,6 +832,43 @@ export interface WorkerDiagnostics {
   pendingRequests: number;
   lastCrashAt: number | null;
   nextRestartAt: number | null;
+  /** How the current worker process was sandboxed and what its startup probe saw. */
+  sandbox?: WorkerSandboxReport | null;
+}
+
+/** One protected secret path the startup probe tried to open: `readable` or the error code. */
+export interface SandboxProbeResult {
+  path: string;
+  outcome: string;
+}
+
+export interface WorkerSandboxReport {
+  mode: "enforced" | "disabled";
+  reason?: "operator-opt-out" | "trusted-exception";
+  capability?: string;
+  /** `null` when the probe never reported. */
+  protectedPathProbe: SandboxProbeResult[] | null;
+}
+
+/** How long to wait after initialize for a probe message that has not arrived. */
+const SANDBOX_PROBE_GRACE_MS = 2_000;
+const PROBE_OUTCOME_PATTERN = /^(readable|error|[A-Z][A-Z0-9_]{0,63})$/;
+
+/**
+ * Accept a probe message only if it names exactly the paths the host asked
+ * about, each once, with a well-formed outcome. Anything else is ignored.
+ */
+export function parseSandboxProbeMessage(message: unknown, expectedPaths: readonly string[]): SandboxProbeResult[] | null {
+  if (!message || typeof message !== "object") return null;
+  const { type, results } = message as { type?: unknown; results?: unknown };
+  if (type !== SANDBOX_PROBE_MESSAGE_TYPE || !Array.isArray(results) || results.length !== expectedPaths.length) return null;
+  const parsed: SandboxProbeResult[] = [];
+  for (const [i, entry] of results.entries()) {
+    const { path: probed, outcome } = (entry ?? {}) as { path?: unknown; outcome?: unknown };
+    if (probed !== expectedPaths[i] || typeof outcome !== "string" || !PROBE_OUTCOME_PATTERN.test(outcome)) return null;
+    parsed.push({ path: probed, outcome });
+  }
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -876,9 +928,20 @@ export interface PluginWorkerManager {
 
   /**
    * Authorize the companies a plugin's worker may act on from proactive
-   * (non-invocation) context. No-op if the worker is not registered.
+   * (non-invocation) context. Applies to a registered worker at once; the set
+   * is also kept for the plugin, so a worker that is not registered yet (or is
+   * starting from an older read, see `proactiveCompanyScopesGeneration`)
+   * starts with it.
    */
   setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void;
+
+  /**
+   * A counter that increases with every `setProactiveCompanyScopes` call for
+   * the plugin (0 when there has been none). Read it before reading the
+   * plugin's configured companies and pass it as
+   * `WorkerStartOptions.proactiveCompanyScopesGeneration`.
+   */
+  proactiveScopeGeneration(pluginId: string): number;
 
   /**
    * Stop all managed workers. Called during server shutdown.
@@ -947,6 +1010,8 @@ export function createPluginWorkerHandle(
   let status: WorkerStatus = "stopped";
   let startedAt: number | null = null;
   let stderrExcerpt = "";
+  let sandboxReport: WorkerSandboxReport | null = null;
+  let sandboxProbeArrived: Promise<void> = Promise.resolve();
 
   // Pending RPC requests awaiting a response
   const pendingRequests = new Map<string | number, PendingRequest>();
@@ -2952,7 +3017,10 @@ export function createPluginWorkerHandle(
         result: result ?? null,
       });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      // Handlers and the libraries they wrap can echo their arguments (URLs,
+      // headers, bound query values) into the message, so scrub it before it
+      // reaches the log or the worker (APP-335).
+      const errorMessage = redactPluginHostErrorMessage(err instanceof Error ? err.message : String(err));
       log.error({ method, err: errorMessage }, "host handler error");
       try {
         sendMessage(
@@ -3096,7 +3164,7 @@ export function createPluginWorkerHandle(
   // Process lifecycle
   // -----------------------------------------------------------------------
 
-  function spawnProcess(): ChildProcess {
+  function spawnProcess(sandbox: PluginWorkerSandboxPlan): ChildProcess {
     // Security: Do NOT spread process.env into the worker. Plugins should only
     // receive a minimal, controlled environment to prevent leaking host
     // secrets (like DATABASE_URL, internal API keys, etc.).
@@ -3109,9 +3177,17 @@ export function createPluginWorkerHandle(
       TZ: process.env.TZ ?? "UTC",
     };
 
+    // Filesystem sandbox (Node permission model): the worker reads only its own
+    // module closure and writes only its private tmp dir, so it cannot read
+    // operator secret files such as GitHub App private keys. See
+    // plugin-worker-sandbox.ts and PLUGIN_SPEC.md §12.6.
+    // Every plan carries the complete execArgv, including --disable-sigusr1.
+    const execArgv = sandbox.execArgv;
+    Object.assign(workerEnv, sandbox.env);
+
     const child = fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
-      execArgv: options.execArgv ?? [],
+      execArgv,
       env: workerEnv,
       // Don't let the child keep the parent alive
       detached: false,
@@ -3389,13 +3465,52 @@ export function createPluginWorkerHandle(
       throw new Error(`Worker for plugin "${pluginId}" is already ${status}`);
     }
 
+    // Plan the sandbox before changing status: a worker whose allowlist would
+    // cover an operator secret file must not start at all.
+    const sandbox = planPluginWorkerSandbox({
+      pluginId,
+      entrypointPath: options.entrypointPath,
+      manifest: options.manifest,
+      execArgv: options.execArgv,
+    });
+    if (sandbox.mode === "disabled") {
+      log.warn(
+        { reason: sandbox.reason, capability: sandbox.capability },
+        "plugin worker running without the filesystem sandbox",
+      );
+    }
+    if (sandbox.mode === "enforced" && sandbox.ignoredReadGrants) {
+      log.warn(
+        { reason: sandbox.ignoredReadGrants.reason, ignoredReadGrants: sandbox.ignoredReadGrants.paths },
+        `ignoring sandbox.fsRead grants declared by plugin "${pluginId}": it is not installed from a trusted plugin root`,
+      );
+    }
+
     intentionalStop = false;
     retirementPending = false;
     setStatus("starting");
     stderrExcerpt = "";
 
-    const child = spawnProcess();
+    const child = spawnProcess(sandbox);
     childProcess = child;
+    const report: WorkerSandboxReport = {
+      mode: sandbox.mode,
+      ...(sandbox.mode === "disabled" ? { reason: sandbox.reason, capability: sandbox.capability } : {}),
+      protectedPathProbe: null,
+    };
+    sandboxReport = report;
+    // The startup probe is the first code the worker runs, so the first probe
+    // message is the probe's own; plugin code may send later ones, which are ignored.
+    sandboxProbeArrived = new Promise<void>((resolve) => {
+      const onMessage = (message: unknown) => {
+        if ((message as { type?: unknown } | null)?.type !== SANDBOX_PROBE_MESSAGE_TYPE) return;
+        child.off("message", onMessage);
+        report.protectedPathProbe = parseSandboxProbeMessage(message, sandbox.probePaths);
+        resolve();
+      };
+      child.on("message", onMessage);
+      child.once("exit", () => resolve());
+    });
     attachStdioHandlers(child);
     startedAt = Date.now();
 
@@ -3427,11 +3542,41 @@ export function createPluginWorkerHandle(
       throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
     }
 
+    // Startup probe: a sandboxed worker that can open a protected secret path
+    // means the sandbox failed, so it must not serve. See PLUGIN_SPEC.md §12.6.
+    await Promise.race([sandboxProbeArrived, new Promise((r) => setTimeout(r, SANDBOX_PROBE_GRACE_MS).unref())]);
+    const probe = report.protectedPathProbe;
+    const readable = (probe ?? []).filter((r) => r.outcome === "readable").map((r) => r.path);
+    const sandboxLog = {
+      sandbox: report.mode,
+      sandboxReason: report.reason,
+      sandboxCapability: report.capability,
+      protectedPathProbe: probe ?? "no-report",
+    };
+    if (report.mode === "enforced" && readable.length > 0) {
+      log.error({ pid: child.pid, ...sandboxLog }, "plugin worker sandbox probe failed; refusing to run the worker");
+      await killProcess();
+      setStatus("crashed");
+      throw new PluginWorkerSandboxError(
+        `Refusing to run plugin worker "${pluginId}": its sandbox startup probe could open ` +
+          `protected secret path(s) ${readable.join(", ")}.`,
+      );
+    }
+    // No report is not proof of denial; say so rather than stay silent. The
+    // permission flags still apply, so the worker keeps running.
+    if (probe === null) log.error({ pid: child.pid, ...sandboxLog }, "plugin worker sandbox probe did not report");
+
     // Reset crash counter on successful start
     consecutiveCrashes = 0;
     setStatus("running");
     emitter.emit("ready", { pluginId });
-    log.info({ pid: child.pid }, "worker process started and initialized");
+    log.info({ pid: child.pid, ...sandboxLog }, "worker process started and initialized");
+    if (readable.length > 0) {
+      log.warn(
+        { pid: child.pid, ...sandboxLog, readablePaths: readable },
+        "unsandboxed plugin worker can open protected secret paths",
+      );
+    }
   }
 
   async function stopInternal(): Promise<void> {
@@ -3960,6 +4105,9 @@ export function createPluginWorkerHandle(
         pendingRequests: pendingRequests.size,
         lastCrashAt,
         nextRestartAt,
+        sandbox: sandboxReport
+          ? { ...sandboxReport, protectedPathProbe: sandboxReport.protectedPathProbe?.map((r) => ({ ...r })) ?? null }
+          : null,
       };
     },
   };
@@ -4087,6 +4235,11 @@ export function createPluginWorkerManager(
   let activeInspections = 0;
   /** Per-plugin startup locks to prevent concurrent spawn races. */
   const startupLocks = new Map<string, Promise<PluginWorkerHandle>>();
+  // Latest proactive company scopes per plugin, kept whether or not a worker
+  // is registered, so a set written while a worker is stopped or starting is
+  // not lost (PAPERCLIP_PLUGIN_CONFIG_FILE, APP-262).
+  const latestProactiveScopes = new Map<string, { generation: number; companyIds: readonly string[] }>();
+  let proactiveScopeCounter = 0;
   // The one shared, process-scoped aggregate route-slot controller. The manager
   // injects it into every worker handle, so the duplex route ceiling counts every
   // concurrent route across the process, not one agent's setting.
@@ -4155,11 +4308,21 @@ export function createPluginWorkerManager(
         );
       }
 
+      // A scope set received after the caller read its configured companies
+      // is newer than options.proactiveCompanyScopes: start with that one.
+      const latestScopes = latestProactiveScopes.get(pluginId);
+      const proactiveCompanyScopes =
+        latestScopes &&
+        options.proactiveCompanyScopesGeneration !== undefined &&
+        latestScopes.generation > options.proactiveCompanyScopesGeneration
+          ? latestScopes.companyIds
+          : options.proactiveCompanyScopes;
       const handle = createPluginWorkerHandle(pluginId, {
         // Inject the shared process-scoped route-slot controller, unless the
         // caller already supplied its own (a test may inject its own).
         duplexRouteSlots,
         ...options,
+        proactiveCompanyScopes,
       }, () => pruneStartupWorker(handle));
       idleWorkerManifests.set(handle, pluginIdleManifestGeneration(options.manifest));
       if (existing) retainStartupWorker(existing);
@@ -4238,7 +4401,12 @@ export function createPluginWorkerManager(
     },
 
     setProactiveCompanyScopes(pluginId: string, companyIds: readonly string[]): void {
+      latestProactiveScopes.set(pluginId, { generation: ++proactiveScopeCounter, companyIds: [...companyIds] });
       workers.get(pluginId)?.setProactiveCompanyScopes(companyIds);
+    },
+
+    proactiveScopeGeneration(pluginId: string): number {
+      return latestProactiveScopes.get(pluginId)?.generation ?? 0;
     },
 
     async stopAll(): Promise<void> {

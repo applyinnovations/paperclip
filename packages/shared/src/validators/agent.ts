@@ -12,6 +12,7 @@ import { trustAuthorizationPolicySchema, trustPresetSchema } from "./trust-polic
 import { agentDesiredSkillSelectionSchema } from "./adapter-skills.js";
 import { objectWithoutDefaults } from "./partial.js";
 import { agentInteractionPermissionsSchema } from "../agent-interaction-permissions.js";
+import { githubTokenProfileSchema } from "../github-token-profiles.js";
 
 export const agentPermissionsSchema = z.object({
   // No schema default: the server derives the default (enabled unless the
@@ -21,6 +22,7 @@ export const agentPermissionsSchema = z.object({
   trustPreset: trustPresetSchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
   interactions: agentInteractionPermissionsSchema.optional(),
+  githubTokenProfile: githubTokenProfileSchema.optional(),
 }).catchall(z.unknown());
 
 export const agentInstructionsBundleModeSchema = z.enum(["managed", "external"]);
@@ -325,6 +327,7 @@ export const updateAgentPermissionsSchema = z.object({
   trustPreset: trustPresetSchema.optional(),
   authorizationPolicy: trustAuthorizationPolicySchema.optional(),
   interactions: z.never({ error: "Use /api/agents/:id/interaction-permissions to change interaction permissions" }).optional(),
+  githubTokenProfile: githubTokenProfileSchema.optional(),
 });
 
 export type UpdateAgentPermissions = z.infer<typeof updateAgentPermissionsSchema>;

@@ -645,6 +645,160 @@ When the host needs to stop a plugin worker (for upgrade, uninstall, or instance
 
 The shutdown deadline should be configurable per-plugin in plugin config for plugins that need longer drain periods.
 
+## 12.6 Worker Filesystem Sandbox
+
+Every plugin worker is forked under the Node permission model (`--permission`),
+so a plugin cannot read operator secret files such as GitHub App private keys.
+The host plans the sandbox per worker in
+`server/src/services/plugin-worker-sandbox.ts`.
+
+A sandboxed worker **can**:
+
+- read its own package directory and the packages it can resolve: every ancestor
+  `node_modules` and, transitively, the real directories behind linked
+  (`pnpm` workspace) packages
+- read the host's `--import` loader and any absolute `NODE_PATH` entries
+- read and write a private tmp directory,
+  `<os tmpdir>/paperclip-plugin-workers/<plugin id>`. `os.tmpdir()`, `TMPDIR`,
+  `TMP` and `TEMP` point at it.
+- use the network, and everything the host exposes over RPC: config, state,
+  secrets, local folders (`ctx.localFolders.*`), workspaces and so on
+
+A sandboxed worker **cannot**:
+
+- read any other file, including mounted secrets, `/etc`, the server's own
+  source or data directory and other plugins' packages. The call fails with
+  `ERR_ACCESS_DENIED`; the worker keeps running and serving RPCs.
+- write anywhere outside its tmp directory
+- start child processes, worker threads or WASI, load native addons, or open
+  the inspector
+- use `node:sqlite` (`--no-experimental-sqlite`). It opens database files
+  without consulting the permission model, so it would bypass the allowlist.
+
+Local folders keep working because the host reads and writes them on the
+worker's behalf through `ctx.localFolders`, within the board-configured folder
+and access mode. A worker never gets direct filesystem access to them.
+
+**Local folder roots.** The host reads files under a local folder root for the
+worker, so it refuses (HTTP 403) any root that would expose a protected path,
+whether a worker sets it through `ctx.localFolders.configure` or the board sets
+it through the local-folder route. Refused roots are:
+
+- a root that is, or contains, a protected secret file (below), the secrets
+  master key (`PAPERCLIP_SECRETS_MASTER_KEY_FILE` or the instance default), the
+  server config file, or the `.env` file beside it
+- a root that is, contains, or sits inside the instance `secrets` directory,
+  the master key's directory, the embedded Postgres data directory, `/run`,
+  `/var/run`, `/proc`, `/sys`, `/dev` or `/etc`
+- a root that is, contains, or sits inside code the host runs: the server install
+  root (`/app` in the image, which holds the repo plugin tree and
+  `node_modules`), the bundled plugin catalog (`PAPERCLIP_BUNDLED_PLUGIN_ROOT`,
+  including its distribution directory), the local plugin install directory
+  (`~/.paperclip/plugins` and `$PAPERCLIP_HOME/plugins`) and the external
+  adapter directory (`$PAPERCLIP_HOME/adapter-plugins`). A `readWrite` folder
+  there would let a plugin overwrite trusted plugin code, which runs unsandboxed,
+  or code the server imports
+
+The check runs on both the configured path and its realpath, so a symlink to a
+protected directory is refused too. A folder already stored with such a root
+reports the `protected_path` problem, is not readable, and its realPath is
+never returned.
+
+**Signals.** The permission model does not restrict `process.kill`, and Node
+opens its inspector when it receives `SIGUSR1`. Every plugin worker, sandboxed
+or not, is therefore started with `--disable-sigusr1`, and the server must be
+too: the image's `CMD` is `node --disable-sigusr1 server/dist-runtime/index.mjs`.
+A worker can also signal every process of its uid at once (`process.kill(-1,
+"SIGUSR1")`), so every other Node process in the container needs the flag as
+well, including short-lived ones such as `node -e` health probes and agent CLIs.
+The production image therefore sets `NODE_OPTIONS=--disable-sigusr1`. A
+deployment that overrides the server command or `NODE_OPTIONS` must keep the
+flag; otherwise a worker can signal a Node process into opening an inspector and
+run code inside it.
+
+Sandboxed workers load TypeScript with Node's built-in type stripping
+(`--experimental-transform-types`) and a small resolve hook that maps `./x.js`
+to `./x.ts`. `tsx` cannot run under the sandbox because its transform starts a
+worker thread.
+
+**Protected secret files.** The host collects the files named by
+`PAPERCLIP_GITHUB_APPS_FILE` and `PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE`, the
+apps file itself and every `*File` path inside it (`apps[].privateKeyFile`,
+`apps[].webhookSecretFile`, `approvalsApp.privateKeyFile`, ...). If any of these
+falls inside a path the worker would be allowed to read or write, for example a
+key mounted under `node_modules`, the host refuses to start the worker: the
+start fails with an error naming both the allowed path and the secret file.
+
+**Trusted exceptions.** A child process is outside the permission model, so
+granting `--allow-child-process` would let it read any file the server can.
+Plugins that declare a capability whose implementation needs one
+(`environment.drivers.register`, `execution.workspaces.read` or
+`project.workspaces.read`) therefore run **unsandboxed**, but only when they are
+installed from the image's trusted plugin roots: the repository's
+`packages/plugins` tree and the bundled plugin catalog. Any other plugin that
+declares these capabilities stays sandboxed and cannot spawn. The host logs a
+warning for every worker it starts unsandboxed. The bundled plugins that run
+under this exception are the sandbox providers (including `kubernetes`), the fake
+sandbox, `plugin-workspace-diff`, and the file-browser and kitchen-sink examples.
+`server/src/__tests__/plugin-worker-sandbox-bundled.test.ts` pins this list.
+
+**Read grants.** A manifest may declare extra paths its worker needs to read:
+
+```json
+{ "sandbox": { "fsRead": ["/opt/reference-data"] } }
+```
+
+Each entry must be an absolute, normalised path (no `.` or `..` segments, no
+`//`, no trailing slash, no glob characters), with at most 16 entries; anything
+else fails manifest validation. The host honours grants only for plugins
+installed from the trusted plugin roots (the same check as the trusted
+exceptions below). For any other plugin the grants are ignored: the install
+succeeds, the worker runs sandboxed without them, and every worker start logs a
+warning naming the plugin and the reason. An honoured grant becomes
+`--allow-fs-read` for the path as declared and for its realpath. It is read
+only: it grants no write access and no child processes, worker threads or other
+permission. Some paths are **never grantable**. For every protected secret file
+(below, including `approvalsApp.privateKeyFile`), a grant is refused when its
+declared path or its canonical path (resolving the nearest existing ancestor
+and any symlinks along the way when the target does not yet exist; failing
+closed if canonicalisation fails) is the secret file, is an ancestor of it
+(`/`, `/etc`, ...), or is the secret file's directory or anything inside it,
+such as a sibling file. A trusted plugin that
+declares a forbidden grant does not start: the start fails with an error naming
+the grant and the protected file. Grants do not affect the trusted exceptions,
+which stay unsandboxed. Node follows symlinks inside a granted directory, so
+grant only directories whose contents the image controls.
+
+**Operator escape hatch.** Setting `PAPERCLIP_PLUGIN_WORKER_SANDBOX=off` runs
+every worker without the sandbox. It is meant for local development, is unset in
+the image, and each unsandboxed start is logged as a warning.
+
+**Startup probe.** Every worker, sandboxed or not, first runs a host-owned probe
+(an `--import` of a `data:` URL, ahead of any other `--import` and the plugin's
+own code). It tries to open each protected secret file and reports only the
+outcome: `readable` or the error code (`ERR_ACCESS_DENIED` under the sandbox,
+`ENOENT` for a configured path that is absent). It never reads: a file that
+opens is closed at once. The path list reaches the probe through
+`PAPERCLIP_PLUGIN_SANDBOX_PROBE_PATHS`, which it deletes from the environment
+before plugin code runs. The result goes to the host over the worker's IPC
+channel; the host accepts only the first probe message and only one naming
+exactly the paths it asked about, so plugin code cannot overwrite it.
+
+The host records the result on the `worker process started and initialized` log
+line (`sandbox`, `sandboxReason`, `sandboxCapability`, `protectedPathProbe`),
+which is written only after the `initialize` RPC succeeds, and in the worker's
+diagnostics. That line is the production evidence that a running worker is denied
+the keys and still answers RPCs, without exec access to the pod. Then:
+
+- a sandboxed worker whose probe can open a protected file is stopped and its
+  start fails: the sandbox did not hold
+- an unsandboxed worker (trusted exception or operator opt-out) that can open
+  one also logs `unsandboxed plugin worker can open protected secret paths` as a
+  warning. This is the expected, accounted-for state of a trusted exception.
+- a probe that never reports is logged as an error
+  (`plugin worker sandbox probe did not report`). The permission flags still
+  apply, but a missing report is not proof of denial.
+
 ## 13. Host-Worker Protocol
 
 The host must support the following worker RPC methods.
@@ -843,6 +997,7 @@ Relation and read helpers:
 - `ctx.issues.relations.removeBlockers(issueId, blockerIssueIds, companyId)`
 - `ctx.issues.getSubtree(issueId, companyId, options)`
 - `ctx.issues.summaries.getOrchestration({ issueId, companyId, includeSubtree, billingCode })`
+- `ctx.issues.listExecutionDecisions(issueId, companyId)` (`issues.read`) returns the decisions recorded on the issue's execution-policy review and approval stages, oldest first (see §16.3)
 
 Governance helpers:
 
@@ -995,6 +1150,10 @@ The host enforces capabilities in the SDK layer and refuses calls outside the gr
 - `local.folders`
 - `http.outbound`
 - `secrets.read-ref`
+- `github.app.token` — `ctx.githubApp.getInstallationToken()`: a short-lived installation token for the invocation company's operator-owned GitHub App. Never the private key; never another company's token
+- `github.app.webhooks.verify` — `ctx.githubApp.verifyWebhook()`: the host checks a GitHub App webhook signature and returns the App's company. The plugin never reads the webhook secret
+- `github.push-provenance.record` — `ctx.githubApp.recordPushEvidence()`: the host re-verifies a GitHub App `push` delivery and records its ref update for the App's company
+- `github.push-provenance.read` — `ctx.githubApp.listBranchUpdates()`: paginated, company-scoped branch update provenance (`attempted` / `confirmed` / `unattributed` / `ambiguous`, with an explicit `complete` flag). See `doc/connections/GITHUB.md`
 - `environment.drivers.register`
 
 ### Agent Tools
@@ -1056,6 +1215,8 @@ Minimum event set:
 - `issue.checked_out`
 - `issue.released`
 - `issue.assignment_wakeup_requested`
+- `issue.execution_decision.recorded`
+- `issue.execution_decision.amended`
 - `agent.created`
 - `agent.updated`
 - `agent.status_changed`
@@ -1109,6 +1270,41 @@ Rules:
 - Plugin events are not core domain events — they do not appear in the core activity log unless the emitting plugin explicitly logs them.
 - Plugin events follow the same at-least-once delivery semantics as core events.
 - The host must not allow plugins to emit events in the core namespace (events without the `plugin.` prefix).
+
+### 16.3 Execution-Policy Stage Decisions
+
+The host emits `issue.execution_decision.recorded` after it commits a decision on an issue's execution-policy review or approval stage: a participant approving the stage or requesting changes, whether by status update, by an approving review comment, or while resolving a recovery action. The event's entity is the issue. Its payload:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `issueId` | `string` | Issue the decision was recorded on |
+| `issueIdentifier` | `string \| null` | Issue identifier such as `PAP-123` |
+| `decisionId` | `string` | Decision record id |
+| `stageId` | `string` | Execution-policy stage id |
+| `stageType` | `"review" \| "approval"` | Stage type |
+| `outcome` | `"approved" \| "changes_requested"` | Decision outcome |
+| `actorAgentId` | `string \| null` | Deciding agent, if an agent decided |
+| `actorUserId` | `string \| null` | Deciding user, if a user decided |
+| `reviewedSha` | `string \| null` | Commit the decision names as reviewed (below) |
+| `reviewedShaSource` | `"body" \| "attestation" \| null` | Where `reviewedSha` came from (below) |
+| `reviewedShaAttestedAt` | `string \| null` | ISO 8601 time of the attestation, when `reviewedShaSource` is `"attestation"` |
+| `createdAt` | `string` | ISO 8601 time the decision was recorded |
+
+The payload also carries the standard activity fields `agentId`, `runId` and `responsibleUserId`. It does not carry the decision body; read it with `ctx.issues.listExecutionDecisions`, which returns the same fields plus `body`.
+
+`reviewedSha` is read from the decision body. A reviewer names the commit they reviewed with a line `Reviewed-SHA: <sha>`: the key is case-insensitive, whitespace around the line and value is ignored, and the value must be a full 40-character lowercase hexadecimal commit id. When the body has several such lines the last one governs; if it is not a valid SHA, `reviewedSha` is `null`. The parser is `parseReviewedSha` in `@paperclipai/shared`. In that case `reviewedShaSource` is `"body"`.
+
+When the body names no valid SHA, the decision's own actor can attest one afterwards with `POST /api/issues/:issueId/execution-decisions/:decisionId/reviewed-sha` and body `{ reviewedSha, comment }`. Only the agent or user who recorded the decision may call it (403 `not_decision_actor` for anyone else, with no board override), only on an `approved` decision (422 `decision_not_approved`), and only once, while the decision has no valid SHA (409 `reviewed_sha_already_present`). The attestation works after the stages have completed. It does not change the decision's body, `createdAt` or stage state, and it does not re-emit `recorded`. The attestation is recorded as an `issue.execution_decision_amended` activity on the issue: the activity row carries who attested, when, the run and the comment, and the host emits `issue.execution_decision.amended`. There is no schema change. The host trusts such an activity only when its actor is the decision's own agent or user; actions starting with `issue.execution_decision` are reserved, so the board's `POST /api/companies/:companyId/activity` and plugin `ctx.activity.log` cannot write them (403 `reserved_activity_action`, or an error for plugins). From then on `reviewedSha` is the attested SHA, `reviewedShaSource` is `"attestation"`, and `reviewedShaAttestedAt` is set. A body SHA always takes precedence, and an attestation is never accepted while one exists.
+
+`issue.execution_decision.amended` carries the same decision fields as `recorded`, after the amendment, plus `amendment` (`"reviewed_sha_attested"`) and `attestationComment`. A gate that checks the reviewed SHA against a PR head should handle both events. An attestation is made later than the decision, so if a gate's rule is "the PR head did not move after the approval", it should apply that rule against `reviewedShaAttestedAt` too.
+
+A review stage can require the line. Set `requireReviewedSha: true` on the stage in `executionPolicy.stages[]` (issue or project default policy):
+
+```json
+{ "type": "review", "requireReviewedSha": true, "participants": [{ "type": "agent", "agentId": "<code-reviewer-agent-id>" }] }
+```
+
+The host then rejects an approval of that stage (`decision: "approve"`, `status: "done"`, or an approving review comment) whose comment has no valid `Reviewed-SHA` line, as `parseReviewedSha` reads it. The response is HTTP 422 with `details.code` `reviewed_sha_required` (plus `stageId` and `stageType`), and the error tells the reviewer the line format. Nothing is recorded: no decision, no comment, no event, and the stage stays pending. Requesting changes never needs the line. The flag is valid only on `review` stages; an `approval` stage with it is an invalid policy. An agent cannot drop the flag from an unsatisfied stage, for the same reason it cannot remove the stage. Set it on code review stages whose decisions gate a pull request, so a missing commit is refused when the reviewer submits instead of being found later by the gate.
 
 ## 17. Scheduled Jobs
 
@@ -1726,6 +1922,68 @@ When an operator updates a plugin config for a company at runtime:
 3. The host sends a `configChanged` notification with `companyId` to the running worker via IPC.
 4. The worker reads the config through `ctx.config.get(companyId)` and applies it without restarting. If the plugin needs to re-initialize connections (e.g. a new API token), it does so internally.
 5. If the plugin does not handle `configChanged`, the host restarts the worker process; the worker must still request company-scoped config explicitly.
+
+#### 25.4.4.1 Plugin Config From A File (`PAPERCLIP_PLUGIN_CONFIG_FILE`)
+
+An operator who manages configuration in Git (for example a Kubernetes
+ConfigMap) can set `PAPERCLIP_PLUGIN_CONFIG_FILE` to the path of a JSON file:
+
+```json
+{
+  "<pluginKey>": {
+    "<companyId>": { "...": "config matching the plugin's instanceConfigSchema" }
+  }
+}
+```
+
+Unset, nothing changes. Set:
+
+- **Same path as the API.** Each entry goes through the steps above: it is
+  validated against the manifest's `instanceConfigSchema` and the company's
+  secrets, written to `plugin_config`, its secret bindings synced, and the
+  worker gets `configChanged`.
+- **When.** At startup, whenever a plugin is activated (installed, upgraded,
+  enabled or restarted; the entry is written before the worker starts, so the
+  worker starts with it), and when the file changes. The server watches the
+  file's directory, which also sees a ConfigMap's `..data` symlink swap, and
+  re-reads it about 1 s after the last change. The watch starts before the
+  first read, and the file is read again once startup has finished, so a
+  change made while the server starts is not lost.
+- **Only differences are written.** An entry equal to the stored config writes
+  nothing and sends no `configChanged`, so restarts are quiet.
+- **Audit.** Each change writes a `plugin.config.updated` activity with actor
+  `system` / `plugin-config-file` and `details.source = "plugin-config-file"`,
+  the plugin key, the company id, `sha256` (SHA-256 of the entry's config as
+  JSON with sorted keys) and `fileSha256`, so a change can be traced to the
+  commit that made it.
+- **Failures never stop the server and never clear a config.** A file that
+  cannot be read, is not JSON or has the wrong shape is ignored as a whole and
+  the last good file stays in effect. An entry for an unknown company, or one
+  that fails schema or secret validation, is logged with the plugin key,
+  company and reason, stored in `plugin_config.last_error` when a row exists,
+  and the stored config stays; the other entries still apply. An entry for a
+  plugin that is not installed is applied when the plugin is installed.
+- **Read-only when managed.** For a (plugin, company) pair in the file,
+  `POST /api/plugins/:pluginId/config` returns 409 and
+  `GET /api/plugins/:pluginId/config` returns `managedBy: "file"`; the plugin
+  settings page shows the form read-only. A managed pair whose entry has not
+  been stored yet (it failed validation) is still read-only: `GET` returns
+  `managedBy: "file"` with `id: null` and an empty `configJson`. Until the
+  file has been read successfully once, every pair is treated as managed.
+  Pairs not in the file behave as before.
+- **Background jobs see the change at once.** Every config write, from the
+  file or the API, refreshes the companies the plugin's worker may act on
+  from proactive (no-invocation) calls such as `ctx.config.get(companyId)` in
+  a job, whether or not the worker is running at that moment; a worker that
+  is starting gets the newer set.
+- **Removing an entry leaves the config.** Deleting a pair from the file stops
+  managing it; its stored config stays as it was and becomes editable again.
+  Deleting a line must never be a way to remove a policy. To change a config,
+  change the entry.
+- **No secrets in the file.** It is usually a ConfigMap. Put secrets in
+  company secrets and reference them with the plugin's secret-ref fields
+  (`{ "type": "secret_ref", "secretId": "..." }`), which are validated as
+  above.
 
 #### 25.4.5 Frontend Cache Invalidation
 

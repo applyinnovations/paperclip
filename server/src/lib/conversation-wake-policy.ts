@@ -27,6 +27,7 @@ export function isConversationExecutionWake(
     reason === "issue_blockers_resolved" ||
     reason === "issue_children_completed" ||
     reason === "issue_blocker_stalled" ||
+    reason === "issue_blocker_cancelled" ||
     reason === "issue_unblock_requested"
   );
 }

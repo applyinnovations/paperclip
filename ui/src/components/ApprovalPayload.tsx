@@ -9,6 +9,7 @@ export const typeLabel: Record<string, string> = {
   approve_ceo_strategy: "CEO Strategy",
   budget_override_required: "Budget Override",
   request_board_approval: "Board Approval",
+  issue_execution_stage: "Board Approval",
 };
 
 function firstNonEmptyString(...values: unknown[]): string | null {
@@ -44,6 +45,7 @@ export const typeIcon: Record<string, typeof UserPlus> = {
   approve_ceo_strategy: Lightbulb,
   budget_override_required: ShieldAlert,
   request_board_approval: ShieldCheck,
+  issue_execution_stage: ShieldCheck,
 };
 
 export const defaultTypeIcon = ShieldCheck;

@@ -1,4 +1,6 @@
+import { githubTokenProfileFromPermissions, type GitHubTokenProfile } from "@paperclipai/shared";
 import {
+  agents,
   companySecrets,
   heartbeatRuns,
   issues,
@@ -11,6 +13,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
 import { toolAccessService } from "./tool-access.js";
@@ -26,6 +29,22 @@ import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
  * The provider factory is deliberately the single seam for future credential sources (for
  * example a brokered GitHub connection): swap the factory, keep every call site unchanged.
  */
+
+/**
+ * The GitHub token profile recorded on an agent (`permissions.githubTokenProfile`).
+ * An agent outside the company fails closed to `read-only`.
+ */
+export async function agentGitHubTokenProfile(
+  db: Db,
+  companyId: string,
+  agentId: string,
+): Promise<GitHubTokenProfile> {
+  const [agent] = await db
+    .select({ permissions: agents.permissions })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+  return agent ? githubTokenProfileFromPermissions(agent.permissions) : "read-only";
+}
 
 /** Company-secret names probed for a GitHub token, in priority order. */
 export const DEFAULT_GITHUB_TOKEN_SECRET_NAMES = ["GITHUB_TOKEN", "GH_TOKEN", "PAPERCLIP_GITHUB_TOKEN"] as const;
@@ -48,11 +67,11 @@ const GIT_CREDENTIAL_HELPER =
 
 export type GitCredential = {
   token: string;
-  source: "managed_connection" | "company_secret" | "server_env";
+  source: "managed_connection" | "company_secret" | "github_app" | "server_env";
   /** The company-secret name the token came from; null for a server-environment token. */
   secretName: string | null;
   githubIdentity?: { userId: string; login: string };
-  identitySource?: "personal" | "dedicated";
+  identitySource?: "personal" | "dedicated" | "app";
   connectionId?: string;
   grantId?: string;
 };
@@ -184,6 +203,8 @@ export function describeGitAuthFailure(input: {
       ? `the ${input.used.secretName} company-secret GitHub credential`
       : input.used.source === "managed_connection"
         ? "the resolved GitHub connection"
+      : input.used.source === "github_app"
+        ? "the server's GitHub App installation token"
       : "the server-environment GitHub credential";
     return `The operation authenticated with ${label}, which was rejected or lacks access to this repository.`;
   }
@@ -251,9 +272,10 @@ export async function resolveGitHubApiCredential(
 
 /**
  * Build the credential provider for one run. Resolution order: the managed GitHub identity
- * resolver, then a company secret by well-known name, then the server process environment
- * (`GITHUB_TOKEN`/`GH_TOKEN`) for self-hosted operators. A configured managed identity fails
- * closed instead of falling through to legacy credentials. The lookup is memoized per
+ * resolver, then a company secret by well-known name, then the operator's GitHub App
+ * installation (see github-app-installation-credentials.ts), then the server process
+ * environment (`GITHUB_TOKEN`/`GH_TOKEN`) for self-hosted operators. A configured managed
+ * identity or GitHub App fails closed instead of falling through to legacy credentials. The lookup is memoized per
  * provider instance so one run performs at most one secret resolution (and writes at most
  * one audit event) no matter how many git operations it authenticates.
  */
@@ -283,14 +305,26 @@ export function createGitRemoteAuthProvider(
     secrets?: GitCredentialSecretsDeps;
     env?: NodeJS.ProcessEnv;
     secretNames?: readonly string[];
+    githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
   },
 ): GitRemoteAuthProvider {
   const secrets: GitCredentialSecretsDeps = deps?.secrets ?? secretService(db);
   const env = deps?.env ?? process.env;
   const secretNames = deps?.secretNames ?? DEFAULT_GITHUB_TOKEN_SECRET_NAMES;
+  const githubApp = deps?.githubApp ?? githubAppInstallationTokenSource();
   let credentialPromise: Promise<GitCredential | null> | null = null;
 
   const resolveCredential = async (): Promise<GitCredential | null> => {
+    // An agent with a down-scoped profile only ever gets a GitHub App token minted with that
+    // profile's permissions: connection, secret and environment tokens cannot be down-scoped.
+    const profile = db && context?.agentId ? await agentGitHubTokenProfile(db, companyId, context.agentId) : "write";
+    if (profile !== "write") {
+      const scoped = await githubApp.resolve(companyId, { profile });
+      if (scoped.status === "available") return scoped.credential;
+      throw new Error(scoped.status === "unavailable"
+        ? scoped.error
+        : `This agent's GitHub token profile is "${profile}", which needs the company's GitHub App; no App is configured`);
+    }
     // Unit callers historically pass a null DB through the typed test seam. Production
     // always supplies a real DB and therefore always checks managed identities before
     // considering legacy secrets or process environment credentials.
@@ -321,6 +355,9 @@ export function createGitRemoteAuthProvider(
         .catch(() => "");
       if (token) return { token, source: "company_secret", secretName };
     }
+    const app = await githubApp.resolve(companyId);
+    if (app.status === "available") return app.credential;
+    if (app.status === "unavailable") throw new Error(app.error);
     const envToken = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || "";
     if (envToken) return { token: envToken, source: "server_env", secretName: null };
     return null;

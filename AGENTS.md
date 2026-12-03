@@ -167,6 +167,41 @@ pnpm build
 `node scripts/typecheck-low-memory.mjs` instead of `pnpm -r typecheck`. See
 "Typecheck memory" in `doc/test-infrastructure.md`.
 
+### Typecheck in agent sandboxes
+
+An agent sandbox has a memory limit (often 8 GiB), and its cgroup kills as a
+group: when a command goes over the limit, the kernel kills the agent with it
+and the run is lost. Paperclip then retries the run, which runs the same
+command into the same kill.
+
+- Never run `tsc` on `server/tsconfig.json` (`npx tsc --noEmit` in `server/`,
+  `tsc -p server`). That is the whole server as one program, and it needs more
+  than 8 GiB.
+- To check the server, run `pnpm --filter @paperclipai/server typecheck`. It
+  checks the server in layers, and `scripts/run-tsc.mjs` uses one thread when
+  the cgroup limit is below 16 GiB. It peaks at about 3.7 GiB (about 5 minutes
+  on 2 CPUs), and the agent needs about 0.5 GiB beside it, so it needs a limit
+  of at least 5 GiB (`cat /sys/fs/cgroup/memory.max`). Under that, check the
+  packages you changed and leave the server typecheck to CI. Do not set
+  `PAPERCLIP_TYPECHECK_LOW_MEMORY=0` in a sandbox: the default checkers have
+  not been measured to fit in 8 GiB.
+- `NODE_OPTIONS=--max-old-space-size` does not limit `tsc`: TypeScript 7 runs
+  a native binary.
+- To check the whole workspace, run `node scripts/typecheck-low-memory.mjs`,
+  not `pnpm -r typecheck`, which runs several packages at once. Usually the
+  packages you changed and CI's typecheck are enough.
+
+### Server tests in agent sandboxes
+
+Server test files each boot their own embedded Postgres, so they are
+CPU-bound. `server/vitest.config.ts` runs them one file at a time unless
+`PAPERCLIP_VITEST_MAX_WORKERS` is set: a positive integer, or `auto` for the
+sandbox's CPUs (its cgroup quota) minus one, at least 1. Agent sandboxes may
+set `auto`; CI's serialized shards pass `--maxWorkers=1` and are unaffected.
+`execution-workspaces-service.test.ts` › "rejects branch reconciliation when
+runtime service activation is already spawning" is load-sensitive: rerun it on
+its own before blaming a change for it.
+
 ### Maps and Storybook
 
 The [feature map](maps/feature-map/README.md) and the sibling

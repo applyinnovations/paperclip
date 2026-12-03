@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 
 import { defineConfig } from "vitest/config";
 
+import { serverVitestMaxWorkers } from "./scripts/vitest-max-workers.mjs";
+
 export default defineConfig({
   resolve: {
     alias: [
@@ -43,7 +45,11 @@ export default defineConfig({
     testTimeout: 30000,
     isolate: true,
     maxConcurrency: 1,
-    maxWorkers: 1,
+    // Serial by default; CI's serialized shards also pass --maxWorkers=1.
+    // Agent sandboxes set PAPERCLIP_VITEST_MAX_WORKERS=auto (CPUs - 1, min 1)
+    // to run files in parallel: each file boots its own embedded Postgres, so
+    // files do not share a database. Tests inside a file stay sequential.
+    maxWorkers: serverVitestMaxWorkers(),
     pool: "forks",
     // Server suites share process state and one embedded Postgres instance,
     // so tests inside a file must run one at a time. Do not set

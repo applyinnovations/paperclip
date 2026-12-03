@@ -57,6 +57,8 @@ import type {
   PrincipalPermissionGrant,
   PrincipalType,
   EnvSecretRefBinding,
+  IssueExecutionStageType,
+  IssueExecutionDecisionOutcome,
 } from "@paperclipai/shared";
 import type { PluginPerformActionContext } from "./protocol.js";
 
@@ -497,6 +499,7 @@ export interface PluginLocalFolderProblem {
     | "missing_file"
     | "path_traversal"
     | "symlink_escape"
+    | "protected_path"
     | "atomic_write_failed";
   message: string;
   path?: string;
@@ -722,6 +725,189 @@ export interface PluginHttpClient {
    * @returns The response
    */
   fetch(url: string, init?: RequestInit): Promise<Response>;
+}
+
+/** A short-lived installation token for the operator-owned GitHub App of one company. */
+export interface PluginGitHubAppInstallationToken {
+  /** Installation access token. Use it for GitHub API calls; never log or persist it. */
+  token: string;
+  /** ISO time GitHub expires the token at. The host refreshes ahead of expiry. */
+  expiresAt: string;
+  appId: string;
+  installationId: string;
+  /** The company the token belongs to: always the invocation's company. */
+  companyId: string;
+}
+
+/** A short-lived token of the shared approvals App, scoped to one repository. */
+export interface PluginGitHubApprovalsToken {
+  /** Installation access token. Use it for GitHub API calls; never log or persist it. */
+  token: string;
+  /** ISO time GitHub expires the token at. The host refreshes ahead of expiry. */
+  expiresAt: string;
+  appId: string;
+  installationId: string;
+  /** The one repository the token covers, `owner/name`. */
+  repository: string;
+  /** The company the token was issued for: always the invocation's company. */
+  companyId: string;
+}
+
+/** The host's verdict on a GitHub App webhook delivery. */
+export type PluginGitHubAppWebhookVerification =
+  | {
+      verified: true;
+      /** The company the App is mapped to. */
+      companyId: string;
+      appId: string;
+      /** The payload's `installation.id`, or null for App-level events without one. */
+      installationId: string | null;
+      /** `X-GitHub-Event`. */
+      event: string | null;
+      /** `X-GitHub-Delivery`. Deduplicate on it: signatures do not prevent replay. */
+      deliveryId: string | null;
+    }
+  | {
+      verified: false;
+      reason:
+        | "not_configured"
+        | "not_github_app_delivery"
+        | "unknown_app"
+        | "no_webhook_secret"
+        | "missing_signature"
+        | "bad_signature"
+        | "installation_mismatch";
+    };
+
+/** Attribution state of one GitHub ref update. See {@link PluginGitHubAppClient.listBranchUpdates}. */
+export type PluginBranchUpdateState = "attempted" | "confirmed" | "unattributed" | "ambiguous";
+
+/** A run that reported pushing one ref update through its managed `git` launcher. */
+export interface PluginBranchUpdatePusher {
+  agentId: string;
+  runId: string;
+  /** The run's originating issue, from the server-side run record. */
+  issueId: string | null;
+  /** `succeeded`: the remote reported ok. `unknown`: no report. Failed attempts are never listed. */
+  outcome: "succeeded" | "unknown";
+  reportedAt: string;
+}
+
+/** One transition of a ref (`beforeSha` -> `afterSha`). All-zero `beforeSha` creates, all-zero `afterSha` deletes. */
+export interface PluginBranchUpdate {
+  id: string;
+  state: PluginBranchUpdateState;
+  repository: string;
+  ref: string;
+  beforeSha: string;
+  afterSha: string;
+  /** GitHub's `forced` flag; null until GitHub's evidence arrives. */
+  forced: boolean | null;
+  /** attempted: one or more; confirmed: exactly one; ambiguous: two or more; unattributed: none. */
+  pushers: PluginBranchUpdatePusher[];
+  /** Set only when `state` is `confirmed`. */
+  agentId: string | null;
+  runId: string | null;
+  issueId: string | null;
+  firstSeenAt: string;
+  /** When the host recorded GitHub's verified evidence, or null. */
+  githubReceivedAt: string | null;
+  /**
+   * `sender.login` from GitHub's HMAC-verified `push` delivery that first evidenced this
+   * update, or null (no evidence yet, a payload without a sender, or evidence recorded before
+   * the host stored senders). The account GitHub attributes the push to, not a Paperclip identity.
+   */
+  githubSenderLogin: string | null;
+  /** `sender.type` from the same verified delivery (for example `User`, `Bot`, `Organization`), or null. */
+  githubSenderType: string | null;
+}
+
+/** A page of branch updates, oldest first. `complete` is true only when there is no further page. */
+export interface PluginBranchUpdatePage {
+  updates: PluginBranchUpdate[];
+  nextCursor: string | null;
+  complete: boolean;
+}
+
+export type PluginPushEvidenceResult =
+  | { recorded: true; duplicate: boolean }
+  | {
+      recorded: false;
+      reason:
+        | Extract<PluginGitHubAppWebhookVerification, { verified: false }>["reason"]
+        | "not_push_event"
+        | "invalid_payload";
+    };
+
+/**
+ * `ctx.githubApp` — the operator-owned GitHub App of a company.
+ *
+ * The operator maps each company to its own GitHub App (`PAPERCLIP_GITHUB_APPS_FILE`). The
+ * host holds the App private keys and webhook secrets; plugins only receive short-lived
+ * installation tokens and webhook verdicts.
+ */
+export interface PluginGitHubAppClient {
+  /**
+   * Get an installation token for the current invocation's company. Requires
+   * `github.app.token`. A `companyId` other than the invocation's company is denied.
+   * Outside a host invocation (a webhook handler or timer), pass a `companyId` the plugin
+   * is configured for. Resolves `null` when the company has no GitHub App.
+   */
+  getInstallationToken(options?: { companyId?: string }): Promise<PluginGitHubAppInstallationToken | null>;
+
+  /**
+   * Verify a GitHub App webhook delivery on the host. Requires
+   * `github.app.webhooks.verify`. Pass the headers and raw body from `onWebhook`
+   * unchanged. Act on the delivery only when `verified` is true.
+   */
+  verifyWebhook(input: {
+    headers: Record<string, string | string[]>;
+    rawBody: string;
+  }): Promise<PluginGitHubAppWebhookVerification>;
+
+  /**
+   * Get a token of the operator's shared approvals App for one repository (`owner/name`).
+   * Requires `github.approvals.token`. The token is scoped to that repository with the
+   * permissions a merge gate needs (statuses and issues write; contents, metadata and pull
+   * requests read). Resolves `null` when the operator configured no approvals App; rejects
+   * when the repository is not allowlisted for the company or GitHub refuses. As with
+   * `getInstallationToken`, a `companyId` other than the invocation's company is denied.
+   */
+  getApprovalsToken(options: { repository: string; companyId?: string }): Promise<PluginGitHubApprovalsToken | null>;
+
+  /**
+   * Record GitHub's own evidence of a ref update. Requires `github.push-provenance.record`.
+   * Pass a `push` delivery's headers and raw body from `onWebhook` unchanged: the host
+   * re-verifies the signature and takes the company from the verified App, never from the
+   * plugin. Other events resolve `{ recorded: false, reason: "not_push_event" }`.
+   * Redelivery is idempotent (`duplicate: true`).
+   */
+  recordPushEvidence(input: {
+    headers: Record<string, string | string[]>;
+    rawBody: string;
+  }): Promise<PluginPushEvidenceResult>;
+
+  /**
+   * Who updated a branch, for the invocation's company. Requires `github.push-provenance.read`.
+   *
+   * Each update is one `before -> after` transition of the ref. It is `confirmed` only when
+   * GitHub's verified push evidence matches exactly one run's reported push; `attempted`
+   * when runs reported it but GitHub's evidence has not arrived; `unattributed` when GitHub
+   * reported it and no run did; `ambiguous` when two or more runs claimed it. Updates are
+   * never removed by later pushes or force-pushes, and state is derived on every read.
+   *
+   * Pages are oldest first. Follow `nextCursor` until `complete` is true; a partial read is
+   * not evidence that no other update exists. `limit` is 1..200 (default 100). A
+   * `companyId` other than the invocation's company is denied.
+   */
+  listBranchUpdates(options: {
+    repository: string;
+    ref: string;
+    afterSha?: string;
+    cursor?: string | null;
+    limit?: number;
+    companyId?: string;
+  }): Promise<PluginBranchUpdatePage>;
 }
 
 /**
@@ -1550,10 +1736,85 @@ export interface PluginIssueAttachmentContent {
 }
 
 /**
+ * Payload of the `issue.execution_decision.recorded` event: one decision a
+ * participant recorded on a review or approval stage of an issue's execution
+ * policy.
+ *
+ * The host also adds the standard activity fields (`agentId`, `runId`,
+ * `responsibleUserId`) to the event payload.
+ */
+export interface PluginIssueExecutionDecisionRecordedPayload {
+  issueId: string;
+  issueIdentifier: string | null;
+  decisionId: string;
+  stageId: string;
+  stageType: IssueExecutionStageType;
+  outcome: IssueExecutionDecisionOutcome;
+  actorAgentId: string | null;
+  actorUserId: string | null;
+  /**
+   * The commit the decision names as reviewed. It is the last
+   * `Reviewed-SHA: <40 lowercase hex>` line of the decision body (see
+   * `parseReviewedSha` in `@paperclipai/shared`) when the body has a valid
+   * one; otherwise the SHA the decision's own actor attested afterwards; or
+   * `null` when neither exists.
+   */
+  reviewedSha: string | null;
+  /**
+   * Every commit the decision names as reviewed, in order and without
+   * duplicates; `reviewedSha` is the last one. A body can carry one
+   * `Reviewed-SHA:` line per pull request (for example one in each of two
+   * repositories), and all of them are listed (see `parseReviewedShas` in
+   * `@paperclipai/shared`). An attestation names one commit. Empty exactly
+   * when `reviewedSha` is `null`.
+   */
+  reviewedShas: string[];
+  /**
+   * Where `reviewedSha` came from: `"body"` (a line in the decision body),
+   * `"attestation"` (attested later by the decision's own actor through
+   * `POST /api/issues/:issueId/execution-decisions/:decisionId/reviewed-sha`),
+   * or `null` when `reviewedSha` is `null`.
+   */
+  reviewedShaSource: "body" | "attestation" | null;
+  /**
+   * ISO 8601 time of the attestation when `reviewedShaSource` is
+   * `"attestation"`, otherwise `null`. An attestation is always later than
+   * `createdAt`; a gate that requires the reviewed commit to be the PR head
+   * at decision time should compare against this time as well.
+   */
+  reviewedShaAttestedAt: string | null;
+  /** ISO 8601 timestamp of when the decision was recorded. */
+  createdAt: string;
+}
+
+/**
+ * Payload of the `issue.execution_decision.amended` event: a recorded
+ * decision changed after the fact. The decision fields reflect the decision
+ * after the amendment. Today the only amendment is `"reviewed_sha_attested"`:
+ * the decision's own actor filled a missing Reviewed-SHA, so `reviewedSha`
+ * is set and `reviewedShaSource` is `"attestation"`. The decision's body,
+ * `createdAt` and stage are unchanged, and no `recorded` event is re-sent.
+ */
+export interface PluginIssueExecutionDecisionAmendedPayload extends PluginIssueExecutionDecisionRecordedPayload {
+  amendment: "reviewed_sha_attested";
+  /** The attesting actor's reason, as submitted. */
+  attestationComment: string;
+}
+
+/**
+ * A recorded execution-policy stage decision, returned by
+ * `ctx.issues.listExecutionDecisions`. The event payload plus the decision
+ * body (the reviewer's comment).
+ */
+export interface PluginIssueExecutionDecision extends PluginIssueExecutionDecisionRecordedPayload {
+  body: string;
+}
+
+/**
  * `ctx.issues` — read and mutate issues plus comments.
  *
  * Requires:
- * - `issues.read` for read operations
+ * - `issues.read` for read operations, including `listExecutionDecisions`
  * - `issues.create` for create
  * - `issues.update` for update
  * - `issues.checkout` for checkout ownership assertions
@@ -1669,6 +1930,13 @@ export interface PluginIssuesClient {
     } & PluginIssueMutationActor,
   ): Promise<PluginIssueWakeupBatchResult[]>;
   listComments(issueId: string, companyId: string): Promise<IssueComment[]>;
+  /**
+   * List the decisions recorded on the issue's execution-policy review and
+   * approval stages, oldest first (newest last). Each carries the
+   * `reviewedSha` parsed from its body. Requires `issues.read`. Returns `[]`
+   * for an issue outside `companyId` or one the plugin cannot read.
+   */
+  listExecutionDecisions(issueId: string, companyId: string): Promise<PluginIssueExecutionDecision[]>;
   /**
    * Post a comment on an issue.
    *
@@ -2337,6 +2605,9 @@ export interface PluginContext {
 
   /** Resolve secret references. Requires `secrets.read-ref`. */
   secrets: PluginSecretsClient;
+
+  /** Operator-owned GitHub App tokens and webhook verification. Requires `github.app.*`. */
+  githubApp: PluginGitHubAppClient;
 
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;

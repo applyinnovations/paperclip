@@ -79,11 +79,13 @@ import { createSshCommandManagedRuntimeRunner, parseSshRemoteExecutionSpec, runS
 import {
   ensureAbsoluteDirectory,
   ensureCommandResolvable,
+  ensurePathInEnv,
   resolveCommandForLogs,
   runChildProcess,
   type RunProcessResult,
   type TerminalResultCleanupOptions,
 } from "./server-utils.js";
+import { createIdleAfterResultMonitor } from "./sandbox-idle-after-result.js";
 import { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import {
@@ -402,7 +404,7 @@ export interface AdapterExecutionTargetProcessSessionBridgeHandle {
   stop(): Promise<void>;
 }
 
-export { sanitizeRemoteExecutionEnv } from "./remote-execution-env.js";
+export { sanitizeRemoteExecutionEnv, serverProcessEnvKeysIn } from "./remote-execution-env.js";
 export { managedRemoteHomeEnvironment } from "./remote-execution-env.js";
 
 // Four-hour wall-clock backstop for sandbox-backed adapter runs. Keep this
@@ -489,6 +491,23 @@ export function adapterExecutionTargetIsRemote(
   target: AdapterExecutionTarget | null | undefined,
 ): boolean {
   return target?.kind === "remote";
+}
+
+/**
+ * The env an adapter uses to install, resolve and probe its command on
+ * `target`. A local target gets the server env joined with the adapter env, as
+ * a locally spawned child would. A remote target gets the adapter env alone:
+ * the server's own environment never goes to a remote target, and the target
+ * keeps its own login PATH.
+ */
+export function adapterExecutionTargetCommandEnv(
+  target: AdapterExecutionTarget | null | undefined,
+  env: Record<string, string | undefined>,
+): Record<string, string> {
+  const merged = target?.kind === "remote" ? { ...env } : ensurePathInEnv({ ...process.env, ...env });
+  return Object.fromEntries(
+    Object.entries(merged).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  );
 }
 
 export function adapterExecutionTargetUsesManagedHome(
@@ -930,11 +949,12 @@ export async function runAdapterExecutionTargetProcess(
       message: "Starting adapter in environment",
     });
     const runLogTail = options.runLogTail?.create() ?? null;
+    const idleMonitor = createIdleAfterResultMonitor(runLogTail, options);
     let execCommand = command;
     let execArgs = args;
     if (runLogTail) {
       ({ command: execCommand, args: execArgs } = runLogTail.wrapCommand(command, args));
-      runLogTail.start(options.onLog);
+      runLogTail.start(idleMonitor?.onLog ?? options.onLog);
     }
     try {
       const result = await runner.execute({
@@ -952,7 +972,7 @@ export async function runAdapterExecutionTargetProcess(
         onSpawn: options.onSpawn
           ? async (meta) => options.onSpawn?.({ ...meta, processGroupId: null })
           : undefined,
-      });
+      }).then((raw) => idleMonitor?.settle(raw) ?? raw);
       // Settle the duplex run disposition synchronously at the clean-completion
       // boundary, before the run-log tail finishes. The atomic settle marks the
       // host-observed orderly completion in one broker step, so a gateway exit
@@ -966,6 +986,7 @@ export async function runAdapterExecutionTargetProcess(
       }
       return settled;
     } catch (error) {
+      await idleMonitor?.abort();
       if (runLogTail) {
         await runLogTail.abort();
       }

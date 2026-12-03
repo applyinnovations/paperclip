@@ -30,6 +30,7 @@ function env(overrides: Record<string, string | undefined>): ExecutionPolicyBoot
 
 const bootstrap: ExecutionPolicyBootstrap = {
   executionMode: "kubernetes",
+  allowedSandboxProviders: ["mac-lanes"],
   kubernetesConfig: { inCluster: true, backend: "job" },
 };
 
@@ -120,6 +121,34 @@ describe("parseExecutionPolicyBootstrapEnv", () => {
     expect(parsed?.kubernetesConfig.timeoutMs).toBeUndefined();
   });
 
+  it("reads PAPERCLIP_K8S_DEFAULT_RESOURCES into kubernetesConfig.defaultResources", () => {
+    const parsed = parseExecutionPolicyBootstrapEnv(
+      env({
+        PAPERCLIP_EXECUTION_MODE: "kubernetes",
+        PAPERCLIP_K8S_DEFAULT_RESOURCES: '{"requests":{"cpu":"500m","memory":"1Gi"},"limits":{"cpu":"4","memory":"4Gi"}}',
+      }),
+    );
+    expect(parsed?.kubernetesConfig.defaultResources).toEqual({
+      requests: { cpu: "500m", memory: "1Gi" },
+      limits: { cpu: "4", memory: "4Gi" },
+    });
+    expect(parseExecutionPolicyBootstrapEnv(env({ PAPERCLIP_EXECUTION_MODE: "kubernetes" }))?.kubernetesConfig.defaultResources)
+      .toBeUndefined();
+  });
+
+  it.each([
+    ["not JSON", "{requests"],
+    ["an array", "[]"],
+    ["an unknown section", '{"request":{"memory":"1Gi"}}'],
+    ["an unknown resource", '{"requests":{"gpu":"1"}}'],
+    ["a malformed quantity", '{"limits":{"memory":"4 GB"}}'],
+    ["a number instead of a quantity string", '{"limits":{"memory":4}}'],
+  ])("throws when PAPERCLIP_K8S_DEFAULT_RESOURCES is %s", (_why, value) => {
+    expect(() =>
+      parseExecutionPolicyBootstrapEnv(env({ PAPERCLIP_EXECUTION_MODE: "kubernetes", PAPERCLIP_K8S_DEFAULT_RESOURCES: value })),
+    ).toThrow(/PAPERCLIP_K8S_DEFAULT_RESOURCES/);
+  });
+
   it("throws when PAPERCLIP_K8S_RPC_TIMEOUT_MS is not a positive integer", () => {
     expect(() =>
       parseExecutionPolicyBootstrapEnv(
@@ -131,6 +160,37 @@ describe("parseExecutionPolicyBootstrapEnv", () => {
         env({ PAPERCLIP_EXECUTION_MODE: "kubernetes", PAPERCLIP_K8S_RPC_TIMEOUT_MS: "abc" }),
       ),
     ).toThrow(/PAPERCLIP_K8S_RPC_TIMEOUT_MS/);
+  });
+
+  it("allows no other sandbox provider unless one is listed", () => {
+    const parsed = parseExecutionPolicyBootstrapEnv(env({ PAPERCLIP_EXECUTION_MODE: "kubernetes" }));
+    expect(parsed?.allowedSandboxProviders).toEqual([]);
+  });
+
+  it("parses PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS", () => {
+    const parsed = parseExecutionPolicyBootstrapEnv(
+      env({
+        PAPERCLIP_EXECUTION_MODE: "kubernetes",
+        PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS: "mac-lanes, e2b,mac-lanes",
+      }),
+    );
+    expect(parsed?.allowedSandboxProviders).toEqual(["mac-lanes", "e2b"]);
+  });
+
+  it("refuses kubernetes or a malformed key in the allowed providers", () => {
+    for (const value of ["kubernetes", "Mac Lanes", "../x"]) {
+      expect(() =>
+        parseExecutionPolicyBootstrapEnv(
+          env({ PAPERCLIP_EXECUTION_MODE: "kubernetes", PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS: value }),
+        ),
+      ).toThrow(/PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS/);
+    }
+  });
+
+  it("refuses allowed providers without the kubernetes execution mode", () => {
+    expect(() =>
+      parseExecutionPolicyBootstrapEnv(env({ PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS: "mac-lanes" })),
+    ).toThrow(/PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS/);
   });
 });
 
@@ -149,6 +209,10 @@ describe("applyExecutionPolicyBootstrap", () => {
 
     expect(result).toEqual({ executionMode: "kubernetes", companiesConfigured: 3 });
     expect(ensureKubernetesEnvironment).toHaveBeenCalledTimes(3);
+    expect(updateGeneral).toHaveBeenCalledWith({
+      executionMode: "kubernetes",
+      allowedSandboxProviders: ["mac-lanes"],
+    });
   });
 
   it("throws when at least one company fails, after attempting every company", async () => {

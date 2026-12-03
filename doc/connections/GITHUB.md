@@ -74,6 +74,252 @@ If an unapproved enrollment link expires, return to setup and select
 live pending enrollment or replaces an expired one; this does not revoke or
 repeat an existing instance approval.
 
+### Operator-owned GitHub App
+
+A self-hosted operator can use their own GitHub App instead of enrolling with
+Paperclip Cloud. The server reads the App private key from a file and mints a
+one-hour installation access token for git, `gh` and checkouts; agents only
+receive that token through the brokered launchers, never the key. Tokens are
+cached per App installation and refreshed ten minutes before expiry. Tokens are
+never logged.
+
+There are two configuration forms. Use one of them, not both: if
+`PAPERCLIP_GITHUB_APPS_FILE` and any `PAPERCLIP_GITHUB_APP_*` variable are both
+set, the server refuses to start.
+
+#### One App per company (recommended for several companies)
+
+Give each company its own GitHub App, installed only on that company's
+repositories. GitHub then sees a different bot identity per company, and
+repository rules can tell companies apart (for example, a ruleset that lets
+only one company's App bypass required reviews). Set
+`PAPERCLIP_GITHUB_APPS_FILE` to a JSON file:
+
+```json
+{
+  "apps": [
+    {
+      "companyId": "a9d886a3-e526-461c-95d6-d2d0d6b6c722",
+      "appId": "5462605",
+      "installationId": "175009740",
+      "privateKeyFile": "/var/run/paperclip-github-apps/apply/private-key.pem",
+      "webhookSecretFile": "/var/run/paperclip-github-apps/apply/webhook-secret",
+      "repositories": ["xlab-deployments"]
+    }
+  ]
+}
+```
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `companyId` | yes | Paperclip company UUID. Each company appears at most once |
+| `appId` | yes | GitHub App ID (string or integer). Each App appears at most once |
+| `installationId` | yes | The App's installation on the company's account. Each appears at most once |
+| `privateKeyFile` | yes | Absolute path to the App private key (PEM), e.g. a mounted secret |
+| `webhookSecretFile` | no | Absolute path to the App webhook secret, for host-side webhook verification |
+| `repositories` | no | Repository names (no owner) to scope each token to |
+
+The file holds only IDs and paths. Keys and webhook secrets stay in their own
+files. The server validates the file and reads every key and webhook secret at
+startup. It refuses to start on any error: unreadable or invalid JSON, an
+unknown key, a malformed ID, a company, App or installation listed twice, a
+relative path, an unreadable or non-PEM private key, or an empty webhook
+secret. The file is read once; restart the server after you change it. Key
+files are read again whenever a token is minted, so a rotated key needs no
+restart.
+
+A company that is not in the file has no App. It falls through the identity
+resolution order below exactly as before.
+
+#### The shared approvals App (for merge-gate plugins)
+
+The same file can name one more App, separate from every company App, whose
+only job is posting gate results that repository rulesets can pin to its
+integration id (a merge gate: an `approval` commit status posted when a
+reviewer approves in Paperclip). Plugins with the `github.approvals.token`
+capability call `ctx.githubApp.getApprovalsToken({ repository: "owner/name" })`
+and receive an installation token scoped to that one repository, with
+`statuses: write`, `pull_requests: write`, `issues: write` and `contents`,
+`metadata: read`. They never receive the key or a JWT. The App and its
+installation must grant all of these: GitHub refuses to mint a token that asks
+for more than the installation accepted. `pull_requests: write` is what lets a
+gate put a removed label back on a pull request; with only `issues: write`
+GitHub answers `403 Resource not accessible by integration`.
+
+```json
+{
+  "apps": [ ... ],
+  "approvalsApp": {
+    "appId": "123456",
+    "installationId": "7890123",
+    "owner": "my-org",
+    "privateKeyFile": "/var/run/paperclip-github-approvals/private-key.pem",
+    "companies": {
+      "a9d886a3-e526-461c-95d6-d2d0d6b6c722": ["deployments", "infrastructure"],
+      "0b6f3c0e-1c1d-4c39-9d43-6a3f9d1c2e01": ["web-app"]
+    }
+  }
+}
+```
+
+`companies` is the operator's allowlist: a plugin acting for a company gets
+tokens only for that company's repositories under `owner`; any other request
+is refused and recorded in the activity log. `apps` may be omitted when the
+file only names the approvals App. Unlike the company Apps, a broken
+`approvalsApp` entry never stops the server: startup logs a warning and every
+token request fails with a clear error, so a key-placement mistake can't take
+Paperclip down. The approvals App's `appId` must differ from every company
+App's.
+
+#### One App for an allow-list of companies
+
+| Variable | Meaning |
+| --- | --- |
+| `PAPERCLIP_GITHUB_APP_ID` | App ID |
+| `PAPERCLIP_GITHUB_APP_INSTALLATION_ID` | Installation to mint tokens for |
+| `PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE` | Path to the App private key (PEM), e.g. a mounted secret |
+| `PAPERCLIP_GITHUB_APP_COMPANY_IDS` | Comma-separated companies allowed to use it |
+| `PAPERCLIP_GITHUB_APP_REPOSITORIES` | Optional repository names to scope each token to |
+
+This form is unchanged. All allow-listed companies share one bot identity and
+one token. A partial configuration, unreadable key or missing installation
+fails closed when a token is needed; the server logs a warning at startup but
+still starts. This form has no webhook secret.
+
+#### Behaviour common to both forms
+
+The App applies only to companies with no managed GitHub connection, and only
+to runs whose trust policy allows GitHub credentials. Commits are attributed to
+`<app-slug>[bot]`.
+
+#### GitHub App permissions
+
+Create each App with these repository permissions:
+
+| Permission | Access | Used by |
+| --- | --- | --- |
+| Metadata | Read | Required by GitHub for every App |
+| Contents | Read and write | Clone, fetch and push |
+| Pull requests | Read and write | Open, update and review pull requests |
+| Issues | Read and write | GitHub plugin: issue and comment sync (forthcoming) |
+| Checks | Read | GitHub plugin: CI status on pull requests (forthcoming) |
+| Commit statuses | Read | GitHub plugin: legacy CI status (forthcoming) |
+
+Grant **Workflows** write only if agents must change `.github/workflows/`.
+Install the App only on the company's own repositories (**Only select
+repositories**).
+
+#### Agent token profiles
+
+Each agent has a GitHub token profile in `permissions.githubTokenProfile`.
+Set it in the agent's `permissions` in `.paperclip.yaml`, or with
+`PATCH /api/agents/{id}/permissions`. Only the board or the CEO can change it.
+
+| Profile | Token permissions | Typical agents |
+| --- | --- | --- |
+| `write` (default) | All permissions of the installation | Engineers, release managers |
+| `review` | Contents, Checks, Commit statuses: read. Pull requests, Issues: write | Code reviewers |
+| `read-only` | Contents, Pull requests, Checks, Commit statuses: read. Issues: write | Verifiers |
+
+Paperclip mints `review` and `read-only` tokens with GitHub's per-token
+`permissions`. GitHub itself refuses writes that the profile does not allow.
+For example, `git push` with a `review` token gets HTTP 403. Tokens are cached
+per company, App installation and profile.
+
+An agent with `review` or `read-only` gets only these App tokens. Personal and
+dedicated connection tokens, company-secret tokens and server environment
+tokens cannot be down-scoped, so Paperclip does not give them to the agent. If
+the company has no App, the agent gets no GitHub credential. A value that is
+not one of the three profiles is treated as `read-only`.
+
+```yaml
+agents:
+  code-reviewer:
+    permissions:
+      githubTokenProfile: review
+```
+
+#### Webhooks (forthcoming GitHub plugin)
+
+A Paperclip GitHub plugin will receive App webhooks and sync GitHub with
+Paperclip. It is not available yet. When it is:
+
+1. In the App settings, enable **Active** under **Webhook**.
+2. Set the **Webhook URL** to
+   `https://<paperclip-host>/api/plugins/<pluginId>/webhooks/<endpointKey>`.
+   The plugin documents its `pluginId` and `endpointKey`.
+3. Generate a random **Webhook secret**. Store it in a secret file and set
+   `webhookSecretFile` for the App.
+4. Subscribe to these events: **Pull request**, **Pull request review**,
+   **Pull request review comment**, **Issues**, **Issue comment**, **Push**,
+   **Check suite**, **Check run** and **Status**. The final list is set by the
+   plugin.
+
+The plugin never reads App private keys or webhook secrets. Plugins use these
+host services, each behind its own capability:
+
+- `ctx.githubApp.getInstallationToken()` (`github.app.token`) returns a
+  short-lived installation token for the current invocation's company, or
+  `null` when that company has no App. A request for any other company is
+  denied.
+- `ctx.githubApp.verifyWebhook({ headers, rawBody })`
+  (`github.app.webhooks.verify`) checks `X-Hub-Signature-256` on the host
+  against the App named by `X-GitHub-Hook-Installation-Target-ID`. It returns
+  the App's company only when the signature is valid and the delivery is for
+  the configured installation. The plugin must deduplicate on
+  `X-GitHub-Delivery`, because a valid signature does not prevent replay.
+- `ctx.githubApp.recordPushEvidence({ headers, rawBody })`
+  (`github.push-provenance.record`) records GitHub's own `push` evidence
+  (repository, ref, before and after SHAs, `forced`, `sender.login`,
+  `sender.type`). The host re-verifies the
+  signature and takes the company from the verified App. Redelivery is
+  idempotent.
+- `ctx.githubApp.listBranchUpdates({ repository, ref, afterSha?, cursor?, limit? })`
+  (`github.push-provenance.read`) says which run updated a branch of the
+  invocation's company. See "Push provenance" below.
+
+### Push provenance
+
+A run's managed `git` launcher reports each `git push` it makes to
+`POST /runtime-tools/github/push-attempts`, using the run's GitHub capability.
+The launcher reads the ref updates it actually sent (full SHAs) and the
+remote's per-ref `ok`/`ng` report from git's own packet trace, written to a
+private temporary file that is deleted afterwards. Company, run, agent and
+originating issue come from the run's authentication and its `heartbeat_runs`
+row, never from the request body. A ref the remote rejected is stored as
+`failed` and never counts. A push that sends no update records nothing. The
+report never changes the exit status of `git push`.
+
+Each `before -> after` transition of a ref is one update record and each run's
+report is one attempt record, stored company-scoped under the terminal
+`github_push_provenance` provider key in `external_objects` (no foreign keys to
+runs, so pruning a run cannot erase what it pushed, and `isTerminal: true` with
+`nextRefreshAt: null` so background refresh never touches them).
+`listBranchUpdates` works out each update's state when it is read:
+
+| State | Meaning |
+| --- | --- |
+| `attempted` | One or more runs reported it; GitHub's evidence has not arrived. |
+| `confirmed` | GitHub's evidence matches exactly one run's report. Only this state names a single `agentId`/`runId`/`issueId`. |
+| `unattributed` | GitHub reported it and no run did. Examples: the web UI, the REST API, an unmanaged client, or a report that failed. |
+| `ambiguous` | Two or more runs reported the same transition. All of them are listed in `pushers`. |
+
+Every update evidenced by GitHub also carries `githubSenderLogin` and
+`githubSenderType`: the `sender.login` and `sender.type` (`User`, `Bot`,
+`Organization`, ...) of the first verified `push` delivery for that transition.
+A later delivery never overwrites them. They are null before evidence arrives,
+when the payload has no usable sender, and for evidence recorded before the
+host stored senders. The sender is GitHub's account, not a Paperclip identity:
+a gate may use a `User` sender to accept an `unattributed` human push, but a
+null or `Bot` sender, or a login of one of the company's own agents, gives no
+such assurance.
+
+Pages are oldest first. `complete` is true only when `nextCursor` is null, and
+there is no silent cap. A merge gate must treat anything short of a complete
+read in which every relevant update is `confirmed` as pending, and must treat
+every listed pusher as an implementer. Updates are never removed, so a later
+push or force-push cannot erase an earlier one.
+
 ## Identity resolution
 
 Fresh setup does not reuse an archived personal connection found by name and
@@ -89,8 +335,10 @@ and webhook binding uses the same order:
 2. The active personal GitHub grant owned by the run's `responsibleUserId`.
 3. For automated work without a responsible user, a personal grant only when
    an existing standing delegation names the agent.
-4. Legacy `GH_TOKEN`/`GITHUB_TOKEN` only when no managed GitHub connection is
-   configured for the company.
+4. When no managed GitHub connection is configured for the company: a company
+   `GITHUB_TOKEN`/`GH_TOKEN` secret for server-side checkouts, then the
+   operator's own GitHub App (below), then the legacy server
+   `GH_TOKEN`/`GITHUB_TOKEN`.
 
 An unavailable or ambiguous managed identity fails visibly. It never falls
 through to another person, an organization credential, or a legacy token.

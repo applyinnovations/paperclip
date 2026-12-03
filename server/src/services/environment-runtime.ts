@@ -131,6 +131,8 @@ import {
   type SandboxOrphanCleanupSpool,
 } from "./sandbox-orphan-cleanup-spool.js";
 import { logger } from "../middleware/logger.js";
+import { withoutServerProcessEnv } from "./remote-command-env.js";
+import { getSandboxTransferLimiter } from "./sandbox-transfer-limiter.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 // The constant error kind for the durable orphan-cleanup-write-failed log. The
@@ -2586,6 +2588,22 @@ function createSandboxEnvironmentDriver(
         if (exportResume) {
           const pluginId = pluginProvider.resolved.plugin.id;
           if (!pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentStopLease")) {
+            if (input.lease.providerLeaseId && pluginWorkerVerifiesLifecycleMethod(pluginId, "environmentInspectLease")) {
+              await assertExportResumeOwnership();
+              const observed = await pluginWorkerManager.call(pluginId, "environmentInspectLease", {
+                driverKey: recordedProvider,
+                companyId: input.lease.companyId,
+                environmentId: input.lease.environmentId ?? "",
+                issueId: input.lease.issueId,
+                config: workerConfig,
+                providerLeaseId: input.lease.providerLeaseId,
+                leaseMetadata: input.lease.metadata ?? {},
+              }, 15_000);
+              const verified = remoteTerminationReceipt(input.lease, observed);
+              if (verified?.state === "destroyed" || verified?.state === "stopped") {
+                return observed;
+              }
+            }
             throw new Error("Workspace export recovery requires verified stop-only cleanup.");
           }
           await assertExportResumeOwnership();
@@ -2595,7 +2613,8 @@ function createSandboxEnvironmentDriver(
             config: workerConfig, providerLeaseId: input.lease.providerLeaseId,
             leaseMetadata: input.lease.metadata ?? {}, cancelActiveWork: true, resourceDisposition: "stop_and_retain",
           }, Math.min(resolvePluginSandboxRpcTimeoutMs(workerConfig) ?? 60_000, 60_000)));
-          if (!acceptedStopOnlyReceipt(input.lease, receipt)) {
+          const verified = remoteTerminationReceipt(input.lease, receipt);
+          if (verified?.state !== "stopped" && verified?.state !== "destroyed") {
             throw new Error("Workspace export recovery did not confirm the retained sandbox stopped.");
           }
           return receipt;
@@ -2681,7 +2700,8 @@ function createSandboxEnvironmentDriver(
         if (!pinnedPluginId) return true; // Permanent invalid intent, never a by-key fallback.
         const pinned = await resolvePluginSandboxProviderDriverById({ db, pluginId: pinnedPluginId, driverKey: recordedProvider });
         return Boolean(pinned?.plugin.status === "ready" && pluginWorkerManager.isRunning(pinned.plugin.id)
-          && pluginWorkerVerifiesLifecycleMethod(pinned.plugin.id, "environmentStopLease"));
+          && (pluginWorkerVerifiesLifecycleMethod(pinned.plugin.id, "environmentStopLease")
+            || pluginWorkerVerifiesLifecycleMethod(pinned.plugin.id, "environmentInspectLease")));
       }
       // A failed creation is torn down by the plugin that created it, so probe
       // that plugin. A missing or not-ready pinned plugin is a transient window.
@@ -4765,7 +4785,7 @@ export function environmentRuntimeService(
       if (!driver.execute) {
         throw new Error(`Environment driver "${driver.driver}" does not support command execution.`);
       }
-      return await driver.execute(input);
+      return await driver.execute(withoutServerProcessEnv(driver.driver, input, logger));
     },
 
     supportsSync(input: EnvironmentDriverLeaseInput): boolean {
@@ -4798,7 +4818,8 @@ export function environmentRuntimeService(
       if (!driver.syncIn) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
       }
-      return await driver.syncIn(input);
+      const syncIn = driver.syncIn.bind(driver);
+      return await getSandboxTransferLimiter().run(() => syncIn(input));
     },
 
     async syncOut(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {
@@ -4806,7 +4827,8 @@ export function environmentRuntimeService(
       if (!driver.syncOut) {
         throw new Error(`Environment driver "${driver.driver}" does not support native file sync.`);
       }
-      return await driver.syncOut(input);
+      const syncOut = driver.syncOut.bind(driver);
+      return await getSandboxTransferLimiter().run(() => syncOut(input));
     },
 
     async openDuplexChannel(

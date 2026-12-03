@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createIssueThreadInteractionSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { createIssueThreadInteractionSchema, parseReviewedSha, parseReviewedShas, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
   RunStartupStage,
   PaperclipPluginManifestV1,
@@ -46,6 +46,7 @@ import type {
   PluginLocalFolderEntry,
   PluginLocalFolderStatus,
   PluginAccessMember,
+  PluginIssueExecutionDecision,
   PrincipalPermissionGrant,
   PermissionKey,
   PrincipalType,
@@ -123,6 +124,22 @@ export interface TestHarness {
     issues?: Issue[];
     issueComments?: IssueComment[];
     issueInteractions?: IssueThreadInteraction[];
+    /**
+     * Execution-policy stage decisions for `ctx.issues.listExecutionDecisions`.
+     * Omit `reviewedSha` to derive it from `body` as the host does. Omit
+     * `reviewedShaSource` / `reviewedShaAttestedAt` to derive them: a SHA
+     * that matches the body is `"body"`, any other is `"attestation"`.
+     * Omit `reviewedShas` to derive it: every body line for a `"body"` SHA,
+     * the one attested SHA otherwise.
+     */
+    issueExecutionDecisions?: Array<
+      Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShas" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
+        reviewedSha?: string | null;
+        reviewedShas?: string[];
+        reviewedShaSource?: PluginIssueExecutionDecision["reviewedShaSource"];
+        reviewedShaAttestedAt?: string | null;
+      }
+    >;
     issueAttachments?: Array<IssueAttachment & { contentBase64?: string }>;
     approvals?: Approval[];
     agents?: Agent[];
@@ -533,6 +550,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const blockedByIssueIds = new Map<string, string[]>();
   const issueComments = new Map<string, IssueComment[]>();
   const issueInteractions = new Map<string, IssueThreadInteraction[]>();
+  const issueExecutionDecisions = new Map<string, PluginIssueExecutionDecision[]>();
   const issueAttachments = new Map<string, IssueAttachment[]>();
   const attachmentContentById = new Map<string, string>();
   const approvals = new Map<string, Approval>();
@@ -977,6 +995,29 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async resolve(secretRef) {
         requireCapability(manifest, capabilitySet, "secrets.read-ref");
         return `resolved:${secretRef}`;
+      },
+    },
+    githubApp: {
+      // The harness has no operator GitHub Apps: tokens resolve null and deliveries fail closed.
+      async getInstallationToken() {
+        requireCapability(manifest, capabilitySet, "github.app.token");
+        return null;
+      },
+      async verifyWebhook() {
+        requireCapability(manifest, capabilitySet, "github.app.webhooks.verify");
+        return { verified: false, reason: "not_configured" };
+      },
+      async getApprovalsToken() {
+        requireCapability(manifest, capabilitySet, "github.approvals.token");
+        return null;
+      },
+      async recordPushEvidence() {
+        requireCapability(manifest, capabilitySet, "github.push-provenance.record");
+        return { recorded: false, reason: "not_configured" };
+      },
+      async listBranchUpdates() {
+        requireCapability(manifest, capabilitySet, "github.push-provenance.read");
+        return { updates: [], nextCursor: null, complete: true };
       },
     },
     activity: {
@@ -1807,6 +1848,11 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return (issueComments.get(issueId) ?? []).map((comment) =>
           comment.deletedAt ? { ...comment, body: "", presentation: null, metadata: null } : comment
         );
+      },
+      async listExecutionDecisions(issueId, companyId) {
+        requireCapability(manifest, capabilitySet, "issues.read");
+        if (!isInCompany(issues.get(issueId), companyId)) return [];
+        return (issueExecutionDecisions.get(issueId) ?? []).map((decision) => ({ ...decision }));
       },
       async createComment(issueId, body, companyId, options) {
         requireCapability(manifest, capabilitySet, "issue.comments.create");
@@ -2672,6 +2718,25 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const list = issueInteractions.get(row.issueId) ?? [];
         list.push(row);
         issueInteractions.set(row.issueId, list);
+      }
+      for (const row of input.issueExecutionDecisions ?? []) {
+        const list = issueExecutionDecisions.get(row.issueId) ?? [];
+        const bodySha = parseReviewedSha(row.body);
+        const reviewedSha = row.reviewedSha === undefined ? bodySha : row.reviewedSha;
+        const reviewedShaSource = row.reviewedShaSource !== undefined
+          ? row.reviewedShaSource
+          : reviewedSha === null ? null : reviewedSha === bodySha ? "body" : "attestation";
+        const reviewedShas = row.reviewedShas
+          ?? (reviewedSha === null ? [] : reviewedShaSource === "body" ? parseReviewedShas(row.body) : [reviewedSha]);
+        list.push({
+          ...row,
+          reviewedSha,
+          reviewedShas,
+          reviewedShaSource,
+          reviewedShaAttestedAt: row.reviewedShaAttestedAt ?? null,
+        });
+        list.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+        issueExecutionDecisions.set(row.issueId, list);
       }
       for (const row of input.issueAttachments ?? []) {
         const { contentBase64, ...attachment } = row;

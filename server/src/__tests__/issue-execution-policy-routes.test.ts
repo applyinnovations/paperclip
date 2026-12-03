@@ -10,6 +10,8 @@ const mockIssueService = vi.hoisted(() => ({
   getByIdForUpdate: vi.fn(),
   findOpenAncestorCreatedByAgent: vi.fn(async () => null),
   assertCheckoutOwner: vi.fn(),
+  count: vi.fn(async () => 1),
+  create: vi.fn(),
   update: vi.fn(),
   createChild: vi.fn(),
   addComment: vi.fn(),
@@ -18,6 +20,9 @@ const mockIssueService = vi.hoisted(() => ({
   listWakeableBlockedDependents: vi.fn(),
   getWakeableParentAfterChildCompletion: vi.fn(),
   getCurrentScheduledRetry: vi.fn(async (): Promise<{ status: string } | null> => null),
+}));
+const mockProjectService = vi.hoisted(() => ({
+  getById: vi.fn(),
 }));
 
 const mockHeartbeatService = vi.hoisted(() => ({
@@ -88,6 +93,13 @@ function registerModuleMocks() {
     RunnerGoalActionError: class RunnerGoalActionError extends Error {},
     RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
   }));
+  // APP-783: transitions on multi-participant stages query participant loads
+  // (select ... groupBy), which the hand-rolled db mock above cannot answer.
+  // No loads means first-eligible-participant selection; these route tests
+  // pick participants explicitly. stage-participant-loads.test.ts covers loads.
+  vi.doMock("../services/stage-participant-loads.js", () => ({
+    loadStageParticipantLoads: vi.fn(async () => ({})),
+  }));
 
   vi.doMock("../services/index.js", () => ({
     companyService: () => ({
@@ -156,7 +168,7 @@ function registerModuleMocks() {
     issueService: () => mockIssueService,
     issueThreadInteractionService: () => mockIssueThreadInteractionService,
     logActivity: mockLogActivity,
-    projectService: () => ({}),
+    projectService: () => mockProjectService,
     routineService: () => ({
       syncRunStatusForIssue: vi.fn(async () => undefined),
     }),
@@ -265,6 +277,24 @@ describe("issue execution policy routes", () => {
           permissions: null,
         }]).then(onFulfilled, onRejected),
     }));
+    mockIssueService.create.mockResolvedValue({
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      companyId: "company-1",
+      identifier: "PAP-1003",
+      title: "Created issue",
+      status: "todo",
+      projectId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      assigneeAgentId: null,
+      assigneeUserId: null,
+      createdAt: new Date(),
+    });
+    mockProjectService.getById.mockResolvedValue({
+      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      companyId: "company-1",
+      name: "Gated project",
+      visibility: "open",
+      executionWorkspacePolicy: null,
+    });
     mockIssueService.createChild.mockResolvedValue({
       issue: {
         id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -280,6 +310,7 @@ describe("issue execution policy routes", () => {
         ? true
         : input.actor?.type === "agent" && [
             "company_scope:read",
+            "project:read",
             "issue:read",
             "issue:mutate",
             "runtime:manage",
@@ -1079,6 +1110,144 @@ describe("issue execution policy routes", () => {
     expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
   });
 
+  it("lets the pending review participant schedule a monitor without dissolving the review stage", async () => {
+    // APP-448: a reviewer waiting on CI for the new head leaves a monitor on
+    // the review stage. A monitor-only policy body must merge onto the stored
+    // policy, not replace it and drop the stage the review is pending on.
+    const policy = normalizeIssueExecutionPolicy({
+      commentRequired: true,
+      stages: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "review",
+          participants: [{ type: "agent", agentId: "33333333-3333-4333-8333-333333333333" }],
+        },
+      ],
+    })!;
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-1012",
+      title: "Review waiting on CI",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: "11111111-1111-4111-8111-111111111111",
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: "33333333-3333-4333-8333-333333333333" },
+        returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+      monitorAttemptCount: 0,
+      monitorNextCheckAt: null,
+      monitorLastTriggeredAt: null,
+      monitorNotes: null,
+      monitorScheduledBy: null,
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...issue,
+      ...patch,
+      updatedAt: new Date(),
+    }));
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    }))
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        executionPolicy: {
+          monitor: {
+            nextCheckAt: "2026-12-01T12:00:00.000Z",
+            kind: "external_service",
+            serviceName: "tekton",
+            externalRef: "image-build-all-lpbbg",
+            notes: "Approve once CI is green on head ab0a5d8.",
+          },
+        },
+      });
+
+    expect(res.status).toBe(200);
+    const updatePatch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(updatePatch.status ?? "in_review").toBe("in_review");
+    expect(updatePatch.assigneeAgentId ?? issue.assigneeAgentId).toBe("33333333-3333-4333-8333-333333333333");
+    expect(updatePatch.monitorNextCheckAt).toEqual(new Date("2026-12-01T12:00:00.000Z"));
+    expect(updatePatch.executionPolicy).toMatchObject({
+      commentRequired: true,
+      stages: [expect.objectContaining({ id: "11111111-1111-4111-8111-111111111111", type: "review" })],
+      monitor: expect.objectContaining({ nextCheckAt: "2026-12-01T12:00:00.000Z", scheduledBy: "assignee" }),
+    });
+    expect(updatePatch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: "11111111-1111-4111-8111-111111111111",
+      currentParticipant: { type: "agent", agentId: "33333333-3333-4333-8333-333333333333" },
+      monitor: expect.objectContaining({ status: "scheduled" }),
+    });
+  });
+
+  it("points a pending review participant at a monitor when it tries an unblock descriptor", async () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "review",
+          participants: [{ type: "agent", agentId: "33333333-3333-4333-8333-333333333333" }],
+        },
+      ],
+    })!;
+    mockIssueService.getById.mockResolvedValue({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_review",
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-1013",
+      title: "Review waiting on CI",
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: "11111111-1111-4111-8111-111111111111",
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: "33333333-3333-4333-8333-333333333333" },
+        returnAssignee: { type: "agent", agentId: "44444444-4444-4444-8444-444444444444" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    });
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    }))
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({
+        unblockDescriptor: {
+          owner: { agentId: "33333333-3333-4333-8333-333333333333" },
+          action: "Approve once CI is green.",
+        },
+      });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error).toContain("unblockDescriptor requires blocked status");
+    expect(res.body.error).toContain("executionPolicy.monitor");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
   it("dissolves the review when a board user reassigns an in_review task to a non-participant", async () => {
     const policy = normalizeIssueExecutionPolicy({
       stages: [
@@ -1303,6 +1472,128 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  it.each([
+    ["a board user's explicit null policy opts out of", undefined, { executionPolicy: null }, true],
+    ["a board user's omitted policy keeps", undefined, {}, false],
+    [
+      "a non-board agent's explicit null policy still keeps",
+      {
+        type: "agent" as const,
+        agentId: "33333333-3333-4333-8333-333333333333",
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      },
+      { executionPolicy: null },
+      false,
+    ],
+    [
+      "a non-board agent's omitted policy keeps",
+      {
+        type: "agent" as const,
+        agentId: "33333333-3333-4333-8333-333333333333",
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      },
+      {},
+      false,
+    ],
+  ])("%s the project's default stages on child creation", async (_label, actor, policyField, skip) => {
+    if (actor) mockAccessService.hasPermission.mockResolvedValue(true);
+    mockIssueService.getById.mockResolvedValue({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_progress",
+      assigneeAgentId: "11111111-1111-4111-8111-111111111111",
+      assigneeUserId: null,
+      createdByUserId: "local-board",
+      identifier: "PAP-1001",
+      title: "Parent issue",
+      executionPolicy: null,
+      executionState: null,
+    });
+
+    const res = await request(await createApp(actor))
+      .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/children")
+      .send({ title: "Release", ...policyField });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.createChild.mock.calls[0]?.[1]).toMatchObject({ skipProjectDefaultExecutionStages: skip });
+  });
+
+  it.each([
+    ["a board user's explicit null policy opts out of", undefined, { executionPolicy: null }, true],
+    ["a board user's omitted policy keeps", undefined, {}, false],
+    [
+      "a non-board agent's explicit null policy still keeps",
+      {
+        type: "agent" as const,
+        agentId: "33333333-3333-4333-8333-333333333333",
+        companyId: "company-1",
+        runId: null,
+      },
+      { executionPolicy: null },
+      false,
+    ],
+    [
+      "a non-board agent's omitted policy keeps",
+      {
+        type: "agent" as const,
+        agentId: "33333333-3333-4333-8333-333333333333",
+        companyId: "company-1",
+        runId: null,
+      },
+      {},
+      false,
+    ],
+  ])("%s the project's default stages on issue creation", async (_label, actor, policyField, skip) => {
+    if (actor) mockAccessService.hasPermission.mockResolvedValue(true);
+    const res = await request(await createApp(actor))
+      .post("/api/companies/company-1/issues")
+      .send({
+        title: "Project task",
+        projectId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        ...policyField,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.create.mock.calls[0]?.[1]).toMatchObject({
+      projectId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      skipProjectDefaultExecutionStages: skip,
+    });
+  });
+
+  it("honors a board user's custom executionPolicy on issue creation", async () => {
+    const customPolicy = {
+      stages: [
+        {
+          type: "approval" as const,
+          participants: [{ type: "agent" as const, agentId: "44444444-4444-4444-8444-444444444444" }],
+        },
+      ],
+    };
+
+    const res = await request(await createApp())
+      .post("/api/companies/company-1/issues")
+      .send({
+        title: "Board custom policy task",
+        projectId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        executionPolicy: customPolicy,
+      });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(mockIssueService.create.mock.calls[0]?.[1]).toMatchObject({
+      skipProjectDefaultExecutionStages: false,
+      executionPolicy: expect.objectContaining({
+        stages: [
+          expect.objectContaining({
+            type: "approval",
+            participants: [expect.objectContaining({ agentId: "44444444-4444-4444-8444-444444444444" })],
+          }),
+        ],
+      }),
+    });
+  });
+
   it("rejects child monitor scheduling by a non-assignee agent even with task assignment permission", async () => {
     mockAccessService.hasPermission.mockResolvedValue(true);
     mockIssueService.getById.mockResolvedValue({
@@ -1391,5 +1682,442 @@ describe("issue execution policy routes", () => {
         details: expect.not.objectContaining({ externalRef: expect.anything() }),
       }),
     );
+  });
+
+  describe("mandatory structured review decisions", () => {
+    const executorAgentId = "33333333-3333-4333-8333-333333333333";
+    const reviewerAgentId = "44444444-4444-4444-8444-444444444444";
+    const reviewStageId = "11111111-1111-4111-8111-111111111111";
+
+    function reviewStagePolicy() {
+      return normalizeIssueExecutionPolicy({
+        stages: [
+          {
+            id: reviewStageId,
+            type: "review",
+            participants: [{ type: "agent", agentId: reviewerAgentId }],
+          },
+        ],
+      })!;
+    }
+
+    function mockAgentRunAndDecisions(agentId: string, decisionRows: unknown[] = []) {
+      const makeWhere = (rows: unknown[]) => ({
+        for: () => ({
+          then: (onFulfilled: (r: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+            Promise.resolve(rows).then(onFulfilled, onRejected),
+        }),
+        then: (onFulfilled: (r: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
+          Promise.resolve(rows).then(onFulfilled, onRejected),
+      });
+      mockDbSelectFrom.mockImplementation(((table?: unknown) => {
+        const tableName = table && typeof table === "object" ? getTableName(table as any) : null;
+        if (tableName === "issue_execution_decisions") {
+          return { where: () => makeWhere(decisionRows) };
+        }
+        return {
+          where: () => makeWhere([{
+            id: "55555555-5555-4555-8555-555555555555",
+            companyId: "company-1",
+            agentId,
+            contextSnapshot: { issueId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" },
+            permissions: null,
+          }]),
+        };
+      }) as any);
+    }
+
+    it("rejects an agent patching status: done when executionState says completed but issue_execution_decisions has no approved row", async () => {
+      const policy = reviewStagePolicy();
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_progress",
+        assigneeAgentId: executorAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1020",
+        title: "Stale completed state without approved row",
+        executionPolicy: policy,
+        executionState: {
+          status: "completed",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: executorAgentId },
+          completedStageIds: [reviewStageId],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockAgentRunAndDecisions(executorAgentId, [
+        {
+          id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          stageId: reviewStageId,
+          outcome: "changes_requested",
+          createdAt: new Date("2026-11-26T00:00:00.000Z"),
+        },
+      ]);
+
+      const res = await request(await createApp({
+        type: "agent",
+        agentId: executorAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "done" });
+
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("Reviewed-SHA");
+      expect(res.body.error).toContain('decision: "approve"');
+      expect(res.body.details).toMatchObject({
+        code: "unsatisfied_execution_policy_stages",
+        unsatisfiedStages: [
+          expect.objectContaining({
+            stageId: reviewStageId,
+            stageType: "review",
+            approvalsRecorded: 0,
+            lastOutcome: "changes_requested",
+          }),
+        ],
+      });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects an agent self-skipping an unsatisfied review stage via PATCH status: done", async () => {
+      const policy = reviewStagePolicy();
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_progress",
+        assigneeAgentId: reviewerAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1021",
+        title: "Self-review auto-skip attempt",
+        executionPolicy: policy,
+        executionState: null,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockAgentRunAndDecisions(reviewerAgentId, []);
+
+      const res = await request(await createApp({
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "done" });
+
+      expect(res.status).toBe(422);
+      expect(res.body.details).toMatchObject({
+        code: "unsatisfied_execution_policy_stages",
+      });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects an agent attempting to strip unsatisfied executionPolicy stages", async () => {
+      const policy = reviewStagePolicy();
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_progress",
+        assigneeAgentId: executorAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1022",
+        title: "Policy strip bypass attempt",
+        executionPolicy: policy,
+        executionState: null,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+
+      const res = await request(await createApp({
+        type: "agent",
+        agentId: executorAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ executionPolicy: null, status: "done" });
+
+      expect(res.status).toBe(422);
+      expect(res.body.details).toMatchObject({
+        code: "execution_policy_stages_protected",
+      });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects an agent patching status out of an active pending review stage without a structured decision while allowing monitor scheduling", async () => {
+      const policy = reviewStagePolicy();
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_review",
+        assigneeAgentId: reviewerAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1023",
+        title: "Active pending review stage",
+        executionPolicy: policy,
+        executionState: {
+          status: "pending",
+          currentStageId: reviewStageId,
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerAgentId },
+          returnAssignee: { type: "agent", agentId: executorAgentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+        monitorAttemptCount: 0,
+        monitorNextCheckAt: null,
+        monitorLastTriggeredAt: null,
+        monitorNotes: null,
+        monitorScheduledBy: null,
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockAgentRunAndDecisions(reviewerAgentId, []);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+
+      // Active reviewer trying to move directly to blocked without a structured decision -> 422.
+      const blockedRes = await request(await createApp({
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "blocked", comment: "Waiting on CI" });
+
+      expect(blockedRes.status).toBe(422);
+      expect(blockedRes.body.details).toMatchObject({
+        code: "structured_review_decision_required",
+      });
+
+      // Active reviewer trying to patch status: done without a comment -> 422.
+      const doneNoCommentRes = await request(await createApp({
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "done" });
+
+      expect(doneNoCommentRes.status).toBe(422);
+      expect(doneNoCommentRes.body.error).toContain("Reviewed-SHA");
+
+      // Active reviewer scheduling a monitor while preserving stages and staying in_review -> 200.
+      const monitorRes = await request(await createApp({
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({
+          executionPolicy: {
+            ...policy,
+            monitor: {
+              nextCheckAt: "2099-01-01T12:00:00.000Z",
+              notes: "Approve once CI passes",
+            },
+          },
+        });
+
+      expect(monitorRes.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        expect.objectContaining({
+          monitorNextCheckAt: new Date("2099-01-01T12:00:00.000Z"),
+        }),
+      );
+    });
+
+    it("still allows a board user to override and close an issue with an unsatisfied review stage", async () => {
+      const policy = reviewStagePolicy();
+      const issue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "in_review",
+        assigneeAgentId: reviewerAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1024",
+        title: "Board override close",
+        executionPolicy: policy,
+        executionState: {
+          status: "pending",
+          currentStageId: reviewStageId,
+          currentStageIndex: 0,
+          currentStageType: "review",
+          currentParticipant: { type: "agent", agentId: reviewerAgentId },
+          returnAssignee: { type: "agent", agentId: executorAgentId },
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
+        },
+      };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }));
+
+      const res = await request(await createApp())
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "done" });
+
+      expect(res.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalledWith(
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        expect.objectContaining({
+          status: "done",
+          executionState: null,
+          actorUserId: "local-board",
+        }),
+        expect.anything(),
+        expect.any(Array),
+        expect.any(Array),
+      );
+    });
+
+    it("rejects agent policy stripping and direct completion after reopen even when a prior cycle recorded an approved decision", async () => {
+      const policy = reviewStagePolicy();
+      const reopenedIssue = {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        companyId: "company-1",
+        status: "todo",
+        assigneeAgentId: executorAgentId,
+        assigneeUserId: null,
+        createdByUserId: "local-board",
+        identifier: "PAP-1025",
+        title: "Reopened issue with prior-cycle approval",
+        executionPolicy: policy,
+        executionState: null,
+      };
+      const priorCycleApproved = [
+        {
+          id: "dddddddd-dddd-4ddd-8ddd-ddddddddddd1",
+          stageId: reviewStageId,
+          outcome: "approved",
+          createdAt: new Date("2026-11-25T00:00:00.000Z"),
+        },
+      ];
+      mockIssueService.getById.mockResolvedValue(reopenedIssue);
+      mockAgentRunAndDecisions(executorAgentId, priorCycleApproved);
+
+      // 1. Agent tries to strip executionPolicy after reopen -> 422.
+      const stripOnlyRes = await request(await createApp({
+        type: "agent",
+        agentId: executorAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ executionPolicy: null });
+
+      expect(stripOnlyRes.status).toBe(422);
+      expect(stripOnlyRes.body.details).toMatchObject({
+        code: "execution_policy_stages_protected",
+        unsatisfiedStages: [
+          expect.objectContaining({
+            stageId: reviewStageId,
+            approvalsRecorded: 0,
+            lastOutcome: null,
+          }),
+        ],
+      });
+
+      // 2. Agent tries to strip executionPolicy AND close done in one PATCH -> 422.
+      const stripAndDoneRes = await request(await createApp({
+        type: "agent",
+        agentId: executorAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ executionPolicy: null, status: "done" });
+
+      expect(stripAndDoneRes.status).toBe(422);
+      expect(stripAndDoneRes.body.details).toMatchObject({
+        code: "execution_policy_stages_protected",
+      });
+
+      // 3. Reopened self-review stage cannot be closed with PATCH status: done using Cycle 1 approval -> 422.
+      const selfReviewReopened = {
+        ...reopenedIssue,
+        assigneeAgentId: reviewerAgentId,
+      };
+      mockIssueService.getById.mockResolvedValue(selfReviewReopened);
+      mockAgentRunAndDecisions(reviewerAgentId, priorCycleApproved);
+
+      const directDoneRes = await request(await createApp({
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "done" });
+
+      expect(directDoneRes.status).toBe(422);
+      expect(directDoneRes.body.details).toMatchObject({
+        code: "unsatisfied_execution_policy_stages",
+        unsatisfiedStages: [
+          expect.objectContaining({
+            stageId: reviewStageId,
+            approvalsRecorded: 0,
+            lastOutcome: null,
+          }),
+        ],
+      });
+
+      // 4. Agent cannot reopen from done and strip executionPolicy in the same PATCH -> 422.
+      const closedIssue = {
+        ...reopenedIssue,
+        status: "done",
+        executionState: {
+          status: "completed",
+          currentStageId: null,
+          currentStageIndex: null,
+          currentStageType: null,
+          currentParticipant: null,
+          returnAssignee: { type: "agent", agentId: executorAgentId },
+          completedStageIds: [reviewStageId],
+          lastDecisionId: "dddddddd-dddd-4ddd-8ddd-ddddddddddd1",
+          lastDecisionOutcome: "approved",
+          cycleDecisionIds: ["dddddddd-dddd-4ddd-8ddd-ddddddddddd1"],
+        },
+      };
+      mockIssueService.getById.mockResolvedValue(closedIssue);
+      mockAgentRunAndDecisions(executorAgentId, priorCycleApproved);
+
+      const reopenAndStripRes = await request(await createApp({
+        type: "agent",
+        agentId: executorAgentId,
+        companyId: "company-1",
+        runId: "55555555-5555-4555-8555-555555555555",
+      }))
+        .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        .send({ status: "todo", executionPolicy: null });
+
+      expect(reopenAndStripRes.status).toBe(422);
+      expect(reopenAndStripRes.body.details).toMatchObject({
+        code: "execution_policy_stages_protected",
+      });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
   });
 });

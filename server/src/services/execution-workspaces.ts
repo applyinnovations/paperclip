@@ -26,7 +26,7 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, nextNe
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, gitRestorePointExpired,
-  classifyWorkspaceRestorationError, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+  classifyWorkspaceRestorationError, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
@@ -66,6 +66,7 @@ import path from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "./stage-participant-loads.js";
 import {
   executionWorkspaces,
   agents,
@@ -4579,6 +4580,83 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       }
     },
 
+    /**
+     * Retry local `cleanup_failed` workspaces. A cleanup can fail for reasons
+     * that go away (a full disk while writing the operation log, a held lock),
+     * and the terminal sweep never revisits such rows, so their worktrees stay
+     * on disk. A row is retried only when its worktree is clean and HEAD is
+     * merged into the base or verified on the remote, so no work is lost when
+     * the worktree and its local branch are removed. A failed retry bumps the
+     * row's `updatedAt`, which moves it to the back of the queue.
+     */
+    retryCleanupFailedWorkspaces: async (limit = 10, signal?: AbortSignal, options: { minAgeMs?: number } = {}) => {
+      const minAgeMs = options.minAgeMs ?? 30 * 60 * 1000;
+      const cutoff = new Date(now().getTime() - minAgeMs);
+      const retryable = and(
+        eq(executionWorkspaces.status, "cleanup_failed"),
+        eq(executionWorkspaces.providerType, "git_worktree"),
+        sql`(${executionWorkspaces.metadata}->'remoteWorkspace') IS NULL`,
+        sql`(${executionWorkspaces.metadata}->'gitCacheExpiration') IS NULL`,
+        sql`(${executionWorkspaces.metadata}->>${EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY}) IS DISTINCT FROM 'true'`,
+      );
+      const rows = await db.select().from(executionWorkspaces).where(and(retryable, lte(executionWorkspaces.updatedAt, cutoff)))
+        .orderBy(asc(executionWorkspaces.updatedAt), asc(executionWorkspaces.id)).limit(limit);
+      // `nextDueAt`: when the oldest remaining row becomes retryable (null when none remain).
+      const outcome: { retried: number; recovered: number; nextDueAt?: number | null } = { retried: 0, recovered: 0 };
+      const touch = (id: string, reason: string) => db.update(executionWorkspaces)
+        .set({ cleanupReason: reason, updatedAt: now() })
+        .where(and(eq(executionWorkspaces.id, id), eq(executionWorkspaces.status, "cleanup_failed")));
+      const markArchived = (row: ExecutionWorkspaceRow, generation: number) => fenceLifecycleGenerationWrite<boolean>({
+        workspaceId: row.id,
+        expectedGeneration: generation,
+        isWriteTarget: (fresh) => fresh.status === "cleanup_failed",
+        skipLog: { event: "execution_workspace.cleanup_retry_skipped", message: "cleanup_failed retry skipped because the workspace changed" },
+        onSkip: () => false,
+        write: async ({ tx }) => {
+          await tx.update(executionWorkspaces)
+            .set({ status: "archived", cleanupReason: `${ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON} | cleanup retried`, updatedAt: now() })
+            .where(eq(executionWorkspaces.id, row.id));
+          return true;
+        },
+      });
+      for (const row of rows) {
+        signal?.throwIfAborted();
+        const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata as Record<string, unknown> | null);
+        const workspacePath = readNullableString(row.providerRef) ?? readNullableString(row.cwd);
+        outcome.retried += 1;
+        try {
+          if (await workspaceHasActiveRun(row)) { await touch(row.id, "cleanup retry deferred: active run"); continue; }
+          const present = workspacePath ? await fs.lstat(workspacePath).then(() => true, () => false) : false;
+          if (!present) {
+            if (await markArchived(row, generation)) outcome.recovered += 1;
+            continue;
+          }
+          const inspected = await inspectWorkspace(toExecutionWorkspace(row));
+          const git = inspected.git;
+          if (!inspected.statusInspectionSucceeded || !git?.headSha) { await touch(row.id, "cleanup retry deferred: git status unavailable"); continue; }
+          if (git.hasDirtyTrackedFiles || git.hasUntrackedFiles) { await touch(row.id, "cleanup retry deferred: worktree has uncommitted changes"); continue; }
+          let preserved = git.isMergedIntoBase === true;
+          if (!preserved && row.repoUrl && row.sourceIssueId) {
+            preserved = await verifyRemoteGitCommit(row.repoUrl, git.headSha,
+              createIssueGitRemoteAuthProvider(db, row.companyId, row.sourceIssueId), signal).then(() => true, () => false);
+          }
+          if (!preserved) { await touch(row.id, "cleanup retry deferred: HEAD is not merged or pushed"); continue; }
+          const cleanup = await cleanupTerminalWorkspace(row, git.headSha, generation);
+          if (cleanup.cleaned && !cleanup.skippedReopened && await markArchived(row, generation)) outcome.recovered += 1;
+        } catch (error) {
+          signal?.throwIfAborted();
+          await markTerminalCleanupFailedFenced({ workspaceId: row.id, capturedGeneration: generation,
+            cleanupReason: `${ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON} | retry failed: ${error instanceof Error ? error.message : String(error)}` })
+            .catch(() => undefined);
+          logger.warn({ err: error, executionWorkspaceId: row.id }, "cleanup_failed workspace retry failed; a later sweep retries");
+        }
+      }
+      const [oldest] = await db.select({ at: sql<string | Date | null>`min(${executionWorkspaces.updatedAt})` })
+        .from(executionWorkspaces).where(retryable);
+      outcome.nextDueAt = oldest?.at ? new Date(oldest.at).getTime() + minAgeMs : null;
+      return outcome;
+    },
+
     hasTerminalWorkspaceSweepContinuation: () => terminalSweepCursor !== null || terminalSweepRescanRequested,
 
     terminalWorkspaceWorkSettled: (hints?: ReadonlySet<string>, options: { targeted?: boolean } = {}) => {
@@ -5323,7 +5401,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .where(and(eq(executionWorkspaces.id, input.id), eq(executionWorkspaces.companyId, identity.companyId)))
           .for("no key update")
           .then((rows) => rows[0] ?? null));
-        if (!fresh || isClosedExecutionWorkspaceStatus(fresh.status)) {
+        // A `cleanup_failed` row is closed but still holds its files (for example
+        // a cleanup that hit ENOSPC). Archiving it again is the retry: it raises
+        // the generation and the caller runs the fenced cleanup once more.
+        const retryingFailedCleanup = fresh?.status === "cleanup_failed";
+        if (!fresh || (isClosedExecutionWorkspaceStatus(fresh.status) && !retryingFailedCleanup)) {
           // The row is missing or already closed by a concurrent path. Do not
           // archive again.
           return null;
@@ -5348,7 +5430,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .set({
             ...nextPatch,
             status: "archived",
-            closedAt: input.closedAt,
+            closedAt: retryingFailedCleanup ? fresh.closedAt ?? input.closedAt : input.closedAt,
             cleanupReason: null,
             metadata: archiveMetadata,
             updatedAt: new Date(),
@@ -5356,6 +5438,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           .where(and(
             eq(executionWorkspaces.id, input.id),
             eq(executionWorkspaces.companyId, fresh.companyId),
+            eq(executionWorkspaces.status, fresh.status),
             // Defense in depth: never archive a reopen-pending row even if the
             // flag appears between the read above and this write. The lifecycle
             // lock already serializes reopen and archive, so this predicate only
@@ -5714,6 +5797,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           const requestedStatus = quarantineRestoreRequestedSourceStatus(sourceBefore);
           const policy = normalizeIssueExecutionPolicy(sourceBefore.executionPolicy ?? null);
           const transition = applyIssueExecutionPolicyTransition({
+            ...(await loadStageParticipantLoads(tx as unknown as Db, lockedWorkspace.companyId, policy)),
             issue: sourceBefore,
             policy,
             previousPolicy: policy,
