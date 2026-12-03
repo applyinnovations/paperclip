@@ -80,8 +80,16 @@ Startup fails closed. Paperclip refuses to start when the flag is on and:
 - the deployment mode is not `authenticated`;
 - the OIDC variables are missing or invalid; or
 - provider discovery fails. In this mode, a provider outage at startup stops the
-  server instead of leaving it with no sign-in method. Your process supervisor
-  restarts it; it starts when the provider is reachable again.
+  server instead of leaving it with no sign-in method.
+
+While the provider is only unreachable (connection refused or reset, a
+timeout, or HTTP 408, 429 or 5xx from discovery), startup waits for it: it
+retries discovery with a back-off from 1 to 15 seconds for up to
+`PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` (default 5 minutes), and logs each
+attempt as `Paperclip server waiting for startup dependency` with
+`dependency: "oidc"` and the cause. After that it exits with the last cause,
+and your process supervisor restarts it. An invalid discovery document fails at
+once.
 
 Before you turn the flag on, confirm that each administrator has linked an OIDC
 identity (Settings → Profile → Single sign-on) and can sign in with it. An
