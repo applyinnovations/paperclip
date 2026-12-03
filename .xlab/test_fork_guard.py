@@ -3,20 +3,20 @@
 python3 -m unittest discover -s .xlab -p 'test_*.py'
 """
 
+import json
 import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = HERE / "fork_guard.py"
 sys.path.insert(0, str(HERE))
 import fork_guard  # noqa: E402
+from gitfixture import fixture_dir, git_env  # noqa: E402
 
-ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-       "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+ENV = git_env(os.environ)
 MIG = "packages/db/src/migrations"
 
 
@@ -69,9 +69,7 @@ class MigratedPatchesTest(unittest.TestCase):
 
 class ForkGuardTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.dir = pathlib.Path(tmp.name)
+        self.dir = fixture_dir(self)
         # Upstream: v1.0.0 has one migration; v1.1.0 adds a second and a line
         # that happens to contain a deny-list word; master then adds a third.
         self.up = self.dir / "upstream"
@@ -195,6 +193,21 @@ class ForkGuardTest(unittest.TestCase):
         self.record("fenced", patch_file("Fenced", why="Run:\n\n```sh\n# a comment\nmake\n```\n"))
         self.commit(self.fork, "patch")
         self.assertPasses(self.check())
+
+    def test_no_background_git(self):
+        # Commits and the guard's fetch must not start detached maintenance.
+        trace = self.dir / "trace2"
+        trace.mkdir()
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        env = {**ENV, "GIT_TRACE2_EVENT": str(trace)}
+        for args in (["add", "-A"], ["commit", "--quiet", "-m", "change"]):
+            subprocess.run(["git", "-C", str(self.fork), *args], env=env, check=True, capture_output=True)
+        subprocess.run([sys.executable, "-I", str(SCRIPT), "check", "xlab", "HEAD"], cwd=self.fork,
+                       env={**env, "FORK_GUARD_UPSTREAM_URL": f"file://{self.up}"}, capture_output=True)
+        started = [json.loads(line).get("argv", []) for file in trace.iterdir()
+                   for line in file.read_text().splitlines()]
+        self.assertIn(["fetch"], [argv[1:2] for argv in started if "fetch" in argv])
+        self.assertEqual([argv for argv in started if "maintenance" in argv or "gc" in argv], [])
 
     def test_readded_patches_ledger_fails(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
