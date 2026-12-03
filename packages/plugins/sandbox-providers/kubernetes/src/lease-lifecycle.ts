@@ -24,6 +24,7 @@ import {
   getSandboxCrStatus,
   waitForSandboxReady,
 } from "./sandbox-cr-orchestrator.js";
+import { evaluatePodIdentity } from "./pod-identity.js";
 
 /** True when a Kubernetes API error means "resource not found" (HTTP 404). */
 export function isKubeNotFoundError(err: unknown): boolean {
@@ -41,7 +42,7 @@ async function ignoreNotFound(promise: Promise<unknown>): Promise<void> {
 }
 
 export type ResumeCheckResult =
-  | { resumable: true; podName: string | null; phase: "Pending" | "Running" }
+  | { resumable: true; podName: string | null; podUid: string | null; phase: "Pending" | "Running" }
   | { resumable: false; reason: string };
 
 export interface ResumeCheckInput {
@@ -49,6 +50,13 @@ export interface ResumeCheckInput {
   /** Workload resource name (Sandbox CR name or Job name) == providerLeaseId. */
   name: string;
   backend: "sandbox-cr" | "job";
+  /**
+   * UID of the pod the lease started on. The agent-sandbox controller recreates
+   * a deleted pod under the same name, empty; a different UID means the
+   * original sandbox (and its workspace) is gone, so the lease is not resumable.
+   * Absent on leases recorded before UIDs were: then only the name is checked.
+   */
+  expectedPodUid?: string | null;
   /** Bounded wait for an existing Sandbox pod to report Ready. */
   readyTimeoutMs?: number;
   pollMs?: number;
@@ -103,7 +111,7 @@ export async function checkLeaseResumable(
 
     // Confirm the pod itself is Running and not being torn down — the CR
     // status can lag pod deletion.
-    let pod: { metadata?: { deletionTimestamp?: unknown }; status?: { phase?: string } };
+    let pod: { metadata?: { uid?: string; deletionTimestamp?: unknown }; status?: { phase?: string } };
     try {
       pod = await clients.core.readNamespacedPod({
         namespace: input.namespace,
@@ -115,6 +123,12 @@ export async function checkLeaseResumable(
       }
       throw err;
     }
+    // A replaced pod is Running and Ready under the same name, so check its
+    // identity before its phase.
+    const identity = evaluatePodIdentity(podName, pod, input.expectedPodUid);
+    if (!identity.ok && identity.kind === "replaced") {
+      return { resumable: false, reason: identity.reason };
+    }
     const podPhase = pod.status?.phase;
     const terminating = Boolean(pod.metadata?.deletionTimestamp);
     if (podPhase !== "Running" || terminating) {
@@ -123,7 +137,7 @@ export async function checkLeaseResumable(
         reason: `Pod ${podName} is ${terminating ? "terminating" : podPhase ?? "in an unknown phase"}`,
       };
     }
-    return { resumable: true, podName, phase: "Running" };
+    return { resumable: true, podName, podUid: identity.ok ? identity.uid : null, phase: "Running" };
   }
 
   // ── Job backend ───────────────────────────────────────────────────────────
@@ -146,6 +160,7 @@ export async function checkLeaseResumable(
   return {
     resumable: true,
     podName,
+    podUid: null,
     phase: status.phase === "Running" ? "Running" : "Pending",
   };
 }

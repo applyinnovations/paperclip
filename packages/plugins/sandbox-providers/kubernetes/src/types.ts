@@ -92,6 +92,13 @@ export interface KubernetesLeaseMetadata {
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;
   podName: string | null;
+  /**
+   * UID of the pod the lease started on (sandbox-cr backend). The controller
+   * recreates a deleted pod under the same name; a different UID means the
+   * sandbox and its workspace were lost. Null for job leases and leases
+   * recorded before UIDs were.
+   */
+  podUid?: string | null;
   secretName: string;
   phase: "Pending" | "Running" | "Succeeded" | "Failed";
   /** Which backend provisioned this lease. */
