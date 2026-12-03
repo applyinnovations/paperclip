@@ -31,9 +31,8 @@ import {
   runAdapterExecutionTargetProcess,
   startAdapterExecutionTargetPaperclipBridge,
   adapterExecutionTargetCommandEnv,
-  formatSandboxRunDeadlineNote,
-  sandboxRunDeadlineAt,
 } from "@paperclipai/adapter-utils/execution-target";
+import { formatSandboxRunDeadlineNote, sandboxRunDeadlineAt, sandboxRunDeadlineEnv } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   asString,
   asNumber,
@@ -270,12 +269,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (wakeCommentId) {
     env.PAPERCLIP_WAKE_COMMENT_ID = wakeCommentId;
   }
-  // When the sandbox pod's shutdown is known, the adapter stops the agent before
-  // it (see resolveAdapterExecutionTargetTimeout). Tell the agent when (APP-859).
-  const runDeadlineAt = sandboxRunDeadlineAt(executionTarget);
-  if (runDeadlineAt) {
-    env.PAPERCLIP_RUN_DEADLINE_AT = runDeadlineAt;
-  }
+  Object.assign(env, sandboxRunDeadlineEnv(executionTarget)); // APP-859
   if (approvalId) {
     env.PAPERCLIP_APPROVAL_ID = approvalId;
   }

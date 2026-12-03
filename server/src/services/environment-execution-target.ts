@@ -8,6 +8,7 @@ import {
   type SandboxLeaseAcquisition,
 } from "@paperclipai/adapter-utils/execution-target";
 import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
+import { resolveSandboxPodShutdownAt } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   clampSpanLabel,
   getActiveStepContext,
@@ -222,23 +223,6 @@ function setSandboxExecSpanFailure(
   // A thrown execution is a failed execution, so set the native span status to
   // ERROR too, not only the `outcome` attribute.
   span.setStatus({ code: SPAN_STATUS_CODE_ERROR });
-}
-
-/**
- * The earliest time the provider is known to stop this lease's sandbox: the
- * attested lease expiry, or the provider's own shutdown time in the lease
- * metadata (the Kubernetes provider reports `shutdownAt`). Null when neither
- * is known. The adapter stops the agent before it (APP-859).
- */
-export function resolveSandboxPodShutdownAt(
-  leaseExpiresAt: Date | string | null | undefined,
-  leaseMetadata: Record<string, unknown> | null | undefined,
-): string | null {
-  const candidates = [
-    leaseExpiresAt instanceof Date ? leaseExpiresAt.getTime() : typeof leaseExpiresAt === "string" ? Date.parse(leaseExpiresAt) : Number.NaN,
-    typeof leaseMetadata?.shutdownAt === "string" ? Date.parse(leaseMetadata.shutdownAt) : Number.NaN,
-  ].filter((value) => Number.isFinite(value));
-  return candidates.length > 0 ? new Date(Math.min(...candidates)).toISOString() : null;
 }
 
 export async function resolveEnvironmentExecutionTarget(input: {

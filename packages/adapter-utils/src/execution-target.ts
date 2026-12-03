@@ -7,6 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
+import {
+  SANDBOX_POD_SHUTDOWN_HEADROOM_MS,
+  clampLaunchTimeoutMsToSandboxPodShutdown,
+  clampTimeoutResolutionToSandboxPodShutdown,
+} from "./sandbox-pod-shutdown.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
 import {
@@ -410,67 +415,6 @@ export { sanitizeRemoteExecutionEnv, serverProcessEnvKeysIn } from "./remote-exe
 // and the short deadlines for bridge control operations.
 export const DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC = 14_400;
 
-// Time kept between the adapter stopping the agent and the provider stopping
-// the sandbox pod: instruction save, git export and workspace copy-back all run
-// against the pod after the agent exits. Without it the agent and post-run
-// restore share one budget and restore fails against a dead pod (APP-859).
-export const SANDBOX_POD_SHUTDOWN_HEADROOM_MS = 5 * 60_000;
-// Never cut an adapter run below this, even on a lease that is nearly over.
-const SANDBOX_POD_SHUTDOWN_MIN_RUN_MS = 60_000;
-
-/**
- * Milliseconds the agent may still run before the adapter must stop it to keep
- * {@link SANDBOX_POD_SHUTDOWN_HEADROOM_MS} before the sandbox pod's shutdown.
- * Null when the target reports no pod shutdown time.
- */
-export function remainingSandboxRunBudgetMs(
-  target: AdapterExecutionTarget | null | undefined,
-  nowMs: number = Date.now(),
-): number | null {
-  if (!target || target.kind !== "remote" || target.transport !== "sandbox") return null;
-  const shutdownMs = typeof target.podShutdownAt === "string" ? Date.parse(target.podShutdownAt) : Number.NaN;
-  if (!Number.isFinite(shutdownMs)) return null;
-  return Math.max(SANDBOX_POD_SHUTDOWN_MIN_RUN_MS, shutdownMs - SANDBOX_POD_SHUTDOWN_HEADROOM_MS - nowMs);
-}
-
-/**
- * The time the adapter will stop the agent because of the sandbox pod's
- * shutdown (RFC 3339), for the agent's own planning. Null when unknown.
- */
-export function sandboxRunDeadlineAt(
-  target: AdapterExecutionTarget | null | undefined,
-  nowMs: number = Date.now(),
-): string | null {
-  const remainingMs = remainingSandboxRunBudgetMs(target, nowMs);
-  return remainingMs === null ? null : new Date(nowMs + remainingMs).toISOString();
-}
-
-/**
- * One prompt line that tells the agent when this run will be stopped, so it
- * commits and pushes in time. Empty when there is no known deadline.
- */
-export function formatSandboxRunDeadlineNote(deadlineAt: string | null | undefined): string {
-  if (!deadlineAt) return "";
-  const deadlineMs = Date.parse(deadlineAt);
-  if (!Number.isFinite(deadlineMs)) return "";
-  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
-  return (
-    `Run deadline: this run is stopped at ${hhmm(deadlineMs)} UTC (\`PAPERCLIP_RUN_DEADLINE_AT\`). ` +
-    `Anything not committed and pushed by then is lost. Push your work by ${hhmm(deadlineMs - 10 * 60_000)} UTC, ` +
-    `and check \`date -u\` before starting anything long.`
-  );
-}
-
-/** Cut a command timeout (ms; 0 or undefined = none) to the sandbox pod deadline. */
-function clampTimeoutMsToSandboxPodShutdown(
-  timeoutMs: number | undefined,
-  target: AdapterExecutionTarget | null | undefined,
-): number | undefined {
-  const remainingMs = remainingSandboxRunBudgetMs(target);
-  if (remainingMs === null) return timeoutMs;
-  return typeof timeoutMs === "number" && timeoutMs > 0 ? Math.min(timeoutMs, remainingMs) : remainingMs;
-}
-
 function parseObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -683,15 +627,11 @@ export function resolveAdapterExecutionTargetTimeout(
   target: AdapterExecutionTarget | null | undefined,
   configuredTimeoutSec: number | null | undefined,
 ): AdapterExecutionTargetTimeoutResolution {
-  const resolved = resolveAdapterExecutionTargetTimeoutIgnoringPodShutdown(target, configuredTimeoutSec);
-  // The provider stops the sandbox pod at its own deadline, whatever the adapter
-  // timeout says. Stop the agent first, with restore headroom, so the run ends
-  // as an adapter timeout with its copy-back intact, not a dead pod (APP-859).
-  const remainingMs = remainingSandboxRunBudgetMs(target);
-  if (remainingMs === null) return resolved;
-  const remainingSec = Math.floor(remainingMs / 1000);
-  if (resolved.timeoutSec > 0 && resolved.timeoutSec <= remainingSec) return resolved;
-  return { timeoutSec: remainingSec, source: "sandbox_pod_shutdown" };
+  // APP-859: end before the sandbox pod's shutdown, with restore headroom.
+  return clampTimeoutResolutionToSandboxPodShutdown(
+    resolveAdapterExecutionTargetTimeoutIgnoringPodShutdown(target, configuredTimeoutSec),
+    target,
+  );
 }
 
 function resolveAdapterExecutionTargetTimeoutIgnoringPodShutdown(
@@ -1019,6 +959,11 @@ export async function runAdapterExecutionTargetProcess(
 ): Promise<RunProcessResult> {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
+    // APP-859: measured at launch; throws rather than launch on no budget.
+    const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
+      options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
+      target,
+    );
     const env = sanitizeRemoteExecutionEnv(options.env);
     await options.onRuntimeProgress?.({
       phase: "adapter_startup",
@@ -1039,12 +984,9 @@ export async function runAdapterExecutionTargetProcess(
         cwd: target.remoteCwd,
         env,
         stdin: options.stdin,
-        timeoutMs: clampTimeoutMsToSandboxPodShutdown(
-          options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
-          target,
-        ),
+        timeoutMs,
         ...(options.useSession !== undefined ? { useSession: options.useSession } : {}),
-        ...(options.useSession === true ? { commandTimeoutMs: Math.max(0, options.timeoutSec) * 1000 } : {}),
+        ...(options.useSession === true ? { commandTimeoutMs: options.timeoutSec > 0 ? timeoutMs ?? 0 : 0 } : {}),
         // The tail loop already streams incremental chunks; suppress the
         // runner's end-of-run batched onLog to avoid duplicate log bytes.
         onLog: runLogTail ? undefined : options.onLog,
@@ -2197,7 +2139,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       ? input.runtimeSpan(name, work)
       : runWithRuntimeParent(input.getRuntimeParentContext?.(), work);
   const shellCommand = preferredSandboxShell(target);
-  const timeoutMs = clampTimeoutMsToSandboxPodShutdown(
+  const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
     typeof input.timeoutSec === "number" && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
       ? Math.trunc(input.timeoutSec * 1000)
       : target.timeoutMs ?? undefined,
