@@ -215,8 +215,9 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     const accounts = await db.select().from(authAccounts);
     expect(accounts).toHaveLength(1);
     // Better Auth 1.7.16 dropped `accountIssuer`; upstream 0465 keys accounts on (provider_id, account_id).
-    // The issuer binds discovery, ID-token verification and `provider.issuer` instead (APP-1766, APP-2737).
-    expect(accounts[0]).toMatchObject({ providerId: "oidc", accountId: "person-subject" });
+    // The issuer binds discovery, ID-token verification and `provider.issuer` instead (APP-1766), and is
+    // recorded on the account so an issuer change under the same provider ID is refused (APP-2737).
+    expect(accounts[0]).toMatchObject({ providerId: "oidc", accountId: "person-subject", issuer: provider.issuer });
     expect(await db.select().from(companyMemberships)).toHaveLength(0);
     expect(await db.select().from(instanceUserRoles)).toHaveLength(0);
     const session = cookies(response);
@@ -422,6 +423,64 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     expect((await passwordSignup(api)).status).toBe(200);
     expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
       .send({ email: "person@example.test", password: PASSWORD })).status).toBe(200);
+  });
+
+  describe("issuer binding", () => {
+    let rotated: Awaited<ReturnType<typeof startOidcProvider>>;
+    beforeAll(async () => { rotated = await startOidcProvider(); });
+    afterAll(async () => { await rotated?.close(); });
+    const oidcIssuers = async () => (await db.select({ issuer: authAccounts.issuer }).from(authAccounts)
+      .where(eq(authAccounts.providerId, "oidc"))).map((row) => row.issuer);
+
+    it("refuses OIDC when the issuer changes under an existing provider ID", async () => {
+      const original = app();
+      expect((await complete(original, await start(original))).status).toBe(302);
+      expect(await oidcIssuers()).toEqual([provider.issuer]);
+
+      process.env.PAPERCLIP_AUTH_OIDC_ISSUER = rotated.issuer;
+      const api = app();
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      const signIn = await request(api).post("/api/auth/sign-in/social").set("origin", ORIGIN)
+        .send({ provider: "oidc", callbackURL: "/", disableRedirect: true });
+      expect(signIn.status).not.toBe(200);
+      expect(signIn.body.url).toBeUndefined();
+      expect(await oidcIssuers()).toEqual([provider.issuer]);
+
+      const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
+        authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
+        allowedHostnames: ["127.0.0.1"], port: 41999 } as Config;
+      await expect(createBetterAuthInstance(db, config, [ORIGIN]).ready())
+        .rejects.toThrow(`OIDC provider ID "oidc" is bound to issuer ${provider.issuer}`);
+
+      // A new issuer under a new provider ID is a separate identity namespace.
+      process.env.PAPERCLIP_AUTH_OIDC_PROVIDER_ID = "oidc-rotated";
+      expect((await request(app()).get("/api/auth/oidc/provider")).body)
+        .toEqual({ provider: { providerId: "oidc-rotated", displayName: "OpenID Connect" } });
+    });
+
+    it("refuses OIDC when accounts written before migration 0465 record a different issuer", async () => {
+      const now = new Date();
+      await db.insert(authUsers).values({ id: "legacy-user", name: "Legacy", email: "legacy@example.test", emailVerified: true, createdAt: now, updatedAt: now });
+      await db.insert(authAccounts).values({ id: "legacy-account", userId: "legacy-user", providerId: "oidc",
+        accountId: "person-subject", issuer: rotated.issuer, createdAt: now, updatedAt: now });
+      const api = app();
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect(await oidcIssuers()).toEqual([rotated.issuer]);
+    });
+
+    it("binds accounts that recorded no issuer to the issuer configured when the check first runs", async () => {
+      const now = new Date();
+      await db.insert(authUsers).values({ id: "unbound-user", name: "Unbound", email: "unbound@example.test", emailVerified: true, createdAt: now, updatedAt: now });
+      await db.insert(authAccounts).values({ id: "unbound-account", userId: "unbound-user", providerId: "oidc",
+        accountId: "person-subject", issuer: null, createdAt: now, updatedAt: now });
+      expect((await request(app()).get("/api/auth/oidc/provider")).body)
+        .toEqual({ provider: { providerId: "oidc", displayName: "OpenID Connect" } });
+      expect(await oidcIssuers()).toEqual([provider.issuer]);
+
+      process.env.PAPERCLIP_AUTH_OIDC_ISSUER = rotated.issuer;
+      expect((await request(app()).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect(await oidcIssuers()).toEqual([provider.issuer]);
+    });
   });
 
   it("bounds a stalled discovery request and keeps password recovery usable", async () => {

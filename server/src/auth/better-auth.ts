@@ -13,6 +13,7 @@ import {
 import type { Config } from "../config.js";
 import { readOidcConfig } from "./oidc-config.js";
 import { oidcAccountOptions, oidcPlugin } from "./oidc.js";
+import { assertOidcIssuerBinding, oidcAccountIssuer } from "./oidc-issuer-binding.js";
 import { assertPasswordLoginPolicy, passwordLoginGuardPlugin } from "./password-login.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
@@ -255,13 +256,14 @@ export function resolveWorkspaceHandoffIdentity(
 
 export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
   const oidc = readOidcConfig(config);
+  const oidcOptions = oidcAccountOptions(oidc);
   assertPasswordLoginPolicy(config, oidc);
   const passwordLoginDisabled = Boolean(config.authDisablePasswordLogin);
   // The guard comes first: plugin before-hooks run in order, and the OIDC
   // plugin's /link-social hook verifies a password before Better Auth routes it.
   const authPlugins = [
     ...(passwordLoginDisabled && oidc ? [passwordLoginGuardPlugin(oidc)] : []),
-    oidcPlugin(oidc, { required: passwordLoginDisabled }),
+    oidcPlugin(oidc, { required: passwordLoginDisabled, assertIssuerBinding: (config) => assertOidcIssuerBinding(db, config) }),
   ];
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;
@@ -294,7 +296,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         verification: authVerifications,
       },
     }),
+    ...oidcOptions,
+    // Merged, not spread last: replacing `account` would drop the `issuer` field (APP-2737).
     account: {
+      ...oidcOptions.account,
       additionalFields: {
         issuer: { type: "string" as const, required: false, input: false, returned: false },
       },
@@ -303,7 +308,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       account: {
         create: {
           before: async (account: { providerId: string; issuer?: unknown }) => ({
-            data: { ...account, issuer: legacyAccountIssuerForCreate(account) },
+            data: { ...account, issuer: legacyAccountIssuerForCreate(account) ?? oidcAccountIssuer(oidc, account) },
           }),
         },
       },
@@ -322,7 +327,6 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     }),
     advanced: { ...buildBetterAuthAdvancedOptions({ disableSecureCookies }),
       ...(oidc ? { disableCSRFCheck: false, disableOriginCheck: false } : {}) },
-    ...oidcAccountOptions(oidc),
     // Registered only for a managed workspace instance: the plugin is what makes
     // `Open workspace` password-independent, and a control-plane instance that
     // was never handed a workspace key must not expose the exchange at all.

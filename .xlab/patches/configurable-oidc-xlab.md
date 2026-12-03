@@ -17,3 +17,16 @@ The issuer still binds the provider in three places:
 - `provider.issuer` is set.
 
 Account identity is now the configured `providerId` plus the token's `sub`. Changing the issuer while keeping the same `providerId` would map the new issuer's subjects onto existing accounts, so an issuer change needs a new `providerId`. This change was flagged for Security Watch and CTO sign-off on APP-1766.
+
+## Issuer binding (APP-2737)
+
+The "new issuer needs a new `providerId`" rule is now enforced, with no new storage: a `providerId` is bound to the issuer its `account` rows record in the nullable `account.issuer` column (upstream kept it after 0465 but stopped writing it for OAuth accounts).
+
+- `databaseHooks.account.create.before` records the configured issuer on every new account of the configured `providerId` (`oidcAccountIssuer`, one appended call next to `legacyAccountIssuerForCreate`).
+- `createBetterAuthInstance` merges `oidcAccountOptions(...).account` into `account` instead of spreading it last. Spreading it last replaced `account.additionalFields`, so with OIDC configured Better Auth dropped `issuer` on every account write (credential accounts included).
+- On OIDC init, `server/src/auth/oidc-issuer-binding.ts` refuses when any account of that `providerId` records a different issuer. That covers accounts written before 0465, when the issuer was part of the key. OIDC stays unavailable and the server logs which issuer the `providerId` is bound to; with `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true`, `auth.ready()` rejects and the server does not start.
+- When the check passes, accounts with no issuer (written between 0465 and this change) are recorded under the configured issuer, so a later change is refused for them too.
+
+To move to a new issuer, set a new `PAPERCLIP_AUTH_OIDC_PROVIDER_ID` and have users link it. Regression tests: `oidc.integration.test.ts` "issuer binding".
+
+Seam: a new module, an optional `assertIssuerBinding` hook on `oidcPlugin`, and two call sites in `createBetterAuthInstance`. No migration (the fork never authors one). If upstream drops `account.issuer`, this check needs another home (plugin storage). It goes upstream with the rest of the static OIDC candidate.
