@@ -196,7 +196,7 @@ describe("extractLinkedPullRequestUrls", () => {
     "https://github.com/example/repo/pull/0",
     // Short refs in prose are not PR links (APP-2388).
     "paperclip#236",
-    "applyinnovations/paperclip#236",
+    "acme/widgets#236",
     "deployments#778",
     "GH-236",
     "#236",

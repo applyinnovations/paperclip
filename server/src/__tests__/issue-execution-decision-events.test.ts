@@ -370,7 +370,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
           ...seeded,
           identifier: "XSR-1",
           requireReviewedSha: true,
-          description: "Decide the rollout order; context in deployments#778 and applyinnovations/paperclip#236.",
+          description: "Decide the rollout order; context in deployments#778 and acme/widgets#236.",
         });
         await db.insert(issueComments).values([
           {
@@ -383,7 +383,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
             companyId: seeded.companyId,
             issueId,
             authorAgentId: seeded.implementerAgentId,
-            body: "Background: https://github.com/applyinnovations/paperclip/issues/236",
+            body: "Background: https://github.com/acme/widgets/issues/236",
           },
         ]);
         await db.insert(externalObjectMentions).values({
@@ -392,7 +392,7 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
           sourceKind: "comment",
           providerKey: "github",
           objectType: "issue",
-          sanitizedDisplayUrl: "https://github.com/applyinnovations/paperclip/issues/236",
+          sanitizedDisplayUrl: "https://github.com/acme/widgets/issues/236",
         });
         const pluginId = randomUUID();
         await db.insert(plugins).values({
@@ -409,8 +409,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
           entityType: "github_issue",
           scopeKind: "issue",
           scopeId: issueId,
-          externalId: "applyinnovations/paperclip#issues/236",
-          title: "applyinnovations/paperclip#236",
+          externalId: "acme/widgets#issues/236",
+          title: "acme/widgets#236",
         });
         const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
         const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
