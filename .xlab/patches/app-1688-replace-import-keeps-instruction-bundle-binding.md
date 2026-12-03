@@ -11,7 +11,7 @@ A `replace` import updated each existing agent with the package's `adapterConfig
 | File | Kind | What |
 | --- | --- | --- |
 | `server/src/services/import-instructions-binding.ts` | fork-only, new | `restoreInstructionsBundleBinding` and the bundle key list |
-| `server/src/__tests__/import-instructions-binding.test.ts` | fork-only test file | Restore, no-op and missing-agent cases |
+| `server/src/__tests__/import-instructions-binding.test.ts` | fork-only test file | Restore, no-op and missing-agent cases, plus a `replace` `importBundle` whose materialization is refused, asserting the persisted config keeps the previous binding and the imported settings |
 | `server/src/services/company-portability.ts` | upstream | One appended import line, and one call line inside the existing materialization `catch` for updated agents |
 
 No upstream test file is edited: the restore runs only on the failure path, so the existing import tests see the same updates as before.
