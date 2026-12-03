@@ -54,3 +54,14 @@ it("passes only host GOOGLE_APPLICATION_CREDENTIALS through when the launch env 
   expect(codexShellEnvironmentKeys({}, {}, false)).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
   expect(codexShellEnvironmentKeys({}, {}, false, { GOOGLE_APPLICATION_CREDENTIALS: "" })).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
 });
+
+it("lists GOOGLE_APPLICATION_CREDENTIALS for remote targets whose env is unknown here (APP-1418)", () => {
+  const names = codexShellEnvironmentKeys({ GOOGLE_API_KEY: "" }, {}, false, "execution-target");
+  expect(names).toContain("GOOGLE_APPLICATION_CREDENTIALS");
+  expect(names).not.toContain("GOOGLE_API_KEY");
+  expect(names).not.toContain("GOOGLE_CLOUD_ACCESS_TOKEN");
+  expect(names).not.toContain("DATABASE_URL");
+  // A launch-env value, including the "" blank, is listed because it is set, not ambient.
+  expect(codexShellEnvironmentKeys({ GOOGLE_APPLICATION_CREDENTIALS: "" }, {}, false, "execution-target"))
+    .toContain("GOOGLE_APPLICATION_CREDENTIALS");
+});
