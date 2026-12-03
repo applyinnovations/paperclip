@@ -1733,6 +1733,7 @@ export {
   REVIEWED_TARGET_NO_PR,
   REVIEWED_TARGET_TRAILER_KEY,
   parseReviewedSha,
+  parseReviewedShas,
   parseReviewedTarget,
 } from "./reviewed-sha.js";
 

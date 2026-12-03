@@ -364,6 +364,70 @@ describePostgres("unified execution-stage approvals", () => {
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
   });
 
+  it("lists the reviewed PR first when the description only mentions background PRs (APP-1974)", async () => {
+    const sha = "0479cab1d2e3f4a5b6c7d8e9f001122334455667";
+    const seeded = await seedPendingBoardIssue({
+      identifier: "AP-1974",
+      title: "Tighten egress",
+      reviewBrief: [
+        "### Board Approval Brief",
+        "- **Change (infrastructure#291):** tightens egress policy.",
+        "",
+        `Reviewed-SHA: ${sha}`,
+      ].join("\n"),
+    });
+    await db
+      .update(issues)
+      .set({
+        description: [
+          "Background: https://github.com/acme/infrastructure/pull/290",
+          "and https://github.com/acme/infrastructure/pull/289",
+        ].join("\n"),
+      })
+      .where(eq(issues.id, seeded.issueId));
+    await db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: seeded.issueId,
+        authorAgentId: engineerId,
+        body: "PR: https://github.com/acme/infrastructure/pull/291",
+      },
+      {
+        companyId,
+        issueId: seeded.issueId,
+        authorAgentId: engineerId,
+        body: "No PR link in this comment.",
+      },
+    ]);
+    const [snapshot] = await db.insert(externalObjects).values({
+      companyId,
+      providerKey: "github",
+      objectType: "pull_request",
+      externalId: "acme/infrastructure#pull/291",
+      statusKey: "open",
+      statusLabel: "Open",
+      statusCategory: "open",
+      liveness: "fresh",
+      data: { provider: "github", state: "open", headSha: sha },
+    }).returning();
+
+    const approval = await getPendingExecutionStageApproval(db, seeded.issueId, seeded.boardStageId);
+    const payload = approval!.payload as Record<string, any>;
+    expect(payload.latestReview.reviewedSha).toBe(sha);
+    expect(payload.pullRequests.map((pr: any) => `${pr.repository}#${pr.number}`)).toEqual([
+      "acme/infrastructure#291",
+      "acme/infrastructure#290",
+      "acme/infrastructure#289",
+    ]);
+    expect(payload.pullRequests[0]).toMatchObject({
+      url: "https://github.com/acme/infrastructure/pull/291",
+      live: { headSha: sha, state: "open" },
+    });
+
+    await db.delete(externalObjects).where(eq(externalObjects.id, snapshot!.id));
+    await db.delete(issues).where(eq(issues.id, seeded.issueId));
+  });
+
   it("approving from /api/approvals/:id/approve updates executionState, records decision + activity, and clears the queue", async () => {
     const seeded = await seedPendingBoardIssue({
       identifier: "AP-103",

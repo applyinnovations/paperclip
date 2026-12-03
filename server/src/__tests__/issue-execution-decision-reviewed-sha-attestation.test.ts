@@ -294,6 +294,7 @@ describeEmbeddedPostgres("POST /issues/:id/execution-decisions/:decisionId/revie
       stageType: "review",
       outcome: "approved",
       reviewedSha: REVIEWED_SHA,
+      reviewedShas: [REVIEWED_SHA],
       reviewedShaSource: "attestation",
       createdAt: reviewBefore.createdAt.toISOString(),
       body: reviewBefore.body,

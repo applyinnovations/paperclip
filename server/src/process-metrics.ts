@@ -29,6 +29,8 @@
  *   plugin job scheduler's tick liveness and each job's last start, finish and
  *   success in this process, so an alert can catch a scheduler that stopped
  *   dispatching instead of only one plugin's own gauges going stale.
+ * - `paperclip_plugin_webhook_failures_total`, plugin webhook deliveries
+ *   answered 502, by plugin, endpoint and reason (rpc_timeout, worker_error...).
  *
  * Metrics are process-level only. No label carries company, user, or issue
  * data; plugin workers are labelled by their plugin id.
@@ -42,6 +44,7 @@ import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
+import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
@@ -209,6 +212,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   }
 
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
+  registerPluginWebhookFailureMetrics(registry);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

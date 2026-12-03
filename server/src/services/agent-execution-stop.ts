@@ -1,9 +1,49 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
-import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
+
+/**
+ * Legacy runs remain in `executionStage = "preparing"` until `controllerLease.assertOwned("dispatching")`
+ * atomically promotes them to `"dispatching"` (requiring `status = "running"` and an unexpired lease)
+ * right before entering `adapter.execute(...)`. Once a preparing run is cancelled with `finishedAt`,
+ * its controller lease is cleared or expired, and no process, post-run session, native coordinator,
+ * or execution-started event exists, no adapter or provider work could have started.
+ */
+async function isCancelledLegacyPreparation(
+  db: Db,
+  run: typeof heartbeatRuns.$inferSelect,
+  coordinator: typeof nativeRunFinalizations.$inferSelect | undefined,
+  now: Date,
+): Promise<boolean> {
+  if (
+    run.status !== "cancelled" ||
+    !run.finishedAt ||
+    run.runtimeMode !== "legacy" ||
+    run.executionStage !== "preparing" ||
+    (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now) ||
+    run.processPid ||
+    run.processGroupId ||
+    run.processStartedAt ||
+    run.sessionIdAfter ||
+    coordinator
+  ) {
+    return false;
+  }
+  const [execution] = await db
+    .select({ id: heartbeatRunEvents.id })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId),
+      eq(heartbeatRunEvents.runId, run.id),
+      executionStartedEventPredicate(),
+    ))
+    .limit(1);
+  return !execution;
+}
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -32,11 +72,16 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
         new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return false;
   }
   for (const run of runs) {
+    const checkNow = new Date();
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return false;
-    if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return false;
+    if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > checkNow) return false;
     const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
-    if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
-      if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return false;
+    const remoteRunLeases = runLeases.filter(lease => lease.provider && lease.provider !== "local");
+    if (remoteRunLeases.length > 0) {
+      if (run.status === "cancelled") {
+        const resolved = await Promise.all(remoteRunLeases.map(lease => resolveRemoteTerminationLease(db, lease)));
+        if (!resolved.every(hasRemoteTerminationReceipt)) return false;
+      }
       continue;
     }
     let processAlive = Boolean(run.processPid && !absent(run.processPid));
@@ -50,13 +95,15 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     }
     if (processAlive || groupAlive) return false;
     if (run.status !== "cancelled" || !run.startedAt) continue;
+    const coordinator = coordinators.find(row => row.runId === run.id);
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+        !await isCancelledNativeStartup(db, run, coordinator)) return false;
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
         run.executionStage !== "settled" &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+        !await isCancelledLegacyPreparation(db, run, coordinator, checkNow) &&
+        !await isCancelledNativeStartup(db, run, coordinator)) return false;
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {

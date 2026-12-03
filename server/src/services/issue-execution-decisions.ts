@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, issueExecutionDecisions } from "@paperclipai/db";
 import {
   parseReviewedSha,
+  parseReviewedShas,
   type IssueExecutionDecisionOutcome,
   type IssueExecutionStageType,
 } from "@paperclipai/shared";
@@ -61,6 +62,7 @@ export function toPluginIssueExecutionDecision(
     actorAgentId: row.actorAgentId ?? null,
     actorUserId: row.actorUserId ?? null,
     reviewedSha: bodySha ?? attested?.reviewedSha ?? null,
+    reviewedShas: bodySha !== null ? parseReviewedShas(row.body) : attested ? [attested.reviewedSha] : [],
     reviewedShaSource: bodySha !== null ? "body" : attested ? "attestation" : null,
     reviewedShaAttestedAt: attested?.attestedAt ?? null,
     createdAt: row.createdAt.toISOString(),
