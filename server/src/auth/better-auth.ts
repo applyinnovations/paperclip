@@ -12,7 +12,7 @@ import {
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { readOidcConfig } from "./oidc-config.js";
-import { oidcAccountOptions, oidcPlugin } from "./oidc.js";
+import { oidcAccountOptions, oidcPlugin, type OidcRetryOptions } from "./oidc.js";
 import { assertPasswordLoginPolicy, passwordLoginGuardPlugin } from "./password-login.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
@@ -49,9 +49,9 @@ type BetterAuthSessionResolver = {
 
 type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & {
   /**
-   * Resolves once every Better Auth context has initialized, including OIDC
-   * discovery. Rejects when OIDC is required (password sign-in disabled) and
-   * cannot initialize, so startup can refuse to continue.
+   * Resolves once every Better Auth context has initialized, including the
+   * first OIDC discovery attempt. A failed discovery does not reject: the
+   * provider keeps retrying in the background (see `oidcPlugin`).
    */
   ready: () => Promise<void>;
 };
@@ -248,7 +248,12 @@ export function resolveWorkspaceHandoffIdentity(
   };
 }
 
-export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
+export function createBetterAuthInstance(
+  db: Db,
+  config: Config,
+  trustedOrigins: string[],
+  options: { oidcRetry?: OidcRetryOptions } = {},
+): BetterAuthInstance {
   const oidc = readOidcConfig(config);
   assertPasswordLoginPolicy(config, oidc);
   const passwordLoginDisabled = Boolean(config.authDisablePasswordLogin);
@@ -256,7 +261,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
   // plugin's /link-social hook verifies a password before Better Auth routes it.
   const authPlugins = [
     ...(passwordLoginDisabled && oidc ? [passwordLoginGuardPlugin(oidc)] : []),
-    oidcPlugin(oidc, { required: passwordLoginDisabled }),
+    oidcPlugin(oidc, { required: passwordLoginDisabled, retry: options.oidcRetry }),
   ];
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;

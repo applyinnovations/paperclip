@@ -917,8 +917,9 @@ async function startServerWithDatabaseTeardown(
     );
     const auth = createBetterAuthInstance(db as any, config, effectiveTrustedOrigins);
     if (config.authDisablePasswordLogin) {
-      // Await OIDC discovery now: with password sign-in disabled, a provider that
-      // cannot initialize must stop startup rather than leave no sign-in method.
+      // Wait for the first OIDC discovery attempt only. A provider outage must not
+      // stop the server: the plugin retries discovery in the background and browser
+      // sign-in answers 503 until it succeeds (`paperclip_auth_oidc_ready`).
       await auth.ready();
       logger.info("Password sign-in is disabled; OIDC is the only interactive sign-in method");
     }

@@ -13,6 +13,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import type { Config } from "../config.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { startOidcProvider } from "./helpers/oidc-provider.js";
+import { oidcProviderReady } from "../auth/oidc-status.js";
 
 const ORIGIN = "http://127.0.0.1:41999";
 const PASSWORD = "correct-horse-battery-staple";
@@ -65,11 +66,11 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.authMethod = "client_secret_basic";
   });
 
-  function app(disableSignUp = false, disablePasswordLogin = false) {
+  function app(disableSignUp = false, disablePasswordLogin = false, oidcRetry?: { initialDelayMs: number; maxDelayMs: number }) {
     const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
       authPublicBaseUrl: ORIGIN, authDisableSignUp: disableSignUp, authDisablePasswordLogin: disablePasswordLogin,
       allowedHostnames: ["127.0.0.1"], port: 41999 } as Config;
-    const auth = createBetterAuthInstance(db, config, [ORIGIN]);
+    const auth = createBetterAuthInstance(db, config, [ORIGIN], { oidcRetry });
     const api = express();
     api.locals.auth = auth;
     api.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
@@ -410,7 +411,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.outage = failure === "outage";
     provider.state.discoveryIssuer = failure === "issuer mismatch" ? "https://wrong.example.test" : undefined;
     const api = app();
-    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
     expect((await passwordSignup(api)).status).toBe(200);
     expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
       .send({ email: "person@example.test", password: PASSWORD })).status).toBe(200);
@@ -420,7 +421,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.stallDiscovery = true;
     const api = app();
     const startTime = Date.now();
-    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
     expect(Date.now() - startTime).toBeLessThan(8000);
     expect((await passwordSignup(api)).status).toBe(200);
   });
@@ -504,13 +505,37 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       expect(() => oidcOnly()).toThrow("PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true requires OIDC sign-in");
     });
 
-    it("rejects readiness when provider discovery fails instead of falling back to passwords", async () => {
+    it("starts without the provider during an outage and enables sign-in once discovery recovers", async () => {
       provider.state.outage = true;
-      const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
-        authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
-        allowedHostnames: ["127.0.0.1"], port: 41999 } as Config;
-      const auth = createBetterAuthInstance(db, config, [ORIGIN]);
-      await expect(auth.ready()).rejects.toThrow("Refusing to start without a sign-in method");
+      const api = app(false, true, { initialDelayMs: 20, maxDelayMs: 100 });
+      const auth = api.locals.auth as { ready: () => Promise<void> };
+      await expect(auth.ready()).resolves.toBeUndefined();
+      expect(oidcProviderReady()).toBe(false);
+      // Everything outside browser sign-in keeps answering.
+      expect((await request(api).get("/actor")).status).toBe(200);
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
+      const refused = await request(api).post("/api/auth/sign-in/social").set("origin", ORIGIN)
+        .send({ provider: "oidc", callbackURL: "/invite/test-invite", disableRedirect: true });
+      expect(refused.status).toBe(503);
+      expect(refused.body.message).toBe("The sign-in provider is unavailable. Try again in a moment.");
+      expect(await db.select().from(authVerifications)).toHaveLength(0);
+      // Password sign-in stays off while the provider is down.
+      expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
+        .send({ email: "person@example.test", password: PASSWORD })).status).toBe(403);
+
+      const failedAttempts = provider.state.discoveryRequests;
+      await vi.waitFor(() => expect(provider.state.discoveryRequests).toBeGreaterThan(failedAttempts + 1), { timeout: 5000 });
+      provider.state.outage = false;
+      await vi.waitFor(() => expect(oidcProviderReady()).toBe(true), { timeout: 5000 });
+      expect((await request(api).get("/api/auth/oidc/provider")).body)
+        .toEqual({ provider: { providerId: "oidc", displayName: "OpenID Connect" } });
+      const login = await complete(api, await start(api));
+      expect(login.headers.location).toContain("/invite/test-invite");
+      expect((await request(api).get("/actor").set("cookie", cookies(login))).body).toMatchObject({ type: "board", source: "session" });
+      // Recovered: no further discovery traffic.
+      const settled = provider.state.discoveryRequests;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(provider.state.discoveryRequests).toBe(settled);
     });
 
     it("leaves password sign-in unchanged when the flag is off", async () => {

@@ -3,6 +3,7 @@ import { APIError, addOAuthServerContext, createAuthEndpoint, createAuthMiddlewa
 import { genericOAuth } from "better-auth/plugins";
 import { createRemoteJWKSet, decodeJwt } from "jose";
 import { oidcUrl, type OidcConfig } from "./oidc-config.js";
+import { setOidcProviderReady } from "./oidc-status.js";
 import { logger } from "../middleware/logger.js";
 
 const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token", "/account-info"]);
@@ -43,13 +44,131 @@ export async function discoverOidc(config: OidcConfig) {
   };
 }
 
+export type OidcDiscovery = Awaited<ReturnType<typeof discoverOidc>>;
+
+export type OidcRetryOptions = {
+  /** Delay before the first background retry. */
+  initialDelayMs?: number;
+  /** Upper bound of the doubling back-off between retries. */
+  maxDelayMs?: number;
+};
+
+const DEFAULT_RETRY: Required<OidcRetryOptions> = { initialDelayMs: 1_000, maxDelayMs: 30_000 };
+
+export const OIDC_UNAVAILABLE_MESSAGE = "The sign-in provider is unavailable. Try again in a moment.";
+
+type AuthInitContext = Parameters<NonNullable<BetterAuthPlugin["init"]>>[0];
+
+function hasProvider(ctx: Pick<AuthInitContext, "socialProviders">, providerId: string): boolean {
+  return ctx.socialProviders.some((entry) => entry.id === providerId);
+}
+
 /**
- * `required` is set when password sign-in is disabled: a discovery or
- * initialization failure then rejects Better Auth's context, and startup
- * refuses to continue, instead of leaving the instance with no sign-in method.
+ * A discovery failure never stops startup: the provider is unavailable (browser
+ * sign-in answers 503) while discovery retries in the background with a
+ * doubling, capped back-off, and the provider is registered on the live auth
+ * context once discovery succeeds. Agent and API-key traffic never depends on it.
+ * `required` is set when password sign-in is disabled; it refuses linking,
+ * which needs a password.
  */
-export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean } = {}): BetterAuthPlugin {
-  let available = false;
+export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean; retry?: OidcRetryOptions } = {}): BetterAuthPlugin {
+  const retry = { ...DEFAULT_RETRY, ...opts.retry };
+  setOidcProviderReady(config ? { providerId: config.providerId, ready: false } : null);
+  let discovery: OidcDiscovery | null = null;
+  let inflight: Promise<OidcDiscovery> | null = null;
+  // Better Auth contexts (an instance may have two) still waiting for the provider.
+  const pending = new Set<AuthInitContext>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let delayMs = retry.initialDelayMs;
+  let failures = 0;
+
+  const discover = () => inflight ??= discoverOidc(config!)
+    .then((result) => { discovery = result; return result; })
+    .finally(() => { inflight = null; });
+
+  async function buildProvider(ctx: AuthInitContext, found: OidcDiscovery) {
+    const cfg = config!;
+    const plugin = genericOAuth({ config: [{
+      providerId: cfg.providerId,
+      name: cfg.displayName,
+      clientId: cfg.clientId,
+      clientSecret: cfg.clientSecret,
+      tokenEndpointAuth: { method: cfg.tokenEndpointAuth },
+      authorizationUrl: found.authorizationUrl,
+      tokenUrl: found.tokenUrl,
+      accountIssuer: cfg.issuer,
+      accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
+      redirectURI: `${cfg.baseUrl}/api/auth/callback/${cfg.providerId}`,
+      scopes: ["openid", "profile", "email"],
+      pkce: true,
+      disableSignUp: cfg.disableSignUp,
+      disableProviderLogout: true,
+      getUserInfo: async (tokens) => {
+        if (!tokens.idToken) return null;
+        const claims = decodeJwt(tokens.idToken);
+        if (
+          typeof claims.sub !== "string" || !claims.sub ||
+          typeof claims.email !== "string" || !claims.email || claims.email_verified !== true ||
+          typeof claims.exp !== "number" || typeof claims.iat !== "number" ||
+          (Array.isArray(claims.aud) && claims.aud.length > 1 && claims.azp !== cfg.clientId) ||
+          (claims.azp !== undefined && claims.azp !== cfg.clientId)
+        ) return null;
+        return { ...claims, sub: claims.sub, email: claims.email, emailVerified: true,
+          name: typeof claims.name === "string" && claims.name ? claims.name : claims.email };
+      },
+    }] });
+    const result = await plugin.init(ctx);
+    const provider = result.context.socialProviders.find((entry) => entry.id === cfg.providerId);
+    if (!provider) throw new Error("OIDC provider registration failed.");
+    provider.issuer = cfg.issuer;
+    provider.idToken = {
+      issuer: cfg.issuer,
+      audience: cfg.clientId,
+      algorithms: found.algorithms,
+      jwks: createRemoteJWKSet(new URL(found.jwksUrl), { timeoutDuration: 5000 }),
+    };
+    provider.requiresIdTokenNonce = true;
+    provider.options = { ...provider.options, disableIdTokenSignIn: false };
+    return { result, provider };
+  }
+
+  function markReady() {
+    if (pending.size) return;
+    setOidcProviderReady({ providerId: config!.providerId, ready: true });
+    delayMs = retry.initialDelayMs;
+    if (failures) logger.info({ issuer: config!.issuer, failedAttempts: failures }, "OIDC provider discovered; browser sign-in is available again");
+    failures = 0;
+  }
+
+  function scheduleRetry() {
+    if (timer || !pending.size) return;
+    const waitMs = delayMs;
+    delayMs = Math.min(delayMs * 2, retry.maxDelayMs);
+    timer = setTimeout(() => {
+      timer = null;
+      void (async () => {
+        try {
+          const found = await discover();
+          for (const ctx of [...pending]) {
+            if (!hasProvider(ctx, config!.providerId)) {
+              // Late registration: request handlers read `socialProviders` from this live context.
+              const { provider } = await buildProvider(ctx, found);
+              ctx.socialProviders.unshift(provider);
+            }
+            pending.delete(ctx);
+          }
+          markReady();
+        } catch (err) {
+          failures++;
+          logger.warn({ err, issuer: config!.issuer, failedAttempts: failures, nextRetryMs: delayMs },
+            "OIDC provider discovery still failing; browser sign-in stays unavailable");
+        }
+        scheduleRetry();
+      })();
+    }, waitMs);
+    timer.unref?.();
+  }
+
   return {
     id: "paperclip-oidc",
     // Match Better Auth's credential-attempt policy before the linking hook verifies a password.
@@ -57,67 +176,24 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
     endpoints: {
       oidcProvider: createAuthEndpoint("/oidc/provider", { method: "GET" }, async (ctx) => {
         ctx.setHeader("Cache-Control", "no-store");
-        return ctx.json({ provider: config && available ? { providerId: config.providerId, displayName: config.displayName } : null });
+        if (!config) return ctx.json({ provider: null });
+        if (!hasProvider(ctx.context, config.providerId)) return ctx.json({ provider: null, unavailable: true });
+        return ctx.json({ provider: { providerId: config.providerId, displayName: config.displayName } });
       }),
     },
     init: async (ctx) => {
       if (!config) return {};
       try {
-        const discovery = await discoverOidc(config);
-        const plugin = genericOAuth({ config: [{
-          providerId: config.providerId,
-          name: config.displayName,
-          clientId: config.clientId,
-          clientSecret: config.clientSecret,
-          tokenEndpointAuth: { method: config.tokenEndpointAuth },
-          authorizationUrl: discovery.authorizationUrl,
-          tokenUrl: discovery.tokenUrl,
-          accountIssuer: config.issuer,
-          accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
-          redirectURI: `${config.baseUrl}/api/auth/callback/${config.providerId}`,
-          scopes: ["openid", "profile", "email"],
-          pkce: true,
-          disableSignUp: config.disableSignUp,
-          disableProviderLogout: true,
-          getUserInfo: async (tokens) => {
-            if (!tokens.idToken) return null;
-            const claims = decodeJwt(tokens.idToken);
-            if (
-              typeof claims.sub !== "string" || !claims.sub ||
-              typeof claims.email !== "string" || !claims.email || claims.email_verified !== true ||
-              typeof claims.exp !== "number" || typeof claims.iat !== "number" ||
-              (Array.isArray(claims.aud) && claims.aud.length > 1 && claims.azp !== config.clientId) ||
-              (claims.azp !== undefined && claims.azp !== config.clientId)
-            ) return null;
-            return { ...claims, sub: claims.sub, email: claims.email, emailVerified: true,
-              name: typeof claims.name === "string" && claims.name ? claims.name : claims.email };
-          },
-        }] });
-        const result = await plugin.init(ctx);
-        const provider = result.context.socialProviders.find((entry) => entry.id === config.providerId);
-        if (!provider) {
-          if (opts.required) throw new Error("OIDC provider registration failed.");
-          return {};
-        }
-        provider.issuer = config.issuer;
-        provider.idToken = {
-          issuer: config.issuer,
-          audience: config.clientId,
-          algorithms: discovery.algorithms,
-          jwks: createRemoteJWKSet(new URL(discovery.jwksUrl), { timeoutDuration: 5000 }),
-        };
-        provider.requiresIdTokenNonce = true;
-        provider.options = { ...provider.options, disableIdTokenSignIn: false };
-        available = true;
+        const { result } = await buildProvider(ctx, discovery ?? await discover());
+        markReady();
         return result;
-      } catch {
-        if (opts.required) {
-          throw new Error(
-            "OIDC provider initialization failed and password sign-in is disabled (PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true). " +
-            "Refusing to start without a sign-in method. Check the issuer, discovery document and network access, then restart.",
-          );
-        }
-        ctx.logger.warn("OIDC provider initialization failed; local authentication remains available. Check provider configuration and restart.");
+      } catch (err) {
+        failures++;
+        pending.add(ctx);
+        setOidcProviderReady({ providerId: config.providerId, ready: false });
+        logger.warn({ err, issuer: config.issuer, failedAttempts: failures, nextRetryMs: delayMs },
+          "OIDC provider initialization failed; starting without it and retrying discovery in the background. Browser sign-in is unavailable until it succeeds; API and agent authentication are unaffected.");
+        scheduleRetry();
         return {};
       }
     },
@@ -144,6 +220,9 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
             if (value !== undefined && (typeof value !== "string" || new URL(value, config!.baseUrl).origin !== config!.baseUrl)) {
               throw new APIError("BAD_REQUEST", { message: "OIDC return URLs must use this instance's public origin." });
             }
+          }
+          if (!hasProvider(ctx.context, config!.providerId)) {
+            throw new APIError("SERVICE_UNAVAILABLE", { message: OIDC_UNAVAILABLE_MESSAGE });
           }
           if (ctx.path !== "/link-social") return;
           // Linking confirms a local password; refuse it outright when passwords are disabled.

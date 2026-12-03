@@ -6,6 +6,7 @@ import {
   readProcRssBytes,
   startProcessMetricsServer,
 } from "./process-metrics.js";
+import { setOidcProviderReady } from "./auth/oidc-status.js";
 
 describe("process metrics", () => {
   it("is off unless PAPERCLIP_METRICS_PORT is set", () => {
@@ -45,6 +46,20 @@ describe("process metrics", () => {
     expect(text).toMatch(/^paperclip_sandbox_transfers_active 3$/m);
     expect(text).toMatch(/^paperclip_sandbox_transfers_queued 9$/m);
     expect(text).toMatch(/^paperclip_sandbox_transfers_limit 4$/m);
+  });
+
+  it("exports OIDC provider readiness only when OIDC is configured", async () => {
+    const registry = createProcessMetricsRegistry();
+    try {
+      setOidcProviderReady(null);
+      expect(await registry.metrics()).not.toMatch(/^paperclip_auth_oidc_ready\{/m);
+      setOidcProviderReady({ providerId: "team", ready: false });
+      expect(await registry.metrics()).toMatch(/^paperclip_auth_oidc_ready\{provider_id="team"\} 0$/m);
+      setOidcProviderReady({ providerId: "team", ready: true });
+      expect(await registry.metrics()).toMatch(/^paperclip_auth_oidc_ready\{provider_id="team"\} 1$/m);
+    } finally {
+      setOidcProviderReady(null);
+    }
   });
 
   it("exports each installed plugin's status and marks bundled plugins", async () => {
