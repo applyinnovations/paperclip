@@ -3,6 +3,7 @@ import { issueService } from "../issues.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../task-admission.js";
+import { idleWorkSettled } from "../../__tests__/helpers/settled-work.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
 import { beforeAll, afterAll, beforeEach, afterEach, describe, expect, it, vi } from "vitest";
@@ -343,17 +344,20 @@ describe("board retry of accepted workspace export", () => {
       vi.useRealTimers(); vi.restoreAllMocks();
       expect(errors).toEqual([]);
     });
-    async function start() {
+    async function start(options?: { discoveryPageSize?: number }) {
       coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => admitted, canReconcile: () => admitted,
         onError: error => errors.push(error) });
-      await registerUnsafeWorkspaceExportWork(db, coordinator, () => admitted).ready;
+      await registerUnsafeWorkspaceExportWork(db, coordinator, () => admitted, options).ready;
     }
     async function flush() {
-      await vi.waitFor(async () => {
+      // Advance and wait for the work to settle, with no wall-clock budget: a
+      // loaded CI shard can take longer than any fixed budget to drain several
+      // pages while still progressing. The test timeout still fails a hang.
+      for (;;) {
         await vi.advanceTimersByTimeAsync(1000);
-        expect(idleWorkSnapshot().active).toBe(0);
-        expect(coordinator!.nextWakeAt()).toBeNull();
-      }, { timeout: 15_000 });
+        await idleWorkSettled();
+        if (idleWorkSnapshot().active === 0 && coordinator!.nextWakeAt() === null) return;
+      }
     }
     async function quiet() {
       const select = vi.spyOn(db, "select"), transaction = vi.spyOn(db, "transaction");
@@ -523,18 +527,20 @@ describe("board retry of accepted workspace export", () => {
     });
     it("discovers and drains more than one page of stale notices", async () => {
       const fixtures = [];
-      for (let index = 0; index < 103; index++) {
+      // Three discovery pages (3 + 3 + 1) exercise the cursor without paying
+      // for 100+ full recoveries, which a loaded CI shard cannot finish in time.
+      for (let index = 0; index < 7; index++) {
         const f = await seed(unsafe);
         await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, f.issueId));
         fixtures.push(f);
       }
-      await start(); await flush();
+      await start({ discoveryPageSize: 3 }); await flush();
       for (const f of fixtures) {
         expect(await phase(f.runId)).toBe("terminal_failure");
         expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId)))[0]).toMatchObject({ status: "resolved", resolutionNote: "unsafe_export_automatic_recovery" });
       }
       expect(probe).not.toHaveBeenCalled(); await quiet();
-    }, 30_000);
+    });
     it("reactivates dormant history when the real cancellation path settles an older queued run", async () => {
       const f = await seed(unsafe);
       await db.update(issueRecoveryActions).set({ status: "resolved", resolutionNote: "unsafe_export_automatic_recovery" }).where(eq(issueRecoveryActions.id, f.actionId));
