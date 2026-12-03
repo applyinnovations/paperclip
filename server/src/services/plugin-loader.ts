@@ -203,7 +203,6 @@ export function buildPluginWorkerEnv(input: {
     ...ADAPTER_ENV_PASSTHROUGH,
     ...K8S_IN_CLUSTER_ENV_PASSTHROUGH,
     ...credentialKeys,
-    ...(input.verifiedDistribution?.workerCredentialEnv ?? []),
   ]) {
     const value = processEnv[key];
     if (value && value.trim().length > 0) {
