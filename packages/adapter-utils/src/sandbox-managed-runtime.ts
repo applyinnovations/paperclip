@@ -62,6 +62,7 @@ import {
   type SyncOperationTask,
 } from "./sync-operation-schedule.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
+import { repositoryGitHooksPostUploadCommand } from "./sandbox-repository-git-hooks.js";
 import {
   recordWorkspaceRestoreDiagnostic, withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep,
   type WorkspaceRestoreDiagnostic,
@@ -758,31 +759,6 @@ function buildRemoveDeletedPathsCommand(input: { remoteDir: string; manifestPath
   return `cd ${shellQuote(input.remoteDir)} && xargs -0 -r -n 64 sh -c ${shellQuote(remove)} sh < ${shellQuote(input.manifestPath)} && rm -f -- ${shellQuote(input.manifestPath)}`;
 }
 
-/** The directory a repository keeps its own committed Git hooks in. */
-export const REPOSITORY_GIT_HOOKS_DIR = ".githooks";
-
-// Named builder (C3): enable each repository's own committed hooks in the
-// sandbox workspace. For every given repository directory (the workspace root
-// and each managed project repository) that carries a real `.githooks`
-// directory with nothing setting `core.hooksPath` locally, point it there, so
-// the checks a repository runs at commit time (formatters, secret guards) run
-// for agents too instead of surfacing first in CI. The git extract replaces
-// every `.git` on each staging, so this runs after each one. The setting stays
-// in the sandbox: `.git` is excluded from the copy-back (GIT_ARCHIVE_EXCLUDES,
-// repository metadata excludes) and history returns as a bundle, so host-side
-// Git never reads it. Best effort: each directory runs in its own subshell and
-// the command always exits 0, so a directory without Git or without hooks is
-// unaffected, one failure never skips the others, and staging never fails
-// because of it.
-export function buildEnableRepositoryGitHooksCommand(remoteDirs: string | readonly string[]): string {
-  const hooks = shellQuote(REPOSITORY_GIT_HOOKS_DIR);
-  const dirs = typeof remoteDirs === "string" ? [remoteDirs] : remoteDirs;
-  return dirs.map((dir) => `(cd ${shellQuote(dir)} && ` +
-    `if [ -d ${hooks} ] && [ ! -L ${hooks} ] && [ -e .git ] && ` +
-    `! git config --local --get core.hooksPath >/dev/null 2>&1; then ` +
-    `git config --local core.hooksPath ${hooks}; fi); `).join("") + "true";
-}
-
 async function bindWorkspaceSeedGitArchive(input: {
   sourcePath: string; targetPath: string; directory: string;
   git: GitWorkspaceSnapshot | null; repositories: NonNullable<GitWorkspaceSnapshot["repositories"]>;
@@ -1434,11 +1410,11 @@ export async function prepareSandboxManagedRuntime(input: {
         )
     : null;
   const repositories = gitSnapshot ? (gitSnapshot.repositories ?? []) : input.workspaceRepositories ?? (syncWorkspace ? await runStepSpan("workspace.repositories", () => readManagedWorkspaceRepositories(input.workspaceLocalDir)) : []);
-  const repositoryDirs = (children: typeof repositories, prefix = ""): string[] => children.flatMap(repo => {
+  const repositoryGitPaths = (children: typeof repositories, prefix = ""): string[] => children.flatMap(repo => {
     const relative = prefix ? `${prefix}/${repo.path}` : repo.path;
-    return [relative, ...repositoryDirs(repo.snapshot.repositories ?? [], relative)];
+    return [`${relative}/.git`, ...repositoryGitPaths(repo.snapshot.repositories ?? [], relative)];
   });
-  const repositoryMetadataExcludes = repositoryDirs(repositories).map((relative) => `${relative}/.git`);
+  const repositoryMetadataExcludes = repositoryGitPaths(repositories);
   const repositoryStagingExcludes = syncWorkspace ? await listProjectRepositoryStagingPaths(input.workspaceLocalDir) : [];
   let managedIgnored: Awaited<ReturnType<typeof createWorkspaceManifest>> | null = null;
   let ignoredPaths = input.workspaceFileMode === "all" ? undefined : gitSnapshot?.ignoredPaths;
@@ -1787,7 +1763,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 exclude: repositoryMetadataExcludes,
               }),
             });
-            // 3. Optional remove-deleted-paths command runs after both extracts.
+            // 3. Optional remove-deleted-paths command runs LAST, after both extracts.
             if ((isPathManifest(deletedPaths) ? deletedPaths.count : deletedPaths.length) > 0) {
               const deletedManifest = path.join(tempDir, "deleted.nul");
               const remoteDeletedManifest = path.posix.join(runtimeRootDir, "deleted.nul");
@@ -1795,10 +1771,8 @@ export async function prepareSandboxManagedRuntime(input: {
               workspaceFiles.push({ sourcePath: deletedManifest, targetPath: remoteDeletedManifest, kind: "file", access: "rw", writablePath: runtimeRootDir });
               workspacePostUploadCommands.push({ command: buildRemoveDeletedPathsCommand({ remoteDir: workspaceRemoteDir, manifestPath: remoteDeletedManifest }) });
             }
-            // 4. Enable each staged repository's own hooks once the tree is final:
-            //    the root snapshot when present and every managed repository.
-            const hookDirs = [...(gitSnapshot ? [workspaceRemoteDir] : []), ...repositoryDirs(repositories).map((relative) => path.posix.join(workspaceRemoteDir, relative))];
-            if (hookDirs.length) workspacePostUploadCommands.push({ command: buildEnableRepositoryGitHooksCommand(hookDirs) });
+            const hooksCommand = await repositoryGitHooksPostUploadCommand({ workspaceLocalDir: input.workspaceLocalDir, workspaceRemoteDir, rootIsRepository: Boolean(gitSnapshot), repositories });
+            if (hooksCommand) workspacePostUploadCommands.push(hooksCommand);
             workspaceUploadBytes += (await fs.stat(workspaceTarPath)).size;
           });
 

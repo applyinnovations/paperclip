@@ -18,7 +18,6 @@ import {
 
 import {
   assertSyncOperationsConfined,
-  buildEnableRepositoryGitHooksCommand,
   escapeTarExcludeLiteral,
   mirrorDirectory,
   POST_RUN_RESTORE_COMMAND_TIMEOUT_MS,
@@ -473,8 +472,6 @@ describe("sandbox managed runtime", () => {
       await mkdir(path.join(cwd, "skills/demo"), { recursive: true });
       await writeFile(path.join(cwd, "skills/demo/SKILL.md"), "base skill\n");
       await symlink("../../skills/demo", path.join(cwd, ".claude/skills/demo"));
-      await mkdir(path.join(cwd, ".githooks"), { recursive: true });
-      await writeFile(path.join(cwd, ".githooks/pre-commit"), `#!/bin/sh\necho ${contents} > "$(git rev-parse --git-dir)/hook-ran"\n`, { mode: 0o755 });
       await git(cwd, ["add", "."]);
       await git(cwd, ["commit", "-m", contents!]);
       await writeFile(path.join(cwd, "secret.txt"), "must stay local");
@@ -507,10 +504,7 @@ describe("sandbox managed runtime", () => {
       await expect(stat(path.join(cwd, "secret.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       await writeFile(path.join(cwd, "README.md"), `updated ${relative}`);
       await writeFile(path.join(cwd, ".claude/skills/demo/SKILL.md"), "updated skill\n");
-      // Each staged repository runs its own committed hook.
-      expect(await git(cwd, ["config", "--local", "--get", "core.hooksPath"])).toBe(".githooks");
       await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-am", "remote change"]);
-      expect(await readFile(path.join(cwd, ".git/hook-ran"), "utf8")).toBe(`${relative ? "backend" : "frontend"}\n`);
     }
     expect(await readFile(path.join(remote, secondPath, "dirty.txt"), "utf8")).toBe("local edit");
     await expect(stat(path.join(remote, secondPath, "host-config.txt"))).rejects.toMatchObject({ code: "ENOENT" });
@@ -524,50 +518,6 @@ describe("sandbox managed runtime", () => {
       expect(await readFile(path.join(local, relative, "secret.txt"), "utf8")).toBe("must stay local");
       expect(await readlink(path.join(local, relative, ".claude/skills/demo"))).toBe("../../skills/demo");
       expect(await readFile(path.join(local, relative, ".claude/skills/demo/SKILL.md"), "utf8")).toBe("updated skill\n");
-      // Neither repository's hooks setting nor hook output reaches the host.
-      await expect(git(path.join(local, relative), ["config", "--local", "--get", "core.hooksPath"])).rejects.toThrow();
-      await expect(stat(path.join(local, relative, ".git/hook-ran"))).rejects.toMatchObject({ code: "ENOENT" });
-    }
-  }, 30_000);
-
-  it("enables .githooks in managed repositories when the workspace root is not a Git checkout", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-managed-repo-hooks-"));
-    cleanupDirs.push(root);
-    const local = path.join(root, "local");
-    const remote = path.join(root, "remote");
-    const repos = { backend: true, frontend: false };
-    for (const [name, withHooks] of Object.entries(repos)) {
-      const cwd = path.join(local, ".paperclip-repositories", name);
-      await mkdir(cwd, { recursive: true });
-      await git(cwd, ["init", "-q", "-b", "main"]);
-      await writeFile(path.join(cwd, "README.md"), name);
-      if (withHooks) {
-        await mkdir(path.join(cwd, ".githooks"), { recursive: true });
-        await writeFile(path.join(cwd, ".githooks/pre-commit"), `#!/bin/sh\necho ${name} > "$(git rev-parse --git-dir)/hook-ran"\n`, { mode: 0o755 });
-      }
-      await git(cwd, ["add", "."]);
-      await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", name]);
-    }
-    await writeFile(path.join(local, "notes.txt"), "plain root");
-    const prepared = await prepareSandboxManagedRuntime({
-      spec: sandboxSpec("managed-only", remote), client: makeFilesystemClient(), adapterKey: "test", workspaceLocalDir: local,
-    });
-    await expect(lstat(path.join(remote, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
-    for (const [name, withHooks] of Object.entries(repos)) {
-      const cwd = path.join(remote, ".paperclip-repositories", name);
-      const configured = git(cwd, ["config", "--local", "--get", "core.hooksPath"]);
-      if (withHooks) await expect(configured).resolves.toBe(".githooks");
-      else await expect(configured).rejects.toThrow();
-      await writeFile(path.join(cwd, "README.md"), `updated ${name}`);
-      await git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qam", "remote change"]);
-      if (withHooks) expect(await readFile(path.join(cwd, ".git/hook-ran"), "utf8")).toBe(`${name}\n`);
-    }
-    await prepared.restoreWorkspace();
-    for (const name of Object.keys(repos)) {
-      const cwd = path.join(local, ".paperclip-repositories", name);
-      expect(await git(cwd, ["log", "-1", "--format=%s"])).toBe("remote change");
-      await expect(git(cwd, ["config", "--local", "--get", "core.hooksPath"])).rejects.toThrow();
-      await expect(stat(path.join(cwd, ".git/hook-ran"))).rejects.toMatchObject({ code: "ENOENT" });
     }
   }, 30_000);
 
@@ -2105,82 +2055,6 @@ describe("sandbox managed runtime", () => {
     expect(prepared.workspaceRemoteDir).toBe(remoteWorkspaceDir);
   });
 
-  describe("repository git hooks", () => {
-    async function gitWorkspaceWithFiles(prefix: string, files: Record<string, string>) {
-      const rootDir = await mkdtemp(path.join(os.tmpdir(), prefix));
-      cleanupDirs.push(rootDir);
-      const sourceRepoDir = path.join(rootDir, "source-repo");
-      const localWorkspaceDir = path.join(rootDir, "local-workspace");
-      const remoteWorkspaceDir = path.join(rootDir, "remote-workspace");
-      await mkdir(sourceRepoDir, { recursive: true });
-      await git(sourceRepoDir, ["init", "-q", "-b", "main"]);
-      await git(sourceRepoDir, ["config", "user.name", "Paperclip Test"]);
-      await git(sourceRepoDir, ["config", "user.email", "test@paperclip.dev"]);
-      for (const [relative, contents] of Object.entries(files)) {
-        await mkdir(path.dirname(path.join(sourceRepoDir, relative)), { recursive: true });
-        await writeFile(path.join(sourceRepoDir, relative), contents, { mode: 0o755 });
-      }
-      await git(sourceRepoDir, ["add", "-A"]);
-      await git(sourceRepoDir, ["commit", "-qm", "base"]);
-      await git(sourceRepoDir, ["worktree", "add", "-b", "work", localWorkspaceDir, "HEAD"]);
-      return { localWorkspaceDir, remoteWorkspaceDir };
-    }
-    const hooksPath = (dir: string) => git(dir, ["config", "--local", "--get", "core.hooksPath"]).catch(() => null);
-
-    it("enables a committed .githooks directory in the sandbox workspace as the last post-upload command", async () => {
-      const { localWorkspaceDir, remoteWorkspaceDir } = await gitWorkspaceWithFiles("paperclip-sandbox-githooks-", {
-        "tracked.txt": "tracked\n",
-        ".githooks/pre-commit": "#!/bin/sh\necho hooked > \"$(git rev-parse --show-toplevel)/.paperclip-runtime/hook-ran\"\n",
-      });
-      const directWrites: string[] = [];
-      const directRuns: string[] = [];
-      const client = recordingFilesystemClient(directWrites, directRuns);
-      const captured: SandboxSyncOperation[] = [];
-      attachNativeRecordingSyncIn(client, captured);
-
-      const prepared = await prepareSandboxManagedRuntime(sandboxRuntimeInput(sandboxSpec("sandbox-1", remoteWorkspaceDir), "test-adapter", client, localWorkspaceDir));
-
-      // Rides the workspace syncIn operation; no direct exec.
-      expect(directRuns).toEqual([]);
-      expect(captured[0].postUploadCommands!.at(-1)!.command).toBe(buildEnableRepositoryGitHooksCommand(remoteWorkspaceDir));
-      await expect(hooksPath(remoteWorkspaceDir)).resolves.toBe(".githooks");
-
-      // A commit in the sandbox runs the repository's hook.
-      await git(remoteWorkspaceDir, ["-c", "user.name=Agent", "-c", "user.email=agent@paperclip.dev", "commit", "-q", "--allow-empty", "-m", "agent"]);
-      await expect(readFile(path.join(remoteWorkspaceDir, ".paperclip-runtime", "hook-ran"), "utf8")).resolves.toBe("hooked\n");
-
-      // The setting stays in the sandbox: copy-back never writes it to the host.
-      await prepared.restoreWorkspace();
-      await expect(hooksPath(localWorkspaceDir)).resolves.toBeNull();
-    });
-
-    it("leaves a repository without .githooks unconfigured", async () => {
-      const { localWorkspaceDir, remoteWorkspaceDir } = await gitWorkspaceWithFiles("paperclip-sandbox-nohooks-", {
-        "tracked.txt": "tracked\n",
-      });
-      await prepareSandboxManagedRuntime(sandboxRuntimeInput(sandboxSpec("sandbox-1", remoteWorkspaceDir), "test-adapter", makeFilesystemClient(), localWorkspaceDir));
-      await expect(readFile(path.join(remoteWorkspaceDir, "tracked.txt"), "utf8")).resolves.toBe("tracked\n");
-      await expect(hooksPath(remoteWorkspaceDir)).resolves.toBeNull();
-    });
-
-    it("keeps an existing local core.hooksPath and never fails outside a repository", async () => {
-      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-githooks-builder-"));
-      cleanupDirs.push(rootDir);
-      const repo = path.join(rootDir, "repo");
-      await mkdir(path.join(repo, ".githooks"), { recursive: true });
-      await git(repo, ["init", "-q"]);
-      await git(repo, ["config", "core.hooksPath", "custom-hooks"]);
-      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(repo)]);
-      await expect(hooksPath(repo)).resolves.toBe("custom-hooks");
-
-      const plain = path.join(rootDir, "plain");
-      await mkdir(path.join(plain, ".githooks"), { recursive: true });
-      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(plain)]);
-      await execFile("sh", ["-c", buildEnableRepositoryGitHooksCommand(path.join(rootDir, "missing"))]);
-      await expect(lstat(path.join(plain, ".git"))).rejects.toMatchObject({ code: "ENOENT" });
-    });
-  });
-
 
   it("the workspace wipe keeps an in-flight scratch tarball at the root but removes a stale sibling", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-sandbox-scratch-race-"));
@@ -2276,11 +2150,9 @@ describe("sandbox managed runtime", () => {
     }
 
     // Two ordered extract commands: git history first (wipe-except-preserved),
-    // overlay second (merge, no wipe), then the repository-hooks step. No
-    // deleted paths in this clean worktree.
+    // overlay second (merge, no wipe). No deleted paths in this clean worktree.
     const commands = op.postUploadCommands ?? [];
-    expect(commands).toHaveLength(3);
-    expect(commands[2].command).toBe(buildEnableRepositoryGitHooksCommand(remoteWorkspaceDir));
+    expect(commands).toHaveLength(2);
     expect(commands[0].command).toContain("git-workspace-upload.tar");
     expect(commands[0].command).toContain(".paperclip-runtime");
     expect(commands[0].command).toContain("find ");
