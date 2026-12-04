@@ -3475,7 +3475,8 @@ export function recoveryService(
   /**
    * A stranded-issue board escalation outlives its cause once the source has
    * moved on: it left `blocked`, or its newest run since the escalation
-   * succeeded. (A running source run is already a new execution path above.) Transient runtime outages otherwise leave one stale board card
+   * succeeded. (A running source run already counts as a new execution path
+   * above.) Transient runtime outages otherwise leave one stale board card
    * per task after the runtime recovers. Returns the resolution note, or null
    * while the escalation still stands.
    */
