@@ -1,0 +1,133 @@
+// xlab APP-2968: task search runs with PostgreSQL JIT off (services/task-search-jit.ts).
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { applyPendingMigrations, companies, createDb, issues, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { companySearchQuerySchema } from "@paperclipai/shared";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { companySearchService } from "../services/company-search.js";
+import { issueService } from "../services/issues.js";
+import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "../services/task-search.js";
+import { runTaskSearchStatement } from "../services/task-search-jit.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+// Embedded PostgreSQL has no LLVM JIT. SEARCH_EVAL_DATABASE_URL points these
+// tests at a server that has it (as production's CloudNativePG image does).
+const externalUrl = process.env.SEARCH_EVAL_DATABASE_URL;
+
+describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL JIT off", () => {
+  let tempDb: { connectionString: string; cleanup: () => Promise<void> };
+  let db: ReturnType<typeof createDb>;
+  const companyId = randomUUID();
+  let readCondition: Awaited<ReturnType<typeof issueReadSqlCondition>>;
+
+  const agentReadCondition = () => issueReadSqlCondition(db, {
+    type: "agent", agentId: randomUUID(), companyId, authorizingUserId: "search-owner", onBehalfOfUserId: "search-owner", source: "agent_jwt",
+  });
+
+  // Records the `jit` setting each db.transaction ran under.
+  async function transactionJitSettings(run: () => Promise<unknown>) {
+    const transaction = db.transaction.bind(db);
+    const settings: string[] = [];
+    const spy = vi.spyOn(db, "transaction").mockImplementation(((body: Parameters<typeof db.transaction>[0], ...rest: unknown[]) =>
+      transaction(async (tx) => {
+        const result = await body(tx);
+        const [row] = await tx.execute(sql`SELECT current_setting('jit') AS jit`);
+        settings.push(String(row!.jit));
+        return result;
+      }, ...(rest as []))) as typeof db.transaction);
+    try {
+      await run();
+    } finally {
+      spy.mockRestore();
+    }
+    return settings;
+  }
+
+  beforeAll(async () => {
+    if (externalUrl) await applyPendingMigrations(externalUrl);
+    tempDb = externalUrl
+      ? { connectionString: externalUrl, cleanup: async () => {} }
+      : await startEmbeddedPostgresTestDatabase("paperclip-search-jit-");
+    db = createDb(tempDb.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Search JIT", issuePrefix: `J${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(issues).values([
+      { companyId, title: "Sandbox callback bridge times out", identifier: "JIT-1" },
+      { companyId, title: "Bridge retries after a 409", identifier: "JIT-2" },
+    ]);
+    readCondition = await agentReadCondition();
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("runs issue list search and company search with JIT off, for that transaction only", async () => {
+    const settings = await transactionJitSettings(async () => {
+      await issueService(db).list(companyId, { q: "callback bridge", limit: 20, readCondition });
+      await companySearchService(db).search(companyId, companySearchQuerySchema.parse({ q: "callback bridge" }), { issueReadCondition: readCondition });
+    });
+    expect(settings).toEqual(["off", "off"]);
+    const [session] = await db.execute(sql`SELECT current_setting('jit') AS jit`);
+    expect(session!.jit).toBe("on");
+  });
+
+  it("still finds matches, and leaves a list without q outside a transaction", async () => {
+    const found = await issueService(db).list(companyId, { q: "callback bridge", limit: 20, readCondition });
+    expect(found.map((row) => row.identifier)).toContain("JIT-1");
+    expect(await transactionJitSettings(() => issueService(db).list(companyId, { limit: 20 }))).toEqual([]);
+  });
+
+  it("runs the builder on db directly when search is false", async () => {
+    const executors: unknown[] = [];
+    await runTaskSearchStatement(db, false, async (executor) => { executors.push(executor); });
+    expect(executors).toEqual([db]);
+  });
+
+  it.runIf(process.env.SEARCH_EVAL_SCALE === "1")("keeps agent search p95 under 2 s at 10k tasks / 30k comments", async () => {
+    await db.execute(sql`
+      INSERT INTO issues (company_id, title, description, identifier)
+      SELECT ${companyId}, 'Routine deployment checkpoint ' || n,
+        repeat('Review the build output and update the deployment checklist. ', 5), 'SCALEJIT-' || n
+      FROM generate_series(1, 10000) n
+    `);
+    await db.execute(sql`
+      INSERT INTO issue_comments (company_id, issue_id, body)
+      SELECT ${companyId}, id, repeat('Routine progress report: verified the output and recorded the findings. ', 5)
+      FROM issues CROSS JOIN generate_series(1, 3) n
+      WHERE company_id = ${companyId} AND identifier LIKE 'SCALEJIT-%'
+    `);
+    await db.execute(sql`ANALYZE issues`);
+    await db.execute(sql`ANALYZE issue_comments`);
+
+    // Reproduction: where the server has JIT, the agent-reader search statement
+    // is planned for JIT by default, and not inside runTaskSearchStatement.
+    const [{ available }] = await db.execute(sql`SELECT pg_jit_available() AS available`) as unknown as Array<{ available: boolean }>;
+    const search = parseTaskSearch("callback bridge");
+    const statement = sql`EXPLAIN (FORMAT TEXT)
+      ${taskSearchCtes(companyId, search, true, undefined, readCondition)}
+      SELECT m.id, ${taskSearchScore(search)} AS score FROM matched m`;
+    const planText = (rows: unknown) => (rows as Array<Record<string, string>>).map((row) => Object.values(row)[0]).join("\n");
+    const withJitOff = planText(await runTaskSearchStatement(db, true, (tx) => tx.execute(statement)));
+    expect(withJitOff).not.toMatch(/^JIT:/m);
+    if (available) expect(planText(await db.execute(statement))).toMatch(/^JIT:/m);
+
+    const latency: Array<{ engine: string; q: string; p95Ms: number }> = [];
+    for (const engine of ["list", "company"] as const) {
+      for (const q of ["bridge", "callback bridge", "zzqxv", "routine", "mibile api"]) {
+        const durations: number[] = [];
+        for (let i = 0; i < 21; i++) {
+          const start = performance.now();
+          if (engine === "list") await issueService(db).list(companyId, { q, limit: 20, readCondition });
+          else await companySearchService(db).search(companyId, companySearchQuerySchema.parse({ q }), { issueReadCondition: readCondition });
+          durations.push(performance.now() - start);
+        }
+        latency.push({ engine, q, p95Ms: durations.slice(1).sort((a, b) => a - b)[18]! });
+      }
+    }
+    console.log("AGENT SEARCH LATENCY", JSON.stringify({ jitAvailable: available, latency }));
+    // Agents search through the sandbox bridge, whose budget is 10 s end to end.
+    for (const row of latency) expect(row.p95Ms, `${row.engine} ${row.q}`).toBeLessThan(2_000);
+  }, 300_000);
+});

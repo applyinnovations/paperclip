@@ -1,6 +1,5 @@
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { sql, type SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
 import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
@@ -33,28 +32,6 @@ export function parseTaskSearch(text: string) {
   return { normalizedQuery, terms, tokens, phrase, identifierQuery, patterns, containsPattern, startsWithPattern };
 }
 export type TaskSearch = ReturnType<typeof parseTaskSearch>;
-
-type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-
-/**
- * Runs a statement built on `taskSearchCtes` with PostgreSQL's JIT compiler off,
- * for this transaction only.
- *
- * The search statement has hundreds of expressions, and the per-actor privacy
- * predicate's correlated subplans push its estimated cost (~680k) past
- * `jit_inline_above_cost` and `jit_optimize_above_cost` (500k). Where the server
- * has LLVM JIT (the default in most packaged PostgreSQL builds), it then
- * compiles ~950 functions for 10-17 s before a scan that takes ~60 ms, so
- * every free-text search took longer than the sandbox bridge budget (APP-2968).
- * `SET LOCAL` works through transaction-mode poolers, where a startup
- * parameter or session `SET` would not.
- */
-export function withTaskSearchJitDisabled<T>(db: Db, run: (tx: DbTransaction) => Promise<T>): Promise<T> {
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`SET LOCAL jit = off`);
-    return run(tx);
-  });
-}
 
 function taskSearchAny(field: SQL, search: TaskSearch): SQL<boolean> {
   return search.patterns.length === 0 ? sql`false`

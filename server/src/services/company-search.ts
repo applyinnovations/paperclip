@@ -41,8 +41,9 @@ import {
 import { companyArtifactsService } from "./company-artifacts.js";
 import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch, withTaskSearchJitDisabled } from "./task-search.js";
+import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
+import { runTaskSearchStatement } from "./task-search-jit.js";
 
 const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
@@ -749,7 +750,7 @@ export function companySearchService(db: Db) {
           branches.push(sql`SELECT 'membership-expiry' AS kind, min(m.updated_at)::text AS value,
             0::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
         }
-        const resultRows = await withTaskSearchJitDisabled(db, (tx) => tx.execute(sql`
+        const resultRows = await runTaskSearchStatement(db, true, (tx) => tx.execute(sql`
           ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition)}
           ${sql.join(branches, sql` UNION ALL `)}
         `)) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
