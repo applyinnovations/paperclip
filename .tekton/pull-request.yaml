@@ -40,12 +40,14 @@ spec:
       stepSpecs:
         # Measured peak over the 14 days to 22 Nov 2026: RSS 8.2 GiB, working
         # set 9.3 GiB. Request what it uses so it is not packed onto a small node.
+        # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
+        # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
         - name: run
           computeResources:
-            requests: { cpu: "1", memory: 10Gi }
+            requests: { cpu: "2", memory: 10Gi }
             limits: { memory: 24Gi }
   timeouts:
-    pipeline: 90m
+    pipeline: 155m
   pipelineSpec:
     params:
       - name: revision
@@ -57,7 +59,11 @@ spec:
     tasks:
       - name: checks
         # Includes the clone step (5m) and any wait for a worker with room.
-        timeout: 85m
+        # A weekly upstream checkpoint PR selects every test the fork changes
+        # from upstream (about 210 files): test-affected-x7n68 spent 19 minutes
+        # on install, typecheck and build and had run 132 of them when 85m
+        # expired (APP-2924). Ordinary PRs finish far inside this.
+        timeout: 150m
         taskRef:
           resolver: cluster
           params:
