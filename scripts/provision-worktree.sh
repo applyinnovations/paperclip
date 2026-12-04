@@ -776,6 +776,18 @@ if [[ -f "$worktree_cwd/package.json" && -f "$worktree_cwd/pnpm-lock.yaml" ]]; t
     needs_install=1
   fi
 
+  # The control plane runs this script when it rebuilds an archived workspace
+  # on reopen, and its image ships no pnpm. The run's own workspace preparation
+  # installs dependencies where the agent executes, so a missing pnpm here must
+  # not fail the reopen. The fingerprint stays unwritten, so the next provision
+  # that has pnpm still installs. Stopgap until the reopen rebuild skips host
+  # provisioning for non-local environments the way heartbeat preparation does
+  # (APP-3300).
+  if [[ "$needs_install" -eq 1 ]] && ! command -v pnpm >/dev/null 2>&1; then
+    echo "pnpm is not on PATH; skipping dependency install in $worktree_cwd. The environment that runs the agent installs dependencies." >&2
+    exit 0
+  fi
+
   if [[ "$needs_install" -eq 1 ]]; then
     backup_suffix=".paperclip-backup-${BASHPID:-$$}"
     moved_symlink_paths=()
