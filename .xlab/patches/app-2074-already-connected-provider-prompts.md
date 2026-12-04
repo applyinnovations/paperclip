@@ -14,6 +14,6 @@ A new `runtime-provider-access.ts` recognises access the agent already receives 
 - `server/src/services/connection-intents.ts`: one guard in search and one in `request`.
 - `server/src/services/satisfied-connection-intents.ts`, `connection-intent-delivery.ts`, `issue-thread-interactions.ts`: the sweep, the question refusal and done-task expiry.
 - `ui/src/lib/activity-format.ts`: label for the new activity.
-- Tests: new `server/src/__tests__/already-connected-provider-prompts.test.ts`; additions to `ai-connections.test.ts`.
+- Tests: new `server/src/__tests__/already-connected-provider-prompts.test.ts` and `already-connected-openai-prompt.test.ts`; upstream test files are unchanged.
 
 Drop the runtime-access half together with `run-mcp-server-tokens.md` and `github-app-installation-credentials.md`; drop the rest if upstream ships equivalent sweeping of AI and provider-choice prompts.

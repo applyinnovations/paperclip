@@ -1780,68 +1780,6 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect((await service.select({ companyId, agentId: id, userId, adapterType, binding: selectedBinding })).grant.status).toBe("active");
   });
 
-  // APP-2074: an OpenAI reconnect card stayed pending after the account worked
-  // again, because the existing-access sweep ignored AI purpose and blocked tasks.
-  it("retires a stale OpenAI reconnect card on a blocked task once the agent's own account works again", async () => {
-    const userId = "stale-openai-card";
-    const id = randomUUID();
-    const issueId = randomUUID();
-    const runId = randomUUID();
-    const selectedBinding = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await db.insert(agents).values({ id, companyId, name: "Stale card verifier", adapterType: "codex_local", runtimeConfig: { aiConnection: selectedBinding } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Verify with OpenAI", status: "in_progress", assigneeAgentId: id });
-    const account = await service.save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal", name: "Stale card account", apiKey: "fixture", agentIds: [id], allAgents: false }, "fixture-stale-card-key");
-    const runtime = await prepareManagedAiRuntime(db, { companyId, agentId: id, responsibleUserId: userId, adapterType: "codex_local", binding: selectedBinding, config: {} });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: id, status: "failed", errorCode: "acpx_auth_required", responsibleUserId: userId,
-      contextSnapshot: { issueId, aiConnection: { ...runtime.attribution, identity: runtime.identity } } });
-    await runtime.cleanup();
-    const intents = connectionIntentService(db);
-    const card = await intents.requestForRunAuthFailure(runId);
-    expect(card).toMatchObject({ state: "needs_user_action", service: "openai" });
-    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
-    const { satisfiedConnectionIntentService } = await import("../services/satisfied-connection-intents.js");
-    const cardRow = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!)))[0]!;
-
-    // The failed account is not usable: the card must stay for the board.
-    await satisfiedConnectionIntentService(db).sweepPending();
-    expect((await cardRow()).status).toBe("pending");
-
-    // The same account is reverified outside the card (for example from Apps).
-    await service.save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal", name: "Stale card account", connectionId: account.connectionId, apiKey: "fixture", agentIds: [id], allAgents: false }, "fixture-stale-card-key");
-    await satisfiedConnectionIntentService(db).sweepPending();
-    expect(await cardRow()).toMatchObject({ status: "expired", resolvedByUserId: null, result: { outcome: "expired", connectionId: account.connectionId } });
-    // Without its own configuration-incomplete recovery action the blocked task
-    // stays blocked for a human, and the system retirement settles once.
-    const wakeup = vi.fn();
-    await connectionIntentDeliveryService(db, { wakeup } as never).deliver(card!.interactionId!);
-    expect(wakeup).not.toHaveBeenCalled();
-    const [delivery] = await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!));
-    expect(delivery?.deliveredAt).not.toBeNull();
-    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
-  });
-
-  it("does not leave an AI card pending on a closed task", async () => {
-    const userId = "closed-openai-card";
-    const id = randomUUID();
-    const issueId = randomUUID();
-    const runId = randomUUID();
-    const selectedBinding = { provider: "openai", method: "api_key", mode: "responsible_user" } as const;
-    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "member" });
-    await db.insert(agents).values({ id, companyId, name: "Closed card verifier", adapterType: "codex_local", runtimeConfig: { aiConnection: selectedBinding } });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Closed with OpenAI", status: "in_progress", assigneeAgentId: id });
-    await service.save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal", name: "Closed card account", apiKey: "fixture", agentIds: [id], allAgents: false }, "fixture-closed-card-key");
-    const runtime = await prepareManagedAiRuntime(db, { companyId, agentId: id, responsibleUserId: userId, adapterType: "codex_local", binding: selectedBinding, config: {} });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: id, status: "failed", errorCode: "acpx_auth_required", responsibleUserId: userId,
-      contextSnapshot: { issueId, aiConnection: { ...runtime.attribution, identity: runtime.identity } } });
-    await runtime.cleanup();
-    const card = await connectionIntentService(db).requestForRunAuthFailure(runId);
-    const { issueThreadInteractionService } = await import("../services/issue-thread-interactions.js");
-    await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });
-    const [row] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!));
-    expect(row).toMatchObject({ status: "expired", result: { outcome: "expired" } });
-  });
-
   it("offers a compatible connection for legacy auth failures without silently adopting it", async () => {
     const id = randomUUID();
     const issueId = randomUUID();
