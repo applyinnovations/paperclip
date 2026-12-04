@@ -16,7 +16,8 @@ import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
-import { configuredRunMcpServers, runMcpServersForRun } from "../run-mcp-servers.js";
+import { configuredRunMcpServers } from "../run-mcp-servers.js";
+import { resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -840,17 +841,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       // Operator-run MCP servers (PAPERCLIP_RUN_MCP_SERVERS_FILE) for allowed
       // agents, reached through this server's /api/run-mcp proxy with the
-      // run's own JWT. The upstream credential never enters the run.
-      const runMcpServers = runMcpServersForRun(configuredRunMcpServers(), {
-        companyId: agent.companyId,
-        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id),
-        runToken: authToken,
-        apiBaseUrl: configuredPaperclipApiBaseUrl() ? paperclipApiBaseUrl() : null,
-      });
-      runtimeMcpServers.push(...runMcpServers);
-      for (const server of runMcpServers) {
-        await onLog("stdout", `[paperclip] MCP server "${server.name}" added through the Paperclip run proxy.\n`);
-      }
+      // run's own JWT. The upstream credential never enters the run. Each is
+      // proven to answer first, or the run fails before agent work (APP-2382).
+      runtimeMcpServers.push(...await resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id), runToken: authToken,
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }));
       const runtimeMcp = createAdapterRuntimeMcpAccess(runtimeMcpServers);
       if (runtimeTools && runtimeToolDelivery === "invocation_context") {
         adapterContext.paperclipRuntimeTools = runtimeTools;

@@ -265,6 +265,21 @@ Agents never see the client secret or the upstream token, and access ends
 with the run. Native Paperclip Runner sessions (`paperclip_runner`) do not
 receive these servers.
 
+Before the adapter starts the CLI, the server probes each of the run's
+servers at `/api/run-mcp/<name>/probe` with the run's token, through the same
+API base URL the CLI uses, and retries for up to a minute. The probe makes the
+proxy's checks and obtains the upstream token, but does not contact the
+upstream server. A server that still does not answer (for example while the
+server is in startup recovery and its Service has no ready endpoint) fails the
+run before any agent work with `run_mcp_unavailable`, which is retried
+automatically like other pre-dispatch infrastructure failures. An allowlisted
+run that cannot be given its servers at all fails the same way, without a
+probe: reason `api_url_unconfigured` when `PAPERCLIP_API_URL` is unset, and
+`run_token_unavailable` when the run has no agent JWT. Each such
+server is logged as `run MCP unavailable at run start` with `runId`, `agentId`
+and `server`, and counted in `paperclip_run_mcp_unavailable_total{server,
+reason}` on the `PAPERCLIP_METRICS_PORT` listener.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PAPERCLIP_RUN_MCP_SERVERS_FILE` | (unset) | Path to a JSON file: `{"servers":[{"name","url","companyIds","agents","tokenUrl","clientId","clientSecretFile","scope"}]}`. `name` is the MCP server name agents see; `agents` is a required allowlist of agent URL keys (the agent name lowercased with dashes, e.g. `cycle-time-engineer`; renaming an agent changes its key); `tokenUrl` must be HTTPS; every scope in `scope` must be granted. Unknown keys, malformed values, duplicate names, or an unreadable or empty secret file refuse startup |

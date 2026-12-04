@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, budgetPolicies, companies, completionContracts, nativeRunResults, costEvents, agentWakeupRequests, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues, executionWorkspaces, nativeRunFinalizations, runUsageReceipts, workspaceOperations, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createRunPreparationTiming, measureRunPhase, measureWorkspaceSyncPhase, withRunExecutionTiming } from "../execution-preparation-timing.js";
@@ -34,6 +34,10 @@ import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
+import { RunMcpUnavailableError, setRunMcpProbeDeadlineForTests } from "../run-mcp-availability.js";
+import { logger } from "../../middleware/logger.js";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
@@ -57,6 +61,14 @@ vi.mock("./run-preparation.js", async original => ({
   createAdapterRuntimeToolAccess: vi.fn(() => null),
   createManagedMcpRunConfig: vi.fn(async () => null),
   revokeHeartbeatRunGatewayTokens: vi.fn(async () => {}),
+}));
+
+// Run-MCP servers (APP-2382): the configured list is an operator file, so the
+// test supplies it directly. Applicability, URL, token and probe are real.
+const runMcp = vi.hoisted(() => ({ servers: [] as unknown[] }));
+vi.mock("../run-mcp-servers.js", async original => ({
+  ...await original<typeof import("../run-mcp-servers.js")>(),
+  configuredRunMcpServers: vi.fn(() => runMcp.servers),
 }));
 
 describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () => {
@@ -797,6 +809,101 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(await finalizations()).toMatchObject([{ status: "failed" }]);
       expectCleanup(input);
     } finally { record.mockRestore(); }
+  });
+
+  describe("run-MCP servers at run start (APP-2382)", () => {
+    // Stands in for this server's /api/run-mcp proxy behind its Service: while
+    // the pod is not Ready the Service has no endpoint and connections fail.
+    let proxy: Server;
+    let ready = false;
+    const probes: Array<{ url: string | undefined; authorization: string | undefined }> = [];
+    beforeAll(async () => {
+      proxy = createServer((req, res) => {
+        if (!ready) { req.socket.destroy(); return; }
+        probes.push({ url: req.url, authorization: req.headers.authorization });
+        res.statusCode = 204;
+        res.end();
+      });
+      await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    });
+    afterAll(async () => { await new Promise(resolve => proxy?.close(resolve)); });
+    const envNames = ["PAPERCLIP_API_URL", "PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"] as const;
+    const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+    beforeEach(() => {
+      ready = false;
+      probes.length = 0;
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`);
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "run-mcp-test-secret");
+    });
+    afterEach(() => {
+      runMcp.servers = [];
+      setRunMcpProbeDeadlineForTests(null);
+      for (const name of envNames) vi.stubEnv(name, savedEnv[name]);
+    });
+    // The fixture's agent "Executing agent" is allowlisted for "grafana", on
+    // an adapter that carries the run JWT.
+    async function allowlistedFixture() {
+      const f = await fixture();
+      Object.assign(f.input.runtime.adapter, { supportsLocalAgentJwt: true });
+      runMcp.servers = [{ name: "grafana", url: "https://grafana.example/api/mcp", companyIds: new Set([f.input.agent.companyId]),
+        agentUrlKeys: new Set(["executing-agent"]), tokenUrl: "https://sso.example/token", clientId: "paperclip",
+        clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"] }];
+      return f;
+    }
+    async function expectVisibleFailure(input: HeartbeatRuntimeExecutionInput, adapter: { execute: ReturnType<typeof vi.fn> }, reason: string) {
+      const warn = vi.spyOn(logger, "warn");
+      onTestFinished(() => warn.mockRestore());
+      const failure = await executeHeartbeatRuntime(db, input).catch(error => error);
+      expect(failure).toBeInstanceOf(RunMcpUnavailableError);
+      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason }] });
+      expect(adapter.execute).not.toHaveBeenCalled();
+      expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`MCP server "grafana" unavailable at run start (${reason})`));
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ runId: input.run.id, agentId: input.agent.id, server: "grafana", reason }),
+        "run MCP unavailable at run start");
+      expectCleanup(input);
+    }
+
+    it("starts the CLI with its run-MCP server once the server turns Ready", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      setTimeout(() => { ready = true; }, 1_500);
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: expect.stringMatching(/^Bearer \S+$/) }]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers()).toContainEqual(expect.objectContaining({ name: "grafana", connectionId: "run-mcp:grafana" }));
+      expect(input.output.onLog).toHaveBeenCalledWith("stdout", expect.stringContaining('MCP server "grafana" added'));
+    }, 20_000);
+
+    it("fails visibly before agent work when the server never turns Ready", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "unreachable");
+    }, 20_000);
+
+    it("fails visibly, without probing, when PAPERCLIP_API_URL is not set", async () => {
+      vi.stubEnv("PAPERCLIP_API_URL", "");
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "api_url_unconfigured");
+      expect(probes).toEqual([]);
+    });
+
+    it("fails visibly, without probing, when the run has no agent JWT", async () => {
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "");
+      vi.stubEnv("BETTER_AUTH_SECRET", "");
+      ready = true;
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "run_token_unavailable");
+      expect(probes).toEqual([]);
+    });
+
+    it("starts without probing when the agent is not allowlisted", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers() ?? []).not.toContainEqual(expect.objectContaining({ name: "grafana" }));
+    });
   });
 
   it("runs instruction cleanup even when gateway revocation fails", async () => {
