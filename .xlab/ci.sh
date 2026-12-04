@@ -67,15 +67,18 @@ fi
 
 # Runs and times a command, returning its status: under set -e a failed step
 # still ends the script, and `step ... || ...` can carry on past it.
+# Not `local name`: nix develop exports name=nix-shell-env, and a local of an
+# exported name stays exported, so every step's command saw name=test and
+# the run-failure redactor masked "test" in file names (APP-1694).
 step() {
-  local name=$1; shift
+  local step_name=$1; shift
   local start=$SECONDS status=0
-  echo "::: ${name}"
+  echo "::: ${step_name}"
   "$@" || status=$?
   if [ "$status" = 0 ]; then
-    echo "::: ${name} done in $((SECONDS - start))s"
+    echo "::: ${step_name} done in $((SECONDS - start))s"
   else
-    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
+    echo "::: ${step_name} failed with exit code ${status} after $((SECONDS - start))s"
   fi
   return "$status"
 }
@@ -118,7 +121,11 @@ if $fhs_ci; then
   # step does, and some tests wait for a killed child to disappear. The
   # tests also run without the compiler variables the Nix shell exports
   # (AR=ar, CC=gcc, ...): Ubuntu sets none, and the redactor masks their
-  # short values inside unrelated strings.
+  # short values inside unrelated strings. The same goes for the stdenv
+  # variables mkShell exports (name=nix-shell-env, outputs=out,
+  # IN_NIX_SHELL=impure, NIX_BUILD_CORES=<the node's cores>): the redactor
+  # masks short host values as whole tokens, so on rigel NIX_BUILD_CORES=24 turned
+  # "@types+node@24.13.3" into "@types+node@***REDACTED***.13.3" (APP-1694).
   # nix-v1 mounts its scratch volume at /tmp, so the tests' temporary
   # directories sit on a different filesystem from /. Git then stops its
   # repository search at /tmp and reports "not a git repository (or any
@@ -128,6 +135,7 @@ if $fhs_ci; then
   # as it would there.
   as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
     -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
+    -u name -u outputs -u IN_NIX_SHELL -u NIX_BUILD_CORES
     HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
     setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
 fi
