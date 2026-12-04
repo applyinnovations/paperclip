@@ -31,6 +31,9 @@
  *   dispatching instead of only one plugin's own gauges going stale.
  * - `paperclip_plugin_webhook_failures_total`, plugin webhook deliveries
  *   answered 502, by plugin, endpoint and reason (rpc_timeout, worker_error...).
+ * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
+ *   registered and 0 while discovery keeps failing (the server starts anyway
+ *   and retries), so alerting catches a provider that stays down.
  *
  * Metrics are process-level only. No label carries company, user, or issue
  * data; plugin workers are labelled by their plugin id.
@@ -45,6 +48,7 @@ import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions 
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
+import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
@@ -213,6 +217,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
 
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
+  registerAuthOidcMetrics(registry);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

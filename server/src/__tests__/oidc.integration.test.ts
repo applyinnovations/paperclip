@@ -3,7 +3,7 @@ import type { Auth } from "better-auth";
 import { createHash, randomUUID } from "node:crypto";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { authAccounts, authSessions, authUsers, authVerifications, companies, companyMemberships, createDb, instanceUserRoles, invites } from "@paperclipai/db";
 import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -13,7 +13,9 @@ import { errorHandler } from "../middleware/error-handler.js";
 import type { Config } from "../config.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { startOidcProvider } from "./helpers/oidc-provider.js";
-import { resetProcessStartupDependencyDeadline } from "../startup-dependency-wait.js";
+import { oidcProviderReady } from "../auth/oidc-status.js";
+import { registerOidcDiscoveryWork } from "../auth/oidc-discovery-work.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 
 const ORIGIN = "http://127.0.0.1:41999";
 const PASSWORD = "correct-horse-battery-staple";
@@ -64,15 +66,13 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.stallDiscovery = false;
     provider.state.endpointQuery = false;
     provider.state.authMethod = "client_secret_basic";
-    delete process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS;
-    resetProcessStartupDependencyDeadline();
   });
 
-  function app(disableSignUp = false, disablePasswordLogin = false) {
+  function app(disableSignUp = false, disablePasswordLogin = false, oidcRetry?: { initialDelayMs: number; maxDelayMs: number }) {
     const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
       authPublicBaseUrl: ORIGIN, authDisableSignUp: disableSignUp, authDisablePasswordLogin: disablePasswordLogin,
       allowedHostnames: ["127.0.0.1"], port: 41999 } as Config;
-    const auth = createBetterAuthInstance(db, config, [ORIGIN]);
+    const auth = createBetterAuthInstance(db, config, [ORIGIN], { oidcRetry });
     const api = express();
     api.locals.auth = auth;
     api.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
@@ -413,7 +413,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.outage = failure === "outage";
     provider.state.discoveryIssuer = failure === "issuer mismatch" ? "https://wrong.example.test" : undefined;
     const api = app();
-    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
     expect((await passwordSignup(api)).status).toBe(200);
     expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
       .send({ email: "person@example.test", password: PASSWORD })).status).toBe(200);
@@ -423,7 +423,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.stallDiscovery = true;
     const api = app();
     const startTime = Date.now();
-    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+    expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
     expect(Date.now() - startTime).toBeLessThan(8000);
     expect((await passwordSignup(api)).status).toBe(200);
   });
@@ -507,36 +507,88 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       expect(() => oidcOnly()).toThrow("PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true requires OIDC sign-in");
     });
 
+    it("starts without the provider during an outage and enables sign-in once discovery recovers", async () => {
+      provider.state.outage = true;
+      const api = app(false, true, { initialDelayMs: 20, maxDelayMs: 100 });
+      const auth = api.locals.auth as ReturnType<typeof createBetterAuthInstance>;
+      await expect(auth.ready()).resolves.toBeUndefined();
+      expect(oidcProviderReady()).toBe(false);
+      const workErrors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: (err) => { workErrors.push(err); } });
+      const work = registerOidcDiscoveryWork(coordinator, auth.oidcDiscoveryRetry!);
+      onTestFinished(() => coordinator.stop());
+      await work.ready;
+      // Everything outside browser sign-in keeps answering.
+      expect((await request(api).get("/actor")).status).toBe(200);
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
+      const refused = await request(api).post("/api/auth/sign-in/social").set("origin", ORIGIN)
+        .send({ provider: "oidc", callbackURL: "/invite/test-invite", disableRedirect: true });
+      expect(refused.status).toBe(503);
+      expect(refused.body.message).toBe("The sign-in provider is unavailable. Try again in a moment.");
+      expect(await db.select().from(authVerifications)).toHaveLength(0);
+      // Password sign-in stays off while the provider is down.
+      expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
+        .send({ email: "person@example.test", password: PASSWORD })).status).toBe(403);
+
+      const failedAttempts = provider.state.discoveryRequests;
+      await vi.waitFor(() => expect(provider.state.discoveryRequests).toBeGreaterThan(failedAttempts + 1), { timeout: 5000 });
+      provider.state.outage = false;
+      await vi.waitFor(() => expect(oidcProviderReady()).toBe(true), { timeout: 5000 });
+      expect((await request(api).get("/api/auth/oidc/provider")).body)
+        .toEqual({ provider: { providerId: "oidc", displayName: "OpenID Connect" } });
+      const login = await complete(api, await start(api));
+      expect(login.headers.location).toContain("/invite/test-invite");
+      expect((await request(api).get("/actor").set("cookie", cookies(login))).body).toMatchObject({ type: "board", source: "session" });
+      // Recovered: no further discovery traffic and no retry deadline.
+      const settled = provider.state.discoveryRequests;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(provider.state.discoveryRequests).toBe(settled);
+      expect(auth.oidcDiscoveryRetry!.nextRetryAt()).toBeNull();
+      expect(coordinator.nextWakeAt()).toBeNull();
+      expect(workErrors).toEqual([]);
+    });
+
+    it("pauses discovery retries during drain and stops them on shutdown during an outage", async () => {
+      provider.state.outage = true;
+      const api = app(false, true, { initialDelayMs: 20, maxDelayMs: 100 });
+      const auth = api.locals.auth as ReturnType<typeof createBetterAuthInstance>;
+      await auth.ready();
+      let canRun = false;
+      const workErrors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => canRun, onError: (err) => { workErrors.push(err); } });
+      onTestFinished(() => coordinator.stop());
+      const work = registerOidcDiscoveryWork(coordinator, auth.oidcDiscoveryRetry!);
+      await work.ready;
+
+      // Drain: the deadline stays registered but no discovery request is made.
+      const drained = provider.state.discoveryRequests;
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(provider.state.discoveryRequests).toBe(drained);
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+
+      canRun = true;
+      await vi.waitFor(() => expect(provider.state.discoveryRequests).toBeGreaterThan(drained + 1), { timeout: 5000 });
+
+      await work.stop();
+      expect(auth.oidcDiscoveryRetry!.nextRetryAt()).toBeNull();
+      expect(coordinator.nextWakeAt()).toBeNull();
+      const stopped = provider.state.discoveryRequests;
+      provider.state.outage = false;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(provider.state.discoveryRequests).toBe(stopped);
+      expect(oidcProviderReady()).toBe(false);
+      expect((await request(api).post("/api/auth/sign-in/social").set("origin", ORIGIN)
+        .send({ provider: "oidc", callbackURL: "/invite/test-invite", disableRedirect: true })).status).toBe(503);
+      expect(workErrors).toEqual([]);
+    });
+
     const oidcOnlyAuth = () => createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private",
       authBaseUrlMode: "explicit", authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
       allowedHostnames: ["127.0.0.1"], port: 41999 } as Config, [ORIGIN]);
 
-    it("rejects readiness when provider discovery fails instead of falling back to passwords", async () => {
-      provider.state.outage = true;
-      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "0";
-      const ready = oidcOnlyAuth().ready();
-      await expect(ready).rejects.toThrow("Refusing to start without a sign-in method");
-      // The underlying cause is in the message the startup failure log carries.
-      await expect(ready).rejects.toThrow(`OIDC discovery at ${provider.issuer}/.well-known/openid-configuration returned HTTP 503`);
-    });
-
-    it("waits for a provider that is briefly unavailable, then starts", async () => {
-      provider.state.outage = true;
-      provider.state.discoveryRequests = 0;
-      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "20000";
-      const recovered = setTimeout(() => { provider.state.outage = false; }, 1500);
-      try {
-        await oidcOnlyAuth().ready();
-      } finally { clearTimeout(recovered); }
-      expect(provider.state.discoveryRequests).toBeGreaterThan(1);
-      const api = oidcOnly();
-      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: { providerId: "oidc", displayName: "OpenID Connect" } });
-    }, 30_000);
-
-    it("fails at once on an invalid discovery document", async () => {
+    it("refuses to start on an invalid discovery document instead of retrying it", async () => {
       provider.state.discoveryIssuer = "https://other-issuer.example.test";
       provider.state.discoveryRequests = 0;
-      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "20000";
       const startedAt = Date.now();
       await expect(oidcOnlyAuth().ready()).rejects.toThrow("Cause: OIDC discovery issuer does not match configuration.");
       expect(Date.now() - startedAt).toBeLessThan(900);
