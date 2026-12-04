@@ -82,6 +82,31 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(plan["build_packages"], [])
         self.assertFalse(plan["needs_runner_rust"])
 
+    def test_announcement_assets_are_not_skipped(self):
+        # ui/src/lib/announcement-preview.ts imports this asset with ?raw;
+        # deleting or renaming it must still build the UI.
+        asset = (
+            "announcements/examples/animated/assets/"
+            "78bafb6adbfd9da899cdbb5d934b4c0b9df5d419d6f0a5104a87a7b25dcc6bd8.html"
+        )
+        importer = (ci_scope.REPO_ROOT / "ui/src/lib/announcement-preview.ts").read_text(encoding="utf-8")
+        self.assertIn(asset, importer)
+        self.assertFalse(ci_scope.is_non_code_path(asset))
+        for changed in (
+            [asset],
+            [asset, "announcements/examples/animated/assets/renamed.html"],
+            ["announcements/current.json"],
+        ):
+            plan = ci_scope.plan_scope(changed, self.packages)
+            self.assertNotEqual(plan["mode"], "skip", changed)
+            self.assertTrue(plan["run_install"], changed)
+            self.assertIn("@paperclipai/ui", plan["typecheck_packages"], changed)
+            self.assertIn("@paperclipai/ui", plan["build_packages"], changed)
+
+    def test_docs_only_pr_still_skips(self):
+        plan = ci_scope.plan_scope(["doc/OIDC.md", "docs/guides/intro.md", "README.md"], self.packages)
+        self.assertEqual(plan["mode"], "skip")
+
     def test_flake_pin_change_triggers_full_scope(self):
         plan = ci_scope.plan_scope([".xlab/flake.lock"], self.packages)
         self.assertEqual(plan["mode"], "full")

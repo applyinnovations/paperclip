@@ -43,7 +43,9 @@ SERVER_PREPARE_RUNNER_PREFIX = "pnpm run prepare:runner-vendor && "
 
 # Top-level directories whose contents never affect Node/TS/Rust builds or
 # workspace test suites. .xlab/flake.nix and .xlab/flake.lock are handled
-# separately as full-scope toolchain inputs.
+# separately as full-scope toolchain inputs. announcements/ is deliberately
+# absent: ui/src/lib/announcement-preview.ts imports an asset from it with
+# ?raw, so changes there fall through to the full-scope fallback.
 NON_CODE_PREFIXES = (
     ".xlab/",
     ".tekton/",
@@ -55,7 +57,6 @@ NON_CODE_PREFIXES = (
     ".agents/",
     "docs/",
     "doc/",
-    "announcements/",
     "screenshots/",
     "report/",
 )
