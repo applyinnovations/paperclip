@@ -399,6 +399,16 @@ Measured on 2026-12-04 in an agent sandbox (4 CPUs on a node at load ~50):
 | `test server/src/__tests__/activity-service.test.ts` (20 tests, embedded Postgres) | 58–75 s |
 | `typecheck packages/adapter-utils` | 3.8 s |
 
+Re-measured on 2026-12-04 in another agent sandbox (4 CPUs, node at load
+50–100), warm, wall clock for the whole `dev.sh test` command, two runs each:
+
+| `dev.sh test …` | Tests | Wall clock |
+| --- | --- | --- |
+| `packages/adapter-utils/src/billing.test.ts` | 13 passed | 2.8 s / 2.6 s |
+| `server/src/__tests__/issue-context-usage.test.ts` (embedded Postgres) | 1 passed | 29.6 s / 19.0 s |
+| `server/src/__tests__/activity-service.test.ts` (embedded Postgres) | 20 passed | 54 s / 90 s (Vitest duration) |
+| `server/src/__tests__/project-icon-persistence.test.ts` (embedded Postgres) | 4 passed | 115 s / 88 s |
+
 A server suite's time is almost all Vite transforming and importing the
 server's module graph (85–95 % of the run); starting Postgres and the tests
 themselves take seconds. The pnpm store lives under the sandbox's `/tmp`
