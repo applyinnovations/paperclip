@@ -1,6 +1,6 @@
 # Run task search with PostgreSQL JIT off (`withTaskSearchJitDisabled`)
 
-- Branch: `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget`
+- Branch: `APP-2968-make-free-text-issue-search-return-within-the-sandbox-bridge-budget` ([#281](https://github.com/applyinnovations/paperclip/pull/281))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr
 
