@@ -34,6 +34,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => TestPostgresInstance;
@@ -119,10 +120,83 @@ async function getAvailablePort(): Promise<number> {
 
 const EMBEDDED_POSTGRES_USER = "paperclip";
 const EMBEDDED_POSTGRES_PASSWORD = "paperclip";
-const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C"];
+const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C", "--no-sync"];
+// Ephemeral test clusters are discarded on teardown and never need crash
+// recovery. Disabling fsync, synchronous_commit, and full_page_writes avoids
+// per-transaction disk flushes during migrations and tests while keeping full
+// transactional visibility and isolation for every connection.
+const EMBEDDED_POSTGRES_POSTGRES_FLAGS = [
+  "-c", "fsync=off",
+  "-c", "synchronous_commit=off",
+  "-c", "full_page_writes=off",
+];
+
+// Linux tmpfs filesystem magic from <linux/magic.h> (TMPFS_MAGIC).
+const LINUX_TMPFS_MAGIC = 0x01021994;
+const DEFAULT_SHM_DIR = "/dev/shm";
+// A migrated template is ~90 MB and each active suite copies it; require
+// generous free space before using /dev/shm so small container mounts (such as
+// Docker/Kubernetes' default 64 MiB /dev/shm) safely fall back to os.tmpdir().
+const MIN_TMPFS_FREE_BYTES = 512 * 1024 * 1024;
+
+type ResolveTempRootOptions = {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  tmpdir?: () => string;
+  statfsSync?: typeof fs.statfsSync;
+  accessSync?: typeof fs.accessSync;
+  shmDir?: string;
+  minFreeBytes?: number;
+};
+
+// Picks the parent directory for embedded Postgres test templates and cluster
+// copies. All callers use this root so `fs.renameSync` during template publish
+// always stays on one filesystem. On Linux with a disk-backed `/tmp`, uses
+// `/dev/shm` when it is writable tmpfs with >= 512 MiB free (or when forced via
+// `PAPERCLIP_TEST_POSTGRES_TMPFS=1`). Set `PAPERCLIP_TEST_POSTGRES_TMPFS=0` to
+// always use `os.tmpdir()`.
+function resolveEmbeddedPostgresTempRoot(options: ResolveTempRootOptions = {}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const fallback = (options.tmpdir ?? os.tmpdir)();
+  const mode = env.PAPERCLIP_TEST_POSTGRES_TMPFS?.trim().toLowerCase();
+  if (mode === "0" || mode === "false" || mode === "off") return fallback;
+  if (platform !== "linux") return fallback;
+
+  const forceShm = mode === "1" || mode === "true" || mode === "on";
+  // In auto mode, honor an explicit non-/tmp TMPDIR (such as a test's isolated
+  // scratch directory or a caller-chosen temp root).
+  const explicitTmpdir = env.TMPDIR?.trim();
+  if (!forceShm && explicitTmpdir && explicitTmpdir !== "/tmp") return fallback;
+
+  const statfs = options.statfsSync ?? fs.statfsSync;
+  const access = options.accessSync ?? fs.accessSync;
+  const shmDir = options.shmDir ?? DEFAULT_SHM_DIR;
+  const minFreeBytes = options.minFreeBytes ?? MIN_TMPFS_FREE_BYTES;
+
+  if (!forceShm) {
+    try {
+      if (Number(statfs(fallback).type) === LINUX_TMPFS_MAGIC) return fallback;
+    } catch {
+      // Fall through and inspect shmDir.
+    }
+  }
+
+  try {
+    access(shmDir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    const stats = statfs(shmDir);
+    const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+    if (Number(stats.type) === LINUX_TMPFS_MAGIC && freeBytes >= minFreeBytes) {
+      return shmDir;
+    }
+  } catch {
+    // /dev/shm is unavailable or not writable; fall back to os.tmpdir().
+  }
+  return fallback;
+}
 
 async function createEmbeddedPostgresTestInstance(tempDirPrefix: string) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+  const dataDir = fs.mkdtempSync(path.join(resolveEmbeddedPostgresTempRoot(), tempDirPrefix));
   try {
     return await createEmbeddedPostgresTestInstanceAt(dataDir);
   } catch (error) {
@@ -149,6 +223,7 @@ async function createEmbeddedPostgresTestInstanceAt(dataDir: string) {
     port,
     persistent: true,
     initdbFlags: EMBEDDED_POSTGRES_INITDB_FLAGS,
+    postgresFlags: EMBEDDED_POSTGRES_POSTGRES_FLAGS,
     onLog: (message) => logBuffer.append(message),
     onError: (message) => logBuffer.append(message),
   }), dataDir);
@@ -345,7 +420,7 @@ function templateOwnerTag(): string {
 }
 
 function templateRootDir(): string {
-  return path.join(os.tmpdir(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
+  return path.join(resolveEmbeddedPostgresTempRoot(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
 }
 
 // Why `dir` cannot be trusted as a private directory of the current user, or
@@ -544,7 +619,7 @@ async function startEmbeddedPostgresFromTemplateWithRetry(
     if (!isUsableTemplate(templateDir)) {
       throw new Error(`embedded Postgres template ${templateDir} is no longer usable`);
     }
-    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+    const rootDir = fs.mkdtempSync(path.join(resolveEmbeddedPostgresTempRoot(), tempDirPrefix));
     const dataDir = path.join(rootDir, "data");
     let created: Awaited<ReturnType<typeof createEmbeddedPostgresTestInstanceAt>> | null = null;
     try {
@@ -581,6 +656,9 @@ export const __startEmbeddedPostgresWithRetryForTests = startEmbeddedPostgresWit
 export const __embeddedPostgresStartMaxAttemptsForTests = EMBEDDED_POSTGRES_START_MAX_ATTEMPTS;
 export const __embeddedPostgresTemplateRootDirForTests = templateRootDir;
 export const __isUsableEmbeddedPostgresTemplateForTests = isUsableTemplate;
+export const __resolveEmbeddedPostgresTempRootForTests = resolveEmbeddedPostgresTempRoot;
+export const __embeddedPostgresInitdbFlagsForTests = EMBEDDED_POSTGRES_INITDB_FLAGS;
+export const __embeddedPostgresPostgresFlagsForTests = EMBEDDED_POSTGRES_POSTGRES_FLAGS;
 export function __lastEmbeddedPostgresStartModeForTests(): EmbeddedPostgresStartMode | null {
   return lastStartMode;
 }

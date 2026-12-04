@@ -1,0 +1,10 @@
+# Persist server/db Vitest module transform cache and speed up ephemeral test Postgres
+
+- Branch: `perf/APP-3202-fast-server-vitest-and-postgres`
+- Upstream status: Not yet offered
+- Disposition: upstream-pr
+
+Profiling `server/src/__tests__/activity-service.test.ts` and `server/src/__tests__/issue-comment-receipt-postgres.test.ts` (APP-3202) showed two dominant, generic overheads on every server test run:
+
+1. **Repeated Vite SSR transforms (~1,848 workspace TypeScript/JSON modules, ~69 MB of transformed output per run):** Every server test transitively pulls in `server/src/services`, `packages/paperclip-runner`, `packages/shared`, `packages/db`, and the local adapters via `activity-log.ts` -> `instance-settings.ts` -> `modules/external-agents/index.ts` -> `public-mcp/oauth.ts` -> `agent-lifecycle.ts` -> `issues.ts`. Without Vitest's filesystem module cache, Vite re-transforms all ~1,848 modules on every invocation (50-60% of tracked runtime). Enabling `fsModuleCache: process.env.PAPERCLIP_VITEST_FS_MODULE_CACHE !== "0"` in `server/vitest.config.ts` and `packages/db/vitest.config.ts` persists transformed modules across reruns while preserving full `forks` worker isolation and content-hash invalidation, cutting transform time by ~84% on warm runs.
+2. **Synchronous disk flushes in ephemeral embedded Postgres clusters:** `packages/db/src/test-embedded-postgres.ts` ran `initdb` without `--no-sync` and started `postgres` with default `fsync=on`, `synchronous_commit=on`, and `full_page_writes=on` even though every test cluster is discarded on teardown. Adding `--no-sync` to `initdbFlags`, passing `-c fsync=off -c synchronous_commit=off -c full_page_writes=off` in `postgresFlags`, and automatically using `/dev/shm` tmpfs on Linux when `/tmp` is disk-backed and `/dev/shm` has >= 512 MiB free (controllable via `PAPERCLIP_TEST_POSTGRES_TMPFS=1|0|auto`) cuts cold template build time by 35-41% and template copy/start time by up to 39% on disk-backed hosts while preserving complete test isolation and container `/dev/shm` safety.

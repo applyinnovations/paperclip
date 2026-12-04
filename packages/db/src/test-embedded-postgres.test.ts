@@ -6,11 +6,14 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { inspectMigrations } from "./client.js";
 import { drainTestPostgresOwners, TestPostgresShutdownError } from "./test-postgres-owner.js";
 import {
+  __embeddedPostgresInitdbFlagsForTests as INITDB_FLAGS,
+  __embeddedPostgresPostgresFlagsForTests as POSTGRES_FLAGS,
   __embeddedPostgresStartMaxAttemptsForTests as MAX_ATTEMPTS,
   __embeddedPostgresTemplateRootDirForTests as templateRootDir,
   __isUsableEmbeddedPostgresTemplateForTests as isUsableTemplate,
   __lastEmbeddedPostgresStartModeForTests as lastStartMode,
   __resetEmbeddedPostgresTemplateStateForTests as resetTemplateState,
+  __resolveEmbeddedPostgresTempRootForTests as resolveTempRoot,
   __setEmbeddedPostgresCtorProviderForTests,
   __startEmbeddedPostgresWithRetryForTests as startWithRetry,
   computeEmbeddedPostgresTemplateKey,
@@ -37,6 +40,7 @@ type FakeOptions = {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 };
@@ -251,7 +255,9 @@ const TMPDIR_VARIABLES = ["TMPDIR", "TEMP", "TMP"] as const;
 function useScratchTmpdir(prefix: string): { scratch: string; restore(): void } {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const previous = new Map(TMPDIR_VARIABLES.map((name) => [name, process.env[name]] as const));
+  const previousTmpfs = process.env.PAPERCLIP_TEST_POSTGRES_TMPFS;
   for (const name of TMPDIR_VARIABLES) process.env[name] = scratch;
+  delete process.env.PAPERCLIP_TEST_POSTGRES_TMPFS;
   return {
     scratch,
     restore() {
@@ -259,6 +265,8 @@ function useScratchTmpdir(prefix: string): { scratch: string; restore(): void } 
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
       }
+      if (previousTmpfs === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_TMPFS;
+      else process.env.PAPERCLIP_TEST_POSTGRES_TMPFS = previousTmpfs;
       resetTemplateState();
       fs.rmSync(scratch, { recursive: true, force: true });
     },
@@ -557,5 +565,158 @@ describe("support probe when the template cannot be built", () => {
       if (originalTemplateSetting === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE;
       else process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE = originalTemplateSetting;
     }
+  });
+});
+
+describe("embedded Postgres test-mode flags", () => {
+  afterEach(() => {
+    __setEmbeddedPostgresCtorProviderForTests(null);
+  });
+
+  it("passes non-durable test flags to initdb and postgres", async () => {
+    expect(INITDB_FLAGS).toContain("--no-sync");
+    expect(POSTGRES_FLAGS).toEqual([
+      "-c", "fsync=off",
+      "-c", "synchronous_commit=off",
+      "-c", "full_page_writes=off",
+    ]);
+
+    const { ctor, constructed } = makeFakeCtor(0);
+    __setEmbeddedPostgresCtorProviderForTests(async () => ctor);
+    const started = await startWithRetry("paperclip-flags-check-");
+    try {
+      expect(constructed).toHaveLength(1);
+      expect(constructed[0]?.initdbFlags).toContain("--no-sync");
+      expect(constructed[0]?.postgresFlags).toEqual(POSTGRES_FLAGS);
+    } finally {
+      await started.instance.stop();
+      fs.rmSync(started.dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveEmbeddedPostgresTempRoot", () => {
+  const TMPFS_MAGIC = 0x01021994;
+  const EXT4_MAGIC = 0xef53;
+  const GIB = 1024 * 1024 * 1024;
+  const makeStats = (type: number, freeBytes: number) => ({
+    type,
+    bsize: 4096,
+    bavail: Math.floor(freeBytes / 4096),
+    blocks: Math.floor((freeBytes * 2) / 4096),
+    bfree: Math.floor(freeBytes / 4096),
+    files: 0,
+    ffree: 0,
+  });
+
+  it("uses /dev/shm on Linux when /tmp is disk-backed and /dev/shm is spacious tmpfs", () => {
+    const statfsSync = ((target: fs.PathLike) =>
+      target === "/dev/shm" ? makeStats(TMPFS_MAGIC, 2 * GIB) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    const accessSync = (() => {}) as typeof fs.accessSync;
+
+    expect(resolveTempRoot({
+      env: {},
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync,
+      accessSync,
+    })).toBe("/dev/shm");
+  });
+
+  it("keeps os.tmpdir() when it is already tmpfs, non-Linux, or disabled", () => {
+    const tmpfsStatfs = (() => makeStats(TMPFS_MAGIC, 2 * GIB)) as unknown as typeof fs.statfsSync;
+    const ext4TmpShmStatfs = ((target: fs.PathLike) =>
+      target === "/dev/shm" ? makeStats(TMPFS_MAGIC, 2 * GIB) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    const accessSync = (() => {}) as typeof fs.accessSync;
+
+    expect(resolveTempRoot({
+      env: {},
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync: tmpfsStatfs,
+      accessSync,
+    })).toBe("/tmp");
+
+    expect(resolveTempRoot({
+      env: {},
+      platform: "darwin",
+      tmpdir: () => "/var/folders/tmp",
+      statfsSync: ext4TmpShmStatfs,
+      accessSync,
+    })).toBe("/var/folders/tmp");
+
+    expect(resolveTempRoot({
+      env: { PAPERCLIP_TEST_POSTGRES_TMPFS: "0" },
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync: ext4TmpShmStatfs,
+      accessSync,
+    })).toBe("/tmp");
+  });
+
+  it("respects explicit non-/tmp TMPDIR in auto mode, and overrides it only when PAPERCLIP_TEST_POSTGRES_TMPFS=1", () => {
+    const statfsSync = ((target: fs.PathLike) =>
+      target === "/dev/shm" ? makeStats(TMPFS_MAGIC, 2 * GIB) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    const accessSync = (() => {}) as typeof fs.accessSync;
+
+    expect(resolveTempRoot({
+      env: { TMPDIR: "/var/tmp/custom-scratch" },
+      platform: "linux",
+      tmpdir: () => "/var/tmp/custom-scratch",
+      statfsSync,
+      accessSync,
+    })).toBe("/var/tmp/custom-scratch");
+
+    expect(resolveTempRoot({
+      env: { TMPDIR: "/var/tmp/custom-scratch", PAPERCLIP_TEST_POSTGRES_TMPFS: "1" },
+      platform: "linux",
+      tmpdir: () => "/var/tmp/custom-scratch",
+      statfsSync,
+      accessSync,
+    })).toBe("/dev/shm");
+  });
+
+  it("falls back to os.tmpdir() when /dev/shm is too small, non-tmpfs, or unwritable", () => {
+    const accessSync = (() => {}) as typeof fs.accessSync;
+
+    // Default Docker/Kubernetes 64 MiB /dev/shm must not be used.
+    const smallShmStatfs = ((target: fs.PathLike) =>
+      target === "/dev/shm" ? makeStats(TMPFS_MAGIC, 64 * 1024 * 1024) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    expect(resolveTempRoot({
+      env: { PAPERCLIP_TEST_POSTGRES_TMPFS: "1" },
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync: smallShmStatfs,
+      accessSync,
+    })).toBe("/tmp");
+
+    // Non-tmpfs /dev/shm.
+    const nonTmpfsShm = (() => makeStats(EXT4_MAGIC, 10 * GIB)) as unknown as typeof fs.statfsSync;
+    expect(resolveTempRoot({
+      env: { PAPERCLIP_TEST_POSTGRES_TMPFS: "1" },
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync: nonTmpfsShm,
+      accessSync,
+    })).toBe("/tmp");
+
+    // Unwritable /dev/shm.
+    const deniedAccess = (() => {
+      throw new Error("EACCES");
+    }) as typeof fs.accessSync;
+    const spaciousShm = ((target: fs.PathLike) =>
+      target === "/dev/shm" ? makeStats(TMPFS_MAGIC, 2 * GIB) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    expect(resolveTempRoot({
+      env: { PAPERCLIP_TEST_POSTGRES_TMPFS: "1" },
+      platform: "linux",
+      tmpdir: () => "/tmp",
+      statfsSync: spaciousShm,
+      accessSync: deniedAccess,
+    })).toBe("/tmp");
   });
 });
