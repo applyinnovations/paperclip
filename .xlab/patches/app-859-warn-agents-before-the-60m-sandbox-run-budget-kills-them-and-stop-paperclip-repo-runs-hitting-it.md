@@ -12,7 +12,7 @@ post-run restore failed against a dead pod (`container not found ("agent")`,
 runs, 726 slot-min on 2026-11-30/12-01, APP-1417). The provider now reports the
 pod's `shutdownAt` in lease metadata, the server puts it on the sandbox target
 as `podShutdownAt`, and the adapter timeout ends 5 min before it, measured
-again at launch, so the run stops as an adapter timeout with a live pod for
+again immediately before the agent launches, so the run stops as an adapter timeout with a live pod for
 restore. When less than one second of run time is left before that 5 min
 reserve, the agent is not launched: the timeout resolution and both sandbox
 launch paths throw `SandboxRunBudgetExhaustedError`
@@ -34,12 +34,16 @@ edited.
 - `adapter-utils/src/execution-target.ts`: the optional `podShutdownAt` field on
   the sandbox target and its line in `parseAdapterExecutionTarget` (the target
   is the only thing that reaches the adapter, and it is serialized); the
-  `sandbox_pod_shutdown` timeout source and its description; and one call each
-  in `resolveAdapterExecutionTargetTimeout`, `runAdapterExecutionTargetProcess`
-  and `startAdapterExecutionTargetProcessSessionBridge`. Every adapter resolves
-  its timeout and launches through these three functions, so a clamp anywhere
-  else would have to be repeated in each adapter, and the launch-time check is
-  the only point that sees the time spent preparing the run.
+  `sandbox_pod_shutdown` timeout source and its description; one call in
+  `resolveAdapterExecutionTargetTimeout`; one call in
+  `runAdapterExecutionTargetProcess`, after its awaited progress callback; and
+  in `startAdapterExecutionTargetProcessSessionBridge` one call bounding setup
+  plus one re-measure right before each of its two agent launches (polled and
+  streamed), with the session's existing cleanup on refusal. Every adapter
+  resolves its timeout and launches through these three functions, so a clamp
+  anywhere else would have to be repeated in each adapter, and only a check
+  inside them, after their own awaited preparation (script sync, deferred env,
+  payload staging), sees the time that preparation took.
 - `adapters/claude-local/src/server/execute.ts`: one import, one env line and
   one prompt-section line. Only the adapter builds its env and prompt.
 - `server/src/services/environment-execution-target.ts`: one import and the

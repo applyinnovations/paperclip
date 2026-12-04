@@ -37,7 +37,7 @@ const sandbox = (
 });
 
 function fakeRunner() {
-  const execute = vi.fn(async (_input: { timeoutMs?: number; commandTimeoutMs?: number }) => ({
+  const execute = vi.fn(async (_input: { args?: string[]; timeoutMs?: number; commandTimeoutMs?: number }) => ({
     exitCode: 0,
     signal: null,
     timedOut: false,
@@ -140,7 +140,6 @@ describe("sandbox pod shutdown deadline", () => {
           }),
         ).rejects.toBeInstanceOf(SandboxRunBudgetExhaustedError);
         expect(runner.execute).not.toHaveBeenCalled();
-        expect(onRuntimeProgress).not.toHaveBeenCalled();
       });
 
       it("does not start a process session bridge", async () => {
@@ -182,6 +181,123 @@ describe("sandbox pod shutdown deadline", () => {
     const input = runner.execute.mock.calls[0]![0];
     expect(input.timeoutMs).toBe(45 * MIN);
     expect(input.commandTimeoutMs).toBe(45 * MIN);
+  });
+
+  // Review of b921697: the deadline must be re-measured after the awaited
+  // preparation inside the launch functions, not only on entry.
+  describe("preparation inside the launch function", () => {
+    const isAgentLaunch = (input: { args?: string[]; useSession?: boolean }) =>
+      (input.args ?? []).some((arg) => /nohup node |^node /.test(arg)) ||
+      (input.useSession === true && (input.args ?? []).some((arg) => arg.includes("node ")));
+    const bridgeInput = (target: AdapterSandboxExecutionTarget, env: () => Promise<Record<string, string>>, streamOutputViaSession: boolean) =>
+      ({
+        runId: "run-1",
+        target,
+        adapterKey: "acpx",
+        command: "agent",
+        args: [],
+        cwd: "/workspace",
+        env,
+        timeoutSec: 0,
+        streamOutputViaSession,
+      }) as never;
+
+    it("refuses to launch when the progress callback runs into the restore reserve", async () => {
+      vi.useFakeTimers({ now: NOW });
+      const runner = fakeRunner();
+      await expect(
+        runAdapterExecutionTargetProcess("run-1", sandbox(at(6 * MIN), { runner: runner as never }), "claude", [], {
+          cwd: "/workspace",
+          env: {},
+          timeoutSec: 0,
+          graceSec: 5,
+          onLog: async () => {},
+          onRuntimeProgress: async () => {
+            vi.setSystemTime(NOW + 2 * MIN);
+          },
+        }),
+      ).rejects.toBeInstanceOf(SandboxRunBudgetExhaustedError);
+      expect(runner.execute).not.toHaveBeenCalled();
+    });
+
+    it("cuts the launch timeout by the time the progress callback took", async () => {
+      vi.useFakeTimers({ now: NOW });
+      const runner = fakeRunner();
+      await runAdapterExecutionTargetProcess("run-1", sandbox(at(60 * MIN), { runner: runner as never }), "claude", [], {
+        cwd: "/workspace",
+        env: {},
+        timeoutSec: 3600,
+        graceSec: 5,
+        onLog: async () => {},
+        useSession: true,
+        onRuntimeProgress: async () => {
+          vi.setSystemTime(NOW + 10 * MIN);
+        },
+      });
+      const input = runner.execute.mock.calls[0]![0];
+      expect(input.timeoutMs).toBe(45 * MIN);
+      expect(input.commandTimeoutMs).toBe(45 * MIN);
+    });
+
+    // Answers the remote-script sync like a real sandbox; every other exec succeeds.
+    const bridgeRunner = () => {
+      const runner = fakeRunner();
+      runner.execute.mockImplementation(async (input: { args?: string[] }) => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: (input.args ?? []).some((arg) => arg.includes('{"uploaded":')) ? '{"uploaded":true}\n' : "",
+        stderr: "",
+        pid: null,
+        startedAt: null,
+      }));
+      return runner;
+    };
+
+    for (const streamed of [false, true]) {
+      const mode = streamed ? "streamed" : "polled";
+
+      it(`${mode} bridge: refuses to launch when deferred env preparation runs into the reserve, and cleans up`, async () => {
+        vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+        const runner = bridgeRunner();
+        const env = vi.fn(async () => {
+          vi.setSystemTime(NOW + 2 * MIN);
+          return {};
+        });
+        await expect(
+          startAdapterExecutionTargetProcessSessionBridge(bridgeInput(sandbox(at(6 * MIN), { runner: runner as never }), env, streamed)),
+        ).rejects.toBeInstanceOf(SandboxRunBudgetExhaustedError);
+        expect(env).toHaveBeenCalledTimes(1);
+        const calls = runner.execute.mock.calls.map(([input]) => input as { args?: string[]; useSession?: boolean });
+        expect(calls.filter(isAgentLaunch)).toHaveLength(0);
+        // The prepared session directory is removed on refusal.
+        expect(calls.at(-1)!.args!.join(" ")).toMatch(/rm -rf/);
+      });
+
+      it(`${mode} bridge: cuts the launch timeout by the time deferred env preparation took`, async () => {
+        vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+        const runner = bridgeRunner();
+        const env = async () => {
+          vi.setSystemTime(NOW + 10 * MIN);
+          return {};
+        };
+        const handle = await startAdapterExecutionTargetProcessSessionBridge(
+          bridgeInput(sandbox(at(60 * MIN), { runner: runner as never }), env, streamed),
+        );
+        try {
+          const calls = runner.execute.mock.calls.map(([input]) => input as { args?: string[]; useSession?: boolean; timeoutMs?: number });
+          const launches = calls.filter(isAgentLaunch);
+          expect(launches).toHaveLength(1);
+          // The streamed launch runs the agent for its whole life, so it carries
+          // the re-measured budget. The polled launch only backgrounds the
+          // wrapper, a control command capped at 30 s; there the refusal above
+          // is what the re-measure guards.
+          expect(launches[0]!.timeoutMs).toBe(streamed ? 45 * MIN : 30_000);
+        } finally {
+          await handle?.stop().catch(() => undefined);
+        }
+      });
+    }
   });
 
   it("passes timeouts through unchanged when no shutdown time is known", async () => {

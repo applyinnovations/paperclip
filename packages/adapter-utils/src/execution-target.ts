@@ -959,16 +959,17 @@ export async function runAdapterExecutionTargetProcess(
 ): Promise<RunProcessResult> {
   if (target?.kind === "remote" && target.transport === "sandbox") {
     const runner = requireSandboxRunner(target);
-    // APP-859: measured at launch; throws rather than launch on no budget.
-    const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
-      options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
-      target,
-    );
     const env = sanitizeRemoteExecutionEnv(options.env);
     await options.onRuntimeProgress?.({
       phase: "adapter_startup",
       message: "Starting adapter in environment",
     });
+    // APP-859: measured after the awaited progress callback, right before
+    // launch; throws rather than launch on no budget.
+    const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
+      options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
+      target,
+    );
     const runLogTail = options.runLogTail?.create() ?? null;
     const idleMonitor = createIdleAfterResultMonitor(runLogTail, options);
     let execCommand = command;
@@ -2139,12 +2140,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       ? input.runtimeSpan(name, work)
       : runWithRuntimeParent(input.getRuntimeParentContext?.(), work);
   const shellCommand = preferredSandboxShell(target);
-  const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
+  const requestedTimeoutMs =
     typeof input.timeoutSec === "number" && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
       ? Math.trunc(input.timeoutSec * 1000)
-      : target.timeoutMs ?? undefined,
-    target,
-  );
+      : target.timeoutMs ?? undefined;
+  // APP-859: bounds setup; each agent launch below re-measures it after the
+  // awaited preparation, and throws rather than launch on no budget.
+  const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
   const bridgeRuntimeDir = path.posix.join(
     input.runtimeRootDir?.trim() || path.posix.join(target.remoteCwd, ".paperclip-runtime", input.adapterKey),
     "process-sessions",
@@ -2233,6 +2235,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   // as one foreground session command further down instead, so skip this.
   if (!streamOutput) {
     await onLog("stdout", `[paperclip] Starting ACP process session bridge in sandbox (${target.providerKey ?? "provider"}).\n`);
+    let launchTimeoutMs: number | undefined;
+    try {
+      launchTimeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
+    } catch (error) {
+      await client.remove(sessionDir).catch(() => undefined);
+      throw error;
+    }
     const startResult = await runSandboxBridgeControlCommand(runner, {
       command: shellCommand,
       args: shellCommandArgs(
@@ -2249,7 +2258,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       env: {
         PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
       },
-      timeoutMs,
+      timeoutMs: launchTimeoutMs,
       // The wrapper launch is bridge plumbing. Keep it off the persistent
       // session so it never queues behind an in-run session command.
       bypassSession: true,
@@ -2587,6 +2596,15 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       "stdout",
       `[paperclip] Starting streamed ACP process session bridge in sandbox (${target.providerKey ?? "provider"}).\n`,
     );
+    let launchTimeoutMs: number | undefined;
+    try {
+      launchTimeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
+    } catch (error) {
+      await new Promise<void>((resolve) => server.close(() => resolve())).catch(() => undefined);
+      await client.remove(sessionDir).catch(() => undefined);
+      await fs.rm(proxyDir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     // Fire the long-lived command; do NOT await it here. `useSession` forces the
     // persistent session so the provider streams the wrapper stdout back through
     // `onLog`. On resolve, the terminal re-parse fills any frames the live stream
@@ -2624,7 +2642,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
               ...commandEnv,
               PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
             },
-            timeoutMs,
+            timeoutMs: launchTimeoutMs,
             useSession: true,
             onLog: async (stream, chunk) => {
               if (stream === "stdout") ingestStreamChunk(chunk);
