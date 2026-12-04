@@ -242,6 +242,41 @@ function ghApiPath(endpoint) {
   try { value = decodeURIComponent(value); } catch {}
   return value.replace(/\/+/g, '/').replace(/^\/|\/$/g, '').toLowerCase();
 }
+// Only real mutation field calls count: names inside strings, comments, queries,
+// variables and argument values don't. updateRef takes a node ID, so it always
+// counts; createRef and updateRefs count when a ref value names refs/heads/.
+const branchMutations = new Set(['updatePullRequestBranch', 'mergeBranch', 'createCommitOnBranch', 'updateRef']);
+const refMutations = new Set(['createRef', 'updateRefs']);
+function graphqlBranchMutation(query, values) {
+  const tokens = [];
+  for (const match of query.matchAll(/#[^\n\r]*|"""(?:\\"""|[\s\S])*?"""|"(?:\\[\s\S]|[^"\\\n\r])*"|[_A-Za-z][_0-9A-Za-z]*|[{}()$@:]/g)) {
+    if (match[0][0] !== '#') tokens.push(match[0]);
+  }
+  let depth = 0, parens = 0, pending = false, mutation = false, refMutation = false;
+  const strings = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token[0] === '"') { if (mutation) strings.push(token); continue; }
+    if (token === '(') parens++;
+    else if (token === ')') parens = Math.max(0, parens - 1);
+    else if (token === '{') {
+      // A top-level block is a mutation for "mutation ..." and for "fragment X on Mutation".
+      if (depth === 0 && parens === 0) mutation = pending;
+      depth++;
+    } else if (token === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0 && parens === 0) { mutation = false; pending = false; }
+    } else if (depth === 0 && parens === 0) {
+      if (token === 'mutation') pending = true;
+      else if (token === 'query' || token === 'subscription') pending = false;
+      else if (token === 'fragment') pending = tokens[index + 2] === 'on' && tokens[index + 3] === 'Mutation';
+    } else if (mutation && parens === 0 && tokens[index - 1] !== '$' && tokens[index - 1] !== '@' && tokens[index + 1] !== ':') {
+      if (branchMutations.has(token)) return true;
+      if (refMutations.has(token)) refMutation = true;
+    }
+  }
+  return refMutation && [...strings, ...values].some(value => value.includes('refs/heads/'));
+}
 function refusesBranchUpdate(args) {
   if (program !== 'gh' || args.includes('--help') || args.includes('-h')) return false;
   const [command, subcommand] = ghWords(args);
@@ -262,12 +297,10 @@ function refusesBranchUpdate(args) {
   let body = null;
   try { body = input === null ? null : JSON.parse(input); } catch {}
   if (endpoint === 'graphql') {
-    const texts = fields.map(field => field.value);
-    if (body && typeof body === 'object') texts.push(typeof body.query === 'string' ? body.query : '', JSON.stringify(body.variables ?? null));
-    else texts.push(input);
-    const text = texts.filter(value => typeof value === 'string').join('\n');
-    return /\b(updatePullRequestBranch|mergeBranch|createCommitOnBranch|updateRef)\b/.test(text) ||
-      (/\b(updateRefs|createRef)\b/.test(text) && text.includes('refs/heads/'));
+    const queries = fields.filter(field => field.key === 'query').map(field => field.value);
+    const values = fields.filter(field => field.key !== 'query').map(field => field.value);
+    if (body && typeof body === 'object') { queries.push(body.query); values.push(JSON.stringify(body.variables ?? null)); }
+    return graphqlBranchMutation(queries.filter(value => typeof value === 'string').join('\n'), values.filter(value => typeof value === 'string'));
   }
   const repository = /^repos\/[^/]+\/[^/]+\/(.+)$/.exec(endpoint);
   if (!repository || method === 'GET' || method === 'HEAD') return false;

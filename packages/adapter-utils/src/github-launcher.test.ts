@@ -314,6 +314,8 @@ process.stdout.write(JSON.stringify({ token: process.env.GH_TOKEN ?? null }));
       ["api", "graphql", "-f", "query=mutation($u: [RefUpdate!]!) { updateRefs(input: {repositoryId: \"R\", refUpdates: $u}) { clientMutationId } }",
         "-f", "u[][name]=refs/heads/feature"],
       ["api", "graphql", "--input", createHeadFile],
+      ["api", "graphql", "-f", "query=mutation M($x: MergeBranchInput! = {base: \"main\"}) { merged: mergeBranch(input: $x) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation { ...F } fragment F on Mutation { createCommitOnBranch(input: {}) { clientMutationId } }"],
     ];
     for (const args of refused) {
       const failure = await gh(...args).catch((error: { code?: number; stdout?: string; stderr?: string }) => error);
@@ -337,6 +339,11 @@ process.stdout.write(JSON.stringify({ token: process.env.GH_TOKEN ?? null }));
       ["api", "graphql", "--input", readQueryFile],
       ["api", "graphql", "--input", createTagFile],
       ["api", "graphql", "--input", "-"],
+      // Mutation names in strings, comments, aliases or variable values are reads, not calls.
+      ["api", "graphql", "-f", "query=query { repository(owner: \"octo\", name: \"tools\") { ref(qualifiedName: \"refs/heads/updateRef\") { name } } }"],
+      ["api", "graphql", "-f", "query=query { viewer { login } }", "-f", "branch=refs/heads/createCommitOnBranch"],
+      ["api", "graphql", "-f", "query=query mergeBranch { viewer { updateRef: login } } # mutation { updatePullRequestBranch }"],
+      ["api", "graphql", "-f", "query=mutation { addComment(input: {subjectId: \"S\", body: \"mergeBranch refs/heads/x\"}) { clientMutationId } }"],
       ["pr", "merge", "12", "--squash"],
       ["pr", "view", "12"],
       ["pr", "update-branch", "--help"],
