@@ -17,6 +17,16 @@ The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed in lane 1 on files
 
 | File | Kind | Why it stays |
 | --- | --- | --- |
-| `packages/adapters/pi-local/src/server/execute.ts` | product fix | Offer upstream; drop on intake once upstream has a linear line splitter |
+| `packages/adapters/pi-local/src/server/execute.ts` | product fix | In place, see below. Offer upstream; drop on intake once upstream has a linear line splitter |
 | `server/src/services/approval-queue-seeding-work.ts`, `chat-native-progress-work.ts`, `native-runtime/native-workspace-export-recovery.ts` | fork work queues | Optional page/batch size parameter with the production default unchanged |
 | `server/src/__tests__/helpers/settled-work.ts` and the six test files | tests | Deterministic waits instead of wall-clock budgets |
+
+### Why the pi fix stays inside upstream `execute`
+
+The defect is in `bufferedOnLog`, a closure that upstream defines inside `execute()`. It owns the closure variable `stdoutBuffer` and is passed straight into `createUsageCheckpointLog`. No seam can reach it:
+
+- A wrapper around `ctx.onLog` from outside `execute` runs after `bufferedOnLog`, so every chunk still goes through the quadratic re-split.
+- An extracted helper in a new file still needs the same lines in `execute` replaced by a call, plus the closure state passed in. The upstream hunk stays the same size or grows, and the new file adds a second place to keep in step.
+- An env flag that keeps the old splitter has no use. The new splitter emits the same lines, and the old one is only slower.
+
+The edit replaces 3 lines inside the existing closure with 10 (7 of them code and 3 a comment), and the function signature and call sites are unchanged. That is the smallest footprint for this fix, so it is `keep-minimal` and not `decouple-plugin`. Its lifecycle is `upstream-pr` once offered: drop the patch when upstream takes a linear splitter.
