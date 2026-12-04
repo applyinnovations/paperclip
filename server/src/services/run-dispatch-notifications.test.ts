@@ -17,7 +17,7 @@ describe("run dispatch notifications", () => {
   it("wakes the company recovery and dispatch queues on an agent configuration write, but no task queue", async () => {
     await notifyAgentConfigurationDispatch({}, { companyId: "company-1" });
     expect(signals).toEqual([
-      ["orphan-blockers", company], ["active-recovery-actions", company], ["task-watchdogs", company],
+      ["orphan-blockers", company], ["cancelled-blockers", company], ["active-recovery-actions", company], ["task-watchdogs", company],
       ["native-process-sessions", company], ["execution-replacement", company], ["queued-run-dispatch", company],
     ]);
     expect(signals.filter(([queue]) => TASK_QUEUES.includes(queue))).toEqual([]);

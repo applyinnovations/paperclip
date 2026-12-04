@@ -846,6 +846,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       codexHome: runtimeConfigurationHome,
       apiBaseUrl: paperclipBaseEnv.PAPERCLIP_API_URL,
       gateways: managedMcpGateways,
+      preserveUnmanagedMcpServers: useSshHostAuth,
     });
     if (managedMcpGateways.length > 0) {
       await onLog(

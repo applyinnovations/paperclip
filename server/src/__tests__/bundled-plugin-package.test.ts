@@ -42,7 +42,8 @@ describe("bundled image package identity", () => {
 
   it("compares parsed optional fields in the JSON form that registrations store", () => {
     const { resolver, registration, manifest } = fixture();
-    const parsed = pluginManifestValidator().parseOrThrow({ ...manifest, capabilities: kubernetes.capabilities, environmentDrivers: kubernetes.environmentDrivers });
+    const parsed = pluginManifestValidator().parseOrThrow({ ...manifest, capabilities: kubernetes.capabilities, // Fork (kubernetes-login-pty) sets supportsLoginPty on this driver; drop it so the optional field stays unset here.
+    environmentDrivers: kubernetes.environmentDrivers!.map(({ supportsLoginPty: _unset, ...driver }) => driver) });
     expect(Object.hasOwn(parsed.environmentDrivers![0]!, "supportsLoginPty")).toBe(true);
     const stored = JSON.parse(JSON.stringify(parsed));
     expect(Object.hasOwn(stored.environmentDrivers[0], "supportsLoginPty")).toBe(false);

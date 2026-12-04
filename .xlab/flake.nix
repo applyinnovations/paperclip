@@ -31,6 +31,8 @@
           # a child reaper (tini).
           pkgs.getconf
           pkgs.procps
+          # Ubuntu's sh; ci.sh puts it first on PATH as `sh` in CI.
+          pkgs.dash
           pkgs.util-linux
           pkgs.gnutar
           pkgs.gzip

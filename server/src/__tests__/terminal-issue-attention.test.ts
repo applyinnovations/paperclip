@@ -29,7 +29,7 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
+describeEmbeddedPostgres("terminal issues settle /attention at the source", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -84,10 +84,20 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
     return row!;
   }
 
-  async function attentionKinds(companyId: string) {
+  async function attentionCards(companyId: string) {
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     return feed.items
-      .filter((item) => item.sourceKind === "issue_thread_interaction" || item.sourceKind === "recovery_action")
+      .filter((item) => item.sourceKind === "issue_thread_interaction" || item.sourceKind === "recovery_action");
+  }
+
+  async function attentionKinds(companyId: string) {
+    return (await attentionCards(companyId)).map((item) => `${item.sourceKind}:${item.subject.id}`).sort();
+  }
+
+  /** Cards on a closed task stay in the feed, labelled stale (upstream Rule 10). */
+  async function closedTaskKinds(companyId: string) {
+    return (await attentionCards(companyId))
+      .filter((item) => item.stale?.reason === "issue_closed")
       .map((item) => `${item.sourceKind}:${item.subject.id}`)
       .sort();
   }
@@ -133,24 +143,33 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
     expect(await attentionKinds(companyId)).toEqual([]);
   });
 
-  it("hides prompts and recovery already orphaned on closed issues without a backfill", async () => {
+  it("labels prompts and recovery already orphaned on closed issues stale without a backfill", async () => {
     const { companyId, agentId } = await seed("TAO");
     const done = await insertIssue(companyId, "T-1", "done", agentId);
     const cancelled = await insertIssue(companyId, "T-2", "cancelled", agentId);
     const open = await insertIssue(companyId, "T-3", "in_progress", agentId);
-    await insertConfirmation(companyId, done.id, "CODEOWNERS approval");
-    await insertConfirmation(companyId, cancelled.id);
-    await insertBoardRecovery(companyId, done.id);
-    await insertBoardRecovery(companyId, cancelled.id);
+    const doneConfirmation = await insertConfirmation(companyId, done.id, "CODEOWNERS approval");
+    const cancelledConfirmation = await insertConfirmation(companyId, cancelled.id);
+    const doneRecovery = await insertBoardRecovery(companyId, done.id);
+    const cancelledRecovery = await insertBoardRecovery(companyId, cancelled.id);
     const openConfirmation = await insertConfirmation(companyId, open.id, "Still needed");
     const openRecovery = await insertBoardRecovery(companyId, open.id);
 
+    const closed = [
+      `issue_thread_interaction:${doneConfirmation.id}`,
+      `issue_thread_interaction:${cancelledConfirmation.id}`,
+      `recovery_action:${doneRecovery.id}`,
+      `recovery_action:${cancelledRecovery.id}`,
+    ].sort();
     expect(await attentionKinds(companyId)).toEqual([
+      ...closed,
       `issue_thread_interaction:${openConfirmation.id}`,
       `recovery_action:${openRecovery.id}`,
     ].sort());
-    const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
-    expect(summary.countsBySourceKind).toMatchObject({ issue_thread_interaction: 1, recovery_action: 1 });
+    expect(await closedTaskKinds(companyId)).toEqual(closed);
+    // Nothing was settled by reading the feed.
+    const [doneRow] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, doneConfirmation.id));
+    expect(doneRow?.status).toBe("pending");
   });
 
   it("settles the action open at the close, not one a later reopen creates", async () => {
@@ -214,7 +233,7 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
     });
   });
 
-  it("hides everything on closed tasks from the feed and summary, but keeps the rows and task question history", async () => {
+  it("labels cards on closed tasks stale and keeps the rows and task question history", async () => {
     const { companyId, agentId } = await seed("TAK");
     const done = await insertIssue(companyId, "T-1", "done", agentId);
     const cancelled = await insertIssue(companyId, "T-2", "cancelled", agentId);
@@ -223,16 +242,15 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
       companyId, issueId: done.id, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
       title: "Which color?", payload: { version: 1, questions: [] }, createdAt, updatedAt: createdAt,
     }).returning();
-    // The question stays current (no later human comment), so only the closed task hides it from
-    // the feed. Upstream Rule 9 drops historical questions from task history as well.
+    // The question stays current (no later human comment); the closed task only labels it stale.
+    // Upstream Rule 9 drops historical questions from task history as well.
     const stopConfirmation = await insertBoardRecovery(companyId, cancelled.id, OWNER_UNPROVABLE_CAUSE);
 
-    expect(await attentionKinds(companyId)).toEqual([]);
-    const summary = await attentionService(db).summary(companyId, { userId: "board-user" });
-    expect(summary.countsBySourceKind.issue_thread_interaction ?? 0).toBe(0);
-    expect(summary.countsBySourceKind.recovery_action ?? 0).toBe(0);
+    const closed = [`issue_thread_interaction:${question!.id}`, `recovery_action:${stopConfirmation.id}`].sort();
+    expect(await attentionKinds(companyId)).toEqual(closed);
+    expect(await closedTaskKinds(companyId)).toEqual(closed);
 
-    // Nothing was settled to clear the feed: the rows keep their state.
+    // Nothing was settled by the feed: the rows keep their state.
     const [questionRow] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id));
     expect(questionRow?.status).toBe("pending");
     const [stopRow] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, stopConfirmation.id));
@@ -253,6 +271,7 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
 
     const [row] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, stopConfirmation.id));
     expect(row?.status).toBe("escalated");
-    expect(await attentionKinds(companyId)).toEqual([]);
+    // The stop confirmation is still needed, so its card stays, labelled stale.
+    expect(await closedTaskKinds(companyId)).toEqual([`recovery_action:${stopConfirmation.id}`]);
   });
 });

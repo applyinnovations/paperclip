@@ -56,6 +56,16 @@ if $fhs_ci; then
     mkdir -p /lib64
     ln -s "$XLAB_GLIBC/lib/ld-linux-x86-64.so.2" "$loader"
   fi
+  # Ubuntu's sh is dash, and upstream code reads its messages: the Daytona
+  # file sync recognises a full disk by dash's "File size limit exceeded"
+  # (bash in POSIX mode prints nothing). Answer `sh` with dash, first on PATH
+  # and at /usr/bin/sh, as on upstream's runner. /bin/sh stays the image's.
+  if dash_bin=$(command -v dash); then
+    mkdir -p /usr/local/xlab-sh
+    ln -sfn "$dash_bin" /usr/local/xlab-sh/sh
+    export PATH="/usr/local/xlab-sh:$PATH"
+    [ -e /usr/bin/sh ] || ln -s "$dash_bin" /usr/bin/sh
+  fi
   # Tests start children with PATH=/usr/bin:/bin (git, bash, getconf, ps...).
   IFS=: read -ra path_dirs <<<"$PATH"
   for dir in "${path_dirs[@]}"; do
@@ -392,6 +402,10 @@ if [ "$scope" = changed ]; then
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run "${vitest_retry[@]}" "${files[@]}"
   done
 elif [ "$scope" = lane ]; then
+  # The shards are upstream's PR-lane shards, which run with one Vitest retry
+  # (scripts/ci/vitest-retry.mjs reads this; it defaults to 0 outside GitHub's
+  # PR workflow). Lanes share a node, so give them the same safety net.
+  export PAPERCLIP_VITEST_RETRY="${PAPERCLIP_VITEST_RETRY:-1}"
   # Every shard runs even after one fails, so one failure cannot hide the
   # rest (pnpm test:run stops at its first failed group).
   failed=()
