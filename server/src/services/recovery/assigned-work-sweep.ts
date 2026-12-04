@@ -290,7 +290,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       database.select({ issueId: issueRelations.relatedIssueId, count: sql<number>`count(*)::int` }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
         .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
-          eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`))
+          // Only a done blocker resolves a dependent; a cancelled one stays open
+          // until the relation changes, as in issueService (APP-1133).
+          eq(issueRelations.type, "blocks"), sql`${issues.status} <> 'done'`))
         .groupBy(issueRelations.relatedIssueId),
       database.select({ issueId: issueRelations.relatedIssueId,
         at: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt}))` }).from(issueRelations)
@@ -609,7 +611,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       sql`not exists (select 1 from issue_relations rel inner join issues blocker
         on blocker.id = rel.issue_id and blocker.company_id = rel.company_id
         where rel.company_id = ${issues.companyId} and rel.related_issue_id = ${issues.id}
-          and rel.type = 'blocks' and blocker.status not in ('done', 'cancelled'))`,
+          and rel.type = 'blocks' and blocker.status <> 'done')`,
       sql`not exists (select 1 from issue_approvals ia inner join approvals ap on ap.id = ia.approval_id
         where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
       // A credential or board-confirmation hold waits on a person; any active

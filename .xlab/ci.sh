@@ -213,11 +213,18 @@ if [ "$scope" = changed ]; then
       workspace_tests+=("$file")
     fi
   done
+  # Retry a failed test once, as upstream's PR lane does
+  # (scripts/ci/vitest-retry.mjs): the first test in a file pays the cold Vite
+  # transform of its imports inside its own timeout, which a loaded node pushes
+  # past vitest's 5s default. The root config's retry reporter names every pass
+  # that needed the retry. PAPERCLIP_VITEST_RETRY=0 turns it off.
+  export PAPERCLIP_VITEST_RETRY="${PAPERCLIP_VITEST_RETRY:-1}"
+  vitest_retry=(--retry="$PAPERCLIP_VITEST_RETRY")
   if [ ${#workspace_tests[@]} -gt 0 ]; then
-    step test "${as_test_user[@]}" pnpm exec vitest run "${workspace_tests[@]}"
+    step test "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" "${workspace_tests[@]}"
   fi
   if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
-    step "test runner-e2e" "${as_test_user[@]}" pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts "${runner_e2e_tests[@]}"
+    step "test runner-e2e" "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" --config tests/runner-e2e/vitest.config.ts "${runner_e2e_tests[@]}"
   fi
   if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
     step "test runner-e2e node" "${as_test_user[@]}" node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}"
@@ -226,7 +233,7 @@ if [ "$scope" = changed ]; then
     mapfile -t files < <(printf '%s' "${standalone_tests[$dir]}")
     step "install $dir" "${as_test_user[@]}" pnpm install --dir "$dir" --ignore-workspace --no-lockfile --no-frozen-lockfile
     "${as_test_user[@]}" node scripts/link-plugin-dev-sdk.mjs
-    step "test $dir" "${as_test_user[@]}" pnpm --dir "$dir" exec vitest run "${files[@]}"
+    step "test $dir" "${as_test_user[@]}" pnpm --dir "$dir" exec vitest run "${vitest_retry[@]}" "${files[@]}"
   done
   if [ ${#tests[@]} -eq 0 ]; then
     echo "::: test skipped: the change adds or edits no test files"
