@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase } from "./client.js";
+import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase, type Db } from "./client.js";
 import {
   createEmbeddedPostgresLogBuffer,
   formatEmbeddedPostgresError,
@@ -693,5 +693,33 @@ export async function startEmbeddedPostgresTestDatabase(
         }).message
       }`,
     );
+  }
+}
+
+// Upper bound, in seconds, on closing a suite's Postgres client in teardown.
+// postgres.js `end()` without a timeout waits for every connection to finish
+// on its own, so one connection that is still busy (a query left running by
+// fire-and-forget work, an open LISTEN) holds `afterAll` until vitest's
+// hookTimeout fails the file after every test passed. `cleanup()` cannot rescue
+// it either: its own `end({ timeout: 1 })` on the same client returns the
+// first, unbounded close. With a timeout, postgres.js terminates whatever is
+// still open once the timeout passes.
+export const TEST_DATABASE_CLIENT_END_TIMEOUT_SECONDS = 1;
+
+// Suite teardown for a test database: close the suite's client with a bounded
+// timeout, then release the database (stop the embedded cluster and remove its
+// data directory, or drop the disposable database on an external host). Pass
+// the client even when there is no `database` (a suite on
+// PAPERCLIP_TEST_DATABASE_URL). The cleanup runs even when the close fails,
+// and an error from either is rethrown so a broken teardown still fails the
+// suite.
+export async function closeTestDatabase(
+  db: Pick<Db, "$client"> | null | undefined,
+  database?: Pick<EmbeddedPostgresTestDatabase, "cleanup"> | null,
+): Promise<void> {
+  try {
+    await db?.$client.end({ timeout: TEST_DATABASE_CLIENT_END_TIMEOUT_SECONDS });
+  } finally {
+    await database?.cleanup();
   }
 }

@@ -6,7 +6,7 @@ import { agents, authUsers, companies, createDb, executionWorkspaces, heartbeatR
 import { buildProjectMentionHref } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { projectService } from "../projects.js";
 import { toExecutionWorkspace } from "../execution-workspaces.js";
 import { resolveRemoteWorkspaceSource } from "./remote-workspace-source.js";
@@ -24,7 +24,7 @@ describe.skipIf(!support.supported)("remote referenced project sources", () => {
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC", "true");
     vi.stubEnv("PAPERCLIP_MULTI_PROJECT_WORKSPACE_SYNC_REMOTE", "true");
   }, 60_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); if (home) await rm(home, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+  afterAll(async () => { await closeTestDatabase(db, database); if (home) await rm(home, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 
   async function fixture(repository: boolean) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
