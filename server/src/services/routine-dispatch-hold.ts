@@ -366,8 +366,13 @@ export async function retryHeldRoutineRuns(db: Db, input: {
     .limit(50);
   for (const { id } of due) {
     if (input.canContinue && !input.canContinue()) break;
-    const outcome = await retryHeldRun(db, id, input.heartbeat, now);
-    if (outcome) result[outcome] += 1;
+    try {
+      const outcome = await retryHeldRun(db, id, input.heartbeat, now);
+      if (outcome) result[outcome] += 1;
+    } catch (err) {
+      // One run's failure must not stop the others or the scheduler tick; its claim goes stale and it is retried.
+      logger.error({ err, event: "routine.run_hold_retry_failed", routineRunId: id }, "failed to retry a held routine run");
+    }
   }
   return result;
 }
@@ -387,21 +392,35 @@ async function retryHeldRun(db: Db, runId: string, heartbeat: IssueAssignmentWak
   )).returning();
   if (!claimed) return null;
   const hold = readHold(claimed.triggerPayload)!;
-  const resolve = async (outcome: NonNullable<RoutineDispatchHold["outcome"]>) => {
-    await db.update(routineRuns).set({ triggerPayload: resolveHoldPayload(claimed, hold, outcome, now), updatedAt: now })
-      .where(eq(routineRuns.id, claimed.id));
-  };
   const issue = claimed.linkedIssueId
     ? await db.select().from(issues).where(eq(issues.id, claimed.linkedIssueId)).then((rows) => rows[0] ?? null)
     : null;
+  const log = { companyId: claimed.companyId, routineId: claimed.routineId, routineRunId: claimed.id,
+    issueId: claimed.linkedIssueId, assigneeAgentId: issue?.assigneeAgentId ?? null, cause: hold.cause };
+  /**
+   * Record the hold's state. Best effort: a failed write leaves the claim in
+   * place, and once it goes stale the next retry finds the issue's execution
+   * path (or the hold still open) and settles it. A failed write is never a
+   * dispatch refusal, so it must not reach the failure cleanup below.
+   */
+  const record = async (payload: Record<string, unknown>) => {
+    try {
+      await db.update(routineRuns).set({ triggerPayload: payload, updatedAt: now }).where(eq(routineRuns.id, claimed.id));
+    } catch (err) {
+      logger.error({ err, event: "routine.run_hold_update_failed", ...log }, "failed to record a routine run hold; it is retried when its claim goes stale");
+    }
+  };
+  const resolve = (outcome: NonNullable<RoutineDispatchHold["outcome"]>) =>
+    record(resolveHoldPayload(claimed, hold, outcome, now));
+
   // Someone else moved the work on (a comment wake, a reassignment, a close).
   if (!issue || issue.status !== "todo" || !issue.assigneeAgentId || issue.hiddenAt ||
       await issueHasExecutionPath(db, issue.companyId, issue.id)) {
     await resolve("superseded");
     return "superseded" as const;
   }
-  const log = { companyId: claimed.companyId, routineId: claimed.routineId, routineRunId: claimed.id, issueId: issue.id,
-    assigneeAgentId: issue.assigneeAgentId, cause: hold.cause };
+
+  let refusal: unknown;
   try {
     await queueIssueAssignmentWakeup({
       heartbeat,
@@ -412,49 +431,64 @@ async function retryHeldRun(db: Db, runId: string, heartbeat: IssueAssignmentWak
       requestedByActorType: "system",
       rethrowOnError: true,
     });
+  } catch (error) {
+    refusal = error;
+  }
+  if (refusal === undefined) {
+    // The wake is queued; from here on the issue must survive whatever happens to the hold record.
     await resolve("dispatched");
     logger.info({ event: "routine.run_resumed", ...log }, "held routine run dispatched once its assignee could run");
     return "dispatched" as const;
-  } catch (error) {
-    if (error instanceof PersistedExecutionWaitRefusal) {
-      // The agent was paused meanwhile; its pause wake intent now owns the issue.
-      await resolve("wake_saved");
-      return "superseded" as const;
-    }
-    const stillHeld = issueMonitorAgentHoldCause(error);
-    if (stillHeld && now.getTime() < new Date(hold.deadline).getTime()) {
-      await db.update(routineRuns).set({
-        triggerPayload: withHold(claimed.triggerPayload, {
-          ...hold, cause: stillHeld, refusal: error instanceof Error ? error.message : hold.refusal,
-          lastAttemptAt: now.toISOString(), claimedAt: null,
-        }),
-        updatedAt: now,
-      }).where(eq(routineRuns.id, claimed.id));
-      return "waiting" as const;
-    }
-    const failureReason = stillHeld
-      ? `Assignee could not run before the hold window ended (${hold.cause}): ${error instanceof Error ? error.message : String(error)}`
-      : error instanceof Error ? error.message : String(error);
-    const failed = await db.transaction(async (tx) => {
-      const txDb = tx as unknown as Db;
-      await notifyApprovalWork(txDb, issue.companyId);
-      await notifyDecisionTargetIssueRemoval(txDb, issue.id);
-      await notifyStatusCardIssueChange(txDb, issue.companyId);
-      await txDb.delete(issues).where(and(eq(issues.id, issue.id), eq(issues.status, "todo")));
-      return finalizeRoutineRun(txDb, claimed.id, {
-        status: "failed",
-        failureReason,
-        completedAt: now,
-        triggerPayload: resolveHoldPayload(claimed, hold, "expired", now),
-      });
-    });
-    const [routine] = await db.select().from(routines).where(eq(routines.id, claimed.routineId));
-    if (failed && routine) {
-      await surfaceRoutineDispatchFailure(db, routine, failed,
-        error instanceof HttpError ? error.details ?? null : null);
-    }
-    return "expired" as const;
   }
+  if (refusal instanceof PersistedExecutionWaitRefusal) {
+    // The agent was paused meanwhile; its pause wake intent now owns the issue.
+    await resolve("wake_saved");
+    return "superseded" as const;
+  }
+
+  // A refusal is an HttpError. Anything else (a database or network error) says
+  // nothing about the assignee, so the run keeps waiting like a temporary hold.
+  const stillHeld = refusal instanceof HttpError ? issueMonitorAgentHoldCause(refusal) : hold.cause;
+  const message = refusal instanceof Error ? refusal.message : String(refusal);
+  if (!(refusal instanceof HttpError)) {
+    logger.warn({ err: refusal, event: "routine.run_hold_retry_errored", ...log }, "routine run hold retry failed; retrying");
+  }
+  if (stillHeld && now.getTime() < new Date(hold.deadline).getTime()) {
+    await record(withHold(claimed.triggerPayload, {
+      ...hold, cause: stillHeld, refusal: refusal instanceof HttpError ? message : hold.refusal,
+      lastAttemptAt: now.toISOString(), claimedAt: null,
+    }));
+    return "waiting" as const;
+  }
+
+  const failureReason = stillHeld
+    ? `Assignee could not run before the hold window ended (${hold.cause}): ${message}`
+    : message;
+  const failed = await db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    // Never remove an issue that has a way to run, whatever the refusal said.
+    if (await issueHasExecutionPath(txDb, issue.companyId, issue.id)) return "has_execution_path" as const;
+    await notifyApprovalWork(txDb, issue.companyId);
+    await notifyDecisionTargetIssueRemoval(txDb, issue.id);
+    await notifyStatusCardIssueChange(txDb, issue.companyId);
+    await txDb.delete(issues).where(and(eq(issues.id, issue.id), eq(issues.status, "todo")));
+    return finalizeRoutineRun(txDb, claimed.id, {
+      status: "failed",
+      failureReason,
+      completedAt: now,
+      triggerPayload: resolveHoldPayload(claimed, hold, "expired", now),
+    });
+  });
+  if (failed === "has_execution_path") {
+    await resolve("superseded");
+    return "superseded" as const;
+  }
+  const [routine] = await db.select().from(routines).where(eq(routines.id, claimed.routineId));
+  if (failed && routine) {
+    await surfaceRoutineDispatchFailure(db, routine, failed,
+      refusal instanceof HttpError ? refusal.details ?? null : null);
+  }
+  return "expired" as const;
 }
 
 /**

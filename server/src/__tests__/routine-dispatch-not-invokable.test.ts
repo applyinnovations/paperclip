@@ -89,7 +89,41 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     return { state, stub };
   }
 
-  async function seed(options: { heartbeat?: typeof heartbeat } = {}) {
+  /**
+   * A database whose first write resolving a hold as dispatched fails, as a
+   * transient error would after the wake was already queued.
+   */
+  function failingFirstDispatchResolutionDb() {
+    const state = { failures: 0 };
+    const wrapped = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "update") {
+          return (table: unknown) => {
+            const builder = target.update(table as typeof routineRuns);
+            if (table !== routineRuns) return builder;
+            return new Proxy(builder, {
+              get(b, p) {
+                if (p !== "set") { const v = Reflect.get(b, p, b); return typeof v === "function" ? v.bind(b) : v; }
+                return (values: Record<string, unknown>) => {
+                  const hold = (values.triggerPayload as Record<string, any> | undefined)?.dispatchHold;
+                  if (state.failures === 0 && hold?.outcome === "dispatched") {
+                    state.failures += 1;
+                    return { where: () => Promise.reject(new Error("connection terminated unexpectedly")) };
+                  }
+                  return b.set(values as never);
+                };
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof db;
+    return { state, db: wrapped };
+  }
+
+  async function seed(options: { heartbeat?: typeof heartbeat; db?: typeof db } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), projectId = randomUUID();
     const userId = `owner-${companyId}`;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -98,7 +132,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Security Watch", adapterType, status: "idle", adapterConfig: {} });
     await db.insert(projects).values({ id: projectId, companyId, name: "Routines", status: "in_progress" });
-    const svc = routineService(db, { heartbeat: options.heartbeat ?? heartbeat });
+    const svc = routineService(options.db ?? db, { heartbeat: options.heartbeat ?? heartbeat });
     const routine = await svc.create(companyId, {
       projectId, goalId: null, parentIssueId: null, title: "Daily security sweep", description: "Sweep.",
       assigneeAgentId: agentId, priority: "medium", status: "active",
@@ -273,5 +307,42 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     const [failure] = await failureIssues(f);
     expect(failure).toMatchObject({ status: "todo", assigneeUserId: f.userId, originId: f.routineId });
     expect(failure!.description).toContain(run!.id);
+  }, 180_000);
+
+  it("keeps a dispatched held run's issue when recording the dispatch fails, and runs it once", async () => {
+    const { state, stub } = pendingApprovalHeartbeat();
+    const failing = failingFirstDispatchResolutionDb();
+    const f = await seed({ heartbeat: stub, db: failing.db });
+
+    await fire(f);
+    const [run] = await runsOf(f);
+    const issueId = run!.linkedIssueId!;
+    const { nextRunAt } = await triggerOf(f);
+
+    // The hold lifts; the wake is queued, then the write resolving the hold fails.
+    state.refusing = false;
+    const retryAt = Date.now() + 2 * ROUTINE_DISPATCH_HOLD_RETRY_MS + 2_000;
+    await f.svc.tickScheduledTriggers(new Date(retryAt));
+    expect(failing.state.failures).toBe(1);
+    expect((await runsOf(f))[0]).toMatchObject({ status: "issue_created" });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "todo", assigneeAgentId: f.agentId });
+    expect(await failureIssues(f)).toEqual([]);
+
+    // Once the claim goes stale the scheduler finds the queued wake and settles the hold, without a second wake.
+    await f.svc.tickScheduledTriggers(new Date(retryAt + 10 * 60 * 1000));
+    expect((await runsOf(f))[0]!.triggerPayload).toMatchObject({ dispatchHold: expect.objectContaining({ outcome: "superseded" }) });
+    await workersPass(f);
+    const runs = await agentRunsFor(f, issueId);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.status).toBe("succeeded");
+    expect(await runsOf(f)).toHaveLength(1);
+    expect((await triggerOf(f)).nextRunAt).toEqual(nextRunAt);
+
+    // Even past the hold window nothing removes the issue or fails the run.
+    await f.svc.tickScheduledTriggers(new Date(run!.triggeredAt.getTime() + ROUTINE_DISPATCH_HOLD_MAX_MS + 1_000));
+    await workersPass(f);
+    expect(await agentRunsFor(f, issueId)).toHaveLength(1);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toHaveLength(1);
+    expect(await failureIssues(f)).toEqual([]);
   }, 180_000);
 });
