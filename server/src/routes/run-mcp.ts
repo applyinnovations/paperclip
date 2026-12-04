@@ -22,7 +22,7 @@ type RunLookup = (input: { runId: string; agentId: string; companyId: string }) 
 export type RunMcpRouteDeps = {
   servers?: () => readonly RunMcpServerConfig[];
   lookupRun?: RunLookup;
-  tokens?: ReturnType<typeof createRunMcpTokenCache>;
+  tokens?: Pick<ReturnType<typeof createRunMcpTokenCache>, "get" | "invalidate">;
   fetch?: typeof fetch;
 };
 
@@ -39,7 +39,12 @@ function deny(res: Response, status: number, error: string) {
 export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
   const router = Router();
   const servers = deps.servers ?? (() => configuredRunMcpServers());
-  const tokens = deps.tokens ?? createRunMcpTokenCache({ fetch: deps.fetch });
+  const tokens = deps.tokens ?? createRunMcpTokenCache({
+    fetch: deps.fetch,
+    onRefreshFailed: (server, reason, servingCachedToken) => {
+      logger.warn({ server: server.name, reason, servingCachedToken }, "run MCP upstream token refresh failed");
+    },
+  });
   const upstreamFetch = deps.fetch ?? fetch;
   const lookupRun: RunLookup = deps.lookupRun ?? (async ({ runId, agentId, companyId }) => {
     const [row] = await db
