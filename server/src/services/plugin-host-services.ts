@@ -2210,10 +2210,17 @@ export function buildHostServices(
         // Push the non-member visibility predicate into the list query so private
         // issues are filtered at the SQL layer before they can reach a plugin.
         const readCondition = await issueReadSqlCondition(db, pluginIssuePrivacyActor);
-        return applyWindow(
-          (await issues.list(companyId, { ...(params as any), readCondition })) as Issue[],
-          params,
-        );
+        // The service windows in SQL after the read filter, so pass the window
+        // through once instead of slicing the returned page again.
+        const limit = parseWindowValue(params.limit);
+        const offset = parseWindowValue(params.offset);
+        if (limit === 0) return [];
+        return (await issues.list(companyId, {
+          ...(params as any),
+          limit: limit ?? undefined,
+          offset: offset ?? undefined,
+          readCondition,
+        })) as Issue[];
       },
       async get(params) {
         const companyId = ensureCompanyId(params.companyId);
