@@ -281,7 +281,22 @@ def check_migrations(head, reference, changed):
     return problems
 
 
-def check_names(merge_base, head, reference, patterns):
+def scan_name_hits(merge_base, head, patterns):
+    """Return (line_hits, file_hits) matching deny-list terms outside fork dirs."""
+    line_hits = []
+    for path, lineno, text in added_lines(merge_base, head):
+        hits = find_terms(patterns, text)
+        if hits:
+            line_hits.append((path, lineno, text, hits))
+    file_hits = []
+    for path in added_paths(merge_base, head):
+        hits = [] if is_fork_path(path) else find_terms(patterns, path)
+        if hits:
+            file_hits.append((path, hits))
+    return line_hits, file_hits
+
+
+def check_names(merge_base, head, reference, patterns, precomputed=None):
     release = reference.rev if reference else None
     problems = []
     upstream_lines = {}
@@ -293,13 +308,12 @@ def check_names(merge_base, head, reference, patterns):
             upstream_lines[path] = file_lines(release, path)
         return text in upstream_lines[path]
 
-    for path, lineno, text in added_lines(merge_base, head):
-        hits = find_terms(patterns, text)
-        if hits and not upstream_has(path, text):
+    line_hits, file_hits = precomputed if precomputed is not None else scan_name_hits(merge_base, head, patterns)
+    for path, lineno, text, hits in line_hits:
+        if not upstream_has(path, text):
             problems.append(f"{path}:{lineno}: adds {', '.join(hits)}: {text.strip()[:160]}")
-    for path in added_paths(merge_base, head):
-        hits = [] if is_fork_path(path) else find_terms(patterns, path)
-        if hits and not (release and git("cat-file", "-e", f"{release}:{path}", check=False).returncode == 0):
+    for path, hits in file_hits:
+        if not (release and git("cat-file", "-e", f"{release}:{path}", check=False).returncode == 0):
             problems.append(f"{path}: file name contains {', '.join(hits)}")
     return problems
 
@@ -365,21 +379,34 @@ def check_patches(merge_base, head, changed, intake):
 
 
 def cmd_check(base, head):
-    fetch_upstream_tags()
     merge_base = out("merge-base", base, head)
-    reference = upstream_reference(head)
-    intake = reference is not None and not is_ancestor(reference.rev, base)
     changed = changed_paths(merge_base, head)
     patterns = compile_terms(load_denylist(base, head))
 
+    patched = [p for p in changed if not is_fork_path(p)]
+    touched_migrations = any(p.startswith(MIGRATIONS) for p in changed)
+    recorded = any(PATCH_FILE_RE.match(p) for p in changed)
+    precomputed_hits = scan_name_hits(merge_base, head, patterns) if patched else ([], [])
+    has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
+    needs_upstream = touched_migrations or has_name_hits or (bool(patched) and not recorded)
+
+    if needs_upstream:
+        fetch_upstream_tags()
+        reference = upstream_reference(head)
+        intake = reference is not None and not is_ancestor(reference.rev, base)
+    else:
+        reference = None
+        intake = False
+
     if intake:
         print(f"fork-guard: upstream intake of {reference}; no patch record is required")
-    print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {reference}")
+    ref_label = reference if needs_upstream else "not needed (no migrations, deny-list hits or unrecorded changes)"
+    print(f"fork-guard: {len(changed)} paths changed since {merge_base[:12]}; upstream reference {ref_label}")
 
     failed = False
     rules = [
         ("migrations", check_migrations(head, reference, changed)),
-        ("deployment names", check_names(merge_base, head, reference, patterns)),
+        ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
         ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
     for rule, problems in rules:
