@@ -54,6 +54,7 @@ Logout revokes the local session only.
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
+| `PAPERCLIP_RELOADABLE_ENV_DIR` | (unset) | Directory of `KEY` files whose allowlisted settings apply without a restart. See [Settings that change without a restart](#settings-that-change-without-a-restart). |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
@@ -276,6 +277,41 @@ changed contract, or changed provider profile refuses qualification. Exit code
 unavailable qualification. The JSON result records the manifests, daemon hash
 and provider scope. Qualify the candidate before publishing or deploying it;
 a refusal should leave the current deployment serving.
+
+### Settings that change without a restart
+
+Environment variables are read once, so changing one restarts the server.
+`PAPERCLIP_RELOADABLE_ENV_DIR` names a directory where each file name is a
+variable name and each file's content is its value: the layout of a
+Kubernetes ConfigMap mounted as a volume. Mount the directory itself, never a
+single key with `subPath`, or the kubelet never updates it. The server writes
+the values into its environment at startup and applies each later change
+about a second after the mount changes (the kubelet updates a ConfigMap mount
+within a minute or two of the ConfigMap changing).
+
+Only these keys may appear there, because each applies completely without a
+restart:
+
+| Keys | How a change applies |
+|------|----------------------|
+| `PAPERCLIP_K8S_IN_CLUSTER`, `PAPERCLIP_K8S_BACKEND`, `PAPERCLIP_K8S_EGRESS_MODE`, `PAPERCLIP_K8S_RUNTIME_CLASS_NAME`, `PAPERCLIP_K8S_NAMESPACE_PREFIX`, `PAPERCLIP_K8S_IMAGE_REGISTRY`, `PAPERCLIP_K8S_DEFAULT_RESOURCES`, `PAPERCLIP_K8S_RPC_TIMEOUT_MS`, `PAPERCLIP_K8S_ADAPTER_TYPE`, `PAPERCLIP_K8S_EGRESS_ALLOW_FQDNS`, `PAPERCLIP_K8S_EGRESS_ALLOW_CIDRS`, `PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS` | The execution-policy bootstrap runs again. Sandboxes leased afterwards use the new values; running ones keep theirs. |
+| `PAPERCLIP_IDLE_AFTER_RESULT_SEC` | Read when each run starts. |
+| `PAPERCLIP_HIDDEN_SETTINGS` | Read on each request. |
+| `PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED`, `PAPERCLIP_GIT_CACHE_EXPIRATION_DRY_RUN`, `PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED`, `PAPERCLIP_ISOLATED_SOURCE_REHOME_ENABLED`, `PAPERCLIP_ISOLATED_SOURCE_REHOME_DRY_RUN`, `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS`, `PAPERCLIP_GIT_RESTORE_POINTS_ENABLED`, `PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS`, `PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS`, `PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS`, `PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED`, `PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN`, `PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS` | The workspace reaper reads them at the start of its next sweep and starts a new rotation. |
+
+The whole directory is rejected if it holds any other key, or a key that is
+also set in the environment. At startup the server then refuses to start;
+after startup it keeps the last good values and logs the reason. A value the
+execution-policy parser rejects is not applied either. Removing a file unsets
+the variable. When an accepted change fails to apply (the database is
+unreachable while the execution policy is written, say), the server keeps
+running and retries it every 30 seconds until it applies. Each change is
+recorded as an `instance.reloadable_env.applied` activity, with the old and
+new values, in every company once it has applied, and not before.
+
+`PAPERCLIP_EXECUTION_MODE` and `PAPERCLIP_ADAPTERS` stay restart-only: the mode
+is checked against the managed-config document at startup, and the adapter
+picker is reconciled from `PAPERCLIP_ADAPTERS` at startup.
 
 ## GitHub App
 

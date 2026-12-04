@@ -9,6 +9,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
+import { readWorkspaceRetentionConfig } from "./workspace-retention-config.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
@@ -316,23 +317,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
       fileDatabaseBackup?.dir ??
       resolveDefaultBackupDir(),
   );
-  // The terminal-workspace reaper waits this many days after an issue tree
-  // becomes terminal before it archives the workspace. A person can reopen the
-  // work inside this window. A value of 0 disables the cooldown and restores
-  // immediate reaping. A negative or non-numeric value falls back to the
-  // default. The day granularity obeys the PAPERCLIP_DB_BACKUP_RETENTION_DAYS
-  // precedent above. The default is 1 day: regenerable files are compacted
-  // after a few hours anyway, so a longer hold only keeps source checkouts of
-  // delivered work, and a recurring task produces one workspace per run.
-  const workspaceReaperCooldownDaysEnv =
-    process.env.PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS?.trim();
-  const workspaceReaperCooldownDaysRaw = Number(workspaceReaperCooldownDaysEnv);
-  const workspaceReaperCooldownDays =
-    workspaceReaperCooldownDaysEnv
-      && Number.isFinite(workspaceReaperCooldownDaysRaw)
-      && workspaceReaperCooldownDaysRaw >= 0
-      ? workspaceReaperCooldownDaysRaw
-      : 1;
   // The terminal-workspace reaper removes regenerable files (installed
   // dependencies, build output, tool caches) from a terminal workspace this
   // many hours after its issue tree becomes terminal. The worktree and every
@@ -367,10 +351,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const nativeHarnessBackupExpirationDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS", 7));
   const nativeRunnerEvidenceRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_RUNNER_EVIDENCE_RETENTION_DAYS", 7));
   const nativeWorkspaceSyncRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DAYS", 7));
-  const gitRestorePointRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS", 90));
-  const gitRestorePointTerminalDelayDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS", 3);
-  const gitRestorePointIdleDays = nonNegativeIntegerEnv("PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS", 7);
-  const taskDirectoryOrphanGraceDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS", 7));
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -417,14 +397,9 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     databaseBackupIntervalMinutes,
     databaseBackupRetentionDays,
     databaseBackupDir,
-    gitCacheExpirationEnabled: process.env.PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED === "true",
-    gitBaseExpirationEnabled: process.env.PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED === "true",
-    gitCacheExpirationDryRun: process.env.PAPERCLIP_GIT_CACHE_EXPIRATION_DRY_RUN !== "false",
-    isolatedSourceRehomeEnabled: process.env.PAPERCLIP_ISOLATED_SOURCE_REHOME_ENABLED === "true",
-    isolatedSourceRehomeDryRun: process.env.PAPERCLIP_ISOLATED_SOURCE_REHOME_DRY_RUN === "true",
+    ...readWorkspaceRetentionConfig(process.env),
     nestedCloneMigrationEnabled: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_ENABLED === "true",
     nestedCloneMigrationDryRun: process.env.PAPERCLIP_NESTED_CLONE_MIGRATION_DRY_RUN === "true",
-    workspaceReaperCooldownDays,
     workspaceCompactionDelayHours,
     skillVersionRetentionEnabled: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED !== "false",
     skillVersionRetentionDryRun: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN === "true",
@@ -437,13 +412,6 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,
-    gitRestorePointRetentionDays,
-    gitRestorePointsEnabled: process.env.PAPERCLIP_GIT_RESTORE_POINTS_ENABLED === "true",
-    gitRestorePointTerminalDelayDays,
-    gitRestorePointIdleDays,
-    taskDirectoryRetentionEnabled: process.env.PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED === "true",
-    taskDirectoryRetentionDryRun: process.env.PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN !== "false",
-    taskDirectoryOrphanGraceDays,
     serveUi:
       process.env.SERVE_UI !== undefined
         ? process.env.SERVE_UI === "true"
