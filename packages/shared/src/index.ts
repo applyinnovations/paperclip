@@ -1,6 +1,14 @@
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCaseHandoffSchema, caseWorkflowDocumentTextSchema, caseInitialDocumentSchema, caseInitialDocumentsSchema, type CaseInitialDocument, type CaseHandoffState, type CaseHandoffDestinationKind, type AgentCaseHandoffInput, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult, type CaseHandoff, type CaseWorkflowTransition } from "./case-handoffs.js";
 export * from "./slack-app-manifest.js";
+export {
+  DEFAULT_GITHUB_TOKEN_PROFILE,
+  GITHUB_TOKEN_PROFILES,
+  GITHUB_TOKEN_PROFILE_PERMISSIONS,
+  githubTokenProfileFromPermissions,
+  githubTokenProfileSchema,
+  type GitHubTokenProfile,
+} from "./github-token-profiles.js";
 export { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema, type ComposioAppSetupInput, type ComposioAppSetupResult, type ComposioAppAccountInput, type ComposioAppAccount, type ComposioAppSnapshot, type ComposioAppSyncState, type ComposioAppsResponse } from "./composio-app-setup.js";
 export { agentAdapterTypeSchema, optionalAgentAdapterTypeSchema } from "./adapter-type.js";
 export {
@@ -406,6 +414,7 @@ export {
   ISSUE_RECOVERY_ACTION_OWNER_TYPES,
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
   ISSUE_BLOCKER_STALL_RELATIONS,
   ISSUE_RECOVERY_ACTION_OUTCOMES,
   pluginOperationIssueOriginKind,
@@ -459,7 +468,9 @@ export {
   ROUTINE_RUN_SOURCES,
   PAUSE_REASONS,
   PROJECT_COLORS,
+  CREATABLE_APPROVAL_TYPES,
   APPROVAL_TYPES,
+  ISSUE_EXECUTION_STAGE_APPROVAL_ID_PREFIX,
   APPROVAL_STATUSES,
   SECRET_PROVIDERS,
   SECRET_PROVIDER_CONFIG_STATUSES,
@@ -648,6 +659,7 @@ export {
   type RoutineRunStatus,
   type RoutineRunSource,
   type PauseReason,
+  type CreatableApprovalType,
   type ApprovalType,
   type ApprovalStatus,
   type SecretProvider,
@@ -1131,6 +1143,7 @@ export type {
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
   IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   IssueWatchdog,
   IssueWatchdogStatus,
   IssueWatchdogSummary,
@@ -1250,6 +1263,14 @@ export type {
   Goal,
   Approval,
   ApprovalComment,
+  IssueExecutionStageApprovalActor,
+  IssueExecutionStageApprovalPayload,
+  IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
+  IssueExecutionStageApprovalReviewSummary,
   BudgetPolicy,
   BudgetPolicySummary,
   BudgetIncident,
@@ -1707,7 +1728,14 @@ export {
   parseIssueReferenceHref,
   type IssueReferenceMatch,
 } from "./issue-references.js";
-export { REVIEWED_SHA_TRAILER_KEY, parseReviewedSha } from "./reviewed-sha.js";
+export {
+  REVIEWED_SHA_TRAILER_KEY,
+  REVIEWED_TARGET_NO_PR,
+  REVIEWED_TARGET_TRAILER_KEY,
+  parseReviewedSha,
+  parseReviewedShas,
+  parseReviewedTarget,
+} from "./reviewed-sha.js";
 
 export {
   anchorSnapshotToSelector,
@@ -2924,3 +2952,8 @@ export {
   TASK_IDENTITY_CHANGED_FIELD,
   issueActivityChangesTaskIdentity,
 } from "./issue-activity-identity.js";
+export {
+  formatIssueExecutionStageApprovalId,
+  parseIssueExecutionStageApprovalId,
+  isIssueExecutionStageApprovalPayload,
+} from "./types/index.js";

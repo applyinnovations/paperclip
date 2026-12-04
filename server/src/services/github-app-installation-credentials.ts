@@ -1,4 +1,9 @@
 import { readFile } from "node:fs/promises";
+import {
+  DEFAULT_GITHUB_TOKEN_PROFILE,
+  GITHUB_TOKEN_PROFILE_PERMISSIONS,
+  type GitHubTokenProfile,
+} from "@paperclipai/shared";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import type { GitCredential } from "./git-credentials.js";
 import {
@@ -20,8 +25,13 @@ import {
  * the existing brokered launchers; the private key and the App JWT never leave this module.
  *
  * Configuration is either one App for an allowlist of companies (PAPERCLIP_GITHUB_APP_*) or
- * one App per company (PAPERCLIP_GITHUB_APPS_FILE); see github-app-config.ts. Each App keeps
- * its own token cache, so one company's token is never handed to another company.
+ * one App per company (PAPERCLIP_GITHUB_APPS_FILE); see github-app-config.ts. Tokens are cached
+ * per company, App installation and token profile, so one company's token is never handed to
+ * another company and a down-scoped token is never handed out as a full one (or the reverse).
+ *
+ * The token profile (`write`, `review`, `read-only`; see @paperclipai/shared github-token-profiles)
+ * down-scopes the token with GitHub's per-token `permissions`, so GitHub itself refuses writes the
+ * profile does not allow, e.g. `git push` from a `review` token gets 403.
  */
 
 export {
@@ -68,11 +78,13 @@ export function createGitHubAppInstallationTokenSource(deps: {
   type Identity = { userId: string; login: string };
   type CachedToken = { token: string; expiresAtMs: number; identity?: Identity };
   type AppTokenState = { cached: CachedToken | null; inflight: Promise<CachedToken> | null };
-  // One cache per App installation: a company only ever reads its own App's entry.
+  // One cache per company, App installation and profile: a company only ever reads its own
+  // entries, and a profile only ever reads tokens minted with that profile's permissions.
   const states = new Map<string, AppTokenState>();
-  const stateKey = (app: GitHubAppInstallationConfig) => `${app.appId}:${app.installationId}`;
-  const stateFor = (app: GitHubAppInstallationConfig) => {
-    const key = stateKey(app);
+  const stateKey = (companyId: string, app: GitHubAppInstallationConfig, profile: GitHubTokenProfile) =>
+    JSON.stringify([companyId, app.appId, app.installationId, profile]);
+  const stateFor = (companyId: string, app: GitHubAppInstallationConfig, profile: GitHubTokenProfile) => {
+    const key = stateKey(companyId, app, profile);
     let state = states.get(key);
     if (!state) {
       state = { cached: null, inflight: null };
@@ -92,16 +104,24 @@ export function createGitHubAppInstallationTokenSource(deps: {
     return result;
   };
 
-  const mint = async (config: GitHubAppInstallationConfig, previous: Identity | undefined): Promise<CachedToken> => {
+  const mint = async (
+    config: GitHubAppInstallationConfig,
+    profile: GitHubTokenProfile,
+    previous: Identity | undefined,
+  ): Promise<CachedToken> => {
     const privateKey = await readPrivateKey(config.privateKeyFile);
     const jwt = githubAppJwt(config.appId, privateKey, now());
+    const body = {
+      ...(config.repositories.length > 0 ? { repositories: config.repositories } : {}),
+      ...(profile === "write" ? {} : { permissions: GITHUB_TOKEN_PROFILE_PERMISSIONS[profile] }),
+    };
     const minted = await githubBotRequest<InstallationToken>(
       fetchImpl,
       jwt,
       `/app/installations/${config.installationId}/access_tokens`,
       {
         method: "POST",
-        ...(config.repositories.length > 0 ? { body: { repositories: config.repositories } } : {}),
+        ...(Object.keys(body).length > 0 ? { body } : {}),
       },
     );
     const expiresAtMs = Date.parse(minted.expires_at);
@@ -132,15 +152,22 @@ export function createGitHubAppInstallationTokenSource(deps: {
   };
 
   return {
-    /** Resolve a credential for one company, minting or reusing its App's cached installation token. */
-    async resolve(companyId: string): Promise<GitHubAppTokenResult> {
+    /**
+     * Resolve a credential for one company, minting or reusing its App's cached installation
+     * token for the given profile (default `write`, the full installation token).
+     */
+    async resolve(
+      companyId: string,
+      options: { profile?: GitHubTokenProfile } = {},
+    ): Promise<GitHubAppTokenResult> {
+      const profile = options.profile ?? DEFAULT_GITHUB_TOKEN_PROFILE;
       const found = appFor(companyId);
       if (found.status !== "found") return found;
       const { app } = found;
-      const state = stateFor(app);
+      const state = stateFor(companyId, app, profile);
       let current = state.cached;
       if (!current || current.expiresAtMs - GITHUB_APP_TOKEN_REFRESH_MARGIN_MS <= now().getTime()) {
-        state.inflight ??= mint(app, state.cached?.identity).finally(() => {
+        state.inflight ??= mint(app, profile, state.cached?.identity).finally(() => {
           state.inflight = null;
         });
         try {
@@ -168,14 +195,11 @@ export function createGitHubAppInstallationTokenSource(deps: {
         },
       };
     },
-    /** Drop cached tokens, e.g. after GitHub rejects one: for one company's App, or for all Apps. */
+    /** Drop cached tokens, e.g. after GitHub rejects one: every profile of one company, or all. */
     invalidate(companyId?: string) {
-      if (companyId === undefined) {
-        for (const state of states.values()) state.cached = null;
-        return;
+      for (const [key, state] of states) {
+        if (companyId === undefined || (JSON.parse(key) as string[])[0] === companyId) state.cached = null;
       }
-      const found = appFor(companyId);
-      if (found.status === "found") stateFor(found.app).cached = null;
     },
   };
 }

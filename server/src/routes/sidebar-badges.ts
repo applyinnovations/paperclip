@@ -82,9 +82,10 @@ export function sidebarBadgeRoutes(db: Db) {
     // Company health alerts belong in All, not the personal inbox badge.
     // These IDs reconcile optimistic archives in the board UI. An agent's
     // responsible user does not grant it access to that user's task collection.
+    const issueReadCondition = await issueReadSqlCondition(db, req.actor);
     const currentUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
     const unreadIssueIds = currentUserId
-      ? await issues.unreadInboxIssueIds(companyId, currentUserId, await issueReadSqlCondition(db, req.actor))
+      ? await issues.unreadInboxIssueIds(companyId, currentUserId, issueReadCondition)
       : [];
     const badges = await svc.get(companyId, {
       currentUserId: req.actor.type === "board"
@@ -94,6 +95,7 @@ export function sidebarBadgeRoutes(db: Db) {
       joinRequests: visibleJoinRequests,
       unreadTouchedIssues: unreadIssueIds.length,
       approvalReadCondition: await approvalReadSqlCondition(db, req.actor),
+      issueReadCondition,
       actor: req.actor,
     });
 

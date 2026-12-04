@@ -284,6 +284,17 @@ command into the same kill.
   not `pnpm -r typecheck`, which runs several packages at once. Usually the
   packages you changed and CI's typecheck are enough.
 
+### Server tests in agent sandboxes
+
+Server test files each boot their own embedded Postgres, so they are
+CPU-bound. `server/vitest.config.ts` runs them one file at a time unless
+`PAPERCLIP_VITEST_MAX_WORKERS` is set: a positive integer, or `auto` for the
+sandbox's CPUs (its cgroup quota) minus one, at least 1. Agent sandboxes may
+set `auto`; CI's serialized shards pass `--maxWorkers=1` and are unaffected.
+`execution-workspaces-service.test.ts` › "rejects branch reconciliation when
+runtime service activation is already spawning" is load-sensitive: rerun it on
+its own before blaming a change for it.
+
 If anything cannot be run, explicitly report what was not run and why.
 
 ## 8. API and Auth Expectations

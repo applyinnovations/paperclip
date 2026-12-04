@@ -9,6 +9,7 @@ import { heartbeatService } from "./heartbeat.js";
 import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import type { LifecycleDriver } from "../modules/agent-lifecycle/index.js";
+import type { ExecutionStopBlocker } from "./agent-execution-stop.js";
 import { agentHarnessVerificationService } from "./agent-harness-verification.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 
@@ -89,8 +90,14 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             runStatuses: CANCELLABLE_HEARTBEAT_RUN_STATUSES,
           });
         }
-        if (!await heartbeat.stopInvocationsForAgents(ids, reason,
-          { preservePauseDeferred: agent.lifecycleState === "pausing" })) return "pending";
+        const seen: { blocker?: ExecutionStopBlocker } = {};
+        if (!await heartbeat.stopInvocationsForAgents(ids, reason, {
+          preservePauseDeferred: agent.lifecycleState === "pausing", onBlocked: value => { seen.blocker = value; },
+        })) {
+          // Name what the Stop still waits for, so a long wait is diagnosable.
+          const { reason: waitingFor, ...where } = seen.blocker ?? { reason: "execution_stop_unconfirmed" };
+          return { status: "pending", waitingFor, ...where };
+        }
       }
       return "complete";
     },

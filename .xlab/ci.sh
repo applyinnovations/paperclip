@@ -60,6 +60,9 @@ if $fhs_ci; then
       if [ -x "$bin" ] && [ ! -e "/usr/bin/$name" ]; then ln -s "$bin" "/usr/bin/$name"; fi
     done
   done
+  # Ubuntu has /bin/bash; nixos/nix ships only /bin/sh. Sandbox fixtures spawn
+  # "bash" as /bin/bash (execution-target-sandbox.test.ts run-log streaming).
+  if [ ! -e /bin/bash ] && [ -e /usr/bin/bash ]; then ln -s /usr/bin/bash /bin/bash; fi
 fi
 
 # Runs and times a command, returning its status: under set -e a failed step
@@ -168,8 +171,23 @@ if [ "$scope" = changed ]; then
   # vitest config; the root vitest projects do not include them.
   mapfile -t members < <(pnpm m ls --depth -1 --json | jq -r '.[].path')
   workspace_tests=()
+  runner_e2e_tests=()
+  runner_e2e_node_tests=()
   declare -A standalone_tests=()
   for file in "${tests[@]}"; do
+    # tests/runner-e2e is no root vitest project, and the root run drops its
+    # files without a word (APP-1274). They run under their own config, as
+    # `pnpm test:e2e:runner:unit` does; its node:test files run under node.
+    case $file in
+      tests/runner-e2e/*)
+        if grep -qE "from ['\"]node:test['\"]" "$file"; then
+          runner_e2e_node_tests+=("$file")
+        else
+          runner_e2e_tests+=("$file")
+        fi
+        continue
+        ;;
+    esac
     dir=$(dirname "$file")
     while [ "$dir" != . ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
     if [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
@@ -180,6 +198,12 @@ if [ "$scope" = changed ]; then
   done
   if [ ${#workspace_tests[@]} -gt 0 ]; then
     step test "${as_test_user[@]}" pnpm exec vitest run "${workspace_tests[@]}"
+  fi
+  if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
+    step "test runner-e2e" "${as_test_user[@]}" pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts "${runner_e2e_tests[@]}"
+  fi
+  if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
+    step "test runner-e2e node" "${as_test_user[@]}" node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}"
   fi
   for dir in "${!standalone_tests[@]}"; do
     mapfile -t files < <(printf '%s' "${standalone_tests[$dir]}")

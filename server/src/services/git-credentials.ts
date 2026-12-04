@@ -1,4 +1,6 @@
+import { githubTokenProfileFromPermissions, type GitHubTokenProfile } from "@paperclipai/shared";
 import {
+  agents,
   companySecrets,
   heartbeatRuns,
   issues,
@@ -26,6 +28,22 @@ import { toolAccessService } from "./tool-access.js";
  * The provider factory is deliberately the single seam for future credential sources (for
  * example a brokered GitHub connection): swap the factory, keep every call site unchanged.
  */
+
+/**
+ * The GitHub token profile recorded on an agent (`permissions.githubTokenProfile`).
+ * An agent outside the company fails closed to `read-only`.
+ */
+export async function agentGitHubTokenProfile(
+  db: Db,
+  companyId: string,
+  agentId: string,
+): Promise<GitHubTokenProfile> {
+  const [agent] = await db
+    .select({ permissions: agents.permissions })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+  return agent ? githubTokenProfileFromPermissions(agent.permissions) : "read-only";
+}
 
 /** Company-secret names probed for a GitHub token, in priority order. */
 export const DEFAULT_GITHUB_TOKEN_SECRET_NAMES = ["GITHUB_TOKEN", "GH_TOKEN", "PAPERCLIP_GITHUB_TOKEN"] as const;
@@ -296,6 +314,16 @@ export function createGitRemoteAuthProvider(
   let credentialPromise: Promise<GitCredential | null> | null = null;
 
   const resolveCredential = async (): Promise<GitCredential | null> => {
+    // An agent with a down-scoped profile only ever gets a GitHub App token minted with that
+    // profile's permissions: connection, secret and environment tokens cannot be down-scoped.
+    const profile = db && context?.agentId ? await agentGitHubTokenProfile(db, companyId, context.agentId) : "write";
+    if (profile !== "write") {
+      const scoped = await githubApp.resolve(companyId, { profile });
+      if (scoped.status === "available") return scoped.credential;
+      throw new Error(scoped.status === "unavailable"
+        ? scoped.error
+        : `This agent's GitHub token profile is "${profile}", which needs the company's GitHub App; no App is configured`);
+    }
     // Unit callers historically pass a null DB through the typed test seam. Production
     // always supplies a real DB and therefore always checks managed identities before
     // considering legacy secrets or process environment credentials.

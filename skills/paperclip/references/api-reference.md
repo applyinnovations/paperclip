@@ -197,7 +197,11 @@ The response also includes `blockedBy` and `blocks` arrays showing first-class d
 }
 ```
 
-Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` still requires manual re-triage or relation cleanup.
+Blocker wake semantics are strict: `issue_blockers_resolved` only fires when every blocker reaches `done`. A blocker moved to `cancelled` never resolves its dependents; instead:
+
+- **`issue_blocker_cancelled` wake.** Each open dependent that still lists the cancelled blocker gets one system comment, and its agent assignee is woken with reason `issue_blocker_cancelled`. The payload carries `issueId` (the dependent), `cancelledBlockerIssueId`, the remaining `blockerIssueIds`, and `blockerCancelled` (identifier, title, status version). The idempotency key is `issue_blocker_cancelled:{dependentId}:{blockerId}:{blockerStatusVersion}`: a retried cancel does not wake again, and cancel → restore → cancel does. The wake runs even though the dependent is still blocked by the cancelled issue. A user-owned or unassigned dependent gets an Inbox `blocker_attention` card instead, shown at once.
+- **`replacementIssueId` on cancel.** `PATCH /api/issues/:issueId` with `{ "status": "cancelled", "replacementIssueId": "<issue-id>" }` swaps the cancelled issue for the replacement on every open dependent in the same transaction, and comments on each naming both issues. The checks of `blockedByIssueIds` apply: same company, no self-blocks, no cycles. A failed check returns 422 and leaves the issue uncancelled. `replacementIssueId` without a move to `cancelled` returns 422 (`replacement_requires_cancel`).
+- **Closing a dependent.** An agent may move a `blocked` issue to `cancelled` or `done` when every unresolved blocker is `cancelled`. A blocker that is still open keeps the 409 "Issue follow-up blocked by unresolved blockers". Moving to `todo` or `in_progress` still needs the blocker re-pointed or cleared first.
 
 ### Issue Update Response (`PATCH /api/issues/:issueId`)
 

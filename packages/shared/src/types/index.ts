@@ -727,6 +727,7 @@ export type {
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
   IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
   IssueScheduledRetry,
@@ -851,7 +852,23 @@ export type {
   IssueTreePreviewWarning,
 } from "./issue-tree-control.js";
 export type { Goal } from "./goal.js";
-export type { Approval, ApprovalComment } from "./approval.js";
+export {
+  formatIssueExecutionStageApprovalId,
+  parseIssueExecutionStageApprovalId,
+  isIssueExecutionStageApprovalPayload,
+} from "./approval.js";
+export type {
+  Approval,
+  ApprovalComment,
+  IssueExecutionStageApprovalActor,
+  IssueExecutionStageApprovalPayload,
+  IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
+  IssueExecutionStageApprovalReviewSummary,
+} from "./approval.js";
 export type {
   BudgetPolicy,
   BudgetPolicySummary,

@@ -18,6 +18,7 @@ import {
   parseReviewedSha,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -74,6 +75,13 @@ type TransitionInput = {
   participantLoads?: ReadonlyMap<string, number>;
   /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
   ineligibleParticipants?: ReadonlySet<string>;
+  /**
+   * Pull requests the server found linked to the issue (work products and
+   * GitHub PR references on the issue and in this request's comment). A
+   * `requireReviewedSha` stage waives `Reviewed-SHA` only when this is an
+   * empty list. Left undefined (not checked) it fails closed like a linked PR.
+   */
+  linkedPullRequests?: readonly string[];
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -679,6 +687,139 @@ function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecu
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
 }
 
+export type UnreachableExecutionStage = {
+  stageId: string;
+  /** Zero-based position of the stage in `policy.stages`. */
+  stageIndex: number;
+  stageType: IssueExecutionStage["type"];
+  /**
+   * `executor_is_only_participant`: every participant is the executor, which
+   * separation of duties excludes. `no_participants`: the stage lists nobody.
+   */
+  reason: "executor_is_only_participant" | "no_participants";
+  executor: IssueExecutionStagePrincipal | null;
+};
+
+function principalLabel(principal: IssueExecutionStagePrincipal) {
+  return principal.type === "agent" ? `agent ${principal.agentId ?? "(unknown)"}` : `user ${principal.userId ?? "(unknown)"}`;
+}
+
+/**
+ * Explains why a stage has no eligible participant. Call it only for a stage
+ * where `selectStageParticipant(stage, { exclude: executor })` returned null.
+ */
+export function describeUnreachableExecutionStage(input: {
+  policy: IssueExecutionPolicy;
+  stage: IssueExecutionStage;
+  executor: IssueExecutionStagePrincipal | null;
+}): UnreachableExecutionStage {
+  return {
+    stageId: input.stage.id,
+    stageIndex: input.policy.stages.findIndex((candidate) => candidate.id === input.stage.id),
+    stageType: input.stage.type,
+    reason: input.stage.participants.length === 0 ? "no_participants" : "executor_is_only_participant",
+    executor: input.executor,
+  };
+}
+
+/**
+ * Finds the first stage at or after `fromStageIndex` (default 0) that is not
+ * completed and has no participant other than the executor.
+ * Such a stage can never be approved, because the executor may not approve
+ * their own work, so a review cycle that would reach it must not start.
+ */
+export function findUnreachableExecutionStage(input: {
+  policy: IssueExecutionPolicy;
+  fromStageIndex?: number;
+  completedStageIds?: readonly string[] | null;
+  executor: IssueExecutionStagePrincipal | null;
+}): UnreachableExecutionStage | null {
+  const completed = new Set(input.completedStageIds ?? []);
+  const fromIndex = Math.max(input.fromStageIndex ?? 0, 0);
+  for (const [index, stage] of input.policy.stages.entries()) {
+    if (index < fromIndex || completed.has(stage.id)) continue;
+    if (selectStageParticipant(stage, { exclude: input.executor })) continue;
+    return describeUnreachableExecutionStage({ policy: input.policy, stage, executor: input.executor });
+  }
+  return null;
+}
+
+/**
+ * Detects a pending review cycle that has already entered the deadlock: some
+ * stage at or after the active one has no participant besides the executor.
+ * Recovery uses it to name the cause instead of blaming the reviewer runtime.
+ */
+export function findUnreachableExecutionStageForIssue(issue: {
+  executionPolicy?: unknown;
+  executionState?: unknown;
+}): UnreachableExecutionStage | null {
+  const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+  const state = parseIssueExecutionState(issue.executionState);
+  if (!policy || !state || state.status !== PENDING_STATUS || !state.returnAssignee) return null;
+  const activeIndex = policy.stages.findIndex((stage) => stage.id === state.currentStageId);
+  return findUnreachableExecutionStage({
+    policy,
+    fromStageIndex: activeIndex,
+    completedStageIds: state.completedStageIds,
+    executor: state.returnAssignee,
+  });
+}
+
+export function formatUnreachableExecutionStage(gap: UnreachableExecutionStage): string {
+  const stageName = `stage ${gap.stageIndex + 1} (${gap.stageType})`;
+  if (gap.reason === "no_participants" || !gap.executor) {
+    return `Execution ${stageName} has no participants, so it can never be completed. ` +
+      "Add a participant to that stage in the execution policy.";
+  }
+  return `The executor (${principalLabel(gap.executor)}) is the only participant of execution ${stageName}, ` +
+    "and the executor cannot approve their own work, so that stage can never be completed. " +
+    "Add another participant to that stage in the execution policy, or hand the work to a different executor " +
+    "before requesting review.";
+}
+
+export const UNREACHABLE_EXECUTION_STAGE_CODE = "execution_stage_unreachable";
+
+function unreachableExecutionStageError(gap: UnreachableExecutionStage, prefix?: string) {
+  const message = formatUnreachableExecutionStage(gap);
+  return unprocessable(prefix ? `${prefix}: ${message}` : message, {
+    code: UNREACHABLE_EXECUTION_STAGE_CODE,
+    stageId: gap.stageId,
+    stageIndex: gap.stageIndex,
+    stageType: gap.stageType,
+    reason: gap.reason,
+  });
+}
+
+/** Keeps the historical message prefix and adds the cause and the fix. */
+function noEligibleParticipantError(
+  policy: IssueExecutionPolicy,
+  stage: IssueExecutionStage,
+  executor: IssueExecutionStagePrincipal | null,
+) {
+  return unreachableExecutionStageError(
+    describeUnreachableExecutionStage({ policy, stage, executor }),
+    `No eligible ${stage.type} participant is configured for this issue`,
+  );
+}
+
+function assertLaterStagesReachable(input: {
+  policy: IssueExecutionPolicy;
+  stage: IssueExecutionStage;
+  completedStageIds: readonly string[];
+  executor: IssueExecutionStagePrincipal | null;
+  action: string;
+}) {
+  const gap = findUnreachableExecutionStage({
+    policy: input.policy,
+    fromStageIndex: input.policy.stages.findIndex((candidate) => candidate.id === input.stage.id) + 1,
+    completedStageIds: input.completedStageIds,
+    executor: input.executor,
+  });
+  if (gap) {
+    throw unreachableExecutionStageError(gap, input.action);
+  }
+}
+
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
   if (!principal) {
     return { assigneeAgentId: null, assigneeUserId: null };
@@ -1117,8 +1258,21 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         exclude: existingState?.returnAssignee ?? null,
       });
     if (!currentParticipant) {
-      throw unprocessable(`No eligible ${activeStage.type} participant is configured for this issue`);
+      throw noEligibleParticipantError(input.policy, activeStage, existingState?.returnAssignee ?? null);
     }
+    // A re-pend that a caller's status or assignee change triggers must not
+    // put the issue back into a cycle that a later stage can never finish.
+    const requestCanRepend = requestedStatus !== undefined || requestedAssigneePatchProvided;
+    const assertRependReachable = () => {
+      if (!requestCanRepend) return;
+      assertLaterStagesReachable({
+        policy: input.policy!,
+        stage: activeStage,
+        completedStageIds: existingState?.completedStageIds ?? [],
+        executor: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        action: "Cannot re-open this review",
+      });
+    };
 
     // An escalated review is deliberately held by a human who is not in the
     // stage's configured participants. Re-selecting a configured (agent)
@@ -1175,6 +1329,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         return { patch };
       }
 
+      assertRependReachable();
       buildPendingStagePatch({
         patch,
         previous: existingState,
@@ -1197,9 +1352,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         if (
           activeStage.type === "review" &&
           activeStage.requireReviewedSha === true &&
-          parseReviewedSha(input.commentBody) === null
+          parseReviewedSha(input.commentBody) === null &&
+          !waivesReviewedShaWithoutPullRequest(activeStage, input.commentBody, input.linkedPullRequests)
         ) {
-          throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
+          throw unprocessable(`${REVIEWED_SHA_REQUIRED_MESSAGE} ${REVIEWED_TARGET_NO_PR_HINT}`, {
             code: "reviewed_sha_required",
             stageId: activeStage.id,
             stageType: activeStage.type,
@@ -1252,7 +1408,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           exclude: existingState?.returnAssignee ?? null,
         });
         if (!participant) {
-          throw unprocessable(`No eligible ${nextStage.type} participant is configured for this issue`);
+          throw noEligibleParticipantError(input.policy, nextStage, existingState?.returnAssignee ?? null);
         }
 
         buildPendingStagePatch({
@@ -1376,6 +1532,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       // silently replaced by the stage-membership repair on the next
       // transition.
       if (explicitAssignee && stageHasParticipant(activeStage, explicitAssignee)) {
+        // Re-pending keeps the same returnAssignee, so the board must not be
+        // able to restore a cycle that a later stage can never finish.
+        assertRependReachable();
         buildPendingStagePatch({
           patch,
           previous: existingState,
@@ -1402,6 +1561,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     }
 
     if (stageStateDrifted) {
+      assertRependReachable();
       buildPendingStagePatch({
         patch,
         previous: existingState,
@@ -1478,8 +1638,17 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     });
   }
   if (!participant) {
-    throw unprocessable(`No eligible ${pendingStage.type} participant is configured for this issue`);
+    throw noEligibleParticipantError(input.policy, pendingStage, returnAssignee);
   }
+  // Reject up front, before the reviewer does any work, when a later stage
+  // would have nobody left once the executor is excluded.
+  assertLaterStagesReachable({
+    policy: input.policy,
+    stage: pendingStage,
+    completedStageIds: skippedStageIds,
+    executor: returnAssignee,
+    action: "Cannot start this review",
+  });
 
   buildPendingStagePatch({
     patch,

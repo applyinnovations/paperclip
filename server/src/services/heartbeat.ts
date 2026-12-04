@@ -7,6 +7,7 @@ import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
+import { notifyDependentsOfCancelledBlockers, type BlockerCancelledWakeup } from "./recovery/blocker-cancelled-wakeups.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
@@ -457,6 +458,7 @@ import {
 } from "./runner-goals.js";
 
 import {
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import {
@@ -1182,7 +1184,11 @@ export function heartbeatService(
   // already re-reads through `loadStrandedEscalationRows`.
   function buildStrandedRecoveryNoticeForKind(
     noticeKind: ReleaseRecoveryBlockedNoticeKind,
-    input: { issueStatus: "todo" | "in_progress"; runRow: typeof heartbeatRuns.$inferSelect },
+    input: {
+      issueStatus: "todo" | "in_progress";
+      runRow: typeof heartbeatRuns.$inferSelect;
+      issueRow: typeof issues.$inferSelect;
+    },
   ): {
     notice: StrandedRecoveryNoticeSeed;
     recoveryCause:
@@ -1205,7 +1211,9 @@ export function heartbeatService(
     }
     if (noticeKind === "execution_review_participant") {
       return {
-        notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        notice: buildExecutionReviewParticipantRecoveryNoticeSeed({
+          deadlock: findUnreachableExecutionStageForIssue(input.issueRow),
+        }),
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }
@@ -1270,6 +1278,7 @@ export function heartbeatService(
         const { notice, recoveryCause } = buildStrandedRecoveryNoticeForKind(input.noticeKind, {
           issueStatus: input.issue.status === "todo" ? "todo" : "in_progress",
           runRow: rows.runRow,
+          issueRow: rows.issueRow,
         });
         await recovery.escalateStrandedAssignedIssue({
           issue: rows.issueRow,
@@ -4182,16 +4191,18 @@ export function heartbeatService(
           and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed")))));
     const needsRelease = new Set(leasesToRelease.map(lease => lease.runId));
     for (const run of runs) {
-      if (!isHeartbeatRunTerminalStatus(run.status) || liveRunExecutions.has(run.id) ||
-          adapterExecutionControls.has(run.id) || processRunCancellationSettlements.has(run.id) ||
-          (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())) return false;
+      const reason = !isHeartbeatRunTerminalStatus(run.status) ? "run_not_terminal" as const
+        : liveRunExecutions.has(run.id) || adapterExecutionControls.has(run.id) ? "run_executing_in_this_process" as const
+        : processRunCancellationSettlements.has(run.id) ? "run_cancellation_settling" as const
+        : run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date() ? "controller_lease_held" as const : null;
+      if (reason) { options.onBlocked?.({ reason, runId: run.id, runStatus: run.status }); return false; }
       if (needsRelease.has(run.id)) {
         // Retry incomplete cleanup after a run becomes terminal.
         await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId,
           agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy" });
       }
     }
-    return agentExecutionsHaveStopped(db, agentIds);
+    return agentExecutionsHaveStopped(db, agentIds, options.onBlocked);
   }
 
   return {
@@ -4446,6 +4457,7 @@ export function heartbeatService(
       registerIssueRecoveryWork(db, coordinator, {
         stranded: scope => reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true }),
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
+        cancelledBlockers: scope => notifyDependentsOfCancelledBlockers(db, enqueueWakeup as BlockerCancelledWakeup, scope),
         recoveryActions: recovery.reconcileActiveRecoveryActions,
         dependencies: reconcileResolvedDependencyWakes,
         locks: sweepStaleIssueLocks,

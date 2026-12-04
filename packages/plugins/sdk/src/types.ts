@@ -779,6 +779,14 @@ export interface PluginBranchUpdate {
   firstSeenAt: string;
   /** When the host recorded GitHub's verified evidence, or null. */
   githubReceivedAt: string | null;
+  /**
+   * `sender.login` from GitHub's HMAC-verified `push` delivery that first evidenced this
+   * update, or null (no evidence yet, a payload without a sender, or evidence recorded before
+   * the host stored senders). The account GitHub attributes the push to, not a Paperclip identity.
+   */
+  githubSenderLogin: string | null;
+  /** `sender.type` from the same verified delivery (for example `User`, `Bot`, `Organization`), or null. */
+  githubSenderType: string | null;
 }
 
 /** A page of branch updates, oldest first. `complete` is true only when there is no further page. */
@@ -1654,6 +1662,15 @@ export interface PluginIssueExecutionDecisionRecordedPayload {
    * `null` when neither exists.
    */
   reviewedSha: string | null;
+  /**
+   * Every commit the decision names as reviewed, in order and without
+   * duplicates; `reviewedSha` is the last one. A body can carry one
+   * `Reviewed-SHA:` line per pull request (for example one in each of two
+   * repositories), and all of them are listed (see `parseReviewedShas` in
+   * `@paperclipai/shared`). An attestation names one commit. Empty exactly
+   * when `reviewedSha` is `null`.
+   */
+  reviewedShas: string[];
   /**
    * Where `reviewedSha` came from: `"body"` (a line in the decision body),
    * `"attestation"` (attested later by the decision's own actor through

@@ -656,6 +656,20 @@ export interface IssueTerminalBlockerStrandedWakeContext {
   maxAttempts: number;
 }
 
+/**
+ * Wake context of `issue_blocker_cancelled`: a blocker of the woken issue was
+ * cancelled and the issue still lists it in `blockedBy`.
+ */
+export interface IssueBlockerCancelledWakeContext {
+  cancelledBlockerIssueId: string;
+  cancelledBlockerIssueIdentifier: string | null;
+  cancelledBlockerIssueTitle: string;
+  /** The cancel's `statusVersion`; a later cancel of the same blocker is a new event. */
+  cancelledBlockerStatusVersion: number;
+  /** Every blocker the issue still lists, the cancelled one included. */
+  blockerIssueIds: string[];
+}
+
 export interface IssueRecoveryAction {
   /** Read-only activity of the exact native run named by the wake policy. */
   nativeRunActivity?: {

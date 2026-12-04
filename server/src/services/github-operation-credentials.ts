@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { isUuidLike } from "@paperclipai/shared";
+import { isUuidLike, type GitHubTokenProfile } from "@paperclipai/shared";
 import {
   agents,
   heartbeatRuns,
@@ -12,6 +12,7 @@ import {
 import { forbidden } from "../errors.js";
 import { captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
 import {
+  agentGitHubTokenProfile,
   buildGitAuthInvocation,
   resolveManagedGitHubCredential,
 } from "./git-credentials.js";
@@ -28,6 +29,7 @@ export type GitHubCredentialSummary = {
   connectionId?: string;
   grantId?: string;
   authenticationMode?: "managed" | "host" | "anonymous";
+  tokenProfile?: GitHubTokenProfile;
 };
 
 /** A raw GitHub token cannot enforce the low-trust read-only tool boundary. */
@@ -121,6 +123,10 @@ async function saveGitHubSummary(
  * No company secrets or ambient credentials are consulted by this path. When no managed
  * identity is configured for the run, an operator-configured GitHub App installation (allow-
  * listed per company) may supply a short-lived installation token instead.
+ *
+ * An agent with a down-scoped token profile (`review`, `read-only`) only ever receives a GitHub
+ * App token minted with that profile's permissions. Personal and dedicated connection tokens
+ * cannot be down-scoped, so they are never handed to such an agent: without an App it gets none.
  */
 export async function resolveGitHubOperationCredentials(
   db: Db,
@@ -155,58 +161,74 @@ export async function resolveGitHubOperationCredentials(
       env,
     };
   }
-  try {
-    const resolved = await resolveManagedGitHubCredential(
-      db,
-      secretService(db),
-      input.companyId,
-      {
-        agentId: input.agentId,
-        heartbeatRunId: input.runId,
-        allowStandingDelegation: false,
-        responsibleUserId:
-          context?.cause === "company_default"
-            ? null
-            : (context?.responsibleUserId ?? null),
-        issueId:
-          typeof run.contextSnapshot?.issueId === "string"
-            ? run.contextSnapshot.issueId
-            : null,
-      },
-    );
-    if (resolved.credential) {
-      summary = {
+  const tokenProfile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
+  const githubApp = deps.githubApp ?? githubAppInstallationTokenSource();
+  const appSummary = async (): Promise<GitHubCredentialSummary> => {
+    const app = await githubApp.resolve(input.companyId, { profile: tokenProfile });
+    if (app.status === "available") {
+      env = buildGitAuthInvocation(app.credential).env;
+      return {
         status: "available",
-        source: resolved.credential.identitySource,
-        login: resolved.credential.githubIdentity?.login,
-        connectionId: resolved.credential.connectionId,
-        grantId: resolved.credential.grantId,
+        source: "app",
+        login: app.credential.githubIdentity?.login,
         authenticationMode: "managed",
+        tokenProfile,
       };
-      env = buildGitAuthInvocation(resolved.credential).env;
-    } else if (!resolved.configured) {
-      const app = await (deps.githubApp ?? githubAppInstallationTokenSource()).resolve(input.companyId);
-      if (app.status === "available") {
+    }
+    if (app.status === "unavailable") return { status: "unavailable", source: "app", reason: app.error, tokenProfile };
+    if (tokenProfile !== "write") {
+      // "unavailable", not "absent": absent lets git fall back to full-access legacy tokens.
+      return {
+        status: "unavailable",
+        source: "app",
+        reason: `This agent's GitHub token profile is "${tokenProfile}", which needs the company's GitHub App; no App is configured`,
+        tokenProfile,
+      };
+    }
+    return { status: "absent", source: "personal", reason: "No GitHub identity connected", tokenProfile };
+  };
+  try {
+    if (tokenProfile !== "write") {
+      summary = await appSummary();
+    } else {
+      const resolved = await resolveManagedGitHubCredential(
+        db,
+        secretService(db),
+        input.companyId,
+        {
+          agentId: input.agentId,
+          heartbeatRunId: input.runId,
+          allowStandingDelegation: false,
+          responsibleUserId:
+            context?.cause === "company_default"
+              ? null
+              : (context?.responsibleUserId ?? null),
+          issueId:
+            typeof run.contextSnapshot?.issueId === "string"
+              ? run.contextSnapshot.issueId
+              : null,
+        },
+      );
+      if (resolved.credential) {
         summary = {
           status: "available",
-          source: "app",
-          login: app.credential.githubIdentity?.login,
+          source: resolved.credential.identitySource,
+          login: resolved.credential.githubIdentity?.login,
+          connectionId: resolved.credential.connectionId,
+          grantId: resolved.credential.grantId,
           authenticationMode: "managed",
+          tokenProfile,
         };
-        env = buildGitAuthInvocation(app.credential).env;
+        env = buildGitAuthInvocation(resolved.credential).env;
+      } else if (!resolved.configured) {
+        summary = await appSummary();
       } else {
         summary = {
-          status: app.status === "unavailable" ? "unavailable" : "absent",
-          source: app.status === "unavailable" ? "app" : "personal",
-          reason: app.status === "unavailable" ? app.error : "No GitHub identity connected",
+          status: "unavailable",
+          source: resolved.identitySource ?? "personal",
+          reason: resolved.error ?? "No GitHub identity connected",
         };
       }
-    } else {
-      summary = {
-        status: "unavailable",
-        source: resolved.identitySource ?? "personal",
-        reason: resolved.error ?? "No GitHub identity connected",
-      };
     }
   } catch {
     // Provider/secret errors can contain sensitive response bodies. Never persist them.

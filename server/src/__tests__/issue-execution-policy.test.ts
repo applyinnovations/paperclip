@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyIssueExecutionPolicyTransition,
   evaluateExecutionPolicyStageSatisfaction,
+  findUnreachableExecutionStageForIssue,
   hasRemovedRequiredExecutionStages,
   hydrateLegacyCycleDecisionIds,
   normalizeIssueExecutionPolicy,
@@ -3287,5 +3288,291 @@ describe("administrative close (skipExecutionPolicy)", () => {
     });
     expect(result.patch.status).toBeUndefined();
     expect(result.patch.assigneeAgentId).toBeUndefined();
+  });
+});
+
+describe("executor is the only participant of a later stage", () => {
+  const boardExecutor = { type: "user" as const, agentId: null, userId: boardUserId };
+  const boardApprovalPolicy = () =>
+    makePolicy([
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+      { type: "approval", participants: [{ type: "user", userId: boardUserId }] },
+    ]);
+
+  function pendingReviewState(policy: IssueExecutionPolicy, returnAssignee: IssueExecutionState["returnAssignee"]) {
+    return {
+      status: "pending",
+      currentStageId: policy.stages[0].id,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: qaAgentId, userId: null },
+      returnAssignee,
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    } satisfies IssueExecutionState;
+  }
+
+  function captureError(fn: () => unknown) {
+    try {
+      fn();
+    } catch (error) {
+      return error as { status?: number; message: string; details?: Record<string, unknown> };
+    }
+    throw new Error("expected the transition to throw");
+  }
+
+  it.each(["in_review", "done"] as const)(
+    "rejects a board executor sending to %s up front when the only approver is that board user",
+    (requestedStatus) => {
+      const policy = boardApprovalPolicy();
+      const error = captureError(() =>
+        applyIssueExecutionPolicyTransition({
+          issue: { status: "in_progress", assigneeAgentId: null, assigneeUserId: boardUserId, executionPolicy: policy, executionState: null },
+          policy,
+          requestedStatus,
+          requestedAssigneePatch: {},
+          actor: { userId: boardUserId },
+          commentBody: "Ready",
+        }),
+      );
+      expect(error.status).toBe(422);
+      expect(error.message).toContain("Cannot start this review");
+      expect(error.message).toContain(`executor (user ${boardUserId}) is the only participant of execution stage 2 (approval)`);
+      expect(error.details).toMatchObject({
+        code: "execution_stage_unreachable",
+        stageId: policy.stages[1].id,
+        stageIndex: 1,
+        stageType: "approval",
+        reason: "executor_is_only_participant",
+      });
+    },
+  );
+
+  it("rejects a non-board re-pend of a drifted review whose executor is the only approver", () => {
+    const policy = boardApprovalPolicy();
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: pendingReviewState(policy, boardExecutor),
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+      }),
+    );
+    expect(error.status).toBe(422);
+    expect(error.message).toContain("Cannot re-open this review");
+    expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
+  });
+
+  it("rejects a board assignee override that would re-pend a review whose executor is the only approver", () => {
+    const policy = makePolicy([
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: ctoAgentId }] },
+      { type: "approval", participants: [{ type: "user", userId: boardUserId }] },
+    ]);
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: pendingReviewState(policy, boardExecutor),
+        },
+        policy,
+        requestedAssigneePatch: { assigneeAgentId: ctoAgentId, assigneeUserId: null },
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+      }),
+    );
+    expect(error.status).toBe(422);
+    expect(error.message).toContain("Cannot re-open this review");
+    expect(error.details).toMatchObject({
+      code: "execution_stage_unreachable",
+      stageId: policy.stages[1].id,
+      stageType: "approval",
+      reason: "executor_is_only_participant",
+    });
+  });
+
+  it("still lets the board dissolve a deadlocked review", () => {
+    const policy = boardApprovalPolicy();
+    const issue = {
+      status: "in_review" as const,
+      assigneeAgentId: qaAgentId,
+      assigneeUserId: null,
+      executionPolicy: policy,
+      executionState: pendingReviewState(policy, boardExecutor),
+    };
+    const statusOverride = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+    expect(statusOverride.patch.executionState).toBeNull();
+
+    const nonParticipantOverride = applyIssueExecutionPolicyTransition({
+      issue,
+      policy,
+      requestedAssigneePatch: { assigneeAgentId: coderAgentId, assigneeUserId: null },
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+    expect(nonParticipantOverride.patch).toMatchObject({ executionState: null, status: "in_progress" });
+  });
+
+  it("still repairs drift on a request with no status or assignee change", () => {
+    const policy = boardApprovalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: pendingReviewState(policy, boardExecutor),
+      },
+      policy,
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect(result.patch.status).toBe("in_review");
+  });
+
+  it("names the cause when the reviewer approves an issue already in the deadlock", () => {
+    const policy = boardApprovalPolicy();
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: pendingReviewState(policy, boardExecutor),
+        },
+        policy,
+        decision: "approve",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Looks good",
+      }),
+    );
+    expect(error.status).toBe(422);
+    expect(error.message).toContain("No eligible approval participant is configured for this issue");
+    expect(error.message).toContain("is the only participant of execution stage 2 (approval)");
+    expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageIndex: 1 });
+  });
+
+  it("detects the deadlock on a stored pending state, and nothing on a healthy one", () => {
+    const policy = boardApprovalPolicy();
+    expect(
+      findUnreachableExecutionStageForIssue({ executionPolicy: policy, executionState: pendingReviewState(policy, boardExecutor) }),
+    ).toMatchObject({ stageId: policy.stages[1].id, stageType: "approval", reason: "executor_is_only_participant" });
+    expect(
+      findUnreachableExecutionStageForIssue({
+        executionPolicy: policy,
+        executionState: pendingReviewState(policy, { type: "agent", agentId: coderAgentId, userId: null }),
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps agent executors unchanged: review then board approval (APP-325)", () => {
+    const policy = boardApprovalPolicy();
+    const start = applyIssueExecutionPolicyTransition({
+      issue: { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null, executionPolicy: policy, executionState: null },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      commentBody: "Ready for review",
+    });
+    expect(start.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+
+    const approve = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: start.patch.executionState as IssueExecutionState,
+      },
+      policy,
+      decision: "approve",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Approved",
+    });
+    expect(approve.patch).toMatchObject({ status: "in_review", assigneeUserId: boardUserId });
+    expect(approve.patch.executionState).toMatchObject({ status: "pending", currentStageType: "approval" });
+  });
+
+  it("allows a board executor when the approval stage has another participant", () => {
+    const policy = makePolicy([
+      { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+      { type: "approval", participants: [{ type: "user", userId: boardUserId }, { type: "user", userId: ctoUserId }] },
+    ]);
+    const result = applyIssueExecutionPolicyTransition({
+      issue: { status: "in_progress", assigneeAgentId: null, assigneeUserId: boardUserId, executionPolicy: policy, executionState: null },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      commentBody: "Ready",
+    });
+    expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+  });
+
+  describe("single-stage review", () => {
+    it("starts normally for a different executor", () => {
+      const policy = reviewOnlyPolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: { status: "in_progress", assigneeAgentId: null, assigneeUserId: boardUserId, executionPolicy: policy, executionState: null },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        commentBody: "Ready",
+      });
+      expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+    });
+
+    it("explains why when the executor is the only reviewer", () => {
+      const policy = reviewOnlyPolicy();
+      const error = captureError(() =>
+        applyIssueExecutionPolicyTransition({
+          issue: { status: "in_progress", assigneeAgentId: qaAgentId, assigneeUserId: null, executionPolicy: policy, executionState: null },
+          policy,
+          requestedStatus: "in_review",
+          requestedAssigneePatch: {},
+          actor: { agentId: qaAgentId },
+          commentBody: "Ready",
+        }),
+      );
+      expect(error.message).toContain("No eligible review participant is configured for this issue");
+      expect(error.message).toContain(`executor (agent ${qaAgentId}) is the only participant of execution stage 1 (review)`);
+      expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageIndex: 0 });
+    });
+
+    it("still auto-skips a self-review on done", () => {
+      const policy = reviewOnlyPolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: { status: "in_progress", assigneeAgentId: qaAgentId, assigneeUserId: null, executionPolicy: policy, executionState: null },
+        policy,
+        requestedStatus: "done",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Done",
+      });
+      expect(result.patch.executionState).toMatchObject({ status: "completed" });
+    });
   });
 });

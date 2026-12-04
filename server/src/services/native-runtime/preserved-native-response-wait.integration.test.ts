@@ -562,9 +562,12 @@ describe("preserved native response wait", () => {
     const [before] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     const [result] = await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.runId));
     expect(before.status).toBe("done");
-    expect(await pendingNativeRecoveryNotices(db, f.binding)).toHaveLength(1);
+    // Fork (APP-645): the close settles the old notice in its own transaction,
+    // so the native resolver finds nothing left to settle.
+    expect(await pendingNativeRecoveryNotices(db, f.binding)).toHaveLength(0);
     await resolveCommittedNativeRecoveryNotices(db, f.binding, true);
-    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId)))[0].status).toBe("resolved");
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId)))[0])
+      .toMatchObject({ status: "cancelled", outcome: "cancelled" });
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toEqual(before);
     expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, f.runId)))[0]).toEqual(result);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);

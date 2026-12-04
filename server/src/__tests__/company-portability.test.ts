@@ -2330,6 +2330,23 @@ describe("company portability", () => {
     expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith(expect.any(String), "agent", importedId, "agents:create", false, null);
   });
 
+  it("round-trips an agent's GitHub token profile through .paperclip.yaml", async () => {
+    const source = await agentSvc.list();
+    agentSvc.list.mockResolvedValue([{ ...source[0], permissions: { canCreateAgents: false, canCreateSkills: true, githubTokenProfile: "review" } }]);
+    const portability = companyPortabilityService({} as any);
+    const include = { company: true, agents: true, projects: false, issues: false, skills: false };
+    const exported = await portability.exportBundle("company-1", { include });
+    expect(asTextFile(exported.files[".paperclip.yaml"])).toMatch(/githubTokenProfile: "?review"?/);
+
+    agentSvc.list.mockResolvedValue([]);
+    agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({ ...input, id: `imported-${input.name}` }));
+    await portability.importBundle({ source: { type: "inline", files: exported.files, rootPath: exported.rootPath }, include,
+      target: { mode: "new_company", newCompanyName: "Imported reviewer" }, collisionStrategy: "rename", agents: "all" }, "user-1");
+    expect(agentSvc.create).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      permissions: expect.objectContaining({ githubTokenProfile: "review" }),
+    }), expect.anything());
+  });
+
   it("asks the importing actor for hiring authority before an import creates agents", async () => {
     const portability = companyPortabilityService({} as any);
     const include = { company: true, agents: true, projects: false, issues: false, skills: false };

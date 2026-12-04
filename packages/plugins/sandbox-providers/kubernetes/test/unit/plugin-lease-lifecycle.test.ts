@@ -184,9 +184,12 @@ describe("onEnvironmentDestroyLease", () => {
     expect(deleteCr).toHaveBeenCalledWith(
       expect.objectContaining({ namespace: "paperclip-acme", name: "pc-abc" }),
     );
+    // A short grace period: the pod's preStop hook may be holding it for a
+    // workspace export the host no longer needs.
     expect(deletePod).toHaveBeenCalledWith({
       namespace: "paperclip-acme",
       name: "pc-abc-pod",
+      gracePeriodSeconds: 1,
     });
     expect(deleteSecret).toHaveBeenCalledWith({
       namespace: "paperclip-acme",
@@ -329,6 +332,30 @@ describe("onEnvironmentReleaseLease termination receipt", () => {
     }
     expect(deleteCr).toHaveBeenCalledWith(expect.objectContaining({ name: "pc-abc", propagationPolicy: "Foreground" }));
     expect(readCr.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("ends the grace period of a pod held for a workspace export", async () => {
+    // APP-2708: a pod deleted mid-run is held by its preStop hook until the
+    // host has exported the workspace. Releasing the lease means the host is
+    // done, so the pod (and the capacity a preemptor waits for) goes now.
+    const deletePod = vi.fn().mockResolvedValue({});
+    h.clients = {
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}),
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
+      core: { deleteNamespacedPod: deletePod, readNamespacedPod: vi.fn().mockRejectedValue(notFound()) },
+      batch: {},
+    };
+    await expect(plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    })).resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+    expect(deletePod).toHaveBeenCalledWith({ namespace: "paperclip-acme", name: "pc-abc-pod", gracePeriodSeconds: 1 });
   });
 
   it("propagates a read error other than 404 instead of guessing", async () => {

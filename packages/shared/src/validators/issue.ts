@@ -1036,6 +1036,13 @@ export const updateIssueSchema = objectWithoutDefaults(
      */
     skipExecutionPolicy: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
+    /**
+     * Only with `status: "cancelled"`: the issue that replaces this one. Every
+     * open issue this one blocks is re-pointed to it in the same transaction,
+     * with the same checks as `blockedByIssueIds` (no cycles, no self-blocks,
+     * same company). A failed check leaves the cancel undone.
+     */
+    replacementIssueId: z.string().guid().optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

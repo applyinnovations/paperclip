@@ -5,6 +5,7 @@ import {
   GITHUB_APP_TOKEN_REFRESH_MARGIN_MS,
   readGitHubAppInstallationConfig,
 } from "../services/github-app-installation-credentials.js";
+import type { GitHubTokenProfile } from "@paperclipai/shared";
 import { buildGitAuthInvocation, createGitRemoteAuthProvider } from "../services/git-credentials.js";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -21,7 +22,7 @@ function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-function githubStub(options: { tokenStatus?: number; expiresInMs?: number; now?: () => Date } = {}) {
+function githubStub(options: { tokenStatus?: number; expiresInMs?: number; now?: () => Date; rejectPermissions?: boolean } = {}) {
   const calls: { url: string; method: string; authorization?: string; body?: unknown }[] = [];
   let minted = 0;
   const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -35,6 +36,10 @@ function githubStub(options: { tokenStatus?: number; expiresInMs?: number; now?:
     });
     if (url.endsWith("/app/installations/777/access_tokens")) {
       if (options.tokenStatus && options.tokenStatus !== 201) return json(options.tokenStatus, { message: "Not Found" });
+      // GitHub answers 422 when a requested permission exceeds what the installation grants.
+      if (options.rejectPermissions && calls.at(-1)?.body && "permissions" in (calls.at(-1)!.body as object)) {
+        return json(422, { message: "The permissions requested are not granted to this installation." });
+      }
       minted += 1;
       const now = options.now?.() ?? new Date();
       return json(201, {
@@ -121,6 +126,66 @@ describe("GitHub App installation tokens", () => {
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE KEY|not a pem|Bearer|eyJ/);
   });
 
+  it("mints each profile with its exact down-scoped permissions and keeps profile caches apart", async () => {
+    const github = githubStub();
+    const source = createGitHubAppInstallationTokenSource({
+      env: { ...ENV, PAPERCLIP_GITHUB_APP_REPOSITORIES: "example-repo" },
+      fetchImpl: github.fetchImpl,
+      readPrivateKey: async () => PEM,
+    });
+    const tokenOf = async (companyId: string, profile?: GitHubTokenProfile) => {
+      const result = await source.resolve(companyId, profile ? { profile } : undefined);
+      if (result.status !== "available") throw new Error("expected a credential");
+      return result.credential.token;
+    };
+    const exchanges = () => github.calls.filter((call) => call.url.endsWith("/access_tokens")).map((call) => call.body);
+
+    expect(await tokenOf(COMPANY)).toBe("ghs_installation_1");
+    expect(await tokenOf(COMPANY, "write")).toBe("ghs_installation_1");
+    expect(await tokenOf(COMPANY, "review")).toBe("ghs_installation_2");
+    expect(await tokenOf(COMPANY, "read-only")).toBe("ghs_installation_3");
+    expect(exchanges()).toEqual([
+      { repositories: ["example-repo"] },
+      {
+        repositories: ["example-repo"],
+        permissions: {
+          contents: "read", metadata: "read", pull_requests: "write", issues: "write", checks: "read", statuses: "read",
+        },
+      },
+      {
+        repositories: ["example-repo"],
+        permissions: {
+          contents: "read", metadata: "read", pull_requests: "read", issues: "write", checks: "read", statuses: "read",
+        },
+      },
+    ]);
+
+    // Each profile reuses only its own cached token.
+    expect(await tokenOf(COMPANY, "review")).toBe("ghs_installation_2");
+    expect(await tokenOf(COMPANY, "read-only")).toBe("ghs_installation_3");
+    expect(await tokenOf(COMPANY, "write")).toBe("ghs_installation_1");
+    // Another company on the same App gets its own entries.
+    expect(await tokenOf("company-2", "review")).toBe("ghs_installation_4");
+    expect(exchanges()).toHaveLength(4);
+
+    // Invalidating one company drops every profile of that company only.
+    source.invalidate(COMPANY);
+    expect(await tokenOf("company-2", "review")).toBe("ghs_installation_4");
+    expect(await tokenOf(COMPANY, "review")).toBe("ghs_installation_5");
+    expect(await tokenOf(COMPANY, "write")).toBe("ghs_installation_6");
+    expect(exchanges().at(-1)).toEqual({ repositories: ["example-repo"] });
+  });
+
+  it("does not hand out a cached full token while a down-scoped mint fails", async () => {
+    const github = githubStub({ rejectPermissions: true });
+    const source = createGitHubAppInstallationTokenSource({ env: ENV, fetchImpl: github.fetchImpl, readPrivateKey: async () => PEM });
+    expect(await source.resolve(COMPANY)).toMatchObject({ status: "available", credential: { token: "ghs_installation_1" } });
+    const review = await source.resolve(COMPANY, { profile: "review" });
+    expect(review.status).toBe("unavailable");
+    expect(JSON.stringify(review)).not.toContain("ghs_installation_1");
+    expect(await source.resolve(COMPANY)).toMatchObject({ status: "available", credential: { token: "ghs_installation_1" } });
+  });
+
   it("hands agents only the installation token, never the App key or JWT", async () => {
     const github = githubStub();
     const source = createGitHubAppInstallationTokenSource({ env: ENV, fetchImpl: github.fetchImpl, readPrivateKey: async () => PEM });
@@ -151,6 +216,32 @@ describe("git remote credential resolution order", () => {
       secrets: noSecrets, env: { GITHUB_TOKEN: "env-token" }, githubApp: available,
     });
     expect(await withApp(remote)).toMatchObject({ source: "github_app", env: { PAPERCLIP_GIT_TOKEN: "ghs_app" } });
+  });
+
+  it("gives a down-scoped agent only its profile's App token, never a secret or environment token", async () => {
+    const agentDb = (permissions: Record<string, unknown> | null) => ({
+      select: () => ({ from: () => ({ where: async () => (permissions ? [{ permissions }] : []) }) }),
+    }) as never;
+    const resolve = vi.fn(available.resolve);
+    const withSecret = { getByName: async () => ({ id: "secret-1" }), resolveSecretValue: async () => "company-token" };
+    const provider = createGitRemoteAuthProvider(agentDb({ githubTokenProfile: "review" }), COMPANY, { agentId: "reviewer" }, {
+      secrets: withSecret, env: { GITHUB_TOKEN: "env-token" }, githubApp: { resolve },
+    });
+    expect(await provider(remote)).toMatchObject({ source: "github_app", env: { PAPERCLIP_GIT_TOKEN: "ghs_app" } });
+    expect(resolve).toHaveBeenCalledWith(COMPANY, { profile: "review" });
+
+    // An unknown profile value and an agent outside the company both fail closed to read-only.
+    for (const db of [agentDb({ githubTokenProfile: "admin" }), agentDb(null)]) {
+      resolve.mockClear();
+      await createGitRemoteAuthProvider(db, COMPANY, { agentId: "agent" }, { secrets: withSecret, githubApp: { resolve } })(remote);
+      expect(resolve).toHaveBeenCalledWith(COMPANY, { profile: "read-only" });
+    }
+
+    const noApp = createGitRemoteAuthProvider(agentDb({ githubTokenProfile: "read-only" }), COMPANY, { agentId: "verifier" }, {
+      secrets: withSecret, env: { GITHUB_TOKEN: "env-token" },
+      githubApp: { resolve: async () => ({ status: "not_applicable" as const }) },
+    });
+    await expect(noApp(remote)).rejects.toThrow('profile is "read-only"');
   });
 
   it("fails closed instead of falling back to the environment when the App is broken", async () => {

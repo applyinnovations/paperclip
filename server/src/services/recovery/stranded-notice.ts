@@ -7,6 +7,10 @@ import {
   type NoticeMetadataRow,
   type NoticeMetadataSection,
 } from "./notice-format.js";
+import {
+  formatUnreachableExecutionStage,
+  type UnreachableExecutionStage,
+} from "../issue-execution-policy.js";
 
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
@@ -221,7 +225,31 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   };
 }
 
-export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
+// When the pending review can never finish because a stage after the active
+// one has no participant besides the executor, retrying or repairing the
+// reviewer does nothing: name the stage and the policy fix instead.
+function buildUnreachableExecutionStageNoticeSeed(deadlock: UnreachableExecutionStage): StrandedRecoveryNoticeSeed {
+  const stageName = `stage ${deadlock.stageIndex + 1} (${deadlock.stageType})`;
+  const cause = deadlock.reason === "no_participants"
+    ? `execution ${stageName} has no participants`
+    : "the executor is the only participant of execution " + stageName;
+  return {
+    body:
+      `Paperclip cannot finish this review because ${cause}. ${formatUnreachableExecutionStage(deadlock)} ` +
+      "Retrying the reviewer will not help: every approval fails until the policy changes. Moving it to `blocked` " +
+      "so the board can fix the policy.",
+    title: "Review can never complete",
+    tone: "danger",
+    nextAction:
+      `Board operator: add a participant other than the executor to ${stageName} of the execution policy, ` +
+      "or reassign the executor, then return the issue to review. Otherwise record an intentional resolution.",
+  };
+}
+
+export function buildExecutionReviewParticipantRecoveryNoticeSeed(input?: {
+  deadlock?: UnreachableExecutionStage | null;
+}): StrandedRecoveryNoticeSeed {
+  if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
   return {
     body:
       "Paperclip retried the pending execution-review participant once, but the review stage still has no " +
@@ -232,7 +260,10 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRec
   };
 }
 
-export function buildExecutionReviewParticipantUnavailableNoticeSeed(): StrandedRecoveryNoticeSeed {
+export function buildExecutionReviewParticipantUnavailableNoticeSeed(input?: {
+  deadlock?: UnreachableExecutionStage | null;
+}): StrandedRecoveryNoticeSeed {
+  if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
   return {
     body:
       "Paperclip cannot continue the pending execution-review participant because the participant is not " +

@@ -17,6 +17,8 @@ export function registerIssueRecoveryWork(
   owner: {
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
+    /** Owners of open issues whose blocker was cancelled (APP-1133). Omitted by older test owners. */
+    cancelledBlockers?(scope: { companyId: string }): Promise<{ failed: number; more: boolean }>;
     recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
@@ -60,7 +62,7 @@ export function registerIssueRecoveryWork(
       },
     }, canRun);
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions" | "cancelled", check: (scope: { companyId: string }) => Promise<number | null | void>) {
     const cursors = new Map<string, string>();
     let enabled = false;
     return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
@@ -73,7 +75,19 @@ export function registerIssueRecoveryWork(
         const key = scope?.companyId ?? "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
-        const rows = kind === "actions"
+        const rows = kind === "cancelled"
+          ? await db.selectDistinct({ id: issueRelations.companyId, companyId: issueRelations.companyId })
+            .from(issueRelations).where(and(
+              eq(issueRelations.type, "blocks"),
+              scope ? eq(issueRelations.companyId, scope.companyId) : undefined,
+              cursor ? gt(issueRelations.companyId, cursor) : undefined,
+              sql`exists (select 1 from ${issues} cancelled_blocker where cancelled_blocker.id = ${issueRelations.issueId}
+                and cancelled_blocker.company_id = ${issueRelations.companyId} and cancelled_blocker.status = 'cancelled')`,
+              sql`exists (select 1 from ${issues} dependent where dependent.id = ${issueRelations.relatedIssueId}
+                and dependent.company_id = ${issueRelations.companyId} and dependent.status not in ('done', 'cancelled')
+                and dependent.hidden_at is null)`,
+            )).orderBy(asc(issueRelations.companyId)).limit(PAGE_SIZE)
+          : kind === "actions"
           ? await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
             .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
               scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
@@ -112,6 +126,16 @@ export function registerIssueRecoveryWork(
     const retryAt = result && typeof result === "object" && "blockerStallRetryAt" in result ? result.blockerStallRetryAt : null;
     return typeof retryAt === "number" ? retryAt : null;
   });
+  const cancelledBlockerOwner = owner.cancelledBlockers;
+  const cancelledBlockers = cancelledBlockerOwner
+    ? registerCompany(DELIVERY_QUEUES.cancelledBlockers, "cancelled", async scope => {
+      const result = await cancelledBlockerOwner(scope);
+      // An undelivered notice or wake must be retried, not dropped with the entry.
+      if (result.failed > 0) throw new Error("Cancelled blocker notice remains undelivered");
+      // A capped pass leaves more dependents: come back at once.
+      return result.more ? Date.now() : null;
+    })
+    : null;
   const dependencies = register(DELIVERY_QUEUES.resolvedDependencies, ["blocked"], async scope => {
     const result = await owner.dependencies(scope);
     if (result.enqueueFailed > 0) throw new Error("Resolved dependency wake remains undelivered");
@@ -120,7 +144,8 @@ export function registerIssueRecoveryWork(
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs];
+  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+    ...(cancelledBlockers ? [cancelledBlockers] : [])];
   return { watchdogs, assignments, ready: Promise.all(workers.map(worker => worker.ready)),
     wake() { for (const worker of workers) worker.invalidate(); },
     async stop() { await Promise.all(workers.map(worker => worker.stop())); } };

@@ -32,20 +32,28 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   timeouts:
-    pipeline: 100m
+    # The lanes' 480m plus 10m for the pipeline's own start and finish.
+    pipeline: 490m
   taskRunSpecs:
     - pipelineTaskName: lanes
       podTemplate:
         hostUsers: false
       stepSpecs:
-        # Each lane's peak is its build (~6.8 GiB RSS in test-full-wjtgv);
-        # the serial run's tests held 2.6-4.5 GiB with one file at a time, and
-        # a server shard runs three. Five lanes at 6 GiB fit the ~36 GiB the
-        # two workers have beside their services at night. Measure and
-        # resize from the lanes' own peaks.
+        # Sized from the lanes' own peaks. In test-full-2d5zs (1 Dec 2026)
+        # the step-run working set peaked at 10.3, 11.0, 7.6, 11.2 and
+        # 8.0 GiB for lanes 1-5 against a 6Gi request, so the scheduler
+        # packed lanes onto nodes that then ran at 35 of 39 GiB (rigel) and
+        # 42 of 47 GiB (sirius). A 12Gi request covers the 11.2 GiB peak;
+        # the 16Gi limit stays above it. With the other steps' requests a
+        # lane pod asks for 12.5 GiB. Beside the 22-38 GiB that other pods
+        # request on each worker at night, that is about one lane per node
+        # at a time, so the five lanes run in about three waves.
+        # test-full-nhfbp (1 Dec 2026) peaked at 7.9 and 7.3 GiB for lanes
+        # 3 and 4, but lane 4 reached 11.2 GiB the night before: the peak
+        # varies by night, so the request stays at the highest one seen.
         - name: run
           computeResources:
-            requests: { cpu: "3", memory: 6Gi }
+            requests: { cpu: "3", memory: 12Gi }
             limits: { memory: 16Gi }
   pipelineSpec:
     params:
@@ -55,9 +63,23 @@ spec:
       - name: git-auth
     tasks:
       - name: lanes
-        # About 40 minutes by upstream's file durations; the slack covers a
-        # lane that waits for room.
-        timeout: 90m
+        # A TaskRun's clock starts when it is created, not when its pod is
+        # scheduled, so a lane's timeout must cover its wait for room and the
+        # waves before it as well as its own run. Lanes run 44-85 minutes
+        # (test-full-2d5zs, test-full-mpg79). In test-full-nhfbp (1 Dec 2026,
+        # started 15:00Z) other pods left at most 12.4 GiB unrequested on
+        # each worker until about 17:00Z. Only one lane at a time got room,
+        # on rigel: lane 3 at 15:10Z and lane 4 at 16:30Z. Sirius had no room
+        # for a lane until about 18:00Z. Lanes 1 and 5 started at about
+        # 17:55Z, lane 2 never started, and all three hit the 210m timeout.
+        # From about 17:00Z, and all night on 30 Nov, each worker had 13-20
+        # GiB unrequested. A wait of up to 3 hours plus three waves of up to
+        # 85 minutes is about 435 minutes; 480m adds slack. The wait uses no
+        # node room: a Pending pod holds nothing on a node. A raised scheduling
+        # priority is not used: without preemption it does not hold freed
+        # room for a 12.5 GiB pod, and with it a lane would evict Paperclip,
+        # agent and PR check pods, which all run at priority 0.
+        timeout: 480m
         taskRef:
           resolver: cluster
           params:

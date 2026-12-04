@@ -88,6 +88,13 @@ function registerModuleMocks() {
     RunnerGoalActionError: class RunnerGoalActionError extends Error {},
     RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
   }));
+  // APP-783: transitions on multi-participant stages query participant loads
+  // (select ... groupBy), which the hand-rolled db mock above cannot answer.
+  // No loads means first-eligible-participant selection; these route tests
+  // pick participants explicitly. stage-participant-loads.test.ts covers loads.
+  vi.doMock("../services/stage-participant-loads.js", () => ({
+    loadStageParticipantLoads: vi.fn(async () => ({})),
+  }));
 
   vi.doMock("../services/index.js", () => ({
     companyService: () => ({
