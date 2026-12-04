@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   activityLog,
   closeRegisteredClients,
@@ -15,6 +15,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { environmentService } from "../services/environments.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { bootstrapExecutionPolicyFromEnv } from "../services/execution-policy-bootstrap.js";
 import { createReloadableEnv } from "../services/reloadable-env.js";
 import {
@@ -74,12 +75,12 @@ describeEmbeddedPostgres("PAPERCLIP_RELOADABLE_ENV_DIR execution policy", () => 
    * shared delivery-work coordinator. `database` is what the reload writes
    * through, so a test can make it fail.
    */
-  async function startServer(database: typeof db) {
+  async function startServer(database: typeof db, files: Record<string, string> = { PAPERCLIP_K8S_DEFAULT_RESOURCES: ONE_CPU }) {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Acme", status: "active" });
     const dir = mkdtempSync(path.join(os.tmpdir(), "reloadable-env-policy-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), ONE_CPU);
+    for (const [key, value] of Object.entries(files)) writeFileSync(path.join(dir, key), value);
     const env: NodeJS.ProcessEnv = { PAPERCLIP_EXECUTION_MODE: "kubernetes", PAPERCLIP_K8S_BACKEND: "job" };
     const reloadableEnv = createReloadableEnv({ dir, env, allowedKeys: RELOADABLE_ENV_KEYS, logger: silent, debounceMs: 10 });
     reloadableEnv.loadAtStartup();
@@ -95,6 +96,32 @@ describeEmbeddedPostgres("PAPERCLIP_RELOADABLE_ENV_DIR execution policy", () => 
   async function defaultResources(companyId: string) {
     const environment = await environmentService(db).findKubernetesEnvironment(companyId);
     return (environment?.config as { defaultResources?: unknown } | undefined)?.defaultResources;
+  }
+
+  async function allowedSandboxProviders() {
+    return (await instanceSettingsService(db).getGeneral()).allowedSandboxProviders ?? [];
+  }
+
+  /** Makes every write to the environments table fail until the returned function is called. */
+  async function failEnvironmentWrites() {
+    await db.execute(sql.raw(`
+      CREATE OR REPLACE FUNCTION reloadable_env_test_fail_write() RETURNS trigger AS $$
+      BEGIN RAISE EXCEPTION 'environment write failed'; END
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER reloadable_env_test_fail_write BEFORE INSERT OR UPDATE ON environments
+        FOR EACH ROW EXECUTE FUNCTION reloadable_env_test_fail_write();
+    `));
+    let restored = false;
+    const restore = async () => {
+      if (restored) return;
+      restored = true;
+      await db.execute(sql.raw(`
+        DROP TRIGGER IF EXISTS reloadable_env_test_fail_write ON environments;
+        DROP FUNCTION IF EXISTS reloadable_env_test_fail_write();
+      `));
+    };
+    cleanups.push(restore);
+    return restore;
   }
 
   async function recordedChanges() {
@@ -152,5 +179,45 @@ describeEmbeddedPostgres("PAPERCLIP_RELOADABLE_ENV_DIR execution policy", () => 
     }, { timeout: 10_000, interval: 50 });
     expect(server.env.PAPERCLIP_K8S_DEFAULT_RESOURCES).toBe(TWO_CPUS);
     expect(server.reloadableEnv.hasPendingWork()).toBe(false);
+  }, 60_000);
+
+  it("puts a partly applied change back when the directory reverts before the retry", async () => {
+    // The bootstrap writes instance settings first and the environment row
+    // after it, so a failed environment write leaves the new providers live.
+    const server = await startServer(db, {
+      PAPERCLIP_K8S_DEFAULT_RESOURCES: ONE_CPU,
+      PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS: "alpha",
+    });
+    expect(await allowedSandboxProviders()).toEqual(["alpha"]);
+    const restoreEnvironmentWrites = await failEnvironmentWrites();
+
+    writeFileSync(path.join(server.dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), TWO_CPUS);
+    writeFileSync(path.join(server.dir, "PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS"), "alpha,beta");
+    server.worker.wake();
+    await vi.waitFor(async () => {
+      expect(await allowedSandboxProviders()).toEqual(["alpha", "beta"]);
+    }, { timeout: 10_000, interval: 50 });
+    expect(await defaultResources(server.companyId)).toEqual({ requests: { cpu: "1" } });
+    expect(server.reloadableEnv.hasPendingWork()).toBe(true);
+
+    // The operator reverts to what was last applied in full, while the
+    // environment write still fails; then the database recovers.
+    writeFileSync(path.join(server.dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), ONE_CPU);
+    writeFileSync(path.join(server.dir, "PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS"), "alpha");
+    server.worker.wake();
+    await vi.waitFor(() => {
+      expect(server.env.PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS).toBe("alpha");
+      expect(server.env.PAPERCLIP_K8S_DEFAULT_RESOURCES).toBe(ONE_CPU);
+    }, { timeout: 10_000, interval: 10 });
+    await restoreEnvironmentWrites();
+
+    // Both writes converge on the reverted values with no further ConfigMap edit.
+    await vi.waitFor(async () => {
+      expect(await allowedSandboxProviders()).toEqual(["alpha"]);
+      expect(server.reloadableEnv.hasPendingWork()).toBe(false);
+    }, { timeout: 10_000, interval: 50 });
+    expect(await defaultResources(server.companyId)).toEqual({ requests: { cpu: "1" } });
+    // Nothing but the startup values was ever in effect everywhere, so nothing is recorded.
+    expect(await recordedChanges()).toEqual([]);
   }, 60_000);
 });

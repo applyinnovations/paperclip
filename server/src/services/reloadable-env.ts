@@ -21,8 +21,10 @@
  * A consumer that fails to apply an accepted change keeps it pending: the
  * values stay in the environment (the desired state), the consumer is called
  * again on the next reload until it succeeds, and the change is recorded as
- * applied only then. The server schedules those retries (see
- * `startReloadableEnv`).
+ * applied only then. A failed apply may have written part of what it was
+ * given, so the consumer stays dirty until it applies the desired values once
+ * more, even when the directory goes back to what it last applied in full.
+ * The server schedules those retries (see `startReloadableEnv`).
  *
  * Changes are picked up by watching the directory (a ConfigMap update swaps
  * its `..data` symlink), debounced, and read through `..data` so one reload
@@ -192,9 +194,12 @@ export function createReloadableEnv(opts: {
   // Captured before the directory is written into `env`: an allowlisted key
   // the process already has stays owned by the process environment.
   const processKeys = new Set([...allowedKeys].filter((key) => env[key] !== undefined));
-  // Each consumer's keys as it last applied them successfully. A consumer
-  // whose entry differs from the desired values has work pending.
-  const consumers: Array<{ consumer: ReloadableEnvConsumer; applied: KeyValues }> = [];
+  // Each consumer's keys as it last applied them successfully, and what it
+  // was last given when it failed (`attempted`, null when it is clean). A
+  // failed apply may have written part of `attempted`, so a dirty consumer
+  // has work pending even when `applied` equals the desired values.
+  type ConsumerEntry = { consumer: ReloadableEnvConsumer; applied: KeyValues; attempted: KeyValues | null };
+  const consumers: ConsumerEntry[] = [];
   const listeners: ReloadableEnvAppliedListener[] = [];
 
   /** The desired values: the last good directory read, as written into `env`. */
@@ -213,12 +218,28 @@ export function createReloadableEnv(opts: {
     Object.assign(target, next);
   }
 
-  function consumerChanges(entry: { consumer: ReloadableEnvConsumer; applied: KeyValues }): ReloadableEnvChange[] {
-    return diffReloadableEnv(definedOnly(entry.applied), definedOnly(pick(values, entry.consumer.keys)));
+  /**
+   * What the consumer must apply to reach the desired values. For a dirty
+   * consumer that includes every key its failed attempt touched, from the
+   * attempted value (which may be partly in effect) back to the desired one.
+   */
+  function consumerChanges(entry: ConsumerEntry): ReloadableEnvChange[] {
+    const desired = definedOnly(pick(values, entry.consumer.keys));
+    const changes = diffReloadableEnv(definedOnly(entry.applied), desired);
+    if (!entry.attempted) return changes;
+    const keys = new Set(changes.map((change) => change.key));
+    for (const change of diffReloadableEnv(definedOnly(entry.attempted), desired)) {
+      if (!keys.has(change.key)) changes.push(change);
+    }
+    return changes.sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  function isPending(entry: ConsumerEntry): boolean {
+    return entry.attempted !== null || consumerChanges(entry).length > 0;
   }
 
   function pendingConsumers() {
-    return consumers.filter((entry) => consumerChanges(entry).length > 0);
+    return consumers.filter(isPending);
   }
 
   /** Changes applied by every consumer that reads them, and not yet recorded. */
@@ -230,13 +251,22 @@ export function createReloadableEnv(opts: {
   async function settle(): Promise<{ changes: ReloadableEnvChange[]; failed: string[] }> {
     const failed: string[] = [];
     for (const entry of consumers) {
+      if (!isPending(entry)) continue;
+      // A dirty consumer is called even when it has no diff left: the
+      // directory went back to what it applied, but its failed attempt may
+      // have written part of the newer values.
       const changes = consumerChanges(entry);
-      if (changes.length === 0) continue;
       const target = pick(values, entry.consumer.keys);
       try {
         await entry.consumer.apply?.(changes);
         entry.applied = target;
+        entry.attempted = null;
       } catch (err) {
+        // Dirty until an apply of the desired values succeeds. Every apply
+        // is given the whole desired state of its keys (consumers re-read
+        // the environment), so reconciling the latest attempt also
+        // reconciles any earlier one.
+        entry.attempted = target;
         failed.push(entry.consumer.name);
         log.error(
           { err, consumer: entry.consumer.name, keys: changes.map((change) => change.key) },
@@ -332,7 +362,7 @@ export function createReloadableEnv(opts: {
       const outside = consumer.keys.filter((key) => !allowedKeys.has(key));
       if (outside.length > 0) throw new Error(`${consumer.name} reads keys that are not reloadable: ${outside.join(", ")}`);
       // Registered while it starts, the consumer took the startup values.
-      consumers.push({ consumer, applied: pick(recorded, consumer.keys) });
+      consumers.push({ consumer, applied: pick(recorded, consumer.keys), attempted: null });
     },
     onApplied(listener) {
       listeners.push(listener);

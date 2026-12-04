@@ -261,6 +261,60 @@ describe("createReloadableEnv", () => {
     expect(reloadable.hasPendingWork()).toBe(false);
   });
 
+  it("reconciles a partly applied change when the directory reverts to the last applied value", async () => {
+    const dir = tempDir();
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "A");
+    const env: NodeJS.ProcessEnv = {};
+    const reloadable = createReloadableEnv({ dir, env, allowedKeys: ALLOWED, logger: silent });
+    reloadable.loadAtStartup();
+    // What the consumer has written outside the process, as the execution
+    // policy writes instance settings before it fails on an environment row.
+    let external = env.PAPERCLIP_K8S_DEFAULT_RESOURCES;
+    let failures = 1;
+    const apply = vi.fn(() => {
+      external = env.PAPERCLIP_K8S_DEFAULT_RESOURCES;
+      if (failures-- > 0) throw new Error("one company failed");
+    });
+    const recorded = vi.fn();
+    reloadable.register({ name: "k8s", keys: ["PAPERCLIP_K8S_DEFAULT_RESOURCES"], apply });
+    reloadable.onApplied(recorded);
+
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "B");
+    expect(await reloadable.reload()).toMatchObject({ status: "pending", failed: ["k8s"] });
+    expect(external).toBe("B");
+
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "A");
+    expect(await reloadable.reload()).toEqual({ status: "applied", changes: [] });
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith([{ key: "PAPERCLIP_K8S_DEFAULT_RESOURCES", previous: "B", value: "A" }]);
+    expect(external).toBe("A");
+    expect(env.PAPERCLIP_K8S_DEFAULT_RESOURCES).toBe("A");
+    expect(reloadable.hasPendingWork()).toBe(false);
+    expect(recorded).not.toHaveBeenCalled();
+    expect(await reloadable.reload()).toEqual({ status: "unchanged" });
+    expect(apply).toHaveBeenCalledTimes(2);
+  });
+
+  it("stays dirty while a reverted change keeps failing", async () => {
+    const dir = tempDir();
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "A");
+    const reloadable = createReloadableEnv({ dir, env: {}, allowedKeys: ALLOWED, logger: silent });
+    reloadable.loadAtStartup();
+    let failures = 2;
+    const apply = vi.fn(() => {
+      if (failures-- > 0) throw new Error("database unavailable");
+    });
+    reloadable.register({ name: "k8s", keys: ["PAPERCLIP_K8S_DEFAULT_RESOURCES"], apply });
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "B");
+    expect(await reloadable.reload()).toMatchObject({ status: "pending" });
+    writeFileSync(path.join(dir, "PAPERCLIP_K8S_DEFAULT_RESOURCES"), "A");
+    expect(await reloadable.reload()).toMatchObject({ status: "pending", failed: ["k8s"] });
+    expect(reloadable.hasPendingWork()).toBe(true);
+    expect(await reloadable.reload()).toEqual({ status: "applied", changes: [] });
+    expect(apply).toHaveBeenCalledTimes(3);
+    expect(reloadable.hasPendingWork()).toBe(false);
+  });
+
   it("refuses a consumer that reads a key that is not reloadable", () => {
     const reloadable = createReloadableEnv({ dir: tempDir(), env: {}, allowedKeys: ALLOWED, logger: silent });
     expect(() => reloadable.register({ name: "db", keys: ["DATABASE_URL"] })).toThrow(/not reloadable/);
