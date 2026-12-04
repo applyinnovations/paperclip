@@ -9,6 +9,7 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { classifyRoutineDispatchRefusal, heldRunPatch, nextHeldRoutineRunRetryAt, recordUndispatchableScheduledRun, reportRoutineDispatchOutcome, retryHeldRoutineRuns, type RoutineDispatchRefusal } from "./routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1808,7 +1809,13 @@ export function routineService(
     if (!assigneeAgentId) {
       throw unprocessable("Default agent required");
     }
-    await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
+    try {
+      await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
+    } catch (error) {
+      if (input.source !== "schedule" || !input.trigger || !(error instanceof HttpError)) throw error;
+      return recordUndispatchableScheduledRun(db, { routine: input.routine, trigger: input.trigger, error,
+        nextRunAt: input.nextRunAtOverride, touch: updateRoutineTouchedState });
+    }
     const automaticVariables: Record<string, string | number | boolean> = {};
     if (input.executionWorkspaceId && routineUsesWorkspaceBranch(input.routine)) {
       const workspace = await db
@@ -1866,6 +1873,8 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
+    let keptRefusal: RoutineDispatchRefusal | null = null;
+    let dispatchFailureDetails: unknown = null;
     const run = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
@@ -2100,6 +2109,15 @@ export function routineService(
         }, txDb);
         return updated ?? createdRun;
       } catch (error) {
+        // APP-2772: a paused or temporarily held assignee keeps the run's issue (routine-dispatch-hold.ts).
+        keptRefusal = createdIssue ? classifyRoutineDispatchRefusal(error, { source: input.source, triggeredAt, nextRunAt }) : null;
+        if (createdIssue && keptRefusal) {
+          const updated = await finalizeRun(createdRun.id, heldRunPatch(keptRefusal, createdRun, createdIssue.id), txDb);
+          await updateRoutineTouchedState({ routineId: input.routine.id, triggerId: input.trigger?.id ?? null, triggeredAt,
+            status: "issue_created", issueId: createdIssue.id, nextRunAt }, txDb);
+          return updated ?? createdRun;
+        }
+        dispatchFailureDetails = error instanceof HttpError ? error.details ?? null : null;
         if (createdIssue) {
           await notifyApprovalWork(txDb, createdIssue.companyId);
           await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
@@ -2122,6 +2140,11 @@ export function routineService(
         return failed ?? createdRun;
       }
     });
+
+    if (!reusedExistingRun) {
+      await reportRoutineDispatchOutcome(db, { routine: input.routine, run, assigneeAgentId, refusal: keptRefusal,
+        failureDetails: dispatchFailureDetails });
+    }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
@@ -3561,11 +3584,13 @@ export function routineService(
         .innerJoin(companies, eq(routines.companyId, companies.id))
         .where(scheduledTriggerEligibility())
         .orderBy(asc(routineTriggers.nextRunAt)).limit(1);
-
-      return row?.at?.getTime() ?? null;
+      const heldRetryAt = await nextHeldRoutineRunRetryAt(db); // APP-2772
+      const triggerAt = row?.at?.getTime() ?? null;
+      return heldRetryAt === null || (triggerAt !== null && triggerAt < heldRetryAt) ? triggerAt : heldRetryAt;
     },
 
     tickScheduledTriggers: async (now: Date = new Date(), canContinue: () => boolean = () => true) => {
+      await retryHeldRoutineRuns(db, { heartbeat, now, canContinue }); // APP-2772, before due triggers fire
       const worktreeActivation = isTruthyRuntimeEnvValue(runtimeEnv.PAPERCLIP_IN_WORKTREE)
         ? await resolveWorktreeRunExecutionActivationState({
           getExperimental: instanceSettings.getExperimental,

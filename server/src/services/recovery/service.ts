@@ -68,6 +68,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { assigneeHoldOwnsIssue } from "../routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   hasCommittedNativeBoardResponseWait,
@@ -5141,6 +5142,12 @@ export function recoveryService(
         (issue.status === "todo" || issue.status === "in_progress") &&
         !latestRun
       ) {
+        result.skipped += 1;
+        continue;
+      }
+      // A pause wake intent or a held routine run owns this task's next run (APP-2772).
+      if (await assigneeHoldOwnsIssue(db, { companyId: issue.companyId, issueId: issue.id, agentId,
+        agentPaused: agent?.status === "paused" && agent.companyId === issue.companyId })) {
         result.skipped += 1;
         continue;
       }
