@@ -1,5 +1,4 @@
 import type { Config } from "./config.js";
-import type { ExecutionWorkspaceServiceOptions } from "./services/execution-workspaces.js";
 import type { StorageService } from "./storage/types.js";
 
 function nonNegativeIntegerEnvFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -120,11 +119,22 @@ export function currentWatermarkRestorePoints(
     : undefined;
 }
 
-/** The reaper options a live retention change replaces (`currentRetentionSettings`). */
-export type ExecutionWorkspaceRetentionSettings = Pick<ExecutionWorkspaceServiceOptions,
-  "gitCacheExpirationEnabled" | "gitBaseExpirationEnabled" | "gitCacheExpirationDryRun"
-  | "isolatedSourceRehomeEnabled" | "isolatedSourceRehomeDryRun" | "gitRestorePoints" | "taskDirectoryRetention"
-  | "workspaceReaperCooldownDays">;
+/**
+ * The reaper options a live retention change replaces (`currentRetentionSettings`),
+ * with the same shapes as the matching `ExecutionWorkspaceServiceOptions` fields.
+ * Declared here rather than picked from them so this module does not import
+ * the reaper service, which imports it.
+ */
+export type ExecutionWorkspaceRetentionSettings = {
+  gitCacheExpirationEnabled?: boolean;
+  gitBaseExpirationEnabled?: boolean;
+  gitCacheExpirationDryRun?: boolean;
+  isolatedSourceRehomeEnabled?: boolean;
+  isolatedSourceRehomeDryRun?: boolean;
+  gitRestorePoints?: { storage: StorageService; terminalDelayMs: number; keyDurable: boolean; idleMs?: number | null };
+  taskDirectoryRetention?: { dryRun: boolean; terminalDelayMs: number; orphanGraceMs: number; perSweep?: number; trackedLimit?: number };
+  workspaceReaperCooldownDays?: number;
+};
 
 /** Compares retention settings by value; the storage service is the same object for the process's life. */
 export function retentionSettingsKey(settings: ExecutionWorkspaceRetentionSettings): string {
