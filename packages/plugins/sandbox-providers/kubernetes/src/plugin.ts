@@ -39,7 +39,15 @@ import {
   sandboxCrOrchestrator,
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
-import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
+import {
+  describeExecError,
+  execInPod,
+  execInPodStreaming,
+  KUBERNETES_API_UNAVAILABLE_ERROR_CODE,
+  kubernetesApiConnectionErrno,
+  openPodPty,
+  wrapCommandWithEnv,
+} from "./pod-exec.js";
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
@@ -282,6 +290,30 @@ async function createAgentWorkspaceDir(
   if (result.exitCode !== 0) {
     throw new Error(`Kubernetes workspace setup could not create ${dir}: ${result.stderr.trim().slice(0, 500)}`);
   }
+}
+
+/**
+ * The execute result for a Kubernetes client call that could not reach the API
+ * server (see `kubernetesApiConnectionErrno`). It is a timed-out, exit-less
+ * result like any other exec transport failure, plus a typed `errorCode` so the
+ * host records the cause and retries the run instead of failing it as an
+ * adapter error. Returns null for any other failure.
+ */
+function kubernetesApiUnavailableResult(
+  err: unknown,
+  stderr: string,
+  metadata: Record<string, unknown>,
+): PluginEnvironmentExecuteResult | null {
+  const errno = kubernetesApiConnectionErrno(err);
+  if (!errno) return null;
+  return {
+    exitCode: null,
+    timedOut: true,
+    stdout: "",
+    stderr,
+    errorCode: KUBERNETES_API_UNAVAILABLE_ERROR_CODE,
+    metadata: { ...metadata, kubernetesApiUnavailable: { errno } },
+  };
 }
 
 // How long a release or destroy waits to confirm the lease's workload and pod
@@ -1087,17 +1119,33 @@ const plugin = definePlugin({
               },
             };
           }
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox readiness check could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
           throw err;
         }
       }
 
       // Resolve pod name (may now be populated in Sandbox status).
       if (!podName) {
-        podName = await sandboxCrOrchestrator.findPod(
-          clients,
-          namespace,
-          lease.providerLeaseId,
-        );
+        try {
+          podName = await sandboxCrOrchestrator.findPod(
+            clients,
+            namespace,
+            lease.providerLeaseId,
+          );
+        } catch (err) {
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox pod lookup could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
+          throw err;
+        }
       }
 
       if (!podName) {
@@ -1194,21 +1242,24 @@ const plugin = definePlugin({
               flushTimeoutMs,
             );
           } catch (err) {
+            // The flush may have failed because the pod went away.
             const loss = await confirmSandboxLost(podName);
             if (loss) return sandboxLostResult(loss, podName);
-            return {
+            const flushMetadata = {
+              provider: "kubernetes",
+              backend: "sandbox-cr",
+              namespace,
+              sandboxName: lease.providerLeaseId,
+              podName,
+              fastUpload: "flush",
+            };
+            const flushStderr = `fast-upload flush failed: ${describeExecError(err)}`;
+            return kubernetesApiUnavailableResult(err, flushStderr, flushMetadata) ?? {
               exitCode: null,
               timedOut: true,
               stdout: "",
-              stderr: `fast-upload flush failed: ${describeExecError(err)}`,
-              metadata: {
-                provider: "kubernetes",
-                backend: "sandbox-cr",
-                namespace,
-                sandboxName: lease.providerLeaseId,
-                podName,
-                fastUpload: "flush",
-              },
+              stderr: flushStderr,
+              metadata: flushMetadata,
             };
           }
           return {
@@ -1273,19 +1324,23 @@ const plugin = definePlugin({
         const loss = await confirmSandboxLost(podName);
         if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
-        // the caller can retry instead of hanging forever.
-        return {
+        // the caller can retry instead of hanging forever. A connection-level
+        // failure to reach the API server (for example during a control-plane
+        // upgrade) also carries the typed `kubernetes_api_unavailable` code.
+        const execMetadata = {
+          provider: "kubernetes",
+          backend: "sandbox-cr",
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          podName,
+        };
+        const execStderr = appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress);
+        return kubernetesApiUnavailableResult(err, execStderr, execMetadata) ?? {
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress),
-          metadata: {
-            provider: "kubernetes",
-            backend: "sandbox-cr",
-            namespace,
-            sandboxName: lease.providerLeaseId,
-            podName,
-          },
+          stderr: execStderr,
+          metadata: execMetadata,
         };
       }
 
