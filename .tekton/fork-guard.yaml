@@ -42,8 +42,14 @@ spec:
           computeResources:
             requests: { cpu: 500m, memory: 1Gi }
             limits: { memory: 4Gi }
+  # The guard has no task timeout: a TaskRun's clock starts when it is
+  # created, so it would also count the time its pod waits Pending for room
+  # (APP-2221, as test-affected in pull-request.yaml). nix-v1's clone step
+  # stops itself after 5m, and SCRIPT limits the guard to 8m, so a hung run
+  # still ends about when the old 15m task timeout ended it. This covers the
+  # wait, as test-affected's does (270m).
   timeouts:
-    pipeline: 20m
+    pipeline: 270m
   pipelineSpec:
     params:
       - name: revision
@@ -54,8 +60,6 @@ spec:
       - name: git-auth
     tasks:
       - name: guard
-        # Includes the clone step (5m) and any wait for a worker with room.
-        timeout: 15m
         taskRef:
           resolver: cluster
           params:
@@ -70,13 +74,19 @@ spec:
           - { name: DEPTH, value: "0" }
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+          # timeout(1) bounds the guard itself (124 when it stops it).
           - name: SCRIPT
             value: |
               base="$(mktemp -d)"
               trap 'rm -rf "$base"' EXIT
               git archive origin/ci-base .xlab | tar -x -C "$base"
-              nix shell --inputs-from "path:$base/.xlab" nixpkgs#python3 --command \
-                python3 -I "$base/.xlab/fork_guard.py" check origin/ci-base HEAD
+              timeout --kill-after=1m 8m \
+                nix shell --inputs-from "path:$base/.xlab" nixpkgs#python3 --command \
+                python3 -I "$base/.xlab/fork_guard.py" check origin/ci-base HEAD || {
+                status=$?
+                [ "${status}" != 124 ] || echo "error: fork-guard ran longer than its 8m limit" >&2
+                exit "${status}"
+              }
         workspaces:
           - { name: basic-auth, workspace: git-auth }
   workspaces:

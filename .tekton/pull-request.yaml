@@ -44,8 +44,19 @@ spec:
           computeResources:
             requests: { cpu: "1", memory: 10Gi }
             limits: { memory: 24Gi }
+  # The checks TaskRun has no timeout of its own: a TaskRun's clock starts
+  # when it is created, so it would also count the time its pod waits Pending
+  # for a worker with 10 GiB free, and runs that never failed ended in
+  # TaskRunTimeout (APP-2221; deployments APP-1609 does the same for its
+  # integration tests). The SCRIPT below limits the checks' own run time to
+  # 75m, so a hung run still ends about when the old 85m task timeout ended
+  # it. This covers the wait: up to 3 hours with no worker room, as seen on
+  # 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the 75m run and slack.
+  # Four runs on 2 Dec 2026 took 13-20 minutes once scheduled.
+  # The clone needs no live token: the repository is public, so a long wait
+  # does not outlast PaC's one-hour clone token.
   timeouts:
-    pipeline: 90m
+    pipeline: 270m
   pipelineSpec:
     params:
       - name: revision
@@ -56,8 +67,6 @@ spec:
       - name: git-auth
     tasks:
       - name: checks
-        # Includes the clone step (5m) and any wait for a worker with room.
-        timeout: 85m
         taskRef:
           resolver: cluster
           params:
@@ -72,8 +81,16 @@ spec:
           - { name: DEPTH, value: "0" }
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+          # timeout(1) bounds the run itself (124 when it stops it); the pod's
+          # wait for room does not count against it.
           - name: SCRIPT
-            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop ./.xlab --command .xlab/ci.sh
+            value: |-
+              CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 75m \
+                nix develop ./.xlab --command .xlab/ci.sh || {
+                status=$?
+                [ "${status}" != 124 ] || echo "error: the checks ran longer than their 75m limit" >&2
+                exit "${status}"
+              }
         workspaces:
           - { name: basic-auth, workspace: git-auth }
   workspaces:
