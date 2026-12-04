@@ -335,6 +335,69 @@ public and takes in upstream, so an upstream change to those paths could
 otherwise give upstream our CI credentials; `needs-review: ci-config` flags
 it. Upstream has neither directory today.
 
+## Running tests locally
+
+Agents and humans run checks with one command, from any directory in the
+checkout:
+
+```sh
+.xlab/dev.sh test server/src/__tests__/activity-service.test.ts   # files or dirs
+.xlab/dev.sh test packages/adapter-utils -- -t "billing"          # vitest args after --
+.xlab/dev.sh test                                                 # test files changed on this branch
+.xlab/dev.sh typecheck                                            # packages changed on this branch
+.xlab/dev.sh typecheck @paperclipai/server packages/db            # named packages
+.xlab/dev.sh runnerd                                              # build paperclip-runnerd when a suite needs the real binary
+.xlab/dev.sh run pnpm exec vitest run --project @paperclipai/ui   # anything else, same environment
+```
+
+What it does, so nobody has to:
+
+- Enters this directory's toolchain shell as `nix develop path:.xlab`. The
+  `path:` matters: a plain `./.xlab` makes Nix copy the whole repository into
+  the store first, and again after every edit (14 s cold and 5 s per edit,
+  against 1.5 s and 1.2 s). On every push to `xlab`, `.tekton/devshell-cache.yaml`
+  publishes the shell's closure to niks3, so a new sandbox substitutes it over
+  the LAN and compiles nothing.
+- Drops the sandbox's `BASH_ENV`, which resets `PATH` in every
+  non-interactive bash and would hide the toolchain from the script and from
+  the shells tests start.
+- Runs `pnpm install --frozen-lockfile` only when `pnpm-lock.yaml`, a
+  `package.json` or `patches/` changed since the last install in this
+  checkout (stamp in `node_modules/.xlab-dev-install`), and builds
+  `@paperclipai/shared` and `@paperclipai/plugin-sdk` only when their sources
+  changed (`scripts/ensure-plugin-build-deps.mjs`; the server imports the
+  SDK's `dist/`). Everything else exports its TypeScript sources, so tests
+  need no `pnpm build`.
+- Links the toolchain's `libstdc++` beside embedded Postgres' bundled ICU, as
+  `ci.sh` does. Agent images ship nix-ld at the FHS loader path, so the
+  Postgres binaries start as an ordinary user.
+- Runs tests and typechecks with a clean environment (toolchain, cache and
+  locale variables only), as on upstream's runners. Agent sandboxes export
+  provider variables set to empty strings (`OPENAI_BASE_URL=` makes
+  `@ai-sdk/openai` throw at import, so whole server suites fail before a
+  test runs), `PAPERCLIP_*` run context and credentials.
+- Never builds Rust unless asked: `typecheck` runs `paperclip-runner`'s
+  TypeScript half unless something under `packages/paperclip-runner/runner/`
+  changed, and `runnerd` (or `XLAB_DEV_RUNNERD=1`) rebuilds the binary only
+  when a Rust source, manifest or `Cargo.lock` is newer than it.
+
+Measured on 2026-12-04 in an agent sandbox (4 CPUs on a node at load ~50):
+
+| Step | Time |
+| --- | --- |
+| Enter the shell, cold sandbox / warm | 1.5 s / 1.2 s |
+| First `pnpm install`, empty pnpm store (3.0 GB store, 3.4 GB `node_modules`) | 355 s |
+| Re-install with the store warm / nothing changed | 27 s / skipped |
+| `test packages/adapter-utils/src/billing.test.ts` (13 tests) | 2.5 s |
+| `test server/src/__tests__/activity-service.test.ts` (20 tests, embedded Postgres) | 58–75 s |
+| `typecheck packages/adapter-utils` | 3.8 s |
+
+A server suite's time is almost all Vite transforming and importing the
+server's module graph (85–95 % of the run); starting Postgres and the tests
+themselves take seconds. The pnpm store lives under the sandbox's `/tmp`
+(the 1 GiB `.cache` volume cannot hold it), so each new sandbox pays the first
+install once.
+
 ## Shipping
 
 A push to `xlab` (`.tekton/push.yaml`) asks `applyinnovations/xlab-containers`
