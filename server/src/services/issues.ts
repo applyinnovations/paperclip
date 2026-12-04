@@ -47,7 +47,7 @@ import { readNativeMonitorSource } from "./native-runtime/native-monitor-deliver
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { agentOwnedIssueForUserCondition, automaticReadRecoveryCleanupCondition, commentMentionsUserCondition, directHumanCommentCondition, humanAuthoredCommentCondition, humanCreatedIssueCondition, inboxActiveForUserCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { deriveProjectDefaultWorkspaceBinding } from "./project-move-workspace-reconciliation.js";
 import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
@@ -3126,10 +3126,7 @@ export function unreadForUserCondition(companyId: string, userId: string, facts?
     COALESCE(${facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId)}, to_timestamp(0)),
     COALESCE(${facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId)}, to_timestamp(0))
   )`;
-  return sql<boolean>`
-    (
-      ${touchedCondition}
-      AND (${facts ? sql`${facts.lastExternalCommentAt} > ${myLastTouchAt}` : sql`EXISTS (
+  const unreadCommentExists = sql<boolean>`EXISTS (
         SELECT 1
         FROM ${issueComments}
         WHERE ${issueComments.issueId} = ${issues.id}
@@ -3140,7 +3137,24 @@ export function unreadForUserCondition(companyId: string, userId: string, facts?
             OR ${issueComments.authorUserId} <> ${userId}
           )
           AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
+          AND (
+            NOT ${agentOwnedIssueForUserCondition(userId)}
+            OR ${humanAuthoredCommentCondition()}
+            OR ${commentMentionsUserCondition(userId)}
+          )
+      )`;
+  // This one condition drives isUnreadForMe, unreadForUserId, the unread
+  // count and the sidebar's unreadIssueIds, so the badge and lists agree.
+  return sql<boolean>`
+    (
+      ${touchedCondition}
+      AND ${inboxActiveForUserCondition(companyId, userId)}
+      AND (${facts
+        // Facts give the newest external comment; on agent-owned issues the
+        // routine-agent-comment filter still needs the comment rows.
+        ? sql`(${facts.lastExternalCommentAt} > ${myLastTouchAt}
+          AND (NOT ${agentOwnedIssueForUserCondition(userId)} OR ${unreadCommentExists}))`
+        : unreadCommentExists} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
       OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})
     )
   `;
@@ -3194,8 +3208,9 @@ function withdrawnForUserCondition(companyId: string, userId: string, readAt: SQ
 }
 
 export function inboxVisibleForUserCondition(companyId: string, userId: string) {
-  return sql<boolean>`
-    NOT EXISTS (
+  return sql<boolean>`(
+    ${inboxActiveForUserCondition(companyId, userId)}
+    AND NOT EXISTS (
       SELECT 1
       FROM ${issueInboxArchives}
       WHERE ${issueInboxArchives.issueId} = ${issues.id}
@@ -3251,7 +3266,7 @@ export function inboxVisibleForUserCondition(companyId: string, userId: string) 
           )
         )
     )
-  `;
+  )`;
 }
 
 const LEGACY_PLUGIN_OPERATION_ORIGIN_KINDS = [

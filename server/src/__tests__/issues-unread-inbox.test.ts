@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { eq, inArray, sql, type SQL } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { activityLog, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, issueAccessGrants, projectAccessMembers, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, issueApprovals, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, issueAccessGrants, projectAccessMembers, projects } from "@paperclipai/db";
+import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
@@ -118,6 +119,63 @@ describeEmbeddedPostgres("Mine unread badge", () => {
     expect(await svc.unreadInboxIssueIds(companyId, userId, readCondition)).toEqual([]);
     await ctx.db.insert(projectAccessMembers).values({ companyId, projectId: project!.id, subjectType: "user", subjectId: userId });
     expect(await svc.unreadInboxIssueIds(companyId, userId, readCondition)).toEqual([projectIssue]);
+  });
+
+  it("drops done and cancelled issues from unread and Mine unless a human action is still open", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Mine terminal");
+    const names = ["open", "done", "cancelled", "doneWithApproval", "doneWithQuestion", "doneWithResolvedApproval"] as const;
+    const ids = Object.fromEntries(names.map(name => [name, randomUUID()])) as Record<(typeof names)[number], string>;
+    const status = (name: string) => name === "open" ? "todo" : name === "cancelled" ? "cancelled" : "done";
+    await ctx.db.insert(issues).values(names.map(name => ({ id: ids[name], companyId, title: name, status: status(name), createdByUserId: userId, completedAt: status(name) === "done" ? old : null, createdAt: old, updatedAt: old })));
+    await ctx.db.insert(issueComments).values(names.map(name => ({ companyId, issueId: ids[name], body: "Agent result", createdAt: commentAt })));
+    const [pending, resolved] = await ctx.db.insert(approvals).values([
+      { companyId, type: "request_board_approval", payload: {}, status: "pending" },
+      { companyId, type: "request_board_approval", payload: {}, status: "approved" },
+    ]).returning();
+    await ctx.db.insert(issueApprovals).values([
+      { companyId, issueId: ids.doneWithApproval, approvalId: pending!.id },
+      { companyId, issueId: ids.doneWithResolvedApproval, approvalId: resolved!.id },
+    ]);
+    await ctx.db.insert(issueThreadInteractions).values({ companyId, issueId: ids.doneWithQuestion, kind: "request_confirmation", status: "pending", addresseeUserId: userId,
+      effectiveResolverPolicy: "human_only", effectiveResolverPolicySource: "requested", payload: { version: 1 as const, prompt: "Accept?" }, createdAt: old });
+    const svc = issueService(ctx.db);
+    const expected = [ids.open, ids.doneWithApproval, ids.doneWithQuestion].sort();
+    expect((await svc.unreadInboxIssueIds(companyId, userId, readable)).sort()).toEqual(expected);
+    expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(3);
+    // Mine lists the same set, and each row's isUnreadForMe agrees with the badge.
+    const mine = await svc.list(companyId, { touchedByUserId: userId, inboxArchivedByUserId: userId, status: INBOX_MINE_ISSUE_STATUS_FILTER }) as Array<{ id: string; isUnreadForMe?: boolean }>;
+    expect(mine.map(row => row.id).sort()).toEqual(expected);
+    expect(mine.every(row => row.isUnreadForMe)).toBe(true);
+    const unreadFilter = await svc.list(companyId, { unreadForUserId: userId });
+    expect(unreadFilter.map(row => row.id).sort()).toEqual(expected);
+    // Query-time: reopening brings the existing unread comment straight back.
+    await ctx.db.update(issues).set({ status: "todo", completedAt: null }).where(eq(issues.id, ids.done));
+    expect((await svc.unreadInboxIssueIds(companyId, userId, readable)).sort()).toEqual([...expected, ids.done].sort());
+    const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
+    const badges = (await request(app).get(`/api/companies/${companyId}/sidebar-badges`).expect(200)).body;
+    expect(badges.unreadIssueIds.sort()).toEqual([...expected, ids.done].sort());
+  });
+
+  it("counts an issue awaiting this user's approval once in the sidebar inbox", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Mine approvals");
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Builder", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
+    const [approvalIssue, plainIssue] = [randomUUID(), randomUUID()];
+    const stageId = randomUUID();
+    await ctx.db.insert(issues).values([
+      { id: approvalIssue, companyId, title: "Awaiting approval", status: "in_review", createdByUserId: userId, assigneeUserId: userId, createdAt: old, updatedAt: old,
+        executionState: { status: "pending", currentStageId: stageId, currentStageIndex: 0, currentStageType: "approval",
+          currentParticipant: { type: "user", agentId: null, userId }, returnAssignee: { type: "agent", agentId: agent!.id, userId: null },
+          reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null, completionRequested: true, cycleDecisionIds: [] } },
+      { id: plainIssue, companyId, title: "Plain unread", status: "todo", createdByUserId: userId, createdAt: old, updatedAt: old },
+    ]);
+    await ctx.db.insert(issueComments).values([approvalIssue, plainIssue].map(issueId => ({ companyId, issueId, authorAgentId: agent!.id, body: "Ready", createdAt: commentAt })));
+    // The service still reports both: the approval issue is unread on its own.
+    expect((await issueService(ctx.db).unreadInboxIssueIds(companyId, userId, readable)).sort()).toEqual([approvalIssue, plainIssue].sort());
+    const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
+    const badges = (await request(app).get(`/api/companies/${companyId}/sidebar-badges`).expect(200)).body;
+    expect(badges.approvals).toBe(1);
+    expect(badges.unreadIssueIds).toEqual([plainIssue]);
+    expect(badges.inbox).toBe(badges.approvals + badges.failedRuns + badges.joinRequests + 1);
   });
 
 });
