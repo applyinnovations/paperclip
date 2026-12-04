@@ -1,6 +1,6 @@
 # Plugin wake refusals are a typed outcome (`WAKE_REFUSED`) logged below `error`, with the `issueId`
 
-- Branch: `APP-2766-build-log-plugin-wake-refusals-blocked-issue-etc-as-typed-non-error-outcomes-with-issueid`
+- Branch: `APP-2766-build-log-plugin-wake-refusals-blocked-issue-etc-as-typed-non-error-outcomes-with-issueid` ([#269](https://github.com/applyinnovations/paperclip/pull/269))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: keep-minimal
 
