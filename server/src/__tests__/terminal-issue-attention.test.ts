@@ -6,7 +6,6 @@ import {
   agents,
   companies,
   createDb,
-  issueComments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -224,11 +223,8 @@ describeEmbeddedPostgres("terminal issues leave nothing in /attention", () => {
       companyId, issueId: done.id, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
       title: "Which color?", payload: { version: 1, questions: [] }, createdAt, updatedAt: createdAt,
     }).returning();
-    // A later human comment makes the question historical.
-    await db.insert(issueComments).values({
-      companyId, issueId: done.id, authorType: "user", authorUserId: "board-user", body: "Moving on",
-      createdAt: new Date(createdAt.getTime() + 1000),
-    });
+    // The question stays current (no later human comment), so only the closed task hides it from
+    // the feed. Upstream Rule 9 drops historical questions from task history as well.
     const stopConfirmation = await insertBoardRecovery(companyId, cancelled.id, OWNER_UNPROVABLE_CAUSE);
 
     expect(await attentionKinds(companyId)).toEqual([]);

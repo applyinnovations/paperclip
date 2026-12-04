@@ -448,7 +448,6 @@ function pullRequestSnapshot(
   const additions = asNonNegativeInteger(body.additions);
   const deletions = asNonNegativeInteger(body.deletions);
   const changedFiles = asNonNegativeInteger(body.changed_files);
-  const mergeable = asBoolean(body.mergeable);
   const mergeableState = asString(body.mergeable_state);
 
   let statusKey = state;
@@ -513,7 +512,6 @@ function pullRequestSnapshot(
       ...(additions !== null ? { additions } : {}),
       ...(deletions !== null ? { deletions } : {}),
       ...(changedFiles !== null ? { changedFiles } : {}),
-      ...(mergeable !== null ? { mergeable } : {}),
       ...(mergeableState ? { mergeableState } : {}),
       ...(checks ? { checks } : {}),
     },

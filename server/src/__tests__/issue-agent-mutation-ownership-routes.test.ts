@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -237,6 +238,9 @@ function registerRouteMocks() {
 
   vi.doMock("../services/activity-log.js", () => ({
     logActivity: mockLogActivity,
+    // Fork recordIssueExecutionDecision persists its activity in the decision transaction.
+    persistActivity: vi.fn(async () => ({ publication: { action: "issue.execution_decision.recorded" } })),
+    publishActivity: vi.fn(),
   }));
 
   vi.doMock("../services/cross-issue-influence-limit.js", () => ({
@@ -256,6 +260,8 @@ function registerRouteMocks() {
   }));
 
   vi.doMock("../services/index.js", () => ({
+    // Fork recordIssueExecutionDecision hands its activity to publishActivity after commit.
+    publishActivity: vi.fn(),
     issueTreeControlService: () => mockIssueTreeControlService,
     ISSUE_LIST_DEFAULT_LIMIT: 100,
     ISSUE_LIST_MAX_LIMIT: 500,
@@ -3209,9 +3215,27 @@ describe("agent issue mutation checkout ownership", () => {
           currentParticipant: { type: "agent", agentId: ownerAgentId },
           returnAssignee: { type: "agent", agentId: peerAgentId },
           completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+          // Fork APP-306: a final approval closes the task only when the executor asked
+          // for completion; otherwise it hands delivery back to the executor.
+          completionRequested: true,
         },
       });
       const finalStage = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", laterStage = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+      it("refuses a final approval that would hand delivery back to the executor (fork APP-306)", async () => {
+        const issue = reviewIssue([finalStage]);
+        const handBack = { ...issue, executionState: { ...(issue.executionState as Record<string, unknown>), completionRequested: false } };
+        mockIssueService.getById.mockResolvedValue(handBack);
+
+        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved: verified." });
+
+        // Like upstream's intermediate approval, the hand-back reassigns the task away from this
+        // run, so it keeps the ordinary refusal instead of being deferred to the finish report.
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish" });
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
 
       it("records its final-stage approval and leaves the final status to its finish report", async () => {
         const issue = reviewIssue([finalStage]);
@@ -3219,9 +3243,12 @@ describe("agent issue mutation checkout ownership", () => {
         mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }));
         const db = createRunContextDb();
         const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
-        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn(async (values: Record<string, unknown>) => {
+        // Fork recordIssueExecutionDecision reads the inserted row back (`.returning()`).
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
           inserted.push({ table: getTableName(table), values });
-        }) })) as typeof db.insert;
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
 
         const res = await request(createApp(runActor(), db)).patch(`/api/issues/${issueId}`)
           .send({ status: "done", comment: "Approved: verified the heading and signup action." });

@@ -1710,8 +1710,11 @@ describe("issue execution policy routes", () => {
         then: (onFulfilled: (r: unknown[]) => unknown, onRejected?: (reason: unknown) => unknown) =>
           Promise.resolve(rows).then(onFulfilled, onRejected),
       });
+      // Upstream's default (beforeEach) answers the agent-interaction policy's issues/agents reads.
+      const upstreamFrom = mockDbSelectFrom.getMockImplementation();
       mockDbSelectFrom.mockImplementation(((table?: unknown) => {
         const tableName = table && typeof table === "object" ? getTableName(table as any) : null;
+        if ((tableName === "issues" || tableName === "agents") && upstreamFrom) return upstreamFrom(table);
         if (tableName === "issue_execution_decisions") {
           return { where: () => makeWhere(decisionRows) };
         }

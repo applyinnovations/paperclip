@@ -211,7 +211,9 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     expect(response.headers.location).toContain("/invite/test-invite");
     const accounts = await db.select().from(authAccounts);
     expect(accounts).toHaveLength(1);
-    expect(accounts[0]).toMatchObject({ providerId: "oidc", issuer: provider.issuer, accountId: "person-subject" });
+    // Better Auth 1.7.16 dropped `accountIssuer`; upstream 0465 keys accounts on (provider_id, account_id).
+    // The issuer binds discovery, ID-token verification and `provider.issuer` instead (APP-1766, APP-2737).
+    expect(accounts[0]).toMatchObject({ providerId: "oidc", accountId: "person-subject" });
     expect(await db.select().from(companyMemberships)).toHaveLength(0);
     expect(await db.select().from(instanceUserRoles)).toHaveLength(0);
     const session = cookies(response);
@@ -321,7 +323,10 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     const flow = await start(api, cookies(local), PASSWORD);
     await db.delete(authSessions);
     const response = await complete(api, flow);
-    expect(response.headers.location).toContain("link_reauthentication_required");
+    // Better Auth 1.7.16 refuses a link without a live session before our validateUserInfo
+    // check runs, so either refusal code is accepted; no account may be linked.
+    expect(response.headers.location).toMatch(/error=(link_reauthentication_required|unable_to_link_account)/);
+    expect(response.headers.location).not.toContain("/invite/test-invite");
     expect(await db.select().from(authAccounts)).toHaveLength(1);
   });
 

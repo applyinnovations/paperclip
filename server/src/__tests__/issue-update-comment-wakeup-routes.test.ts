@@ -1,4 +1,5 @@
 import express from "express";
+import { getTableName } from "drizzle-orm";
 import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -178,7 +179,8 @@ async function loadAppModules() {
 let actorOverride: Record<string, unknown> | null = null;
 
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
-  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
+  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any),
+  select: (...args: unknown[]) => unknown = () => ({ from: () => ({ where: async () => [] }) })) {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
@@ -193,10 +195,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
     };
     next();
   });
-  app.use("/api", issueRoutes({
-    transaction,
-    select: () => ({ from: () => ({ where: async () => [] }) }),
-  } as any, {} as any));
+  app.use("/api", issueRoutes({ transaction, select } as any, {} as any));
   app.use(errorHandler);
   return app;
 }
@@ -1042,9 +1041,16 @@ describe("issue update comment wakeups", () => {
 
     // The run row the cross-issue check locks: this agent's run on this issue.
     const runRow = { id: SOURCE_RUN_ID, companyId: existing.companyId, agentId: ASSIGNEE_AGENT_ID, contextSnapshot: { issueId: existing.id } };
+    // Upstream's agent-interaction policy (#20411) reads the task and the acting agent.
+    const policyRead = (table: unknown) => {
+      const rows = getTableName(table as Parameters<typeof getTableName>[0]) === "issues"
+        ? [existing] : [{ id: ASSIGNEE_AGENT_ID, companyId: existing.companyId, permissions: null }];
+      const query = { orderBy: () => query, for: () => query, then: (resolve: (r: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) };
+      return { where: () => query };
+    };
     const app = await createApp(async (callback) => callback({
       select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [runRow] }) }) }),
-    } as any));
+    } as any), () => ({ from: policyRead }));
     const res = await request(app).patch(`/api/issues/${existing.id}`)
       .set("X-Paperclip-Run-Id", SOURCE_RUN_ID).send({ status });
 
