@@ -1,6 +1,6 @@
 # Inbox unread and Mine skip closed issues and routine agent comments; sidebar badges count a pending approval once
 
-- Branch: `APP-1796-build-inbox-auto-clear-unread-mine-on-terminal-agent-owned-issues-dedupe-approvals-from-sidebar-unreadissueids`
+- Branch: `APP-1796-build-inbox-auto-clear-unread-mine-on-terminal-agent-owned-issues-dedupe-approvals-from-sidebar-unreadissueids` ([#268](https://github.com/applyinnovations/paperclip/pull/268))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: keep-minimal
 
