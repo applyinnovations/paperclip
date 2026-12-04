@@ -69,6 +69,10 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       cnt: 55,
     },
   ],
+  agents: [
+    { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running" },
+    { company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "paused" },
+  ],
 };
 
 describe("delivery lifecycle metrics", () => {
@@ -101,6 +105,71 @@ describe("delivery lifecycle metrics", () => {
     clock += 30_000;
     await registry.metrics();
     expect(loadSnapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it("exports every non-terminated agent with its status and zero-fills per-agent queued/running runs", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, { loadSnapshot: async () => SAMPLE_SNAPSHOT });
+
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+    expect(body).toContain('paperclip_agents{company_id="c1",company="Acme Corp",role="cto",agent="CTO",status="paused"} 1');
+    expect(body).toContain('paperclip_agents{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 1');
+    // Paused agent with no runs: explicit zeros instead of absent series.
+    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="cto",agent="CTO",status="queued"} 0');
+    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="cto",agent="CTO",status="running"} 0');
+    // Real counts still override the zero fill.
+    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 2');
+    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="queued"} 0');
+  });
+
+  it("keeps the snapshot timestamp at the last success and counts refresh failures", async () => {
+    let clock = 1_700_000_000_000;
+    let fail = false;
+    const onError = vi.fn();
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 30_000,
+      now: () => clock,
+      loadSnapshot: async () => {
+        if (fail) throw new Error("db down");
+        return SAMPLE_SNAPSHOT;
+      },
+      onError,
+    });
+
+    const ok = await registry.metrics();
+    expect(ok).toContain("paperclip_delivery_metrics_snapshot_timestamp_seconds 1700000000");
+    expect(ok).toContain("paperclip_delivery_metrics_refresh_failures_total 0");
+
+    fail = true;
+    clock += 60_000;
+    const failed = await registry.metrics();
+    assertValidPrometheusExposition(failed);
+    expect(onError).toHaveBeenCalled();
+    expect(failed).toContain("paperclip_delivery_metrics_snapshot_timestamp_seconds 1700000000");
+    expect(failed).toMatch(/^paperclip_delivery_metrics_refresh_failures_total 1$/m);
+    // Stale snapshot is still served.
+    expect(failed).toContain('paperclip_agents{company_id="c1",company="Acme Corp",role="cto",agent="CTO",status="paused"} 1');
+
+    fail = false;
+    clock += 60_000;
+    const recovered = await registry.metrics();
+    expect(recovered).toContain("paperclip_delivery_metrics_snapshot_timestamp_seconds 1700000120");
+  });
+
+  it("exports a zero snapshot timestamp before the first successful load", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      loadSnapshot: async () => {
+        throw new Error("db down");
+      },
+    });
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+    expect(body).toMatch(/^paperclip_delivery_metrics_snapshot_timestamp_seconds 0$/m);
+    expect(body).not.toMatch(/^paperclip_agents\{/m);
+    expect(body).toMatch(/^paperclip_delivery_metrics_refresh_failures_total 1$/m);
   });
 
   it("keeps monotonic throughput stable across reopen, hide, and project moves", async () => {
@@ -150,7 +219,7 @@ describe("delivery lifecycle metrics", () => {
     expect(sqlText).toContain("coalesce(al.details->>'createdByRequest', 'true') <> 'false'");
     expect(sqlText).toContain("al.action IN ('issue.created', 'issue.child_created', 'issue.updated')");
 
-    // Verify queryDeliveryLifecycleSnapshot wires all four SQL queries including ISSUE_THROUGHPUT_QUERY.
+    // Verify queryDeliveryLifecycleSnapshot wires all five SQL queries including ISSUE_THROUGHPUT_QUERY.
     const executed: unknown[] = [];
     const fakeDb = {
       execute: vi.fn(async (q: unknown) => {
@@ -166,6 +235,8 @@ describe("delivery lifecycle metrics", () => {
     expect(snap.issueThroughput).toEqual([
       { company_id: "c1", company: "Acme Corp", created_events: 2, completed_events: 1 },
     ]);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(5);
+    expect(snap.agents).toEqual([]);
   });
 
   it("serves valid combined /metrics and blocks plugin collisions with server-owned families", async () => {
