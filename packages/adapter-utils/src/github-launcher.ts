@@ -252,25 +252,25 @@ function graphqlBranchMutation(query, values) {
   for (const match of query.matchAll(/#[^\n\r]*|"""(?:\\"""|[\s\S])*?"""|"(?:\\[\s\S]|[^"\\\n\r])*"|[_A-Za-z][_0-9A-Za-z]*|[{}()$@:]/g)) {
     if (match[0][0] !== '#') tokens.push(match[0]);
   }
-  let depth = 0, parens = 0, pending = false, mutation = false, refMutation = false;
+  // kind is set by the first top-level token of each definition ("mutation",
+  // "fragment X on Mutation", anything else, or "{" for shorthand queries), so an
+  // operation named "query" can't reset it and header variable defaults count.
+  let depth = 0, parens = 0, kind = null, refMutation = false;
   const strings = [];
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
-    if (token[0] === '"') { if (mutation) strings.push(token); continue; }
+    if (token[0] === '"') { if (kind === 'mutation') strings.push(token); continue; }
     if (token === '(') parens++;
     else if (token === ')') parens = Math.max(0, parens - 1);
     else if (token === '{') {
-      // A top-level block is a mutation for "mutation ..." and for "fragment X on Mutation".
-      if (depth === 0 && parens === 0) mutation = pending;
+      if (depth === 0 && parens === 0 && kind === null) kind = 'query';
       depth++;
     } else if (token === '}') {
       depth = Math.max(0, depth - 1);
-      if (depth === 0 && parens === 0) { mutation = false; pending = false; }
+      if (depth === 0 && parens === 0) kind = null;
     } else if (depth === 0 && parens === 0) {
-      if (token === 'mutation') pending = true;
-      else if (token === 'query' || token === 'subscription') pending = false;
-      else if (token === 'fragment') pending = tokens[index + 2] === 'on' && tokens[index + 3] === 'Mutation';
-    } else if (mutation && parens === 0 && tokens[index - 1] !== '$' && tokens[index - 1] !== '@' && tokens[index + 1] !== ':') {
+      if (kind === null) kind = token === 'mutation' || (token === 'fragment' && tokens[index + 2] === 'on' && tokens[index + 3] === 'Mutation') ? 'mutation' : 'other';
+    } else if (kind === 'mutation' && depth > 0 && parens === 0 && tokens[index - 1] !== '$' && tokens[index - 1] !== '@' && tokens[index + 1] !== ':') {
       if (branchMutations.has(token)) return true;
       if (refMutations.has(token)) refMutation = true;
     }
