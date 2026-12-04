@@ -3224,7 +3224,7 @@ describe("agent issue mutation checkout ownership", () => {
 
       it("refuses a final approval that would hand delivery back to the executor (fork APP-306)", async () => {
         const issue = reviewIssue([finalStage]);
-        const handBack = { ...issue, executionState: { ...(issue.executionState as Record<string, unknown>), completionRequested: false } };
+        const handBack = { ...issue, executionState: { ...(issue.executionState as unknown as Record<string, unknown>), completionRequested: false } };
         mockIssueService.getById.mockResolvedValue(handBack);
 
         const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
