@@ -10,8 +10,9 @@ This is a test-only change, with no product or schema change:
 
 - `closeTestDatabase(db, database)` in `packages/db/src/test-embedded-postgres.ts` (exported from `@paperclipai/db` and the server test helper) closes the suite client with `end({ timeout: 1 })` and then always runs `cleanup()`. That stops the cluster and removes its data directory. An error from either step is rethrown.
 - Every `server/src/services/heartbeat/*.test.ts` `afterAll` now calls it. The in-test probe clients in `run-state` and `upgrade-readiness` close with a bounded timeout.
-- Tests: `packages/db/src/test-database-teardown.test.ts`.
+- A disposable test cluster (one whose data directory is removed next) now stops with an immediate shutdown at once, through the new `discard()` on `ownTestPostgres` in `packages/db/src/test-postgres-owner.ts`. A fast shutdown writes a shutdown checkpoint first. With every test written to it, that checkpoint did not finish in the 5 s fast-shutdown window on a loaded runner, so teardown paid 5 s and then fell back to an immediate shutdown anyway. The checkpoint I/O also slowed the data-directory removal. The bounded client close alone did not fix CI: `test-affected-m8z9b` still timed out in `run-completion.test.ts`'s `afterAll`. Template publishing still uses a clean, fast shutdown.
+- Tests: `packages/db/src/test-database-teardown.test.ts`, `packages/db/src/test-postgres-owner.test.ts`.
 
 ## Why `keep-minimal`
 
-It adds a helper next to upstream's `startEmbeddedPostgresTestDatabase` and replaces one line in each heartbeat suite's teardown. The other server suites with a bare `end()` are left to APP-2857. Offer it upstream together with that wider adoption, and drop this record if upstream bounds test teardown itself.
+It adds a helper next to upstream's `startEmbeddedPostgresTestDatabase`, a stop mode in the test cluster owner, and replaces one line in each heartbeat suite's teardown. The other server suites with a bare `end()` are left to APP-2857. Offer it upstream together with that wider adoption, and drop this record if upstream bounds test teardown itself.

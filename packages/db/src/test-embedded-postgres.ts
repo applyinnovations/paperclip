@@ -176,11 +176,18 @@ async function cleanupEmbeddedPostgresTestDirs(dataDir: string): Promise<void> {
   await fs.promises.rm(dataDir, { recursive: true, force: true });
 }
 
+// Stop a cluster whose data directory `cleanupFn` removes next. Every caller
+// discards the directory, so the cluster gets an immediate shutdown with no
+// shutdown checkpoint. A fast shutdown first writes and syncs every dirty
+// buffer. On a loaded runner that did not finish in the 5 s fast-shutdown
+// window after a suite, so it fell back to immediate shutdown anyway. The
+// checkpoint I/O also slowed the directory removal. Together they could push
+// suite teardown past vitest's 30 s hookTimeout.
 async function stopEmbeddedPostgresBounded(
   instance: EmbeddedPostgresInstance | null,
   cleanupFn?: () => Promise<void>,
 ): Promise<void> {
-  await instance?.stop();
+  await instance?.discard();
   await cleanupFn?.();
 }
 
