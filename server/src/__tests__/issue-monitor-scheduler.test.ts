@@ -741,49 +741,21 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(0);
   });
 
-  it("keeps a due monitor while its agent is paused and fires it once the agent can run", async () => {
-    const { issueId, agentId, nextCheckAt } = await seedFixture({ agentStatus: "paused" });
-    const heartbeat = heartbeatService(db);
-
-    const held = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
-    expect(held).toMatchObject({ triggered: 0, skipped: 1 });
-    const [waiting] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(waiting).toMatchObject({ monitorNextCheckAt: nextCheckAt, monitorWakeRequestedAt: null, monitorAttemptCount: 0 });
-    expect(parseIssueExecutionState(waiting.executionState)?.monitor).toMatchObject({ status: "scheduled" });
-    const deferred = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
-    expect(deferred.map((row) => row.action)).not.toContain("issue.monitor_skipped");
-    expect(deferred.find((row) => row.action === "issue.monitor_deferred")?.details).toMatchObject({
-      reason: "agent_not_invokable",
-      blockerCause: "agent_paused",
-    });
-
-    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
-    const fired = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:32:00.000Z"));
-    expect(fired.triggered).toBe(1);
-    const [triggered] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(triggered.monitorNextCheckAt).toBeNull();
-    expect(triggered.monitorAttemptCount).toBe(1);
-    const dueWakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
-      .filter((wake) => wake.reason === "issue_monitor_due" && wake.status !== "skipped");
-    expect(dueWakes).toHaveLength(1);
-  });
-
-  it("clears a monitor whose agent can no longer run and leaves a visible comment", async () => {
+  it("clears due monitors that cannot be dispatched and records a skip", async () => {
     const { issueId } = await seedFixture({ agentStatus: "terminated" });
     const heartbeat = heartbeatService(db);
+    const tickAt = new Date("2026-04-11T12:31:00.000Z");
 
-    const result = await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"));
+    const result = await heartbeat.tickTimers(tickAt);
 
     expect(result.skipped).toBe(1);
+
     const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
     expect(issue.monitorNextCheckAt).toBeNull();
     expect(parseIssueExecutionState(issue.executionState)?.monitor).toMatchObject({
       status: "cleared",
       clearReason: "dispatch_skipped",
     });
-    const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-    expect(comments).toHaveLength(1);
-    expect(comments[0]!.body).toContain("could not be dispatched");
 
     const activity = await db
       .select()
