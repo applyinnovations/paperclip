@@ -37,7 +37,7 @@ import {
   type CommandManagedRuntimeRunner,
 } from "./command-managed-runtime.js";
 import { SYNC_OPERATION_CONCURRENCY_LIMIT } from "./sync-operation-schedule.js";
-import { SANDBOX_LOST_ERROR_CODE } from "./sandbox-lost.js";
+import { SANDBOX_LOST_MARKER } from "./sandbox-lost.js";
 import {
   createRuntimeSpanRunner,
   getActiveStepContext,
@@ -4220,7 +4220,17 @@ describe("sandbox git-bundle export transport", () => {
       workspaceRestoreRetryDelaysMs: [0, 0],
     });
     await commitInSandbox(remoteWorkspaceDir);
-    const failure = Object.assign(new Error("git export failed: the sandbox is gone"), { code: SANDBOX_LOST_ERROR_CODE });
+    // The error a native syncOut actually surfaces: the Kubernetes provider
+    // throws a plain Error carrying the marker, and the plugin RPC rebuilds it
+    // as a JsonRpcCallError with a numeric code. Nothing sets the host's code.
+    class JsonRpcCallError extends Error {
+      override readonly name = "JsonRpcCallError";
+      readonly code = -32000;
+    }
+    const failure = new JsonRpcCallError(
+      `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: Sandbox pod pc-1 no longer exists ` +
+      "(Sandbox expired or was deleted). Its workspace cannot be recovered from this lease; a new lease is required.",
+    );
     let directoryTransfers = 0;
     const syncOut = client.syncOut!;
     client.syncOut = async (operations) => {

@@ -18,10 +18,18 @@ export function isSandboxLostOutput(value: unknown): boolean {
   return typeof value === "string" && value.includes(SANDBOX_LOST_MARKER);
 }
 
-/** True when `error` (or an error it wraps as `cause`) reports a lost sandbox. */
+/**
+ * True when `error` (or an error it wraps as `cause`) reports a lost sandbox.
+ *
+ * The host tags its own command failures with {@link SANDBOX_LOST_ERROR_CODE}.
+ * A provider's native file sync throws instead, and that error reaches the host
+ * through the plugin RPC, which keeps the message but replaces `code` with the
+ * JSON-RPC error code. So the marker in the message counts as well.
+ */
 export function isSandboxLostError(error: unknown): boolean {
   for (let current = error, depth = 0; current && typeof current === "object" && depth < 5; depth += 1) {
     if ((current as { code?: unknown }).code === SANDBOX_LOST_ERROR_CODE) return true;
+    if (isSandboxLostOutput((current as { message?: unknown }).message)) return true;
     current = (current as { cause?: unknown }).cause;
   }
   return false;

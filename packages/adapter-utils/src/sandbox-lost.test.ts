@@ -67,4 +67,13 @@ describe("lost sandbox on the host", () => {
     expect(isSandboxLostOutput(LOST_STDERR)).toBe(true);
     expect(isSandboxLostOutput("Unexpected server response: 404")).toBe(false);
   });
+
+  // A native file sync loss reaches the host as the provider's plain Error,
+  // rebuilt by the plugin RPC with a numeric JSON-RPC code (APP-1691 review).
+  it("recognizes a provider loss carried only in the message, directly or wrapped", () => {
+    const rpcError = Object.assign(new Error(LOST_STDERR.trim()), { name: "JsonRpcCallError", code: -32000 });
+    expect(isSandboxLostError(rpcError)).toBe(true);
+    expect(isSandboxLostError(new Error("workspace transfer failed", { cause: rpcError }))).toBe(true);
+    expect(isSandboxLostError(Object.assign(new Error("Unexpected server response: 404"), { code: -32000 }))).toBe(false);
+  });
 });
