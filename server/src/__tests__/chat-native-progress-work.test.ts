@@ -53,10 +53,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
   const publications = () => db.select().from(chatPublications).where(and(
     eq(chatPublications.issueId, f.issueId), like(chatPublications.idempotencyKey, "%:native:%"),
   ));
-  async function start() {
+  async function start(options?: { batchSize?: number }) {
     coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => canRun, canReconcile: () => true,
       onError: error => errors.push(error) });
-    await nativeChatProgressWork(db).register(coordinator, () => canRun).ready;
+    await nativeChatProgressWork(db, options).register(coordinator, () => canRun).ready;
   }
   async function settle() {
     await vi.waitFor(async () => {
@@ -322,7 +322,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
 
   it("drains more than one issue batch and becomes quiet with all progress retained", async () => {
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const ids = Array.from({ length: 105 }, () => randomUUID());
+    // Two full batches and a partial one at a small batch size: at the production
+    // size this needed 105 runs and overran the test budget on a loaded shard.
+    const batchSize = 2;
+    const ids = Array.from({ length: 2 * batchSize + 1 }, () => randomUUID());
     await db.insert(heartbeatRuns).values(ids.map(id => ({
       id, companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
       runtimeMode: "native", status: "running", responsibleUserId: f.userId, contextSnapshot: source.contextSnapshot,
@@ -336,7 +339,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.insert(heartbeatRunEvents).values(ids.map(id => ({
       companyId: f.companyId, agentId: f.agentId, runId: id, seq: 1, eventType: "item.completed",
     })));
-    await start(); await settle();
+    await start({ batchSize }); await settle();
     expect(await publications()).toHaveLength(ids.length); await quiet(); expect(errors).toEqual([]);
   });
 
