@@ -2016,21 +2016,31 @@ newer task meanwhile. When that task's run is claimed while the slot is held,
 the claim is rejected with a conflict, rolls back, and the run stays queued
 until the slot is released.
 
-A scheduled or webhook routine run whose assignee is paused keeps its task. The
-assignment wake that the pause refuses is saved as the task's pause wake intent,
-the routine run is recorded as `issue_created` with that task, and Paperclip logs
+A routine run whose assignee is paused keeps its task. The assignment wake that
+the pause refuses is saved as the task's pause wake intent, the routine run is
+recorded as `issue_created` with that task, and Paperclip logs
 `routine.run_deferred`. Resuming the agent delivers the intent once, so the task
-gets one run. Recovery does not escalate the waiting task while the agent is
-paused. Any other dispatch refusal (a terminated, unapproved or missing
-assignee, an invalid reporting chain, a budget block) still fails the run and
-removes its task. Paperclip then logs `routine.run_dispatch_failed` and opens one
-`todo` issue for the routine's responsible user, with origin kind
-`routine_dispatch_failure`. That issue names the routine, the run and the
-refusal cause. Later failures with the same cause, while that issue is open, are
-added to it as comments. A scheduled firing whose assignee cannot be assigned at
-all is recorded as a failed run in the same way, and the schedule advances to
-its next tick. An agent in `error` status is still invokable, so a routine run
-for it is dispatched normally.
+gets one run.
+
+A scheduled or webhook routine run whose assignee is pending approval, or whose
+work is budget-blocked, also keeps its task and is recorded as `issue_created`.
+It also gets a dispatch hold in its trigger payload. The routine scheduler
+retries the assignment wake every minute within the same firing, until the next
+cron tick or for at most six hours. When the hold lifts, the task gets one run
+and Paperclip logs `routine.run_resumed`. When the window ends first, the run
+fails and its task is removed. Recovery does not escalate a task while a pause
+wake intent or a dispatch hold owns it.
+
+Any other dispatch refusal (a terminated or missing assignee, or an invalid
+reporting chain) fails the run and removes its task. When an automatic run
+fails this way, or a hold's window ends, Paperclip logs
+`routine.run_dispatch_failed` and opens one `todo` issue for the routine's
+responsible user, with origin kind `routine_dispatch_failure`. That issue names
+the routine, the run and the refusal cause. While that issue is open, later
+failures with the same cause are added to it as comments. A scheduled firing
+whose assignee cannot be assigned at all is recorded as a failed run in the same
+way, and the schedule advances to its next tick. An agent in `error` status is
+still invokable, so a routine run for it is dispatched normally.
 
 A native failure that schedules a same-run resume marks the run `failed` but
 keeps the task's execution and checkout locks for that resume. The sweep leaves

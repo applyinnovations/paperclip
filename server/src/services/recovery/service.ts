@@ -58,7 +58,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { pauseWakeIntentSql } from "../heartbeat/pause-wake-intents.js";
+import { assigneeHoldOwnsIssue } from "../routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   hasCommittedNativeBoardResponseWait,
@@ -1821,22 +1821,6 @@ export function recoveryService(
           agentId ? eq(agentWakeupRequests.agentId, agentId) : sql`true`,
         ),
       )
-      .limit(1)
-      .then((rows) => Boolean(rows[0]));
-  }
-
-  async function hasPauseWakeIntent(companyId: string, issueId: string, agentId: string) {
-    return db
-      .select({ id: agentWakeupRequests.id })
-      .from(agentWakeupRequests)
-      .where(and(
-        eq(agentWakeupRequests.companyId, companyId),
-        eq(agentWakeupRequests.agentId, agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        isNull(agentWakeupRequests.runId),
-        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
-        pauseWakeIntentSql,
-      ))
       .limit(1)
       .then((rows) => Boolean(rows[0]));
   }
@@ -4748,14 +4732,9 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      // A wake refused by this pause is saved as an intent that resuming the
-      // agent delivers once (pause-wake-intents.ts). That is the task's
-      // execution path; leave it for the resumed agent.
-      if (
-        agent?.status === "paused" &&
-        agent.companyId === issue.companyId &&
-        (await hasPauseWakeIntent(issue.companyId, issue.id, agentId))
-      ) {
+      // A pause wake intent or a held routine run owns this task's next run (APP-2772).
+      if (await assigneeHoldOwnsIssue(db, { companyId: issue.companyId, issueId: issue.id, agentId,
+        agentPaused: agent?.status === "paused" && agent.companyId === issue.companyId })) {
         result.skipped += 1;
         continue;
       }

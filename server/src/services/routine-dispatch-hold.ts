@@ -1,0 +1,488 @@
+import { and, asc, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import {
+  agentWakeupRequests,
+  heartbeatRuns,
+  issues,
+  routineRuns,
+  routines,
+  routineTriggers,
+  type Db,
+} from "@paperclipai/db";
+import { ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import { notifyApprovalWork } from "./approval-work-notifications.js";
+import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
+import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
+import { issueMonitorAgentHoldCause, type IssueMonitorAgentHoldCause } from "./heartbeat/issue-monitor-agent-hold.js";
+import { pauseWakeIntentSql } from "./heartbeat/pause-wake-intents.js";
+import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
+import { issueService } from "./issues.js";
+import { finalizeRoutineRun } from "./routine-run-status.js";
+import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+
+/**
+ * APP-2772. What routine dispatch does when the assignee refuses the run's
+ * assignment wake, kept out of routines.ts so the inline change stays small.
+ *
+ * - A refusal the wake system saved (a paused agent: a pause wake intent) keeps
+ *   the run's issue. Resuming the agent delivers the wake once.
+ * - A temporary hold that is not saved (pending approval, budget block; the
+ *   same classification as issue monitors, `issueMonitorAgentHoldCause`) keeps
+ *   the issue and records a hold on the run. The routine scheduler retries the
+ *   wake until the hold lifts or the hold window ends, whichever comes first.
+ *   When the window ends the run fails and is surfaced.
+ * - Any other refusal fails the run. A failed automatic run is surfaced in one
+ *   open issue per routine and cause for the routine's responsible user.
+ */
+
+type RoutineRow = typeof routines.$inferSelect;
+type RoutineRunRow = typeof routineRuns.$inferSelect;
+type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
+type RoutineRunSource = RoutineRunRow["source"];
+
+export type RoutineDispatchHoldCause = IssueMonitorAgentHoldCause;
+
+/** Longest a held run waits for its assignee, unless the next cron tick comes first. */
+export const ROUTINE_DISPATCH_HOLD_MAX_MS = 6 * 60 * 60 * 1000;
+/** How often the scheduler retries the wake of a held run. */
+export const ROUTINE_DISPATCH_HOLD_RETRY_MS = 60 * 1000;
+/** A retry claim older than this is treated as abandoned (a crashed process). */
+const HOLD_CLAIM_STALE_MS = 5 * 60 * 1000;
+const HOLD_KEY = "dispatchHold";
+const FAILURE_FINGERPRINT_PREFIX = "dispatch_failed:";
+
+export interface RoutineDispatchHold {
+  cause: RoutineDispatchHoldCause;
+  refusal: string;
+  since: string;
+  deadline: string;
+  lastAttemptAt?: string;
+  claimedAt?: string | null;
+  resolvedAt?: string;
+  outcome?: "dispatched" | "superseded" | "wake_saved" | "expired";
+}
+
+/** How dispatch handles a refused assignment wake. */
+export type RoutineDispatchRefusal =
+  | { kind: "wake_saved"; refusal: string; details: unknown }
+  | { kind: "held"; hold: RoutineDispatchHold; details: unknown };
+
+type TouchRoutine = (input: {
+  routineId: string;
+  triggerId?: string | null;
+  triggeredAt: Date;
+  status: string;
+  issueId?: string | null;
+  nextRunAt?: Date | null;
+}, executor: Db) => Promise<void>;
+
+const isAutomatic = (source: RoutineRunSource) => source === "schedule" || source === "webhook";
+
+const openHoldSql = sql`${routineRuns.triggerPayload} -> ${HOLD_KEY} is not null
+  and ${routineRuns.triggerPayload} -> ${HOLD_KEY} ->> 'resolvedAt' is null`;
+const holdTimeSql = (field: "deadline" | "lastAttemptAt" | "since" | "claimedAt") =>
+  sql`(${routineRuns.triggerPayload} -> ${HOLD_KEY} ->> ${field})::timestamptz`;
+
+function readHold(payload: unknown): RoutineDispatchHold | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const hold = (payload as Record<string, unknown>)[HOLD_KEY];
+  return hold && typeof hold === "object" && !Array.isArray(hold) ? hold as RoutineDispatchHold : null;
+}
+
+function withHold(payload: unknown, hold: RoutineDispatchHold): Record<string, unknown> {
+  const base = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  return { ...base, [HOLD_KEY]: hold };
+}
+
+/**
+ * Classify a refused assignment wake. Returns null when the run should fail as
+ * before. A saved refusal keeps the issue for any source (the saved wake names
+ * it); a temporary hold is retried only for automatic runs, which have no
+ * caller to report the refusal to.
+ */
+export function classifyRoutineDispatchRefusal(error: unknown, input: {
+  source: RoutineRunSource;
+  triggeredAt: Date;
+  nextRunAt?: Date | null;
+}): RoutineDispatchRefusal | null {
+  if (!(error instanceof HttpError)) return null;
+  if (error instanceof PersistedExecutionWaitRefusal) {
+    return { kind: "wake_saved", refusal: error.message, details: error.details ?? null };
+  }
+  const cause = issueMonitorAgentHoldCause(error);
+  if (!cause || !isAutomatic(input.source)) return null;
+  const cap = input.triggeredAt.getTime() + ROUTINE_DISPATCH_HOLD_MAX_MS;
+  const deadline = input.nextRunAt ? Math.min(cap, input.nextRunAt.getTime()) : cap;
+  return {
+    kind: "held",
+    details: error.details ?? null,
+    hold: {
+      cause,
+      refusal: error.message,
+      since: input.triggeredAt.toISOString(),
+      deadline: new Date(deadline).toISOString(),
+      lastAttemptAt: input.triggeredAt.toISOString(),
+    },
+  };
+}
+
+/** The run patch that keeps a refused run's issue. */
+export function heldRunPatch(refusal: RoutineDispatchRefusal, run: RoutineRunRow, issueId: string) {
+  return {
+    status: "issue_created",
+    linkedIssueId: issueId,
+    ...(refusal.kind === "held" ? { triggerPayload: withHold(run.triggerPayload, refusal.hold) } : {}),
+  } satisfies Partial<typeof routineRuns.$inferInsert>;
+}
+
+/** After dispatch commits: log a kept run, or surface a failed automatic run. */
+export async function reportRoutineDispatchOutcome(db: Db, input: {
+  routine: RoutineRow;
+  run: RoutineRunRow;
+  assigneeAgentId: string;
+  refusal: RoutineDispatchRefusal | null;
+  failureDetails: unknown;
+}) {
+  const { routine, run, refusal } = input;
+  if (refusal) {
+    logger.info({
+      event: "routine.run_deferred",
+      companyId: routine.companyId,
+      routineId: routine.id,
+      routineRunId: run.id,
+      issueId: run.linkedIssueId,
+      assigneeAgentId: input.assigneeAgentId,
+      source: run.source,
+      refusal: refusal.kind === "held" ? refusal.hold.refusal : refusal.refusal,
+      cause: refusal.kind === "held" ? refusal.hold.cause : "agent_paused",
+      deadline: refusal.kind === "held" ? refusal.hold.deadline : null,
+      details: refusal.details,
+    }, "routine run kept until its assignee can run");
+    return;
+  }
+  if (run.status === "failed" && isAutomatic(run.source)) {
+    await surfaceRoutineDispatchFailure(db, routine, run, input.failureDetails);
+  }
+}
+
+/**
+ * A scheduled firing whose assignee cannot be assigned at all. Record it as a
+ * failed run and surface it, instead of aborting the scheduler tick with no
+ * trace of the firing.
+ */
+export async function recordUndispatchableScheduledRun(db: Db, input: {
+  routine: RoutineRow;
+  trigger: RoutineTriggerRow;
+  error: HttpError;
+  nextRunAt?: Date | null;
+  touch: TouchRoutine;
+}) {
+  const triggeredAt = new Date();
+  const run = await db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    await tx.execute(
+      sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
+    );
+    const [created] = await txDb.insert(routineRuns).values({
+      companyId: input.routine.companyId,
+      routineId: input.routine.id,
+      triggerId: input.trigger.id,
+      source: "schedule",
+      status: "failed",
+      triggeredAt,
+      failureReason: input.error.message,
+      completedAt: triggeredAt,
+      routineRevisionId: input.routine.latestRevisionId,
+      responsibleUserId: input.routine.responsibleUserId ?? null,
+    }).returning();
+    await input.touch({
+      routineId: input.routine.id,
+      triggerId: input.trigger.id,
+      triggeredAt,
+      status: "failed",
+      nextRunAt: input.nextRunAt,
+    }, txDb);
+    return created!;
+  });
+  await surfaceRoutineDispatchFailure(db, input.routine, run, input.error.details ?? null);
+  return run;
+}
+
+/**
+ * Make an automatic run that could not be dispatched visible to the routine's
+ * responsible user: one open issue per routine and refusal cause. A repeat of
+ * the same cause adds a comment to that issue. Never throws: the run is
+ * already recorded as failed.
+ */
+export async function surfaceRoutineDispatchFailure(db: Db, routine: RoutineRow, run: RoutineRunRow, details: unknown) {
+  const failureReason = run.failureReason ?? "Routine run could not be dispatched";
+  const detailReason = details && typeof details === "object" && !Array.isArray(details)
+    ? (details as Record<string, unknown>).reason
+    : undefined;
+  const cause = typeof detailReason === "string" && detailReason.trim()
+    ? detailReason.trim()
+    : failureReason.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "unknown";
+  const fingerprint = `${FAILURE_FINGERPRINT_PREFIX}${cause}`;
+  logger.warn({
+    event: "routine.run_dispatch_failed",
+    companyId: routine.companyId,
+    routineId: routine.id,
+    routineRunId: run.id,
+    source: run.source,
+    assigneeAgentId: routine.assigneeAgentId,
+    cause,
+    failureReason,
+  }, "routine run could not be dispatched");
+  const runLine = `- Run \`${run.id}\` (${run.source}, ${run.triggeredAt.toISOString()}): ${failureReason}`;
+  try {
+    const outcome = await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      // Serialize with other dispatches of this routine so one cause gets one issue.
+      await tx.execute(
+        sql`select id from ${routines} where ${routines.id} = ${routine.id} and ${routines.companyId} = ${routine.companyId} for update`,
+      );
+      const existing = await txDb
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND),
+          eq(issues.originId, routine.id),
+          eq(issues.originFingerprint, fingerprint),
+          notInArray(issues.status, ["done", "cancelled"]),
+          isNull(issues.hiddenAt),
+        ))
+        .orderBy(desc(issues.createdAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (existing) {
+        await issueService(txDb).addComment(
+          existing.id,
+          `Another run of this routine could not be dispatched for the same reason.\n\n${runLine}`,
+          {},
+          { authorType: "system" },
+          tx,
+        );
+        return { issueId: existing.id, created: false };
+      }
+      const responsibleUserId = run.responsibleUserId ?? routine.responsibleUserId ?? null;
+      const created = await issueService(txDb).create(routine.companyId, {
+        projectId: routine.projectId,
+        title: `Routine "${routine.title}" could not dispatch a run`,
+        description: [
+          `Paperclip could not start routine \`${routine.id}\` ("${routine.title}"), so this firing did no work.`,
+          "",
+          `- Assignee agent: \`${routine.assigneeAgentId ?? "none"}\``,
+          `- Cause: \`${cause}\``,
+          "",
+          "Runs:",
+          runLine,
+          "",
+          "Make the assignee able to run (or reassign the routine), then close this issue. " +
+            "Further runs that fail for the same reason are added here as comments.",
+        ].join("\n"),
+        status: "todo",
+        priority: routine.priority,
+        ...(responsibleUserId ? { assigneeUserId: responsibleUserId, responsibleUserId, trustExplicitResponsibleUserId: true } : {}),
+        originKind: ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
+        originId: routine.id,
+        originRunId: run.id,
+        originFingerprint: fingerprint,
+      });
+      return { issueId: created.id, created: true };
+    });
+    logger.info({
+      event: "routine.run_dispatch_failure_surfaced",
+      companyId: routine.companyId,
+      routineId: routine.id,
+      routineRunId: run.id,
+      issueId: outcome.issueId,
+      created: outcome.created,
+      cause,
+    }, "routine dispatch failure surfaced to its owner");
+  } catch (err) {
+    logger.error({ err, event: "routine.run_dispatch_failure_surface_failed", routineId: routine.id, routineRunId: run.id },
+      "failed to surface routine dispatch failure");
+  }
+}
+
+/** Earliest time a held run is due for another wake attempt, or null when none is held. */
+export async function nextHeldRoutineRunRetryAt(db: Db): Promise<number | null> {
+  const [row] = await db
+    .select({
+      at: sql<string | null>`min(least(
+        coalesce(${holdTimeSql("lastAttemptAt")}, ${holdTimeSql("since")}) + ${`${ROUTINE_DISPATCH_HOLD_RETRY_MS} milliseconds`}::interval,
+        ${holdTimeSql("deadline")}))`,
+    })
+    .from(routineRuns)
+    .where(and(eq(routineRuns.status, "issue_created"), openHoldSql));
+  return row?.at ? new Date(row.at).getTime() : null;
+}
+
+function resolveHoldPayload(run: { triggerPayload: unknown }, hold: RoutineDispatchHold, outcome: NonNullable<RoutineDispatchHold["outcome"]>, now: Date) {
+  return withHold(run.triggerPayload, { ...hold, claimedAt: null, lastAttemptAt: now.toISOString(), resolvedAt: now.toISOString(), outcome });
+}
+
+async function issueHasExecutionPath(db: Db, companyId: string, issueId: string) {
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+  )).limit(1);
+  if (run) return true;
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId),
+    inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+  )).limit(1);
+  return Boolean(wake);
+}
+
+/**
+ * Retry the assignment wake of each held routine run that is due. A run whose
+ * hold lifted is dispatched once; a run whose window ended fails, its issue is
+ * removed (as dispatch does for any refused run) and the failure is surfaced.
+ * Called from the routine scheduler tick, before due triggers fire, so an
+ * expired run never coalesces the next firing into its issue.
+ */
+export async function retryHeldRoutineRuns(db: Db, input: {
+  heartbeat: IssueAssignmentWakeupDeps;
+  now?: Date;
+  canContinue?: () => boolean;
+}) {
+  const now = input.now ?? new Date();
+  const result = { dispatched: 0, waiting: 0, expired: 0, superseded: 0 };
+  const due = await db
+    .select({ id: routineRuns.id })
+    .from(routineRuns)
+    .where(and(
+      eq(routineRuns.status, "issue_created"),
+      openHoldSql,
+      sql`(coalesce(${holdTimeSql("lastAttemptAt")}, ${holdTimeSql("since")})
+          <= ${now.toISOString()}::timestamptz - ${`${ROUTINE_DISPATCH_HOLD_RETRY_MS} milliseconds`}::interval
+        or ${holdTimeSql("deadline")} <= ${now.toISOString()}::timestamptz)`,
+    ))
+    .orderBy(asc(routineRuns.createdAt))
+    .limit(50);
+  for (const { id } of due) {
+    if (input.canContinue && !input.canContinue()) break;
+    const outcome = await retryHeldRun(db, id, input.heartbeat, now);
+    if (outcome) result[outcome] += 1;
+  }
+  return result;
+}
+
+async function retryHeldRun(db: Db, runId: string, heartbeat: IssueAssignmentWakeupDeps, now: Date) {
+  // Claim without holding a lock across the wake: the wake path can sync this
+  // run's status from its issue.
+  const [claimed] = await db.update(routineRuns).set({
+    triggerPayload: sql`jsonb_set(${routineRuns.triggerPayload}, ${`{${HOLD_KEY},claimedAt}`}::text[], to_jsonb(${now.toISOString()}::text))`,
+    updatedAt: now,
+  }).where(and(
+    eq(routineRuns.id, runId),
+    eq(routineRuns.status, "issue_created"),
+    openHoldSql,
+    sql`coalesce(${holdTimeSql("claimedAt")}, 'epoch'::timestamptz)
+      < ${now.toISOString()}::timestamptz - ${`${HOLD_CLAIM_STALE_MS} milliseconds`}::interval`,
+  )).returning();
+  if (!claimed) return null;
+  const hold = readHold(claimed.triggerPayload)!;
+  const resolve = async (outcome: NonNullable<RoutineDispatchHold["outcome"]>) => {
+    await db.update(routineRuns).set({ triggerPayload: resolveHoldPayload(claimed, hold, outcome, now), updatedAt: now })
+      .where(eq(routineRuns.id, claimed.id));
+  };
+  const issue = claimed.linkedIssueId
+    ? await db.select().from(issues).where(eq(issues.id, claimed.linkedIssueId)).then((rows) => rows[0] ?? null)
+    : null;
+  // Someone else moved the work on (a comment wake, a reassignment, a close).
+  if (!issue || issue.status !== "todo" || !issue.assigneeAgentId || issue.hiddenAt ||
+      await issueHasExecutionPath(db, issue.companyId, issue.id)) {
+    await resolve("superseded");
+    return "superseded" as const;
+  }
+  const log = { companyId: claimed.companyId, routineId: claimed.routineId, routineRunId: claimed.id, issueId: issue.id,
+    assigneeAgentId: issue.assigneeAgentId, cause: hold.cause };
+  try {
+    await queueIssueAssignmentWakeup({
+      heartbeat,
+      issue,
+      reason: "issue_assigned",
+      mutation: "create",
+      contextSource: "routine.dispatch",
+      requestedByActorType: "system",
+      rethrowOnError: true,
+    });
+    await resolve("dispatched");
+    logger.info({ event: "routine.run_resumed", ...log }, "held routine run dispatched once its assignee could run");
+    return "dispatched" as const;
+  } catch (error) {
+    if (error instanceof PersistedExecutionWaitRefusal) {
+      // The agent was paused meanwhile; its pause wake intent now owns the issue.
+      await resolve("wake_saved");
+      return "superseded" as const;
+    }
+    const stillHeld = issueMonitorAgentHoldCause(error);
+    if (stillHeld && now.getTime() < new Date(hold.deadline).getTime()) {
+      await db.update(routineRuns).set({
+        triggerPayload: withHold(claimed.triggerPayload, {
+          ...hold, cause: stillHeld, refusal: error instanceof Error ? error.message : hold.refusal,
+          lastAttemptAt: now.toISOString(), claimedAt: null,
+        }),
+        updatedAt: now,
+      }).where(eq(routineRuns.id, claimed.id));
+      return "waiting" as const;
+    }
+    const failureReason = stillHeld
+      ? `Assignee could not run before the hold window ended (${hold.cause}): ${error instanceof Error ? error.message : String(error)}`
+      : error instanceof Error ? error.message : String(error);
+    const failed = await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await notifyApprovalWork(txDb, issue.companyId);
+      await notifyDecisionTargetIssueRemoval(txDb, issue.id);
+      await notifyStatusCardIssueChange(txDb, issue.companyId);
+      await txDb.delete(issues).where(and(eq(issues.id, issue.id), eq(issues.status, "todo")));
+      return finalizeRoutineRun(txDb, claimed.id, {
+        status: "failed",
+        failureReason,
+        completedAt: now,
+        triggerPayload: resolveHoldPayload(claimed, hold, "expired", now),
+      });
+    });
+    const [routine] = await db.select().from(routines).where(eq(routines.id, claimed.routineId));
+    if (failed && routine) {
+      await surfaceRoutineDispatchFailure(db, routine, failed,
+        error instanceof HttpError ? error.details ?? null : null);
+    }
+    return "expired" as const;
+  }
+}
+
+/**
+ * Recovery must leave an assigned issue alone while a routine hold or a pause
+ * wake intent owns its next run; escalating it would fight that path.
+ */
+export async function assigneeHoldOwnsIssue(db: Db, input: {
+  companyId: string;
+  issueId: string;
+  agentId: string;
+  agentPaused: boolean;
+}) {
+  if (input.agentPaused) {
+    const [intent] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.issueId}`,
+      pauseWakeIntentSql,
+    )).limit(1);
+    if (intent) return true;
+  }
+  const [held] = await db.select({ id: routineRuns.id }).from(routineRuns).where(and(
+    eq(routineRuns.companyId, input.companyId),
+    eq(routineRuns.linkedIssueId, input.issueId),
+    eq(routineRuns.status, "issue_created"),
+    openHoldSql,
+  )).limit(1);
+  return Boolean(held);
+}

@@ -20,6 +20,8 @@ import {
 } from "@paperclipai/db";
 import { ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND } from "@paperclipai/shared";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { conflict } from "../errors.js";
+import { ROUTINE_DISPATCH_HOLD_MAX_MS, ROUTINE_DISPATCH_HOLD_RETRY_MS } from "../services/routine-dispatch-hold.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { routineService } from "../services/routines.js";
@@ -31,8 +33,10 @@ if (!recoveryPostgresSupport.supported) console.warn(`Skipping routine dispatch 
 /**
  * APP-2772: a scheduled routine run whose assignee cannot take the wake is not
  * lost. A paused assignee keeps the run's issue and gets one run for it when it
- * resumes. A run that cannot be dispatched at all is recorded as failed and
- * surfaced to the routine's responsible user in one issue per cause.
+ * resumes. A pending approval or a budget block keeps the issue too, and the
+ * routine scheduler retries the wake within the same firing until the hold
+ * lifts or its window ends. A run that cannot be dispatched is recorded as
+ * failed and surfaced to the routine's responsible user in one issue per cause.
  */
 describePostgres("scheduled routine runs whose assignee is not invokable", () => {
   let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -69,7 +73,23 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     if (home) await rm(home, { recursive: true, force: true });
   });
 
-  async function seed() {
+  /** A daily schedule about twelve hours away, so the next cron tick is never
+   * due during a test and the hold window is the six-hour cap. */
+  const farCron = () => `0 ${(new Date().getUTCHours() + 12) % 24} * * *`;
+
+  /** A heartbeat whose wake is refused as pending approval while `refusing` is set. */
+  function pendingApprovalHeartbeat() {
+    const state = { refusing: true };
+    const stub = {
+      ...heartbeat,
+      wakeup: ((...args: Parameters<typeof heartbeat.wakeup>) => state.refusing
+        ? Promise.reject(conflict("Agent is not invokable in its current state", { status: "pending_approval", reason: "pending_approval" }))
+        : heartbeat.wakeup(...args)) as typeof heartbeat.wakeup,
+    };
+    return { state, stub };
+  }
+
+  async function seed(options: { heartbeat?: typeof heartbeat } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), projectId = randomUUID();
     const userId = `owner-${companyId}`;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -78,14 +98,14 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Security Watch", adapterType, status: "idle", adapterConfig: {} });
     await db.insert(projects).values({ id: projectId, companyId, name: "Routines", status: "in_progress" });
-    const svc = routineService(db, { heartbeat });
+    const svc = routineService(db, { heartbeat: options.heartbeat ?? heartbeat });
     const routine = await svc.create(companyId, {
       projectId, goalId: null, parentIssueId: null, title: "Daily security sweep", description: "Sweep.",
       assigneeAgentId: agentId, priority: "medium", status: "active",
       concurrencyPolicy: "coalesce_if_active", catchUpPolicy: "skip_missed", variables: [],
     }, { userId });
     const { trigger } = await svc.createTrigger(routine.id,
-      { kind: "schedule", enabled: true, cronExpression: "0 14 * * *", timezone: "UTC" }, { userId });
+      { kind: "schedule", enabled: true, cronExpression: farCron(), timezone: "UTC" }, { userId });
     return { companyId, agentId, userId, svc, routineId: routine.id, triggerId: trigger.id };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
@@ -104,6 +124,10 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     .then(runs => runs.filter(run => run.startedAt || run.status === "queued"));
   const failureIssues = (f: Fixture) => db.select().from(issues).where(and(
     eq(issues.companyId, f.companyId), eq(issues.originKind, ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND)));
+
+  const triggerOf = (f: Fixture) => db.select().from(routineTriggers).where(eq(routineTriggers.id, f.triggerId)).then(rows => rows[0]!);
+  /** A scheduler tick after the hold's retry interval, with no trigger due. */
+  const tickLater = (f: Fixture, ms = ROUTINE_DISPATCH_HOLD_RETRY_MS + 1_000) => f.svc.tickScheduledTriggers(new Date(Date.now() + ms));
 
   async function workersPass(f: Fixture) {
     for (let pass = 0; pass < 3; pass += 1) {
@@ -174,5 +198,80 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, failure!.id));
     expect(comments).toHaveLength(1);
     expect(comments[0]!.body).toContain(second[1]!.id);
+  }, 180_000);
+  it("keeps the run while the company is budget-blocked and dispatches it once the block lifts, in the same firing", async () => {
+    const f = await seed();
+    await db.update(companies).set({ pauseReason: "budget", pausedAt: new Date() }).where(eq(companies.id, f.companyId));
+
+    await fire(f);
+    const [run] = await runsOf(f);
+    expect(run).toMatchObject({ status: "issue_created" });
+    expect(run!.triggerPayload).toMatchObject({ dispatchHold: expect.objectContaining({ cause: "budget_blocked" }) });
+    const issueId = run!.linkedIssueId!;
+    const { nextRunAt } = await triggerOf(f);
+    expect(await f.svc.nextScheduledTriggerAt()).toBeLessThan(nextRunAt!.getTime());
+
+    // While blocked: retries keep waiting, recovery does not escalate, nothing runs.
+    await tickLater(f);
+    await workersPass(f);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "todo", assigneeAgentId: f.agentId });
+    expect(await agentRunsFor(f, issueId)).toHaveLength(0);
+    expect(await failureIssues(f)).toEqual([]);
+
+    await db.update(companies).set({ pauseReason: null, pausedAt: null }).where(eq(companies.id, f.companyId));
+    await tickLater(f, 2 * ROUTINE_DISPATCH_HOLD_RETRY_MS + 2_000);
+    await workersPass(f);
+    const runs = await agentRunsFor(f, issueId);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.status).toBe("succeeded");
+    // The same firing was delivered: no extra routine run, the schedule did not move.
+    expect(await runsOf(f)).toHaveLength(1);
+    expect((await triggerOf(f)).nextRunAt).toEqual(nextRunAt);
+    expect((await runsOf(f))[0]!.triggerPayload).toMatchObject({ dispatchHold: expect.objectContaining({ outcome: "dispatched" }) });
+
+    // Later ticks deliver nothing more.
+    await tickLater(f, 4 * ROUTINE_DISPATCH_HOLD_RETRY_MS);
+    await workersPass(f);
+    expect(await agentRunsFor(f, issueId)).toHaveLength(1);
+  }, 180_000);
+
+  it("keeps the run through a pending-approval refusal and dispatches it once approved", async () => {
+    const { state, stub } = pendingApprovalHeartbeat();
+    const f = await seed({ heartbeat: stub });
+
+    await fire(f);
+    const [run] = await runsOf(f);
+    expect(run).toMatchObject({ status: "issue_created" });
+    expect(run!.triggerPayload).toMatchObject({ dispatchHold: expect.objectContaining({ cause: "agent_pending_approval" }) });
+    const issueId = run!.linkedIssueId!;
+    const { nextRunAt } = await triggerOf(f);
+
+    await tickLater(f);
+    expect(await agentRunsFor(f, issueId)).toHaveLength(0);
+
+    state.refusing = false;
+    await tickLater(f, 2 * ROUTINE_DISPATCH_HOLD_RETRY_MS + 2_000);
+    await workersPass(f);
+    expect(await agentRunsFor(f, issueId)).toHaveLength(1);
+    expect(await runsOf(f)).toHaveLength(1);
+    expect((await triggerOf(f)).nextRunAt).toEqual(nextRunAt);
+  }, 180_000);
+
+  it("fails a held run when its window ends and tells the owner in one issue", async () => {
+    const { stub } = pendingApprovalHeartbeat();
+    const f = await seed({ heartbeat: stub });
+
+    await fire(f);
+    const [run] = await runsOf(f);
+    const issueId = run!.linkedIssueId!;
+    await f.svc.tickScheduledTriggers(new Date(run!.triggeredAt.getTime() + ROUTINE_DISPATCH_HOLD_MAX_MS + 1_000));
+
+    const [expired] = await runsOf(f);
+    expect(expired).toMatchObject({ status: "failed" });
+    expect(expired!.failureReason).toContain("hold window ended");
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toEqual([]);
+    const [failure] = await failureIssues(f);
+    expect(failure).toMatchObject({ status: "todo", assigneeUserId: f.userId, originId: f.routineId });
+    expect(failure!.description).toContain(run!.id);
   }, 180_000);
 });
