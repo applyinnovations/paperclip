@@ -274,37 +274,93 @@ export async function requestRunMcpToken(server: RunMcpServerConfig, deps: RunMc
   return { token: body.access_token, expiresInSeconds: expiresIn };
 }
 
+/** A failed refresh is retried this soon, while the cached token (if any) keeps serving. */
+const FAILED_REFRESH_RETRY_MS = 10_000;
+
+export type RunMcpTokenCacheDeps = RunMcpTokenDeps & {
+  /** Called when obtaining a token fails, including background refreshes that a cached token covers. */
+  onRefreshFailed?: (server: RunMcpServerConfig, reason: string, servingCachedToken: boolean) => void;
+  /** Timer used to keep tokens fresh without traffic; defaults to an unref'd setTimeout. */
+  setTimer?: (fn: () => void, ms: number) => { clear(): void };
+};
+
+function defaultTimer(fn: () => void, ms: number) {
+  const handle = setTimeout(fn, ms);
+  handle.unref?.();
+  return { clear: () => clearTimeout(handle) };
+}
+
 /**
- * The server's upstream access token per configured server: obtained on first
- * use, refreshed before expiry, one request in flight at a time. It is the
+ * The server's upstream access token per configured server. It is the
  * server's credential and never leaves this process.
+ *
+ * The token is renewed at half its lifetime and used until shortly before it
+ * expires, so an identity provider outage shorter than half a lifetime (a
+ * single-replica Keycloak restart takes about a minute; tokens live 15) never
+ * reaches a run: a failed renewal keeps serving the cached token and retries.
+ * After the first use the cache renews on a timer, so a run that starts during
+ * an outage after a quiet period still finds a valid token. One token request
+ * per server is in flight at a time.
  */
-export function createRunMcpTokenCache(deps: RunMcpTokenDeps = {}) {
+export function createRunMcpTokenCache(deps: RunMcpTokenCacheDeps = {}) {
   const now = deps.now ?? (() => Date.now());
-  const cached = new Map<string, { token: string; refreshAt: number }>();
+  const setTimer = deps.setTimer ?? defaultTimer;
+  const cached = new Map<string, { token: string; refreshAt: number; usableUntil: number }>();
   const pending = new Map<string, Promise<RunMcpTokenResult>>();
+  const timers = new Map<string, { clear(): void }>();
+
+  const usable = (name: string) => {
+    const hit = cached.get(name);
+    return hit && now() < hit.usableUntil ? hit : null;
+  };
+  const schedule = (server: RunMcpServerConfig, ms: number) => {
+    timers.get(server.name)?.clear();
+    timers.set(server.name, setTimer(() => {
+      timers.delete(server.name);
+      refresh(server).catch(() => undefined);
+    }, Math.max(0, ms)));
+  };
+  const refresh = (server: RunMcpServerConfig): Promise<RunMcpTokenResult> => {
+    let flight = pending.get(server.name);
+    if (flight) return flight;
+    flight = requestRunMcpToken(server, deps).then((result) => {
+      if ("token" in result) {
+        const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
+        const issuedAt = now();
+        cached.set(server.name, {
+          token: result.token,
+          refreshAt: issuedAt + (result.expiresInSeconds / 2) * 1000,
+          usableUntil: issuedAt + (result.expiresInSeconds - margin) * 1000,
+        });
+        schedule(server, (result.expiresInSeconds / 2) * 1000);
+        return result;
+      }
+      const hit = usable(server.name);
+      if (!hit) cached.delete(server.name);
+      deps.onRefreshFailed?.(server, result.reason, hit !== null);
+      schedule(server, FAILED_REFRESH_RETRY_MS);
+      return hit ? { token: hit.token, expiresInSeconds: (hit.usableUntil - now()) / 1000 } : result;
+    }).finally(() => pending.delete(server.name));
+    pending.set(server.name, flight);
+    return flight;
+  };
+
   return {
     async get(server: RunMcpServerConfig): Promise<RunMcpTokenResult> {
-      const hit = cached.get(server.name);
-      if (hit && now() < hit.refreshAt) return { token: hit.token, expiresInSeconds: (hit.refreshAt - now()) / 1000 };
-      let flight = pending.get(server.name);
-      if (!flight) {
-        flight = requestRunMcpToken(server, deps).then((result) => {
-          if ("token" in result) {
-            const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
-            cached.set(server.name, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
-          } else {
-            cached.delete(server.name);
-          }
-          return result;
-        }).finally(() => pending.delete(server.name));
-        pending.set(server.name, flight);
-      }
-      return flight;
+      const hit = usable(server.name);
+      if (!hit) return refresh(server);
+      // Renew in the background; this request keeps the still-valid token.
+      if (now() >= hit.refreshAt) refresh(server).catch(() => undefined);
+      return { token: hit.token, expiresInSeconds: (hit.usableUntil - now()) / 1000 };
     },
     /** Drop a token the upstream rejected; the next request obtains a new one. */
     invalidate(server: RunMcpServerConfig, token: string) {
       if (cached.get(server.name)?.token === token) cached.delete(server.name);
+    },
+    /** Stop renewal timers (tests). */
+    stop() {
+      for (const timer of timers.values()) timer.clear();
+      timers.clear();
     },
   };
 }
