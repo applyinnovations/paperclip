@@ -65,9 +65,15 @@ if $fhs_ci; then
       if [ -x "$bin" ] && [ ! -e "/usr/bin/$name" ]; then ln -s "$bin" "/usr/bin/$name"; fi
     done
   done
-  # Ubuntu has /bin/bash; nixos/nix ships only /bin/sh. Sandbox fixtures spawn
-  # "bash" as /bin/bash (execution-target-sandbox.test.ts run-log streaming).
-  if [ ! -e /bin/bash ] && [ -e /usr/bin/bash ]; then ln -s /usr/bin/bash /bin/bash; fi
+  # Ubuntu merges /bin into /usr/bin; nixos/nix ships only /bin/sh. Upstream
+  # code and fixtures call tools by absolute /bin path: /bin/bash (sandbox
+  # run-log streaming), /bin/ps (packages/db test-process-tree.ts, which the
+  # shared-Postgres wrapper of every test-full shard polls on shutdown).
+  # Mirror the merge so every linked tool also answers at /bin/<name>.
+  for bin in /usr/bin/*; do
+    name=${bin##*/}
+    if [ -x "$bin" ] && [ ! -e "/bin/$name" ]; then ln -s "$bin" "/bin/$name"; fi
+  done
 fi
 
 # Runs and times a command, returning its status: under set -e a failed step
