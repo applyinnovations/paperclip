@@ -39,7 +39,22 @@ if [ -z "${XLAB_GLIBC:-}" ] || ! command -v cargo >/dev/null 2>&1 || ! command -
   # git checkout, Nix copies the whole repository (15,000 files) into the
   # store first, and again after every edit, which also misses the eval
   # cache: 14 s cold and 5 s per edit, against 1.5 s and 1.2 s this way.
+  # nix develop points TMPDIR at a new /tmp/nix-shell.XXXXXX on every call
+  # and never removes it. Caches keyed under os.tmpdir() (the migrated
+  # embedded-Postgres template, Node's compile cache) were then rebuilt on
+  # every run, adding 10-20 s to each DB suite, and ~94 MB was left behind
+  # per run. Remember the caller's TMPDIR so the toolchain can restore it.
+  export XLAB_DEV_OUTER_TMPDIR=${TMPDIR:-/tmp}
   exec nix develop "path:$root/.xlab" --command "$root/.xlab/dev.sh" "$@"
+fi
+
+if [ -n "${XLAB_DEV_OUTER_TMPDIR:-}" ]; then
+  if [ "${TMPDIR:-}" != "$XLAB_DEV_OUTER_TMPDIR" ] && [ -d "${TMPDIR:-}" ]; then
+    # Nothing has used the per-call directory yet; drop it while it is empty.
+    rmdir "$TMPDIR" 2>/dev/null || true
+  fi
+  export TMPDIR=$XLAB_DEV_OUTER_TMPDIR TMP=$XLAB_DEV_OUTER_TMPDIR TEMP=$XLAB_DEV_OUTER_TMPDIR TEMPDIR=$XLAB_DEV_OUTER_TMPDIR
+  unset XLAB_DEV_OUTER_TMPDIR
 fi
 
 log() { printf '::: %s\n' "$*" >&2; }
