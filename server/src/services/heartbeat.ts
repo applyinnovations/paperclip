@@ -4200,16 +4200,18 @@ export function heartbeatService(
           and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed")))));
     const needsRelease = new Set(leasesToRelease.map(lease => lease.runId));
     for (const run of runs) {
-      if (!isHeartbeatRunTerminalStatus(run.status) || liveRunExecutions.has(run.id) ||
-          adapterExecutionControls.has(run.id) || processRunCancellationSettlements.has(run.id) ||
-          (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())) return false;
+      const reason = !isHeartbeatRunTerminalStatus(run.status) ? "run_not_terminal" as const
+        : liveRunExecutions.has(run.id) || adapterExecutionControls.has(run.id) ? "run_executing_in_this_process" as const
+        : processRunCancellationSettlements.has(run.id) ? "run_cancellation_settling" as const
+        : run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date() ? "controller_lease_held" as const : null;
+      if (reason) { options.onBlocked?.({ reason, runId: run.id, runStatus: run.status }); return false; }
       if (needsRelease.has(run.id)) {
         // Retry incomplete cleanup after a run becomes terminal.
         await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId,
           agentId: run.agentId, status: run.status, providerResourceDisposition: "destroy" });
       }
     }
-    return agentExecutionsHaveStopped(db, agentIds);
+    return agentExecutionsHaveStopped(db, agentIds, options.onBlocked);
   }
 
   return {

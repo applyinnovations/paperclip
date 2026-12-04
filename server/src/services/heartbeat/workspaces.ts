@@ -2373,22 +2373,29 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
     });
   }
 
+  if (reuseFailure) throw new Error(reuseFailure);
   if (!restored) {
-    reuseFailure =
-      reuseFailure ??
+    // Nothing to restore (the workspace is archived, closed or gone): every
+    // retry fails the same way until someone repairs the workspace or changes
+    // the issue's binding, so it is a validation failure, not a transient
+    // `setup_failed` for retries and stall wakes to repeat.
+    throw new WorkspaceValidationFailure(
       formatInheritedExecutionWorkspaceReuseFailure({
         reason: "inherited_workspace_reuse_unavailable",
         issueRef: input.issueRef,
         runId: input.runId,
         executionWorkspaceId: input.existingExecutionWorkspaceId,
         workspaceConfigFreshness: input.workspaceConfigFreshness,
-      });
-  }
-
-  if (reuseFailure) throw new Error(reuseFailure);
-  if (!restored) {
-    throw new Error(
-      "Expected restored execution workspace after reuse fallback handling",
+      }),
+      {
+        workspaceValidation: {
+          reason: "inherited_workspace_reuse_unavailable",
+          issueId: input.issueRef?.id ?? null,
+          issueIdentifier: input.issueRef?.identifier ?? null,
+          issueExecutionWorkspaceId: input.existingExecutionWorkspaceId ?? null,
+          fingerprint: `inherited_workspace_reuse_unavailable:${input.existingExecutionWorkspaceId ?? "unknown"}`,
+        },
+      },
     );
   }
 

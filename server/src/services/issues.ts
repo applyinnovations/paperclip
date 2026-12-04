@@ -10806,13 +10806,16 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
           // The project's default stages (e.g. review) apply unless the issue
-          // brings stages of its own.
+          // brings stages of its own, or the issue is assigned to a person at
+          // creation: a hand-off to a human has no build to review, so it
+          // keeps only the stages the caller gave it (none means null).
           // Read from the stored policy, not the gated one: these defaults
           // apply whether or not isolated workspaces are enabled.
           const projectIssueDefaults =
             parseProjectExecutionWorkspacePolicy(selectedProject.executionWorkspacePolicy)?.defaultIssueExecutionPolicy;
           const canSkipProjectDefaultStages =
-            Boolean(skipProjectDefaultExecutionStages) && !issueData.createdByAgentId;
+            (Boolean(skipProjectDefaultExecutionStages) && !issueData.createdByAgentId) ||
+            Boolean(issueData.assigneeUserId);
           if (projectIssueDefaults && !canSkipProjectDefaultStages) {
             issueData.executionPolicy = applyProjectDefaultExecutionPolicy(
               issueData.executionPolicy,

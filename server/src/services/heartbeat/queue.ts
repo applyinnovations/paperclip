@@ -198,7 +198,7 @@ import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
-import { crashPoint } from "@paperclipai/shared/crash-points";
+import { crashPoint, CrashPointReached } from "@paperclipai/shared/crash-points";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
@@ -389,6 +389,16 @@ export async function claimDueTimerHeartbeatForAgent(
   return { wasFirstHeartbeat: !agent.lastHeartbeatAt };
 }
 
+
+// Drizzle wraps driver errors, so the SQLSTATE is on `cause.code` and the
+// top-level `code` is usually empty. Surface whichever is set.
+function postClaimErrorCauseCode(err: unknown): string | undefined {
+  const read = (value: unknown) => {
+    const code = (value as { code?: unknown } | null | undefined)?.code;
+    return typeof code === "string" && code.length > 0 ? code : undefined;
+  };
+  return read((err as { cause?: unknown } | null | undefined)?.cause) ?? read(err);
+}
 
 /** Queue admission and dispatch share the service lifecycle callbacks and execution ownership. */
 export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDependencies) {
@@ -1579,30 +1589,59 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
     if (!claimed) return null;
 
-    publishLiveEvent({
-      companyId: claimed.companyId,
-      type: "heartbeat.run.status",
-      payload: {
-        runId: claimed.id,
-        agentId: claimed.agentId,
-        status: claimed.status,
-        invocationSource: claimed.invocationSource,
-        triggerDetail: claimed.triggerDetail,
-        error: claimed.error ?? null,
-        errorCode: claimed.errorCode ?? null,
-        startedAt: claimed.startedAt
-          ? new Date(claimed.startedAt).toISOString()
-          : null,
-        finishedAt: claimed.finishedAt
-          ? new Date(claimed.finishedAt).toISOString()
-          : null,
-      },
+    // The claim transaction has committed: this run is `running` and the issue
+    // execution lock is bound when this agent owns the issue. Everything below
+    // is a follow-up that is safe to skip: run completion settles the wake
+    // request, and a skipped stamp leaves no lock pointing at this run that the
+    // run itself won't release. None of it may reject, because a rejected
+    // claim is never dispatched, leaving the run `running` with nothing
+    // executing it. Log and return the claimed row so the caller dispatches it.
+    const runPostClaimStep = async (step: string, effect: () => unknown) => {
+      try {
+        await effect();
+      } catch (err) {
+        if (err instanceof CrashPointReached) throw err;
+        logger.error(
+          {
+            err,
+            causeCode: postClaimErrorCauseCode(err),
+            step,
+            runId: claimed.id,
+            agentId: claimed.agentId,
+            companyId: claimed.companyId,
+          },
+          "queued heartbeat run post-claim step failed; dispatching the claimed run anyway",
+        );
+      }
+    };
+
+    await runPostClaimStep("publish_run_status", () => {
+      publishLiveEvent({
+        companyId: claimed.companyId,
+        type: "heartbeat.run.status",
+        payload: {
+          runId: claimed.id,
+          agentId: claimed.agentId,
+          status: claimed.status,
+          invocationSource: claimed.invocationSource,
+          triggerDetail: claimed.triggerDetail,
+          error: claimed.error ?? null,
+          errorCode: claimed.errorCode ?? null,
+          startedAt: claimed.startedAt
+            ? new Date(claimed.startedAt).toISOString()
+            : null,
+          finishedAt: claimed.finishedAt
+            ? new Date(claimed.finishedAt).toISOString()
+            : null,
+        },
+      });
+      publishRunLifecyclePluginEvent(claimed);
     });
-    publishRunLifecyclePluginEvent(claimed);
 
     if (!nativeReviewContext) {
       crashPoint("wake.claim.after_run_running_before_wakeup_claimed");
-      await setWakeupStatus(claimed.wakeupRequestId, "claimed", { claimedAt });
+      await runPostClaimStep("wakeup_claimed", () =>
+        setWakeupStatus(claimed.wakeupRequestId, "claimed", { claimedAt }));
     }
 
     // Fix A (lazy locking): stamp executionRunId now that the run is actually running,
@@ -1614,34 +1653,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       !nativeReviewContext && claimedIssueId &&
       claimedWakeReason !== "source_scoped_recovery_action"
     ) {
-      const claimedAgent = await getAgent(claimed.agentId);
-      await db
-        .update(issues)
-        .set({
-          executionRunId: claimed.id,
-          executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
-          executionLockedAt: claimedAt,
-          updatedAt: claimedAt,
-        })
-        .where(
-          and(
-            eq(issues.id, claimedIssueId),
-            eq(issues.companyId, claimed.companyId),
-            // Mention/context runs can touch an issue, but only the current assignee
-            // owns the issue execution lock shown as the active run.
-            eq(issues.assigneeAgentId, claimed.agentId),
-            ["native_safe_replacement", "native_provider_overloaded"].includes(claimed.scheduledRetryReason ?? "")
-              ? or(
-                  isNull(issues.checkoutRunId),
-                  eq(issues.checkoutRunId, claimed.id),
-                )
-              : undefined,
-            or(
-              isNull(issues.executionRunId),
-              eq(issues.executionRunId, claimed.id),
+      await runPostClaimStep("execution_lock_stamp", async () => {
+        const claimedAgent = await getAgent(claimed.agentId);
+        await db
+          .update(issues)
+          .set({
+            executionRunId: claimed.id,
+            executionAgentNameKey: normalizeAgentNameKey(claimedAgent?.name),
+            executionLockedAt: claimedAt,
+            updatedAt: claimedAt,
+          })
+          .where(
+            and(
+              eq(issues.id, claimedIssueId),
+              eq(issues.companyId, claimed.companyId),
+              // Mention/context runs can touch an issue, but only the current assignee
+              // owns the issue execution lock shown as the active run.
+              eq(issues.assigneeAgentId, claimed.agentId),
+              ["native_safe_replacement", "native_provider_overloaded"].includes(claimed.scheduledRetryReason ?? "")
+                ? or(
+                    isNull(issues.checkoutRunId),
+                    eq(issues.checkoutRunId, claimed.id),
+                  )
+                : undefined,
+              or(
+                isNull(issues.executionRunId),
+                eq(issues.executionRunId, claimed.id),
+              ),
             ),
-          ),
-        );
+          );
+      });
     }
 
     return claimed;

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parent / "intake-push.sh"
-TAG = "v2026.1106.0"
+BRANCH = "intake/checkpoint-20261207"
 
 
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
@@ -27,12 +27,11 @@ class IntakePushTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = pathlib.Path(tmp.name)
-        # Upstream: master with a release tag and a later commit.
+        # Upstream: master with a green checkpoint commit and a later one.
         self.up = self.dir / "upstream"
         git(self.dir, "init", "--quiet", "-b", "master", str(self.up))
         self.base = self.commit(self.up, "base")
-        self.release = self.commit(self.up, "release")
-        git(self.up, "tag", TAG)
+        self.checkpoint = self.commit(self.up, "checkpoint")
         self.head = self.commit(self.up, "after")
         # Fork: master behind upstream, xlab at the base plus a patch.
         self.fork = self.dir / "fork.git"
@@ -40,7 +39,8 @@ class IntakePushTest(unittest.TestCase):
         git(self.up, "push", "--quiet", str(self.fork), f"{self.base}:refs/heads/master", f"{self.base}:refs/heads/xlab")
         self.plan = self.dir / "plan"
         self.plan.mkdir()
-        (self.plan / "tag").write_text(TAG + "\n")
+        (self.plan / "branch").write_text(BRANCH + "\n")
+        (self.plan / "sha").write_text(self.checkpoint + "\n")
         self.work = self.dir / "work"
         self.work.mkdir()
 
@@ -57,28 +57,28 @@ class IntakePushTest(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.fork), "rev-parse", "--verify", "--quiet", name],
                               env=ENV, capture_output=True, text=True).stdout.strip()
 
-    def test_fast_forwards_master_and_pushes_release_branch(self):
+    def test_fast_forwards_master_and_pushes_checkpoint_branch(self):
         result = self.run_push()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ref("refs/heads/master"), self.head)
-        self.assertEqual(self.ref(f"refs/heads/upstream/{TAG}"), self.release)
-        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["pushed-tag"])
-        self.assertEqual((self.work / "pushed-tag").read_text(), TAG + "\n")
+        self.assertEqual(self.ref(f"refs/heads/{BRANCH}"), self.checkpoint)
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), ["pushed-branch"])
+        self.assertEqual((self.work / "pushed-branch").read_text(), BRANCH + "\n")
 
-    def test_without_a_planned_release_only_master_moves(self):
-        (self.plan / "tag").unlink()
+    def test_without_a_planned_checkpoint_only_master_moves(self):
+        (self.plan / "branch").unlink()
         result = self.run_push()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.ref("refs/heads/master"), self.head)
-        self.assertEqual(self.ref(f"refs/heads/upstream/{TAG}"), "")
+        self.assertEqual(self.ref(f"refs/heads/{BRANCH}"), "")
         self.assertEqual(list(self.work.iterdir()), [])
 
-    def test_release_already_in_xlab_is_not_pushed(self):
-        git(self.up, "push", "--quiet", "--force", str(self.fork), f"{self.release}:refs/heads/xlab")
+    def test_checkpoint_already_in_xlab_is_not_pushed(self):
+        git(self.up, "push", "--quiet", "--force", str(self.fork), f"{self.checkpoint}:refs/heads/xlab")
         result = self.run_push()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.ref(f"refs/heads/upstream/{TAG}"), "")
-        self.assertFalse((self.work / "pushed-tag").exists())
+        self.assertEqual(self.ref(f"refs/heads/{BRANCH}"), "")
+        self.assertFalse((self.work / "pushed-branch").exists())
 
     def test_diverged_master_is_refused(self):
         clone = self.dir / "clone"
@@ -91,13 +91,33 @@ class IntakePushTest(unittest.TestCase):
         self.assertEqual(self.ref("refs/heads/master"), diverged)
         self.assertEqual(list(self.work.iterdir()), [])
 
-    def test_unexpected_tag_is_refused(self):
-        (self.plan / "tag").write_text("master\n")
-        result = self.run_push()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unexpected release tag", result.stderr)
-        self.assertEqual(self.ref("refs/heads/upstream/master"), "")
-        self.assertFalse((self.work / "pushed-tag").exists())
+    def test_commit_not_on_upstream_master_is_refused(self):
+        # The plan cannot make the deploy key push anything but upstream's commits.
+        git(self.up, "checkout", "--quiet", "-b", "side", self.base)
+        side = self.commit(self.up, "side")
+        git(self.up, "checkout", "--quiet", "master")
+        for sha in (side, "f" * 40):
+            with self.subTest(sha):
+                (self.plan / "sha").write_text(sha + "\n")
+                result = self.run_push()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not a commit on upstream master", result.stderr)
+                self.assertEqual(self.ref(f"refs/heads/{BRANCH}"), "")
+                self.assertFalse((self.work / "pushed-branch").exists())
+
+    def test_unexpected_branch_or_sha_is_refused(self):
+        cases = {"branch": ("branch", "xlab\n", "unexpected checkpoint branch"),
+                 "sha": ("sha", "master\n", "unexpected checkpoint sha")}
+        for name, (file, text, error) in cases.items():
+            with self.subTest(name):
+                (self.plan / "branch").write_text(BRANCH + "\n")
+                (self.plan / "sha").write_text(self.checkpoint + "\n")
+                (self.plan / file).write_text(text)
+                result = self.run_push()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(self.ref("refs/heads/xlab"), self.base)
+                self.assertFalse((self.work / "pushed-branch").exists())
 
 
 if __name__ == "__main__":

@@ -53,6 +53,17 @@ import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessi
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
 import {
+  checkPodIdentity,
+  isExecWithoutExitCode,
+  isFinalPodLoss,
+  isSignalExit,
+  LostSandboxRegistry,
+  readPodUid,
+  sandboxLostMessage,
+  sandboxTerminatingMessage,
+} from "./pod-identity.js";
+import { SANDBOX_RELEASE_GRACE_SEC } from "./sandbox-prestop.js";
+import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
   NETWORK_EGRESS_GRANT_PATH,
@@ -124,6 +135,22 @@ function getOrCreateUploadInterceptor(leaseId: string): FastUploadInterceptor {
 // lease then re-confirms readiness from scratch.
 const readySandboxesByLease = new Set<string>();
 
+// Leases whose Sandbox pod was deleted, replaced or is terminating, observed
+// during this worker's lifetime. Never exec into such a lease again: the
+// controller may already have recreated an empty pod under the same name.
+const lostSandboxes = new LostSandboxRegistry();
+
+function leasePodUid(metadata: Record<string, unknown> | null | undefined): string | null {
+  const uid = metadata?.podUid;
+  return typeof uid === "string" && uid.length > 0 ? uid : null;
+}
+
+function forgetLeaseState(providerLeaseId: string): void {
+  uploadInterceptorsByLease.delete(providerLeaseId);
+  readySandboxesByLease.delete(providerLeaseId);
+  lostSandboxes.forget(providerLeaseId);
+}
+
 // How long onEnvironmentResumeLease waits for an existing Sandbox pod to
 // report Ready before declaring the lease non-resumable. Deliberately short:
 // this is a liveness check on an already-provisioned pod, not a fresh
@@ -184,9 +211,13 @@ async function resolveSyncPodExec(
   const clients = makeKubeClients(kc);
   const timeoutMs = config.podActivityDeadlineSec * 1000;
 
+  const lostReason = lostSandboxes.reason(lease.providerLeaseId);
+  if (lostReason) throw new Error(sandboxLostMessage(lostReason).trim());
+
   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
-  if (!readySandboxesByLease.has(lease.providerLeaseId)) {
+  const firstUse = !readySandboxesByLease.has(lease.providerLeaseId);
+  if (firstUse) {
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, lease.providerLeaseId, {
       timeoutMs,
       pollMs: 2000,
@@ -200,6 +231,18 @@ async function resolveSyncPodExec(
       : await sandboxCrOrchestrator.findPod(clients, namespace, lease.providerLeaseId);
   if (!podName) {
     throw new Error("Kubernetes file sync could not resolve the Sandbox pod name.");
+  }
+  // A sync into (or out of) a replacement pod would move an empty workspace.
+  // A terminating pod still held by its preStop hook is the lease's own: the
+  // post-run export reads the workspace back from it.
+  const expectedUid = leasePodUid(lease.metadata);
+  if (firstUse && expectedUid) {
+    const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
+    if (!identity.ok && isFinalPodLoss(identity)) {
+      lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+      readySandboxesByLease.delete(lease.providerLeaseId);
+      throw new Error(sandboxLostMessage(identity.reason).trim());
+    }
   }
 
   // Bind the streaming exec: raw tar bytes move over stdin/stdout straight to and
@@ -283,6 +326,29 @@ const TERMINATION_CONFIRM_TIMEOUT_MS = 60_000;
  * deadline there is no receipt, and the host retries the release, which then
  * confirms. A receipt must never stand for a delete request alone.
  */
+/**
+ * A Sandbox pod deleted mid-run is held by its preStop hook for the grace
+ * period so the host can export the workspace (sandbox-prestop.ts). Once the
+ * lease is released the host is done with it: delete the pod again with a
+ * short grace period so it (and the node capacity a preemptor waits for) goes
+ * now. Best effort; the grace period bounds the wait either way.
+ */
+async function endSandboxPodGracePeriod(
+  clients: ReturnType<typeof makeKubeClients>,
+  namespace: string,
+  podName: string,
+): Promise<void> {
+  try {
+    await clients.core.deleteNamespacedPod({
+      namespace,
+      name: podName,
+      gracePeriodSeconds: SANDBOX_RELEASE_GRACE_SEC,
+    });
+  } catch {
+    // 404: already gone. Anything else: the grace period still bounds it.
+  }
+}
+
 async function terminationReceiptOnceGone(
   clients: ReturnType<typeof makeKubeClients>,
   input: { namespace: string; name: string; backend: "sandbox-cr" | "job"; podName: string | null },
@@ -527,6 +593,7 @@ const plugin = definePlugin({
           imagePullSecrets: config.imagePullSecrets,
           activeDeadlineSec: config.podActivityDeadlineSec,
           shutdownTime: new Date(shutdown.shutdownMs).toISOString(),
+          terminationGraceSec: config.podTerminationGraceSec,
         })
       : buildJobManifest({
           namespace,
@@ -627,11 +694,17 @@ const plugin = definePlugin({
     }
 
     const podName = await orchestrator.findPod(clients, namespace, jobName);
+    // Pin the lease to this exact pod: the controller recreates a deleted pod
+    // under the same name, and that replacement must never pass for this one.
+    const podUid = isSandboxCrBackend && podName
+      ? await readPodUid(clients, namespace, podName)
+      : null;
 
     const leaseMetadata: KubernetesLeaseMetadata = {
       namespace,
       jobName,
       podName,
+      podUid,
       secretName,
       phase: "Pending",
       backend: config.backend,
@@ -695,6 +768,7 @@ const plugin = definePlugin({
       namespace,
       name: params.providerLeaseId,
       backend: leaseBackend,
+      expectedPodUid: leasePodUid(params.leaseMetadata),
       readyTimeoutMs: RESUME_READY_TIMEOUT_MS,
       pollMs: RESUME_READY_POLL_MS,
     });
@@ -705,6 +779,7 @@ const plugin = definePlugin({
       // is gone or terminally failed can never be revived in place. Gone = not
       // resumable, by design. Returning providerLeaseId: null tells the server
       // the lease expired so it falls back to a fresh acquireLease.
+      forgetLeaseState(params.providerLeaseId);
       return {
         providerLeaseId: null,
         metadata: { expired: true, reason: check.reason },
@@ -735,6 +810,8 @@ const plugin = definePlugin({
       namespace,
       jobName: params.providerLeaseId,
       podName: check.podName,
+      // Keep the recorded UID; a legacy lease adopts the UID just verified.
+      podUid: leasePodUid(params.leaseMetadata) ?? check.podUid,
       secretName,
       phase: check.phase,
       backend: leaseBackend,
@@ -813,8 +890,7 @@ const plugin = definePlugin({
     // Drop the FastUploadInterceptor associated with THIS lease (only).
     // Each lease has its own interceptor instance via uploadInterceptorsByLease,
     // so unrelated concurrent leases keep their in-flight buffers intact.
-    uploadInterceptorsByLease.delete(params.providerLeaseId);
-    readySandboxesByLease.delete(params.providerLeaseId);
+    forgetLeaseState(params.providerLeaseId);
     await loginPtySessions.forgetLease(params.providerLeaseId);
 
     try {
@@ -825,13 +901,17 @@ const plugin = definePlugin({
         ?? (err as { code?: number; statusCode?: number }).statusCode;
       if (code !== 404) throw err;
     }
+    const releasedPodName = typeof params.leaseMetadata?.podName === "string" && params.leaseMetadata.podName
+      ? params.leaseMetadata.podName
+      : null;
+    if (leaseBackend === "sandbox-cr" && releasedPodName) {
+      await endSandboxPodGracePeriod(clients, namespace, releasedPodName);
+    }
     return terminationReceiptOnceGone(clients, {
       namespace,
       name: params.providerLeaseId,
       backend: leaseBackend,
-      podName: typeof params.leaseMetadata?.podName === "string" && params.leaseMetadata.podName
-        ? params.leaseMetadata.podName
-        : null,
+      podName: releasedPodName,
     });
   },
 
@@ -860,8 +940,7 @@ const plugin = definePlugin({
 
     // Clear per-lease in-memory state up front, regardless of what the
     // cluster says — the lease is dead either way.
-    uploadInterceptorsByLease.delete(params.providerLeaseId);
-    readySandboxesByLease.delete(params.providerLeaseId);
+    forgetLeaseState(params.providerLeaseId);
     await loginPtySessions.forgetLease(params.providerLeaseId);
 
     const kc = createKubeConfig({
@@ -878,6 +957,7 @@ const plugin = definePlugin({
       backend: leaseBackend,
       podName,
       secretName,
+      ...(leaseBackend === "sandbox-cr" ? { podGracePeriodSec: SANDBOX_RELEASE_GRACE_SEC } : {}),
     });
     return terminationReceiptOnceGone(clients, {
       namespace,
@@ -979,6 +1059,42 @@ const plugin = definePlugin({
       // block for up to twice the requested timeout.
       const executeStartedAt = Date.now();
 
+      const expectedPodUid = leasePodUid(lease.metadata);
+      type SandboxLoss = { reason: string; final: boolean };
+      // `final: false` is a terminating pod whose container the preStop hook
+      // still holds: the run is over, but its workspace can still be exported.
+      const sandboxLostResult = (loss: SandboxLoss, lostPodName: string | null) => ({
+        exitCode: null,
+        timedOut: false,
+        stdout: "",
+        stderr: loss.final ? sandboxLostMessage(loss.reason) : sandboxTerminatingMessage(loss.reason),
+        metadata: {
+          provider: "kubernetes",
+          backend: "sandbox-cr",
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          podName: lostPodName,
+          sandboxLost: { reason: loss.reason, workspaceExportable: !loss.final },
+        },
+      });
+      // After an exec failed without a command exit code, or was killed by a
+      // signal, find out whether the pod itself is going away. Only a confirmed
+      // final loss marks the lease; an API error leaves the original result.
+      const leaseId = lease.providerLeaseId;
+      const confirmSandboxLost = async (target: string): Promise<SandboxLoss | null> => {
+        const identity = await checkPodIdentity(clients, namespace, target, expectedPodUid).catch(() => null);
+        if (!identity || identity.ok) return null;
+        const final = isFinalPodLoss(identity);
+        if (final) {
+          lostSandboxes.mark(leaseId, identity.reason);
+          readySandboxesByLease.delete(leaseId);
+        }
+        return { reason: identity.reason, final };
+      };
+
+      const knownLost = lostSandboxes.reason(lease.providerLeaseId);
+      if (knownLost) return sandboxLostResult({ reason: knownLost, final: true }, podName);
+
       if (!podAlreadyKnownReady) {
         try {
           await sandboxCrOrchestrator.waitForCompletion(
@@ -1047,6 +1163,19 @@ const plugin = definePlugin({
         };
       }
 
+      // First exec on this lease in this worker (fresh worker, or the pod was
+      // just observed Ready): make sure it is still the pod the lease started
+      // on, not an empty replacement under the same name. A terminating pod
+      // still held by its preStop hook is the lease's own (workspace export).
+      if (!podAlreadyKnownReady && expectedPodUid) {
+        const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
+        if (!identity.ok && isFinalPodLoss(identity)) {
+          lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+          readySandboxesByLease.delete(lease.providerLeaseId);
+          return sandboxLostResult({ reason: identity.reason, final: true }, podName);
+        }
+      }
+
       // Build the command to exec. The adapter passes shell invocations as
       // `command: "sh", args: ["-c", "<script>"]` — must combine both, NOT
       // drop args. If only command is present (no args), wrap in a login shell.
@@ -1113,6 +1242,9 @@ const plugin = definePlugin({
               flushTimeoutMs,
             );
           } catch (err) {
+            // The flush may have failed because the pod went away.
+            const loss = await confirmSandboxLost(podName);
+            if (loss) return sandboxLostResult(loss, podName);
             const flushMetadata = {
               provider: "kubernetes",
               backend: "sandbox-cr",
@@ -1188,6 +1320,9 @@ const plugin = definePlugin({
           remainingTimeoutMs,
         );
       } catch (err) {
+        // The WebSocket may have dropped because the pod went away.
+        const loss = await confirmSandboxLost(podName);
+        if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
         // the caller can retry instead of hanging forever. A connection-level
         // failure to reach the API server (for example during a control-plane
@@ -1207,6 +1342,16 @@ const plugin = definePlugin({
           stderr: execStderr,
           metadata: execMetadata,
         };
+      }
+
+      // A command killed by a signal may be the run the preStop hook stopped
+      // because the pod is being deleted (preemption, eviction, shutdownTime).
+      if (isExecWithoutExitCode(execResult.stderr) || isSignalExit(execResult.exitCode)) {
+        const loss = await confirmSandboxLost(podName);
+        if (loss) {
+          const lost = sandboxLostResult(loss, podName);
+          return { ...lost, stdout: execResult.stdout, stderr: `${execResult.stderr}${lost.stderr}` };
+        }
       }
 
       return {

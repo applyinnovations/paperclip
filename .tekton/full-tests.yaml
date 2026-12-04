@@ -32,8 +32,8 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   timeouts:
-    # The lanes' 210m plus 10m for the pipeline's own start and finish.
-    pipeline: 220m
+    # The lanes' 480m plus 10m for the pipeline's own start and finish.
+    pipeline: 490m
   taskRunSpecs:
     - pipelineTaskName: lanes
       podTemplate:
@@ -48,6 +48,9 @@ spec:
         # lane pod asks for 12.5 GiB. Beside the 22-38 GiB that other pods
         # request on each worker at night, that is about one lane per node
         # at a time, so the five lanes run in about three waves.
+        # test-full-nhfbp (1 Dec 2026) peaked at 7.9 and 7.3 GiB for lanes
+        # 3 and 4, but lane 4 reached 11.2 GiB the night before: the peak
+        # varies by night, so the request stays at the highest one seen.
         - name: run
           computeResources:
             requests: { cpu: "3", memory: 12Gi }
@@ -61,13 +64,22 @@ spec:
     tasks:
       - name: lanes
         # A TaskRun's clock starts when it is created, not when its pod is
-        # scheduled, so a lane's timeout must cover the waves before it as
-        # well as its own run. In test-full-2d5zs the lanes that finished ran
-        # 44-67 minutes; lane 3 waited 72 minutes for room, and lanes 3 and 4
-        # hit the 90m timeout while still running. In test-full-mpg79, with
-        # three lanes sharing one node, lane 3 ran 85 minutes. Three waves of
-        # about 67 minutes is 201 minutes; 210m adds slack for a slow lane.
-        timeout: 210m
+        # scheduled, so a lane's timeout must cover its wait for room and the
+        # waves before it as well as its own run. Lanes run 44-85 minutes
+        # (test-full-2d5zs, test-full-mpg79). In test-full-nhfbp (1 Dec 2026,
+        # started 15:00Z) other pods left at most 12.4 GiB unrequested on
+        # each worker until about 17:00Z. Only one lane at a time got room,
+        # on rigel: lane 3 at 15:10Z and lane 4 at 16:30Z. Sirius had no room
+        # for a lane until about 18:00Z. Lanes 1 and 5 started at about
+        # 17:55Z, lane 2 never started, and all three hit the 210m timeout.
+        # From about 17:00Z, and all night on 30 Nov, each worker had 13-20
+        # GiB unrequested. A wait of up to 3 hours plus three waves of up to
+        # 85 minutes is about 435 minutes; 480m adds slack. The wait uses no
+        # node room: a Pending pod holds nothing on a node. A raised scheduling
+        # priority is not used: without preemption it does not hold freed
+        # room for a 12.5 GiB pod, and with it a lane would evict Paperclip,
+        # agent and PR check pods, which all run at priority 0.
+        timeout: 480m
         taskRef:
           resolver: cluster
           params:

@@ -1728,7 +1728,14 @@ export {
   parseIssueReferenceHref,
   type IssueReferenceMatch,
 } from "./issue-references.js";
-export { REVIEWED_SHA_TRAILER_KEY, parseReviewedSha } from "./reviewed-sha.js";
+export {
+  REVIEWED_SHA_TRAILER_KEY,
+  REVIEWED_TARGET_NO_PR,
+  REVIEWED_TARGET_TRAILER_KEY,
+  parseReviewedSha,
+  parseReviewedShas,
+  parseReviewedTarget,
+} from "./reviewed-sha.js";
 
 export {
   anchorSnapshotToSelector,

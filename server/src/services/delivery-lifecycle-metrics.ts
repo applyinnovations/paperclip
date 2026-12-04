@@ -11,10 +11,18 @@
  * `activity_log` lifecycle events scoped by company — never from mutable
  * current issue state or mutable project assignments — so reopening, hiding,
  * or moving an issue between projects never causes false counter resets.
+ *
+ * Absence of a series must not be the only signal for "zero": every
+ * non-terminated agent is exported on `paperclip_agents` with its current
+ * status (so paused agents are distinguishable from idle ones), each such agent
+ * gets explicit `0` queued/running series on `paperclip_runs_active`, and
+ * `paperclip_delivery_metrics_snapshot_timestamp_seconds` /
+ * `paperclip_delivery_metrics_refresh_failures_total` expose exporter freshness
+ * so a stale cached snapshot is detectable.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { Gauge, type Registry } from "@prometheus-io/client";
+import { Counter, Gauge, type Registry } from "@prometheus-io/client";
 
 export interface IssuePhaseRow {
   company_id: string;
@@ -52,11 +60,21 @@ export interface RunStatusRow {
   cnt: number;
 }
 
+export interface AgentStatusRow {
+  company_id: string;
+  company: string;
+  role: string;
+  agent: string;
+  status: string;
+}
+
 export interface DeliveryLifecycleSnapshot {
   issuePhases: IssuePhaseRow[];
   issueThroughput: IssueThroughputRow[];
   issueAssignees: IssueAssigneeRow[];
   runStatuses: RunStatusRow[];
+  /** Non-terminated agents with their current status. Optional for older snapshot sources. */
+  agents?: AgentStatusRow[];
 }
 
 export interface DeliveryLifecycleMetricsOptions {
@@ -68,6 +86,7 @@ export interface DeliveryLifecycleMetricsOptions {
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "scheduled_retry"]);
+const ZERO_FILLED_RUN_STATUSES = ["queued", "running"] as const;
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 
 function extractRows<T>(result: unknown): T[] {
@@ -103,7 +122,7 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
 `;
 
 export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLifecycleSnapshot> {
-  const [phaseRes, throughputRes, assigneeRes, runRes] = await Promise.all([
+  const [phaseRes, throughputRes, assigneeRes, runRes, agentRes] = await Promise.all([
     db.execute(sql`
       SELECT
         c.id::text AS company_id,
@@ -158,6 +177,17 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       LEFT JOIN agents a ON a.id = r.agent_id
       GROUP BY 1, 2, 3, 4, 5
     `),
+    db.execute(sql`
+      SELECT DISTINCT
+        c.id::text AS company_id,
+        c.name AS company,
+        a.role AS role,
+        a.name AS agent,
+        a.status AS status
+      FROM agents a
+      JOIN companies c ON c.id = a.company_id
+      WHERE a.status <> 'terminated'
+    `),
   ]);
 
   return {
@@ -193,6 +223,13 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       status: String(r.status),
       cnt: Number(r.cnt) || 0,
     })),
+    agents: extractRows<AgentStatusRow>(agentRes).map((r) => ({
+      company_id: String(r.company_id),
+      company: String(r.company),
+      role: String(r.role),
+      agent: String(r.agent),
+      status: String(r.status),
+    })),
   };
 }
 
@@ -208,7 +245,18 @@ export function registerDeliveryLifecycleMetrics(
   const now = options.now ?? (() => Date.now());
   let cached: DeliveryLifecycleSnapshot | null = null;
   let lastLoadedAt = -Infinity;
+  let lastSuccessUnixSeconds: number | null = null;
   let inFlight: Promise<DeliveryLifecycleSnapshot | null> | null = null;
+
+  const refreshFailures = new Counter({
+    name: "paperclip_delivery_metrics_refresh_failures_total",
+    help: "Count of failed delivery lifecycle metrics snapshot loads (the previous snapshot keeps being served).",
+    registers: [registry],
+    async collect() {
+      // Trigger (or join) the refresh so a failure in this scrape is counted in this scrape.
+      await getSnapshot();
+    },
+  });
 
   const getSnapshot = async (): Promise<DeliveryLifecycleSnapshot | null> => {
     const ts = now();
@@ -218,9 +266,11 @@ export function registerDeliveryLifecycleMetrics(
         .then((snap) => {
           cached = snap;
           lastLoadedAt = now();
+          lastSuccessUnixSeconds = lastLoadedAt / 1000;
           return snap;
         })
         .catch((err) => {
+          refreshFailures.inc();
           options.onError?.(err);
           return cached;
         })
@@ -230,6 +280,40 @@ export function registerDeliveryLifecycleMetrics(
     }
     return inFlight;
   };
+
+  const snapshotTimestamp = new Gauge({
+    name: "paperclip_delivery_metrics_snapshot_timestamp_seconds",
+    help: "Unix time in seconds of the last successful delivery lifecycle metrics snapshot load (0 until the first success).",
+    registers: [registry],
+    async collect() {
+      await getSnapshot();
+      this.set(lastSuccessUnixSeconds ?? 0);
+    },
+  });
+
+  const agents = new Gauge({
+    name: "paperclip_agents",
+    help: "1 per non-terminated agent, labelled with its current status (active, idle, running, paused, error, ...).",
+    labelNames: ["company_id", "company", "role", "agent", "status"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.agents) return;
+      for (const row of snap.agents) {
+        this.set(
+          {
+            company_id: row.company_id,
+            company: row.company,
+            role: row.role,
+            agent: row.agent,
+            status: row.status,
+          },
+          1,
+        );
+      }
+    },
+  });
 
   const issuesByPhase = new Gauge({
     name: "paperclip_issues_by_phase",
@@ -367,6 +451,20 @@ export function registerDeliveryLifecycleMetrics(
       const snap = await getSnapshot();
       this.reset();
       if (!snap) return;
+      for (const row of snap.agents ?? []) {
+        for (const status of ZERO_FILLED_RUN_STATUSES) {
+          this.set(
+            {
+              company_id: row.company_id,
+              company: row.company,
+              role: row.role,
+              agent: row.agent,
+              status,
+            },
+            0,
+          );
+        }
+      }
       for (const row of snap.runStatuses) {
         if (!ACTIVE_RUN_STATUSES.has(row.status)) continue;
         this.set(
@@ -407,6 +505,8 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  void snapshotTimestamp;
+  void agents;
   void issuesByPhase;
   void oldestOpenAge;
   void issuesCreatedTotal;
