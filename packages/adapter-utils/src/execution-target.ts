@@ -7,6 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { githubLauncherSource } from "./github-launcher.js";
+import {
+  SANDBOX_POD_SHUTDOWN_HEADROOM_MS,
+  clampLaunchTimeoutMsToSandboxPodShutdown,
+  clampTimeoutResolutionToSandboxPodShutdown,
+} from "./sandbox-pod-shutdown.js";
 import { ACP_PROCESS_TERMINAL_SIGNALS, type ACP_PROCESS_TERMINAL_SOURCES } from "./acpx-engine/constants.js";
 import type { SshRemoteExecutionSpec } from "./ssh.js";
 import {
@@ -220,6 +225,13 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   leaseId?: string | null;
   remoteCwd: string;
   timeoutMs?: number | null;
+  /**
+   * When the provider stops this sandbox (RFC 3339), if known. The adapter run
+   * timeout is cut to end {@link SANDBOX_POD_SHUTDOWN_HEADROOM_MS} before it,
+   * so the adapter stops the agent and post-run restore still has a live pod
+   * (APP-859). Absent or null: no known pod deadline.
+   */
+  podShutdownAt?: string | null;
   runner?: CommandManagedRuntimeRunner;
   /** Host-only provider operation. It is never serialized into the sandbox. */
   getRunnerIngressEndpoint?: (input: {
@@ -601,6 +613,7 @@ export function describeAdapterExecutionTarget(
 export type AdapterExecutionTargetTimeoutSource =
   | "configured"
   | "sandbox_default"
+  | "sandbox_pod_shutdown"
   | "unlimited";
 
 export interface AdapterExecutionTargetTimeoutResolution {
@@ -611,6 +624,17 @@ export interface AdapterExecutionTargetTimeoutResolution {
 }
 
 export function resolveAdapterExecutionTargetTimeout(
+  target: AdapterExecutionTarget | null | undefined,
+  configuredTimeoutSec: number | null | undefined,
+): AdapterExecutionTargetTimeoutResolution {
+  // APP-859: end before the sandbox pod's shutdown, with restore headroom.
+  return clampTimeoutResolutionToSandboxPodShutdown(
+    resolveAdapterExecutionTargetTimeoutIgnoringPodShutdown(target, configuredTimeoutSec),
+    target,
+  );
+}
+
+function resolveAdapterExecutionTargetTimeoutIgnoringPodShutdown(
   target: AdapterExecutionTarget | null | undefined,
   configuredTimeoutSec: number | null | undefined,
 ): AdapterExecutionTargetTimeoutResolution {
@@ -656,6 +680,8 @@ function describeAdapterExecutionTimeoutSource(
       return "configured via adapterConfig.timeoutSec";
     case "sandbox_default":
       return "sandbox default";
+    case "sandbox_pod_shutdown":
+      return `cut to end ${SANDBOX_POD_SHUTDOWN_HEADROOM_MS / 60_000} min before the sandbox pod shuts down`;
     case "unlimited":
       return "no adapter wall-clock timeout";
   }
@@ -938,6 +964,12 @@ export async function runAdapterExecutionTargetProcess(
       phase: "adapter_startup",
       message: "Starting adapter in environment",
     });
+    // APP-859: measured after the awaited progress callback, right before
+    // launch; throws rather than launch on no budget.
+    const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(
+      options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
+      target,
+    );
     const runLogTail = options.runLogTail?.create() ?? null;
     const idleMonitor = createIdleAfterResultMonitor(runLogTail, options);
     let execCommand = command;
@@ -953,9 +985,9 @@ export async function runAdapterExecutionTargetProcess(
         cwd: target.remoteCwd,
         env,
         stdin: options.stdin,
-        timeoutMs: options.timeoutSec > 0 ? options.timeoutSec * 1000 : target.timeoutMs ?? undefined,
+        timeoutMs,
         ...(options.useSession !== undefined ? { useSession: options.useSession } : {}),
-        ...(options.useSession === true ? { commandTimeoutMs: Math.max(0, options.timeoutSec) * 1000 } : {}),
+        ...(options.useSession === true ? { commandTimeoutMs: options.timeoutSec > 0 ? timeoutMs ?? 0 : 0 } : {}),
         // The tail loop already streams incremental chunks; suppress the
         // runner's end-of-run batched onLog to avoid duplicate log bytes.
         onLog: runLogTail ? undefined : options.onLog,
@@ -1453,6 +1485,7 @@ export function parseAdapterExecutionTarget(value: unknown): AdapterExecutionTar
       leaseId: readStringMeta(parsed, "leaseId"),
       remoteCwd,
       timeoutMs: typeof parsed.timeoutMs === "number" ? parsed.timeoutMs : null,
+      podShutdownAt: readStringMeta(parsed, "podShutdownAt"),
       streamRunLogs: typeof parsed.streamRunLogs === "boolean" ? parsed.streamRunLogs : null,
       // Fail closed: only the literal `true` reads as a grant. An absent field
       // or any other value parses as no grant, so a round-trip never invents one.
@@ -2107,10 +2140,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       ? input.runtimeSpan(name, work)
       : runWithRuntimeParent(input.getRuntimeParentContext?.(), work);
   const shellCommand = preferredSandboxShell(target);
-  const timeoutMs =
+  const requestedTimeoutMs =
     typeof input.timeoutSec === "number" && Number.isFinite(input.timeoutSec) && input.timeoutSec > 0
       ? Math.trunc(input.timeoutSec * 1000)
       : target.timeoutMs ?? undefined;
+  // APP-859: bounds setup; each agent launch below re-measures it after the
+  // awaited preparation, and throws rather than launch on no budget.
+  const timeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
   const bridgeRuntimeDir = path.posix.join(
     input.runtimeRootDir?.trim() || path.posix.join(target.remoteCwd, ".paperclip-runtime", input.adapterKey),
     "process-sessions",
@@ -2199,6 +2235,13 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
   // as one foreground session command further down instead, so skip this.
   if (!streamOutput) {
     await onLog("stdout", `[paperclip] Starting ACP process session bridge in sandbox (${target.providerKey ?? "provider"}).\n`);
+    let launchTimeoutMs: number | undefined;
+    try {
+      launchTimeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
+    } catch (error) {
+      await client.remove(sessionDir).catch(() => undefined);
+      throw error;
+    }
     const startResult = await runSandboxBridgeControlCommand(runner, {
       command: shellCommand,
       args: shellCommandArgs(
@@ -2215,7 +2258,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       env: {
         PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
       },
-      timeoutMs,
+      timeoutMs: launchTimeoutMs,
       // The wrapper launch is bridge plumbing. Keep it off the persistent
       // session so it never queues behind an in-run session command.
       bypassSession: true,
@@ -2553,6 +2596,15 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
       "stdout",
       `[paperclip] Starting streamed ACP process session bridge in sandbox (${target.providerKey ?? "provider"}).\n`,
     );
+    let launchTimeoutMs: number | undefined;
+    try {
+      launchTimeoutMs = clampLaunchTimeoutMsToSandboxPodShutdown(requestedTimeoutMs, target);
+    } catch (error) {
+      await new Promise<void>((resolve) => server.close(() => resolve())).catch(() => undefined);
+      await client.remove(sessionDir).catch(() => undefined);
+      await fs.rm(proxyDir, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     // Fire the long-lived command; do NOT await it here. `useSession` forces the
     // persistent session so the provider streams the wrapper stdout back through
     // `onLog`. On resolve, the terminal re-parse fills any frames the live stream
@@ -2590,7 +2642,7 @@ export async function startAdapterExecutionTargetProcessSessionBridge(input: {
               ...commandEnv,
               PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge",
             },
-            timeoutMs,
+            timeoutMs: launchTimeoutMs,
             useSession: true,
             onLog: async (stream, chunk) => {
               if (stream === "stdout") ingestStreamChunk(chunk);

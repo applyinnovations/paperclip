@@ -32,6 +32,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
   adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
+import { formatSandboxRunDeadlineNote, sandboxRunDeadlineAt, sandboxRunDeadlineEnv } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   asString,
   asNumber,
@@ -268,6 +269,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (wakeCommentId) {
     env.PAPERCLIP_WAKE_COMMENT_ID = wakeCommentId;
   }
+  Object.assign(env, sandboxRunDeadlineEnv(executionTarget)); // APP-859
   if (approvalId) {
     env.PAPERCLIP_APPROVAL_ID = approvalId;
   }
@@ -934,6 +936,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       renderedBootstrapPrompt,
       selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
       wakePrompt,
+      formatSandboxRunDeadlineNote(sandboxRunDeadlineAt(executionTarget)),
       sessionHandoffNote,
       taskContextNote,
       renderedPrompt,
