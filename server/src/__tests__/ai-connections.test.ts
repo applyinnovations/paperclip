@@ -912,19 +912,24 @@ describe("managed AI connections", () => {
     const child = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), new URL("./helpers/quota-credential-process.ts", import.meta.url).pathname], {
       env: { ...process.env, CREDENTIAL_TEST_DATABASE_URL: database.connectionString,
         CREDENTIAL_TEST_PROVIDER_URL: `http://127.0.0.1:${address.port}`, CREDENTIAL_TEST_COMPANY_ID: companyId, CREDENTIAL_TEST_OWNER: owner },
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
     });
     const exited = once(child, "exit");
+    let stderr = "";
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     try {
+      // Cold tsx startup is bounded only by the test timeout; the lock-wait deadline starts once the child is ready.
+      const ready = await Promise.race([once(child, "message").then(([message]) => message === "ready"), once(child, "close").then(() => false)]);
+      expect(ready, `receiver exited before ready (code ${child.exitCode}, signal ${child.signalCode}); stderr:\n${stderr}`).toBe(true);
       let blocked = false;
-      const deadline = Date.now() + 25_000;
+      const deadline = Date.now() + 15_000;
       while (!blocked && Date.now() < deadline && child.exitCode === null) {
         const rows = await db.execute(sql`select pid from pg_stat_activity where datname = current_database()
           and wait_event_type = 'Lock' and wait_event = 'advisory'`);
         blocked = exchanges === 1 && rows.length > 0;
         if (!blocked) await new Promise(resolve => setTimeout(resolve, 25));
       }
-      expect(blocked).toBe(true);
+      expect(blocked, `receiver never blocked on the save lock (exchanges ${exchanges}, exit code ${child.exitCode}); stderr:\n${stderr}`).toBe(true);
       child.kill("SIGKILL"); await exited;
     } finally {
       if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
@@ -946,7 +951,7 @@ describe("managed AI connections", () => {
     await receiver.save(companyId, owner, { connectionId: row.connection.id, provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, signedIn);
     const [current] = await receiver.quotaAccounts(companyId, owner);
     expect(await receiver.runtimeCredential(current)).toBe(signedIn);
-  }, 40_000);
+  }, 120_000);
 
   it("does not exchange a token when a required database transaction fails", async () => {
     const owner = "quota-db-prerequisite";
