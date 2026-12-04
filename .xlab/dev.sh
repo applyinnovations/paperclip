@@ -86,9 +86,19 @@ if [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
 fi
 
 # Install when the lockfile or any manifest changed since the last install in
-# this checkout (a no-op `pnpm install` still walks 1,300 packages).
+# this checkout (a no-op `pnpm install` still walks 1,300 packages). The
+# fingerprint is over the files' current contents, tracked or new, staged or
+# not, so an edit invalidates it before it is committed.
 install_inputs() {
-  git ls-files -s -- pnpm-lock.yaml pnpm-workspace.yaml .npmrc 'package.json' '**/package.json' 'patches/**' \
+  local f
+  git ls-files -z --cached --others --exclude-standard -- \
+    pnpm-lock.yaml pnpm-workspace.yaml .npmrc package.json '**/package.json' 'patches/**' \
+    | sort -zu \
+    | while IFS= read -r -d '' f; do
+        # A deleted tracked file is listed but has nothing to hash; its
+        # absence still changes the fingerprint.
+        if [ -f "$f" ]; then printf '%s %s\n' "$(sha256sum <"$f" | cut -d' ' -f1)" "$f"; fi
+      done \
     | sha256sum | cut -d' ' -f1
 }
 stamp=node_modules/.xlab-dev-install
@@ -110,8 +120,9 @@ ensure_install() {
 link_postgres_libstdcxx() {
   local lib
   for lib in node_modules/.pnpm/@embedded-postgres+linux-x64@*/node_modules/@embedded-postgres/linux-x64/native/lib; do
-    if [ -d "$lib" ] && [ ! -e "$lib/libstdc++.so.6" ]; then
-      ln -s "$XLAB_LIBSTDCXX" "$lib/libstdc++.so.6"
+    # Repoint a link left by an older toolchain (its store path may be gone).
+    if [ -d "$lib" ] && [ "$(readlink "$lib/libstdc++.so.6" 2>/dev/null)" != "$XLAB_LIBSTDCXX" ]; then
+      ln -sfn "$XLAB_LIBSTDCXX" "$lib/libstdc++.so.6"
     fi
   done
 }
@@ -187,18 +198,38 @@ cmd_test() {
   fi
   prepare
   # Same split as ci.sh: tests/runner-e2e has its own vitest config (and
-  # node:test files), everything else runs through the root projects.
-  local root_files=() e2e=() e2e_node=() f status=0
+  # node:test files), everything else runs through the root projects, which
+  # exclude it. A directory at or inside tests/runner-e2e is expanded into
+  # its test files so each lands in the right runner; a directory above it
+  # (tests, .) also goes to the root projects as given.
+  local root_files=() e2e=() e2e_node=() expanded=() f t status=0 root_pass_empty=false
+  local e2e_dir=tests/runner-e2e
   for f in "${files[@]}"; do
+    f=${f%/}
+    if [ -d "$f" ] && [[ $f/ == "$e2e_dir"/* ]]; then
+      t=$f
+    elif [ -d "$f" ] && { [ "$f" = . ] || [[ $e2e_dir/ == "$f"/* ]]; }; then
+      # The root projects may have nothing under this directory.
+      root_files+=("$f"); t=$e2e_dir; root_pass_empty=true
+    else
+      expanded+=("$f"); continue
+    fi
+    mapfile -t -O "${#expanded[@]}" expanded < <(git ls-files --cached --others --exclude-standard -- "$t" \
+      | grep -E '\.(test|node-test)\.(ts|tsx|mts|js|mjs)$' | grep -v '/node_modules/' | sort -u)
+  done
+  for f in "${expanded[@]}"; do
     case $f in
-      tests/runner-e2e/*)
-        if [ -f "$f" ] && grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else e2e+=("$f"); fi ;;
+      "$e2e_dir"/*)
+        [ -f "$f" ] || continue
+        if grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else e2e+=("$f"); fi ;;
       *) root_files+=("$f") ;;
     esac
   done
+  local extra_root=()
+  if $root_pass_empty; then extra_root=(--passWithNoTests); fi
   local start=$SECONDS
   if [ ${#root_files[@]} -gt 0 ]; then
-    clean_env pnpm exec vitest run "${root_files[@]}" "${extra[@]}" || status=$?
+    clean_env pnpm exec vitest run "${root_files[@]}" "${extra_root[@]}" "${extra[@]}" || status=$?
   fi
   if [ ${#e2e[@]} -gt 0 ]; then
     clean_env pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts "${e2e[@]}" "${extra[@]}" || status=$?

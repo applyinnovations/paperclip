@@ -361,9 +361,11 @@ What it does, so nobody has to:
 - Drops the sandbox's `BASH_ENV`, which resets `PATH` in every
   non-interactive bash and would hide the toolchain from the script and from
   the shells tests start.
-- Runs `pnpm install --frozen-lockfile` only when `pnpm-lock.yaml`, a
-  `package.json` or `patches/` changed since the last install in this
-  checkout (stamp in `node_modules/.xlab-dev-install`), and builds
+- Runs `pnpm install --frozen-lockfile` only when the contents of
+  `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
+  `patches/` changed since the last install in this checkout, whether the
+  change is committed, staged, unstaged or a new file (stamp in
+  `node_modules/.xlab-dev-install`), and builds
   `@paperclipai/shared` and `@paperclipai/plugin-sdk` only when their sources
   changed (`scripts/ensure-plugin-build-deps.mjs`; the server imports the
   SDK's `dist/`). Everything else exports its TypeScript sources, so tests
@@ -376,6 +378,11 @@ What it does, so nobody has to:
   provider variables set to empty strings (`OPENAI_BASE_URL=` makes
   `@ai-sdk/openai` throw at import, so whole server suites fail before a
   test runs), `PAPERCLIP_*` run context and credentials.
+- Sends `tests/runner-e2e` to its own Vitest config and its `node:test`
+  files to Node, as `ci.sh` does; the root projects exclude that suite. A
+  directory at or inside it is expanded into its test files, and a directory
+  above it (`tests`, `.`) runs both the root projects and that suite. The
+  exit code is non-zero when any runner fails.
 - Never builds Rust unless asked: `typecheck` runs `paperclip-runner`'s
   TypeScript half unless something under `packages/paperclip-runner/runner/`
   changed, and `runnerd` (or `XLAB_DEV_RUNNERD=1`) rebuilds the binary only
