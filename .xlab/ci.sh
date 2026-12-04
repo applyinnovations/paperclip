@@ -148,7 +148,24 @@ if [ "$scope" = changed ]; then
     '+refs/tags/v*:refs/ci/upstream-tags/v*'
   mapfile -t releases < <(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=3)' refs/ci/upstream-tags/ \
     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+  # A checkpoint pull request merges a green upstream master commit, not a
+  # release, and records it in .xlab/upstream-checkpoint.json. Compare with
+  # that commit when it is on upstream master, in HEAD and not yet in the base;
+  # it is newer than any release HEAD contains. Without this a checkpoint
+  # selects nearly the whole suite, which cannot finish in one pod's time.
+  checkpoint=$(jq -r '.sha // empty' .xlab/upstream-checkpoint.json 2>/dev/null || true)
+  if [[ "$checkpoint" =~ ^[0-9a-f]{40}$ ]]; then
+    git fetch --quiet --no-tags --filter=blob:none https://github.com/paperclipai/paperclip.git \
+      '+refs/heads/master:refs/ci/upstream-master'
+    if git merge-base --is-ancestor "$checkpoint" refs/ci/upstream-master &&
+      git merge-base --is-ancestor "$checkpoint" HEAD &&
+      ! git merge-base --is-ancestor "$checkpoint" "$CI_BASE_REF"; then
+      diff_base=$checkpoint
+      echo "::: upstream checkpoint ${checkpoint:0:12}: selecting tests that differ from upstream master there"
+    fi
+  fi
   for release in "${releases[@]}"; do
+    [ "$diff_base" = "$CI_BASE_REF" ] || break
     if git merge-base --is-ancestor "refs/ci/upstream-tags/${release}" HEAD &&
       ! git merge-base --is-ancestor "refs/ci/upstream-tags/${release}" "$CI_BASE_REF"; then
       diff_base="refs/ci/upstream-tags/${release}"
