@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 async function waitForGone(target: string): Promise<void> {
-  for (let i = 0; i < 200 && fs.existsSync(target); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+  for (let i = 0; i < 600 && fs.existsSync(target); i++) await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
 describe.skipIf(process.platform === "win32")("discardTestDirInBackground", () => {
@@ -45,7 +45,23 @@ describe.skipIf(process.platform === "win32")("discardTestDirInBackground", () =
     expect(fs.existsSync(dir)).toBe(false);
     for (const entry of fs.readdirSync(parent)) await waitForGone(path.join(parent, entry));
     expect(fs.readdirSync(parent)).toEqual([]);
-  });
+  }, 30_000);
+
+  it("still removes the directory when rm is not on PATH", async () => {
+    const dir = scratchDir();
+    const parent = path.dirname(dir);
+    const savedPath = process.env.PATH;
+    process.env.PATH = path.join(parent, "no-such-bin");
+    try {
+      await discardTestDirInBackground(dir, async () => { throw new Error("not expected"); });
+    } finally {
+      process.env.PATH = savedPath;
+    }
+
+    expect(fs.existsSync(dir)).toBe(false);
+    for (const entry of fs.readdirSync(parent)) await waitForGone(path.join(parent, entry));
+    expect(fs.readdirSync(parent)).toEqual([]);
+  }, 30_000);
 
   it("deletes the renamed directory in place when the background delete cannot start", async () => {
     const dir = scratchDir();

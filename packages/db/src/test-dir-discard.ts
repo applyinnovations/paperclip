@@ -16,7 +16,7 @@ import path from "node:path";
 // every test had passed.
 //
 // The directory is renamed first, which is instant and frees the original path.
-// A detached `rm -rf` then deletes it, outside the suite's hook. When the rename
+// A detached `rm -rf` (from PATH) then deletes it, outside the suite's hook. When the rename
 // or the spawn is not possible (Windows, or a directory on another filesystem),
 // `removeNow` deletes it in place as before.
 export async function discardTestDirInBackground(
@@ -43,7 +43,13 @@ function spawnDetachedRemove(target: string): void {
   // The target is an absolute path under the OS temp directory that this
   // process created and has just renamed, so no other code holds it.
   if (!path.isAbsolute(target)) throw new Error("refusing to remove a relative path");
-  const child = spawn("/bin/rm", ["-rf", "--", target], { detached: true, stdio: "ignore" });
-  child.on("error", () => {});
+  // `rm` is resolved from PATH: the nix CI image has no /bin/rm. A missing
+  // binary is reported asynchronously through "error", after this function has
+  // returned, so that path falls back to an unawaited in-process delete rather
+  // than leaking the directory.
+  const child = spawn("rm", ["-rf", "--", target], { detached: true, stdio: "ignore" });
+  child.on("error", () => {
+    void fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+  });
   child.unref();
 }
