@@ -1,6 +1,6 @@
 # Keep a scheduled routine run when its assignee is paused, and surface runs that still fail
 
-- Branch: `APP-2772-keep-a-scheduled-routine-run-when-its-assignee-is-briefly-not-invokable-and-surface-runs-that-still-fail`
+- Branch: `APP-2772-keep-a-scheduled-routine-run-when-its-assignee-is-briefly-not-invokable-and-surface-runs-that-still-fail` ([#277](https://github.com/applyinnovations/paperclip/pull/277))
 - Upstream status: Not yet offered; generic, to be offered upstream after merge
 - Disposition: upstream-pr
 
