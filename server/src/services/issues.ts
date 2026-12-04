@@ -277,6 +277,7 @@ import { buildIssueChanges } from "./issue-change-receipt.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
+import { runTaskSearchStatement, type TaskSearchExecutor } from "./task-search-jit.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -8435,9 +8436,11 @@ export function issueService(db: Db) {
         description: sql<string | null>`NULL`,
         descriptionTruncated: sql<boolean>`false`,
       } : issueListSelect;
+      // APP-2968: built per executor so a search runs with JIT off (task-search-jit.ts); body left at upstream indentation.
+      const buildPageQuery = (pageDb: TaskSearchExecutor) => {
       const issueSource = (filters?.oneChildPerParent
-        ? db.selectDistinctOn([issues.parentId], selectedFields)
-        : db.select(selectedFields)).from(issues);
+        ? pageDb.selectDistinctOn([issues.parentId], selectedFields)
+        : pageDb.select(selectedFields)).from(issues);
       const searchedSource = hasSearch
         ? issueSource.innerJoin(sql`(
             ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
@@ -8464,7 +8467,9 @@ export function issueService(db: Db) {
           : limit === undefined
             ? baseQuery
             : baseQuery.limit(limit);
-      const rows = (await pageQuery).map((row) => ({
+      return pageQuery;
+      };
+      const rows = (await runTaskSearchStatement(db, hasSearch, buildPageQuery)).map((row) => ({
         ...row,
         description: decodeDatabaseTextPreview(
           row.description,
