@@ -55,11 +55,50 @@ describe("checkLeaseResumable (sandbox-cr backend)", () => {
       readyTimeoutMs: 1_000,
       pollMs: 10,
     });
-    expect(result).toEqual({ resumable: true, podName: "pc-abc-pod", phase: "Running" });
+    expect(result).toEqual({ resumable: true, podName: "pc-abc-pod", podUid: null, phase: "Running" });
     expect(clients.core.readNamespacedPod).toHaveBeenCalledWith({
       namespace: "paperclip-acme",
       name: "pc-abc-pod",
     });
+  });
+
+  it("resumes the pod the lease started on and reports its UID", async () => {
+    const clients = {
+      custom: { getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("pc-abc")) },
+      core: {
+        readNamespacedPod: vi.fn().mockResolvedValue({ metadata: { uid: "pod-uid-1" }, status: { phase: "Running" } }),
+      },
+    };
+    const result = await checkLeaseResumable(clients as never, {
+      namespace: "ns",
+      name: "pc-abc",
+      backend: "sandbox-cr",
+      expectedPodUid: "pod-uid-1",
+      readyTimeoutMs: 1_000,
+      pollMs: 10,
+    });
+    expect(result).toEqual({ resumable: true, podName: "pc-abc", podUid: "pod-uid-1", phase: "Running" });
+  });
+
+  it("is not resumable when the controller replaced the pod under the same name", async () => {
+    // APP-2679: the agent-sandbox controller recreated a deleted pod under the
+    // lease's name; it is Running and Ready but empty.
+    const clients = {
+      custom: { getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("pc-abc")) },
+      core: {
+        readNamespacedPod: vi.fn().mockResolvedValue({ metadata: { uid: "pod-uid-2" }, status: { phase: "Running" } }),
+      },
+    };
+    const result = await checkLeaseResumable(clients as never, {
+      namespace: "ns",
+      name: "pc-abc",
+      backend: "sandbox-cr",
+      expectedPodUid: "pod-uid-1",
+      readyTimeoutMs: 1_000,
+      pollMs: 10,
+    });
+    expect(result.resumable).toBe(false);
+    if (!result.resumable) expect(result.reason).toMatch(/was replaced \(uid pod-uid-1 -> pod-uid-2\)/);
   });
 
   it("is not resumable when the Sandbox CR is gone (404)", async () => {
@@ -206,7 +245,7 @@ describe("checkLeaseResumable (job backend)", () => {
       name: "pc-job",
       backend: "job",
     });
-    expect(result).toEqual({ resumable: true, podName: "pc-job-pod", phase: "Running" });
+    expect(result).toEqual({ resumable: true, podName: "pc-job-pod", podUid: null, phase: "Running" });
   });
 
   it("is not resumable when the Job is gone (404)", async () => {
