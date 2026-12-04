@@ -55,7 +55,7 @@ describe("buildSandboxCrManifest", () => {
       "--",
       "/bin/sh",
       "-c",
-      "sleep infinity",
+      "exec sleep infinity",
     ]);
   });
 
