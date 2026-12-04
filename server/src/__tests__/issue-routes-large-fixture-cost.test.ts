@@ -37,18 +37,23 @@ const ACTIVITY_PER_ISSUE = 40;
 const RUNS_PER_ISSUE = 4;
 const RECOVERY_ACTIONS_PER_ISSUE = 5;
 const DOCUMENTS = 2_600;
+// Timed calls per route (best one is checked); raise it to record a distribution.
+const SAMPLES = Math.max(3, Number(process.env.ISSUE_ROUTE_COST_SAMPLES) || 3);
 
 // Budgets: the bridge times out at 10 s. Wall-clock budgets leave room for a
-// slow, shared CI runner; buffer budgets are about 3x the measured value
-// (see docs/performance/issue-routes-large-fixture.md).
+// slow, shared CI runner; buffer budgets are about 3x the measured value. The
+// SQL budget is the summed EXPLAIN ANALYZE execution time of the route's
+// statements: it holds the default page to its "well under 1 s" target without
+// counting Node and supertest overhead (measured 140-200 ms on PostgreSQL 18.7
+// with jit=off; see docs/performance/issue-routes-large-fixture.md).
 const ROUTES = [
-  { name: "default page", path: (c: string) => `/api/companies/${c}/issues`, maxMs: 3_000, maxBuffers: 200_000 },
-  { name: "q=queue", path: (c: string) => `/api/companies/${c}/issues?q=queue&limit=5`, maxMs: 3_000, maxBuffers: 320_000 },
-  { name: "issue detail", path: (_c: string, id: string) => `/api/issues/${id}`, maxMs: 1_500, maxBuffers: 1_000 },
+  { name: "default page", path: (c: string) => `/api/companies/${c}/issues`, maxMs: 3_000, maxSqlMs: 750, maxBuffers: 200_000 },
+  { name: "q=queue", path: (c: string) => `/api/companies/${c}/issues?q=queue&limit=5`, maxMs: 3_000, maxSqlMs: 2_000, maxBuffers: 320_000 },
+  { name: "issue detail", path: (_c: string, id: string) => `/api/issues/${id}`, maxMs: 1_500, maxSqlMs: 250, maxBuffers: 1_000 },
 ] as const;
 
 type Plan = { "Total Cost": number; "Shared Hit Blocks"?: number; "Shared Read Blocks"?: number };
-type Explain = { Plan: Plan; JIT?: unknown };
+type Explain = { Plan: Plan; JIT?: unknown; "Execution Time"?: number };
 
 describe.skipIf(!support.supported)("issue routes on a production-sized company", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -155,16 +160,16 @@ describe.skipIf(!support.supported)("issue routes on a production-sized company"
   });
 
   const cases = (["agent", "board"] as const).flatMap(actor => ROUTES.map(route => ({ actor, ...route })));
-  it.each(cases)("$actor $name stays inside its budget", async ({ actor, path, maxMs, maxBuffers }) => {
+  it.each(cases)("$actor $name stays inside its budget", async ({ actor, path, maxMs, maxSqlMs, maxBuffers }) => {
     const app = routeApp(db, (actor === "agent" ? agentActor : boardActor) as never, issueRoutes as never);
     const url = path(companyId, detailIssueId);
     // Warm the connection pool and the catalog caches, then time the best of
-    // three cold-cache (no response cache) calls.
+    // SAMPLES cold-cache (no response cache) calls.
     __clearIssueListResponseCacheForTests();
     expect((await request(app).get(url)).status).toBe(200);
     const timings: number[] = [];
     let body: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < SAMPLES; attempt += 1) {
       __clearIssueListResponseCacheForTests();
       statements.length = 0;
       capture = true;
@@ -180,6 +185,7 @@ describe.skipIf(!support.supported)("issue routes on a production-sized company"
     const [{ jit, jit_above_cost: jitAboveCost }] = await db.$client`
       select current_setting('jit') as jit, current_setting('jit_above_cost')::float8 as jit_above_cost`;
     let buffers = 0;
+    let sqlMs = 0;
     let maxCost = 0;
     const jitEligible: string[] = [];
     const jitCompiled: string[] = [];
@@ -190,19 +196,30 @@ describe.skipIf(!support.supported)("issue routes on a production-sized company"
       const explain = (row!["QUERY PLAN"] as Explain[])[0]!;
       // The root node's buffer counts include its children.
       buffers += (explain.Plan["Shared Hit Blocks"] ?? 0) + (explain.Plan["Shared Read Blocks"] ?? 0);
+      sqlMs += explain["Execution Time"] ?? 0;
       maxCost = Math.max(maxCost, explain.Plan["Total Cost"]);
       const summary = statement.query.replace(/\s+/g, " ").slice(0, 160);
       if (jit === "on" && explain.Plan["Total Cost"] > Number(jitAboveCost)) jitEligible.push(summary);
       if (explain.JIT) jitCompiled.push(summary);
+      // ISSUE_ROUTE_COST_PROFILE=1 prints each statement's cost; =plans also prints its text plan.
+      if (process.env.ISSUE_ROUTE_COST_PROFILE) {
+        process.stdout.write(JSON.stringify({ statementCost: { ms: explain["Execution Time"], cost: Math.round(explain.Plan["Total Cost"]),
+          buffers: (explain.Plan["Shared Hit Blocks"] ?? 0) + (explain.Plan["Shared Read Blocks"] ?? 0), summary } }) + "\n");
+        if (process.env.ISSUE_ROUTE_COST_PROFILE === "plans") {
+          const plan = await db.$client.unsafe(`EXPLAIN (ANALYZE, BUFFERS) ${statement.query}`, statement.parameters as never[]);
+          process.stdout.write(plan.map((line) => line["QUERY PLAN"]).join("\n") + "\n---\n");
+        }
+      }
     }
     const best = Math.min(...timings);
     process.stdout.write(JSON.stringify({ issueRouteCost: { actor, url: url.replace(companyId, ":companyId").replace(detailIssueId, ":id"),
-      timingsMs: timings.map(Math.round), statements: statements.length, sharedBuffers: buffers, maxStatementCost: Math.round(maxCost),
+      timingsMs: timings.map(Math.round), statements: statements.length, sqlMs: Math.round(sqlMs), sharedBuffers: buffers, maxStatementCost: Math.round(maxCost),
       jit, jitEligible: jitEligible.length, jitCompiled: jitCompiled.length } }) + "\n");
 
     expect(jitEligible, "statements PostgreSQL with LLVM would JIT-compile on every call").toEqual([]);
     expect(jitCompiled).toEqual([]);
     expect(buffers).toBeLessThanOrEqual(maxBuffers);
+    expect(sqlMs, "summed EXPLAIN ANALYZE execution time of the route's statements").toBeLessThanOrEqual(maxSqlMs);
     expect(best).toBeLessThanOrEqual(maxMs);
   }, 120_000);
 });
