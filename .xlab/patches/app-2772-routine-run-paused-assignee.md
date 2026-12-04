@@ -1,0 +1,7 @@
+# Keep a scheduled routine run when its assignee is paused, and surface runs that still fail
+
+- Branch: `APP-2772-keep-a-scheduled-routine-run-when-its-assignee-is-briefly-not-invokable-and-surface-runs-that-still-fail`
+- Upstream status: Not yet offered; generic, to be offered upstream after merge
+- Disposition: upstream-pr
+
+Routine dispatch (`server/src/services/routines.ts`) deleted the run's task and failed the run whenever the assignment wake was refused, so a firing while the assignee was paused was lost until the next cron tick. The heartbeat queue already saves a pause-refused issue wake as a pause wake intent and throws `PersistedExecutionWaitRefusal`, and resuming the agent delivers it once. Routine dispatch now keeps the task and records the run as `issue_created` on that refusal, and logs `routine.run_deferred`. Recovery (`server/src/services/recovery/service.ts`) skips a paused agent's task that holds such an intent, so the task is not escalated while it waits. Any other refusal still fails the run. It also opens or comments on one `routine_dispatch_failure` issue per routine and cause for the routine's responsible user, and logs `routine.run_dispatch_failed`. A scheduled firing whose assignee fails `assertAssignableAgent` (for example, terminated) is recorded as a failed run and surfaced the same way, instead of aborting that trigger's tick. Shared: `ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND` in `packages/shared/src/constants.ts`. No schema change. Test: `server/src/__tests__/routine-dispatch-not-invokable.test.ts`.

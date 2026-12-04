@@ -6,7 +6,8 @@ import { verifyAppWebhook } from "./app-webhook.js";
 import { authenticateWebhookCreationRun, validateCreationRun } from "./task-creation-provenance.js";
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, notInArray, or, sql } from "drizzle-orm";
+import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -52,6 +53,7 @@ import type {
   UpdateRoutineTrigger,
 } from "@paperclipai/shared";
 import {
+  ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
   WORKSPACE_BRANCH_ROUTINE_VARIABLE,
   getBuiltinRoutineVariableValues,
   extractRoutineVariableNames,
@@ -671,6 +673,8 @@ function isRoutineUuidInput(id: string): boolean {
   const value = id.startsWith("{") && id.endsWith("}") ? id.slice(1, -1) : id;
   return /^(?:[0-9a-f]{4}-?){7}[0-9a-f]{4}$/i.test(value);
 }
+
+const ROUTINE_DISPATCH_FAILURE_FINGERPRINT_PREFIX = "dispatch_failed:";
 
 export function routineService(
   db: Db,
@@ -1703,6 +1707,149 @@ export function routineService(
     return value;
   }
 
+  /** A scheduled firing that never reached issue creation (its assignee could
+   * not take the work). Recorded so the routine's history and owner see it. */
+  async function recordFailedAutomaticRun(input: {
+    routine: typeof routines.$inferSelect;
+    trigger: typeof routineTriggers.$inferSelect;
+    source: "schedule" | "webhook";
+    failureReason: string;
+    nextRunAt?: Date | null;
+  }) {
+    const triggeredAt = new Date();
+    return db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await tx.execute(
+        sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
+      );
+      const [createdRun] = await txDb
+        .insert(routineRuns)
+        .values({
+          companyId: input.routine.companyId,
+          routineId: input.routine.id,
+          triggerId: input.trigger.id,
+          source: input.source,
+          status: "failed",
+          triggeredAt,
+          failureReason: input.failureReason,
+          completedAt: triggeredAt,
+          routineRevisionId: input.routine.latestRevisionId,
+          responsibleUserId: input.routine.responsibleUserId ?? null,
+        })
+        .returning();
+      await updateRoutineTouchedState({
+        routineId: input.routine.id,
+        triggerId: input.trigger.id,
+        triggeredAt,
+        status: "failed",
+        nextRunAt: input.nextRunAt,
+      }, txDb);
+      return createdRun;
+    });
+  }
+
+  /**
+   * Make an automatic run that could not be dispatched visible to the
+   * routine's responsible user: one open issue per routine and refusal cause.
+   * A repeat of the same cause adds a comment to that issue instead of opening
+   * another. Never throws: the run is already recorded as failed.
+   */
+  async function surfaceRoutineDispatchFailure(
+    routine: typeof routines.$inferSelect,
+    run: typeof routineRuns.$inferSelect,
+    details: unknown,
+  ) {
+    const failureReason = run.failureReason ?? "Routine run could not be dispatched";
+    const detailReason = details && typeof details === "object" && !Array.isArray(details)
+      ? (details as Record<string, unknown>).reason
+      : undefined;
+    const cause = typeof detailReason === "string" && detailReason.trim()
+      ? detailReason.trim()
+      : failureReason.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 80) || "unknown";
+    const fingerprint = `${ROUTINE_DISPATCH_FAILURE_FINGERPRINT_PREFIX}${cause}`;
+    logger.warn({
+      event: "routine.run_dispatch_failed",
+      companyId: routine.companyId,
+      routineId: routine.id,
+      routineRunId: run.id,
+      source: run.source,
+      assigneeAgentId: routine.assigneeAgentId,
+      cause,
+      failureReason,
+    }, "routine run could not be dispatched");
+    const runLine = `- Run \`${run.id}\` (${run.source}, ${run.triggeredAt.toISOString()}): ${failureReason}`;
+    try {
+      const outcome = await db.transaction(async (tx) => {
+        const txDb = tx as unknown as Db;
+        // Serialize with other dispatches of this routine so one cause gets one issue.
+        await tx.execute(
+          sql`select id from ${routines} where ${routines.id} = ${routine.id} and ${routines.companyId} = ${routine.companyId} for update`,
+        );
+        const existing = await txDb
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(
+            eq(issues.companyId, routine.companyId),
+            eq(issues.originKind, ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND),
+            eq(issues.originId, routine.id),
+            eq(issues.originFingerprint, fingerprint),
+            notInArray(issues.status, ["done", "cancelled"]),
+            isNull(issues.hiddenAt),
+          ))
+          .orderBy(desc(issues.createdAt))
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (existing) {
+          await issueService(txDb).addComment(
+            existing.id,
+            `Another run of this routine could not be dispatched for the same reason.\n\n${runLine}`,
+            {},
+            { authorType: "system" },
+            tx,
+          );
+          return { issueId: existing.id, created: false };
+        }
+        const responsibleUserId = run.responsibleUserId ?? routine.responsibleUserId ?? null;
+        const created = await issueService(txDb).create(routine.companyId, {
+          projectId: routine.projectId,
+          title: `Routine "${routine.title}" could not dispatch a run`,
+          description: [
+            `Paperclip could not start routine \`${routine.id}\` ("${routine.title}"), so this firing did no work.`,
+            "",
+            `- Assignee agent: \`${routine.assigneeAgentId ?? "none"}\``,
+            `- Cause: \`${cause}\``,
+            "",
+            "Runs:",
+            runLine,
+            "",
+            "Make the assignee able to run (or reassign the routine), then close this issue. " +
+              "Further runs that fail for the same reason are added here as comments.",
+          ].join("\n"),
+          status: "todo",
+          priority: routine.priority,
+          ...(responsibleUserId ? { assigneeUserId: responsibleUserId, responsibleUserId, trustExplicitResponsibleUserId: true } : {}),
+          originKind: ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
+          originId: routine.id,
+          originRunId: run.id,
+          originFingerprint: fingerprint,
+        });
+        return { issueId: created.id, created: true };
+      });
+      logger.info({
+        event: "routine.run_dispatch_failure_surfaced",
+        companyId: routine.companyId,
+        routineId: routine.id,
+        routineRunId: run.id,
+        issueId: outcome.issueId,
+        created: outcome.created,
+        cause,
+      }, "routine dispatch failure surfaced to its owner");
+    } catch (err) {
+      logger.error({ err, event: "routine.run_dispatch_failure_surface_failed", routineId: routine.id, routineRunId: run.id },
+        "failed to surface routine dispatch failure");
+    }
+  }
+
   async function dispatchRoutineRun(input: {
     routine: typeof routines.$inferSelect;
     trigger: typeof routineTriggers.$inferSelect | null;
@@ -1729,7 +1876,23 @@ export function routineService(
     if (!assigneeAgentId) {
       throw unprocessable("Default agent required");
     }
-    await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
+    try {
+      await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
+    } catch (error) {
+      // A scheduled firing has no caller to report to: record it as failed and
+      // tell the routine's owner, instead of aborting the scheduler tick with
+      // no trace of the firing.
+      if (input.source !== "schedule" || !input.trigger || !(error instanceof HttpError)) throw error;
+      const failed = await recordFailedAutomaticRun({
+        routine: input.routine,
+        trigger: input.trigger,
+        source: input.source,
+        failureReason: error.message,
+        nextRunAt: input.nextRunAtOverride,
+      });
+      await surfaceRoutineDispatchFailure(input.routine, failed, error.details ?? null);
+      return failed;
+    }
     const automaticVariables: Record<string, string | number | boolean> = {};
     if (input.executionWorkspaceId && routineUsesWorkspaceBranch(input.routine)) {
       const workspace = await db
@@ -1787,6 +1950,8 @@ export function routineService(
     const idempotentRunId = input.routineIdempotency && input.idempotencyKey
       ? routineScopedRunId(input.routine.id, input.source, input.idempotencyKey) : null;
     let reusedExistingRun = false;
+    let deferredDispatch: { issueId: string; refusal: string; details: unknown } | null = null;
+    let dispatchFailureDetails: unknown = null;
     const run = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
@@ -1992,6 +2157,26 @@ export function routineService(
         }, txDb);
         return updated ?? createdRun;
       } catch (error) {
+        // The wake system saved this refusal (the assignee is paused): the
+        // agent receives the wake once it resumes (pause-wake-intents.ts). Keep
+        // the work rather than losing this firing until the next cron tick.
+        if (createdIssue && error instanceof PersistedExecutionWaitRefusal) {
+          deferredDispatch = { issueId: createdIssue.id, refusal: error.message, details: error.details ?? null };
+          const updated = await finalizeRun(createdRun.id, {
+            status: "issue_created",
+            linkedIssueId: createdIssue.id,
+          }, txDb);
+          await updateRoutineTouchedState({
+            routineId: input.routine.id,
+            triggerId: input.trigger?.id ?? null,
+            triggeredAt,
+            status: "issue_created",
+            issueId: createdIssue.id,
+            nextRunAt,
+          }, txDb);
+          return updated ?? createdRun;
+        }
+        dispatchFailureDetails = error instanceof HttpError ? error.details ?? null : null;
         if (createdIssue) {
           await notifyApprovalWork(txDb, createdIssue.companyId);
           await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
@@ -2014,6 +2199,24 @@ export function routineService(
         return failed ?? createdRun;
       }
     });
+
+    if (!reusedExistingRun && deferredDispatch) {
+      const deferred: { issueId: string; refusal: string; details: unknown } = deferredDispatch;
+      logger.info({
+        event: "routine.run_deferred",
+        companyId: input.routine.companyId,
+        routineId: input.routine.id,
+        routineRunId: run.id,
+        issueId: deferred.issueId,
+        assigneeAgentId,
+        source: input.source,
+        refusal: deferred.refusal,
+        details: deferred.details,
+      }, "routine run kept until its assignee can run");
+    }
+    if (!reusedExistingRun && run.status === "failed" && (input.source === "schedule" || input.source === "webhook")) {
+      await surfaceRoutineDispatchFailure(input.routine, run, dispatchFailureDetails);
+    }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
       const actorId = input.source === "schedule" ? "routine-scheduler" : "routine-webhook";
