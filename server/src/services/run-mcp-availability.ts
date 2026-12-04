@@ -19,7 +19,9 @@
  * no company, agent, run or user data.
  */
 import { Counter, type Registry } from "@prometheus-io/client";
+import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
 import { logger } from "../middleware/logger.js";
+import { runMcpServerApplies, runMcpServersForRun, type RunMcpServerConfig } from "./run-mcp-servers.js";
 
 export const RUN_MCP_UNAVAILABLE_CODE = "run_mcp_unavailable";
 
@@ -35,7 +37,11 @@ export type RunMcpUnavailableReason =
   | "forbidden"
   | "not_found"
   | "credential_unavailable"
-  | "status_error";
+  | "status_error"
+  /** PAPERCLIP_API_URL is not set, so the run has no URL for the proxy. */
+  | "api_url_unconfigured"
+  /** The run has no agent JWT (secret missing, or the adapter cannot carry one). */
+  | "run_token_unavailable";
 
 export type RunMcpProbeTarget = { name: string; url: string; token: string };
 export type RunMcpProbeFailure = { server: string; reason: RunMcpUnavailableReason; status: number | null; attempts: number };
@@ -134,6 +140,56 @@ export async function probeRunMcpServers(
       await sleep(wait, deps.signal);
     }
   }))).filter((failure): failure is RunMcpProbeFailure => failure !== null);
+}
+
+let probeDeadlineOverrideMs: number | null = null;
+
+/**
+ * The run's run-MCP servers, each proven to answer through the run's own URL
+ * before the CLI starts. Applicability (company and agent allowlist) is decided
+ * first, so an allowlisted run whose servers cannot be built (no API URL, no
+ * run token) fails just like one whose servers do not answer: each server is
+ * logged and counted, a line goes to the run log, and RunMcpUnavailableError
+ * fails the run before agent work. A run with no applicable server gets [].
+ */
+export async function resolveRunMcpServersAtRunStart(input: {
+  servers: readonly RunMcpServerConfig[];
+  runId: string;
+  agentId: string;
+  companyId: string;
+  agentUrlKey: string;
+  runToken: string | null;
+  apiBaseUrl: string | null;
+  onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<AdapterRuntimeMcpServer[]> {
+  const applicable = input.servers.filter((server) => runMcpServerApplies(server, input));
+  if (applicable.length === 0) return [];
+  const missing: RunMcpUnavailableReason | null = !input.apiBaseUrl ? "api_url_unconfigured"
+    : !input.runToken ? "run_token_unavailable" : null;
+  const servers = missing ? [] : runMcpServersForRun(applicable, input);
+  const failures: RunMcpProbeFailure[] = missing
+    ? applicable.map((server) => ({ server: server.name, reason: missing, status: null, attempts: 0 }))
+    : await probeRunMcpServers(servers, {
+      signal: input.signal,
+      ...(probeDeadlineOverrideMs === null ? {} : { deadlineMs: probeDeadlineOverrideMs }),
+    });
+  if (failures.length > 0) {
+    for (const failure of failures) {
+      recordRunMcpUnavailable({ runId: input.runId, agentId: input.agentId, companyId: input.companyId, failure });
+      await input.onLog("stderr", `[paperclip] MCP server "${failure.server}" unavailable at run start (${failure.reason}).\n`);
+    }
+    throw new RunMcpUnavailableError(failures);
+  }
+  for (const server of servers) {
+    await input.onLog("stdout", `[paperclip] MCP server "${server.name}" added through the Paperclip run proxy.\n`);
+  }
+  return servers;
+}
+
+/** For tests that exercise the real probe against a server that never answers. */
+export function setRunMcpProbeDeadlineForTests(ms: number | null): void {
+  probeDeadlineOverrideMs = ms;
 }
 
 const unavailableCounts = new Map<string, { server: string; reason: RunMcpUnavailableReason; count: number }>();

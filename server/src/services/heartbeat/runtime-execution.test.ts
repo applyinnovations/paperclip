@@ -34,7 +34,7 @@ import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
-import { RunMcpUnavailableError } from "../run-mcp-availability.js";
+import { RunMcpUnavailableError, setRunMcpProbeDeadlineForTests } from "../run-mcp-availability.js";
 import { logger } from "../../middleware/logger.js";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -64,18 +64,12 @@ vi.mock("./run-preparation.js", async original => ({
 }));
 
 // Run-MCP servers (APP-2382): the configured list is an operator file, so the
-// test supplies the run's servers directly. The probe is real, with a short
-// deadline so a never-ready server fails within the test.
-const runMcp = vi.hoisted(() => ({ servers: [] as Array<{ name: string; url: string; token: string; connectionId: string }>, deadlineMs: 60_000 }));
+// test supplies it directly. Applicability, URL, token and probe are real.
+const runMcp = vi.hoisted(() => ({ servers: [] as unknown[] }));
 vi.mock("../run-mcp-servers.js", async original => ({
   ...await original<typeof import("../run-mcp-servers.js")>(),
-  runMcpServersForRun: vi.fn(() => runMcp.servers.map(server => ({ ...server }))),
+  configuredRunMcpServers: vi.fn(() => runMcp.servers),
 }));
-vi.mock("../run-mcp-availability.js", async original => {
-  const actual = await original<typeof import("../run-mcp-availability.js")>();
-  return { ...actual, probeRunMcpServers: vi.fn((targets: Parameters<typeof actual.probeRunMcpServers>[0], deps?: Parameters<typeof actual.probeRunMcpServers>[1]) =>
-    actual.probeRunMcpServers(targets, { ...deps, deadlineMs: runMcp.deadlineMs })) };
-});
 
 describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () => {
   let database: Awaited<ReturnType<typeof startRecoveryPostgres>>;
@@ -833,40 +827,83 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
     });
     afterAll(async () => { await new Promise(resolve => proxy?.close(resolve)); });
+    const envNames = ["PAPERCLIP_API_URL", "PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"] as const;
+    const savedEnv = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
     beforeEach(() => {
       ready = false;
       probes.length = 0;
-      const { port } = proxy.address() as AddressInfo;
-      runMcp.servers = [{ name: "grafana", url: `http://127.0.0.1:${port}/api/run-mcp/grafana`, token: "run-jwt", connectionId: "run-mcp:grafana" }];
-      runMcp.deadlineMs = 60_000;
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`);
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "run-mcp-test-secret");
     });
-    afterEach(() => { runMcp.servers = []; });
-
-    it("starts the CLI with its run-MCP server once the server turns Ready", async () => {
-      const { input, adapter } = await fixture();
-      setTimeout(() => { ready = true; }, 1_500);
-      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
-      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: "Bearer run-jwt" }]);
-      const [context] = adapter.execute.mock.calls[0];
-      expect(context.runtimeMcp?.getServers()).toEqual([expect.objectContaining({ name: "grafana", connectionId: "run-mcp:grafana" })]);
-      expect(input.output.onLog).toHaveBeenCalledWith("stdout", expect.stringContaining('MCP server "grafana" added'));
-    }, 20_000);
-
-    it("fails visibly before agent work when the server never turns Ready", async () => {
-      runMcp.deadlineMs = 2_000;
-      const { input, adapter } = await fixture();
+    afterEach(() => {
+      runMcp.servers = [];
+      setRunMcpProbeDeadlineForTests(null);
+      for (const name of envNames) vi.stubEnv(name, savedEnv[name]);
+    });
+    // The fixture's agent "Executing agent" is allowlisted for "grafana", on
+    // an adapter that carries the run JWT.
+    async function allowlistedFixture() {
+      const f = await fixture();
+      Object.assign(f.input.runtime.adapter, { supportsLocalAgentJwt: true });
+      runMcp.servers = [{ name: "grafana", url: "https://grafana.example/api/mcp", companyIds: new Set([f.input.agent.companyId]),
+        agentUrlKeys: new Set(["executing-agent"]), tokenUrl: "https://sso.example/token", clientId: "paperclip",
+        clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"] }];
+      return f;
+    }
+    async function expectVisibleFailure(input: HeartbeatRuntimeExecutionInput, adapter: { execute: ReturnType<typeof vi.fn> }, reason: string) {
       const warn = vi.spyOn(logger, "warn");
       onTestFinished(() => warn.mockRestore());
       const failure = await executeHeartbeatRuntime(db, input).catch(error => error);
       expect(failure).toBeInstanceOf(RunMcpUnavailableError);
-      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason: "unreachable" }] });
+      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason }] });
       expect(adapter.execute).not.toHaveBeenCalled();
       expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
-      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining('MCP server "grafana" unavailable at run start (unreachable)'));
-      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ runId: input.run.id, agentId: input.agent.id, server: "grafana" }),
+      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining(`MCP server "grafana" unavailable at run start (${reason})`));
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ runId: input.run.id, agentId: input.agent.id, server: "grafana", reason }),
         "run MCP unavailable at run start");
       expectCleanup(input);
+    }
+
+    it("starts the CLI with its run-MCP server once the server turns Ready", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      setTimeout(() => { ready = true; }, 1_500);
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: expect.stringMatching(/^Bearer \S+$/) }]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers()).toContainEqual(expect.objectContaining({ name: "grafana", connectionId: "run-mcp:grafana" }));
+      expect(input.output.onLog).toHaveBeenCalledWith("stdout", expect.stringContaining('MCP server "grafana" added'));
     }, 20_000);
+
+    it("fails visibly before agent work when the server never turns Ready", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "unreachable");
+    }, 20_000);
+
+    it("fails visibly, without probing, when PAPERCLIP_API_URL is not set", async () => {
+      vi.stubEnv("PAPERCLIP_API_URL", "");
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "api_url_unconfigured");
+      expect(probes).toEqual([]);
+    });
+
+    it("fails visibly, without probing, when the run has no agent JWT", async () => {
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "");
+      vi.stubEnv("BETTER_AUTH_SECRET", "");
+      ready = true;
+      const { input, adapter } = await allowlistedFixture();
+      await expectVisibleFailure(input, adapter, "run_token_unavailable");
+      expect(probes).toEqual([]);
+    });
+
+    it("starts without probing when the agent is not allowlisted", async () => {
+      const { input, adapter } = await allowlistedFixture();
+      runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([]);
+      const [context] = adapter.execute.mock.calls[0];
+      expect(context.runtimeMcp?.getServers() ?? []).not.toContainEqual(expect.objectContaining({ name: "grafana" }));
+    });
   });
 
   it("runs instruction cleanup even when gateway revocation fails", async () => {

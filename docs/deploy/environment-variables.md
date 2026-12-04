@@ -272,7 +272,10 @@ proxy's checks and obtains the upstream token, but does not contact the
 upstream server. A server that still does not answer (for example while the
 server is in startup recovery and its Service has no ready endpoint) fails the
 run before any agent work with `run_mcp_unavailable`, which is retried
-automatically like other pre-dispatch infrastructure failures. Each such
+automatically like other pre-dispatch infrastructure failures. An allowlisted
+run that cannot be given its servers at all fails the same way, without a
+probe: reason `api_url_unconfigured` when `PAPERCLIP_API_URL` is unset, and
+`run_token_unavailable` when the run has no agent JWT. Each such
 server is logged as `run MCP unavailable at run start` with `runId`, `agentId`
 and `server`, and counted in `paperclip_run_mcp_unavailable_total{server,
 reason}` on the `PAPERCLIP_METRICS_PORT` listener.
