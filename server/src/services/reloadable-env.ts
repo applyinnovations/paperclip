@@ -18,6 +18,12 @@
  *  - after startup, the last good values stay and the reason is logged.
  * A change a consumer's `validate` rejects is also not applied at all.
  *
+ * A consumer that fails to apply an accepted change keeps it pending: the
+ * values stay in the environment (the desired state), the consumer is called
+ * again on the next reload until it succeeds, and the change is recorded as
+ * applied only then. The server schedules those retries (see
+ * `startReloadableEnv`).
+ *
  * Changes are picked up by watching the directory (a ConfigMap update swaps
  * its `..data` symlink), debounced, and read through `..data` so one reload
  * sees one ConfigMap version. Removing a file unsets the variable.
@@ -117,28 +123,58 @@ export function sha256OfReloadableEnv(values: ReloadableEnvValues): string {
 
 type Logger = Pick<typeof rootLogger, "info" | "warn" | "error">;
 
+/**
+ * `applied`: the directory's values are in effect everywhere and recorded.
+ * `pending`: the values are in the environment, but a consumer failed to apply
+ * them (named in `failed`) or recording them failed; the next reload retries.
+ */
 export type ReloadableEnvReloadResult =
   | { status: "unchanged" }
   | { status: "applied"; changes: ReloadableEnvChange[] }
+  | { status: "pending"; changes: ReloadableEnvChange[]; failed: string[] }
   | { status: "rejected"; error: string };
+
+export type ReloadableEnvAppliedListener =
+  (changes: readonly ReloadableEnvChange[], values: ReloadableEnvValues) => Promise<void> | void;
 
 export type ReloadableEnv = {
   readonly dir: string;
-  /** The values currently written into the environment. */
+  /** The values currently written into the environment (the desired values). */
   current(): ReloadableEnvValues;
   /** Read the directory and write it into the environment; throws when it is rejected. Startup only. */
   loadAtStartup(): ReloadableEnvValues;
   register(consumer: ReloadableEnvConsumer): void;
-  /** Called once per applied change, after every consumer has run. */
-  onApplied(listener: (changes: readonly ReloadableEnvChange[], values: ReloadableEnvValues) => Promise<void> | void): void;
-  /** Re-read the directory and apply what changed (queued). */
+  /**
+   * Called with the changes every consumer has applied, once each; a change
+   * is recorded only after it applied. A listener that throws is called again
+   * with the same changes on the next reload.
+   */
+  onApplied(listener: ReloadableEnvAppliedListener): void;
+  /**
+   * Re-read the directory, apply what changed, and retry what a consumer
+   * failed to apply before (queued). Never throws for a consumer's failure.
+   */
   reload(): Promise<ReloadableEnvReloadResult>;
-  /** Watch the directory and reload on change, debounced. */
-  watch(): void;
+  /** True while a consumer has not applied the current values, or they are not recorded yet. */
+  hasPendingWork(): boolean;
+  /** Watch the directory and, debounced, call `onChange` (default: `reload`) on change. */
+  watch(onChange?: () => void): void;
   /** Resolves once every queued reload has finished. */
   idle(): Promise<void>;
   close(): void;
 };
+
+type KeyValues = Record<string, string | undefined>;
+
+function pick(values: ReloadableEnvValues, keys: Iterable<string>): KeyValues {
+  const picked: KeyValues = {};
+  for (const key of keys) picked[key] = values[key];
+  return picked;
+}
+
+function definedOnly(values: KeyValues): ReloadableEnvValues {
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined)) as ReloadableEnvValues;
+}
 
 export function createReloadableEnv(opts: {
   dir: string;
@@ -156,10 +192,15 @@ export function createReloadableEnv(opts: {
   // Captured before the directory is written into `env`: an allowlisted key
   // the process already has stays owned by the process environment.
   const processKeys = new Set([...allowedKeys].filter((key) => env[key] !== undefined));
-  const consumers: ReloadableEnvConsumer[] = [];
-  const listeners: Array<(changes: readonly ReloadableEnvChange[], values: ReloadableEnvValues) => Promise<void> | void> = [];
+  // Each consumer's keys as it last applied them successfully. A consumer
+  // whose entry differs from the desired values has work pending.
+  const consumers: Array<{ consumer: ReloadableEnvConsumer; applied: KeyValues }> = [];
+  const listeners: ReloadableEnvAppliedListener[] = [];
 
+  /** The desired values: the last good directory read, as written into `env`. */
   let values: ReloadableEnvValues = {};
+  /** The values the listeners last recorded. */
+  let recorded: ReloadableEnvValues = {};
   let watcher: FSWatcher | null = null;
   let debounceTimer: NodeJS.Timeout | null = null;
   let closed = false;
@@ -172,63 +213,104 @@ export function createReloadableEnv(opts: {
     Object.assign(target, next);
   }
 
-  async function reloadNow(): Promise<ReloadableEnvReloadResult> {
-    const result = read();
-    if (!result.ok) {
-      log.error({ dir, reason: result.error }, `${RELOADABLE_ENV_DIR_ENV}: ${result.error}; keeping the last good values`);
-      return { status: "rejected", error: result.error };
-    }
-    const changes = diffReloadableEnv(values, result.values);
-    if (changes.length === 0) return { status: "unchanged" };
-    const changed = new Set(changes.map((change) => change.key));
-    const affected = consumers.filter((consumer) => consumer.keys.some((key) => changed.has(key)));
+  function consumerChanges(entry: { consumer: ReloadableEnvConsumer; applied: KeyValues }): ReloadableEnvChange[] {
+    return diffReloadableEnv(definedOnly(entry.applied), definedOnly(pick(values, entry.consumer.keys)));
+  }
 
-    const candidate: NodeJS.ProcessEnv = { ...env };
-    write(result.values, candidate);
-    for (const consumer of affected) {
+  function pendingConsumers() {
+    return consumers.filter((entry) => consumerChanges(entry).length > 0);
+  }
+
+  /** Changes applied by every consumer that reads them, and not yet recorded. */
+  function unrecordedChanges(): ReloadableEnvChange[] {
+    const unsettled = new Set(pendingConsumers().flatMap((entry) => entry.consumer.keys));
+    return diffReloadableEnv(recorded, values).filter((change) => !unsettled.has(change.key));
+  }
+
+  async function settle(): Promise<{ changes: ReloadableEnvChange[]; failed: string[] }> {
+    const failed: string[] = [];
+    for (const entry of consumers) {
+      const changes = consumerChanges(entry);
+      if (changes.length === 0) continue;
+      const target = pick(values, entry.consumer.keys);
       try {
-        consumer.validate?.(candidate);
+        await entry.consumer.apply?.(changes);
+        entry.applied = target;
       } catch (err) {
-        const error = `${consumer.name}: ${err instanceof Error ? err.message : String(err)}`;
-        log.error({ dir, keys: [...changed], reason: error }, `${RELOADABLE_ENV_DIR_ENV}: change rejected (${error}); keeping the last good values`);
-        return { status: "rejected", error };
+        failed.push(entry.consumer.name);
+        log.error(
+          { err, consumer: entry.consumer.name, keys: changes.map((change) => change.key) },
+          `${RELOADABLE_ENV_DIR_ENV}: ${entry.consumer.name} failed to apply the change; it is retried`,
+        );
       }
     }
-
-    write(result.values, env);
-    values = result.values;
-    log.info({ dir, keys: [...changed], sha256: sha256OfReloadableEnv(values) }, `${RELOADABLE_ENV_DIR_ENV}: applied a change`);
-    for (const consumer of affected) {
-      try {
-        await consumer.apply?.(changes.filter((change) => consumer.keys.includes(change.key)));
-      } catch (err) {
-        log.error({ err, consumer: consumer.name, keys: [...changed] }, `${RELOADABLE_ENV_DIR_ENV}: ${consumer.name} failed to apply the change`);
-      }
-    }
+    const changes = unrecordedChanges();
+    if (changes.length === 0) return { changes, failed };
     for (const listener of listeners) {
       try {
         await listener(changes, values);
       } catch (err) {
-        log.error({ err }, `${RELOADABLE_ENV_DIR_ENV}: recording the change failed`);
+        log.error({ err }, `${RELOADABLE_ENV_DIR_ENV}: recording the change failed; it is retried`);
+        return { changes, failed: [...failed, "record"] };
       }
     }
-    return { status: "applied", changes };
+    const next: Record<string, string> = { ...recorded };
+    for (const change of changes) {
+      if (change.value === undefined) delete next[change.key];
+      else next[change.key] = change.value;
+    }
+    recorded = next;
+    return { changes, failed };
+  }
+
+  async function reloadNow(): Promise<ReloadableEnvReloadResult> {
+    const hadPending = hasPendingWork();
+    const result = read();
+    let rejected: string | null = null;
+    if (!result.ok) {
+      rejected = result.error;
+      log.error({ dir, reason: result.error }, `${RELOADABLE_ENV_DIR_ENV}: ${result.error}; keeping the last good values`);
+    } else {
+      const changes = diffReloadableEnv(values, result.values);
+      const changed = new Set(changes.map((change) => change.key));
+      const affected = consumers.filter(({ consumer }) => consumer.keys.some((key) => changed.has(key)));
+      const candidate: NodeJS.ProcessEnv = { ...env };
+      write(result.values, candidate);
+      for (const { consumer } of affected) {
+        try {
+          consumer.validate?.(candidate);
+        } catch (err) {
+          rejected = `${consumer.name}: ${err instanceof Error ? err.message : String(err)}`;
+          log.error({ dir, keys: [...changed], reason: rejected }, `${RELOADABLE_ENV_DIR_ENV}: change rejected (${rejected}); keeping the last good values`);
+          break;
+        }
+      }
+      if (!rejected && changes.length > 0) {
+        write(result.values, env);
+        values = result.values;
+        log.info({ dir, keys: [...changed], sha256: sha256OfReloadableEnv(values) }, `${RELOADABLE_ENV_DIR_ENV}: read a change`);
+      }
+    }
+    // Work a consumer failed earlier is retried even when the directory is
+    // unchanged or its new content is rejected.
+    if (!hasPendingWork()) {
+      return rejected ? { status: "rejected", error: rejected } : { status: "unchanged" };
+    }
+    const settled = await settle();
+    if (rejected) return { status: "rejected", error: rejected };
+    if (settled.failed.length > 0) return { status: "pending", changes: settled.changes, failed: settled.failed };
+    if (!hadPending && settled.changes.length === 0) return { status: "unchanged" };
+    return { status: "applied", changes: settled.changes };
+  }
+
+  function hasPendingWork(): boolean {
+    return pendingConsumers().length > 0 || diffReloadableEnv(recorded, values).length > 0;
   }
 
   function reload(): Promise<ReloadableEnvReloadResult> {
     const run = queue.then(reloadNow, reloadNow);
     queue = run.catch(() => undefined);
     return run;
-  }
-
-  function scheduleReload(): void {
-    if (closed) return;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null;
-      void reload().catch((err) => log.error({ err, dir }, `${RELOADABLE_ENV_DIR_ENV}: reload failed`));
-    }, debounceMs);
-    debounceTimer.unref?.();
   }
 
   return {
@@ -239,6 +321,9 @@ export function createReloadableEnv(opts: {
       if (!result.ok) throw new Error(`${RELOADABLE_ENV_DIR_ENV} (${dir}): ${result.error}`);
       write(result.values, env);
       values = result.values;
+      // What startup applies (the server reads these while it starts) needs
+      // no activity record: the startup logs record it.
+      recorded = values;
       const keys = Object.keys(values);
       if (keys.length > 0) log.info({ dir, keys, sha256: sha256OfReloadableEnv(values) }, `${RELOADABLE_ENV_DIR_ENV}: loaded`);
       return values;
@@ -246,16 +331,29 @@ export function createReloadableEnv(opts: {
     register(consumer) {
       const outside = consumer.keys.filter((key) => !allowedKeys.has(key));
       if (outside.length > 0) throw new Error(`${consumer.name} reads keys that are not reloadable: ${outside.join(", ")}`);
-      consumers.push(consumer);
+      // Registered while it starts, the consumer took the startup values.
+      consumers.push({ consumer, applied: pick(recorded, consumer.keys) });
     },
     onApplied(listener) {
       listeners.push(listener);
     },
     reload,
-    watch() {
+    hasPendingWork,
+    watch(onChange) {
       if (watcher || closed) return;
+      const trigger = onChange ?? (() => {
+        void reload().catch((err) => log.error({ err, dir }, `${RELOADABLE_ENV_DIR_ENV}: reload failed`));
+      });
       try {
-        watcher = watch(dir, { persistent: false }, () => scheduleReload());
+        watcher = watch(dir, { persistent: false }, () => {
+          if (closed) return;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            trigger();
+          }, debounceMs);
+          debounceTimer.unref?.();
+        });
         watcher.on("error", (err) => {
           log.error({ err, dir }, `${RELOADABLE_ENV_DIR_ENV}: watching the directory failed`);
         });

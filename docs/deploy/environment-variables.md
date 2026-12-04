@@ -229,9 +229,11 @@ The whole directory is rejected if it holds any other key, or a key that is
 also set in the environment. At startup the server then refuses to start;
 after startup it keeps the last good values and logs the reason. A value the
 execution-policy parser rejects is not applied either. Removing a file unsets
-the variable. Each applied change is recorded as an
-`instance.reloadable_env.applied` activity, with the old and new values, in
-every company.
+the variable. When an accepted change fails to apply (the database is
+unreachable while the execution policy is written, say), the server keeps
+running and retries it every 30 seconds until it applies. Each change is
+recorded as an `instance.reloadable_env.applied` activity, with the old and
+new values, in every company once it has applied, and not before.
 
 `PAPERCLIP_EXECUTION_MODE` and `PAPERCLIP_ADAPTERS` stay restart-only: the mode
 is checked against the managed-config document at startup, and the adapter

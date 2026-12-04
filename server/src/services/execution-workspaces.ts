@@ -121,6 +121,7 @@ import {
   listCurrentRuntimeServicesForProjectWorkspaces,
   selectConfiguredRuntimeServiceRows,
 } from "./workspace-runtime-read-model.js";
+import { retentionSettingsKey, type ExecutionWorkspaceRetentionSettings } from "../workspace-retention-config.js";
 
 export type TaskWorkspaceBindingPatch = Partial<Pick<typeof issues.$inferInsert,
   "executionWorkspaceId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"
@@ -384,16 +385,6 @@ export type ExecutionWorkspaceServiceOptions = {
    */
   currentRetentionSettings?: () => ExecutionWorkspaceRetentionSettings;
 };
-
-export type ExecutionWorkspaceRetentionSettings = Pick<ExecutionWorkspaceServiceOptions,
-  "gitCacheExpirationEnabled" | "gitBaseExpirationEnabled" | "gitCacheExpirationDryRun"
-  | "isolatedSourceRehomeEnabled" | "isolatedSourceRehomeDryRun" | "gitRestorePoints" | "taskDirectoryRetention"
-  | "workspaceReaperCooldownDays">;
-
-/** Compares retention settings by value; the storage service is the same object for the process's life. */
-function retentionSettingsKey(settings: ExecutionWorkspaceRetentionSettings): string {
-  return JSON.stringify(settings, (key, value) => key === "storage" ? undefined : value);
-}
 
 function parseGitHubRepository(repoUrl: string | null) {
   if (!repoUrl) return null;

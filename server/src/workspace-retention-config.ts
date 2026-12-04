@@ -1,4 +1,6 @@
 import type { Config } from "./config.js";
+import type { ExecutionWorkspaceServiceOptions } from "./services/execution-workspaces.js";
+import type { StorageService } from "./storage/types.js";
 
 function nonNegativeIntegerEnvFrom(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name]?.trim();
@@ -60,4 +62,71 @@ export function readWorkspaceRetentionConfig(env: NodeJS.ProcessEnv = process.en
     taskDirectoryRetentionDryRun: env.PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN !== "false",
     taskDirectoryOrphanGraceDays: Math.max(1, nonNegativeIntegerEnvFrom(env, "PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS", 7)),
   };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+type RetentionStorage = { storage: StorageService; storageProvider: Config["storageProvider"] };
+
+/** Restore points are recoverable only when their encryption key outlives the process. */
+function restorePointKeyDurable(storageProvider: Config["storageProvider"], env: NodeJS.ProcessEnv): boolean {
+  return storageProvider !== "s3" || Boolean(env.PAPERCLIP_SECRETS_MASTER_KEY?.trim());
+}
+
+/**
+ * The terminal-workspace reaper's retention settings, read again on each
+ * call: the reaper calls it at the start of each sweep.
+ */
+export function currentWorkspaceRetentionSettings(
+  deps: RetentionStorage,
+  env: NodeJS.ProcessEnv = process.env,
+): () => ExecutionWorkspaceRetentionSettings {
+  return () => {
+    const retention = readWorkspaceRetentionConfig(env);
+    return {
+      gitCacheExpirationEnabled: retention.gitCacheExpirationEnabled,
+      gitBaseExpirationEnabled: retention.gitBaseExpirationEnabled,
+      gitCacheExpirationDryRun: retention.gitCacheExpirationDryRun,
+      isolatedSourceRehomeEnabled: retention.isolatedSourceRehomeEnabled,
+      isolatedSourceRehomeDryRun: retention.isolatedSourceRehomeDryRun,
+      gitRestorePoints: retention.gitRestorePointsEnabled ? {
+        storage: deps.storage,
+        terminalDelayMs: retention.gitRestorePointTerminalDelayDays * DAY_MS,
+        idleMs: retention.gitRestorePointIdleDays > 0 ? retention.gitRestorePointIdleDays * DAY_MS : null,
+        keyDurable: restorePointKeyDurable(deps.storageProvider, env),
+      } : undefined,
+      taskDirectoryRetention: retention.taskDirectoryRetentionEnabled ? {
+        dryRun: retention.taskDirectoryRetentionDryRun,
+        terminalDelayMs: retention.gitRestorePointTerminalDelayDays * DAY_MS,
+        orphanGraceMs: retention.taskDirectoryOrphanGraceDays * DAY_MS,
+      } : undefined,
+      workspaceReaperCooldownDays: retention.workspaceReaperCooldownDays,
+    };
+  };
+}
+
+/** The restore-point retention period in days, read on each use. */
+export function currentGitRestorePointRetentionDays(env: NodeJS.ProcessEnv = process.env): () => number {
+  return () => readWorkspaceRetentionConfig(env).gitRestorePointRetentionDays;
+}
+
+/** The disk watermark's restore-point storage, or undefined while restore points are off; read on each use. */
+export function currentWatermarkRestorePoints(
+  deps: RetentionStorage,
+  env: NodeJS.ProcessEnv = process.env,
+): { storage: StorageService; keyDurable: boolean } | undefined {
+  return readWorkspaceRetentionConfig(env).gitRestorePointsEnabled
+    ? { storage: deps.storage, keyDurable: restorePointKeyDurable(deps.storageProvider, env) }
+    : undefined;
+}
+
+/** The reaper options a live retention change replaces (`currentRetentionSettings`). */
+export type ExecutionWorkspaceRetentionSettings = Pick<ExecutionWorkspaceServiceOptions,
+  "gitCacheExpirationEnabled" | "gitBaseExpirationEnabled" | "gitCacheExpirationDryRun"
+  | "isolatedSourceRehomeEnabled" | "isolatedSourceRehomeDryRun" | "gitRestorePoints" | "taskDirectoryRetention"
+  | "workspaceReaperCooldownDays">;
+
+/** Compares retention settings by value; the storage service is the same object for the process's life. */
+export function retentionSettingsKey(settings: ExecutionWorkspaceRetentionSettings): string {
+  return JSON.stringify(settings, (key, value) => key === "storage" ? undefined : value);
 }
