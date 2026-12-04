@@ -1913,6 +1913,7 @@ export {
   parseReviewedShas,
   parseReviewedTarget,
 } from "./reviewed-sha.js";
+export * from "./concurrency-schedule.js";
 
 export {
   anchorSnapshotToSelector,

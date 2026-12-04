@@ -19,6 +19,7 @@ import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { notifyDependentsOfCancelledBlockers, type BlockerCancelledWakeup } from "./recovery/blocker-cancelled-wakeups.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
+import { registerConcurrencyScheduleWork } from "./heartbeat/concurrency-schedule-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
@@ -4828,6 +4829,11 @@ export function heartbeatService(
         resumeQueuedRunsAfterDrain,
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+      }, () => canRun() && readTaskDrain(new Date()) === null),
+    registerConcurrencyScheduleWork: (coordinator: Parameters<typeof registerConcurrencyScheduleWork>[1], canRun: () => boolean) =>
+      registerConcurrencyScheduleWork(db, coordinator, {
+        startNextQueuedRunForAgent,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,

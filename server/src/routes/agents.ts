@@ -6,6 +6,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
+import { parseHeartbeatPolicy } from "../services/heartbeat/timer-policy.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
@@ -1395,6 +1396,7 @@ export function agentRoutes(
       ...baseAgent,
       chainOfCommand,
       access: accessState,
+      effectiveMaxConcurrentRuns: parseHeartbeatPolicy(agent as unknown as Parameters<typeof parseHeartbeatPolicy>[0]).maxConcurrentRuns,
     };
   }
 

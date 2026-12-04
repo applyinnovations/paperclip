@@ -171,7 +171,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
   });
 
   async function seedFixture(input?: {
-    agentStatus?: "active" | "paused";
+    agentStatus?: "active" | "paused" | "terminated";
     issueStatus?: "in_progress" | "in_review";
     monitorAttemptCount?: number;
     monitor?: Record<string, unknown>;
@@ -775,7 +775,7 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
   });
 
   it("clears due monitors that cannot be dispatched and records a skip", async () => {
-    const { issueId } = await seedFixture({ agentStatus: "paused" });
+    const { issueId } = await seedFixture({ agentStatus: "terminated" });
     const heartbeat = heartbeatService(db);
     const tickAt = new Date("2026-04-11T12:31:00.000Z");
 
