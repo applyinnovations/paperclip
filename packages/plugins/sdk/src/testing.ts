@@ -47,6 +47,7 @@ import type {
   PrincipalType,
 } from "./types.js";
 import { NOOP_PLUGIN_TRACER } from "./types.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, type PluginWakeRefusalData } from "./protocol.js";
 import type {
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
@@ -710,6 +711,32 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       .map(([blockedIssueId]) => summarize(blockedIssueId))
       .filter((value): value is NonNullable<typeof value> => value !== null);
     return { blockedBy, blocks };
+  }
+
+  /**
+   * Mirror the host's wake rules, including how it reports a refusal: a
+   * `JsonRpcCallError` with code `WAKE_REFUSED` and typed `data`.
+   */
+  function assertHarnessIssueWakeable(record: Issue): void {
+    const refuse = (message: string, data: Omit<PluginWakeRefusalData, "kind" | "issueId" | "issueIdentifier">): never => {
+      throw new JsonRpcCallError({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message,
+        data: { kind: "wake_refused", issueId: record.id, issueIdentifier: record.identifier, ...data },
+      });
+    };
+    if (!record.assigneeAgentId) refuse("Issue has no assigned agent to wake", { reason: "no_assignee" });
+    if (["backlog", "done", "cancelled"].includes(record.status)) {
+      refuse(`Issue is not wakeable in status: ${record.status}`, { reason: "not_wakeable_status", status: record.status });
+    }
+    const unresolved = issueRelationSummary(record.id).blockedBy.filter((blocker) => blocker.status !== "done");
+    if (unresolved.length > 0) {
+      refuse("Issue is blocked by unresolved blockers", {
+        reason: "blocked_by_unresolved_blockers",
+        blockerIssueIds: unresolved.map((blocker) => blocker.id),
+        blockerIdentifiers: unresolved.map((blocker) => blocker.identifier ?? null),
+      });
+    }
   }
 
   const defaultPluginOriginKind: PluginIssueOriginKind = `plugin:${manifest.id}`;
@@ -1776,12 +1803,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         requireCapability(manifest, capabilitySet, "issues.wakeup");
         const record = issues.get(issueId);
         if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-        if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-        if (["backlog", "done", "cancelled"].includes(record.status)) {
-          throw new Error(`Issue is not wakeable in status: ${record.status}`);
-        }
-        const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+        assertHarnessIssueWakeable(record);
         return { queued: true, runId: randomUUID() };
       },
       async requestWakeups(issueIds, companyId) {
@@ -1790,12 +1812,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         for (const issueId of issueIds) {
           const record = issues.get(issueId);
           if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-          if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-          if (["backlog", "done", "cancelled"].includes(record.status)) {
-            throw new Error(`Issue is not wakeable in status: ${record.status}`);
-          }
-          const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+          assertHarnessIssueWakeable(record);
           results.push({ issueId, queued: true, runId: randomUUID() });
         }
         return results;
