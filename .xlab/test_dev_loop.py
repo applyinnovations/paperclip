@@ -1,0 +1,726 @@
+"""Tests for the local dev-loop (.xlab/dev.sh pr-check, retry-failed,
+install-hooks, and .xlab/pre-push-hook.sh).
+
+    python3 -m unittest discover -s .xlab -p 'test_*.py'
+"""
+
+import json
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+DEV_SH = HERE / "dev.sh"
+PRE_PUSH_HOOK = HERE / "pre-push-hook.sh"
+CI_SCOPE = HERE / "ci_scope.py"
+CI_TEST_MAP = HERE / "ci_test_map.py"
+FORK_GUARD = HERE / "fork_guard.py"
+DENYLIST = HERE / "fork-guard-denylist.txt"
+
+
+def _write(path, text, executable=False):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    if executable:
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _git(repo, *args, check=True, env=None):
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=check,
+        capture_output=True,
+        text=True,
+        env=merged_env,
+    )
+
+
+def _create_sandbox_repo(root):
+    """Create a minimal hermetic git repo with real .xlab scripts on branch `xlab`."""
+    root = pathlib.Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-b", "xlab")
+    _git(root, "config", "user.email", "dev-loop-test@example.com")
+    _git(root, "config", "user.name", "Dev Loop Test")
+
+    # Copy the real .xlab scripts into the temp repo.
+    xlab = root / ".xlab"
+    xlab.mkdir(parents=True, exist_ok=True)
+    for src in (DEV_SH, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
+        dst = xlab / src.name
+        shutil.copy2(src, dst)
+        if src in (DEV_SH, PRE_PUSH_HOOK, FORK_GUARD):
+            dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
+
+    _write(xlab / ".gitignore", ".cache/\n__pycache__/\n")
+    _write(root / ".gitignore", "node_modules/\n")
+    _write(xlab / "ci-test-map.txt", "# empty test map for unit tests\n")
+    _write(
+        xlab / "test_dummy.py",
+        textwrap.dedent("""\
+            import unittest
+            class DummyTest(unittest.TestCase):
+                def test_ok(self):
+                    self.assertTrue(True)
+        """),
+    )
+
+    # Minimal pnpm workspace + standalone package layout.
+    _write(
+        root / "pnpm-workspace.yaml",
+        textwrap.dedent("""\
+            packages:
+              - "server"
+              - "packages/*"
+              - "!packages/plugins/sandbox-providers/**"
+        """),
+    )
+    _write(root / "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+    _write(root / "package.json", json.dumps({"name": "paperclip-test", "private": True}) + "\n")
+    _write(
+        root / "server/package.json",
+        json.dumps({
+            "name": "@paperclipai/server",
+            "dependencies": {"@paperclipai/shared": "workspace:*"},
+            "scripts": {"typecheck": "echo ok", "build": "echo ok"},
+        }) + "\n",
+    )
+    _write(
+        root / "packages/shared/package.json",
+        json.dumps({
+            "name": "@paperclipai/shared",
+            "scripts": {"typecheck": "echo ok", "build": "echo ok"},
+        }) + "\n",
+    )
+    _write(
+        root / "packages/plugins/sandbox-providers/custom/package.json",
+        json.dumps({
+            "name": "@paperclipai/sandbox-custom",
+            "scripts": {"typecheck": "echo ok"},
+        }) + "\n",
+    )
+    _write(root / "tests/runner-e2e/vitest.config.ts", "export default {};\n")
+    _write(root / "scripts/ensure-plugin-build-deps.mjs", "// noop\n")
+    _write(root / "scripts/ensure-workspace-package-links.ts", "// noop\n")
+    _write(root / "scripts/link-plugin-dev-sdk.mjs", "// noop\n")
+    _write(root / "scripts/ci-profile/node-test.mjs", "// noop\n")
+    _write(root / "README.md", "# test repo\n")
+
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "initial commit")
+    # Create origin/xlab pointing to initial xlab commit so default --base resolves.
+    _git(root, "update-ref", "refs/remotes/origin/xlab", "HEAD")
+    _git(root, "checkout", "-b", "feat/test-branch")
+    return root
+
+
+def _install_mock_toolchain(bin_dir, log_file, state_file):
+    """Install lightweight mock pnpm/node/cargo/lsof binaries on PATH."""
+    bin_dir = pathlib.Path(bin_dir)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    # Stub cargo & lsof so has_toolchain() succeeds without invoking nix develop.
+    for tool in ("cargo", "lsof"):
+        _write(bin_dir / tool, "#!/usr/bin/env bash\nexit 0\n", executable=True)
+
+    # Mock pnpm: logs every invocation, handles install, typecheck, and vitest JSON output.
+    _write(
+        bin_dir / "pnpm",
+        textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, pathlib, sys
+
+            log_path = pathlib.Path({str(log_file)!r})
+            state_path = pathlib.Path({str(state_file)!r})
+            args = sys.argv[1:]
+            cwd = pathlib.Path.cwd()
+
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"tool": "pnpm", "cwd": str(cwd), "args": args}}) + "\\n")
+
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{}}
+
+            if args and args[0] == "install":
+                if "--dir" in args:
+                    d = pathlib.Path(args[args.index("--dir") + 1])
+                    (d / "node_modules").mkdir(parents=True, exist_ok=True)
+                else:
+                    (cwd / "node_modules").mkdir(parents=True, exist_ok=True)
+                sys.exit(0)
+
+            if "run" in args and "typecheck" in args:
+                if state.get("fail_typecheck"):
+                    print("mock typecheck error", file=sys.stderr)
+                    sys.exit(1)
+                sys.exit(0)
+
+            if "vitest" in args and "run" in args:
+                # Determine working dir for --dir invocations.
+                run_dir = cwd
+                if "--dir" in args:
+                    run_dir = (cwd / args[args.index("--dir") + 1]).resolve()
+                out_json = None
+                vitest_files = []
+                i = args.index("run") + 1
+                while i < len(args):
+                    a = args[i]
+                    if a.startswith("--outputFile.json="):
+                        out_json = a.split("=", 1)[1]
+                        i += 1
+                    elif a in ("--config", "-t", "--reporter"):
+                        i += 2
+                    elif a.startswith("-"):
+                        i += 1
+                    else:
+                        vitest_files.append(a)
+                        i += 1
+
+                failing = set(state.get("failing_files", []))
+                assertion_failing = set(state.get("assertion_failing_files", []))
+                corrupt_json_for = set(state.get("corrupt_json_for", []))
+                repo_root = cwd.resolve()
+
+                results = []
+                any_fail = False
+                corrupt = False
+                for f in vitest_files:
+                    abs_f = (run_dir / f).resolve()
+                    rel = abs_f.relative_to(repo_root).as_posix()
+                    if rel in corrupt_json_for:
+                        corrupt = True
+                        any_fail = True
+                    elif rel in failing:
+                        any_fail = True
+                        results.append({{
+                            "name": str(abs_f),
+                            "status": "failed",
+                            "assertionResults": [{{"status": "failed", "title": "boom"}}],
+                        }})
+                        # Emit a duplicate entry to verify deduplication.
+                        results.append({{
+                            "name": str(abs_f),
+                            "status": "failed",
+                            "assertionResults": [{{"status": "failed", "title": "boom 2"}}],
+                        }})
+                    elif rel in assertion_failing:
+                        any_fail = True
+                        results.append({{
+                            "name": str(abs_f),
+                            "status": "unknown",
+                            "assertionResults": [{{"status": "failed", "title": "assert fail"}}],
+                        }})
+                    else:
+                        results.append({{
+                            "name": str(abs_f),
+                            "status": "passed",
+                            "assertionResults": [{{"status": "passed", "title": "ok"}}],
+                        }})
+
+                if out_json:
+                    p = pathlib.Path(out_json)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    if corrupt:
+                        p.write_text("{{not valid json", encoding="utf-8")
+                    else:
+                        p.write_text(json.dumps({{
+                            "success": not any_fail,
+                            "testResults": results,
+                        }}), encoding="utf-8")
+
+                sys.exit(1 if any_fail else 0)
+
+            sys.exit(0)
+        """),
+        executable=True,
+    )
+
+    # Mock node: handles helper scripts and node-test.mjs.
+    _write(
+        bin_dir / "node",
+        textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, pathlib, sys
+
+            log_path = pathlib.Path({str(log_file)!r})
+            state_path = pathlib.Path({str(state_file)!r})
+            args = sys.argv[1:]
+
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"tool": "node", "args": args}}) + "\\n")
+
+            state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{}}
+            failing = set(state.get("failing_files", []))
+
+            if args and args[0] == "scripts/ci-profile/node-test.mjs":
+                for f in args[1:]:
+                    if f.lstrip("./") in failing:
+                        print(f"node-test failed: {{f}}", file=sys.stderr)
+                        sys.exit(1)
+            sys.exit(0)
+        """),
+        executable=True,
+    )
+
+
+def _base_env(bin_dir):
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["XLAB_GLIBC"] = "1"
+    env["FORK_GUARD_NO_FETCH"] = "1"
+    # Ensure clean_env strips sandbox junk like OPENAI_BASE_URL.
+    env["OPENAI_BASE_URL"] = ""
+    return env
+
+
+class PrCheckFastSkipTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        self.bin_dir = pathlib.Path(self.tmp.name) / "bin"
+        self.log_file = pathlib.Path(self.tmp.name) / "calls.jsonl"
+        self.state_file = pathlib.Path(self.tmp.name) / "state.json"
+        _install_mock_toolchain(self.bin_dir, self.log_file, self.state_file)
+        self.env = _base_env(self.bin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fast_skip_on_docs_and_xlab_only_change(self):
+        _write(self.repo / ".xlab/notes.md", "# docs only\n")
+        _git(self.repo, "add", ".xlab/notes.md")
+        _git(self.repo, "commit", "-m", "docs: add xlab notes")
+
+        # Seed a stale failed-tests.txt to verify fast-skip clears it.
+        cache = self.repo / ".xlab/.cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "failed-tests.txt").write_text("server/src/__tests__/old.test.ts\n", encoding="utf-8")
+
+        # Run WITHOUT XLAB_GLIBC / cargo to verify fast-skip does not even need Nix.
+        no_nix_env = os.environ.copy()
+        no_nix_env.pop("XLAB_GLIBC", None)
+        no_nix_env["FORK_GUARD_NO_FETCH"] = "1"
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=no_nix_env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("pr-check fast-skip", res.stderr)
+        self.assertFalse(self.log_file.exists(), "pnpm/node should not run on fast-skip")
+        self.assertFalse((cache / "failed-tests.txt").exists())
+
+        stamp = (cache / "pr-check.passed").read_text(encoding="utf-8").strip().split()
+        head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertEqual(stamp[0], head)
+        self.assertTrue(stamp[1].endswith("Z"))
+
+    def test_fast_skip_dirty_tree_warns_and_does_not_stamp(self):
+        _write(self.repo / ".xlab/notes.md", "# committed\n")
+        _git(self.repo, "add", ".xlab/notes.md")
+        _git(self.repo, "commit", "-m", "docs: committed")
+        _write(self.repo / ".xlab/notes.md", "# uncommitted edit\n")
+
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("WARNING: working tree has uncommitted changes", res.stderr)
+        self.assertIn("working tree is dirty", res.stderr)
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+    def test_pr_check_fails_when_fork_guard_fails(self):
+        # Touch README.md (outside .xlab) without a patch record -> fork-guard fails.
+        _write(self.repo / "README.md", "# edited without patch record\n")
+        _git(self.repo, "add", "README.md")
+        _git(self.repo, "commit", "-m", "docs: unrecorded edit")
+
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("fork-guard", res.stderr)
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+
+class FailedTestExtractionAndRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        self.bin_dir = pathlib.Path(self.tmp.name) / "bin"
+        self.log_file = pathlib.Path(self.tmp.name) / "calls.jsonl"
+        self.state_file = pathlib.Path(self.tmp.name) / "state.json"
+        _install_mock_toolchain(self.bin_dir, self.log_file, self.state_file)
+        self.env = _base_env(self.bin_dir)
+
+        # Add test files across all 5 routing buckets + valid patch record.
+        _write(self.repo / "server/src/__tests__/a.test.ts", "export {};\n")
+        _write(self.repo / "server/src/__tests__/b.test.ts", "export {};\n")
+        _write(self.repo / "packages/shared/src/c.test.ts", "export {};\n")
+        _write(self.repo / "tests/runner-e2e/d.test.ts", "export {};\n")
+        _write(self.repo / "tests/runner-e2e/e.node-test.ts", "import test from 'node:test';\n")
+        _write(
+            self.repo / "packages/plugins/sandbox-providers/custom/src/f.test.ts",
+            "export {};\n",
+        )
+        _write(
+            self.repo / ".xlab/patches/test-change.md",
+            "# Test change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nTest fixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: add multi-bucket tests")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set_state(self, data):
+        self.state_file.write_text(json.dumps(data), encoding="utf-8")
+
+    def _read_calls(self):
+        if not self.log_file.exists():
+            return []
+        return [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_pr_check_extracts_failed_tests_and_retry_failed_prunes_passing(self):
+        # Add an untracked working-tree test file too to verify pr-check picks it up.
+        _write(self.repo / "packages/shared/src/untracked.test.ts", "export {};\n")
+
+        self._set_state({
+            "failing_files": [
+                "server/src/__tests__/b.test.ts",
+                "tests/runner-e2e/d.test.ts",
+                "tests/runner-e2e/e.node-test.ts",
+                "packages/plugins/sandbox-providers/custom/src/f.test.ts",
+            ],
+            "assertion_failing_files": [
+                "packages/shared/src/c.test.ts",
+            ],
+        })
+
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("Run: .xlab/dev.sh retry-failed", res.stderr)
+
+        # Verify merged JSON was captured.
+        vitest_json = json.loads((self.repo / ".xlab/.cache/last-vitest.json").read_text(encoding="utf-8"))
+        self.assertFalse(vitest_json["success"])
+        recorded_rels = {entry["relativePath"] for entry in vitest_json["testResults"]}
+        self.assertIn("packages/shared/src/untracked.test.ts", recorded_rels)
+        self.assertIn("server/src/__tests__/a.test.ts", recorded_rels)
+
+        # Verify exact deduped, sorted failed-tests.txt (excluding passing files).
+        failed_txt = (self.repo / ".xlab/.cache/failed-tests.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            failed_txt,
+            [
+                "packages/plugins/sandbox-providers/custom/src/f.test.ts",
+                "packages/shared/src/c.test.ts",
+                "server/src/__tests__/b.test.ts",
+                "tests/runner-e2e/d.test.ts",
+                "tests/runner-e2e/e.node-test.ts",
+            ],
+        )
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+        # Remove untracked file so the final clean pr-check can stamp HEAD.
+        (self.repo / "packages/shared/src/untracked.test.ts").unlink()
+
+        # First retry-failed: fix b, c, e; leave d and f failing.
+        self.log_file.unlink()
+        self._set_state({
+            "failing_files": [
+                "tests/runner-e2e/d.test.ts",
+                "packages/plugins/sandbox-providers/custom/src/f.test.ts",
+            ],
+        })
+        retry1 = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "retry-failed"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(retry1.returncode, 1, retry1.stderr)
+        # Ensure passing file a.test.ts was NOT re-run during retry-failed.
+        calls = self._read_calls()
+        all_args = [arg for c in calls for arg in c["args"]]
+        self.assertNotIn("server/src/__tests__/a.test.ts", all_args)
+        self.assertIn("server/src/__tests__/b.test.ts", all_args)
+
+        # failed-tests.txt must have pruned b, c, e and kept only d and f.
+        failed_after_1 = (self.repo / ".xlab/.cache/failed-tests.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            failed_after_1,
+            [
+                "packages/plugins/sandbox-providers/custom/src/f.test.ts",
+                "tests/runner-e2e/d.test.ts",
+            ],
+        )
+
+        # Second retry-failed: all remaining pass, and extra vitest args are forwarded.
+        self.log_file.unlink()
+        self._set_state({"failing_files": []})
+        retry2 = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "retry-failed", "--", "-t", "smoke"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(retry2.returncode, 0, retry2.stderr)
+        self.assertIn(".xlab/dev.sh pr-check", retry2.stderr)
+        self.assertFalse((self.repo / ".xlab/.cache/failed-tests.txt").exists())
+
+        calls2 = self._read_calls()
+        vitest_calls2 = [c["args"] for c in calls2 if c["tool"] == "pnpm" and "vitest" in c["args"]]
+        self.assertEqual(len(vitest_calls2), 2)  # runner-e2e + standalone custom
+        for cargs in vitest_calls2:
+            self.assertIn("-t", cargs)
+            self.assertIn("smoke", cargs)
+
+        # Final clean pr-check passes and writes pr-check.passed with HEAD SHA.
+        final = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(final.returncode, 0, final.stderr)
+        stamp = (self.repo / ".xlab/.cache/pr-check.passed").read_text(encoding="utf-8").strip().split()
+        self.assertEqual(stamp[0], _git(self.repo, "rev-parse", "HEAD").stdout.strip())
+
+    def test_retry_failed_missing_or_empty_exits_zero(self):
+        cache = self.repo / ".xlab/.cache"
+        res_missing = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "retry-failed"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res_missing.returncode, 0, res_missing.stderr)
+        self.assertIn(".xlab/dev.sh pr-check", res_missing.stderr)
+
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "failed-tests.txt").write_text("", encoding="utf-8")
+        res_empty = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "retry-failed"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        self.assertIn(".xlab/dev.sh pr-check", res_empty.stderr)
+
+    def test_corrupt_vitest_json_falls_back_to_bucket_files(self):
+        self._set_state({
+            "corrupt_json_for": ["server/src/__tests__/b.test.ts"],
+        })
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res.returncode, 1, res.stderr)
+        failed_txt = (self.repo / ".xlab/.cache/failed-tests.txt").read_text(encoding="utf-8").splitlines()
+        # Both server bucket files are preserved conservatively when JSON is corrupt.
+        self.assertEqual(
+            failed_txt,
+            [
+                "server/src/__tests__/a.test.ts",
+                "server/src/__tests__/b.test.ts",
+            ],
+        )
+
+
+class PrePushHookAndInstallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        _write(self.repo / ".xlab/doc.md", "# change\n")
+        _git(self.repo, "add", ".xlab/doc.md")
+        _git(self.repo, "commit", "-m", "feat: regular commit")
+        self.head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.env = os.environ.copy()
+        self.env["FORK_GUARD_NO_FETCH"] = "1"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_hook(self, stdin_text=None, extra_env=None):
+        env = self.env.copy()
+        if extra_env:
+            env.update(extra_env)
+        if stdin_text is None:
+            stdin_text = f"refs/heads/feat/test-branch {self.head} refs/heads/feat/test-branch {'0' * 40}\n"
+        return subprocess.run(
+            [str(self.repo / ".xlab/pre-push-hook.sh"), "origin", "https://example.invalid/repo.git"],
+            cwd=self.repo,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_blocks_without_stamp(self):
+        res = self._run_hook()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Run .xlab/dev.sh pr-check before pushing, or ALLOW_WIP_PUSH=1 for wip commits", res.stderr)
+
+    def test_blocks_with_stale_stamp(self):
+        stamp = self.repo / ".xlab/.cache/pr-check.passed"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 2026-12-05T00:00:00Z\n", encoding="utf-8")
+        res = self._run_hook()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Run .xlab/dev.sh pr-check before pushing, or ALLOW_WIP_PUSH=1 for wip commits", res.stderr)
+
+    def test_allows_with_matching_sha_stamp(self):
+        stamp = self.repo / ".xlab/.cache/pr-check.passed"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"{self.head} 2026-12-05T00:00:00Z\n", encoding="utf-8")
+        res = self._run_hook()
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_blocks_when_fork_guard_fails_even_with_matching_stamp(self):
+        _write(self.repo / "README.md", "# unrecorded change\n")
+        _git(self.repo, "add", "README.md")
+        _git(self.repo, "commit", "-m", "docs: missing patch file")
+        new_head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        stamp = self.repo / ".xlab/.cache/pr-check.passed"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"{new_head} 2026-12-05T00:00:00Z\n", encoding="utf-8")
+
+        res = self._run_hook(
+            stdin_text=f"refs/heads/feat/test-branch {new_head} refs/heads/feat/test-branch {'0' * 40}\n"
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("fork-guard failed", res.stderr)
+
+    def test_allows_wip_paren_commit_without_stamp(self):
+        _write(self.repo / ".xlab/wip1.md", "wip\n")
+        _git(self.repo, "add", ".xlab/wip1.md")
+        _git(self.repo, "commit", "-m", "wip(app-3472): save progress")
+        wip_head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        res = self._run_hook(
+            stdin_text=f"refs/heads/feat/test-branch {wip_head} refs/heads/feat/test-branch {'0' * 40}\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipping gate for WIP commit", res.stderr)
+
+    def test_allows_wip_colon_commit_without_stamp(self):
+        _write(self.repo / ".xlab/wip2.md", "wip\n")
+        _git(self.repo, "add", ".xlab/wip2.md")
+        _git(self.repo, "commit", "-m", "wip: checkpoint")
+        wip_head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        res = self._run_hook(
+            stdin_text=f"refs/heads/feat/test-branch {wip_head} refs/heads/feat/test-branch {'0' * 40}\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipping gate for WIP commit", res.stderr)
+
+    def test_allows_with_allow_wip_push_env(self):
+        res = self._run_hook(extra_env={"ALLOW_WIP_PUSH": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ALLOW_WIP_PUSH=1", res.stderr)
+
+    def test_allows_branch_deletion_without_stamp(self):
+        res = self._run_hook(
+            stdin_text=f"(delete) {'0' * 40} refs/heads/old-branch {self.head}\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_install_hooks_backs_up_existing_and_is_idempotent(self):
+        hook_path = pathlib.Path(
+            _git(self.repo, "rev-parse", "--git-path", "hooks/pre-push").stdout.strip()
+        )
+        if not hook_path.is_absolute():
+            hook_path = self.repo / hook_path
+        _write(hook_path, "#!/usr/bin/env bash\necho custom hook\n", executable=True)
+
+        res1 = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "install-hooks"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        backup = pathlib.Path(f"{hook_path}.pre-xlab.bak")
+        self.assertTrue(backup.is_file())
+        self.assertIn("custom hook", backup.read_text(encoding="utf-8"))
+        self.assertIn("xlab-pre-push-hook", hook_path.read_text(encoding="utf-8"))
+
+        # Second install must NOT overwrite the backup or create a second backup.
+        res2 = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "install-hooks"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        backups = list(hook_path.parent.glob("pre-push.pre-xlab*.bak"))
+        self.assertEqual(len(backups), 1)
+
+
+class TmpdirPreservationTest(unittest.TestCase):
+    def test_restores_outer_tmpdir_and_cleans_empty_nix_shell_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+            outer_tmp = pathlib.Path(tmp) / "outer-tmp"
+            nix_tmp = pathlib.Path(tmp) / "nix-shell.fake"
+            outer_tmp.mkdir()
+            nix_tmp.mkdir()
+
+            env = os.environ.copy()
+            env["XLAB_DEV_OUTER_TMPDIR"] = str(outer_tmp)
+            env["TMPDIR"] = str(nix_tmp)
+            env["FORK_GUARD_NO_FETCH"] = "1"
+
+            # Running --help triggers the top-level TMPDIR restoration cleanly.
+            res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "--help"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("pr-check", res.stdout)
+            self.assertIn("retry-failed", res.stdout)
+            self.assertIn("install-hooks", res.stdout)
+            self.assertFalse(nix_tmp.exists(), "empty per-call nix TMPDIR should be removed")
+
+
+if __name__ == "__main__":
+    unittest.main()
