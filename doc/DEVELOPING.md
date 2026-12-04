@@ -2895,6 +2895,15 @@ preparation fails. The executor keeps release and environment-cleanup ordering;
 a separate release closure defers cleanup failures without replacing run results.
 See `tests/e2e/instruction-working-copy/README.md` for isolated browser acceptance.
 
+`server/src/services/heartbeat/shutdown-dispatch-hold.ts` keeps a prepared legacy
+run from starting its provider once shutdown has closed run admission. The HTTP
+listener is already closed then, so the provider's MCP clients would find no
+Paperclip server and the agent would run without tools. The held run is left to
+the graceful shutdown drain, which interrupts it and enqueues its retry, or to
+the next server's recovery. Admission is checked before dispatch admission and
+again at adapter entry, because shutdown can begin while admission waits on
+accounting locks.
+
 Task assignment Markdown is rendered by `server/src/services/heartbeat/task-markdown.ts`.
 `heartbeat.ts` re-exports it for existing callers. Keep prompt
 formatting changes in the renderer and its tests, separate from run orchestration.

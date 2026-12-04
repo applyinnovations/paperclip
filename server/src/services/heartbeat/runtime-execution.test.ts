@@ -31,6 +31,8 @@ import { createHeartbeatRunState } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import { revokeHeartbeatRunGatewayTokens } from "./run-preparation.js";
 import { executeHeartbeatRuntime, type HeartbeatRuntimeExecutionInput } from "./runtime-execution.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
+import { SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
 
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
@@ -455,6 +457,48 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     await executeHeartbeatRuntime(db, input).catch(() => undefined);
     expect(input.services.persistRunProcessMetadata).toHaveBeenCalledWith(expect.any(String),
       expect.objectContaining({ pid: 4242, targetKind: expected }));
+  });
+
+  it("does not start a legacy provider after shutdown has closed run admission", async () => {
+    const { input, adapter, run } = await fixture();
+    closeProcessRunAdmission();
+    onTestFinished(() => resetProcessRunAdmissionForTests());
+    const execution = executeHeartbeatRuntime(db, input);
+    await vi.waitFor(() => expect(input.output.onLog).toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE));
+    // The graceful shutdown drain interrupts the held run and owns its retry.
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted" })
+      .where(eq(heartbeatRuns.id, run.id));
+    await expect(execution).rejects.toThrow("settled by server shutdown");
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+  });
+
+  it("does not start a legacy provider when shutdown begins during dispatch admission", async () => {
+    const { input, adapter, run } = await fixture();
+    onTestFinished(() => resetProcessRunAdmissionForTests());
+    let releaseGate!: () => void;
+    const gateReached = vi.fn();
+    const gateReleased = new Promise<void>(resolve => { releaseGate = resolve; });
+    input.control.dispatchResolvedInteractionContinuationWithAtomicGate = async dispatch => {
+      gateReached();
+      // Admission (budget reservation, dispatch claim) is still in flight here.
+      await gateReleased;
+      return { dispatched: true, resultPromise: dispatch(vi.fn()) };
+    };
+    const execution = executeHeartbeatRuntime(db, input);
+    await vi.waitFor(() => expect(gateReached).toHaveBeenCalled());
+    expect(input.output.onLog).not.toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE);
+    closeProcessRunAdmission();
+    releaseGate();
+    await vi.waitFor(() => expect(input.output.onLog).toHaveBeenCalledWith("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE));
+    // The graceful shutdown drain interrupts the held run and owns its retry.
+    await db.update(heartbeatRuns).set({ status: "interrupted", errorCode: "server_shutdown_interrupted" })
+      .where(eq(heartbeatRuns.id, run.id));
+    await expect(execution).rejects.toThrow("settled by server shutdown");
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(input.effects.onLegacyAdapterEntered).not.toHaveBeenCalled();
+    const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(settled).toMatchObject({ costAccountingPending: true, usageJson: expect.objectContaining({ accountingProviderWorkStarted: false }) });
   });
 
   it("preserves Stop metadata and marks no-work accounting without manufacturing a receipt", async () => {
