@@ -45,10 +45,16 @@ follow-up to offer it.
 1. Branch from `xlab` as `feat/<topic>` or `fix/<topic>`; keep one concern per
    branch.
 2. Open a PR into `xlab`. `.tekton/pull-request.yaml` runs `.xlab/ci.sh`
-   (frozen install, typecheck, build, and the test files the PR adds or
-   changes, plus the suites [ci-test-map.txt](ci-test-map.txt) lists for the
-   few high-fan-out sources it changes, such as `authorization.ts`; a stale
-   rule fails the check). The full suite takes hours on one pod, so
+   (`CI_TEST_SCOPE=changed`), which uses [ci_scope.py](ci_scope.py) to scope
+   PR work to what changed since the merge base with `xlab`: docs and
+   fork-meta-only PRs run `.xlab` unit tests and `ci-test-map.txt` validation
+   and fast-skip install/typecheck/build/vitest; code PRs run frozen install,
+   low-memory typecheck and emit-only build for the changed packages and their
+   transitive workspace dependents (skipping unchanged Rust builds), plus the
+   test files the PR adds or changes and the suites
+   [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
+   `authorization.ts`; a stale rule fails the check). The full suite takes
+   hours on one pod, so
    `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
    shards packed into the parallel lanes of
    [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
