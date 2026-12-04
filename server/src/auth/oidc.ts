@@ -5,19 +5,56 @@ import { createRemoteJWKSet, decodeJwt } from "jose";
 import { oidcUrl, type OidcConfig } from "./oidc-config.js";
 import { setOidcProviderReady } from "./oidc-status.js";
 import { logger } from "../middleware/logger.js";
+import { describeErrorCause, isTransientNetworkError } from "../startup-dependency-wait.js";
 
 const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token", "/account-info"]);
 
 const SIGNING_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 
+/**
+ * Discovery failed in a way a restart or reschedule of the provider can fix:
+ * no connection, a timeout, or an HTTP 408, 429 or 5xx. The server starts
+ * without the provider and retries these in the background; any other discovery
+ * error is a configuration problem and, when password sign-in is disabled,
+ * stops startup at once.
+ */
+export class OidcDiscoveryUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "OidcDiscoveryUnavailableError";
+  }
+}
+
+/** Discovery request timeout. */
+const DISCOVERY_TIMEOUT_MS = 5000;
+
 export async function discoverOidc(config: OidcConfig, signal?: AbortSignal) {
-  const timeout = AbortSignal.timeout(5000);
-  const response = await fetch(`${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`, {
-    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
-    redirect: "error",
-  });
-  if (!response.ok) throw new Error("OIDC discovery is unavailable.");
-  const metadata = await response.json() as Record<string, unknown>;
+  const url = `${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`;
+  let response: Response;
+  try {
+    const timeout = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
+    response = await fetch(url, { signal: signal ? AbortSignal.any([timeout, signal]) : timeout, redirect: "error" });
+  } catch (error) {
+    const message = `OIDC discovery request to ${url} failed: ${describeErrorCause(error)}`;
+    if (isTransientNetworkError(error)) throw new OidcDiscoveryUnavailableError(message, { cause: error });
+    throw new Error(message, { cause: error });
+  }
+  if (!response.ok) {
+    const message = `OIDC discovery at ${url} returned HTTP ${response.status}.`;
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new OidcDiscoveryUnavailableError(message);
+    }
+    throw new Error(message);
+  }
+  let metadata: Record<string, unknown>;
+  try {
+    metadata = await response.json() as Record<string, unknown>;
+  } catch (error) {
+    if (isTransientNetworkError(error)) {
+      throw new OidcDiscoveryUnavailableError(`OIDC discovery at ${url} failed: ${describeErrorCause(error)}`, { cause: error });
+    }
+    throw new Error(`OIDC discovery at ${url} is not valid JSON.`, { cause: error });
+  }
   if (metadata.issuer !== config.issuer) throw new Error("OIDC discovery issuer does not match configuration.");
   const allowLoopback = new URL(config.issuer).protocol === "http:";
   const endpoint = (name: string) => {
@@ -82,12 +119,14 @@ function hasProvider(ctx: Pick<AuthInitContext, "socialProviders">, providerId: 
 }
 
 /**
- * A discovery failure never stops startup: the provider is unavailable (browser
- * sign-in answers 503) and `discoveryRetry` holds a doubling, capped retry
- * deadline until discovery succeeds and the provider is registered on the live
- * auth context. Agent and API-key traffic never depends on it.
+ * An unreachable provider never stops startup: the provider is unavailable
+ * (browser sign-in answers 503) and `discoveryRetry` holds a doubling, capped
+ * retry deadline until discovery succeeds and the provider is registered on the
+ * live auth context. Agent and API-key traffic never depends on it.
  * `required` is set when password sign-in is disabled; it refuses linking,
- * which needs a password.
+ * which needs a password, and a configuration error (anything but
+ * `OidcDiscoveryUnavailableError`) then rejects Better Auth's context so startup
+ * fails at once with the cause instead of running with no sign-in method.
  */
 export function oidcSignIn(
   config: OidcConfig | null,
@@ -195,7 +234,7 @@ export function oidcSignIn(
       } catch (err) {
         if (disposed || signal.aborted) return;
         const nextRetryMs = recordFailure();
-        logger.warn({ err, issuer: config!.issuer, failedAttempts: failures, nextRetryMs },
+        logger.warn({ err, cause: describeErrorCause(err), issuer: config!.issuer, failedAttempts: failures, nextRetryMs },
           "OIDC provider discovery still failing; browser sign-in stays unavailable");
       }
     },
@@ -231,13 +270,23 @@ export function oidcSignIn(
         return result;
       } catch (err) {
         setOidcProviderReady({ providerId: config.providerId, ready: false });
+        const cause = describeErrorCause(err);
+        if (opts.required && !(err instanceof OidcDiscoveryUnavailableError)) {
+          // A configuration error will not fix itself; fail closed instead of starting with no sign-in method.
+          throw new Error(
+            "OIDC provider initialization failed and password sign-in is disabled (PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true). " +
+            `Refusing to start without a sign-in method. Cause: ${cause}. ` +
+            "Check the issuer, discovery document and network access, then restart.",
+            { cause: err },
+          );
+        }
         if (disposed) return {};
         pending.add(ctx);
         // Another context's failure may already have set the deadline.
         const nextRetryMs = nextAt === null ? recordFailure() : Math.max(0, nextAt - Date.now());
         // The retry worker reads its own deadline after each attempt; only a new obligation wakes it.
         for (const listener of [...listeners]) listener();
-        logger.warn({ err, issuer: config.issuer, failedAttempts: failures, nextRetryMs },
+        logger.warn({ err, cause, issuer: config.issuer, failedAttempts: failures, nextRetryMs },
           "OIDC provider initialization failed; starting without it and retrying discovery in the background. Browser sign-in is unavailable until it succeeds; API and agent authentication are unaffected.");
         return {};
       }

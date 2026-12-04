@@ -3,6 +3,7 @@ import { closeProcessRunAdmission } from "./services/heartbeat/run-admission.js"
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
+import { waitForStartupDependency } from "./startup-dependency-wait.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
@@ -317,7 +318,7 @@ async function startConfiguredProcessMetrics(
     await startProcessMetricsServer({
       config,
       sources: {
-        pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid }) => ({ pluginId, pid })),
+        pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid, memory }) => ({ pluginId, pid, memory })),
         db,
         deliveryLifecycle: {
           onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
@@ -563,7 +564,13 @@ async function startServerWithDatabaseTeardown(
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
-    migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
+    // A database that is restarting refuses connections for a while; wait
+    // for it instead of exiting. The migration check opens the first connection.
+    // The wait is bounded by PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS and
+    // reserves the postgres.js default connect timeout (30 s) per attempt.
+    migrationSummary = await waitForStartupDependency("database", () => ensureMigrations(migrationUrl, "PostgreSQL"), {
+      attemptTimeoutMs: 30_000,
+    });
 
     db = createDb(startupConfig.databaseUrl);
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
@@ -922,7 +929,8 @@ async function startServerWithDatabaseTeardown(
     if (config.authDisablePasswordLogin) {
       // Wait for the first OIDC discovery attempt only. A provider outage must not
       // stop the server: discovery retries on the delivery work coordinator and browser
-      // sign-in answers 503 until it succeeds (`paperclip_auth_oidc_ready`).
+      // sign-in answers 503 until it succeeds (`paperclip_auth_oidc_ready`). A
+      // configuration error (invalid discovery document) still rejects and stops startup.
       await auth.ready();
       logger.info("Password sign-in is disabled; OIDC is the only interactive sign-in method");
     }

@@ -79,9 +79,19 @@ Startup fails closed. Paperclip refuses to start when the flag is on and:
 
 - the deployment mode is not `authenticated`;
 - the OIDC variables are missing or invalid; or
-- provider discovery fails. In this mode, a provider outage at startup stops the
-  server instead of leaving it with no sign-in method. Your process supervisor
-  restarts it; it starts when the provider is reachable again.
+- provider discovery fails with a configuration error: an invalid discovery
+  document, an issuer mismatch, an HTTP 4xx other than 408 or 429, or a
+  hostname that does not resolve. The error message includes the cause.
+
+A provider that is only unreachable (connection refused or reset, a timeout, or
+HTTP 408, 429 or 5xx from discovery) does not stop the server. Paperclip starts
+without it: `GET /api/auth/oidc/provider` returns `{ provider: null,
+unavailable: true }`, social sign-in answers `503`, and password sign-in stays
+refused. Discovery retries in the background (1 second, doubling, capped at
+30 seconds) and the provider becomes available without a restart once it
+succeeds. Board API keys and agent keys keep working throughout. The
+`paperclip_auth_oidc_ready{provider_id}` gauge on the `PAPERCLIP_METRICS_PORT`
+listener shows readiness.
 
 Before you turn the flag on, confirm that each administrator has linked an OIDC
 identity (Settings → Profile → Single sign-on) and can sign in with it. An

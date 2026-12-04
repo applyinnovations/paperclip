@@ -582,6 +582,19 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       expect(workErrors).toEqual([]);
     });
 
+    const oidcOnlyAuth = () => createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private",
+      authBaseUrlMode: "explicit", authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
+      allowedHostnames: ["127.0.0.1"], port: 41999 } as Config, [ORIGIN]);
+
+    it("refuses to start on an invalid discovery document instead of retrying it", async () => {
+      provider.state.discoveryIssuer = "https://other-issuer.example.test";
+      provider.state.discoveryRequests = 0;
+      const startedAt = Date.now();
+      await expect(oidcOnlyAuth().ready()).rejects.toThrow("Cause: OIDC discovery issuer does not match configuration.");
+      expect(Date.now() - startedAt).toBeLessThan(900);
+      expect(provider.state.discoveryRequests).toBe(1);
+    });
+
     it("leaves password sign-in unchanged when the flag is off", async () => {
       await legacyPasswordUser();
       const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",

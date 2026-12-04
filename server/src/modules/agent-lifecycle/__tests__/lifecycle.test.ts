@@ -623,6 +623,70 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
   });
 
+  // APP-2451: a pause whose Stop cannot be confirmed (here another server
+  // still holds the run's controller lease) must not retry silently for hours,
+  // and a resume must take effect without waiting for it.
+  it("ends a pause stuck on an active run with a classified error, and a resume supersedes it", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", lifecycleOperation: null, status: "running" }).where(eq(agents.id, agent.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running",
+      invocationSource: "on_demand", runtimeMode: "legacy", startedAt: new Date(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) }).returning();
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    const store = createLifecycleStore(db);
+
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    const waiting = await current(agent.id);
+    expect(waiting).toMatchObject({ lifecycleState: "pausing", status: "paused", lifecycleError: null,
+      lifecycleOperation: { pendingSince: expect.any(String), retryAt: expect.any(String) } });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.resultJson)
+      .toMatchObject({ pauseStop: { holds: ["manual"] } });
+
+    // The wait outlives the ceiling: the next attempt ends the pause classified.
+    await db.update(agents).set({ lifecycleOperation: sql`(${agents.lifecycleOperation} - 'retryAt')
+      || ${JSON.stringify({ pendingSince: new Date(Date.now() - 31 * 60_000).toISOString() })}::jsonb` }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    const parked = await current(agent.id);
+    expect(parked).toMatchObject({ lifecycleState: "pausing", lifecycleOperation: { retryRequired: true },
+      lifecycleError: expect.stringContaining("Stopping agent execution failed. The step did not finish within 30 minutes") });
+    expect(await store.pending(100, new Date())).not.toContain(agent.id);
+    expect(await store.claim(agent.id, randomUUID(), new Date())).toBeNull();
+
+    // A resume issued while the pause is still pending wins at once.
+    const resumed = await createAgentLifecycle(db).resumeAgent(agent.id);
+    expect(resumed).toMatchObject({ lifecycleState: "resuming", lifecycleError: null });
+    expect(resumed!.lifecycleVersion).toBeGreaterThan(parked.lifecycleVersion);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleHolds: [], lifecycleError: null });
+  });
+
+  it("lets a resume supersede a pause whose Stop is still pending, before any ceiling", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", lifecycleOperation: null, status: "running" }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running",
+      invocationSource: "on_demand", runtimeMode: "legacy", startedAt: new Date(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) });
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    const pausing = await current(agent.id);
+    expect(pausing.lifecycleState).toBe("pausing");
+
+    expect(await createAgentLifecycle(db).resumeAgent(agent.id)).toMatchObject({ lifecycleState: "resuming" });
+    // The superseded pause's late write is fenced by the new operation.
+    expect(await createLifecycleStore(db).defer(pausing, pausing.lifecycleOperation!.leaseOwner ?? "old-owner", "late", new Date())).toBe(false);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+  });
+
+  it("keeps a resume that leaves another hold in place from cancelling the pause", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "pausing", lifecycleHolds: ["manual", "budget"], status: "paused",
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3 } }).where(eq(agents.id, agent.id));
+    expect(await createAgentLifecycle(db).resumeAgent(agent.id)).toMatchObject({ lifecycleState: "pausing", lifecycleHolds: ["budget"] });
+  });
+
   it("does not cancel a reporting agent when its manager pauses", async () => {
     const parent = await hire();
     const [child] = await db.insert(agents).values({ companyId, name: "Report", reportsTo: parent.id,
