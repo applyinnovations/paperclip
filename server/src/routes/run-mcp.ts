@@ -56,24 +56,44 @@ export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
     return row ?? null;
   });
 
-  const handle = async (req: Request, res: Response) => {
+  /**
+   * The checks every request makes: an active run of an allowed agent and an
+   * available upstream credential. Answers the request itself on refusal.
+   */
+  const authorize = async (req: Request, res: Response) => {
     const actor = req.actor;
     if (actor.type !== "agent" || actor.source !== "agent_jwt" || !actor.runId || !actor.agentId || !actor.companyId) {
-      return deny(res, 401, "Run MCP servers require an agent run token");
+      deny(res, 401, "Run MCP servers require an agent run token");
+      return null;
     }
     const server = servers().find((candidate) => candidate.name === req.params.name);
-    if (!server) return deny(res, 404, "Unknown MCP server");
+    if (!server) {
+      deny(res, 404, "Unknown MCP server");
+      return null;
+    }
     const row = await lookupRun({ runId: actor.runId, agentId: actor.agentId, companyId: actor.companyId });
-    if (!row || isHeartbeatRunTerminalStatus(row.status)) return deny(res, 403, "The run is not active");
+    if (!row || isHeartbeatRunTerminalStatus(row.status)) {
+      deny(res, 403, "The run is not active");
+      return null;
+    }
     const agentUrlKey = deriveAgentUrlKey(row.agentName, actor.agentId);
     if (!runMcpServerApplies(server, { companyId: actor.companyId, agentUrlKey })) {
-      return deny(res, 403, "This agent may not use this MCP server");
+      deny(res, 403, "This agent may not use this MCP server");
+      return null;
     }
     const token = await tokens.get(server);
     if (!("token" in token)) {
       logger.warn({ companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, server: server.name, reason: token.reason }, "run MCP upstream token unavailable");
-      return deny(res, 503, `Upstream credential unavailable (${token.reason})`);
+      deny(res, 503, `Upstream credential unavailable (${token.reason})`);
+      return null;
     }
+    return { actor, server, token };
+  };
+
+  const handle = async (req: Request, res: Response) => {
+    const authorized = await authorize(req, res);
+    if (!authorized) return;
+    const { actor, server, token } = authorized;
 
     const headers: Record<string, string> = { Authorization: `Bearer ${token.token}` };
     for (const name of REQUEST_HEADERS) {
@@ -108,12 +128,21 @@ export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
     if (!upstream.body) return res.end();
     Readable.fromWeb(upstream.body as import("node:stream/web").ReadableStream).on("error", () => res.destroy()).pipe(res);
   };
-  // MCP streamable HTTP: POST messages, GET event stream, DELETE session.
-  const guarded = (req: Request, res: Response) => handle(req, res).catch((error: unknown) => {
+  // Run-start probe (APP-2382): the same URL, token and checks as the MCP
+  // requests, answered here without contacting the upstream server.
+  const probe = async (req: Request, res: Response) => {
+    if (!(await authorize(req, res))) return;
+    res.setHeader("Cache-Control", "no-store");
+    res.status(204).end();
+  };
+  const guard = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response) => fn(req, res).catch((error: unknown) => {
     logger.warn({ server: req.params.name, error: error instanceof Error ? error.name : "unknown" }, "run MCP proxy failed");
     if (!res.headersSent) deny(res, 500, "Run MCP proxy failed");
     else res.destroy();
   });
+  const guarded = guard(handle);
+  // MCP streamable HTTP: POST messages, GET event stream, DELETE session.
+  router.get("/run-mcp/:name/probe", guard(probe));
   router.post("/run-mcp/:name", guarded);
   router.get("/run-mcp/:name", guarded);
   router.delete("/run-mcp/:name", guarded);

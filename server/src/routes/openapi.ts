@@ -1811,7 +1811,7 @@ function resolveOperationAuthLevel(
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
-  if (path === "/api/run-mcp/{name}") return "agent_run";
+  if (path === "/api/run-mcp/{name}" || path === "/api/run-mcp/{name}/probe") return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -12259,6 +12259,14 @@ for (const method of ["post", "get", "delete"] as const) {
     responses: { 200: r.ok(), 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
   });
 }
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/run-mcp/{name}/probe",
+  tags: ["projects"],
+  summary: "Check, before a run starts its CLI, that an operator-configured run MCP server is reachable for this run with an available upstream credential; does not contact the upstream server",
+  responses: { 204: r.noContent, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 503: { description: "Upstream credential unavailable", content: { "application/json": { schema: ErrorSchema } } } },
+});
 
 // --- Connection intents ------------------------------------------------------
 
