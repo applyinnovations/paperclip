@@ -45,10 +45,16 @@ follow-up to offer it.
 1. Branch from `xlab` as `feat/<topic>` or `fix/<topic>`; keep one concern per
    branch.
 2. Open a PR into `xlab`. `.tekton/pull-request.yaml` runs `.xlab/ci.sh`
-   (frozen install, typecheck, build, and the test files the PR adds or
-   changes, plus the suites [ci-test-map.txt](ci-test-map.txt) lists for the
-   few high-fan-out sources it changes, such as `authorization.ts`; a stale
-   rule fails the check). The full suite takes hours on one pod, so
+   (`CI_TEST_SCOPE=changed`), which uses [ci_scope.py](ci_scope.py) to scope
+   PR work to what changed since the merge base with `xlab`: docs and
+   fork-meta-only PRs run `.xlab` unit tests and `ci-test-map.txt` validation
+   and fast-skip install/typecheck/build/vitest; code PRs run frozen install,
+   low-memory typecheck and emit-only build for the changed packages and their
+   transitive workspace dependents (skipping unchanged Rust builds), plus the
+   test files the PR adds or changes and the suites
+   [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
+   `authorization.ts`; a stale rule fails the check). The full suite takes
+   hours on one pod, so
    `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
    shards packed into the parallel lanes of
    [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
@@ -274,8 +280,15 @@ declaration PaC leaves the placeholder, and the lookup treats it as no pin.
 Weekly checkpoints, expedited pins and `xlab`-only expedited fixes all ship
 the same way once merged into `xlab`:
 
-1. **`test-full`** green on the exact `xlab` commit being shipped
-   (`.tekton/full-tests.yaml`).
+1. **`test-full`** green on the exact `xlab` commit being shipped: the check
+   `tekton-xlab / test-full-passed-` on that commit (`test-full-` on commits
+   from before APP-2342). The nightly run (`.xlab/tekton/test-full.yaml`)
+   posts no check itself. Once it has passed and `xlab` HEAD is still that
+   commit, deployments' trigger fires `.tekton/test-full-passed.yaml`, which
+   posts the check. The trigger runs at 01:00 and 09:00 Brisbane. A commit
+   that was not HEAD when its run passed gets no check; shipping it needs
+   `bump_image.py --allow-untested` with a reason on the release issue.
+   deployments' `bump_image.py` refuses a paperclip bump without the check.
 2. **`paperclip-staging` migration rehearsal** when the range changes
    `packages/db/src/migrations` (the report's migrations,
    `needs-review: db-migration`).
@@ -286,23 +299,27 @@ the same way once merged into `xlab`:
 
 ### How the pipeline is split
 
+`.tekton/upstream-intake.yaml` runs in a single pod with bounded `emptyDir`
+volumes (zero PVCs) and Tekton step-isolated workspaces:
+
 `.xlab/upstream-intake.sh` plans without credentials (run it locally to see
 the plan). It fetches, checks the `master` mirror and runs
 `.xlab/intake_plan.py`, which picks the checkpoint, trial-merges it and writes
 the plan (`branch`, `sha`, `labels`, `body.md`, `upstream-checkpoint.json`).
 
-Its GitHub API reads come from the lookup task (`.xlab/intake_lookup.py`):
+Its GitHub API reads come from the `lookup` step (`.xlab/intake_lookup.py`):
 upstream `master`'s commits with their check runs and statuses, the pin, and
-recent intake PRs. The lookup makes them with the run's App token before the
-plan starts and hands them over as `lookup.json`. Anonymous reads share
+recent intake PRs. `lookup` makes them with the run's App token before the
+`plan` step starts and hands them over as `lookup.json`. Anonymous reads share
 GitHub's 60 an hour per address with every CI pod on the cluster, and the
 nightly run failed with 403s (APP-1635). Run locally without a lookup file,
 the plan makes them anonymously.
 
-The publish task pushes (`.xlab/intake-push.sh`) and opens the PR
-(`.xlab/intake_pr.py`). Publish and lookup run their scripts, and read the
-pin, from their own checkout of the run's revision. The plan task never
-mounts it, so nothing the plan ran can change them. Their tests run in every
+The `push` (`.xlab/intake-push.sh`) and `pull-request` (`.xlab/intake_pr.py`)
+steps push and open the PR. `lookup`, `push`, and `pull-request` run their
+scripts, and read the pin, from a separate read-only `trusted` checkout of
+`/.xlab/` at the run's revision. The `plan` step mounts neither credentials nor
+`trusted`, so nothing `plan` ran can change them. Their tests run in every
 pull request's checks:
 `python3 -m unittest discover -s .xlab -p 'test_*.py'`.
 
@@ -334,6 +351,86 @@ those pipelines run `.xlab/` and hold the intake's deploy key. The fork is
 public and takes in upstream, so an upstream change to those paths could
 otherwise give upstream our CI credentials; `needs-review: ci-config` flags
 it. Upstream has neither directory today.
+
+## Running tests locally
+
+Agents and humans run checks with one command, from any directory in the
+checkout:
+
+```sh
+.xlab/dev.sh test server/src/__tests__/activity-service.test.ts   # files or dirs
+.xlab/dev.sh test packages/adapter-utils -- -t "billing"          # vitest args after --
+.xlab/dev.sh test                                                 # test files changed on this branch
+.xlab/dev.sh typecheck                                            # packages changed on this branch
+.xlab/dev.sh typecheck @paperclipai/server packages/db            # named packages
+.xlab/dev.sh runnerd                                              # build paperclip-runnerd when a suite needs the real binary
+.xlab/dev.sh run pnpm exec vitest run --project @paperclipai/ui   # anything else, same environment
+```
+
+What it does, so nobody has to:
+
+- Enters this directory's toolchain shell as `nix develop path:.xlab`. The
+  `path:` matters: a plain `./.xlab` makes Nix copy the whole repository into
+  the store first, and again after every edit (14 s cold and 5 s per edit,
+  against 1.5 s and 1.2 s). On every push to `xlab`, `.tekton/devshell-cache.yaml`
+  publishes the shell's closure to niks3, so a new sandbox substitutes it over
+  the LAN and compiles nothing.
+- Drops the sandbox's `BASH_ENV`, which resets `PATH` in every
+  non-interactive bash and would hide the toolchain from the script and from
+  the shells tests start.
+- Runs `pnpm install --frozen-lockfile` only when the contents of
+  `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
+  `patches/` changed since the last install in this checkout, whether the
+  change is committed, staged, unstaged or a new file (stamp in
+  `node_modules/.xlab-dev-install`), and builds
+  `@paperclipai/shared` and `@paperclipai/plugin-sdk` only when their sources
+  changed (`scripts/ensure-plugin-build-deps.mjs`; the server imports the
+  SDK's `dist/`). Everything else exports its TypeScript sources, so tests
+  need no `pnpm build`.
+- Links the toolchain's `libstdc++` beside embedded Postgres' bundled ICU, as
+  `ci.sh` does. Agent images ship nix-ld at the FHS loader path, so the
+  Postgres binaries start as an ordinary user.
+- Runs tests and typechecks with a clean environment (toolchain, cache and
+  locale variables only), as on upstream's runners. Agent sandboxes export
+  provider variables set to empty strings (`OPENAI_BASE_URL=` makes
+  `@ai-sdk/openai` throw at import, so whole server suites fail before a
+  test runs), `PAPERCLIP_*` run context and credentials.
+- Sends `tests/runner-e2e` to its own Vitest config and its `node:test`
+  files to Node, as `ci.sh` does; the root projects exclude that suite. A
+  directory at or inside it is expanded into its test files, and a directory
+  above it (`tests`, `.`) runs both the root projects and that suite. The
+  exit code is non-zero when any runner fails.
+- Never builds Rust unless asked: `typecheck` runs `paperclip-runner`'s
+  TypeScript half unless something under `packages/paperclip-runner/runner/`
+  changed, and `runnerd` (or `XLAB_DEV_RUNNERD=1`) rebuilds the binary only
+  when a Rust source, manifest or `Cargo.lock` is newer than it.
+
+Measured on 2026-12-04 in an agent sandbox (4 CPUs on a node at load ~50):
+
+| Step | Time |
+| --- | --- |
+| Enter the shell, cold sandbox / warm | 1.5 s / 1.2 s |
+| First `pnpm install`, empty pnpm store (3.0 GB store, 3.4 GB `node_modules`) | 355 s |
+| Re-install with the store warm / nothing changed | 27 s / skipped |
+| `test packages/adapter-utils/src/billing.test.ts` (13 tests) | 2.5 s |
+| `test server/src/__tests__/activity-service.test.ts` (20 tests, embedded Postgres) | 58–75 s |
+| `typecheck packages/adapter-utils` | 3.8 s |
+
+Re-measured on 2026-12-04 in another agent sandbox (4 CPUs, node at load
+50–100), warm, wall clock for the whole `dev.sh test` command, two runs each:
+
+| `dev.sh test …` | Tests | Wall clock |
+| --- | --- | --- |
+| `packages/adapter-utils/src/billing.test.ts` | 13 passed | 2.8 s / 2.6 s |
+| `server/src/__tests__/issue-context-usage.test.ts` (embedded Postgres) | 1 passed | 29.6 s / 19.0 s |
+| `server/src/__tests__/activity-service.test.ts` (embedded Postgres) | 20 passed | 54 s / 90 s (Vitest duration) |
+| `server/src/__tests__/project-icon-persistence.test.ts` (embedded Postgres) | 4 passed | 115 s / 88 s |
+
+A server suite's time is almost all Vite transforming and importing the
+server's module graph (85–95 % of the run); starting Postgres and the tests
+themselves take seconds. The pnpm store lives under the sandbox's `/tmp`
+(the 1 GiB `.cache` volume cannot hold it), so each new sandbox pays the first
+install once.
 
 ## Shipping
 

@@ -244,11 +244,33 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       actorAgentId: seeded.reviewerAgentId,
       actorUserId: null,
       reviewedSha: REVIEWED_SHA,
+      reviewedShas: [REVIEWED_SHA],
       reviewedShaSource: "body",
       reviewedShaAttestedAt: null,
       createdAt: row!.createdAt.toISOString(),
       body,
     }]);
+  });
+
+  it("lists every Reviewed-SHA line when one decision approves PRs in several repositories", async () => {
+    const seeded = await seedCompany("XDM");
+    const { issueId } = await seedPendingReview({ ...seeded, identifier: "XDM-1" });
+    const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+    const other = "fedcba9876543210fedcba9876543210fedcba98";
+    const body = `Both PRs look good.\n\nReviewed-SHA: ${other}\nReviewed-SHA: ${REVIEWED_SHA}`;
+
+    const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
+      .patch(`/api/issues/${issueId}`)
+      .send({ status: "done", comment: body });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const [event] = await waitForDecisionEvents(1);
+    expect(event!.payload).toMatchObject({ reviewedSha: REVIEWED_SHA, reviewedShas: [other, REVIEWED_SHA], reviewedShaSource: "body" });
+    const services = buildHostServices(db, "plugin-record-id", "test.execution-decisions", {
+      forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }),
+    } as any);
+    const [decision] = await services.issues.listExecutionDecisions({ issueId, companyId: seeded.companyId });
+    expect(decision).toMatchObject({ reviewedSha: REVIEWED_SHA, reviewedShas: [other, REVIEWED_SHA] });
   });
 
   describe("review stage with requireReviewedSha", () => {
@@ -336,6 +358,71 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         expect(issue!.executionState).toMatchObject({ status: "completed" });
         const [event] = await waitForDecisionEvents(1);
         expect(event!.payload).toMatchObject({ stageId, outcome: "approved", reviewedSha: null });
+      });
+
+      // APP-2388: APP-2363 got 422 reviewed_sha_required in production. It had no
+      // PR work product and no PR URL; its text named other PRs only as short
+      // `owner/repo#N` refs, and it carried GitHub issue (not pull request)
+      // mentions and plugin entities. None of these link a PR to the issue.
+      it("status done completes the stage when the issue names PRs only as short owner/repo#N refs (APP-2388)", async () => {
+        const seeded = await seedCompany("XSR");
+        const { issueId, stageId } = await seedPendingReview({
+          ...seeded,
+          identifier: "XSR-1",
+          requireReviewedSha: true,
+          description: "Decide the rollout order; context in deployments#778 and acme/widgets#236.",
+        });
+        await db.insert(issueComments).values([
+          {
+            companyId: seeded.companyId,
+            issueId,
+            authorAgentId: seeded.implementerAgentId,
+            body: "Recommendation: land paperclip#236 first, then deployments#778 (see #12 and GH-5).",
+          },
+          {
+            companyId: seeded.companyId,
+            issueId,
+            authorAgentId: seeded.implementerAgentId,
+            body: "Background: https://github.com/acme/widgets/issues/236",
+          },
+        ]);
+        await db.insert(externalObjectMentions).values({
+          companyId: seeded.companyId,
+          sourceIssueId: issueId,
+          sourceKind: "comment",
+          providerKey: "github",
+          objectType: "issue",
+          sanitizedDisplayUrl: "https://github.com/acme/widgets/issues/236",
+        });
+        const pluginId = randomUUID();
+        await db.insert(plugins).values({
+          id: pluginId,
+          pluginKey: `github-${pluginId}`,
+          packageName: "paperclip-plugin-github",
+          version: "1.0.0",
+          manifestJson: {} as never,
+          status: "ready",
+        });
+        await db.insert(pluginEntities).values({
+          pluginId,
+          companyId: seeded.companyId,
+          entityType: "github_issue",
+          scopeKind: "issue",
+          scopeId: issueId,
+          externalId: "acme/widgets#issues/236",
+          title: "acme/widgets#236",
+        });
+        const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+        const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
+          .patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved. Order: paperclip#236 then deployments#778." });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+        const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ stageId, outcome: "approved" });
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue!.executionState).toMatchObject({ status: "completed" });
       });
 
       it.each([
@@ -601,13 +688,13 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       {
         issueId, issueIdentifier: "XDL-1", decisionId: first, stageId, stageType: "review",
         outcome: "changes_requested", actorAgentId: null, actorUserId: "board-user",
-        reviewedSha: null, reviewedShaSource: null, reviewedShaAttestedAt: null,
+        reviewedSha: null, reviewedShas: [], reviewedShaSource: null, reviewedShaAttestedAt: null,
         createdAt: older.toISOString(), body: "Needs work",
       },
       {
         issueId, issueIdentifier: "XDL-1", decisionId: second, stageId, stageType: "review",
         outcome: "approved", actorAgentId: seeded.reviewerAgentId, actorUserId: null,
-        reviewedSha: REVIEWED_SHA, reviewedShaSource: "body", reviewedShaAttestedAt: null,
+        reviewedSha: REVIEWED_SHA, reviewedShas: [REVIEWED_SHA], reviewedShaSource: "body", reviewedShaAttestedAt: null,
         createdAt: newer.toISOString(), body: `Reviewed-SHA: ${REVIEWED_SHA}`,
       },
     ]);

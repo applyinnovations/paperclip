@@ -4,6 +4,8 @@ import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "dr
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
+import { effectiveMaxConcurrentRuns, nextCapIncreaseAt } from "./concurrency-schedule.js";
+import { parseConcurrencySchedule } from "@paperclipai/shared";
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -36,10 +38,15 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
     const v = heartbeat[key];
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
   }
-  return true;
+  return parseConcurrencySchedule(heartbeat.concurrencySchedule).ok;
 }
 
-export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
+/** When this agent's scheduled concurrency cap next rises, or null. */
+export function nextConcurrencyCapIncreaseAt(agent: Pick<typeof agents.$inferSelect, "runtimeConfig">, now = new Date()): Date | null {
+  return nextCapIncreaseAt(parseObject(agent.runtimeConfig).heartbeat, now, normalizeMaxConcurrentRuns);
+}
+
+export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect, now = new Date()) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
 
@@ -49,7 +56,7 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
     maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
       ["openai_dot", "grok_bot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
-      ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+      ? 1 : effectiveMaxConcurrentRuns(heartbeat, now, normalizeMaxConcurrentRuns),
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??

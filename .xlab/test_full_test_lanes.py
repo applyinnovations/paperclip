@@ -1,4 +1,4 @@
-"""Tests for full_test_lanes.py and the lanes of .tekton/full-tests.yaml.
+"""Tests for full_test_lanes.py and the lanes of .xlab/tekton/test-full.yaml.
 
 python3 -m unittest discover -s .xlab -p 'test_*.py'
 """
@@ -17,7 +17,7 @@ import full_test_lanes as lanes_module  # noqa: E402
 from full_test_lanes import Shard  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/pr-trusted.yml"
-PIPELINE = ROOT / ".tekton/full-tests.yaml"
+PIPELINE = ROOT / ".xlab/tekton/test-full.yaml"
 
 
 class RepositoryLanesTest(unittest.TestCase):

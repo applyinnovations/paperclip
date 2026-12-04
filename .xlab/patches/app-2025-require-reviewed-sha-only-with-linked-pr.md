@@ -10,6 +10,8 @@ The server now runs the APP-1750 linked-PR lookup for every approval of such an 
 
 Applies to `PATCH /api/issues/:id` (decision or status `done`), the approving review comment, stage resolution on recovery, and `POST /api/approvals/:id/approve` (Board Approvals queue, which previously never ran the lookup). The UI has no client-side `Reviewed-SHA` gate; it only showed the server's 422, so no UI change was needed.
 
+APP-2388 added regressions for the production report (an issue that named other PRs only as short `owner/repo#N` refs, with GitHub issue mentions and plugin entities, got 422 on `status: done`). The lookup already ignored those; production was running an image built before this patch merged. No code change.
+
 ## Footprint (`keep-minimal`)
 
 | File | Kind | Why it stays |

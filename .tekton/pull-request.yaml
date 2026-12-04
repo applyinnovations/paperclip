@@ -1,15 +1,18 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
-# frozen install, typecheck, build and the tests affected by the change, with
-# the .xlab toolchain.
+# change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
+# Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
+# and skip install/typecheck/build/vitest; code PRs run frozen install,
+# low-memory typecheck and emit-only build only for affected packages and their
+# transitive dependents (skipping unchanged Rust builds), plus affected tests.
 # Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
 # read-only clone token, which only nix-v1's clone step sees.
 #
-# One pod, no claim: nix-v1 clones in clone mode (full history and the base
-# branch as origin/ci-base), so the run binds no volume and the checks pod goes
-# to whichever worker has room. With a scratch-local claim the run followed its
-# affinity assistant's node: on 2026-12-02 runs whose assistant was on rigel
-# waited over an hour for 10.5 GiB rigel did not have, while sirius took
-# others (APP-1990).
+# One pod, no claim (zero PVCs): nix-v1 clones in clone mode (full history and
+# the base branch as origin/ci-base) into pod-local emptyDir, so the run binds
+# no volume and the checks pod goes to whichever worker has room. With a
+# scratch-local claim the run followed its affinity assistant's node: on
+# 2026-12-02 runs whose assistant was on rigel waited over an hour for 10.5 GiB
+# rigel did not have, while sirius took others (APP-1990).
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -40,12 +43,14 @@ spec:
       stepSpecs:
         # Measured peak over the 14 days to 22 Nov 2026: RSS 8.2 GiB, working
         # set 9.3 GiB. Request what it uses so it is not packed onto a small node.
+        # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
+        # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
         - name: run
           computeResources:
-            requests: { cpu: "1", memory: 10Gi }
+            requests: { cpu: "2", memory: 10Gi }
             limits: { memory: 24Gi }
   timeouts:
-    pipeline: 90m
+    pipeline: 155m
   pipelineSpec:
     params:
       - name: revision
@@ -57,7 +62,11 @@ spec:
     tasks:
       - name: checks
         # Includes the clone step (5m) and any wait for a worker with room.
-        timeout: 85m
+        # A weekly upstream checkpoint PR selects every test the fork changes
+        # from upstream (about 210 files): test-affected-x7n68 spent 19 minutes
+        # on install, typecheck and build and had run 132 of them when 85m
+        # expired (APP-2924). Ordinary PRs finish far inside this.
+        timeout: 150m
         taskRef:
           resolver: cluster
           params:

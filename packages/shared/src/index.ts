@@ -406,6 +406,7 @@ export {
   ISSUE_ORIGIN_KINDS,
   TASK_WATCHDOG_PRODUCT_BUG_ORIGIN_KIND,
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND,
   ISSUE_WATCHDOG_DISCOVERY_KINDS,
   ISSUE_SURFACE_VISIBILITIES,
   ISSUE_RECOVERY_ACTION_KINDS,
@@ -1733,8 +1734,10 @@ export {
   REVIEWED_TARGET_NO_PR,
   REVIEWED_TARGET_TRAILER_KEY,
   parseReviewedSha,
+  parseReviewedShas,
   parseReviewedTarget,
 } from "./reviewed-sha.js";
+export * from "./concurrency-schedule.js";
 
 export {
   anchorSnapshotToSelector,

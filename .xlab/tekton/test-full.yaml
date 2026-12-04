@@ -1,0 +1,61 @@
+# Nightly full test suite on xlab. Not a Pipelines-as-Code pipeline: it lives
+# outside .tekton/ so PaC never runs it and it never holds one of paperclip's
+# PaC concurrency slots (APP-2341, APP-2342). deployments'
+# paperclip-test-full-trigger CronJob (manifests/tekton) creates the
+# PipelineRun in tekton-buildkit each night for xlab's HEAD, resolving this
+# file with the git resolver at that same commit. The PipelineRun, not this
+# file, sets what a Pipeline cannot: the ci-background priority class (pull
+# request checks, at ci-check, and releases, at ci-ship, evict the lanes
+# when they need the room), the lanes' memory requests and the pipeline
+# timeout. The run has no PaC identity, so it reads no CI Secret: the clone
+# is anonymous (this repository is public). It reports no GitHub check;
+# PaperclipFullTestsFailed (deployments, Mimir) alerts on a failed run.
+# Pull requests, including upstream intake ones, test only what differs from
+# tested source (.xlab/ci.sh).
+#
+# The suite runs as upstream's CI shards it, packed into the lanes of
+# .xlab/full-test-lanes.txt: one pod per lane, in parallel, each with its own
+# clone, install and build (nix-v1 clone mode). On one pod it no longer fit
+# its 4 hours (test-full-wjtgv, 27 Nov 2026, APP-749). The run binds no
+# volume, so each lane goes to whichever worker has room. It warms no Nix
+# cache: that needs a shared claim, which would pin every lane to one node.
+#
+# The Pipeline's name is the `pipeline` label of Tekton's run metrics, which
+# PaperclipFullTestsFailed selects (pipeline="test-full"): keep it.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: test-full
+spec:
+  params:
+    - name: revision
+      type: string
+      description: Full commit SHA of xlab to test.
+  tasks:
+    - name: lanes
+      # A TaskRun's clock starts when it is created, not when its pod is
+      # scheduled, so a lane's timeout must cover its wait for room and the
+      # waves before it as well as its own run. Lanes run 44-85 minutes
+      # (test-full-2d5zs, test-full-mpg79); on 2 Dec 2026 (test-full-l5gmd)
+      # they ran one at a time, all on sirius, 17:20-22:05Z. A wait of up to
+      # 3 hours plus three waves of up to 85 minutes is about 435 minutes;
+      # 480m adds slack. A Pending pod holds no node room.
+      timeout: 480m
+      taskRef:
+        resolver: cluster
+        params:
+          - { name: kind, value: task }
+          - { name: name, value: nix-v1 }
+          - { name: namespace, value: tekton-buildkit }
+      params:
+        - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+        - { name: REVISION, value: $(params.revision) }
+      matrix:
+        params:
+          - name: SCRIPT
+            value:
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop ./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop ./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop ./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop ./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop ./.xlab --command .xlab/ci.sh

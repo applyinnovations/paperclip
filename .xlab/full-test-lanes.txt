@@ -1,4 +1,4 @@
-# The nightly full test suite (.tekton/full-tests.yaml) runs in these lanes,
+# The nightly full test suite (.xlab/tekton/test-full.yaml) runs in these lanes,
 # one pod each, in parallel. A lane installs and builds once, then runs its
 # shards in order, every shard even after one fails.
 #
