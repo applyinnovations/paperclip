@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, applyPendingMigrations, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues, environmentLeases, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import type { Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { currentNativeControllerIdentity } from "../native-runtime/native-restart-recovery.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
@@ -118,7 +118,7 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
     db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.unstubAllEnvs(); });
+  afterAll(async () => { await closeTestDatabase(db, database); vi.unstubAllEnvs(); });
   it("keeps an old unowned preparation visible without making it a live upgrade blocker", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const owner = await currentNativeControllerIdentity();
@@ -424,7 +424,7 @@ postgresTests("upgrade readiness persisted execution evidence", () => {
       expect(await probeDb.execute(sql`show statement_timeout`)).toMatchObject([{ statement_timeout: "0" }]);
       expect(await probeDb.execute(sql`select 1 as value`)).toMatchObject([{ value: 1 }]);
     } finally {
-      await lock.unsafe("rollback"); lock.release(); await probeDb.$client.end();
+      await lock.unsafe("rollback"); lock.release(); await probeDb.$client.end({ timeout: 1 });
     }
   });
 

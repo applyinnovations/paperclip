@@ -10,6 +10,9 @@ const h = vi.hoisted(() => ({
   execCalls: 0,
   execResult: { exitCode: 0, stdout: "ok", stderr: "" } as { exitCode: number; stdout: string; stderr: string },
   execError: null as Error | null,
+  // The Sandbox CR (null: deleted) and a pod-read failure that is not a 404.
+  sandbox: null as { spec: { shutdownTime: string } } | null,
+  podReadError: null as Error | null,
 }));
 
 vi.mock("../../src/kube-client.js", () => ({
@@ -17,8 +20,15 @@ vi.mock("../../src/kube-client.js", () => ({
   makeKubeClients: vi.fn(() => ({
     core: {
       readNamespacedPod: vi.fn(async () => {
+        if (h.podReadError) throw h.podReadError;
         if (!h.pod) throw Object.assign(new Error("not found"), { code: 404 });
         return h.pod;
+      }),
+    },
+    custom: {
+      getNamespacedCustomObject: vi.fn(async () => {
+        if (!h.sandbox) throw Object.assign(new Error("not found"), { code: 404 });
+        return h.sandbox;
       }),
     },
   })),
@@ -51,7 +61,11 @@ vi.mock("../../src/pod-exec.js", async (importOriginal) => {
 import plugin from "../../src/plugin.js";
 import { SANDBOX_LOST_MARKER } from "../../src/pod-identity.js";
 
-function execute(leaseId: string, podUid: string | null = "pod-uid-1") {
+function execute(
+  leaseId: string,
+  podUid: string | null = "pod-uid-1",
+  extraMetadata: Record<string, unknown> = {},
+) {
   return plugin.definition.onEnvironmentExecute!({
     driverKey: "kubernetes",
     companyId: "acme",
@@ -64,6 +78,7 @@ function execute(leaseId: string, podUid: string | null = "pod-uid-1") {
         podName: "pc-lost",
         backend: "sandbox-cr",
         ...(podUid ? { podUid } : {}),
+        ...extraMetadata,
       },
     },
     command: "sh",
@@ -82,6 +97,8 @@ beforeEach(() => {
   h.execCalls = 0;
   h.execResult = { exitCode: 0, stdout: "ok", stderr: "" };
   h.execError = null;
+  h.sandbox = null;
+  h.podReadError = null;
 });
 
 describe("onEnvironmentExecute when the sandbox pod is lost", () => {
@@ -148,6 +165,51 @@ describe("onEnvironmentExecute when the sandbox pod is lost", () => {
     const retry = await execute("pc-lost-export-404");
     expect(retry.stderr).toContain(SANDBOX_LOST_MARKER);
     expect(h.execCalls).toBe(callsAfterLoss);
+  });
+
+  // APP-1691: an expired Sandbox read as a 600 s timeout. The loss must name
+  // its cause, with the shutdownTime that passed.
+  it("names an expired Sandbox and its shutdownTime when the pod is gone", async () => {
+    await execute("pc-lost-expired");
+    h.execError = new Error("Unexpected server response: 404");
+    h.pod = null;
+    h.sandbox = { spec: { shutdownTime: "2026-12-01T14:42:10Z" } };
+    const result = await execute("pc-lost-expired");
+    expect(result.timedOut).toBe(false);
+    expect(result.stderr).toContain(
+      "Sandbox pod pc-lost no longer exists (Sandbox expired at 2026-12-01T14:42:10.000Z)",
+    );
+    // Later execs repeat the same named cause without exec'ing.
+    const again = await execute("pc-lost-expired");
+    expect(again.stderr).toContain("Sandbox expired at 2026-12-01T14:42:10.000Z");
+  });
+
+  it("says the Sandbox expired or was deleted when the Sandbox is gone too", async () => {
+    await execute("pc-lost-deleted");
+    h.execError = new Error("Unexpected server response: 404");
+    h.pod = null;
+    const result = await execute("pc-lost-deleted", "pod-uid-1", { shutdownTime: "2999-01-01T00:00:00.000Z" });
+    expect(result.stderr).toContain("Sandbox pod pc-lost no longer exists (Sandbox expired or was deleted)");
+  });
+
+  it("reports the loss, not a timeout, on an exec 404 even when the pod read fails", async () => {
+    await execute("pc-lost-404-read-error");
+    h.execError = new Error("Unexpected server response: 404");
+    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    const result = await execute("pc-lost-404-read-error");
+    expect(result.timedOut).toBe(false);
+    expect(result.exitCode).toBeNull();
+    expect(result.stderr).toContain(SANDBOX_LOST_MARKER);
+    expect(result.stderr).toContain("no longer exists");
+  });
+
+  it("still reports an unconfirmed non-404 exec failure as a timeout", async () => {
+    await execute("pc-lost-unconfirmed");
+    h.execError = new Error("WebSocket closed");
+    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    const result = await execute("pc-lost-unconfirmed");
+    expect(result.timedOut).toBe(true);
+    expect(result.stderr).not.toContain(SANDBOX_LOST_MARKER);
   });
 
   it("reports the loss when the exec WebSocket drops because the pod is terminating", async () => {

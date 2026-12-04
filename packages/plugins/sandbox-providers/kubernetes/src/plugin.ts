@@ -53,8 +53,10 @@ import {
   readPodUid,
   sandboxLostMessage,
   sandboxTerminatingMessage,
+  type PodIdentityCheck,
 } from "./pod-identity.js";
 import { SANDBOX_RELEASE_GRACE_SEC } from "./sandbox-prestop.js";
+import { describeGoneSandboxCause, isExecPodNotFoundError } from "./sandbox-gone.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -231,9 +233,17 @@ async function resolveSyncPodExec(
   if (firstUse && expectedUid) {
     const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
     if (!identity.ok && isFinalPodLoss(identity)) {
-      lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+      const reason = identity.kind === "gone"
+        ? `${identity.reason} ${await describeGoneSandboxCause({
+          clients,
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          leaseMetadata: lease.metadata,
+        })}`
+        : identity.reason;
+      lostSandboxes.mark(lease.providerLeaseId, reason);
       readySandboxesByLease.delete(lease.providerLeaseId);
-      throw new Error(sandboxLostMessage(identity.reason).trim());
+      throw new Error(sandboxLostMessage(reason).trim());
     }
   }
 
@@ -673,6 +683,9 @@ const plugin = definePlugin({
       jobName,
       podName,
       podUid,
+      // The deadline the Sandbox was created with, so a later "pod gone"
+      // can say the Sandbox expired (sandbox-gone.ts).
+      ...(isSandboxCrBackend ? { shutdownTime: new Date(shutdown.shutdownMs).toISOString() } : {}),
       secretName,
       phase: "Pending",
       backend: config.backend,
@@ -1049,15 +1062,34 @@ const plugin = definePlugin({
       // signal, find out whether the pod itself is going away. Only a confirmed
       // final loss marks the lease; an API error leaves the original result.
       const leaseId = lease.providerLeaseId;
-      const confirmSandboxLost = async (target: string): Promise<SandboxLoss | null> => {
-        const identity = await checkPodIdentity(clients, namespace, target, expectedPodUid).catch(() => null);
+      // A gone pod names its cause: the Sandbox expired (with its
+      // shutdownTime) or was deleted.
+      const lossReason = async (identity: PodIdentityCheck & { ok: false }): Promise<string> =>
+        identity.kind === "gone"
+          ? `${identity.reason} ${await describeGoneSandboxCause({
+            clients,
+            namespace,
+            sandboxName: leaseId,
+            leaseMetadata: lease.metadata,
+          })}`
+          : identity.reason;
+      // `execError` is the exec failure that prompted the check: when the pod
+      // read itself fails, an exec refused with HTTP 404 still proves the pod
+      // is gone.
+      const confirmSandboxLost = async (target: string, execError?: unknown): Promise<SandboxLoss | null> => {
+        let identity: PodIdentityCheck | null = await checkPodIdentity(clients, namespace, target, expectedPodUid)
+          .catch(() => null);
+        if (!identity && isExecPodNotFoundError(execError)) {
+          identity = { ok: false, kind: "gone", reason: `Sandbox pod ${target} no longer exists` };
+        }
         if (!identity || identity.ok) return null;
+        const reason = await lossReason(identity);
         const final = isFinalPodLoss(identity);
         if (final) {
-          lostSandboxes.mark(leaseId, identity.reason);
+          lostSandboxes.mark(leaseId, reason);
           readySandboxesByLease.delete(leaseId);
         }
-        return { reason: identity.reason, final };
+        return { reason, final };
       };
 
       const knownLost = lostSandboxes.reason(lease.providerLeaseId);
@@ -1122,9 +1154,10 @@ const plugin = definePlugin({
       if (!podAlreadyKnownReady && expectedPodUid) {
         const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
         if (!identity.ok && isFinalPodLoss(identity)) {
-          lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+          const reason = await lossReason(identity);
+          lostSandboxes.mark(lease.providerLeaseId, reason);
           readySandboxesByLease.delete(lease.providerLeaseId);
-          return sandboxLostResult({ reason: identity.reason, final: true }, podName);
+          return sandboxLostResult({ reason, final: true }, podName);
         }
       }
 
@@ -1194,7 +1227,7 @@ const plugin = definePlugin({
               flushTimeoutMs,
             );
           } catch (err) {
-            const loss = await confirmSandboxLost(podName);
+            const loss = await confirmSandboxLost(podName, err);
             if (loss) return sandboxLostResult(loss, podName);
             return {
               exitCode: null,
@@ -1270,7 +1303,7 @@ const plugin = definePlugin({
         );
       } catch (err) {
         // The WebSocket may have dropped because the pod went away.
-        const loss = await confirmSandboxLost(podName);
+        const loss = await confirmSandboxLost(podName, err);
         if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
         // the caller can retry instead of hanging forever.

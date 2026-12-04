@@ -14,6 +14,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
@@ -160,7 +161,7 @@ describePostgres("heartbeat run state database wiring", () => {
   }, 20_000);
 
   afterAll(async () => {
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
   });
 
   async function fixture() {
@@ -220,7 +221,7 @@ describePostgres("heartbeat run state database wiring", () => {
         expect(await state.getRunExecutionWait(companyId, run.id)).toMatchObject({ contextSnapshot: { issueId: value },
           runnerProfileJson: { adapterDispatch: { adapterType: value } } });
       }
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("reads current workspace access without execution snapshots and retains JSON types", async () => {
@@ -248,7 +249,7 @@ describePostgres("heartbeat run state database wiring", () => {
         expect((await state.getRunWorkspaceAccess(run.id))?.executionWorkspaceId).toEqual(value);
       }
       expect(await state.getRunWorkspaceAccess(randomUUID())).toBeNull();
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("reads fresh issue control facts without transferring execution snapshots", async () => {
@@ -282,7 +283,7 @@ describePostgres("heartbeat run state database wiring", () => {
       expect(await state.getActiveRunIssueControlForAgent(agent.id)).toBeNull();
       expect(await state.getActiveRunIssueControlForAgent(randomUUID())).toBeNull();
       expect(await state.getRunIssueControl(randomUUID())).toBeNull();
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("preserves native preparation, legacy steering, and typed issue context in issue control reads", async () => {

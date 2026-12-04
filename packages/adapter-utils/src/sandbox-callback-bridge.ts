@@ -25,6 +25,7 @@ import {
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { isSandboxLostError, isSandboxLostOutput, SANDBOX_LOST_ERROR_CODE } from "./sandbox-lost.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
@@ -367,6 +368,9 @@ function buildRunnerFailureMessage(action: string, result: RunProcessResult): st
   const stderr = result.stderr.trim();
   const stdout = result.stdout.trim();
   const detail = stderr || stdout;
+  if (isSandboxLostOutput(result.stderr)) {
+    return `${action} failed: the sandbox is gone${detail ? `: ${detail}` : ""}`;
+  }
   if (result.timedOut) {
     return `${action} timed out${detail ? `: ${detail}` : ""}`;
   }
@@ -418,7 +422,10 @@ async function runShell(
 
 function requireSuccessfulResult(action: string, result: RunProcessResult): RunProcessResult {
   if (!result.timedOut && result.exitCode === 0) return result;
-  throw new Error(buildRunnerFailureMessage(action, result));
+  const error = new Error(buildRunnerFailureMessage(action, result));
+  // Tag a lost sandbox so the worker loop stops polling it (APP-1691).
+  if (isSandboxLostOutput(result.stderr)) Object.assign(error, { code: SANDBOX_LOST_ERROR_CODE });
+  throw error;
 }
 
 function base64Chunks(body: string): string[] {
@@ -1470,6 +1477,20 @@ export async function startSandboxCallbackBridgeWorker(input: {
     console.warn(`[paperclip] ${error.message}`);
   };
 
+  // The sandbox is gone: report it once, fail every queued request (nothing in
+  // the sandbox can read a response any more) and let the loop exit.
+  const stopAfterSandboxLost = async (error: unknown) => {
+    const message = `${buildWorkerFailureMessage(error)} (sandbox lost; bridge worker stopped)`;
+    await surfaceRunError(new Error(message));
+    try {
+      await failPendingRequests(message, { abandonInFlight: true });
+    } catch (failPendingError) {
+      console.warn(
+        `[paperclip] sandbox callback bridge failed to abort queued requests after the sandbox was lost: ${failPendingError instanceof Error ? failPendingError.message : String(failPendingError)}`,
+      );
+    }
+  };
+
   // The timestamp of the last successful loop iteration. The watchdog compares
   // it to the current time. The idle branch and every processed request update
   // it, so steady progress keeps the watchdog re-armed.
@@ -1532,6 +1553,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // successful iteration and fails the queued requests fast, while this loop
       // keeps probing for recovery.
       let consecutivePollFailures = 0;
+      let sandboxLost = false;
       while (true) {
         let fileNames: string[];
         try {
@@ -1543,6 +1565,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           consecutivePollFailures = 0;
         } catch (error) {
           if (stopping) {
+            break;
+          }
+          if (isSandboxLostError(error)) {
+            // The provider says the sandbox is gone for good (pod deleted or
+            // expired). No later poll can succeed, so end the worker instead of
+            // retrying for the rest of the process's life.
+            await stopAfterSandboxLost(error);
             break;
           }
           consecutivePollFailures += 1;
@@ -1612,6 +1641,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // caller that sees the retry-safe 503 re-queues, and the recovered
             // loop serves the retry; the old terminal catch left every later
             // request to strand instead.
+            if (isSandboxLostError(error)) {
+              await stopAfterSandboxLost(error);
+              sandboxLost = true;
+              break;
+            }
             const message = buildWorkerFailureMessage(error);
             await surfaceRunError(new Error(withBridgeRequestTiming(message, requestTiming)));
             try {
@@ -1625,6 +1659,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             inFlight -= 1;
           }
         }
+        if (sandboxLost) break;
         lastSuccessfulIterationAt = Date.now();
         if (stopping && Date.now() >= stopDeadline) {
           break;

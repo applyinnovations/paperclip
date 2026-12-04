@@ -356,6 +356,46 @@ export function summarizeGitHubBranchRules(body: unknown): GitHubBranchRulesSumm
 }
 
 /**
+ * Parse classic branch protection (`GET /repos/{o}/{r}/branches/{branch}/protection`)
+ * into the same shape as rulesets. Rulesets and classic protection are enforced
+ * together, so the caller merges both before deciding a PR's readiness.
+ */
+export function summarizeClassicBranchProtection(body: unknown): GitHubBranchRulesSummary | null {
+  const protection = asRecord(body);
+  if (!protection) return null;
+  const requiredContexts = new Set<string>();
+  const statusChecks = asRecord(protection.required_status_checks);
+  if (statusChecks) {
+    if (Array.isArray(statusChecks.contexts)) {
+      for (const context of statusChecks.contexts) {
+        const name = asString(context);
+        if (name) requiredContexts.add(name);
+      }
+    }
+    if (Array.isArray(statusChecks.checks)) {
+      for (const check of statusChecks.checks) {
+        const name = asString(asRecord(check)?.context);
+        if (name) requiredContexts.add(name);
+      }
+    }
+  }
+  const reviews = asRecord(protection.required_pull_request_reviews);
+  const requiredApprovingReviewCount = reviews ? asNonNegativeInteger(reviews.required_approving_review_count) ?? 0 : 0;
+  return { requiredContexts: [...requiredContexts], requiredApprovingReviewCount };
+}
+
+/** Combine every enforced branch policy: union of checks, strictest review count. */
+export function mergeGitHubBranchRules(...summaries: GitHubBranchRulesSummary[]): GitHubBranchRulesSummary {
+  const requiredContexts = new Set<string>();
+  let requiredApprovingReviewCount = 0;
+  for (const summary of summaries) {
+    for (const context of summary.requiredContexts) requiredContexts.add(context);
+    requiredApprovingReviewCount = Math.max(requiredApprovingReviewCount, summary.requiredApprovingReviewCount);
+  }
+  return { requiredContexts: [...requiredContexts], requiredApprovingReviewCount };
+}
+
+/**
  * Project current-head check runs and commit statuses into a CI verdict that is
  * independent of GitHub's aggregate `mergeable_state`. The approval gate is
  * reported separately so an outstanding Board approval never reads as red CI.
@@ -637,9 +677,26 @@ export function createGitHubExternalObjectProvider(
     const cached = rulesCache.get(key);
     if (cached && cached.expiresAt > Date.now()) return cached.rules;
     const repoBase = `${gitHubApiBase(identity.host)}/repos/${encodeURIComponent(identity.owner)}/${encodeURIComponent(identity.repo)}`;
-    const rules = summarizeGitHubBranchRules(
-      await fetchJson(`${repoBase}/rules/branches/${encodeURIComponent(branch)}?per_page=100`, headers, signal),
-    );
+    const encodedBranch = encodeURIComponent(branch);
+    const [rulesetBody, branchBody] = await Promise.all([
+      fetchJson(`${repoBase}/rules/branches/${encodedBranch}?per_page=100`, headers, signal),
+      fetchJson(`${repoBase}/branches/${encodedBranch}`, headers, signal),
+    ]);
+    const rulesets = summarizeGitHubBranchRules(rulesetBody);
+    // `/rules/branches` excludes classic branch protection. The branch read is
+    // available without admin access and reports whether classic protection is
+    // on; only then is the admin-scoped protection read needed. Any policy we
+    // cannot read leaves the rules unknown so readiness is never over-claimed.
+    const classicEnabled = asBoolean(asRecord(asRecord(branchBody)?.protection)?.enabled);
+    let rules: GitHubBranchRulesSummary | null = null;
+    if (rulesets && classicEnabled === false) {
+      rules = rulesets;
+    } else if (rulesets && classicEnabled === true) {
+      const classic = summarizeClassicBranchProtection(
+        await fetchJson(`${repoBase}/branches/${encodedBranch}/protection`, headers, signal),
+      );
+      if (classic) rules = mergeGitHubBranchRules(rulesets, classic);
+    }
     if (rules) rulesCache.set(key, { rules, expiresAt: Date.now() + GITHUB_OBJECT_TTL_SECONDS * 1000 });
     return rules;
   }

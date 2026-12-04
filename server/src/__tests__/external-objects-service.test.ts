@@ -30,6 +30,8 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
   createGitHubExternalObjectProvider,
   summarizeGitHubBranchRules,
+  summarizeClassicBranchProtection,
+  mergeGitHubBranchRules,
   summarizePullRequestChecks,
 } from "../services/github-external-object-provider.js";
 
@@ -321,11 +323,15 @@ describe("GitHub external object provider", () => {
           },
         ]);
       }
+      if (url.endsWith("/branches/main")) {
+        return response({ name: "main", protected: true, protection: { enabled: false } });
+      }
       return new Response("", { status: 404 });
     });
     const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
     const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
     const result = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+    expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/branches/main/protection"))).toBe(false);
     expect(result.ok && result.snapshot.data).toMatchObject({
       mergeable: true,
       mergeableState: "blocked",
@@ -346,6 +352,89 @@ describe("GitHub external object provider", () => {
     // Branch rules are cached per repo+branch; a second refresh re-reads only the PR and its checks.
     await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
     expect(fetch.mock.calls.filter(([url]) => String(url).includes("/rules/branches/"))).toHaveLength(1);
+  });
+
+  describe("mixed ruleset and classic branch protection", () => {
+    function mixedPolicyFetch(opts: { classic: "enabled" | "unreadable" | "branch-unreadable" }) {
+      return vi.fn(async (url: string) => {
+        if (url.endsWith("/pulls/42")) {
+          return response({
+            state: "open", draft: false, merged: false, title: "Ship it",
+            head: { sha: "abc123", ref: "feature" }, base: { ref: "main" },
+            mergeable: true, mergeable_state: "blocked",
+          });
+        }
+        if (url.includes("/commits/abc123/check-runs")) {
+          return response({ check_runs: [{ name: "ci / test", status: "completed", conclusion: "success" }] });
+        }
+        if (url.includes("/commits/abc123/status")) {
+          return response({ state: "pending", statuses: [{ context: "approval", state: "pending" }] });
+        }
+        // Rulesets: approval gate + CI, no reviews.
+        if (url.includes("/rules/branches/main")) {
+          return response([
+            { type: "pull_request", parameters: { required_approving_review_count: 0 } },
+            {
+              type: "required_status_checks",
+              parameters: { required_status_checks: [{ context: "ci / test" }, { context: "approval" }] },
+            },
+          ]);
+        }
+        if (url.endsWith("/branches/main")) {
+          if (opts.classic === "branch-unreadable") return new Response("", { status: 403 });
+          return response({ name: "main", protected: true, protection: { enabled: true } });
+        }
+        // Classic protection: two approving reviews and an extra check.
+        if (url.endsWith("/branches/main/protection")) {
+          if (opts.classic === "unreadable") return new Response("", { status: 403 });
+          return response({
+            required_status_checks: { strict: false, contexts: ["ci / lint"], checks: [{ context: "ci / lint", app_id: null }] },
+            required_pull_request_reviews: { required_approving_review_count: 2 },
+          });
+        }
+        return new Response("", { status: 404 });
+      });
+    }
+
+    async function resolveChecks(fetch: ReturnType<typeof mixedPolicyFetch>) {
+      const provider = createGitHubExternalObjectProvider({} as any, { fetch, tokenProvider: () => null });
+      const resolver = provider.resolvers.find((entry) => entry.objectType === "pull_request")!;
+      const result = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
+      return result.ok ? (result.snapshot.data as Record<string, any>).checks : undefined;
+    }
+
+    it("combines classic required reviews and checks with ruleset requirements", async () => {
+      const checks = await resolveChecks(mixedPolicyFetch({ classic: "enabled" }));
+      expect(checks).toMatchObject({
+        state: "pending",
+        pendingNames: ["ci / lint"],
+        requiredContexts: ["ci / test", "ci / lint"],
+        requiredApprovingReviewCount: 2,
+        approvalGate: "pending",
+        approvalGateRequired: true,
+      });
+    });
+
+    it("leaves branch rules unknown when classic protection is on but unreadable", async () => {
+      const checks = await resolveChecks(mixedPolicyFetch({ classic: "unreadable" }));
+      expect(checks).toMatchObject({ requiredContexts: null, requiredApprovingReviewCount: null, approvalGateRequired: false });
+    });
+
+    it("leaves branch rules unknown when the branch cannot be read", async () => {
+      const fetch = mixedPolicyFetch({ classic: "branch-unreadable" });
+      const checks = await resolveChecks(fetch);
+      expect(checks).toMatchObject({ requiredContexts: null, requiredApprovingReviewCount: null });
+      expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/branches/main/protection"))).toBe(false);
+    });
+
+    it("parses and merges classic protection summaries", () => {
+      expect(summarizeClassicBranchProtection({ message: "Not Found" })).toEqual({ requiredContexts: [], requiredApprovingReviewCount: 0 });
+      expect(summarizeClassicBranchProtection([])).toBeNull();
+      expect(mergeGitHubBranchRules(
+        { requiredContexts: ["a", "approval"], requiredApprovingReviewCount: 0 },
+        { requiredContexts: ["a", "b"], requiredApprovingReviewCount: 2 },
+      )).toEqual({ requiredContexts: ["a", "approval", "b"], requiredApprovingReviewCount: 2 });
+    });
   });
 
   it("omits CI when the check APIs cannot be read, so approvals treat it as unknown", async () => {
