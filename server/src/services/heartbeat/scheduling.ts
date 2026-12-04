@@ -58,6 +58,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
+import { issueMonitorAgentHoldCause, issueMonitorDispatchSkippedComment } from "./issue-monitor-agent-hold.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
@@ -870,11 +871,18 @@ export function createHeartbeatScheduling(
 
       return { outcome: "triggered" as const };
     } catch (err) {
+      const agentHold = issueMonitorAgentHoldCause(err);
+      if (agentHold) {
+        await releaseIssueMonitorWithDiagnostic(claimed, input, {
+          action: "issue.monitor_deferred", reason: "agent_not_invokable", blockerCause: agentHold,
+        });
+        return { outcome: "skipped" as const, reason: "agent_not_invokable" };
+      }
       if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
         if (input.clearOnClientError) {
-          await db.transaction(async tx => {
+          const cleared = await db.transaction(async tx => {
             await notifyIssueReviewState(tx, { companyId: claimed.companyId, issueId: claimed.id });
-            await tx
+            const rows = await tx
             .update(issues)
             .set({
               ...monitorOnlyDispatchPatch(buildIssueMonitorClearedPatch({
@@ -885,8 +893,12 @@ export function createHeartbeatScheduling(
               })),
               updatedAt: new Date(),
             })
-            .where(issueMonitorClaimCondition(claimed));
+            .where(issueMonitorClaimCondition(claimed))
+            .returning({ id: issues.id });
+            if (rows.length) await insertIssueComment(tx, { companyId: claimed.companyId, issueId: claimed.id, body: issueMonitorDispatchSkippedComment({ issueLabel: formatIssueIdentifierLink(claimed.identifier, claimed.id), reason: err.message, attemptCount: nextAttemptCount }) });
+            return rows;
           });
+          if (cleared.length === 0) return { outcome: "skipped" as const, reason: "monitor_replaced" };
 
           await logActivity(db, {
             companyId: claimed.companyId,

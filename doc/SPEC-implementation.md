@@ -1736,6 +1736,7 @@ Per-agent schedule fields in `adapter_config`:
 - `enabled` boolean
 - `intervalSec` integer (minimum 30)
 - `maxConcurrentRuns` integer; new agents default to `20`; scheduler clamps configured values to `1..50`
+- `concurrencySchedule` optional object `{ timezone, windows: [{ start, end, maxConcurrentRuns }] }`: a time-of-day cap on concurrent runs. `timezone` is an IANA zone; `start` (inclusive) and `end` (exclusive) are local `HH:MM`, and `end` before `start` wraps past midnight. The cap at a given time is the lowest `maxConcurrentRuns` of the windows containing it, otherwise `maxConcurrentRuns`, clamped like it. It only limits new claims of queued runs; running runs are never stopped when it drops. When it rises, the scheduler starts queued runs at that moment. A malformed schedule is rejected with `400`. The agent read reports the cap in force as `effectiveMaxConcurrentRuns`
 
 Scheduler must skip invocation when:
 
