@@ -1,7 +1,5 @@
 import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../../services/task-admission.js";
 
-const ACTIVE_RUN_STATUSES = new Set(["queued", "running"]);
-
 /**
  * Resolves once no idle-tracked work is active in this process.
  *
@@ -24,26 +22,4 @@ export function idleWorkSettled(): Promise<void> {
       resolve();
     }
   });
-}
-
-/**
- * Returns the run once it has left `queued`/`running`.
- *
- * Waits on the heartbeat service's in-flight wakeups and run executions
- * (`drainActiveRunExecutions`) rather than polling against a wall-clock
- * deadline, so a slow but progressing run on a loaded CI shard is not
- * reported as stuck. A run that really never finishes still fails the test
- * at its timeout.
- */
-export async function waitForRunToSettle<T extends { status: string }>(
-  heartbeat: { getRun(runId: string): Promise<T | null | undefined>; drainActiveRunExecutions(): Promise<void> },
-  runId: string,
-): Promise<T> {
-  for (;;) {
-    const run = await heartbeat.getRun(runId);
-    if (run && !ACTIVE_RUN_STATUSES.has(run.status)) return run;
-    await heartbeat.drainActiveRunExecutions();
-    // A run can finish its row update a macrotask after its execution settles.
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
 }
