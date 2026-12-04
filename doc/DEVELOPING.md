@@ -2560,6 +2560,7 @@ Set `PAPERCLIP_METRICS_PORT` to serve Prometheus metrics at `GET /metrics` on a 
 - Node default metrics: `process_resident_memory_bytes`, `nodejs_heap_size_used_bytes`, `nodejs_heap_size_total_bytes`, `nodejs_external_memory_bytes`, `nodejs_eventloop_lag_seconds`, GC and handle counts
 - `nodejs_array_buffers_bytes`: memory held by `ArrayBuffer`s and `Buffer`s
 - `paperclip_plugin_worker_resident_memory_bytes{plugin_id}`: RSS of each plugin worker child process, read from `/proc` on Linux. Sandbox providers run transfers in these workers, so this memory counts toward the container but not toward the server's own RSS.
+- `paperclip_plugin_worker_memory_bytes{plugin_id,pool}`: each running plugin worker's last self-reported `process.memoryUsage()` (`pool` is `rss`, `heap_total`, `heap_used`, `external` or `array_buffers`). Worker memory limits and sampling are configured with `PAPERCLIP_PLUGIN_WORKER_MAX_OLD_SPACE_MB`, `PAPERCLIP_PLUGIN_WORKER_MAX_RSS_MB` and `PAPERCLIP_PLUGIN_WORKER_MEMORY_SAMPLE_MS` (see `doc/plugins/PLUGIN_SPEC.md`, "Memory limits").
 - `paperclip_sandbox_transfers_active`, `paperclip_sandbox_transfers_queued`, `paperclip_sandbox_transfers_limit`
 
 ## Worktree-local Instances
