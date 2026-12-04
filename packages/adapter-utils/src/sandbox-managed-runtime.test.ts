@@ -37,6 +37,7 @@ import {
   type CommandManagedRuntimeRunner,
 } from "./command-managed-runtime.js";
 import { SYNC_OPERATION_CONCURRENCY_LIMIT } from "./sync-operation-schedule.js";
+import { SANDBOX_LOST_ERROR_CODE } from "./sandbox-lost.js";
 import {
   createRuntimeSpanRunner,
   getActiveStepContext,
@@ -4207,6 +4208,28 @@ describe("sandbox git-bundle export transport", () => {
       await expect(prepared.restoreWorkspace()).rejects.toBe(failure);
       expect(spy).toHaveBeenCalledTimes(1);
     } finally { vi.restoreAllMocks(); }
+  });
+
+  // APP-1691: an expired or deleted sandbox cannot answer a retry; each
+  // attempt only adds another failed exec against a pod that is gone.
+  it("does not retry a copy-back from a lost sandbox", async () => {
+    const { localWorkspaceDir, remoteWorkspaceDir } = await setupGitBackedWorkspace("paperclip-restore-lost-");
+    const client = makeTransportClient(true, { syncOutOperations: [], readFilePaths: [] });
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(gitSpec(remoteWorkspaceDir), "test-adapter", client, localWorkspaceDir),
+      workspaceRestoreRetryDelaysMs: [0, 0],
+    });
+    await commitInSandbox(remoteWorkspaceDir);
+    const failure = Object.assign(new Error("git export failed: the sandbox is gone"), { code: SANDBOX_LOST_ERROR_CODE });
+    let directoryTransfers = 0;
+    const syncOut = client.syncOut!;
+    client.syncOut = async (operations) => {
+      if (!operations.some((operation) => operation.files.some((file) => file.kind === "directory"))) return syncOut(operations);
+      directoryTransfers++;
+      throw failure;
+    };
+    await expect(prepared.restoreWorkspace()).rejects.toBe(failure);
+    expect(directoryTransfers).toBe(1);
   });
 
   it("does not retry a non-Git copy-back that failed after writing a host file", async () => {
