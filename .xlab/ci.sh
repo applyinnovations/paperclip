@@ -297,7 +297,7 @@ fi
 # Pull requests run the test files they add or change. Import-graph selection
 # (vitest --changed) still picks most of the suite for any server change, and
 # the full suite takes hours on one pod, so it runs nightly from
-# .tekton/full-tests.yaml, spread over lanes, and before a deploy.
+# .xlab/tekton/test-full.yaml, spread over lanes, and before a deploy.
 if [ "$scope" = changed ]; then
   # Packages excluded from the pnpm workspace (sandbox providers) install
   # standalone without a lockfile, as upstream builds them, and run their own
