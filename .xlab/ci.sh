@@ -317,7 +317,7 @@ fi
 # Pull requests run the test files they add or change. Import-graph selection
 # (vitest --changed) still picks most of the suite for any server change, and
 # the full suite takes hours on one pod, so it runs nightly from
-# .tekton/full-tests.yaml, spread over lanes, and before a deploy.
+# .xlab/tekton/test-full.yaml, spread over lanes, and before a deploy.
 if [ "$scope" = changed ]; then
   # Retry a failed test once, as upstream's PR lane does
   # (scripts/ci/vitest-retry.mjs): the first test in a file pays the cold Vite

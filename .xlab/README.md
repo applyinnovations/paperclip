@@ -280,8 +280,15 @@ declaration PaC leaves the placeholder, and the lookup treats it as no pin.
 Weekly checkpoints, expedited pins and `xlab`-only expedited fixes all ship
 the same way once merged into `xlab`:
 
-1. **`test-full`** green on the exact `xlab` commit being shipped
-   (`.tekton/full-tests.yaml`).
+1. **`test-full`** green on the exact `xlab` commit being shipped: the check
+   `tekton-xlab / test-full-passed-` on that commit (`test-full-` on commits
+   from before APP-2342). The nightly run (`.xlab/tekton/test-full.yaml`)
+   posts no check itself. Once it has passed and `xlab` HEAD is still that
+   commit, deployments' trigger fires `.tekton/test-full-passed.yaml`, which
+   posts the check. The trigger runs at 01:00 and 09:00 Brisbane. A commit
+   that was not HEAD when its run passed gets no check; shipping it needs
+   `bump_image.py --allow-untested` with a reason on the release issue.
+   deployments' `bump_image.py` refuses a paperclip bump without the check.
 2. **`paperclip-staging` migration rehearsal** when the range changes
    `packages/db/src/migrations` (the report's migrations,
    `needs-review: db-migration`).
@@ -292,23 +299,27 @@ the same way once merged into `xlab`:
 
 ### How the pipeline is split
 
+`.tekton/upstream-intake.yaml` runs in a single pod with bounded `emptyDir`
+volumes (zero PVCs) and Tekton step-isolated workspaces:
+
 `.xlab/upstream-intake.sh` plans without credentials (run it locally to see
 the plan). It fetches, checks the `master` mirror and runs
 `.xlab/intake_plan.py`, which picks the checkpoint, trial-merges it and writes
 the plan (`branch`, `sha`, `labels`, `body.md`, `upstream-checkpoint.json`).
 
-Its GitHub API reads come from the lookup task (`.xlab/intake_lookup.py`):
+Its GitHub API reads come from the `lookup` step (`.xlab/intake_lookup.py`):
 upstream `master`'s commits with their check runs and statuses, the pin, and
-recent intake PRs. The lookup makes them with the run's App token before the
-plan starts and hands them over as `lookup.json`. Anonymous reads share
+recent intake PRs. `lookup` makes them with the run's App token before the
+`plan` step starts and hands them over as `lookup.json`. Anonymous reads share
 GitHub's 60 an hour per address with every CI pod on the cluster, and the
 nightly run failed with 403s (APP-1635). Run locally without a lookup file,
 the plan makes them anonymously.
 
-The publish task pushes (`.xlab/intake-push.sh`) and opens the PR
-(`.xlab/intake_pr.py`). Publish and lookup run their scripts, and read the
-pin, from their own checkout of the run's revision. The plan task never
-mounts it, so nothing the plan ran can change them. Their tests run in every
+The `push` (`.xlab/intake-push.sh`) and `pull-request` (`.xlab/intake_pr.py`)
+steps push and open the PR. `lookup`, `push`, and `pull-request` run their
+scripts, and read the pin, from a separate read-only `trusted` checkout of
+`/.xlab/` at the run's revision. The `plan` step mounts neither credentials nor
+`trusted`, so nothing `plan` ran can change them. Their tests run in every
 pull request's checks:
 `python3 -m unittest discover -s .xlab -p 'test_*.py'`.
 
