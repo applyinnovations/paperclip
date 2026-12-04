@@ -339,7 +339,7 @@ async function startConfiguredProcessMetrics(
     await startProcessMetricsServer({
       config,
       sources: {
-        pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid }) => ({ pluginId, pid })),
+        pluginWorkers: () => pluginWorkerManager.diagnostics().map(({ pluginId, pid, memory }) => ({ pluginId, pid, memory })),
         db,
         deliveryLifecycle: {
           onError: (err) => logger.warn({ err }, "delivery lifecycle metrics refresh failed"),
