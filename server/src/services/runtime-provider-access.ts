@@ -1,8 +1,13 @@
 import { and, eq } from "drizzle-orm";
-import { agents, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { deriveAgentUrlKey } from "@paperclipai/shared";
-import { agentGitHubTokenProfile } from "./git-credentials.js";
+import {
+  agentGitHubTokenProfile,
+  DEFAULT_GITHUB_TOKEN_SECRET_NAMES,
+  resolveManagedGitHubIdentitySelection,
+} from "./git-credentials.js";
 import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
+import { secretService } from "./secrets.js";
 import {
   configuredRunMcpServers,
   runMcpServerApplies,
@@ -28,6 +33,7 @@ export type RuntimeProviderAccessDeps = {
   runMcpServers?: () => readonly RunMcpServerConfig[];
   runMcpTokens?: { get(server: RunMcpServerConfig): Promise<{ token: string } | { reason: string }> };
   githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
+  githubSecrets?: { getByName(companyId: string, name: string): Promise<unknown> };
 };
 
 let defaultDeps: RuntimeProviderAccessDeps | null = null;
@@ -39,7 +45,15 @@ export function setRuntimeProviderAccessDepsForTests(deps: RuntimeProviderAccess
 
 export async function findRuntimeProviderAccess(
   db: Db,
-  input: { companyId: string; agentId: string; serviceSlug: string },
+  input: {
+    companyId: string;
+    agentId: string;
+    serviceSlug: string;
+    /** The responsible user the agent's runs act for; selects its managed GitHub identity. */
+    responsibleUserId?: string | null;
+    /** The run that asked, when one is live: a run identity context replaces runtime selection. */
+    runId?: string | null;
+  },
   deps: RuntimeProviderAccessDeps = defaultDeps ?? {},
 ): Promise<RuntimeProviderAccess | null> {
   const serviceSlug = input.serviceSlug.trim().toLowerCase();
@@ -60,10 +74,39 @@ export async function findRuntimeProviderAccess(
   }
   if (serviceSlug === "github") {
     const profile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
+    // Down-scoped profiles only ever use the App.
+    if (profile === "write" && !await githubAppIsSelectedForWrite(db, input, deps)) return null;
     const app = await (deps.githubApp ?? githubAppInstallationTokenSource()).resolve(input.companyId, { profile });
     if (app.status === "available") return { kind: "github_app", serviceSlug: "github" };
   }
   return null;
+}
+
+/**
+ * Mirror `createGitRemoteAuthProvider`'s source order without resolving any
+ * credential: the App is only "the" GitHub access when runtime would pick it.
+ * A run identity context, a configured managed identity (which fails closed
+ * when it needs reconnecting) or a company token secret all come first.
+ */
+async function githubAppIsSelectedForWrite(
+  db: Db,
+  input: { companyId: string; agentId: string; responsibleUserId?: string | null; runId?: string | null },
+  deps: RuntimeProviderAccessDeps,
+) {
+  if (input.runId) {
+    const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    if (run?.contextId) return false;
+  }
+  const managed = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
+    responsibleUserId: input.responsibleUserId ?? null, agentId: input.agentId,
+  });
+  if (managed.configured) return false;
+  const secrets = deps.githubSecrets ?? secretService(db);
+  for (const name of DEFAULT_GITHUB_TOKEN_SECRET_NAMES) {
+    if (await Promise.resolve(secrets.getByName(input.companyId, name)).catch(() => null)) return false;
+  }
+  return true;
 }
 
 export function runtimeProviderAccessDescription(access: RuntimeProviderAccess, serviceName: string) {

@@ -8,13 +8,18 @@ import {
   authUsers,
   companies,
   companyMemberships,
+  connectionGrants,
   connectionIntentDeliveries,
   createDb,
   heartbeatRuns,
   issueComments,
   issueThreadInteractions,
   issues,
+  toolApplications,
+  toolConnectionInstalls,
+  toolConnections,
 } from "@paperclipai/db";
+import { questionSetToAskUserQuestionsPayload } from "@paperclipai/shared";
 import type { RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -152,6 +157,47 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(wakeup).not.toHaveBeenCalled();
     });
 
+    // The runtime fails closed on a configured managed GitHub identity instead
+    // of falling back to the App, so the App alone does not make GitHub usable.
+    const installManagedGitHubNeedingReconnect = async () => {
+      const applicationId = randomUUID();
+      const connectionId = randomUUID();
+      await db.insert(toolApplications).values({ id: applicationId, companyId, name: "GitHub", type: "rest_api" });
+      await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "GitHub", uid: `github-${connectionId}`,
+        transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user", status: "active", enabled: true,
+        config: { sourceTemplateKey: "github" } });
+      await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "company", targetId: companyId });
+      await db.insert(connectionGrants).values({ companyId, connectionId, kind: "user", subjectUserId: owner, status: "needs_reauthorization" });
+    };
+
+    it("keeps the card actionable when the selected managed identity needs reconnecting, even with the App available", async () => {
+      githubApp = "available";
+      await installManagedGitHubNeedingReconnect();
+      const result = await connectionIntentService(db).request(claims, "github");
+      expect(result).toMatchObject({ state: "needs_user_action", service: "github" });
+      expect(await suppressed()).toHaveLength(0);
+
+      // Repeated sweeps leave it pending and never queue a continuation.
+      await satisfiedConnectionIntentService(db).sweepPending();
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect(await cards()).toEqual([expect.objectContaining({ id: result.interactionId, status: "pending" })]);
+      expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.companyId, companyId))).toHaveLength(0);
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect(wakeup).not.toHaveBeenCalled();
+      expect((await cards())[0]!.status).toBe("pending");
+    });
+
+    it("keeps the card when a company GitHub token secret, not the App, is what runtime selects", async () => {
+      githubApp = "available";
+      setRuntimeProviderAccessDepsForTests({
+        githubApp: { resolve: async () => ({ status: "available", expiresAt: new Date(Date.now() + 3_600_000).toISOString(), appId: "1",
+          installationId: "2", credential: { token: "installation", source: "github_app", secretName: null } }) },
+        githubSecrets: { getByName: async (_company, name) => name === "GITHUB_TOKEN" ? { id: "secret" } : null },
+      });
+      expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "needs_user_action" });
+    });
+
     it("expires the card when its issue closes", async () => {
       await connectionIntentService(db).request(claims, "github");
       await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });
@@ -211,6 +257,63 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(search.instruction).not.toContain("declined");
       expect(search.providerQuestion?.id).toBe("connection-provider:grafana");
     });
+
+    // A native request_human_input question keeps its run waiting for the answer.
+    const createNativeQuestion = async (runStatus: "running" | "succeeded") => {
+      const nativeRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: nativeRunId, companyId, agentId, status: runStatus, runtimeMode: "native",
+        nativeIssueId: issueId, responsibleUserId: owner, contextSnapshot: { issueId } });
+      const questionSet = { schema: "paperclip.question_set.v1" as const, questions: [{ id: "connection-provider:grafana",
+        prompt: "Connect Grafana through an external service?", required: true, answerMode: "single_select" as const,
+        options: [{ id: "via:composio:grafana", label: "Composio" }, { id: "none", label: "None for now" }] }] };
+      const [row] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: nativeRunId, addresseeUserId: owner,
+        idempotencyKey: `paperclip-runner-question:${nativeRunId}:request-1`,
+        payload: { ...questionSetToAskUserQuestionsPayload(questionSet as never), runtimeRequestId: "request-1", supersedeOnUserComment: false } })
+        .returning();
+      return { question: row!, nativeRunId };
+    };
+    const recordingWakeup = () => vi.fn(async (_agent: string, opts: { idempotencyKey: string }) => {
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "queued", idempotencyKey: opts.idempotencyKey })
+        .onConflictDoNothing();
+      return null;
+    });
+
+    for (const runStatus of ["running", "succeeded"] as const) {
+      it(`settles a native question through the native lifecycle when its run is ${runStatus === "running" ? "live" : "ended"}`, async () => {
+        const { question, nativeRunId } = await createNativeQuestion(runStatus);
+        const wakeup = recordingWakeup();
+        // Not connected yet: the question stays pending and nothing wakes.
+        expect(await satisfiedConnectionIntentService(db, { wakeup: wakeup as never }).sweepPending()).toMatchObject({ satisfied: 0 });
+        expect((await cards())[0]!.status).toBe("pending");
+
+        grafanaServer = true;
+        expect(await satisfiedConnectionIntentService(db, { wakeup: wakeup as never }).sweepPending()).toMatchObject({ satisfied: 1, failed: 0 });
+        // Withdrawn by the system, never answered on the user's behalf.
+        expect((await cards())[0]).toMatchObject({ id: question.id, status: "cancelled", resolvedByUserId: null, resolvedByAgentId: null,
+          result: { outcome: "withdrawn" } });
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nativeRunId));
+        const marker = (run!.contextSnapshot as Record<string, unknown>).nativeQuestionCancellation;
+        if (runStatus === "running") {
+          // The heartbeat recovery sweep consumes this marker to cancel the waiting run.
+          expect(marker).toMatchObject({ version: 1, issueId, kind: "interaction_withdrawn", interactionId: question.id });
+        } else {
+          expect(marker).toBeUndefined();
+        }
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        expect(wakeup).toHaveBeenCalledWith(agentId, expect.objectContaining({ requestedByActorType: "system",
+          idempotencyKey: `provider-choice-withdrawn:${question.id}`,
+          contextSnapshot: expect.objectContaining({ providerChoiceResolution: "already_connected",
+            providerChoiceInstruction: expect.stringContaining("operator-run MCP server") }) }));
+        const [logged] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+          eq(activityLog.action, "issue.thread_interaction_withdrawn")));
+        expect(logged?.details).toMatchObject({ nativeQuestion: true, nativeRunCancellationRequested: runStatus === "running" ? nativeRunId : null });
+
+        // Repeat sweeps find nothing left to settle and do not wake again.
+        expect(await satisfiedConnectionIntentService(db, { wakeup: wakeup as never }).sweepPending()).toMatchObject({ scanned: 0, satisfied: 0 });
+        expect(wakeup).toHaveBeenCalledTimes(1);
+      });
+    }
 
     it("expires the provider question when the issue is done, even when retained as history", async () => {
       const question = await createQuestion();

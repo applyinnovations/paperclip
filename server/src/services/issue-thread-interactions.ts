@@ -210,6 +210,7 @@ async function refuseAlreadyConnectedProviderChoice(
     companyId: issue.companyId,
     agentId: actor.agentId,
     responsibleUserId: owner?.responsibleUserId ?? null,
+    runId: actor.runId ?? null,
     payload,
   });
   if (!found) return;

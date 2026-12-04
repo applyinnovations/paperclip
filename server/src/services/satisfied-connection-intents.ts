@@ -12,8 +12,12 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { findRuntimeProviderAccess, runtimeProviderAccessDescription, runtimeProviderAccessInstruction, type RuntimeProviderAccess } from "./runtime-provider-access.js";
+import type { heartbeatService } from "./heartbeat.js";
 
-type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId">;
+type ProviderChoiceWakeup = Pick<ReturnType<typeof heartbeatService>, "wakeup">["wakeup"];
+
+type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId">
+  & Partial<Pick<typeof issues.$inferSelect, "responsibleUserId">>;
 type Intent = Pick<typeof issueThreadInteractions.$inferSelect, "id" | "companyId" | "issueId" | "kind" | "status" | "payload" | "addresseeUserId"> & Partial<Pick<typeof issueThreadInteractions.$inferSelect, "sourceRunId">>;
 
 async function addresseeCanWrite(db: Db, companyId: string, userId: string) {
@@ -130,7 +134,9 @@ export async function findRuntimeAccessForIntent(db: Db, task: Task, intent: Int
   const payload = parsed.data;
   if (payload.purpose || payload.accessRequest || payload.savedSetup || payload.requestingAgentId !== task.assigneeAgentId) return null;
   const serviceSlug = payload.upstreamService?.slug ?? payload.serviceSlug;
-  const access = await findRuntimeProviderAccess(db, { companyId: task.companyId, agentId: payload.requestingAgentId, serviceSlug });
+  // The next run acts for the task's responsible user, so runtime selects that user's identity.
+  const access = await findRuntimeProviderAccess(db, { companyId: task.companyId, agentId: payload.requestingAgentId, serviceSlug,
+    responsibleUserId: task.responsibleUserId ?? intent.addresseeUserId ?? null, runId: intent.sourceRunId ?? null });
   return access ? { access, serviceName: payload.upstreamService?.name ?? payload.serviceName } : null;
 }
 
@@ -152,10 +158,11 @@ export function providerChoiceQuestionServices(payload: unknown): string[] {
  * or through a usable tool connection. A provider choice for it is never needed.
  */
 export async function findConnectedProviderForQuestion(db: Db, input: {
-  companyId: string; agentId: string; responsibleUserId: string | null; payload: unknown;
+  companyId: string; agentId: string; responsibleUserId: string | null; runId?: string | null; payload: unknown;
 }): Promise<{ serviceSlug: string; access: RuntimeProviderAccess | { kind: "tool_connection"; connectionId: string } } | null> {
   for (const serviceSlug of providerChoiceQuestionServices(input.payload)) {
-    const runtime = await findRuntimeProviderAccess(db, { companyId: input.companyId, agentId: input.agentId, serviceSlug });
+    const runtime = await findRuntimeProviderAccess(db, { companyId: input.companyId, agentId: input.agentId, serviceSlug,
+      responsibleUserId: input.responsibleUserId, runId: input.runId ?? null });
     if (runtime) return { serviceSlug, access: runtime };
     if (!input.responsibleUserId) continue;
     const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: input.companyId,
@@ -193,7 +200,11 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
   return approval ? "approval" : null;
 }
 
-export function satisfiedConnectionIntentService(db: Db) {
+/**
+ * `wakeup` resumes the agent after a provider-choice question it asked is
+ * withdrawn, as a human withdrawal would under `wake_assignee`.
+ */
+export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: ProviderChoiceWakeup } = {}) {
   let afterId: string | null = null;
   let questionAfterId: string | null = null;
   return {
@@ -281,8 +292,11 @@ export function satisfiedConnectionIntentService(db: Db) {
 
   /**
    * Withdraw agent-created provider-choice questions whose service the agent
-   * already reaches. Native questions keep a live run waiting; issue close
-   * (or the agent) settles those through the native cancellation path.
+   * already reaches. This never answers for the user. A native question keeps
+   * its run waiting, so its withdrawal follows the native lifecycle: the same
+   * transaction records the cancellation marker the heartbeat recovery sweep
+   * consumes (a run that has already ended needs none), and the assignee is
+   * woken under `wake_assignee` exactly as a human withdrawal would.
    */
   async function sweepProviderChoiceQuestions() {
     const rows = await db.select({ interaction: issueThreadInteractions, issue: issues })
@@ -297,32 +311,71 @@ export function satisfiedConnectionIntentService(db: Db) {
     questionAfterId = rows.length === 50 ? rows[49]!.interaction.id : null;
     let satisfied = 0;
     let failed = 0;
-    const { nativeQuestionCancellationIdentity } = await import("./native-runtime/native-question-bridge.js");
+    const { nativeQuestionCancellationIdentity, requestNativeQuestionRunCancellation } = await import("./native-runtime/native-question-bridge.js");
     const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
     for (const { interaction, issue } of rows) {
       try {
-        if (nativeQuestionCancellationIdentity(interaction)) continue;
         const found = await findConnectedProviderForQuestion(db, { companyId: issue.companyId,
           agentId: interaction.createdByAgentId!, responsibleUserId: interaction.addresseeUserId ?? issue.responsibleUserId ?? null,
-          payload: interaction.payload });
+          runId: interaction.sourceRunId ?? null, payload: interaction.payload });
         if (!found) continue;
+        const native = nativeQuestionCancellationIdentity(interaction) !== null;
+        let nativeRunId: string | null = null;
         const withdrawn = await issueThreadInteractionService(db).withdrawInteraction(issue, interaction.id, {
           reason: `${found.serviceSlug} is already connected for the requesting agent; no external provider choice is needed.`,
-        }, {});
+        }, {}, native ? {
+          afterResolveInTransaction: async (tx, resolved) => {
+            nativeRunId = await requestNativeQuestionRunCancellation(tx, resolved, {
+              kind: "interaction_withdrawn", interactionId: resolved.id,
+            });
+          },
+        } : {});
+        const instruction = found.access.kind === "tool_connection"
+          ? `${found.serviceSlug} is already connected through an installed connection. Use its tools; do not ask for a provider choice.`
+          : runtimeProviderAccessInstruction(found.access, found.serviceSlug);
         await logActivity(db, { companyId: issue.companyId, actorType: "system", actorId: "connection-reconciliation",
           action: "issue.thread_interaction_withdrawn", entityType: "issue", entityId: issue.id,
           details: { interactionId: withdrawn.id, interactionKind: withdrawn.kind, interactionStatus: withdrawn.status,
             serviceSlug: found.serviceSlug, resolutionSource: found.access.kind === "tool_connection" ? "existing_connection" : "existing_runtime_access",
             runtimeAccess: found.access.kind,
             ...(found.access.kind === "tool_connection" ? { connectionId: found.access.connectionId } : {}),
-            ...(found.access.kind === "run_mcp_server" ? { runMcpServer: found.access.serverName } : {}) },
+            ...(found.access.kind === "run_mcp_server" ? { runMcpServer: found.access.serverName } : {}),
+            ...(native ? { nativeQuestion: true, nativeRunCancellationRequested: nativeRunId } : {}) },
         });
         satisfied += 1;
+        await wakeAfterProviderChoiceWithdrawn(issue, withdrawn, instruction);
       } catch (error) {
         failed += 1;
         logger.warn({ err: error, interactionId: interaction.id }, "Could not withdraw an already satisfied provider choice");
       }
     }
     return { scanned: rows.length, satisfied, failed };
+  }
+
+  async function wakeAfterProviderChoiceWithdrawn(
+    issue: typeof issues.$inferSelect,
+    interaction: { id: string; status: string; continuationPolicy: string; createdByAgentId?: string | null },
+    instruction: string,
+  ) {
+    const agentId = issue.assigneeAgentId;
+    if (!deps.wakeup || interaction.continuationPolicy !== "wake_assignee" || !agentId
+      || agentId !== interaction.createdByAgentId || !["in_progress", "in_review"].includes(issue.status)) return;
+    try {
+      // The unique key keeps a repeated sweep or a concurrent process to one wake.
+      await deps.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: issue.id, interactionId: interaction.id, interactionKind: "ask_user_questions",
+          interactionStatus: interaction.status, mutation: "interaction" },
+        idempotencyKey: `provider-choice-withdrawn:${interaction.id}`,
+        requestedByActorType: "system", requestedByActorId: "connection-reconciliation",
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, interactionId: interaction.id, interactionKind: "ask_user_questions",
+          interactionStatus: interaction.status, mutation: "interaction", wakeReason: "issue_commented",
+          source: "provider_choice.withdrawn", providerChoiceResolution: "already_connected", providerChoiceInstruction: instruction,
+          ...(issue.responsibleUserId ? { responsibleUserId: issue.responsibleUserId } : {}) },
+      });
+    } catch (error) {
+      // The withdrawal and its activity are durable; the agent's next run sees the outcome.
+      logger.warn({ err: error, interactionId: interaction.id }, "Could not wake the agent after withdrawing a provider choice");
+    }
   }
 }

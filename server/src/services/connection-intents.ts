@@ -673,7 +673,8 @@ export function connectionIntentService(db: Db) {
     if (!alternatives.length) return rankedResult(true);
     // An operator-run MCP server (or the GitHub App) already serves this app.
     // Asking the board to pick an external provider would be a bogus prompt.
-    const runtime = await findRuntimeProviderAccess(db, { companyId: run.companyId, agentId: agent.id, serviceSlug: targetService });
+    const runtime = await findRuntimeProviderAccess(db, { companyId: run.companyId, agentId: agent.id, serviceSlug: targetService,
+      responsibleUserId: run.responsibleUserId, runId: run.id });
     // Search stays read-only; creating the question is what gets refused and logged.
     if (runtime) return { version: 1, query, results: [], instruction: runtimeProviderAccessInstruction(runtime, targetName) };
     const question = aggregatorProviderQuestion(targetService, targetName, alternatives);
@@ -894,7 +895,8 @@ export function connectionIntentService(db: Db) {
     // failure is a runtime, MCP or credential fault instead.
     if (!options.purpose && !accessRequest && !options.connectionId && !options.toolNames?.length) {
       const target = upstreamService ?? { slug: app.slug, name: app.name };
-      const runtime = await findRuntimeProviderAccess(db, { companyId: context.run.companyId, agentId: context.agent.id, serviceSlug: target.slug });
+      const runtime = await findRuntimeProviderAccess(db, { companyId: context.run.companyId, agentId: context.agent.id, serviceSlug: target.slug,
+        responsibleUserId: context.run.responsibleUserId, runId: context.run.id });
       if (runtime) {
         await logActivity(db, {
           companyId: context.run.companyId, actorType: "agent", actorId: context.agent.id,

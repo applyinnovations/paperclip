@@ -70,7 +70,7 @@ export async function wakeConnectionIntentAfterResolution(
 
 
 export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbeat, "wakeup">) {
-  const satisfiedIntents = satisfiedConnectionIntentService(db);
+  const satisfiedIntents = satisfiedConnectionIntentService(db, { wakeup: (agentId, options) => heartbeat.wakeup(agentId, options) });
   // Only a repaired AI-authentication failure may reopen a blocked task. An old
   // card must never resume a newer failure, a reassignment, or a manual hold.
   async function restoreAiBlockedTask(loaded: {
