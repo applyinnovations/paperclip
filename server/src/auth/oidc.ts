@@ -4,18 +4,58 @@ import { genericOAuth } from "better-auth/plugins";
 import { createRemoteJWKSet, decodeJwt } from "jose";
 import { oidcUrl, type OidcConfig } from "./oidc-config.js";
 import { logger } from "../middleware/logger.js";
+import {
+  describeErrorCause,
+  isTransientNetworkError,
+  waitForStartupDependency,
+  type StartupWaitOptions,
+} from "../startup-dependency-wait.js";
 
 const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token", "/account-info"]);
 
 const SIGNING_ALGORITHMS = new Set(["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"]);
 
+/**
+ * Discovery failed in a way a restart or reschedule of the provider can fix:
+ * no connection, a timeout, or an HTTP 408, 429 or 5xx. Startup retries these;
+ * any other discovery error is a configuration problem and fails at once.
+ */
+export class OidcDiscoveryUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "OidcDiscoveryUnavailableError";
+  }
+}
+
+/** Discovery request timeout; also what a startup retry reserves per attempt. */
+const DISCOVERY_TIMEOUT_MS = 5000;
+
 export async function discoverOidc(config: OidcConfig) {
-  const response = await fetch(`${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`, {
-    signal: AbortSignal.timeout(5000),
-    redirect: "error",
-  });
-  if (!response.ok) throw new Error("OIDC discovery is unavailable.");
-  const metadata = await response.json() as Record<string, unknown>;
+  const url = `${config.issuer.replace(/\/$/, "")}/.well-known/openid-configuration`;
+  let response: Response;
+  try {
+    response = await fetch(url, { signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS), redirect: "error" });
+  } catch (error) {
+    const message = `OIDC discovery request to ${url} failed: ${describeErrorCause(error)}`;
+    if (isTransientNetworkError(error)) throw new OidcDiscoveryUnavailableError(message, { cause: error });
+    throw new Error(message, { cause: error });
+  }
+  if (!response.ok) {
+    const message = `OIDC discovery at ${url} returned HTTP ${response.status}.`;
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new OidcDiscoveryUnavailableError(message);
+    }
+    throw new Error(message);
+  }
+  let metadata: Record<string, unknown>;
+  try {
+    metadata = await response.json() as Record<string, unknown>;
+  } catch (error) {
+    if (isTransientNetworkError(error)) {
+      throw new OidcDiscoveryUnavailableError(`OIDC discovery at ${url} failed: ${describeErrorCause(error)}`, { cause: error });
+    }
+    throw new Error(`OIDC discovery at ${url} is not valid JSON.`, { cause: error });
+  }
   if (metadata.issuer !== config.issuer) throw new Error("OIDC discovery issuer does not match configuration.");
   const allowLoopback = new URL(config.issuer).protocol === "http:";
   const endpoint = (name: string) => {
@@ -47,8 +87,14 @@ export async function discoverOidc(config: OidcConfig) {
  * `required` is set when password sign-in is disabled: a discovery or
  * initialization failure then rejects Better Auth's context, and startup
  * refuses to continue, instead of leaving the instance with no sign-in method.
+ * While the provider is only unreachable (`OidcDiscoveryUnavailableError`),
+ * discovery is retried within the shared startup deadline
+ * (`PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS`, also used by the database wait).
  */
-export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean } = {}): BetterAuthPlugin {
+export function oidcPlugin(
+  config: OidcConfig | null,
+  opts: { required?: boolean; startupWait?: StartupWaitOptions } = {},
+): BetterAuthPlugin {
   let available = false;
   return {
     id: "paperclip-oidc",
@@ -63,7 +109,13 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
     init: async (ctx) => {
       if (!config) return {};
       try {
-        const discovery = await discoverOidc(config);
+        const discovery = opts.required
+          ? await waitForStartupDependency("oidc", () => discoverOidc(config), {
+            attemptTimeoutMs: DISCOVERY_TIMEOUT_MS,
+            ...opts.startupWait,
+            isTransient: (error) => error instanceof OidcDiscoveryUnavailableError,
+          })
+          : await discoverOidc(config);
         const plugin = genericOAuth({ config: [{
           providerId: config.providerId,
           name: config.displayName,
@@ -109,14 +161,17 @@ export function oidcPlugin(config: OidcConfig | null, opts: { required?: boolean
         provider.options = { ...provider.options, disableIdTokenSignIn: false };
         available = true;
         return result;
-      } catch {
+      } catch (error) {
+        const cause = describeErrorCause(error);
         if (opts.required) {
           throw new Error(
             "OIDC provider initialization failed and password sign-in is disabled (PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true). " +
-            "Refusing to start without a sign-in method. Check the issuer, discovery document and network access, then restart.",
+            `Refusing to start without a sign-in method. Cause: ${cause}. ` +
+            "Check the issuer, discovery document and network access, then restart.",
+            { cause: error },
           );
         }
-        ctx.logger.warn("OIDC provider initialization failed; local authentication remains available. Check provider configuration and restart.");
+        logger.warn({ cause, err: error }, "OIDC provider initialization failed; local authentication remains available. Check provider configuration and restart.");
         return {};
       }
     },

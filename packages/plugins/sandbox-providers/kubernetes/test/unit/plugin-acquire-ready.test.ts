@@ -11,7 +11,9 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../../src/kube-client.js", () => ({
   createKubeConfig: vi.fn(() => ({})),
-  makeKubeClients: vi.fn(() => ({})),
+  makeKubeClients: vi.fn(() => ({
+    core: { readNamespacedPod: vi.fn(async () => ({ metadata: { uid: "pod-uid-1" }, status: { phase: "Running" } })) },
+  })),
 }));
 vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: vi.fn(async () => undefined) }));
 vi.mock("../../src/secret-manager.js", () => ({ createPerRunSecret: vi.fn(async () => undefined) }));
@@ -77,6 +79,8 @@ describe("onEnvironmentAcquireLease readiness", () => {
     });
     expect(h.release).not.toHaveBeenCalled();
     expect((lease.metadata as { podName?: string }).podName).toBe("pc-pod");
+    // The lease is pinned to the exact pod it started on.
+    expect((lease.metadata as { podUid?: string }).podUid).toBe("pod-uid-1");
   });
 
   it("defaults the start-up budget to 300 s", async () => {
