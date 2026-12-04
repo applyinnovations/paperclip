@@ -335,10 +335,14 @@ of a listed company whose agent URL key is listed gets an MCP server at
 Codex local adapters). Each request rechecks that the run is active and the
 agent allowed, then goes to the upstream `url` with an access token the
 server obtains with OAuth client credentials. The token is renewed at half its
-lifetime (on a timer once first used) and served until shortly before expiry,
-so a token endpoint outage shorter than half a lifetime does not reach runs; a
-failed renewal logs `run MCP upstream token refresh failed` and retries every
-10 seconds.
+lifetime (on a timer once first used) and served until 60 seconds before
+expiry, so with a 15-minute token a token endpoint outage of up to 390 seconds
+does not reach runs. A failed request logs `run MCP upstream token refresh
+failed` and is retried after 1, 2, 4 and 8 seconds, then every 10 seconds;
+incoming requests do not retry sooner. A request with no usable token (a new
+process, or an outage longer than the above) waits up to 90 seconds for the
+token endpoint before answering 503, and Codex runs allow these servers 120
+seconds to start (`startup_timeout_sec`).
 Agents never see the client secret or the upstream token, and access ends
 with the run. Native Paperclip Runner sessions (`paperclip_runner`) do not
 receive these servers.
