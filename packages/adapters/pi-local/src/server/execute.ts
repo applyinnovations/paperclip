@@ -755,10 +755,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           return;
         }
 
-        stdoutBuffer += chunk;
-        const lines = stdoutBuffer.split("\n");
+        // The buffer never holds a newline, so only a chunk with one completes
+        // lines. Re-splitting the whole buffer per chunk was quadratic in line
+        // length: a multi-MiB tool result rescanned the buffer on every chunk.
+        const lastNewline = chunk.lastIndexOf("\n");
+        if (lastNewline === -1) {
+          stdoutBuffer += chunk;
+          return;
+        }
+        const lines = (stdoutBuffer + chunk.slice(0, lastNewline)).split("\n");
         // Keep the last (potentially incomplete) line in the buffer
-        stdoutBuffer = lines.pop() || "";
+        stdoutBuffer = chunk.slice(lastNewline + 1);
 
         for (const line of lines) {
           if (line) {

@@ -224,6 +224,32 @@ describe("CLI adapter accounting on timeout", () => {
     }
   });
 
+  it("pi logs each stdout line once and intact across any chunk boundary", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paperclip-pi-lines-")); directories.push(dir);
+    const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'anthropic  test\\n'\n", { mode: 0o755 });
+    const execute = await cases.find(f => f.name === "pi")!.execute();
+    const records = [
+      { type: "turn_start" }, { type: "text", part: { text: "y".repeat(300) } },
+      { type: "turn_start", note: "short" }, cases.find(f => f.name === "pi")!.event,
+    ].map(record => JSON.stringify(record));
+    // Blank lines are dropped; the last record has no trailing newline and is flushed at exit.
+    const stdout = records[0] + "\n\n" + records.slice(1).join("\n");
+    for (const size of [1, 2, 5, 64, 301, stdout.length]) {
+      processResult.mockImplementation(async (_run, _target, _command, _args, options) => {
+        for (let offset = 0; offset < stdout.length; offset += size) await options.onLog("stdout", stdout.slice(offset, offset + size));
+        return { exitCode: 0, signal: null, timedOut: false, stdout, stderr: "", pid: 123, startedAt: new Date().toISOString() };
+      });
+      let logged = "";
+      await execute({
+        runId: "lines-run", agent: { id: "test-agent", companyId: "test-company", name: "Lines", adapterType: "pi_local", adapterConfig: {} },
+        runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+        config: { engine: "cli", command, cwd: dir, model: "anthropic/test", stdoutLogMode: "raw", paperclipRuntimeSkills: [], env: { XDG_CONFIG_HOME: dir, ANTHROPIC_API_KEY: "fixture" } },
+        context: {}, onLog: async (stream, chunk) => { if (stream === "stdout" && !chunk.startsWith("[paperclip]")) logged += chunk; },
+      });
+      expect(logged, `chunk size ${size}`).toBe(records.join("\n"));
+    }
+  });
+
   it.each(cases)("$name retains observed accounting when the process times out", async (fixture) => {
     const dir = await mkdtemp(join(tmpdir(), "paperclip-accounting-adapter-")); directories.push(dir);
     const command = join(dir, "runtime"); await writeFile(command, "#!/bin/sh\nprintf 'openai  test\\n'\n", { mode: 0o755 });
