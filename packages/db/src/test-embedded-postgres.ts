@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { discardTestDirInBackground } from "./test-dir-discard.js";
 import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase, type Db } from "./client.js";
 import {
   createEmbeddedPostgresLogBuffer,
@@ -724,7 +725,7 @@ export async function startEmbeddedPostgresTestDatabase(
         // a null socket.
         try { await closeRegisteredClients(connectionString); }
         finally {
-          await stopEmbeddedPostgresBounded(instance, () => cleanupEmbeddedPostgresTestDirs(dataDir));
+          await stopEmbeddedPostgresBounded(instance, () => discardTestDirInBackground(dataDir, cleanupEmbeddedPostgresTestDirs));
         }
       },
     };
