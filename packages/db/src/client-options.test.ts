@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_DATABASE_APPLICATION_NAME,
   DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_DATABASE_JIT,
   databaseClientOptionsFromEnv,
   postgresJsOptions,
   resolveDatabaseClientOptions,
@@ -27,6 +28,12 @@ describe("databaseClientOptionsFromEnv", () => {
     expect(databaseClientOptionsFromEnv({ DATABASE_PREPARED_STATEMENTS: "0" })).toEqual({ prepare: false });
     expect(databaseClientOptionsFromEnv({ DATABASE_PREPARED_STATEMENTS: "true" })).toEqual({ prepare: true });
     expect(databaseClientOptionsFromEnv({ DATABASE_PREPARED_STATEMENTS: "TRUE" })).toEqual({ prepare: true });
+  });
+
+  it("parses the JIT toggle", () => {
+    expect(databaseClientOptionsFromEnv({ DATABASE_JIT: "true" })).toEqual({ jit: true });
+    expect(databaseClientOptionsFromEnv({ DATABASE_JIT: "0" })).toEqual({ jit: false });
+    expect(() => databaseClientOptionsFromEnv({ DATABASE_JIT: "auto" })).toThrow(/DATABASE_JIT/);
   });
 
   it("parses pool and timeout settings", () => {
@@ -83,6 +90,7 @@ describe("databaseClientOptionsFromEnv", () => {
         connectTimeoutSeconds: 10,
         maxLifetimeSeconds: 1800,
         applicationName: "paperclip-web",
+        jit: false,
       }),
     ).toEqual({
       prepare: false,
@@ -90,20 +98,23 @@ describe("databaseClientOptionsFromEnv", () => {
       idle_timeout: 60,
       connect_timeout: 10,
       max_lifetime: 1800,
-      connection: { application_name: "paperclip-web" },
+      connection: { application_name: "paperclip-web", jit: "off" },
     });
+    expect(postgresJsOptions({ jit: true })).toEqual({ connection: { jit: "on" } });
   });
 });
 
 describe("resolveDatabaseClientOptions", () => {
-  it("reaps idle connections and names the pool when the environment sets nothing", () => {
+  it("reaps idle connections, names the pool and turns JIT off when the environment sets nothing", () => {
+    expect(DEFAULT_DATABASE_JIT).toBe(false);
     expect(resolveDatabaseClientOptions({})).toEqual({
       idleTimeoutSeconds: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
       applicationName: DEFAULT_DATABASE_APPLICATION_NAME,
+      jit: false,
     });
     expect(postgresJsOptions(resolveDatabaseClientOptions(databaseClientOptionsFromEnv({})))).toEqual({
       idle_timeout: DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
-      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME },
+      connection: { application_name: DEFAULT_DATABASE_APPLICATION_NAME, jit: "off" },
     });
   });
 
@@ -113,8 +124,9 @@ describe("resolveDatabaseClientOptions", () => {
         maxConnections: 3,
         idleTimeoutSeconds: 0,
         applicationName: "paperclip-cli",
+        jit: true,
       }),
-    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, applicationName: "paperclip-cli" });
+    ).toEqual({ maxConnections: 3, idleTimeoutSeconds: 0, applicationName: "paperclip-cli", jit: true });
     expect(postgresJsOptions(resolveDatabaseClientOptions({ idleTimeoutSeconds: 0 }))).toMatchObject({
       idle_timeout: 0,
     });

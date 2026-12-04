@@ -156,6 +156,20 @@ describeEmbeddedPostgres("createDb pool defaults", () => {
     }
     expect(remaining).toBe(0);
   }, 30_000);
+
+  it("turns JIT off for its sessions unless asked to keep the server setting", async () => {
+    const url = await createTempDatabase();
+    const db = createDb(url);
+    const withJit = createDb(url, { applicationName: "paperclip-jit-test", jit: true });
+    cleanups.push(async () => {
+      await db.$client.end({ timeout: 1 });
+      await withJit.$client.end({ timeout: 1 });
+    });
+    const [defaultSession] = await db.$client`select current_setting('jit') as jit`;
+    expect(defaultSession?.jit).toBe("off");
+    const [optedIn] = await withJit.$client`select current_setting('jit') as jit`;
+    expect(optedIn?.jit).toBe("on");
+  }, 30_000);
 });
 
 describeEmbeddedPostgres("resetPostgresDatabase", () => {
