@@ -44,7 +44,7 @@ import { readNativeMonitorSource } from "./native-runtime/native-monitor-deliver
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { assertNoCaseHandoffMutation, cancelCaseHandoffsForIssue, completeTerminalCaseHandoffsForIssue } from "./heartbeat/case-handoff-lifecycle.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { agentOwnedIssueForUserCondition, automaticReadRecoveryCleanupCondition, commentMentionsUserCondition, directHumanCommentCondition, humanAuthoredCommentCondition, humanCreatedIssueCondition, inboxActiveForUserCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { resolveProjectDefaultWorkspaceId } from "./project-default-workspace.js";
 import { type AuthorizationActor, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
@@ -3025,9 +3025,12 @@ function unreadForUserCondition(companyId: string, userId: string) {
     COALESCE(${myLastCommentAtExpr(companyId, userId)}, to_timestamp(0)),
     COALESCE(${myLastReadAtExpr(companyId, userId)}, to_timestamp(0))
   )`;
+  // This one condition drives isUnreadForMe, unreadForUserId, the unread
+  // count and the sidebar's unreadIssueIds, so the badge and lists agree.
   return sql<boolean>`
     (
       ${touchedCondition}
+      AND ${inboxActiveForUserCondition(companyId, userId)}
       AND (EXISTS (
         SELECT 1
         FROM ${issueComments}
@@ -3039,14 +3042,20 @@ function unreadForUserCondition(companyId: string, userId: string) {
             OR ${issueComments.authorUserId} <> ${userId}
           )
           AND ${issueComments.createdAt} > ${myLastTouchAt}
+          AND (
+            NOT ${agentOwnedIssueForUserCondition(userId)}
+            OR ${humanAuthoredCommentCondition()}
+            OR ${commentMentionsUserCondition(userId)}
+          )
       ) OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)})
     )
   `;
 }
 
 function inboxVisibleForUserCondition(companyId: string, userId: string) {
-  return sql<boolean>`
-    NOT EXISTS (
+  return sql<boolean>`(
+    ${inboxActiveForUserCondition(companyId, userId)}
+    AND NOT EXISTS (
       SELECT 1
       FROM ${issueInboxArchives}
       WHERE ${issueInboxArchives.issueId} = ${issues.id}
@@ -3102,7 +3111,7 @@ function inboxVisibleForUserCondition(companyId: string, userId: string) {
           )
         )
     )
-  `;
+  )`;
 }
 
 const LEGACY_PLUGIN_OPERATION_ORIGIN_KINDS = [
