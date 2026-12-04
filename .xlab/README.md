@@ -299,23 +299,27 @@ the same way once merged into `xlab`:
 
 ### How the pipeline is split
 
+`.tekton/upstream-intake.yaml` runs in a single pod with bounded `emptyDir`
+volumes (zero PVCs) and Tekton step-isolated workspaces:
+
 `.xlab/upstream-intake.sh` plans without credentials (run it locally to see
 the plan). It fetches, checks the `master` mirror and runs
 `.xlab/intake_plan.py`, which picks the checkpoint, trial-merges it and writes
 the plan (`branch`, `sha`, `labels`, `body.md`, `upstream-checkpoint.json`).
 
-Its GitHub API reads come from the lookup task (`.xlab/intake_lookup.py`):
+Its GitHub API reads come from the `lookup` step (`.xlab/intake_lookup.py`):
 upstream `master`'s commits with their check runs and statuses, the pin, and
-recent intake PRs. The lookup makes them with the run's App token before the
-plan starts and hands them over as `lookup.json`. Anonymous reads share
+recent intake PRs. `lookup` makes them with the run's App token before the
+`plan` step starts and hands them over as `lookup.json`. Anonymous reads share
 GitHub's 60 an hour per address with every CI pod on the cluster, and the
 nightly run failed with 403s (APP-1635). Run locally without a lookup file,
 the plan makes them anonymously.
 
-The publish task pushes (`.xlab/intake-push.sh`) and opens the PR
-(`.xlab/intake_pr.py`). Publish and lookup run their scripts, and read the
-pin, from their own checkout of the run's revision. The plan task never
-mounts it, so nothing the plan ran can change them. Their tests run in every
+The `push` (`.xlab/intake-push.sh`) and `pull-request` (`.xlab/intake_pr.py`)
+steps push and open the PR. `lookup`, `push`, and `pull-request` run their
+scripts, and read the pin, from a separate read-only `trusted` checkout of
+`/.xlab/` at the run's revision. The `plan` step mounts neither credentials nor
+`trusted`, so nothing `plan` ran can change them. Their tests run in every
 pull request's checks:
 `python3 -m unittest discover -s .xlab -p 'test_*.py'`.
 
