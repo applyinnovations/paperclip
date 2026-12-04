@@ -105,6 +105,7 @@ import {
 } from "../services/plugin-config-apply.js";
 import type { PluginConfigFileManagedCheck } from "../services/plugin-config-file.js";
 import { recordPluginWebhookFailure } from "../services/plugin-webhook-failures.js";
+import { noteGitHubDeliveryFailure } from "../services/github-webhook-redelivery.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -2823,7 +2824,8 @@ export function pluginRoutes(
         headers: rawHeaders,
         startedAt,
       })
-      .returning({ id: pluginWebhookDeliveries.id });
+      .returning({ id: pluginWebhookDeliveries.id })
+      .catch((err: unknown) => { noteGitHubDeliveryFailure(req.headers); throw err; });
 
     // Step 7: Dispatch to the worker via handleWebhook RPC
     try {
@@ -2853,6 +2855,7 @@ export function pluginRoutes(
       });
     } catch (err) {
       // Step 8 (error): Update delivery record to failed
+      noteGitHubDeliveryFailure(req.headers);
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       const errorMessage = err instanceof Error ? err.message : String(err);

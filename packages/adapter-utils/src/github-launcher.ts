@@ -332,18 +332,31 @@ ${options.brokerFile ? String.raw`
   try { fs.rmSync(tracePath, { force: true }); } catch {}
   if (!reports.length) return;
   const forced = forceRequested(push.rest);
+  // An unhealthy control plane (5xx, 429 or no answer) is retried with backoff for about a
+  // minute, so a short outage does not lose the report: without it GitHub's push evidence
+  // can never be attributed to this run. Any other rejection is final.
+  const backoffUnit = /^[0-9]{1,5}$/.test(env.PAPERCLIP_GITHUB_PUSH_REPORT_BACKOFF_MS || '')
+    ? Number(env.PAPERCLIP_GITHUB_PUSH_REPORT_BACKOFF_MS) : 1000;
+  const backoff = [1, 2, 4, 8, 16, 32].map(step => step * backoffUnit);
   for (const report of reports) {
     for (let start = 0; start < report.updates.length; start += 100) {
       const body = JSON.stringify({ repository: report.repository, exitCode, forced, updates: report.updates.slice(start, start + 100) });
-      let recorded = false, status = 'transport_unavailable';
-      for (let attempt = 0; attempt < 2 * bases.length && !recorded; attempt++) {
-        const url = bases[attempt % bases.length].replace(/\/+$/, '').replace(/\/api$/, '') + '/runtime-tools/github/push-attempts';
-        try {
-          const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000), headers: brokerHeaders, body });
-          await response.arrayBuffer().catch(() => undefined);
-          if (response.ok) recorded = true;
-          else { status = 'rejected_' + response.status; if (response.status < 500) break; }
-        } catch {}
+      let recorded = false, final = false, status = 'transport_unavailable';
+      for (let round = 0; round <= backoff.length && !recorded && !final; round++) {
+        if (round > 0) {
+          process.stderr.write('Paperclip: GitHub push provenance report failed (' + status + '); retrying in ' +
+            Math.ceil(backoff[round - 1] / 1000) + 's.\n');
+          await new Promise(resolve => setTimeout(resolve, backoff[round - 1]));
+        }
+        for (let attempt = 0; attempt < bases.length && !recorded && !final; attempt++) {
+          const url = bases[attempt].replace(/\/+$/, '').replace(/\/api$/, '') + '/runtime-tools/github/push-attempts';
+          try {
+            const response = await fetch(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000), headers: brokerHeaders, body });
+            await response.arrayBuffer().catch(() => undefined);
+            if (response.ok) recorded = true;
+            else { status = 'rejected_' + response.status; final = response.status < 500 && response.status !== 429; }
+          } catch { status = 'transport_unavailable'; }
+        }
       }
       if (!recorded) {
         process.stderr.write('Paperclip: GitHub push provenance not recorded (' + status + '); approval attribution for this push will stay pending.\n');

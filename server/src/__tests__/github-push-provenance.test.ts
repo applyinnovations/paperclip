@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
@@ -16,7 +16,13 @@ import {
   PUSH_PROVENANCE_REF_UPDATE_TYPE,
   canonicalGitHubRepository,
   canonicalGitRef,
+  listBranchUpdates,
 } from "../services/github-push-provenance.js";
+import {
+  GITHUB_DELIVERY_RETENTION_MS,
+  createGitHubWebhookRedelivery,
+  setGitHubWebhookRecoveryScheduler,
+} from "../services/github-webhook-redelivery.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const SECRET = "push-webhook-secret";
@@ -80,15 +86,16 @@ const support = await getEmbeddedPostgresTestSupport();
   const push = (r: Parameters<typeof report>[0], ref: string, before: string, after: string, result = "ok", extra: Record<string, unknown> = {}) =>
     report(r, { repository: "Acme/Widgets", exitCode: result === "ok" ? 0 : 1, updates: [{ ref, before, after, result }], ...extra });
 
+  const appsFile = () => JSON.stringify({ apps: [companyA, companyB].map((companyId) => ({
+    companyId, appId: appIds[companyId], installationId: `${appIds[companyId]}9`,
+    privateKeyFile: `/keys/${companyId}.pem`, webhookSecretFile: `/secrets/${companyId}`,
+  })) });
   /** Host services as the GitHub plugin sees them, with real webhook signature verification. */
-  const services = () => buildHostServices(db, "plugin-record-id", "paperclip.github",
+  const services = (database: typeof db = db) => buildHostServices(database, "plugin-record-id", "paperclip.github",
     { forPlugin: () => ({ emit: vi.fn(), subscribe: vi.fn() }) } as never, undefined, {
       githubAppWebhooks: createGitHubAppWebhookVerifier({
         env: { PAPERCLIP_GITHUB_APPS_FILE: CONFIG_PATH },
-        readConfigFile: () => JSON.stringify({ apps: [companyA, companyB].map((companyId) => ({
-          companyId, appId: appIds[companyId], installationId: `${appIds[companyId]}9`,
-          privateKeyFile: `/keys/${companyId}.pem`, webhookSecretFile: `/secrets/${companyId}`,
-        })) }),
+        readConfigFile: appsFile,
         readSecret: async () => SECRET,
       }),
     });
@@ -377,6 +384,112 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(handlers()["githubApp.listBranchUpdates"]({ repository: "acme/widgets", ref, limit: 500 }, scope(companyA))).rejects.toThrow(/limit/);
     await expect(handlers()["githubApp.listBranchUpdates"]({ repository: "acme/widgets", ref, cursor: "forged" }, scope(companyA))).rejects.toThrow(/cursor/);
   }, 60_000);
+
+  it("confirms a push whose report and push delivery both failed while Paperclip was down, once it is healthy again (APP-3026)", async () => {
+    const pusher = await run(companyA, await agent(companyA, "Outage pusher"), await issue(companyA, "Outage"));
+    const ref = "refs/heads/outage";
+    const before = sha("d0"), after = sha("d1");
+    const requestSweep = vi.fn();
+    setGitHubWebhookRecoveryScheduler({ requestSweep } as never);
+    try {
+      // The database is down: every query fails, as `insert into "external_objects"` did on 3 Dec.
+      const down = new Proxy(db, {
+        get(target, key, receiver) {
+          if (["select", "insert", "update", "transaction", "execute"].includes(String(key))) {
+            return () => { throw new Error('Failed query: insert into "external_objects"'); };
+          }
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      const downApp = express();
+      downApp.use(express.json());
+      downApp.use(runtimeConnectionIntentRoutes(down));
+      downApp.use(errorHandler);
+      const body = { repository: "Acme/Widgets", exitCode: 0, updates: [{ ref, before, after, result: "ok" }] };
+      // The launcher's first report gets a 500, and so does GitHub's `push` delivery.
+      const failedReport = await request(downApp).post("/runtime-tools/github/push-attempts")
+        .set("Authorization", `Bearer ${tokenFor(pusher)}`).send(body);
+      expect(failedReport.status).toBe(500);
+      expect(requestSweep).toHaveBeenCalled();
+      const guid = randomUUID();
+      const signed = delivery(companyA, { ref, before, after, forced: false, repository: { full_name: "acme/widgets" },
+        sender: { login: "paperclip-agent[bot]", type: "Bot" } }, guid);
+      await expect(handlers(services(down))["githubApp.recordPushEvidence"](signed)).rejects.toThrow(/Failed query/);
+      const github = [{ id: 7001, guid, delivered_at: new Date().toISOString(), redelivery: false, status_code: 500,
+        event: "push", installation_id: Number(`${appIds[companyA]}9`) }];
+      expect((await readAll(companyA, ref)).updates).toEqual([]);
+
+      // Paperclip is healthy again. The launcher's backoff retry lands; GitHub's evidence is still missing.
+      expect((await request(app).post("/runtime-tools/github/push-attempts")
+        .set("Authorization", `Bearer ${tokenFor(pusher)}`).send(body)).status).toBe(200);
+      expect((await readAll(companyA, ref)).updates).toMatchObject([{ state: "attempted", githubEvidenceRecovery: "pending" }]);
+
+      // The recovery sweep asks GitHub to redeliver; GitHub sends the same signed delivery to the plugin again.
+      const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const calls: string[] = [];
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        const { pathname } = new URL(url);
+        // Each App authenticates as itself: an App JWT whose issuer is the App ID.
+        const jwt = String((init.headers as Record<string, string>).authorization).replace(/^Bearer /, "");
+        const issuer = String(JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iss);
+        calls.push(`${init.method} ${pathname}`);
+        if (init.method === "GET" && pathname === "/app/hook/deliveries") {
+          // Newest first, as GitHub lists them; only company A's App has deliveries.
+          return new Response(JSON.stringify(issuer === appIds[companyA] ? [...github].reverse() : []), { status: 200 });
+        }
+        const redeliver = /^\/app\/hook\/deliveries\/(\d+)\/attempts$/.exec(pathname);
+        if (init.method === "POST" && redeliver) {
+          const original = github.find((d) => d.id === Number(redeliver[1]))!;
+          await handlers()["githubApp.recordPushEvidence"](signed);
+          github.push({ ...original, id: original.id + 1, redelivery: true, status_code: 200, delivered_at: new Date().toISOString() });
+          return new Response(null, { status: 202 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+      let healthy = false;
+      const recovery = createGitHubWebhookRedelivery({
+        healthy: async () => healthy,
+        env: { PAPERCLIP_GITHUB_APPS_FILE: CONFIG_PATH },
+        readConfigFile: appsFile,
+        readPrivateKey: async () => privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+        fetchImpl,
+      });
+      // A sweep while the database is still down spends nothing.
+      await expect(recovery.sweep()).resolves.toEqual({ status: "unhealthy" });
+      expect(calls).toEqual([]);
+      healthy = true;
+      const swept = await recovery.sweep();
+      expect(swept).toMatchObject({ status: "swept", apps: [
+        { appId: appIds[companyA], redelivered: [guid], exhausted: [], error: null },
+        { appId: appIds[companyB], redelivered: [], error: null },
+      ] });
+      expect(calls).toContain("POST /app/hook/deliveries/7001/attempts");
+
+      const { updates } = await readAll(companyA, ref);
+      expect(updates).toHaveLength(1);
+      expect(updates[0]).toMatchObject({
+        state: "confirmed", afterSha: after, agentId: pusher.agentId, runId: pusher.runId, issueId: pusher.issueId,
+        pushers: [{ agentId: pusher.agentId, runId: pusher.runId }], githubEvidenceRecovery: null,
+      });
+
+      // Deduplicated by delivery GUID: a later sweep sees the successful redelivery and leaves it alone.
+      calls.length = 0;
+      await recovery.sweep();
+      expect(calls.filter((call) => call.startsWith("POST"))).toEqual([]);
+    } finally {
+      setGitHubWebhookRecoveryScheduler(null);
+    }
+  }, 60_000);
+
+  it("says when GitHub's evidence can no longer be recovered because the delivery has expired (APP-3026)", async () => {
+    const pusher = await run(companyA, await agent(companyA, "Expired pusher"), await issue(companyA, "Expired"));
+    const ref = "refs/heads/expired";
+    expect((await push(pusher, ref, sha("x0"), sha("x1"))).status).toBe(200);
+    const page = (now: Date) => listBranchUpdates(db, companyA, { repository: "acme/widgets", ref }, now);
+    expect((await page(new Date())).updates).toMatchObject([{ state: "attempted", githubEvidenceRecovery: "pending" }]);
+    const later = new Date(Date.now() + GITHUB_DELIVERY_RETENTION_MS + 60_000);
+    expect((await page(later)).updates).toMatchObject([{ state: "attempted", githubEvidenceRecovery: "expired" }]);
+  });
 });
 
 describe("push provenance names", () => {

@@ -787,6 +787,15 @@ export interface PluginBranchUpdate {
   githubSenderLogin: string | null;
   /** `sender.type` from the same verified delivery (for example `User`, `Bot`, `Organization`), or null. */
   githubSenderType: string | null;
+  /**
+   * Whether GitHub's evidence can still arrive for an update that has none, or null once it
+   * has. `pending`: GitHub still keeps the `push` delivery (three days), and the host asks
+   * GitHub to redeliver deliveries Paperclip failed while unhealthy, so the update may still
+   * become `confirmed` without anyone acting. `expired`: GitHub no longer keeps it, so it can
+   * never be confirmed; the work has to be pushed again from a Paperclip run.
+   * Optional so older hosts, which never set it, stay compatible.
+   */
+  githubEvidenceRecovery?: "pending" | "expired" | null;
 }
 
 /** A page of branch updates, oldest first. `complete` is true only when there is no further page. */

@@ -315,11 +315,47 @@ a gate may use a `User` sender to accept an `unattributed` human push, but a
 null or `Bot` sender, or a login of one of the company's own agents, gives no
 such assurance.
 
+An update that GitHub has not evidenced yet also carries
+`githubEvidenceRecovery`: `pending` while GitHub still keeps its `push`
+delivery (three days after the update was first seen), so the update may still
+become `confirmed` without anyone acting, and `expired` after that, when it never
+can. The update then has to be pushed again from a Paperclip run. The field is
+null once evidence has arrived. Older hosts omit it.
+
 Pages are oldest first. `complete` is true only when `nextCursor` is null, and
 there is no silent cap. A merge gate must treat anything short of a complete
 read in which every relevant update is `confirmed` as pending, and must treat
 every listed pusher as an implementer. Updates are never removed, so a later
 push or force-push cannot erase an earlier one.
+
+### Recovering lost deliveries
+
+GitHub does not retry a failed webhook delivery, and a lost push report or
+`push` delivery leaves an update `attempted` or `unattributed` for good. Both
+recover on their own once Paperclip is healthy again:
+
+- **The push report.** The launcher retries a report that got a server error,
+  `429` or no answer, with backoff (1, 2, 4, 8, 16 and 32 seconds), while the
+  run is still active. Any other rejection is final. It prints each retry and,
+  if every retry fails, says that attribution for the push will stay pending.
+- **GitHub's delivery.** For each App in the apps file that has a webhook
+  secret, the server lists the App's deliveries from the last three days
+  (`GET /app/hook/deliveries`). It asks GitHub to redeliver every delivery
+  whose attempts all failed with a server error, `429` or no answer
+  (`POST /app/hook/deliveries/{id}/attempts`). The redelivery comes back
+  through the plugin's webhook signed by GitHub and is verified like the
+  original, so only a GitHub-verified delivery ever confirms an update.
+  Deliveries are deduplicated by their GUID (`X-GitHub-Delivery`): a GUID with
+  a successful attempt is left alone, and a GUID that GitHub has already
+  redelivered three times is logged as exhausted rather than retried. A sweep
+  does nothing while the database does not answer. Sweeps run 30 seconds after
+  startup, about 30 seconds after a GitHub delivery or push report fails on the
+  server (backing off to every 15 minutes while the database is still down,
+  and checking back 2 minutes after each redelivery), and every hour. The App
+  JWT needs no extra permission.
+
+A delivery older than three days cannot be redelivered; `listBranchUpdates`
+reports such an update with `githubEvidenceRecovery: "expired"`.
 
 ## Identity resolution
 

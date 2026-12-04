@@ -502,7 +502,7 @@ describe("managed push provenance reports", () => {
     JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
   ].join("\n") + "\n";
 
-  async function fixture(options: { trace?: string; status?: number; brokerStatus?: number } = {}) {
+  async function fixture(options: { trace?: string; status?: number; brokerStatus?: number; brokerStatuses?: number[] } = {}) {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-push-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const bin = path.join(root, "managed"), real = path.join(root, "real"), seenEnv = path.join(root, "env.json");
@@ -523,7 +523,7 @@ process.exit(${options.status ?? 0});
       req.on("end", () => {
         if (req.url === "/runtime-tools/github/push-attempts") {
           reports.push({ headers: { capability: req.headers["x-paperclip-github-capability"] }, body: JSON.parse(body) });
-          res.writeHead(options.brokerStatus ?? 200, { "content-type": "application/json" });
+          res.writeHead(options.brokerStatuses?.[reports.length - 1] ?? options.brokerStatus ?? 200, { "content-type": "application/json" });
           res.end(JSON.stringify({ recorded: 1 }));
           return;
         }
@@ -534,7 +534,7 @@ process.exit(${options.status ?? 0});
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
     const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "run-capability" }),
-      GH_CONFIG_DIR: path.join(root, "config"), PATH: `${bin}${path.delimiter}${real}${path.delimiter}${process.env.PATH}` };
+      GH_CONFIG_DIR: path.join(root, "config"), PAPERCLIP_GITHUB_PUSH_REPORT_BACKOFF_MS: "1", PAPERCLIP_API_URL: "", PATH: `${bin}${path.delimiter}${real}${path.delimiter}${process.env.PATH}` };
     const run = (args: string[]) => exec(path.join(bin, "git"), args, { env, cwd: root });
     const tracedWith = async () => JSON.parse(await readFile(seenEnv, "utf8")) as { packet: string | null; trace2: string | null };
     return { run, reports, tracedWith, root };
@@ -770,5 +770,20 @@ process.exit(${options.status ?? 0});
     const result = await rejected.run(["push", "origin", "main"]);
     expect(result.stderr).toContain("push provenance not recorded (rejected_403)");
     expect(rejected.reports).toHaveLength(1);
+  });
+
+  it("retries the report with backoff while the control plane is unhealthy, so a short outage loses nothing (APP-3026)", async () => {
+    const recovering = await fixture({ brokerStatuses: [500, 503, 429] });
+    const result = await recovering.run(["push", "origin", "main"]);
+    expect(recovering.reports).toHaveLength(4);
+    expect(new Set(recovering.reports.map((report) => JSON.stringify(report.body))).size).toBe(1);
+    expect(result.stderr).toContain("GitHub push provenance report failed (rejected_500); retrying in");
+    expect(result.stderr).not.toContain("not recorded");
+
+    const down = await fixture({ brokerStatus: 500 });
+    const gaveUp = await down.run(["push", "origin", "main"]);
+    // One first try and six backoff rounds (about a minute at the default unit), then the push still succeeds.
+    expect(down.reports).toHaveLength(7);
+    expect(gaveUp.stderr).toContain("push provenance not recorded (rejected_500)");
   });
 });
