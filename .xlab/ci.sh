@@ -57,8 +57,9 @@ chmod 777 "$digest_dir"
 ci_current_step=""
 ci_failed_step=""
 ci_failed_code=0
-ci_failed_log=""
+ci_failed_logs=()
 ci_failed_shards=()
+ci_failed_repro_cmds=()
 shm_tmp=""
 parallel_static_pid=""
 
@@ -80,13 +81,24 @@ on_exit() {
     if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
       digest_args+=(--digest-dir "$digest_dir")
     fi
-    if [ -n "${ci_failed_log:-}" ] && [ -f "$ci_failed_log" ]; then
-      digest_args+=(--log-file "$ci_failed_log")
+    if [ ${#ci_failed_logs[@]} -gt 0 ]; then
+      local log_file
+      for log_file in "${ci_failed_logs[@]}"; do
+        if [ -f "$log_file" ]; then
+          digest_args+=(--log-file "$log_file")
+        fi
+      done
     fi
     if [ ${#ci_failed_shards[@]} -gt 0 ]; then
       local shard
       for shard in "${ci_failed_shards[@]}"; do
         digest_args+=(--failed-shard "$shard")
+      done
+    fi
+    if [ ${#ci_failed_repro_cmds[@]} -gt 0 ]; then
+      local repro_cmd
+      for repro_cmd in "${ci_failed_repro_cmds[@]}"; do
+        digest_args+=(--repro-cmd "$repro_cmd")
       done
     fi
     python3 -I .xlab/ci_failure_digest.py "${digest_args[@]}" || true
@@ -157,6 +169,26 @@ step() {
   ci_current_step=$name
   echo "::: ${name}"
   "$@" || status=$?
+  if [ "$status" = 0 ]; then
+    echo "::: ${name} done in $((SECONDS - start))s"
+    ci_current_step=""
+  else
+    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$name
+    ci_failed_code=$status
+  fi
+  return "$status"
+}
+
+# Like step(), but also tees stdout+stderr to a log file so the failure digest
+# can parse Vitest terminal output and crash excerpts even when no JSON report
+# was written (e.g., lane shards, full-suite runs, or early runner crashes).
+run_step_logged() {
+  local name=$1 log_file=$2; shift 2
+  local start=$SECONDS status=0
+  ci_current_step=$name
+  echo "::: ${name}"
+  "$@" 2>&1 | tee "$log_file" || status=$?
   if [ "$status" = 0 ]; then
     echo "::: ${name} done in $((SECONDS - start))s"
     ci_current_step=""
@@ -424,29 +456,50 @@ partition_changed_tests() {
 # Run changed vitest suites with JSON reporting for the CI failure digest.
 # Uses explicit `|| return $?` so it works safely under `|| test_status=$?`.
 run_changed_vitest_suites() {
+  local rc=0 log_file
   if [ ${#server_tests[@]} -gt 0 ]; then
-    step "test server" "${as_test_user[@]}" pnpm exec vitest run \
+    log_file="$digest_dir/changed-server.log"
+    if ! run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-server.json" \
-      "${server_tests[@]}" || return $?
+      "${server_tests[@]}"; then
+      rc=$?
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
   fi
   if [ ${#other_workspace_tests[@]} -gt 0 ]; then
     # Workspace projects outside server set no maxWorkers, so on a 32-core CI
     # node Vitest would otherwise spawn 31 forks inside a 2-CPU pod.
-    step "test workspaces" "${as_test_user[@]}" \
+    log_file="$digest_dir/changed-workspaces.log"
+    if ! run_step_logged "test workspaces" "$log_file" "${as_test_user[@]}" \
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-workspaces.json" \
-      "${other_workspace_tests[@]}" || return $?
+      "${other_workspace_tests[@]}"; then
+      rc=$?
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
   fi
   if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
-    step "test runner-e2e" "${as_test_user[@]}" \
+    log_file="$digest_dir/changed-runner-e2e.log"
+    if ! run_step_logged "test runner-e2e" "$log_file" "${as_test_user[@]}" \
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
       pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-runner-e2e.json" \
-      "${runner_e2e_tests[@]}" || return $?
+      "${runner_e2e_tests[@]}"; then
+      rc=$?
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
   fi
   if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
-    step "test runner-e2e node" "${as_test_user[@]}" \
-      node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}" || return $?
+    log_file="$digest_dir/changed-runner-e2e-node.log"
+    if ! run_step_logged "test runner-e2e node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}"; then
+      rc=$?
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
   fi
   if [ ${#standalone_tests[@]} -gt 0 ]; then
     local dir safe_dir
@@ -459,10 +512,15 @@ run_changed_vitest_suites() {
         "${as_test_user[@]}" node scripts/link-plugin-dev-sdk.mjs || return $?
       fi
       safe_dir=${dir//\//-}
-      step "test $dir" "${as_test_user[@]}" \
+      log_file="$digest_dir/changed-standalone-${safe_dir}.log"
+      if ! run_step_logged "test $dir" "$log_file" "${as_test_user[@]}" \
         env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run \
         --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-standalone-${safe_dir}.json" \
-        "${files[@]}" || return $?
+        "${files[@]}"; then
+        rc=$?
+        ci_failed_logs+=("$log_file")
+        return "$rc"
+      fi
     done
   fi
   return 0
@@ -664,11 +722,11 @@ if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
     if [ "$static_status" -ne 0 ] && [ "$test_status" -ne 0 ]; then
       static_step=$(cat "$parallel_static_step_file" 2>/dev/null || echo "typecheck/build")
       ci_failed_step="${static_step} + ${ci_failed_step:-test}"
-      ci_failed_log="$parallel_static_log"
+      ci_failed_logs+=("$parallel_static_log")
       exit "$test_status"
     elif [ "$static_status" -ne 0 ]; then
       ci_failed_step=$(cat "$parallel_static_step_file" 2>/dev/null || echo "typecheck/build")
-      ci_failed_log="$parallel_static_log"
+      ci_failed_logs+=("$parallel_static_log")
       exit "$static_status"
     elif [ "$test_status" -ne 0 ]; then
       exit "$test_status"
@@ -713,13 +771,24 @@ if [ "$scope" = changed ]; then
   run_changed_vitest_suites
 elif [ "$scope" = lane ]; then
   # Every shard runs even after one fails, so one failure cannot hide the
-  # rest (pnpm test:run stops at its first failed group).
+  # rest (pnpm test:run stops at its first failed group). Each shard's output
+  # is teed into $digest_dir so the EXIT trap failure digest always receives
+  # Vitest test failures, crash excerpts, and exact repro commands.
   failed=()
+  shard_idx=0
   for entry in "${lane_steps[@]}"; do
     [ "$entry" != static ] || continue
+    shard_idx=$((shard_idx + 1))
     label=${entry%%$'\t'*}
-    read -ra shard_command <<<"${entry#*$'\t'}"
-    step "test ${label}" "${as_test_user[@]}" "${shard_command[@]}" || failed+=("$label")
+    shard_cmd_str=${entry#*$'\t'}
+    read -ra shard_command <<<"$shard_cmd_str"
+    safe_label=$(printf '%s' "$label" | tr -cs 'A-Za-z0-9._-' '-')
+    shard_log="$digest_dir/shard-${shard_idx}-${safe_label}.log"
+    if ! run_step_logged "test ${label}" "$shard_log" "${as_test_user[@]}" "${shard_command[@]}"; then
+      failed+=("$label")
+      ci_failed_logs+=("$shard_log")
+      ci_failed_repro_cmds+=(".xlab/dev.sh run ${shard_cmd_str}")
+    fi
   done
   if [ ${#failed[@]} -gt 0 ]; then
     printf '::: failed shard: %s\n' "${failed[@]}"
@@ -728,5 +797,10 @@ elif [ "$scope" = lane ]; then
     exit 1
   fi
 else
-  step test "${as_test_user[@]}" pnpm test:run
+  full_log="$digest_dir/full-test.log"
+  if ! run_step_logged test "$full_log" "${as_test_user[@]}" pnpm test:run; then
+    ci_failed_logs+=("$full_log")
+    ci_failed_repro_cmds+=(".xlab/dev.sh run pnpm test:run")
+    exit "${ci_failed_code:-1}"
+  fi
 fi
