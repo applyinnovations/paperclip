@@ -198,6 +198,35 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "needs_user_action" });
     });
 
+    // A run identity context routes every token profile through the run's
+    // credential export policy, which can refuse a token the App could mint.
+    for (const profile of ["review", "read-only"] as const) {
+      it(`keeps a ${profile}-profile card when the asking run has an identity context, even with the App available`, async () => {
+        githubApp = "available";
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, agentId));
+        await db.update(heartbeatRuns).set({ activeIdentityContextId: randomUUID() }).where(eq(heartbeatRuns.id, claims.run_id!));
+        const result = await connectionIntentService(db).request(claims, "github");
+        expect(result).toMatchObject({ state: "needs_user_action", service: "github" });
+        expect(await suppressed()).toHaveLength(0);
+
+        await satisfiedConnectionIntentService(db).sweepPending();
+        await satisfiedConnectionIntentService(db).sweepPending();
+        expect(await cards()).toEqual([expect.objectContaining({ id: result.interactionId, status: "pending" })]);
+        expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.companyId, companyId))).toHaveLength(0);
+        const wakeup = vi.fn();
+        await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+        expect(wakeup).not.toHaveBeenCalled();
+        expect((await cards())[0]!.status).toBe("pending");
+      });
+
+      it(`treats GitHub as connected for a ${profile}-profile run without an identity context`, async () => {
+        githubApp = "available";
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, agentId));
+        expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "ready", interactionId: null });
+        expect(await cards()).toHaveLength(0);
+      });
+    }
+
     it("expires the card when its issue closes", async () => {
       await connectionIntentService(db).request(claims, "github");
       await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });

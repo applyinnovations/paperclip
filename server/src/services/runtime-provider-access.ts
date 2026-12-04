@@ -73,6 +73,9 @@ export async function findRuntimeProviderAccess(
     }
   }
   if (serviceSlug === "github") {
+    // Every profile: a run identity context replaces runtime selection, and its
+    // export policy can deny credentials the App could still mint.
+    if (await runHasIdentityContext(db, input)) return null;
     const profile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
     // Down-scoped profiles only ever use the App.
     if (profile === "write" && !await githubAppIsSelectedForWrite(db, input, deps)) return null;
@@ -83,21 +86,28 @@ export async function findRuntimeProviderAccess(
 }
 
 /**
- * Mirror `createGitRemoteAuthProvider`'s source order without resolving any
- * credential: the App is only "the" GitHub access when runtime would pick it.
- * A run identity context, a configured managed identity (which fails closed
- * when it needs reconnecting) or a company token secret all come first.
+ * `createGitRemoteAuthProvider` routes a run with an identity context through
+ * `resolveGitHubOperationCredentials` for every token profile, and its export
+ * policy can refuse the run. Conservatively, such a run never counts the App.
+ */
+async function runHasIdentityContext(db: Db, input: { companyId: string; runId?: string | null }) {
+  if (!input.runId) return false;
+  const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  return Boolean(run?.contextId);
+}
+
+/**
+ * Mirror `createGitRemoteAuthProvider`'s write-profile source order without
+ * resolving any credential: the App is only "the" GitHub access when runtime
+ * would pick it. A configured managed identity (which fails closed when it
+ * needs reconnecting) or a company token secret both come first.
  */
 async function githubAppIsSelectedForWrite(
   db: Db,
-  input: { companyId: string; agentId: string; responsibleUserId?: string | null; runId?: string | null },
+  input: { companyId: string; agentId: string; responsibleUserId?: string | null },
   deps: RuntimeProviderAccessDeps,
 ) {
-  if (input.runId) {
-    const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-    if (run?.contextId) return false;
-  }
   const managed = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
     responsibleUserId: input.responsibleUserId ?? null, agentId: input.agentId,
   });
