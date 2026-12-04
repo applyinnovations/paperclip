@@ -1,4 +1,4 @@
-// xlab APP-2968: task search runs with PostgreSQL JIT off (services/task-search-jit.ts).
+// APP-2968: task search runs with PostgreSQL JIT off (services/task-search-jit.ts).
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { sql } from "drizzle-orm";

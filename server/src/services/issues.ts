@@ -8523,7 +8523,7 @@ export function issueService(db: Db) {
         description: sql<string | null>`NULL`,
         descriptionTruncated: sql<boolean>`false`,
       } : issueListSelect;
-      // xlab APP-2968: built per executor so a search runs with JIT off (task-search-jit.ts); body left at upstream indentation.
+      // APP-2968: built per executor so a search runs with JIT off (task-search-jit.ts); body left at upstream indentation.
       const buildPageQuery = (pageDb: TaskSearchExecutor) => {
       const issueSource = (filters?.oneChildPerParent
         ? pageDb.selectDistinctOn([issues.parentId], selectedFields)
