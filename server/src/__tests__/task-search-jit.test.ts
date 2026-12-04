@@ -20,6 +20,8 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
   let tempDb: { connectionString: string; cleanup: () => Promise<void> };
   let db: ReturnType<typeof createDb>;
   const companyId = randomUUID();
+  // Unique per run, so the opt-in tests can rerun against a persistent SEARCH_EVAL_DATABASE_URL.
+  const prefix = `J${companyId.slice(0, 6).toUpperCase()}`;
   let readCondition: Awaited<ReturnType<typeof issueReadSqlCondition>>;
 
   const agentReadCondition = () => issueReadSqlCondition(db, {
@@ -51,10 +53,10 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
       ? { connectionString: externalUrl, cleanup: async () => {} }
       : await startEmbeddedPostgresTestDatabase("paperclip-search-jit-");
     db = createDb(tempDb.connectionString);
-    await db.insert(companies).values({ id: companyId, name: "Search JIT", issuePrefix: `J${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(companies).values({ id: companyId, name: "Search JIT", issuePrefix: prefix });
     await db.insert(issues).values([
-      { companyId, title: "Sandbox callback bridge times out", identifier: "JIT-1" },
-      { companyId, title: "Bridge retries after a 409", identifier: "JIT-2" },
+      { companyId, title: "Sandbox callback bridge times out", identifier: `${prefix}-1` },
+      { companyId, title: "Bridge retries after a 409", identifier: `${prefix}-2` },
     ]);
     readCondition = await agentReadCondition();
   });
@@ -74,8 +76,8 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
   });
 
   it("still finds matches, and leaves a list without q outside a transaction", async () => {
-    const found = await issueService(db).list(companyId, { q: "callback bridge", limit: 20, readCondition });
-    expect(found.map((row) => row.identifier)).toContain("JIT-1");
+    const found = await issueService(db).list(companyId, { q: "callback bridge", limit: 20 });
+    expect(found.map((row) => row.identifier)).toContain(`${prefix}-1`);
     expect(await transactionJitSettings(() => issueService(db).list(companyId, { limit: 20 }))).toEqual([]);
   });
 
@@ -89,14 +91,14 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
     await db.execute(sql`
       INSERT INTO issues (company_id, title, description, identifier)
       SELECT ${companyId}, 'Routine deployment checkpoint ' || n,
-        repeat('Review the build output and update the deployment checklist. ', 5), 'SCALEJIT-' || n
+        repeat('Review the build output and update the deployment checklist. ', 5), ${prefix} || '-S' || n
       FROM generate_series(1, 10000) n
     `);
     await db.execute(sql`
       INSERT INTO issue_comments (company_id, issue_id, body)
       SELECT ${companyId}, id, repeat('Routine progress report: verified the output and recorded the findings. ', 5)
       FROM issues CROSS JOIN generate_series(1, 3) n
-      WHERE company_id = ${companyId} AND identifier LIKE 'SCALEJIT-%'
+      WHERE company_id = ${companyId} AND identifier LIKE ${`${prefix}-S%`}
     `);
     await db.execute(sql`ANALYZE issues`);
     await db.execute(sql`ANALYZE issue_comments`);
