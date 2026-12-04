@@ -61,7 +61,7 @@ import { assertLegacyRunTaskOwnership } from "../legacy-run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
-import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { parseTaskSearch, taskSearchCtes, taskSearchScore, withTaskSearchJitDisabled } from "./task-search.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -8522,36 +8522,37 @@ export function issueService(db: Db) {
         description: sql<string | null>`NULL`,
         descriptionTruncated: sql<boolean>`false`,
       } : issueListSelect;
-      const issueSource = (filters?.oneChildPerParent
-        ? db.selectDistinctOn([issues.parentId], selectedFields)
-        : db.select(selectedFields)).from(issues);
-      const searchedSource = hasSearch
-        ? issueSource.innerJoin(sql`(
-            ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
-            SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
-          ) task_search`, sql`task_search.id = ${issues.id}`)
-        : issueSource;
-      const baseQuery = searchedSource
-        .where(and(...conditions))
-        .orderBy(
-          ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),
-          ...issueListOrderBy(companyId, {
-            hasSearch,
-            priorityOrder,
-            searchOrder,
-            sortField: filters?.sortField,
-            sortDir: filters?.sortDir,
-          }),
-        );
-      const pageQuery =
-        offset > 0
-          ? limit === undefined
-            ? baseQuery.offset(offset)
-            : baseQuery.limit(limit).offset(offset)
-          : limit === undefined
-            ? baseQuery
-            : baseQuery.limit(limit);
-      const rows = (await pageQuery).map((row) => ({
+      // Search runs in its own transaction with JIT off (see withTaskSearchJitDisabled),
+      // so the query is built on whichever executor runs it.
+      const buildPageQuery = (executor: Pick<Db, "select" | "selectDistinctOn">) => {
+        const issueSource = (filters?.oneChildPerParent
+          ? executor.selectDistinctOn([issues.parentId], selectedFields)
+          : executor.select(selectedFields)).from(issues);
+        const searchedSource = hasSearch
+          ? issueSource.innerJoin(sql`(
+              ${taskSearchCtes(companyId, taskSearch, true, and(...conditions), filters?.readCondition)}
+              SELECT m.id, ${taskSearchScore(taskSearch)} AS score FROM matched m
+            ) task_search`, sql`task_search.id = ${issues.id}`)
+          : issueSource;
+        const baseQuery = searchedSource
+          .where(and(...conditions))
+          .orderBy(
+            ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),
+            ...issueListOrderBy(companyId, {
+              hasSearch,
+              priorityOrder,
+              searchOrder,
+              sortField: filters?.sortField,
+              sortDir: filters?.sortDir,
+            }),
+          );
+        if (offset > 0) return limit === undefined ? baseQuery.offset(offset) : baseQuery.limit(limit).offset(offset);
+        return limit === undefined ? baseQuery : baseQuery.limit(limit);
+      };
+      const pageRows = hasSearch
+        ? await withTaskSearchJitDisabled(db, async (tx) => buildPageQuery(tx))
+        : await buildPageQuery(db);
+      const rows = pageRows.map((row) => ({
         ...row,
         description: decodeDatabaseTextPreview(
           row.description,
