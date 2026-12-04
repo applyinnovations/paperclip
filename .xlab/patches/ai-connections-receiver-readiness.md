@@ -1,6 +1,6 @@
 # Wait for the credential receiver child to be ready before the lock-wait deadline
 
-- Branch: `APP-2841-flaky-ci-test-app-253-again-ai-connections-receiver-process-dies-still-races-a-25-s-deadline-against-tsx-child-`
+- Branch: `APP-2841-flaky-ci-test-app-253-again-ai-connections-receiver-process-dies-still-races-a-25-s-deadline-against-tsx-child-` ([#278](https://github.com/applyinnovations/paperclip/pull/278))
 - Upstream status: Not yet offered
 
 `server/src/__tests__/ai-connections.test.ts` › "requires sign-in after the
