@@ -397,17 +397,20 @@ Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh r
    - selects the exact affected test files via `git diff`,
      `.xlab/ci_test_map.py`, working-tree `*.test.*` files, and
      `.xlab/ci_scope.py plan`;
-   - fast-skips install/typecheck/vitest when `mode=skip` (docs or fork-meta
-     only);
+   - fast-skips install/typecheck/build/vitest when `mode=skip` (docs or
+     fork-meta only);
    - runs scoped low-memory typecheck on `typecheck_packages` and affected
      standalone packages;
+   - runs scoped/full emit-only builds (`PAPERCLIP_TSC_EMIT_ONLY=1`, using
+     `ci_scope.py server-fast-build-cmd` when `paperclip-runner` Rust is
+     unchanged) and standalone package builds matching `.xlab/ci.sh`;
    - runs the exact affected test files split into `server/*`, workspace,
      `tests/runner-e2e/*`, and standalone buckets, writing merged Vitest JSON
      to `.xlab/.cache/last-vitest.json` and deduped repo-relative failed test
      paths to `.xlab/.cache/failed-tests.txt`;
-   - on 0 failures with a clean working tree, clears
-     `.xlab/.cache/failed-tests.txt` and stamps `HEAD` + UTC timestamp into
-     `.xlab/.cache/pr-check.passed`.
+   - invalidates `.xlab/.cache/pr-check.passed` on any failure, and on 0
+     failures with a clean working tree clears `.xlab/.cache/failed-tests.txt`
+     and stamps `HEAD` + UTC timestamp into `.xlab/.cache/pr-check.passed`.
 3. **Fix only what failed**: if `pr-check` fails, edit and run
    `.xlab/dev.sh retry-failed [-- <vitest args>]`. It re-runs only the files
    in `.xlab/.cache/failed-tests.txt`, prunes files that now pass, and exits

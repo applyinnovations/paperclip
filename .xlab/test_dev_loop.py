@@ -16,6 +16,7 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEV_SH = HERE / "dev.sh"
+DEV_LOOP_PY = HERE / "dev_loop.py"
 PRE_PUSH_HOOK = HERE / "pre-push-hook.sh"
 CI_SCOPE = HERE / "ci_scope.py"
 CI_TEST_MAP = HERE / "ci_test_map.py"
@@ -56,10 +57,10 @@ def _create_sandbox_repo(root):
     # Copy the real .xlab scripts into the temp repo.
     xlab = root / ".xlab"
     xlab.mkdir(parents=True, exist_ok=True)
-    for src in (DEV_SH, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
+    for src in (DEV_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
         dst = xlab / src.name
         shutil.copy2(src, dst)
-        if src in (DEV_SH, PRE_PUSH_HOOK, FORK_GUARD):
+        if src in (DEV_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, FORK_GUARD):
             dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
 
     _write(xlab / ".gitignore", ".cache/\n__pycache__/\n")
@@ -106,7 +107,7 @@ def _create_sandbox_repo(root):
         root / "packages/plugins/sandbox-providers/custom/package.json",
         json.dumps({
             "name": "@paperclipai/sandbox-custom",
-            "scripts": {"typecheck": "echo ok"},
+            "scripts": {"typecheck": "echo ok", "build": "echo ok"},
         }) + "\n",
     )
     _write(root / "tests/runner-e2e/vitest.config.ts", "export default {};\n")
@@ -146,7 +147,12 @@ def _install_mock_toolchain(bin_dir, log_file, state_file):
             cwd = pathlib.Path.cwd()
 
             with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({{"tool": "pnpm", "cwd": str(cwd), "args": args}}) + "\\n")
+                fh.write(json.dumps({{
+                    "tool": "pnpm",
+                    "cwd": str(cwd),
+                    "args": args,
+                    "emit_only": os.environ.get("PAPERCLIP_TSC_EMIT_ONLY", ""),
+                }}) + "\\n")
 
             state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {{}}
 
@@ -162,6 +168,18 @@ def _install_mock_toolchain(bin_dir, log_file, state_file):
                 if state.get("fail_typecheck"):
                     print("mock typecheck error", file=sys.stderr)
                     sys.exit(1)
+                sys.exit(0)
+
+            if "build" in args and "vitest" not in args:
+                fail_builds = state.get("fail_builds")
+                if fail_builds is True:
+                    print("mock build error", file=sys.stderr)
+                    sys.exit(1)
+                if isinstance(fail_builds, list):
+                    for needle in fail_builds:
+                        if needle in args:
+                            print(f"mock build error for {{needle}}", file=sys.stderr)
+                            sys.exit(1)
                 sys.exit(0)
 
             if "vitest" in args and "run" in args:
@@ -691,6 +709,190 @@ class PrePushHookAndInstallTest(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         backups = list(hook_path.parent.glob("pre-push.pre-xlab*.bak"))
         self.assertEqual(len(backups), 1)
+
+
+class PlannedBuildGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        self.bin_dir = pathlib.Path(self.tmp.name) / "bin"
+        self.log_file = pathlib.Path(self.tmp.name) / "calls.jsonl"
+        self.state_file = pathlib.Path(self.tmp.name) / "state.json"
+        _install_mock_toolchain(self.bin_dir, self.log_file, self.state_file)
+        self.env = _base_env(self.bin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _set_state(self, data):
+        self.state_file.write_text(json.dumps(data), encoding="utf-8")
+
+    def _read_calls(self):
+        if not self.log_file.exists():
+            return []
+        return [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _seed_stale_stamp(self):
+        stamp = self.repo / ".xlab/.cache/pr-check.passed"
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        stamp.write_text(f"{head} 2026-12-05T00:00:00Z\n", encoding="utf-8")
+        return stamp
+
+    def test_build_failure_with_tests_selected_fails_and_clears_stamp(self):
+        _write(self.repo / "packages/shared/src/lib.ts", "export const x = 1;\n")
+        _write(self.repo / "packages/shared/src/lib.test.ts", "export {};\n")
+        _write(
+            self.repo / ".xlab/patches/shared-change.md",
+            "# Shared change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: shared change with test")
+        stamp = self._seed_stale_stamp()
+
+        self._set_state({"fail_builds": ["@paperclipai/shared"]})
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pr-check FAILED during planned build", res.stderr)
+        self.assertFalse(stamp.exists(), "stale stamp must be removed when build fails")
+
+        calls = self._read_calls()
+        build_calls = [c for c in calls if c["tool"] == "pnpm" and "build" in c["args"]]
+        self.assertTrue(build_calls, "planned build must run")
+        self.assertTrue(any(c["emit_only"] == "1" for c in build_calls))
+        vitest_calls = [c for c in calls if c["tool"] == "pnpm" and "vitest" in c["args"]]
+        self.assertEqual(vitest_calls, [], "vitest must not run after build failure")
+
+    def test_build_failure_with_no_tests_selected_fails_and_clears_stamp(self):
+        _write(self.repo / "packages/shared/src/only-src.ts", "export const y = 2;\n")
+        _write(
+            self.repo / ".xlab/patches/src-only.md",
+            "# Src-only change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: shared src without tests")
+        stamp = self._seed_stale_stamp()
+
+        self._set_state({"fail_builds": ["@paperclipai/shared"]})
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("pr-check FAILED during planned build", res.stderr)
+        self.assertFalse(stamp.exists(), "must not leave passing stamp when build fails with 0 tests")
+
+        # When build succeeds, pr-check with 0 tests stamps HEAD.
+        self._set_state({})
+        ok = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertTrue(stamp.exists())
+
+    def test_server_fast_build_cmd_used_when_runner_rust_unchanged(self):
+        # Configure server/package.json with the upstream prepare:runner-vendor prefix.
+        _write(
+            self.repo / "server/package.json",
+            json.dumps({
+                "name": "@paperclipai/server",
+                "dependencies": {"@paperclipai/shared": "workspace:*"},
+                "scripts": {
+                    "typecheck": "echo ok",
+                    "build": "pnpm run prepare:runner-vendor && test \"$PAPERCLIP_TSC_EMIT_ONLY\" = 1 && test ! -f .fail-server-build",
+                },
+            }) + "\n",
+        )
+        _write(self.repo / "server/src/index.ts", "export const ok = true;\n")
+        _write(
+            self.repo / ".xlab/patches/server-fast.md",
+            "# Server fast build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: server change")
+
+        # Fail the server fast build command via sentinel file.
+        sentinel = self.repo / "server/.fail-server-build"
+        sentinel.write_text("fail\n", encoding="utf-8")
+        res_fail = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("build @paperclipai/server (runner rust unchanged)", res_fail.stderr)
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+        # Remove sentinel: fast build passes cleanly without running prepare:runner-vendor.
+        sentinel.unlink()
+        res_ok = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertTrue((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+    def test_standalone_and_full_mode_builds_gate_stamp(self):
+        # 1. Standalone package build failure blocks stamp.
+        _write(self.repo / "packages/plugins/sandbox-providers/custom/src/index.ts", "export const a = 1;\n")
+        _write(
+            self.repo / ".xlab/patches/standalone-build.md",
+            "# Standalone build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: standalone change")
+
+        self._set_state({"fail_builds": ["packages/plugins/sandbox-providers/custom"]})
+        res_sa = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res_sa.returncode, 0)
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+
+        # 2. Full-mode (root package.json changed) runs `pnpm -r ... build` with PAPERCLIP_TSC_EMIT_ONLY=1.
+        _write(
+            self.repo / "package.json",
+            json.dumps({"name": "paperclip-test", "private": True, "version": "0.0.1"}) + "\n",
+        )
+        _git(self.repo, "add", "package.json")
+        _git(self.repo, "commit", "-m", "chore: bump root manifest")
+        self.log_file.unlink(missing_ok=True)
+        self._set_state({"fail_builds": ["-r"]})
+        res_full = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+        self.assertNotEqual(res_full.returncode, 0)
+        self.assertFalse((self.repo / ".xlab/.cache/pr-check.passed").exists())
+        calls = self._read_calls()
+        full_builds = [c for c in calls if c["tool"] == "pnpm" and "-r" in c["args"] and "build" in c["args"]]
+        self.assertTrue(full_builds, "full mode must run pnpm -r build")
+        self.assertTrue(all(c["emit_only"] == "1" for c in full_builds))
 
 
 class TmpdirPreservationTest(unittest.TestCase):
