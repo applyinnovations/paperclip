@@ -3,6 +3,7 @@ import { closeProcessRunAdmission } from "./services/heartbeat/run-admission.js"
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
+import { waitForStartupDependency } from "./startup-dependency-wait.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
@@ -561,7 +562,13 @@ async function startServerWithDatabaseTeardown(
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
-    migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
+    // A database that is restarting refuses connections for a while; wait
+    // for it instead of exiting. The migration check opens the first connection.
+    // The wait shares one startup deadline with the OIDC discovery wait, and
+    // reserves the postgres.js default connect timeout (30 s) per attempt.
+    migrationSummary = await waitForStartupDependency("database", () => ensureMigrations(migrationUrl, "PostgreSQL"), {
+      attemptTimeoutMs: 30_000,
+    });
 
     db = createDb(startupConfig.databaseUrl);
     pluginMigrationDb = startupConfig.databaseMigrationUrl ? createDb(startupConfig.databaseMigrationUrl) : db;
