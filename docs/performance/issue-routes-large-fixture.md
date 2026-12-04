@@ -113,6 +113,12 @@ An earlier run on the same day, on a busier sandbox, measured the default page
 at 0.35–1.27 s (embedded) and 0.41–0.82 s (LLVM, `jit=off`). Its shared buffers
 were the same within 0.2%, so the difference was host load, not the plan.
 
+A later embedded run (08:26 UTC, `ISSUE_ROUTE_COST_SAMPLES=5`, load average
+38–40 on 4 CPUs) passed 7/7: default page 375–516 ms (agent, sql 230 ms) and
+591–956 ms (board, sql 343 ms); `q=` 632–763 ms (sql 585–768 ms); detail
+82–265 ms (sql 4–8 ms). Even at ten times the CPU count in load, the default
+page's SQL stayed under half of its 750 ms budget.
+
 ### Default page with `jit=off`: where the time goes
 
 One statement, the page query itself, takes 100–150 ms of the 141–203 ms of SQL.
