@@ -224,7 +224,11 @@ of a listed company whose agent URL key is listed gets an MCP server at
 `/api/run-mcp/<name>`, authenticated with the run's own agent JWT (Claude and
 Codex local adapters). Each request rechecks that the run is active and the
 agent allowed, then goes to the upstream `url` with an access token the
-server obtains with OAuth client credentials and refreshes before expiry.
+server obtains with OAuth client credentials. The token is renewed at half its
+lifetime (on a timer once first used) and served until shortly before expiry,
+so a token endpoint outage shorter than half a lifetime does not reach runs; a
+failed renewal logs `run MCP upstream token refresh failed` and retries every
+10 seconds.
 Agents never see the client secret or the upstream token, and access ends
 with the run. Native Paperclip Runner sessions (`paperclip_runner`) do not
 receive these servers.

@@ -129,21 +129,100 @@ describe("upstream token", () => {
     expect(result).toEqual({ reason });
   });
 
-  it("is cached, refreshed before expiry, requested once at a time, and dropped when rejected", async () => {
+  function manualTimers() {
+    const queue: Array<{ fn: () => void; at: number; cleared: boolean }> = [];
+    return {
+      setTimer: (fn: () => void, ms: number) => {
+        const timer = { fn, at: ms, cleared: false };
+        queue.push(timer);
+        return { clear: () => { timer.cleared = true; } };
+      },
+      /** Delays of the timers still armed. */
+      armed: () => queue.filter((t) => !t.cleared).map((t) => t.at),
+      /** Fire every armed timer once. */
+      fire: () => { for (const t of queue.splice(0)) if (!t.cleared) t.fn(); },
+    };
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("is cached, renewed at half-life in the background, requested once at a time, and dropped when rejected", async () => {
     let now = 0;
     let n = 0;
     const fetch = vi.fn(async () => tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 }));
-    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now });
+    const timers = manualTimers();
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, setTimer: timers.setTimer });
     const [server] = servers();
     const both = await Promise.all([cache.get(server), cache.get(server)]);
     expect(both.map((r) => "token" in r && r.token)).toEqual(["up-1", "up-1"]);
-    now = 839_000; // 900 s lifetime, refreshed 60 s early
+    expect(timers.armed()).toEqual([450_000]);
+    now = 449_000;
     expect(await cache.get(server)).toMatchObject({ token: "up-1" });
-    now = 841_000;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    now = 451_000; // past half-life: this request keeps up-1, renewal runs behind it
+    expect(await cache.get(server)).toMatchObject({ token: "up-1" });
+    await settle();
     expect(await cache.get(server)).toMatchObject({ token: "up-2" });
     cache.invalidate(server, "up-2");
     expect(await cache.get(server)).toMatchObject({ token: "up-3" });
     expect(fetch).toHaveBeenCalledTimes(3);
+    cache.stop();
+  });
+
+  it("rides through an identity provider restart: serves the cached token while renewal fails, then renews", async () => {
+    let now = 0;
+    let keycloakUp = true;
+    let n = 0;
+    const fetch = vi.fn(async () => (keycloakUp
+      ? tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 })
+      : new Response("", { status: 503 })));
+    const failures: Array<[string, boolean]> = [];
+    const timers = manualTimers();
+    const cache = createRunMcpTokenCache({
+      fetch, readSecretFile, now: () => now, setTimer: timers.setTimer,
+      onRefreshFailed: (_server, reason, serving) => failures.push([reason, serving]),
+    });
+    const [server] = servers();
+    expect(await cache.get(server)).toMatchObject({ token: "up-1" });
+
+    // No traffic for 7.5 min: the timer renews on its own.
+    now = 450_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // Keycloak goes down just before the next renewal (as on 2026-12-04, ~62 s of 503s).
+    keycloakUp = false;
+    now = 900_000;
+    timers.fire();
+    await settle();
+    expect(failures).toEqual([["token_endpoint_status_503", true]]);
+    expect(timers.armed()).toEqual([10_000]);
+    // A run starting mid-outage still gets the token issued at 450 s (valid until 1290 s).
+    for (now = 905_000; now <= 1_200_000; now += 60_000) {
+      expect(await cache.get(server)).toMatchObject({ token: "up-2" });
+    }
+    await settle();
+
+    keycloakUp = true;
+    timers.fire();
+    await settle();
+    expect(await cache.get(server)).toMatchObject({ token: "up-3" });
+    expect(timers.armed()).toEqual([450_000]);
+    cache.stop();
+  });
+
+  it("reports the reason when no valid token is cached and the endpoint is down", async () => {
+    const fetch = vi.fn(async () => new Response("", { status: 503 }));
+    const failures: Array<[string, boolean]> = [];
+    const timers = manualTimers();
+    const cache = createRunMcpTokenCache({
+      fetch, readSecretFile, setTimer: timers.setTimer,
+      onRefreshFailed: (_server, reason, serving) => failures.push([reason, serving]),
+    });
+    expect(await cache.get(servers()[0])).toEqual({ reason: "token_endpoint_status_503" });
+    expect(failures).toEqual([["token_endpoint_status_503", false]]);
+    expect(timers.armed()).toEqual([10_000]);
+    cache.stop();
   });
 });
 
