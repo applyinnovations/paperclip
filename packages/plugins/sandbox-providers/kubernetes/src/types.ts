@@ -126,4 +126,10 @@ export interface KubernetesLeaseMetadata {
    * sync may be used when the worker advertises the verbs.
    */
   nativeFileSyncUnsupported?: boolean;
+  /**
+   * The `spec.shutdownTime` the Sandbox was created with (sandbox-cr backend).
+   * Only used to name the cause when the Sandbox is already gone; the live
+   * Sandbox's own value wins whenever it can be read.
+   */
+  shutdownTime?: string;
 }

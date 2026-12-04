@@ -25,7 +25,9 @@ export {
 export {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
+  closeTestDatabase,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  TEST_DATABASE_CLIENT_END_TIMEOUT_SECONDS,
   type EmbeddedPostgresTestDatabase,
   type EmbeddedPostgresTestSupport,
 } from "./test-embedded-postgres.js";
