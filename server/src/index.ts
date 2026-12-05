@@ -108,7 +108,7 @@ import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import type { Request as ExpressRequest, RequestHandler } from "express";
 import { warnIfUnsupportedNodeVersion } from "@paperclipai/shared/node-version";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql as drizzleSql } from "drizzle-orm";
 import {
   createDb,
   ensurePostgresDatabase,
@@ -203,6 +203,11 @@ import { buildRuntimeApiCandidateUrls, choosePrimaryRuntimeApiUrl, resolveLocalR
 import { isLoopbackHost, rewriteLoopbackUrlPort } from "./url-utils.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
 import { checkGitHubApprovalsAppAtStartup, checkGitHubAppsConfigAtStartup } from "./services/github-app-config.js";
+import {
+  createGitHubWebhookRecoveryScheduler,
+  createGitHubWebhookRedelivery,
+  setGitHubWebhookRecoveryScheduler,
+} from "./services/github-webhook-redelivery.js";
 import { checkRunMcpServersConfigAtStartup } from "./services/run-mcp-servers.js";
 import { createStorageServiceFromConfig } from "./storage/index.js";
 import { printStartupBanner } from "./startup-banner.js";
@@ -1199,6 +1204,18 @@ async function startServerWithDatabaseTeardown(
   const controllerInstanceLeaseWork = controllerInstanceLeaseEnabled()
     ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
+
+  // GitHub never retries a failed webhook delivery. Ask it to redeliver the ones this
+  // server failed while it was unhealthy (startup, after a failure, and hourly).
+  const githubWebhookRecovery = createGitHubWebhookRecoveryScheduler({
+    sweep: createGitHubWebhookRedelivery({
+      healthy: async () => { await (db as any).execute(drizzleSql`select 1`); return true; },
+    }).sweep,
+    logger,
+  });
+  setGitHubWebhookRecoveryScheduler(githubWebhookRecovery);
+  githubWebhookRecovery.start();
+  server.on("close", () => { githubWebhookRecovery.stop(); setGitHubWebhookRecoveryScheduler(null); });
 
   // These jobs need not delay readiness, but their writes must finish before
   // an idle report can authorize sleep. Count the whole detached promise.
