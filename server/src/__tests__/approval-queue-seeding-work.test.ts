@@ -311,13 +311,18 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await service.next()).toBeNull();
   });
 
+  // Page boundaries are covered with a small page: at the production size of 100,
+  // these sweeps roll back about a thousand per-row transactions, which a loaded
+  // CI shard cannot finish inside the test budget.
+  const PAGE = 4;
+
   it("resets consecutive failure backoff after a successful batch with remaining debt", async () => {
     const target = await issue(); await product(target.id);
-    const rows = await db.insert(approvals).values(Array.from({ length: 101 }, () => ({
+    const rows = await db.insert(approvals).values(Array.from({ length: PAGE + 1 }, () => ({
       companyId, type: "request_board_approval", payload: {},
     }))).returning();
     await db.insert(issueApprovals).values(rows.map(row => ({ companyId, issueId: target.id, approvalId: row.id })));
-    const service = approvalQueueSeedingService(db);
+    const service = approvalQueueSeedingService(db, { pageSize: PAGE });
     await db.execute(sql`create function approval_queue_fail() returns trigger language plpgsql as $$ begin raise exception 'projection unavailable'; end $$`);
     const fail = () => db.execute(sql`create trigger approval_queue_fail before insert on decision_queue_items for each row execute function approval_queue_fail()`);
     await fail();
@@ -337,16 +342,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.execute(sql`drop trigger approval_queue_fail on decision_queue_items`);
     await vi.advanceTimersByTimeAsync(60_000); await service.sweep();
     expect(service.next()).not.toBeNull(); await service.sweep();
-    expect(await memberships()).toHaveLength(101); expect(service.next()).toBeNull();
+    expect(await memberships()).toHaveLength(PAGE + 1); expect(service.next()).toBeNull();
   });
 
   it("preserves outage backoff across an empty cursor rollover", async () => {
     const target = await issue(); await product(target.id);
-    const rows = await db.insert(approvals).values(Array.from({ length: 100 }, () => ({
+    const rows = await db.insert(approvals).values(Array.from({ length: PAGE }, () => ({
       companyId, type: "request_board_approval", payload: {},
     }))).returning();
     await db.insert(issueApprovals).values(rows.map(row => ({ companyId, issueId: target.id, approvalId: row.id })));
-    const service = approvalQueueSeedingService(db);
+    const service = approvalQueueSeedingService(db, { pageSize: PAGE });
     await db.execute(sql`create function approval_queue_fail() returns trigger language plpgsql as $$ begin raise exception 'projection unavailable'; end $$`);
     await db.execute(sql`create trigger approval_queue_fail before insert on decision_queue_items for each row execute function approval_queue_fail()`);
     await expect(service.sweep()).rejects.toThrow("Approval queue seeding failed");
@@ -359,7 +364,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     } finally { clock.mockRestore(); }
     await db.execute(sql`drop trigger approval_queue_fail on decision_queue_items`);
     await vi.advanceTimersByTimeAsync(60_000); await service.sweep(); await service.sweep();
-    expect(await memberships()).toHaveLength(100); expect(service.next()).toBeNull();
+    expect(await memberships()).toHaveLength(PAGE); expect(service.next()).toBeNull();
   });
 
   it("keeps backoff SQL-quiet while another company's committed work proceeds", async () => {

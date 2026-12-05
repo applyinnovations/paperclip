@@ -14,6 +14,7 @@ import { skillSourceService, type SkillSourceContext } from './skill-sources.js'
 import { enqueueProjectSkillSource, detachProjectSkillSource } from './project-skill-source-bindings.js';
 import { createDeliveryWorkCoordinator } from './delivery-work-coordinator.js';
 import { idleWorkSnapshot } from './task-admission.js';
+import { idleWorkSettled } from '../__tests__/helpers/settled-work.js';
 import { readIdleSleepSafety } from './idle-sleep-safety.js';
 import { companyService } from './companies.js';
 
@@ -98,9 +99,9 @@ describe.skipIf(!support.supported)('skill source committed work and deadlines',
   }
   async function settle() {
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(0));
+    await idleWorkSettled();
     await vi.advanceTimersByTimeAsync(0);
-    await vi.waitFor(() => expect(idleWorkSnapshot().active).toBe(0));
+    await idleWorkSettled();
   }
   async function quiet(ms = 60_000) {
     const baseline = [...calls];
@@ -108,11 +109,15 @@ describe.skipIf(!support.supported)('skill source committed work and deadlines',
     expect(calls).toEqual(baseline);
   }
   async function imported(id: string) {
-    await vi.waitFor(async () => {
+    // Settle-then-check instead of vi.waitFor's 1 s real-time budget, which a
+    // loaded CI shard can exceed while the import is still progressing. The
+    // test timeout still fails an import that never lands.
+    for (;;) {
+      await settle();
       const [row] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.id, id));
-      expect(row.sourceId).not.toBeNull();
-    });
-    await settle();
+      if (row.sourceId !== null) return;
+      await vi.advanceTimersByTimeAsync(50);
+    }
   }
   async function sleepSafety() {
     const ownerId = randomUUID(), now = Date.now();
