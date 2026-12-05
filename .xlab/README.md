@@ -435,7 +435,13 @@ What it does, so nobody has to:
 - Drops the sandbox's `BASH_ENV`, which resets `PATH` in every
   non-interactive bash and would hide the toolchain from the script and from
   the shells tests start.
-- Runs `pnpm install --frozen-lockfile` only when the contents of
+- Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
+  from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
+  never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`). Any
+  cache miss or unreachable `niks3` logs one line and falls back to plain
+  `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
+- Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of
   `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
   `patches/` changed since the last install in this checkout, whether the
   change is committed, staged, unstaged or a new file (stamp in
