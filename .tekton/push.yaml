@@ -3,13 +3,21 @@
 # Holds only its own incoming-webhook key (xlab-containers-trigger-paperclip,
 # in tekton-buildkit; accepted only by xlab-containers main and readable only
 # by paperclip runs); never runs repository code.
+#
+# Rerun on an exact commit (deployments clusters/xlab/manifests/tekton/README.md
+# "Re-run a check"): push branch ci/image-rebuild-request/<ISSUE>/<sha>, where
+# <sha> is the full SHA the branch points at. The guard task fails the run
+# unless <sha> is xlab's head, and the request waits for it, so a ci/ branch
+# never uses the key for a commit that is not xlab's head.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
   generateName: image-rebuild-request-
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[push]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/on-cel-expression: >-
+      event == "push" && (target_branch == "xlab" ||
+      (target_branch.matches("^ci/image-rebuild-request/[A-Z][A-Z0-9]*-[0-9]+/[0-9a-f]{40}$") &&
+      target_branch.endsWith("/" + body.after)))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/max-keep-runs: "10"
 spec:
@@ -19,9 +27,39 @@ spec:
       automountServiceAccountToken: false
   timeouts:
     pipeline: 10m
+  params:
+    - name: repo_url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
   pipelineSpec:
+    params:
+      - name: repo_url
+        type: string
+      - name: revision
+        type: string
     tasks:
+      # A ci/ branch can point at any commit: run only on xlab's head.
+      - name: guard
+        taskRef:
+          resolver: cluster
+          params:
+            - name: kind
+              value: task
+            - name: name
+              value: require-default-branch-head-v1
+            - name: namespace
+              value: tekton-pipelines
+        timeout: 5m
+        params:
+          - name: URL
+            value: "$(params.repo_url)"
+          - name: REVISION
+            value: "$(params.revision)"
+          - name: BRANCH
+            value: xlab
       - name: request-image-build
+        runAfter: ["guard"]
         taskSpec:
           steps:
             - name: trigger
