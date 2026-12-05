@@ -1,6 +1,7 @@
 # Test-full fixes from nightly `test-full-l5gmd`, group 2 (APP-3526): tailnet detection on every `loadConfig()`, drain-based heartbeat run waits
 
 - Branch: `APP-3526-fix-l5gmd-heartbeat-run-wait-test-failures-group-2`
+- PR: [applyinnovations/paperclip#298](https://github.com/applyinnovations/paperclip/pull/298)
 - Upstream status: The `config.ts` fix is upstream's own commit `1d52436bf8` ([paperclipai/paperclip#20843](https://github.com/paperclipai/paperclip/pull/20843)), cherry-picked ahead of the next checkpoint. The test edits are not yet offered
 - Disposition: drop-on-upstream
 
