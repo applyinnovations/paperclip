@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
+import { withChangesReturnAssignee } from "./issue-execution-return-assignee.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -29,7 +30,6 @@ type IssueLike = AssigneeLike & {
   status: string;
   responsibleUserId?: string | null;
   createdByUserId?: string | null;
-  createdByAgentId?: string | null;
   executionPolicy?: IssueExecutionPolicy | Record<string, unknown> | null;
   executionState?: IssueExecutionState | Record<string, unknown> | null;
   monitorNextCheckAt?: Date | null;
@@ -608,18 +608,6 @@ function reviewEscalationUserId(issue: IssueLike): string | null {
   if (responsible) return responsible;
   const creator = issue.createdByUserId?.trim();
   if (creator) return creator;
-  return null;
-}
-
-/**
- * Repair fallback for stages that were started without a return assignee
- * (APP-3503): changes requested go back to whoever created the issue.
- */
-function issueCreatorPrincipal(issue: IssueLike): IssueExecutionStagePrincipal | null {
-  const userId = issue.createdByUserId?.trim();
-  if (userId) return { type: "user", agentId: null, userId };
-  const agentId = issue.createdByAgentId?.trim();
-  if (agentId) return { type: "agent", agentId, userId: null };
   return null;
 }
 
@@ -1471,17 +1459,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
           );
         }
-        // Stages started before APP-3503 could record a null return
-        // assignee; route those back to the issue creator instead of
-        // stranding the review until a board override.
-        const changesReturnAssignee = existingState?.returnAssignee ?? issueCreatorPrincipal(input.issue);
-        if (!existingState || !changesReturnAssignee) {
+        // APP-3503: a null return assignee falls back to the issue creator.
+        const changesState = withChangesReturnAssignee(existingState, input.issue);
+        if (!changesState) {
           throw unprocessable("This execution stage has no return assignee");
         }
-        const stateWithReturnAssignee: IssueExecutionState = {
-          ...existingState,
-          returnAssignee: changesReturnAssignee,
-        };
         const decision = {
           stageId: activeStage.id,
           stageType: activeStage.type,
@@ -1491,7 +1473,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // Human decisions reset the round counter: the cap exists to stop
         // unattended agent↔agent ping-pong, not to limit human review.
         const actorIsHuman = actor?.type === "user";
-        const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
+        const nextRounds = actorIsHuman ? 0 : (changesState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
@@ -1503,13 +1485,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             buildPendingStagePatch({
               patch,
               previous: {
-                ...stateWithReturnAssignee,
+                ...changesState,
                 lastDecisionOutcome: "changes_requested",
               },
               policy: input.policy,
               stage: activeStage,
               participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: changesReturnAssignee,
+              returnAssignee: changesState.returnAssignee,
               reviewRequest: effectiveReviewRequest,
               changesRequestedCount: nextRounds,
             });
@@ -1521,8 +1503,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           }
         }
         patch.status = "in_progress";
-        Object.assign(patch, patchForPrincipal(changesReturnAssignee));
-        patch.executionState = buildChangesRequestedState(stateWithReturnAssignee, activeStage, nextRounds);
+        Object.assign(patch, patchForPrincipal(changesState.returnAssignee));
+        patch.executionState = buildChangesRequestedState(changesState, activeStage, nextRounds);
         return {
           patch,
           decision,
@@ -1621,9 +1603,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
-  // An unassigned issue (e.g. a board user submitting their own PR issue)
-  // returns to the submitter, matching every other pending-state path.
-  const returnAssignee = existingState?.returnAssignee ?? currentAssignee ?? actor;
+  const returnAssignee = existingState?.returnAssignee ?? currentAssignee ?? actor; // APP-3503
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
