@@ -1888,6 +1888,22 @@ describe("effective run execution workspace config freshness", () => {
     expect(resolveInheritedExecutionWorkspaceFallback({ ...base, issueExecutionWorkspacePreference: null })).toBeNull();
   });
 
+  it("falls back when the issue's own workspace reopen failed to rebuild, even if its row still looks available (APP-3029)", () => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "cleanup_failed",
+    });
+    const base = {
+      reuseRequest, issueExecutionWorkspaceId: "workspace-old", issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "cleanup_failed", restorationFailure: "Workspace restore failed", bindingPinnedByRun: false,
+    };
+    expect(resolveInheritedExecutionWorkspaceFallback(base)).toEqual({ previousExecutionWorkspaceId: "workspace-old",
+      previousStatus: "unrestorable", restorationFailure: "Workspace restore failed" });
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, bindingPinnedByRun: true })).toBeNull();
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, restorationFailure: null })).toBeNull();
+  });
+
   it("keeps reusing an available inherited workspace", () => {
     const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: "workspace-old",

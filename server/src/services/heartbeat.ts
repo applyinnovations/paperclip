@@ -192,6 +192,7 @@ import {
   buildReferencedProjectRunObservability,
   assertGitSensitiveAdapterWorkspaceValid,
   createHeartbeatWorkspaceResolver,
+  publishInheritedExecutionWorkspaceFallbackNotice,
 } from "./heartbeat/workspaces.js";
 export {
   WorkspaceValidationFailure,
@@ -2727,6 +2728,7 @@ export function heartbeatService(
         existingExecutionWorkspace,
         nativeRecoveryExecutionWorkspaceId,
         workspaceReuseRequest,
+        inheritedWorkspaceFallback,
         requestedShouldReuseExisting,
         reusableExistingExecutionWorkspace,
         requestedReusableExecutionWorkspaceConfig,
@@ -2751,7 +2753,7 @@ export function heartbeatService(
           projectExecutionWorkspacePolicy, issueExecutionWorkspaceSettings,
         },
         config: { config, sourceWorkspaceConfig, issueAssigneeOverrides },
-        services: { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder, issuesSvc },
+        services: { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder },
       }));
       let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
       const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
@@ -2871,6 +2873,8 @@ export function heartbeatService(
           appendRunEvent,
         },
       }));
+      await publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: inheritedWorkspaceFallback, companyId: agent.companyId,
+        issueId, runId: run.id, persistedExecutionWorkspaceId: persistedExecutionWorkspace?.id, issuesSvc });
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,

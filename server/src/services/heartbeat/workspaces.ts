@@ -2279,42 +2279,86 @@ export function resolveExecutionWorkspaceReuseRequestForIssue(input: {
 
 export interface InheritedExecutionWorkspaceFallback {
   previousExecutionWorkspaceId: string;
-  previousStatus: "archived" | "missing";
+  previousStatus: "archived" | "missing" | "unrestorable";
+  restorationFailure?: string;
 }
 
 /**
  * APP-3029: an issue's own `reuse_existing` binding to a workspace that is
- * archived or gone cannot be restored, and every retry fails the same way. When
- * the binding came from the issue itself (not an admitted native execution, a
- * retained Retry workspace or a fresh attempt, which must restore exactly what
- * they saved), the run falls back to a fresh workspace from the issue's project
- * workspace selection; preparation then rebinds the issue to it.
+ * archived, gone or failed to rebuild cannot be restored, and every retry fails
+ * the same way. When the binding came from the issue itself (not an admitted
+ * native execution, a retained Retry workspace or a fresh attempt, which must
+ * restore exactly what they saved), the run falls back to a fresh workspace from
+ * the issue's project workspace selection; preparation then rebinds the issue.
  */
 export function resolveInheritedExecutionWorkspaceFallback(input: {
   reuseRequest: ExecutionWorkspaceReuseRequestForIssue;
   issueExecutionWorkspaceId: string | null | undefined;
   issueExecutionWorkspacePreference: string | null | undefined;
   existingExecutionWorkspaceStatus: string | null | undefined;
+  /** The issue-owned workspace's reopen returned `rebuild_failed` with this message. */
+  restorationFailure?: string | null;
   bindingPinnedByRun: boolean;
 }): InheritedExecutionWorkspaceFallback | null {
   const { reuseRequest } = input;
   if (input.bindingPinnedByRun) return null;
   if (input.issueExecutionWorkspacePreference !== "reuse_existing") return null;
-  if (!reuseRequest.requestedShouldReuseExisting || reuseRequest.existingExecutionWorkspaceAvailable) return null;
+  if (!reuseRequest.requestedShouldReuseExisting) return null;
   const previousExecutionWorkspaceId = reuseRequest.requestedExecutionWorkspaceId;
   if (!previousExecutionWorkspaceId || previousExecutionWorkspaceId !== readNonEmptyString(input.issueExecutionWorkspaceId)) {
     return null;
   }
+  const restorationFailure = readNonEmptyString(input.restorationFailure);
+  if (restorationFailure) return { previousExecutionWorkspaceId, previousStatus: "unrestorable", restorationFailure };
+  if (reuseRequest.existingExecutionWorkspaceAvailable) return null;
   const status = input.existingExecutionWorkspaceStatus ?? null;
   if (status !== null && status !== "archived") return null;
   return { previousExecutionWorkspaceId, previousStatus: status === null ? "missing" : "archived" };
 }
 
-export function formatInheritedExecutionWorkspaceFallbackComment(fallback: InheritedExecutionWorkspaceFallback) {
-  const state = fallback.previousStatus === "archived" ? "archived" : "no longer exists";
-  return `This issue was bound to execution workspace \`${fallback.previousExecutionWorkspaceId}\`, which is ${state} and cannot be reused. ` +
-    "Paperclip started this run in a fresh workspace from the issue's project workspace selection and rebinds the issue to it. " +
+export function formatInheritedExecutionWorkspaceFallbackComment(
+  fallback: InheritedExecutionWorkspaceFallback,
+  freshExecutionWorkspaceId: string,
+) {
+  const state = fallback.previousStatus === "archived" ? "is archived"
+    : fallback.previousStatus === "missing" ? "no longer exists"
+    : `could not be restored (${fallback.restorationFailure ?? "rebuild failed"})`;
+  return `This issue was bound to execution workspace \`${fallback.previousExecutionWorkspaceId}\`, which ${state} and cannot be reused. ` +
+    `Paperclip started this run in a fresh workspace \`${freshExecutionWorkspaceId}\` from the issue's project workspace selection and rebound the issue to it. ` +
     "Work committed only in the old workspace is not carried over; recover it from its branch if needed.";
+}
+
+/**
+ * Posts the fallback notice once the issue's binding to the fresh workspace is
+ * durable. A failed notice is logged; it never fails a prepared run.
+ */
+export async function publishInheritedExecutionWorkspaceFallbackNotice(db: Db, input: {
+  fallback: InheritedExecutionWorkspaceFallback | null | undefined;
+  companyId: string;
+  issueId: string | null;
+  runId: string;
+  persistedExecutionWorkspaceId: string | null | undefined;
+  issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
+}): Promise<boolean> {
+  const { fallback, issueId } = input;
+  const freshId = input.persistedExecutionWorkspaceId ?? null;
+  if (!fallback || !issueId || !freshId || freshId === fallback.previousExecutionWorkspaceId) return false;
+  try {
+    const [bound] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
+    if (bound?.executionWorkspaceId !== freshId) return false;
+    await input.issuesSvc.addComment(issueId, formatInheritedExecutionWorkspaceFallbackComment(fallback, freshId),
+      { runId: input.runId }, {
+        authorType: "system",
+        presentation: { kind: "system_notice", tone: "warning", title: "Started in a fresh workspace",
+          density: "compact", detailsDefaultOpen: false },
+      });
+    return true;
+  } catch (error) {
+    logger.warn({ err: error, runId: input.runId, issueId, ...fallback },
+      "failed to publish the fresh workspace fallback notice");
+    return false;
+  }
 }
 
 export function resolveExecutionWorkspaceReuseProvisioningPolicy(input: {
