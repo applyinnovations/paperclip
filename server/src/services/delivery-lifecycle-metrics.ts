@@ -19,10 +19,18 @@
  * `paperclip_delivery_metrics_snapshot_timestamp_seconds` /
  * `paperclip_delivery_metrics_refresh_failures_total` expose exporter freshness
  * so a stale cached snapshot is detectable.
+ *
+ * Per-agent queue pressure: `paperclip_runs_oldest_queued_age_seconds` is how
+ * long the oldest `queued` run has been runnable (a promoted scheduled retry
+ * counts from `scheduled_retry_at`, not from when the retry was created), and
+ * `paperclip_agent_max_concurrent_runs` is the effective cap the heartbeat
+ * queue enforces right now (concurrency windows and provider overrides
+ * included). Both are zero-filled / exported for every non-terminated agent.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { Counter, Gauge, type Registry } from "@prometheus-io/client";
+import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 
 export interface IssuePhaseRow {
   company_id: string;
@@ -58,6 +66,8 @@ export interface RunStatusRow {
   agent: string;
   status: string;
   cnt: number;
+  /** Seconds the oldest run in this group has been runnable; only meaningful for `queued`. */
+  oldest_queued_age_seconds?: number;
 }
 
 export interface AgentStatusRow {
@@ -66,6 +76,8 @@ export interface AgentStatusRow {
   role: string;
   agent: string;
   status: string;
+  /** Effective concurrency cap at snapshot time, from `parseHeartbeatPolicy`. */
+  max_concurrent_runs?: number;
 }
 
 export interface DeliveryLifecycleSnapshot {
@@ -121,7 +133,35 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
   GROUP BY 1, 2
 `;
 
-export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLifecycleSnapshot> {
+/**
+ * When a queued run became runnable. The queue keeps `created_at` on a
+ * scheduled retry and only flips its status once `scheduled_retry_at` is due
+ * (run-dispatch `promoteDueRetryInTx`), so the later of the two is the start of
+ * the wait. `greatest` ignores the NULL `scheduled_retry_at` of ordinary runs.
+ */
+export const RUN_QUEUED_SINCE_SQL = sql.raw("greatest(r.created_at, r.scheduled_retry_at)");
+
+type AgentPolicyRow = AgentStatusRow & {
+  adapter_type?: unknown;
+  adapter_config?: unknown;
+  runtime_config?: unknown;
+};
+
+function effectiveMaxConcurrentRunsFor(row: AgentPolicyRow, now: Date): number {
+  return parseHeartbeatPolicy(
+    {
+      adapterType: typeof row.adapter_type === "string" ? row.adapter_type : "process",
+      adapterConfig: row.adapter_config ?? {},
+      runtimeConfig: row.runtime_config ?? {},
+    } as unknown as Parameters<typeof parseHeartbeatPolicy>[0],
+    now,
+  ).maxConcurrentRuns;
+}
+
+export async function queryDeliveryLifecycleSnapshot(
+  db: Db,
+  now: () => Date = () => new Date(),
+): Promise<DeliveryLifecycleSnapshot> {
   const [phaseRes, throughputRes, assigneeRes, runRes, agentRes] = await Promise.all([
     db.execute(sql`
       SELECT
@@ -171,24 +211,30 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
         coalesce(a.role, 'agent') AS role,
         coalesce(a.name, 'unknown') AS agent,
         r.status AS status,
-        count(*)::int AS cnt
+        count(*)::int AS cnt,
+        coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
+          FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
       FROM heartbeat_runs r
       JOIN companies c ON c.id = r.company_id
       LEFT JOIN agents a ON a.id = r.agent_id
       GROUP BY 1, 2, 3, 4, 5
     `),
     db.execute(sql`
-      SELECT DISTINCT
+      SELECT
         c.id::text AS company_id,
         c.name AS company,
         a.role AS role,
         a.name AS agent,
-        a.status AS status
+        a.status AS status,
+        a.adapter_type AS adapter_type,
+        a.adapter_config AS adapter_config,
+        a.runtime_config AS runtime_config
       FROM agents a
       JOIN companies c ON c.id = a.company_id
       WHERE a.status <> 'terminated'
     `),
   ]);
+  const policyNow = now();
 
   return {
     issuePhases: extractRows<IssuePhaseRow>(phaseRes).map((r) => ({
@@ -222,13 +268,15 @@ export async function queryDeliveryLifecycleSnapshot(db: Db): Promise<DeliveryLi
       agent: String(r.agent),
       status: String(r.status),
       cnt: Number(r.cnt) || 0,
+      oldest_queued_age_seconds: Number(r.oldest_queued_age_seconds) || 0,
     })),
-    agents: extractRows<AgentStatusRow>(agentRes).map((r) => ({
+    agents: extractRows<AgentPolicyRow>(agentRes).map((r) => ({
       company_id: String(r.company_id),
       company: String(r.company),
       role: String(r.role),
       agent: String(r.agent),
       status: String(r.status),
+      max_concurrent_runs: effectiveMaxConcurrentRunsFor(r, policyNow),
     })),
   };
 }
@@ -505,6 +553,47 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  const runsOldestQueuedAge = new Gauge({
+    name: "paperclip_runs_oldest_queued_age_seconds",
+    help: "Seconds since the oldest queued heartbeat run per agent became runnable (0 when nothing is queued).",
+    labelNames: ["company_id", "company", "role", "agent"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      for (const row of snap.agents ?? []) {
+        this.set({ company_id: row.company_id, company: row.company, role: row.role, agent: row.agent }, 0);
+      }
+      for (const row of snap.runStatuses) {
+        if (row.status !== "queued" || row.cnt <= 0) continue;
+        this.set(
+          { company_id: row.company_id, company: row.company, role: row.role, agent: row.agent },
+          row.oldest_queued_age_seconds ?? 0,
+        );
+      }
+    },
+  });
+
+  const agentMaxConcurrentRuns = new Gauge({
+    name: "paperclip_agent_max_concurrent_runs",
+    help: "Effective concurrent heartbeat run cap per non-terminated agent now (concurrency windows and provider overrides applied).",
+    labelNames: ["company_id", "company", "role", "agent"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      for (const row of snap.agents ?? []) {
+        if (row.max_concurrent_runs === undefined) continue;
+        this.set(
+          { company_id: row.company_id, company: row.company, role: row.role, agent: row.agent },
+          row.max_concurrent_runs,
+        );
+      }
+    },
+  });
+
   void snapshotTimestamp;
   void agents;
   void issuesByPhase;
@@ -515,4 +604,6 @@ export function registerDeliveryLifecycleMetrics(
   void assigneeOldestStale;
   void runsActive;
   void runsTotal;
+  void runsOldestQueuedAge;
+  void agentMaxConcurrentRuns;
 }
