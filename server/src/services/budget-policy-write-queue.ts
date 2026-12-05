@@ -1,4 +1,4 @@
-// Fork-owned (APP-3621, .xlab/patches/budget-policy-write-queue.md).
+// Fork-owned (APP-3621, patch record budget-policy-write-queue).
 //
 // Budget policy writes for one company all take the same REPEATABLE READ
 // `FOR UPDATE` fence (fenceBudgetPolicies). When several are issued at once in
