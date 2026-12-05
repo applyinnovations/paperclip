@@ -43,6 +43,7 @@ import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js"
 import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatAgentStatus } from "./agent-status.js";
+import { AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES } from "../attention-source-eligibility.js";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { readPendingNativeRunStop } from "../native-runtime/native-cancellation-request.js";
@@ -1187,6 +1188,43 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         providerFailure: { provider: "sandbox", phase: "startup", category: "overloaded", httpStatus: 502, retryability: "transient" } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  // APP-2439: every Sandbox pod was refused at admission for an hour, so each
+  // lease timed out waiting for Ready. The agent never started; it must stay
+  // invokable so recovery can re-wake its work once leases succeed again.
+  it.each(["before dispatch", "after dispatch"] as const)("keeps the agent invokable across consecutive sandbox Ready timeouts %s", async scenario => {
+    const f = await fixture();
+    await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, f.agent.id));
+    f.deps.finalizeAgentStatus.mockImplementation(createHeartbeatAgentStatus(db).finalizeAgentStatus);
+    const started = scenario === "after dispatch";
+    const failures = 5;
+    for (let attempt = 0; attempt < failures; attempt++) {
+      let run = f.run;
+      if (attempt > 0) {
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.run.companyId, agentId: f.agent.id,
+          source: "on_demand", status: "claimed" }).returning();
+        [run] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id,
+          wakeupRequestId: wake!.id, status: "running", runtimeMode: "legacy" }).returning();
+      }
+      const error = await acquireThroughOrchestrator(
+        new Error(`Sandbox paperclip-tenant/pc-${attempt} did not reach Ready phase within 300000ms`));
+      await f.completion.failRunSetup({ ...f.setup(error, started), run: run!, runId: run!.id });
+      expect(await read(run!.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    }
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledTimes(failures);
+    // Each failed run hands its task back to execution release and promotion.
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledTimes(failures);
+    const [settled] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    if (started) {
+      // A failure after provider work started still counts against the agent.
+      expect(settled).toMatchObject({ status: "error", errorReason: expect.stringContaining("did not reach Ready phase") });
+      expect(AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES).toContain(settled!.status);
+      return;
+    }
+    expect(settled).toMatchObject({ status: "idle", errorReason: null });
+    // Automatic wakes skip an errored agent, so idle is what lets its work be re-woken.
+    expect(AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES).not.toContain(settled!.status);
   });
 
   it.each(["fresh", "started", "untrusted", "denied", "retained", "session", "runner"] as const)("bounds only an owned pre-dispatch chat binding wait: %s", async scenario => {

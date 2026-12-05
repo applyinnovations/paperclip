@@ -110,6 +110,18 @@ export class EnvironmentRunError extends Error {
   }
 }
 
+/**
+ * Find a refused environment lease acquisition through error wrappers. The
+ * refusal happens before any adapter or provider work starts, so it is
+ * evidence about the environment, not about the agent.
+ */
+export function findEnvironmentLeaseAcquireFailure(error: unknown): EnvironmentRunError | null {
+  for (let cause = error, depth = 0; cause && depth < 5; cause = (cause as { cause?: unknown }).cause, depth++) {
+    if (cause instanceof EnvironmentRunError && cause.code === "lease_acquire_failed") return cause;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Orchestration result types
 // ---------------------------------------------------------------------------
