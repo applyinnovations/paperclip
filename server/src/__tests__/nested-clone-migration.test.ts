@@ -482,7 +482,12 @@ describeEmbeddedPostgres("nested repository clone migration", () => {
     expect(git(f.checkout, "symbolic-ref", "--short", "HEAD")).toBe(`${f.prefix}main`);
     expect(git(f.checkout, "rev-parse", "HEAD")).toBe(unpushed);
     expect(await fs.readFile(path.join(f.checkout, "draft.md"), "utf8")).toBe("nested untracked work\n");
+  });
 
+  // Split from the restore test above: each needs several seconds of real Git
+  // work, and together they overran the 15 s budget in the l5gmd nightly.
+  it("does not expire a converted checkout whose managed branch has unpushed work", async () => {
+    const f = await fixture({ issueStatus: "done" });
     const second = await f.task("two");
     await nestedWork(second.checkout);
     await fs.rm(path.join(second.checkout, "node_modules"), { recursive: true });

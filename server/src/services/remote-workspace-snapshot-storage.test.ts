@@ -138,6 +138,33 @@ suite("remote workspace snapshot storage", () => {
       expect((await fs.readdir(root)).some(name => name.startsWith(".workspace-upload-readback-"))).toBe(false);
     } finally { db.$client.options.debug = debug; }
   });
+  it("rejects a read-back canceled after download without an uncaught stream abort", async () => {
+    // A cohort migration aborts its peers' shared signal when one member fails.
+    // An fd stream created with an already-aborted signal destroys itself while
+    // it is constructed and throws an uncaught AbortError (l5gmd nightly).
+    const f = await fixture(), verifiedArchivePath = path.join(root, "canceled-readback.pcws");
+    const controller = new AbortController(), reason = new Error("cohort peer failed");
+    const uncaught: unknown[] = [], onUncaught = (error: unknown) => { uncaught.push(error); };
+    const resolveVersion = localEncryptedProvider.resolveVersion.bind(localEncryptedProvider);
+    const downloaded = () => readdirSync(root).filter(name => name.startsWith(".workspace-upload-readback-"))
+      .some(directory => readdirSync(path.join(root, directory)).some(name => name.endsWith(".pcws")));
+    // The read-back resolves the snapshot key once more after its download
+    // finishes, and then opens and hashes the downloaded file.
+    const keys = vi.spyOn(localEncryptedProvider, "resolveVersion").mockImplementation(async input => {
+      const key = await resolveVersion(input);
+      if (downloaded()) controller.abort(reason);
+      return key;
+    });
+    process.prependListener("uncaughtException", onUncaught);
+    try {
+      await expect(uploadWorkspaceSnapshot({ ...f.upload, verifiedArchivePath, signal: controller.signal })).rejects.toBe(reason);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(controller.signal.aborted).toBe(true);
+      expect(uncaught).toEqual([]);
+      expect(await fs.lstat(verifiedArchivePath).catch(() => null)).toBeNull();
+      expect((await fs.readdir(root)).some(name => name.startsWith(".workspace-upload-readback-"))).toBe(false);
+    } finally { process.off("uncaughtException", onUncaught); keys.mockRestore(); }
+  });
   it("keeps GCM authentication mandatory for an uploaded readback and removes all failed plaintext", async () => {
     const f = await fixture(), ref = await uploadWorkspaceSnapshot(f.upload), verifiedArchivePath = path.join(root, "bad-key.pcws");
     const wrapped = JSON.parse(await localEncryptedProvider.resolveVersion({ material: ref.key, externalRef: null }));

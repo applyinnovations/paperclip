@@ -131,8 +131,8 @@ export function voiceCallReports(db: Db, fetchReport: (session: VoiceSessionRow)
     }
     return (await load({ kind: "session", id }, signal))[0] ?? null;
   }
-  async function reconcile(limit: number) {
-    const rows = (await load()).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
+  async function reconcile(limit: number, scope?: VoiceRecoveryScope) {
+    const rows = (await load(scope)).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
     for (const row of rows) await check(row.id);
     return rows.length;
   }
