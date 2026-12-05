@@ -13,14 +13,15 @@ import {
   __isUsableEmbeddedPostgresTemplateForTests as isUsableTemplate,
   __lastEmbeddedPostgresStartModeForTests as lastStartMode,
   __resetEmbeddedPostgresTemplateStateForTests as resetTemplateState,
-  __resolveEmbeddedPostgresTempRootForTests as resolveTempRoot,
   __setEmbeddedPostgresCtorProviderForTests,
+  __setEmbeddedPostgresTempRootResolverForTests,
   __startEmbeddedPostgresWithRetryForTests as startWithRetry,
   computeEmbeddedPostgresTemplateKey,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./test-embedded-postgres.js";
+import { resolveEmbeddedPostgresTempRoot as resolveTempRoot } from "./test-embedded-postgres-temp-root.js";
 
 const originalAdminUrl = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
 delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
@@ -718,5 +719,66 @@ describe("resolveEmbeddedPostgresTempRoot", () => {
       statfsSync: spaciousShm,
       accessSync: deniedAccess,
     })).toBe("/tmp");
+  });
+
+  it("keeps template build inside the chosen template root even if /dev/shm drops below the threshold mid-build", async () => {
+    const originalTemplateSetting = process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE;
+    delete process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE;
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-fixed-fs-"));
+    const fakeShm = path.join(base, "shm");
+    const fakeDisk = path.join(base, "disk");
+    fs.mkdirSync(fakeShm, { recursive: true });
+    fs.mkdirSync(fakeDisk, { recursive: true });
+
+    let shmFreeBytes = 2 * GIB;
+    const statfsSync = ((target: fs.PathLike) =>
+      target === fakeShm ? makeStats(TMPFS_MAGIC, shmFreeBytes) : makeStats(EXT4_MAGIC, 20 * GIB)
+    ) as typeof fs.statfsSync;
+    const accessSync = (() => {}) as typeof fs.accessSync;
+
+    let calls = 0;
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      __setEmbeddedPostgresTempRootResolverForTests(() => {
+        calls += 1;
+        const resolved = resolveTempRoot({
+          env: {},
+          platform: "linux",
+          tmpdir: () => fakeDisk,
+          shmDir: fakeShm,
+          statfsSync,
+          accessSync,
+        });
+        // After destination selection picks fakeShm on call 1, simulate /dev/shm
+        // dropping below the 512 MiB threshold before builder creation runs.
+        if (calls === 1) shmFreeBytes = 64 * 1024 * 1024;
+        return resolved;
+      });
+      const { ctor, constructed } = makeFakeCtor(0);
+      __setEmbeddedPostgresCtorProviderForTests(async () => ctor);
+      resetTemplateState();
+
+      expect(await getEmbeddedPostgresTestSupport()).toEqual({ supported: true });
+      // Call 0 is the template builder, call 1 is the fallback throwaway probe.
+      expect(constructed).toHaveLength(2);
+      const expectedTemplateRoot = path.join(
+        fakeShm,
+        `paperclip-embedded-postgres-templates-${process.getuid?.() ?? os.userInfo().username}`,
+      );
+      expect(path.dirname(constructed[0]!.databaseDir)).toBe(expectedTemplateRoot);
+      expect(constructed[0]!.databaseDir).toContain("paperclip-embedded-postgres-template-build-");
+      // The subsequent unpinned probe observes the updated disk fallback.
+      expect(path.dirname(constructed[1]!.databaseDir)).toBe(fakeDisk);
+      expect(constructed[1]!.databaseDir).toContain("paperclip-embedded-postgres-probe-");
+    } finally {
+      console.warn = warn;
+      __setEmbeddedPostgresTempRootResolverForTests(null);
+      __setEmbeddedPostgresCtorProviderForTests(null);
+      resetTemplateState();
+      if (originalTemplateSetting === undefined) delete process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE;
+      else process.env.PAPERCLIP_TEST_POSTGRES_TEMPLATE = originalTemplateSetting;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
 });
