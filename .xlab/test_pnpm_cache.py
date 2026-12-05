@@ -1141,6 +1141,176 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
                 server.shutdown()
                 server.server_close()
 
+    def test_pnpm_cache_stream_bounds_range_reads_on_200_and_oversized_206(self):
+        """Regression test: reject HTTP 200, wrong Content-Range, and oversized 206
+        bodies before unbounded reads, clean destination, and allow fallback."""
+        import base64
+        import hashlib
+        import http.server
+        import importlib.util
+        import io
+        import threading
+
+        stream_script = REPO_ROOT / ".xlab" / "pnpm_cache_stream.py"
+        spec = importlib.util.spec_from_file_location("pnpm_cache_stream_bounds", stream_script)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 3 MiB synthetic payload so chunk_size=1 MiB triggers 3 parallel Range chunks.
+        payload = b"X" * (3 * 1024 * 1024)
+        total_size = len(payload)
+        chunk_size = 1024 * 1024
+        mode = {"kind": "http200"}
+        stats = {"max_body_bytes_written": 0}
+
+        class MisbehavingRangeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total_size))
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range") or ""
+                if mode["kind"] == "http200":
+                    # Advertised Accept-Ranges: bytes, but returns 200 with full 3 MiB body!
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(total_size))
+                    self.end_headers()
+                    # Stream in 64 KiB pieces so we notice if client closes immediately without reading.
+                    written = 0
+                    try:
+                        for off in range(0, total_size, 65536):
+                            self.wfile.write(payload[off : off + 65536])
+                            self.wfile.flush()
+                            written += 65536
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    stats["max_body_bytes_written"] = max(stats["max_body_bytes_written"], written)
+                    return
+
+                s_str, e_str = rng[6:].split("-", 1)
+                s, e = int(s_str), int(e_str)
+                expected_len = e - s + 1
+                if mode["kind"] == "bad_content_range":
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes 0-{total_size - 1}/{total_size}")
+                    self.send_header("Content-Length", str(expected_len))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload[:expected_len])
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
+                if mode["kind"] == "oversized_206":
+                    # Valid Content-Range header, omit Content-Length, send 2 MiB for a 1 MiB chunk.
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s}-{e}/{total_size}")
+                    self.end_headers()
+                    written = 0
+                    oversized = b"Y" * (expected_len + 1024 * 1024)
+                    try:
+                        for off in range(0, len(oversized), 65536):
+                            self.wfile.write(oversized[off : off + 65536])
+                            self.wfile.flush()
+                            written += 65536
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    stats["max_body_bytes_written"] = max(stats["max_body_bytes_written"], written)
+                    return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MisbehavingRangeHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}/nar/test.nar.zst"
+
+            # 1) HTTP 200 to a Range request must fail before reading body.
+            mode["kind"] = "http200"
+            with self.assertRaises(RuntimeError) as ctx200:
+                mod.stream_parallel_ranges(url, total_size, io.BytesIO(), workers=3, chunk_size=chunk_size, timeout=5.0)
+            self.assertIn("expected HTTP 206", str(ctx200.exception))
+
+            # 2) Malformed / mismatched Content-Range on 206 must fail before reading body.
+            mode["kind"] = "bad_content_range"
+            with self.assertRaises(RuntimeError) as ctx_cr:
+                mod.stream_parallel_ranges(url, total_size, io.BytesIO(), workers=3, chunk_size=chunk_size, timeout=5.0)
+            self.assertIn("Content-Range mismatch", str(ctx_cr.exception))
+
+            # 3) Oversized 206 body must fail with bounded read (expected_len + 1 sentinel, not full 2 MiB).
+            mode["kind"] = "oversized_206"
+            with self.assertRaises(RuntimeError) as ctx_over:
+                mod.stream_parallel_ranges(url, total_size, io.BytesIO(), workers=3, chunk_size=chunk_size, timeout=5.0)
+            self.assertIn(f"got {chunk_size + 1}, expected {chunk_size}", str(ctx_over.exception))
+
+            # 4) End-to-end via pnpm_cache.sh restore: HTTP 200 range server triggers clean
+            # fallback to nix-store/plain install and leaves destination clean.
+            if shutil.which("zstd") is not None:
+                mode["kind"] = "http200"
+                store_hash = "b" * 32
+                nar_digest = hashlib.sha256(b"dummy").digest()
+                output_hash = "sha256-" + base64.b64encode(nar_digest).decode("ascii")
+                nix32 = mod.sha256_to_nix32(nar_digest)
+                narinfo = (
+                    f"StorePath: /nix/store/{store_hash}-paperclip-pnpm-deps\n"
+                    f"URL: nar/test.nar.zst\n"
+                    f"Compression: zstd\n"
+                    f"NarHash: sha256:{nix32}\n"
+                ).encode("utf-8")
+
+                class FallbackRangeHandler(MisbehavingRangeHandler):
+                    def do_GET(self):
+                        if self.path == f"/{store_hash}.narinfo":
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(narinfo)))
+                            self.end_headers()
+                            self.wfile.write(narinfo)
+                            return
+                        super().do_GET()
+
+                fb_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FallbackRangeHandler)
+                fb_port = fb_server.server_address[1]
+                fb_t = threading.Thread(target=fb_server.serve_forever, daemon=True)
+                fb_t.start()
+                try:
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        dest = Path(tmpdir) / "store"
+                        res = subprocess.run(
+                            [
+                                "python3",
+                                str(stream_script),
+                                "--store-path",
+                                f"/nix/store/{store_hash}-paperclip-pnpm-deps",
+                                "--output-hash",
+                                output_hash,
+                                "--dest",
+                                str(dest),
+                                "--substituters",
+                                f"http://127.0.0.1:{fb_port}",
+                                "--workers",
+                                "3",
+                                "--chunk-mib",
+                                "1",
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("expected HTTP 206", res.stderr)
+                        self.assertFalse(dest.exists())
+                finally:
+                    fb_server.shutdown()
+                    fb_server.server_close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

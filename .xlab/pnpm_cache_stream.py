@@ -195,55 +195,110 @@ def extract_archive_from_nar_stream(nar_stream, target_name: bytes, archive_sink
 
 
 def stream_parallel_ranges(url: str, total_size: int, dest_pipe, workers: int, chunk_size: int, timeout: float) -> None:
-    """Fetch `url` in parallel Range chunks and write them in order to `dest_pipe`."""
+    """Fetch `url` in parallel Range chunks and write them in order to `dest_pipe`.
+
+    Strict bounded-memory contract:
+      - Parallel workers require HTTP 206 Partial Content and exact
+        `Content-Range: bytes <start>-<end>/<total_size>` before reading any
+        response body bytes.
+      - Body reads are strictly capped at `expected_len + 1` bytes (1-byte
+        overrun sentinel) in <=256 KiB increments so a misbehaving server or
+        proxy returning 200 or an oversized 206 cannot exhaust sandbox RAM.
+      - On the first failure, `cancel_event` stops further requests and aborts
+        in-flight chunk reads immediately.
+    """
     num_chunks = (total_size + chunk_size - 1) // chunk_size
     if num_chunks <= 1 or workers <= 1:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            while True:
-                buf = resp.read(1024 * 1024)
+            if resp.status != 200:
+                raise RuntimeError(f"unexpected HTTP status {resp.status} for single-stream fetch")
+            remaining = total_size
+            while remaining > 0:
+                buf = resp.read(min(1024 * 1024, remaining))
                 if not buf:
-                    break
+                    raise RuntimeError(f"short single-stream read ({remaining} bytes remaining)")
                 dest_pipe.write(buf)
+                remaining -= len(buf)
+            if resp.read(1):
+                raise RuntimeError("oversized single-stream response beyond Content-Length")
         return
 
     # Bounded window of at most `workers + 2` chunks in flight so memory stays
     # bounded (~192-256 MiB) while keeping every HTTP worker saturated.
     max_in_flight = workers + 2
     slot_sem = threading.Semaphore(max_in_flight)
+    cancel_event = threading.Event()
     ready: dict[int, bytes] = {}
     ready_cond = threading.Condition()
     err_box: list[BaseException] = []
 
+    def record_error(exc: BaseException) -> None:
+        cancel_event.set()
+        with ready_cond:
+            err_box.append(exc)
+            ready_cond.notify_all()
+
     def fetch_chunk(idx: int) -> None:
+        if cancel_event.is_set():
+            slot_sem.release()
+            return
         start = idx * chunk_size
         end = min(total_size - 1, start + chunk_size - 1)
+        expected_len = end - start + 1
+        expected_range = f"bytes {start}-{end}/{total_size}"
         try:
             req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
             with urllib.request.urlopen(req, timeout=max(timeout, 30.0)) as resp:
-                if resp.status not in (200, 206):
-                    raise RuntimeError(f"unexpected HTTP status {resp.status} for chunk {idx}")
-                data = resp.read()
-                expected_len = end - start + 1
-                if len(data) != expected_len:
-                    raise RuntimeError(f"short Range read for chunk {idx}: got {len(data)}, expected {expected_len}")
+                # Reject non-206 (including 200 full-body responses) BEFORE reading any body bytes.
+                if resp.status != 206:
+                    raise RuntimeError(f"expected HTTP 206 for Range chunk {idx}, got {resp.status}")
+                content_range = (resp.headers.get("Content-Range") or "").strip()
+                if content_range != expected_range:
+                    raise RuntimeError(
+                        f"Content-Range mismatch for chunk {idx}: got {content_range!r}, expected {expected_range!r}"
+                    )
+                cl_hdr = resp.headers.get("Content-Length")
+                if cl_hdr is not None and cl_hdr.strip().isdigit() and int(cl_hdr.strip()) != expected_len:
+                    raise RuntimeError(
+                        f"Content-Length mismatch for chunk {idx}: got {cl_hdr.strip()}, expected {expected_len}"
+                    )
+
+                # Read strictly bounded to expected_len + 1 (1-byte overrun sentinel).
+                limit = expected_len + 1
+                buf = bytearray()
+                while len(buf) < limit:
+                    if cancel_event.is_set():
+                        slot_sem.release()
+                        return
+                    piece = resp.read(min(262144, limit - len(buf)))
+                    if not piece:
+                        break
+                    buf.extend(piece)
+                if len(buf) != expected_len:
+                    raise RuntimeError(
+                        f"Range body length mismatch for chunk {idx}: got {len(buf)}, expected {expected_len}"
+                    )
+            if cancel_event.is_set():
+                slot_sem.release()
+                return
             with ready_cond:
-                ready[idx] = data
+                ready[idx] = bytes(buf)
                 ready_cond.notify_all()
         except BaseException as exc:  # noqa: BLE001
-            with ready_cond:
-                err_box.append(exc)
-                ready_cond.notify_all()
+            record_error(exc)
             slot_sem.release()
 
     def producer() -> None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
             for idx in range(num_chunks):
                 slot_sem.acquire()
-                with ready_cond:
-                    if err_box:
-                        slot_sem.release()
-                        break
+                if cancel_event.is_set():
+                    slot_sem.release()
+                    break
                 ex.submit(fetch_chunk, idx)
+        finally:
+            ex.shutdown(wait=not cancel_event.is_set(), cancel_futures=cancel_event.is_set())
 
     prod_thread = threading.Thread(target=producer, daemon=True)
     prod_thread.start()
@@ -258,6 +313,12 @@ def stream_parallel_ranges(url: str, total_size: int, dest_pipe, workers: int, c
                 chunk = ready.pop(next_idx)
             slot_sem.release()
             dest_pipe.write(chunk)
+    except BaseException:
+        cancel_event.set()
+        # Release slots so producer cannot block on slot_sem while exiting.
+        for _ in range(max_in_flight):
+            slot_sem.release()
+        raise
     finally:
         prod_thread.join(timeout=5.0)
 
