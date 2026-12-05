@@ -29,6 +29,7 @@ import { companySkillService } from "../services/company-skills.ts";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.ts";
+import { waitForRunToSettle } from "./helpers/run-settle.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -38,20 +39,6 @@ if (!embeddedPostgresSupport.supported) {
   console.warn(
     `Skipping embedded Postgres heartbeat runtime skill tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
   );
-}
-
-async function waitForRunToFinish(
-  heartbeat: ReturnType<typeof heartbeatService>,
-  runId: string,
-  timeoutMs = 5_000,
-) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const run = await heartbeat.getRun(runId);
-    if (run && !["queued", "running"].includes(run.status)) return run;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return await heartbeat.getRun(runId);
 }
 
 describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
@@ -285,11 +272,11 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     const heartbeat = heartbeatService(db);
     const firstRun = await heartbeat.invoke(firstAgentId, "on_demand", {}, "manual");
     expect(firstRun).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, firstRun!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, firstRun!.id)).status).toBe("succeeded");
 
     const secondRun = await heartbeat.invoke(secondAgentId, "on_demand", {}, "manual");
     expect(secondRun).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, secondRun!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, secondRun!.id)).status).toBe("succeeded");
 
     const firstSkill = capturedRuns.find((run) => run.agentId === firstAgentId)?.skills
       .find((entry) => entry.key === skillKey);
@@ -319,7 +306,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
 
     const repeatRun = await heartbeat.invoke(firstAgentId, "on_demand", {}, "manual");
     expect(repeatRun).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, repeatRun!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, repeatRun!.id)).status).toBe("succeeded");
     const repeatedSkill = capturedRuns
       .filter((run) => run.agentId === firstAgentId)
       .at(-1)
@@ -334,7 +321,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     await settings.updateExperimental({ enableBetaSkills: false });
     const defaultRun = await heartbeat.invoke(firstAgentId, "on_demand", {}, "manual");
     expect(defaultRun).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, defaultRun!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, defaultRun!.id)).status).toBe("succeeded");
     const defaultSkill = capturedRuns
       .filter((run) => run.agentId === firstAgentId)
       .at(-1)
@@ -361,7 +348,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     await settings.updateExperimental({ enableBetaSkills: true });
     const restoredRun = await heartbeat.invoke(firstAgentId, "on_demand", {}, "manual");
     expect(restoredRun).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, restoredRun!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, restoredRun!.id)).status).toBe("succeeded");
     const restoredSkill = capturedRuns
       .filter((run) => run.agentId === firstAgentId)
       .at(-1)
@@ -455,7 +442,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     const heartbeat = heartbeatService(db);
     const run = await heartbeat.invoke(agentId, "on_demand", {}, "manual");
     expect(run).not.toBeNull();
-    expect((await waitForRunToFinish(heartbeat, run!.id))?.status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, run!.id)).status).toBe("succeeded");
 
     const captured = capturedRuns.find((entry) => entry.agentId === agentId);
     expect(captured?.mcpServers).toHaveLength(1);
