@@ -2113,6 +2113,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return err instanceof HttpError && err.status === 403;
   }
 
+  // Drizzle wraps driver errors in DrizzleQueryError, so the SQLSTATE lives on
+  // `cause.code` and top-level `err.code` is empty. Surface whichever is set.
+  function claimErrorCauseCode(err: unknown): string | undefined {
+    const read = (value: unknown) => {
+      const code = (value as { code?: unknown } | null | undefined)?.code;
+      return typeof code === "string" && code.length > 0 ? code : undefined;
+    };
+    return read((err as { cause?: unknown } | null | undefined)?.cause) ?? read(err);
+  }
+
   // Other 4xx rejections can clear later (a responsible user gets assigned, a
   // conflicting claim finishes). Keep the run queued, but do not let it stop
   // the rest of the queue or startup recovery.
@@ -2261,6 +2271,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+      // Each claim commits its own transaction, so runs claimed earlier in this
+      // loop are already `running`. An unexpected error on a later claim (e.g. a
+      // serialization failure, SQLSTATE 40001, that outlived its retries) must not
+      // skip the executeRun dispatch below, or those runs stay `running` with
+      // nothing executing them. Leave the failed run queued, keep claiming, and
+      // rethrow only after every claimed run has been handed to executeRun so the
+      // caller (e.g. the queued-run-dispatch delivery) still retries.
+      let unexpectedClaimError: { err: unknown } | null = null;
       for (const queuedRun of prioritizedRuns) {
         if (claimedRuns.length >= availableSlots) break;
         let claimed: typeof heartbeatRuns.$inferSelect | null;
@@ -2271,7 +2289,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             rejectedClaims.push({ run: queuedRun, err });
             continue;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
+          if (!isDeferrableClaimRejection(err)) {
+            logger.error(
+              {
+                err,
+                causeCode: claimErrorCauseCode(err),
+                runId: queuedRun.id,
+                agentId: queuedRun.agentId,
+                companyId: queuedRun.companyId,
+              },
+              "queued heartbeat run claim failed; leaving it queued and continuing with the rest of the queue",
+            );
+            unexpectedClaimError ??= { err };
+            continue;
+          }
           logger.warn(
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
@@ -2280,7 +2311,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         if (claimed) claimedRuns.push(claimed);
       }
-      if (claimedRuns.length === 0) return [];
+      if (claimedRuns.length === 0) {
+        if (unexpectedClaimError) throw unexpectedClaimError.err;
+        return [];
+      }
 
       for (const claimedRun of claimedRuns) {
         const execution = executeRun(claimedRun.id).catch((err) => {
@@ -2300,6 +2334,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           activeRunExecutionPromises.delete(execution);
         });
       }
+      if (unexpectedClaimError) throw unexpectedClaimError.err;
       return claimedRuns;
     }).finally(async () => {
       // Dispatch promoted inputs after the agent start lock is released.
