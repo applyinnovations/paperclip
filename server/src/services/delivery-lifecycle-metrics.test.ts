@@ -2,6 +2,9 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
 import {
+  APPROVAL_DECISIONS_QUERY,
+  APPROVAL_WAIT_BUCKETS,
+  APPROVALS_PENDING_QUERY,
   ISSUE_THROUGHPUT_QUERY,
   queryDeliveryLifecycleSnapshot,
   registerDeliveryLifecycleMetrics,
@@ -73,7 +76,58 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
     { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running" },
     { company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "paused" },
   ],
+  approvalsPending: [
+    { company_id: "c1", company: "Acme Corp", kind: "board_stage", priority: "high", cnt: 3, oldest_waiting_seconds: 5400 },
+    { company_id: "c1", company: "Acme Corp", kind: "governance", priority: "none", cnt: 1, oldest_waiting_seconds: 120 },
+  ],
+  approvalDecisions: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      kind: "board_stage",
+      outcome: "approved",
+      cnt: 10,
+      wait_count: 9,
+      wait_sum_seconds: 50_000,
+      // Cumulative counts for le=300,900,3600,14400,43200,86400,259200.
+      wait_buckets: [1, 2, 4, 6, 8, 9, 9],
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      kind: "board_stage",
+      outcome: "changes_requested",
+      cnt: 4,
+      wait_count: 4,
+      wait_sum_seconds: 4_000,
+      wait_buckets: [0, 2, 4, 4, 4, 4, 4],
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      kind: "governance",
+      outcome: "rejected",
+      cnt: 2,
+      wait_count: 0,
+      wait_sum_seconds: 0,
+      wait_buckets: [0, 0, 0, 0, 0, 0, 0],
+    },
+  ],
 };
+
+function sqlText(query: { queryChunks: unknown[] }): string {
+  return query.queryChunks
+    .map((chunk) => {
+      if (typeof chunk === "object" && chunk !== null && "value" in chunk) {
+        return (chunk as { value: string[] }).value.join("");
+      }
+      if (typeof chunk === "object" && chunk !== null && "queryChunks" in chunk) {
+        return sqlText(chunk as { queryChunks: unknown[] });
+      }
+      return "";
+    })
+    .join("");
+}
 
 describe("delivery lifecycle metrics", () => {
   it("exports issue phases, monotonic throughput, assignee queues, and run totals with caching", async () => {
@@ -219,7 +273,7 @@ describe("delivery lifecycle metrics", () => {
     expect(sqlText).toContain("coalesce(al.details->>'createdByRequest', 'true') <> 'false'");
     expect(sqlText).toContain("al.action IN ('issue.created', 'issue.child_created', 'issue.updated')");
 
-    // Verify queryDeliveryLifecycleSnapshot wires all five SQL queries including ISSUE_THROUGHPUT_QUERY.
+    // Verify queryDeliveryLifecycleSnapshot wires all seven SQL queries, including ISSUE_THROUGHPUT_QUERY and the two approval queries.
     const executed: unknown[] = [];
     const fakeDb = {
       execute: vi.fn(async (q: unknown) => {
@@ -235,7 +289,9 @@ describe("delivery lifecycle metrics", () => {
     expect(snap.issueThroughput).toEqual([
       { company_id: "c1", company: "Acme Corp", created_events: 2, completed_events: 1 },
     ]);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(5);
+    expect(executed).toContain(APPROVALS_PENDING_QUERY);
+    expect(executed).toContain(APPROVAL_DECISIONS_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(7);
     expect(snap.agents).toEqual([]);
   });
 
@@ -265,5 +321,136 @@ describe("delivery lifecycle metrics", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("exports bounded approval queue gauges, monotonic decisions, and a wait histogram", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, { loadSnapshot: async () => SAMPLE_SNAPSHOT });
+
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+    expect(body).toContain("# TYPE paperclip_approvals_pending gauge");
+    expect(body).toContain("# TYPE paperclip_approvals_oldest_waiting_seconds gauge");
+    expect(body).toContain("# TYPE paperclip_approvals_decisions_total counter");
+    expect(body).toContain("# TYPE paperclip_approvals_wait_duration_seconds histogram");
+
+    expect(body).toContain('paperclip_approvals_pending{company_id="c1",company="Acme Corp",kind="board_stage",priority="high"} 3');
+    expect(body).toContain('paperclip_approvals_pending{company_id="c1",company="Acme Corp",kind="governance",priority="none"} 1');
+    expect(body).toContain('paperclip_approvals_oldest_waiting_seconds{company_id="c1",company="Acme Corp",kind="board_stage",priority="high"} 5400');
+    expect(body).toContain('paperclip_approvals_decisions_total{company_id="c1",company="Acme Corp",kind="board_stage",outcome="approved"} 10');
+    expect(body).toContain('paperclip_approvals_decisions_total{company_id="c1",company="Acme Corp",kind="board_stage",outcome="changes_requested"} 4');
+    expect(body).toContain('paperclip_approvals_decisions_total{company_id="c1",company="Acme Corp",kind="governance",outcome="rejected"} 2');
+
+    const approvedLabels = 'company_id="c1",company="Acme Corp",kind="board_stage",outcome="approved"';
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_bucket{${approvedLabels},le="300"} 1`);
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_bucket{${approvedLabels},le="3600"} 4`);
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_bucket{${approvedLabels},le="259200"} 9`);
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_bucket{${approvedLabels},le="+Inf"} 9`);
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_sum{${approvedLabels}} 50000`);
+    expect(body).toContain(`paperclip_approvals_wait_duration_seconds_count{${approvedLabels}} 9`);
+    // Decisions without a known stage-entry time are counted but never observed.
+    expect(body).not.toContain('paperclip_approvals_wait_duration_seconds_count{company_id="c1",company="Acme Corp",kind="governance",outcome="rejected"}');
+
+    // Bounded labels only: no issue, approval, PR, or user identifiers.
+    for (const line of body.split("\n").filter((l) => l.startsWith("paperclip_approvals_"))) {
+      const keys = [...line.matchAll(/([a-z_]+)="/g)].map((m) => m[1]);
+      for (const key of keys) {
+        expect(["company_id", "company", "kind", "priority", "outcome", "le"]).toContain(key);
+      }
+    }
+  });
+
+  it("drops stale approval gauge series when the queue drains", async () => {
+    let clock = 0;
+    let current: DeliveryLifecycleSnapshot = SAMPLE_SNAPSHOT;
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 1_000,
+      now: () => clock,
+      loadSnapshot: async () => current,
+    });
+    expect(await registry.metrics()).toContain('kind="board_stage",priority="high"} 3');
+
+    clock += 2_000;
+    current = { ...SAMPLE_SNAPSHOT, approvalsPending: [] };
+    const after = await registry.metrics();
+    assertValidPrometheusExposition(after);
+    expect(after).not.toContain("paperclip_approvals_pending{");
+    expect(after).not.toContain("paperclip_approvals_oldest_waiting_seconds{");
+    expect(after).toContain('paperclip_approvals_decisions_total{company_id="c1",company="Acme Corp",kind="board_stage",outcome="approved"} 10');
+  });
+
+  it("normalizes approval rows to bounded label values and aligned histogram buckets", async () => {
+    const fakeDb = {
+      execute: vi.fn(async (q: unknown) => {
+        if (q === APPROVALS_PENDING_QUERY) {
+          return [
+            { company_id: "c1", company: "Acme Corp", kind: "board_stage", priority: "urgent", cnt: "2", oldest_waiting_seconds: "61.5" },
+          ];
+        }
+        if (q === APPROVAL_DECISIONS_QUERY) {
+          return {
+            rows: [
+              {
+                company_id: "c1",
+                company: "Acme Corp",
+                kind: "governance",
+                outcome: "changes_requested",
+                cnt: "3",
+                wait_count: "2",
+                wait_sum_seconds: "1200",
+                le_300: "1",
+                le_900: "1",
+                le_3600: "2",
+                le_14400: "2",
+                le_43200: "2",
+                le_86400: "2",
+                le_259200: "2",
+              },
+              // Unknown outcomes are dropped, never coerced into a real outcome series.
+              { company_id: "c1", company: "Acme Corp", kind: "board_stage", outcome: "bogus", cnt: "5" },
+            ],
+          };
+        }
+        return [];
+      }),
+    };
+    const snap = await queryDeliveryLifecycleSnapshot(fakeDb as never);
+    expect(fakeDb.execute).toHaveBeenCalledWith(APPROVALS_PENDING_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledWith(APPROVAL_DECISIONS_QUERY);
+    expect(snap.approvalsPending).toEqual([
+      { company_id: "c1", company: "Acme Corp", kind: "board_stage", priority: "none", cnt: 2, oldest_waiting_seconds: 61.5 },
+    ]);
+    expect(snap.approvalDecisions).toEqual([
+      {
+        company_id: "c1",
+        company: "Acme Corp",
+        kind: "governance",
+        outcome: "changes_requested",
+        cnt: 3,
+        wait_count: 2,
+        wait_sum_seconds: 1200,
+        wait_buckets: [1, 1, 2, 2, 2, 2, 2],
+      },
+    ]);
+    expect(APPROVAL_WAIT_BUCKETS).toEqual([300, 900, 3600, 14400, 43200, 86400, 259200]);
+  });
+
+  it("approval SQL measures waits from stage entry and uses append-only decision sources", () => {
+    const pending = sqlText(APPROVALS_PENDING_QUERY as never);
+    expect(pending).toContain("issues.status = 'in_review'");
+    expect(pending).toContain("issues.execution_state->'currentParticipant'->>'type' = 'user'");
+    expect(pending).toContain("'approval.resubmitted'");
+    expect(pending).toContain("a.status = 'pending'");
+    expect(pending).toContain("a.type <> 'issue_execution_stage'");
+    expect(pending).toContain("entry.details->'executionState'->>'currentStageId'");
+    expect(pending).not.toMatch(/issues\.created_at/);
+
+    const decisions = sqlText(APPROVAL_DECISIONS_QUERY as never);
+    expect(decisions).toContain("FROM issue_execution_decisions d");
+    expect(decisions).toContain("d.actor_user_id IS NOT NULL");
+    expect(decisions).toContain("al.action IN ('approval.approved', 'approval.rejected', 'approval.revision_requested')");
+    expect(decisions).toContain("AS le_259200");
+    expect(decisions).not.toMatch(/issues\.created_at/);
   });
 });

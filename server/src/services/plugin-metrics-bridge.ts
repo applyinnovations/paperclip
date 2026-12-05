@@ -13,6 +13,9 @@
  *   `_sink: "prometheus"`) control storage without being exported as labels.
  * - Cardinality is bounded per plugin (`maxSeriesPerPlugin`) and gauges expire
  *   after `gaugeTtlMs` so transient labels never grow time-series counts unboundedly.
+ * - Known plugin families with a fixed contract (`BOUNDED_PLUGIN_METRIC_SCHEMAS`)
+ *   only keep their allowlisted label keys and reject unknown enum values, so
+ *   dashboards can rely on strictly bounded label sets (no PR/issue/user IDs).
  */
 
 export type PluginMetricKind = "gauge" | "counter";
@@ -36,8 +39,43 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_agents",
   "paperclip_delivery_metrics_snapshot_timestamp_seconds",
   "paperclip_delivery_metrics_refresh_failures_total",
+  "paperclip_approvals_pending",
+  "paperclip_approvals_oldest_waiting_seconds",
+  "paperclip_approvals_decisions_total",
+  "paperclip_approvals_wait_duration_seconds",
+  "paperclip_approvals_wait_duration_seconds_bucket",
+  "paperclip_approvals_wait_duration_seconds_sum",
+  "paperclip_approvals_wait_duration_seconds_count",
   "nodejs_array_buffers_bytes",
 ]);
+
+export interface BoundedPluginMetricSchema {
+  kind: PluginMetricKind;
+  /** Label keys retained on the series; any other tag is stripped. */
+  labelKeys: readonly string[];
+  /** Labels that must be present with one of the listed values. */
+  enumLabels?: Readonly<Record<string, readonly string[]>>;
+}
+
+export const GITHUB_APPROVAL_GATE_PRS_METRIC = "paperclip_github_approval_gate_prs";
+
+/** Open PRs tracked by the GitHub plugin approval gate, by gate state. */
+export const GITHUB_APPROVAL_GATE_PR_STATES = [
+  "ready_for_board",
+  "dirty_conflict",
+  "ci_pending_or_failed",
+  "implementer_unknown",
+  "awaiting_code_review",
+  "approved_awaiting_merge",
+] as const;
+
+export const BOUNDED_PLUGIN_METRIC_SCHEMAS: Readonly<Record<string, BoundedPluginMetricSchema>> = {
+  [GITHUB_APPROVAL_GATE_PRS_METRIC]: {
+    kind: "gauge",
+    labelKeys: ["company_id", "company", "state"],
+    enumLabels: { state: GITHUB_APPROVAL_GATE_PR_STATES },
+  },
+};
 
 export interface PluginMetricsBridgeOptions {
   /** Maximum distinct (metric, labels) series retained per plugin. Default 2000. */
@@ -147,6 +185,12 @@ export class PluginMetricsBridge {
     const kind: PluginMetricKind = tags?._type === "counter" ? "counter" : "gauge";
     if (kind === "counter" && value < 0) return false;
 
+    const schema = BOUNDED_PLUGIN_METRIC_SCHEMAS[metricName];
+    if (schema && (schema.kind !== kind || !this.matchesSchemaEnums(schema, tags))) {
+      this.droppedByPlugin.set(pluginId, (this.droppedByPlugin.get(pluginId) ?? 0) + 1);
+      return false;
+    }
+
     const ts = this.now();
     const existingFamilyKind = this.familyKinds.get(metricName);
     if (existingFamilyKind && existingFamilyKind !== kind) {
@@ -167,6 +211,7 @@ export class PluginMetricsBridge {
         if (added >= this.maxLabelsPerSeries) break;
         const safeKey = sanitizeLabelKey(key);
         if (!safeKey) continue;
+        if (schema && !schema.labelKeys.includes(safeKey)) continue;
         const rawVal = tags[key];
         if (rawVal === undefined || rawVal === null) continue;
         labels[safeKey] = String(rawVal).slice(0, this.maxLabelValueLength);
@@ -200,6 +245,14 @@ export class PluginMetricsBridge {
 
     this.familyKinds.set(metricName, kind);
     bucket.set(fp, { metricName, kind, labels, value, updatedAt: ts });
+    return true;
+  }
+
+  private matchesSchemaEnums(schema: BoundedPluginMetricSchema, tags?: Record<string, string> | null): boolean {
+    for (const [key, allowed] of Object.entries(schema.enumLabels ?? {})) {
+      const raw = tags?.[key];
+      if (raw === undefined || raw === null || !allowed.includes(String(raw))) return false;
+    }
     return true;
   }
 
