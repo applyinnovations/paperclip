@@ -61,7 +61,7 @@ import {
   issueService,
 } from "./issues.js";
 import { attentionIssueCondition, executionIssueCondition } from "./issue-visibility.js";
-import { listPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
+import { isChangesRequestedReviewHandoff, listPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -1744,6 +1744,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             state.currentParticipant?.type === "user" &&
             Boolean(state.currentStageId) &&
             (state.currentStageType === "approval" || state.currentStageType === "review") &&
+            !isChangesRequestedReviewHandoff(state) &&
             reviewAttentionByIssueId.get(review.id)?.state !== "stalled"
           );
         })
@@ -1788,9 +1789,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               nextStepSummary?: string | null;
             }
           | undefined;
+        // An exhausted agent review loop handed to a human is their assigned
+        // task, not an approve card: it deep-links to the issue.
+        const changesRequestedHandoff = isChangesRequestedReviewHandoff(state);
         const humanStageInline = Boolean(
           !stalled &&
             hasHumanParticipant &&
+            !changesRequestedHandoff &&
             state?.currentStageId &&
             (state.currentStageType === "approval" || state.currentStageType === "review"),
         );
@@ -1822,6 +1827,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               .filter(Boolean).join(" ")
             : pendingApprovalId
             ? "Issue is in review with a linked pending approval."
+            : hasHumanParticipant && changesRequestedHandoff
+              ? "Agent review rounds ran out with changes still requested; escalated to you."
             : hasHumanParticipant
               ? [
                   state?.currentStageType === "approval"

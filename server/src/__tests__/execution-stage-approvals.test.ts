@@ -910,4 +910,88 @@ describePostgres("unified execution-stage approvals", () => {
       await db.delete(issues).where(eq(issues.id, reopenedIssueId));
     }
   });
+
+  it("never projects a changes-requested review handed to a human as an approval card", async () => {
+    const reviewStageId = randomUUID();
+    const policy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }],
+        },
+      ],
+    };
+    const pendingOnHuman = (overrides: Partial<IssueExecutionState>): IssueExecutionState => ({
+      status: "pending",
+      currentStageId: reviewStageId,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "user", agentId: null, userId: "board-user-1" },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 3,
+      ...overrides,
+    });
+    const insertIssue = (identifier: string, state: IssueExecutionState) => {
+      const id = randomUUID();
+      return db.insert(issues).values({
+        id,
+        companyId,
+        projectId,
+        identifier,
+        title: identifier,
+        priority: "high",
+        status: "in_review",
+        assigneeUserId: "board-user-1",
+        assigneeAgentId: null,
+        createdByAgentId: engineerId,
+        executionPolicy: policy as unknown as Record<string, unknown>,
+        executionState: state as unknown as Record<string, unknown>,
+      }).then(() => id);
+    };
+    const badgesBefore = await sidebarBadgeService(db).get(companyId);
+    // Agent review rounds ran out with changes still requested.
+    const exhaustedId = await insertIssue("AP-120", pendingOnHuman({}));
+    // A human reviewer's own changes request resets the counter, so their
+    // re-review after resubmission is still an approval card.
+    const humanRereviewId = await insertIssue("AP-121", pendingOnHuman({ changesRequestedCount: 0 }));
+
+    try {
+      const exhaustedApprovalId = formatIssueExecutionStageApprovalId(exhaustedId, reviewStageId);
+      const humanRereviewApprovalId = formatIssueExecutionStageApprovalId(humanRereviewId, reviewStageId);
+
+      const listRes = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
+      expect(listRes.status).toBe(200);
+      const ids = (listRes.body as Array<{ id: string }>).map((item) => item.id);
+      expect(ids).not.toContain(exhaustedApprovalId);
+      expect(ids).toContain(humanRereviewApprovalId);
+
+      const badges = await sidebarBadgeService(db).get(companyId);
+      expect(badges.approvals).toBe(badgesBefore.approvals + 1);
+
+      const detailRes = await request(app).get(`/api/approvals/${exhaustedApprovalId}`);
+      expect(detailRes.status).toBe(404);
+
+      // The human still sees it in the Inbox as their task, not an approve card.
+      const feed = await attentionService(db).list(companyId, {
+        all: true,
+        allowUnscopedAll: true,
+        userId: "board-user-1",
+      });
+      const item = feed.items.find((entry) => entry.subject.id === exhaustedId);
+      expect(item).toBeDefined();
+      expect(item!.inlineResolvable).toBe(false);
+      expect(item!.subject.metadata?.executionStageApprovalId).toBeUndefined();
+    } finally {
+      await db.delete(issues).where(eq(issues.id, exhaustedId));
+      await db.delete(issues).where(eq(issues.id, humanRereviewId));
+    }
+  });
 });
