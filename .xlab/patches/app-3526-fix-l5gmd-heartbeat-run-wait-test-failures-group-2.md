@@ -1,11 +1,11 @@
-# Test-full fixes from nightly `test-full-l5gmd`, group 2 (APP-3526): tailnet detection on every `loadConfig()`, drain-based heartbeat run waits
+# Test-full fixes from nightly `test-full-l5gmd`, group 2 (APP-3526): drain-based heartbeat run waits and mock adapters that close their task
 
 - Branch: `APP-3526-fix-l5gmd-heartbeat-run-wait-test-failures-group-2`
 - PR: [applyinnovations/paperclip#298](https://github.com/applyinnovations/paperclip/pull/298)
-- Upstream status: The `config.ts` fix is upstream's own commit `1d52436bf8` ([paperclipai/paperclip#20843](https://github.com/paperclipai/paperclip/pull/20843)), cherry-picked ahead of the next checkpoint. The test edits are not yet offered
-- Disposition: drop-on-upstream
+- Upstream status: Not yet offered; the edits to upstream's four test files are generic and are to be offered upstream after merge
+- Disposition: keep-minimal
 
-The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed five heartbeat tests (groups 1 and 3: `app-2454-…md`, `app-3489-…md`). Each failure was a wall-clock wait or the 15 s test budget overrunning on a CPU-starved lane:
+The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed group 2 heartbeat tests (groups 1 and 3: `app-2454-…md`, `app-3489-…md`). Each failure was a wall-clock wait or the 15 s test budget overrunning on a CPU-starved lane. The product cause found on the way (a synchronous `tailscale` spawn in `loadConfig()`) is upstream's fix, carried separately in `app-3526-tailnet-bind-detection-upstream-cherry-pick.md`.
 
 | File | Nightly failure |
 | --- | --- |
@@ -18,9 +18,8 @@ The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed five heartbeat tes
 
 ## What changed
 
-- `server/src/config.ts` (product bug, upstream's fix): `loadConfig()` ran `tailscale ip -4` through `execFileSync` on every call, and `getStorageService()` calls it on every use (APP-3427). A CPU profile of the three-siblings test showed 2.0 s of its 8 s on-CPU time in that synchronous spawn, with the event loop blocked for all of it. Upstream's `1d52436bf8` detects the address only when the bind reads it, once per process. It is cherry-picked with `-x` and its regression test and benchmark; the only conflict was context (our `parseStrictBooleanEnv` next to the new cache variable).
 - `heartbeat-workspace-busy`, `heartbeat-dependency-scheduling`: the mock adapters left each finished task `in_progress` with no disposition, so recovery scheduled an owner `issue_disposition_repair` run (and a retry of it) after every successful run, and each test's drains waited for those too. The adapters now close the task, as a real run would and as another test in `heartbeat-dependency-scheduling` already did. Only the runs each test is about remain: three-siblings went from 14-30 s to 6-13 s, blocked-descendants from 8-15 s to about 5 s, on a 4-CPU sandbox at load 35-50.
-- `heartbeat-runtime-skills`, `heartbeat-worktree-suppression`, `heartbeat-plugin-environment`, `heartbeat-dependency-scheduling`: run-status deadlines (5 s loops, `vi.waitFor` with 5-10 s, `waitForCondition` with 3-10 s, `waitForRunExecutionDrain`'s 5 s default) are replaced by `waitForRunToSettle` (new fork-only `server/src/__tests__/helpers/run-settle.ts`), which waits on `drainActiveRunExecutions()`, or by a direct drain. A run that never settles still fails at the test's own timeout.
+- `heartbeat-runtime-skills`, `heartbeat-worktree-suppression`, `heartbeat-plugin-environment`, `heartbeat-dependency-scheduling`: run-status deadlines (5 s loops, `vi.waitFor` with 5-10 s, `waitForCondition` with 3-10 s, `waitForRunExecutionDrain`'s 5 s default) are replaced by `waitForRunToSettle` (new fork-only `server/src/__tests__/helpers/run-settle.ts`), or by a direct drain. The helper returns only after the run is terminal and `drainActiveRunExecutions()` has returned after that read, because the terminal status is written before the completion side effects (issue release and recovery, session state). `helpers/run-settle.test.ts` checks this with a controlled drain. A run that never settles still fails at the test's own timeout.
 - `heartbeat-process-recovery`: the two flag waits become promises the mock resolves where it sets the flag, and the lock-wait poll no longer has `vi.waitFor`'s 1 s default.
 - `heartbeat-workspace-busy`: the 5 s `expect.poll` on the agent's status is a drain and a direct read; the failure-report poll waits on `waitForPendingRunFailureReports()`.
 
@@ -30,8 +29,16 @@ No timeout was raised.
 
 | File | Upstream? | Why it stays |
 | --- | --- | --- |
-| `server/src/config.ts`, `server/src/__tests__/config-tailnet-bind-detection.test.ts`, `server/scripts/benchmark-config-load.ts`, `doc/DEVELOPING.md` | yes | Upstream's commit, byte for byte apart from the `config.ts` context. The next checkpoint brings the same lines and drops it |
-| `heartbeat-runtime-skills`, `heartbeat-worktree-suppression`, `heartbeat-plugin-environment`, `heartbeat-dependency-scheduling` tests | yes (tests) | The failing cases are upstream's own and unchanged upstream at `master`. The edits replace their wait helpers and keep every assertion, apart from the worktree test's `lastRunId === runId` poll condition: that run is followed by an `issue_review_path_lost` run, so after a full drain the runtime state rightly points at the follow-up |
-| `heartbeat-workspace-busy`, `heartbeat-process-recovery` tests, `helpers/run-settle.ts` | no | Fork-only files; no upstream footprint |
+| `heartbeat-runtime-skills`, `heartbeat-worktree-suppression`, `heartbeat-plugin-environment`, `heartbeat-dependency-scheduling` tests | yes (upstream test files) | See "Why `keep-minimal` inside upstream tests" |
+| `heartbeat-workspace-busy`, `heartbeat-process-recovery` tests, `helpers/run-settle.ts`, `helpers/run-settle.test.ts` | no | Fork-only files; no upstream footprint |
 
-Drop the `config.ts` rows on the checkpoint that contains `1d52436bf8`. Offer the test edits upstream after merge; take upstream's version of those tests if it changes them first.
+### Why `keep-minimal` inside upstream tests
+
+The failing cases are upstream's own tests, unchanged at upstream `master`, and no upstream change replaces their waits. A seam cannot fix them:
+
+- The defect is the wait inside each test body (a wall-clock deadline). A fork-only file can only add tests. To move the fix out, we would have to copy the four upstream tests into fork files and skip or delete the originals. That is a larger edit to the same upstream files, and the copies would drift from upstream.
+- CI-environment fixes go in `.xlab/ci.sh`, but these tests fail because of their deadlines on a loaded lane, not because the environment differs from upstream's runner.
+
+So the edits stay minimal and in place. They change the wait calls and add one import of the fork-only helper per file. `heartbeat-dependency-scheduling` also has its mock adapter close the task in the blocked-descendants case (two `issues` updates), which is the test-data fix described above. Every assertion is kept, apart from the worktree test's `lastRunId === runId` poll condition: that run is followed by an `issue_review_path_lost` run, so after a full drain the runtime state rightly points at the follow-up, and the test still asserts that follow-up run exists.
+
+**Removal:** offer the four upstream test edits upstream (with `run-settle.ts`) after merge. If upstream takes them or changes those tests first, take upstream's version at the checkpoint and delete those rows.
