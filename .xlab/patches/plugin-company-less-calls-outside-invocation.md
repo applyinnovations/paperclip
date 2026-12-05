@@ -1,6 +1,6 @@
 # Company-less plugin host calls succeed outside a host-issued invocation
 
-- Branch: `APP-3729-fix-production-plugin-invocation-scope-failures-after-d2d37532-promotion`
+- Branch: `APP-3729-fix-production-plugin-invocation-scope-failures-after-d2d37532-promotion` ([#307](https://github.com/applyinnovations/paperclip/pull/307))
 - Upstream status: Not yet offered
 
 Upstream #22973 (carried in checkpoint `d2d37532`) made `dispatchWorkerRequest` refuse every worker→host call whose invocation scope is missing or unknown. Before it, only calls that act on company data were refused: the SDK gate (`requireInvocationCompanyScope`, `resolveRequiredCompanyId` in `host-client-factory.ts`) checks `invalidInvocationScope` only when the call names a company or takes its company from the scope. `contextForWorkerMessage` marks any un-echoed call as invalid while any invocation is in flight. As a result, a scheduled job or background loop that ran beside an event delivery lost every `http.fetch`, `metrics.write` and instance-scoped `state.get` call. In production after the promotion, a plugin's scheduled jobs failed with `-32005`, with about 1.9 denials a second (APP-3729).
