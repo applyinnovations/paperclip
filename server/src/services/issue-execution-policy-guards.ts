@@ -14,6 +14,11 @@ import {
   hydrateLegacyCycleDecisionIds,
   type ExecutionPolicyDecisionLike,
 } from "./issue-execution-policy.js";
+import {
+  assertReviewedShaRelaxAllowed,
+  reviewedShaRelaxedStageIds,
+  type ReviewedShaRelaxRequest,
+} from "./reviewed-sha-relax.js";
 
 const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Cannot transition this issue to done or complete its execution policy while required review or approval stages " +
@@ -22,7 +27,10 @@ const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
 
 const PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Agents cannot remove or replace unsatisfied review or approval stages in executionPolicy. " +
-  'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead.';
+  'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead. ' +
+  "The one exception: an agent above the assignee in the chain of command (not the assignee, an implementer or a stage " +
+  "participant) may turn requireReviewedSha off, changing nothing else, on an issue that owns no pull request, with " +
+  "the reason as the comment in the same request.";
 
 async function loadRecordedStageDecisions(
   db: Db,
@@ -137,6 +145,11 @@ export async function assertAgentExecutionPolicyStagesSatisfied(
 /**
  * Enforce that an agent cannot bypass required review/approval stages by stripping
  * or replacing unsatisfied stages from `executionPolicy`.
+ *
+ * The one exception (APP-3751): when the only change is turning
+ * `requireReviewedSha` off and `reviewedShaRelax` is given, the relax rules in
+ * `reviewed-sha-relax.ts` decide, and the relaxed stage ids are returned for
+ * the caller's activity entry. Otherwise returns `null`.
  */
 export async function assertAgentExecutionPolicyStagesNotRemoved(
   db: Db,
@@ -146,13 +159,14 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     previousPolicy: IssueExecutionPolicy | null;
     nextPolicy: IssueExecutionPolicy | null;
     executionState: IssueExecutionState | null;
+    reviewedShaRelax?: ReviewedShaRelaxRequest;
   },
-): Promise<void> {
+): Promise<{ relaxedStageIds: string[] } | null> {
   const removedStages = hasRemovedRequiredExecutionStages(
     input.previousPolicy,
     input.nextPolicy,
   );
-  if (removedStages.length === 0 || !input.previousPolicy) return;
+  if (removedStages.length === 0 || !input.previousPolicy) return null;
 
   const recorded = await loadRecordedStageDecisions(db, {
     companyId: input.companyId,
@@ -165,10 +179,21 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     executionState: input.executionState,
   });
 
-  if (!evaluation.satisfied) {
-    throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
-      code: "execution_policy_stages_protected",
-      unsatisfiedStages: evaluation.unsatisfiedStages,
+  if (evaluation.satisfied) return null;
+
+  const relaxedStageIds = reviewedShaRelaxedStageIds(input.previousPolicy, input.nextPolicy);
+  if (relaxedStageIds && input.reviewedShaRelax) {
+    await assertReviewedShaRelaxAllowed(db, {
+      companyId: input.companyId,
+      issueId: input.issueId,
+      stages: input.previousPolicy.stages.filter((stage) => relaxedStageIds.includes(stage.id)),
+      request: input.reviewedShaRelax,
     });
+    return { relaxedStageIds };
   }
+
+  throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
+    code: "execution_policy_stages_protected",
+    unsatisfiedStages: evaluation.unsatisfiedStages,
+  });
 }
