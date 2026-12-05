@@ -63,6 +63,7 @@ import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-acces
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
+import { findRuntimeProviderAccess, runtimeProviderAccessInstruction } from "./runtime-provider-access.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 
 type ConnectionRunClaims = Pick<RuntimeToolsTokenClaims, "sub" | "company_id" | "run_id" | "responsible_user_id">;
@@ -670,6 +671,12 @@ export function connectionIntentService(db: Db) {
       if (matches.length) return discoverySuggestions([...ranked(), ...matches]);
     }
     if (!alternatives.length) return rankedResult(true);
+    // An operator-run MCP server (or the GitHub App) already serves this app.
+    // Asking the board to pick an external provider would be a bogus prompt.
+    const runtime = await findRuntimeProviderAccess(db, { companyId: run.companyId, agentId: agent.id, serviceSlug: targetService,
+      responsibleUserId: run.responsibleUserId, runId: run.id });
+    // Search stays read-only; creating the question is what gets refused and logged.
+    if (runtime) return { version: 1, query, results: [], instruction: runtimeProviderAccessInstruction(runtime, targetName) };
     const question = aggregatorProviderQuestion(targetService, targetName, alternatives);
     const latest = previous[0];
     if (latest && (latest.status === "pending" || !options.retryProviderChoice)) {
@@ -723,6 +730,8 @@ export function connectionIntentService(db: Db) {
     )).orderBy(desc(issueThreadInteractions.createdAt));
     return rows.filter(row => (!row.addresseeUserId || row.addresseeUserId === userId)
       && (!row.resolvedByUserId || row.resolvedByUserId === userId)
+      // A system withdrawal (the provider was already connected) is not a user decline.
+      && !(row.status === "cancelled" && !row.resolvedByUserId && !row.resolvedByAgentId)
       && askUserQuestionsPayloadSchema.safeParse(row.payload).success
       && (row.payload as { questions: Array<{ id: string }> }).questions.some(question => question.id === questionId));
   }
@@ -879,6 +888,27 @@ export function connectionIntentService(db: Db) {
         interactionId: null,
         instruction: isRemoteMcpConnectorId(app.slug) ? aggregatorContinuationInstruction(app.slug, upstreamService?.name ?? "The requested app") : options.purpose === "channel" ? "An active AgentMail inbox is assigned to you. Use agentmail_inboxes to read its address; do not request another connection." : options.purpose === "ai" ? `${app.name} authentication is available for the next execution.` : `${app.name} is connected. Use its installed tools; a native continuation will refresh tools if needed.`,
       };
+    }
+    // GitHub through the operator GitHub App and operator-run MCP servers (for
+    // example Grafana) are already connected without a tool connection row. A
+    // card would ask the board to connect something that works; the agent's
+    // failure is a runtime, MCP or credential fault instead.
+    if (!options.purpose && !accessRequest && !options.connectionId && !options.toolNames?.length) {
+      const target = upstreamService ?? { slug: app.slug, name: app.name };
+      const runtime = await findRuntimeProviderAccess(db, { companyId: context.run.companyId, agentId: context.agent.id, serviceSlug: target.slug,
+        responsibleUserId: context.run.responsibleUserId, runId: context.run.id });
+      if (runtime) {
+        await logActivity(db, {
+          companyId: context.run.companyId, actorType: "agent", actorId: context.agent.id,
+          agentId: context.agent.id, runId: context.run.id,
+          action: "connection.request_suppressed", entityType: "issue", entityId: context.issue.id,
+          details: { serviceSlug: target.slug, requestedService: app.slug, runtimeAccess: runtime.kind,
+            ...(runtime.kind === "run_mcp_server" ? { runMcpServer: runtime.serverName } : {}),
+            reason: "provider_already_connected" },
+        });
+        return { version: 1, service: app.slug, state: "ready", connectionId: null, interactionId: null,
+          instruction: runtimeProviderAccessInstruction(runtime, target.name) };
+      }
     }
     // Missing profile entries can be reviewed in a scoped access card. Acceptance
     // still revalidates every tool and refuses explicit policy denials.
