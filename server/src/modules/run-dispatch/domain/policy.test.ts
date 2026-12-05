@@ -445,6 +445,71 @@ describe("decideQueuedRunStaleness", () => {
     expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
   });
 
+  describe("run queued before its issue was deferred or closed", () => {
+    const QUEUED = new Date("2026-12-03T20:11:00.000Z");
+    const MOVED = new Date("2026-12-05T05:44:00.000Z");
+
+    it.each([
+      { issueStatus: "backlog", errorCode: "issue_deferred" },
+      { issueStatus: "done", errorCode: "issue_terminal_status" },
+      { issueStatus: "cancelled", errorCode: "issue_terminal_status" },
+    ])("cancels a comment wake queued before the move to $issueStatus", ({ issueStatus, errorCode }) => {
+      const decision = decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus,
+        wakeReason: "issue_commented",
+        wakeCommentIdPresent: true,
+        runQueuedAt: QUEUED,
+        issueStatusEnteredAt: MOVED,
+      }, NOW);
+      expect(decision).toMatchObject({
+        stale: true,
+        errorCode,
+        reason: `Cancelled because the issue moved to ${issueStatus} after this run was queued`,
+      });
+    });
+
+    it.each(["backlog", "done", "cancelled"])("keeps a comment wake queued after the move to %s", (issueStatus) => {
+      expect(decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus,
+        wakeReason: "issue_comment_mentioned",
+        wakeCommentIdPresent: true,
+        runQueuedAt: new Date(MOVED.getTime() + 1_000),
+        issueStatusEnteredAt: MOVED,
+      }, NOW)).toEqual({ stale: false });
+    });
+
+    it("leaves a backlog run alone when the move time is unknown", () => {
+      expect(decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus: "backlog",
+        runQueuedAt: QUEUED,
+        issueStatusEnteredAt: null,
+      }, NOW)).toEqual({ stale: false });
+    });
+
+    it("does not apply to actionable statuses", () => {
+      expect(decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus: "todo",
+        runQueuedAt: QUEUED,
+        issueStatusEnteredAt: MOVED,
+      }, NOW)).toEqual({ stale: false });
+    });
+
+    it("keeps the verified onboarding report exception", () => {
+      expect(decideQueuedRunStaleness({
+        ...baseStalenessFacts(),
+        issueStatus: "done",
+        wakeReason: "issue_children_completed",
+        isCompletedOnboardingHandoffWake: true,
+        runQueuedAt: QUEUED,
+        issueStatusEnteredAt: MOVED,
+      }, NOW)).toEqual({ stale: false });
+    });
+  });
+
   it("allows resume intent to bypass a terminal status", () => {
     const facts: QueuedRunFacts = {
       ...baseStalenessFacts(),

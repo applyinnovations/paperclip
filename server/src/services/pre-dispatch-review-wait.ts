@@ -20,6 +20,7 @@ const staleDispatchReconciliationExemptions = {
   issue_blocked: true,
   issue_execution_lock_changed: true,
   issue_terminal_status: true,
+  issue_deferred: true,
   issue_review_participant_changed: true,
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,

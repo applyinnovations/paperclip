@@ -118,7 +118,8 @@ export type QueuedRunStalenessErrorCode =
   | "issue_execution_lock_changed"
   | "issue_blocked"
   | "issue_review_participant_changed"
-  | "issue_continuation_waiting_on_review";
+  | "issue_continuation_waiting_on_review"
+  | "issue_deferred";
 
 export type StalenessDecision =
   | { stale: false }
@@ -167,7 +168,44 @@ export type QueuedRunFacts = {
   retryReason: string | null;
 
   reviewParticipant: ReviewParticipantFacts;
+
+  /** When the run row was queued. */
+  runQueuedAt?: Date | null;
+  /**
+   * When the issue last entered its current status. Only read for backlog,
+   * done and cancelled; null when the transition time is unknown.
+   */
+  issueStatusEnteredAt?: Date | null;
 };
+
+/** Statuses in which an issue is not actionable work. */
+export const DEFERRED_OR_CLOSED_ISSUE_STATUSES: readonly string[] = ["backlog", "done", "cancelled"];
+
+/**
+ * A run queued before its issue moved to backlog, done or cancelled was asked
+ * for work the issue no longer wants. Wakes queued after that move (a mention
+ * on a closed task, an explicit resume) are judged by the later rules.
+ */
+function decideQueuedBeforeDeferral(facts: QueuedRunFacts): StalenessDecision {
+  const status = facts.issueStatus;
+  if (!status || !DEFERRED_OR_CLOSED_ISSUE_STATUSES.includes(status)) return { stale: false };
+  if (!facts.runQueuedAt || !facts.issueStatusEnteredAt) return { stale: false };
+  if (facts.runQueuedAt.getTime() >= facts.issueStatusEnteredAt.getTime()) return { stale: false };
+  // Preserves the verified onboarding report exception of the terminal rule.
+  if (facts.isCompletedOnboardingHandoffWake === true &&
+      facts.wakeReason === "issue_children_completed" && status === "done") return { stale: false };
+  return {
+    stale: true,
+    errorCode: status === "backlog" ? "issue_deferred" : "issue_terminal_status",
+    reason: `Cancelled because the issue moved to ${status} after this run was queued`,
+    details: {
+      issueId: facts.issueId,
+      currentStatus: status,
+      runQueuedAt: facts.runQueuedAt.toISOString(),
+      statusEnteredAt: facts.issueStatusEnteredAt.toISOString(),
+    },
+  };
+}
 
 type OwnershipFacts = {
   runAgentId: string;
@@ -618,6 +656,9 @@ export function decideQueuedRunStaleness(
       reason: "Cancelled because another run owns task execution or checkout before replacement dispatch",
       details: { issueId: facts.issueId, currentExecutionRunId: facts.issueExecutionRunId, currentCheckoutRunId: facts.issueCheckoutRunId ?? null } };
   }
+
+  const deferral = decideQueuedBeforeDeferral(facts);
+  if (deferral.stale) return deferral;
 
   const requiresInProgress = facts.retryReasonKind === "max_turn_continuation";
   const statusOutcome = decideIssueStatus({
