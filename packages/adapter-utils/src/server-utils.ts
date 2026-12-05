@@ -737,6 +737,8 @@ type PaperclipWakeTerminalBlockerStranded = {
   blockedIssueCount: number;
   attempt: number | null;
   maxAttempts: number | null;
+  /** The woken agent is the blocker owner's manager (APP-2066). */
+  escalation: { ownerAgentName: string | null; ownerWakeAttempts: number } | null;
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1408,7 +1410,11 @@ function normalizePaperclipWakeTerminalBlockerStranded(value: unknown): Papercli
   }).filter((issue) => issue.id || issue.identifier);
   const attempt = asNumber(stranded.attempt, 0);
   const maxAttempts = asNumber(stranded.maxAttempts, 0);
+  const escalation = parseObject(stranded.escalation);
   return {
+    escalation: text(escalation.ownerAgentId)
+      ? { ownerAgentName: text(escalation.ownerAgentName), ownerWakeAttempts: Math.max(0, asNumber(escalation.ownerWakeAttempts, 0)) }
+      : null,
     terminalIssueStatus: text(stranded.terminalIssueStatus),
     blockedIssues,
     blockedIssueCount: Math.max(blockedIssues.length, asNumber(stranded.blockedIssueCount, 0)),
@@ -3208,14 +3214,29 @@ function renderPaperclipWakePromptBody(
     const stranded = normalized.terminalBlockerStranded;
     const labels = stranded.blockedIssues.map((issue) => `${issue.identifier ?? issue.id}${issue.title ? ` ${issue.title}` : ""}`);
     const more = stranded.blockedIssueCount - labels.length;
-    lines.push(
+    if (stranded.escalation) {
+      const owner = stranded.escalation.ownerAgentName ?? "its agent owner";
+      lines.push(
+        "",
+        "## A report of yours is blocking other work",
+        "",
+        `This issue${stranded.terminalIssueStatus ? ` (${stranded.terminalIssueStatus})` : ""} is owned by ${owner}, who reports to you. It blocks ${stranded.blockedIssueCount} open ${stranded.blockedIssueCount === 1 ? "issue" : "issues"}, and nothing has moved it for a while.`,
+        ...labels.map((label) => `- blocked: ${label}`),
+        ...(more > 0 ? [`- and ${more} more`] : []),
+        stranded.escalation.ownerWakeAttempts > 0
+          ? `Paperclip woke ${owner} ${stranded.escalation.ownerWakeAttempts}× without progress. You are asked instead of the board.`
+          : `Paperclip cannot move it by waking ${owner}. You are asked instead of the board.`,
+        "",
+        "Get it moving: reassign it to a live owner, unblock or re-scope it, or, if a human decision is needed, set it to blocked and hand it to the board with the reason. Do not end this run with the issue unchanged.",
+      );
+    } else lines.push(
       "",
       "## You are blocking other work",
       "",
       `This issue${stranded.terminalIssueStatus ? ` (${stranded.terminalIssueStatus})` : ""} blocks ${stranded.blockedIssueCount} open ${stranded.blockedIssueCount === 1 ? "issue" : "issues"}, and no run, wake or waiting path has moved it for a while.`,
       ...labels.map((label) => `- blocked: ${label}`),
       ...(more > 0 ? [`- and ${more} more`] : []),
-      ...(stranded.attempt ? [`Paperclip woke you automatically (attempt ${stranded.attempt}${stranded.maxAttempts ? ` of ${stranded.maxAttempts}` : ""}); after the last attempt the board is asked to step in.`] : []),
+      ...(stranded.attempt ? [`Paperclip woke you automatically (attempt ${stranded.attempt}${stranded.maxAttempts ? ` of ${stranded.maxAttempts}` : ""}); after the last attempt your manager, or the board if you have none, is asked to step in.`] : []),
       "",
       "Move it forward now: finish or review the work, hand it to the next owner, or, if you cannot continue, set it to blocked with the reason and who must act. Do not end this run with the issue unchanged.",
     );

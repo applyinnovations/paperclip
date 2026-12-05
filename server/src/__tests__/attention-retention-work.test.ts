@@ -366,8 +366,9 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
   });
 
   it("keeps deferred roots visible in the ordinary attention feed above the root cap", async () => {
-    await db.execute(sql`insert into issues (id, company_id, title, status, updated_at)
-      select gen_random_uuid(), ${companyId}::uuid, 'overflow-root-' || n, 'blocked', ${new Date().toISOString()}::timestamptz
+    // User-assigned: a root that blocks nothing reaches the board only with a user owner (APP-2066).
+    await db.execute(sql`insert into issues (id, company_id, title, status, assignee_user_id, updated_at)
+      select gen_random_uuid(), ${companyId}::uuid, 'overflow-root-' || n, 'blocked', 'board-user', ${new Date().toISOString()}::timestamptz
       from generate_series(1, ${BLOCKER_ATTENTION_MAX_NODES + 1}) n`);
     const roots = await db.select().from(issues).where(eq(issues.companyId, companyId));
     const batch = await issueService(db).listBlockerAttentionBatch(companyId, roots);

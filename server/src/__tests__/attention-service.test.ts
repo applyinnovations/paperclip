@@ -1788,6 +1788,8 @@ describeEmbeddedPostgres("attention service", () => {
       identifier: "ATP-1",
       title: "Blocked before rollout",
       status: "blocked",
+      // A blocker that blocks nothing reaches the board only when a user owns it (APP-2066).
+      assigneeUserId: "board-user",
       blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
     });
 
@@ -1806,6 +1808,8 @@ describeEmbeddedPostgres("attention service", () => {
       identifier: "ATV-1",
       title: "Blocked with no relation",
       status: "blocked",
+      // A blocker that blocks nothing reaches the board only when a user owns it (APP-2066).
+      assigneeUserId: "board-user",
       blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
     });
 
@@ -1815,6 +1819,61 @@ describeEmbeddedPostgres("attention service", () => {
     expect(row).toBeTruthy();
     expect(row?.detail).toMatchObject({ kind: "blocker", blockingIssue: null });
     expect(row?.dismissalKey).toBe(`attention:blocker:${issueId}`);
+  });
+
+  // APP-2066: 115/119 terminal-blocker cards were agent-owned and 38 said
+  // "Blocks 0 tasks". The board sees neither; an agent owner's manager is woken
+  // instead (issue-terminal-blocker-auto-wake.test.ts).
+  it("routes agent-owned and zero-impact terminal blockers away from the board, in the feed and the badge count", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ATZ");
+    // The worker reports to the reviewer, so its stalled blockers go to the reviewer.
+    await db.update(agents).set({ reportsTo: reviewerId }).where(eq(agents.id, workerId));
+    const quiet = new Date(Date.now() - 60 * 60_000);
+    const blocking = async (identifier: string, owner: { assigneeAgentId?: string; assigneeUserId?: string }, status = "todo") => {
+      const blockerId = await insertIssue({ companyId, identifier, title: `Blocker ${identifier}`, status, updatedAt: quiet, ...owner });
+      const blockedId = await insertIssue({ companyId, identifier: `${identifier}-B`, title: `Blocked by ${identifier}`, status: "blocked" });
+      await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" });
+      return { blockerId, blockedId };
+    };
+    // A blocked issue that blocks nothing is its own terminal blocker ("Blocks 0 tasks").
+    const blocksNothing = (identifier: string, owner: { assigneeAgentId?: string; assigneeUserId?: string }) => insertIssue({
+      companyId, identifier, title: `Lone ${identifier}`, status: "blocked", updatedAt: quiet,
+      blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1), ...owner,
+    });
+
+    const agentOwned = await blocking("ATZ-1", { assigneeAgentId: workerId });
+    // A user's todo blocker counts as covered; a stuck one reaches the board.
+    const userOwned = await blocking("ATZ-2", { assigneeUserId: "board-user" }, "blocked");
+    const unassigned = await blocking("ATZ-3", {});
+    const agentOwnedNothing = await blocksNothing("ATZ-4", { assigneeAgentId: workerId });
+    const unassignedNothing = await blocksNothing("ATZ-5", {});
+    const userOwnedNothing = await blocksNothing("ATZ-6", { assigneeUserId: "board-user" });
+    // Explicitly handed to a human: the blocked issue's own card stays.
+    const transitionAt = new Date();
+    const handedToBoard = await insertIssue({ companyId, identifier: "ATZ-7", title: "Agent asks the board", status: "blocked",
+      assigneeAgentId: workerId, unblockDescriptor: { owner: "board", action: "Grant the deploy key" }, blockedTransitionAt: transitionAt });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+    const terminalCards = feed.items.filter((item) => item.sourceKind === "blocker_attention" && item.dedupKey.startsWith("blocker:"));
+    expect(terminalCards.map((item) => item.subject.id).sort()).toEqual(
+      [userOwned.blockerId, unassigned.blockerId, userOwnedNothing].sort());
+    for (const hidden of [agentOwned.blockerId, agentOwnedNothing, unassignedNothing]) {
+      expect(feed.items.some((item) => item.dedupKey === `blocker:${hidden}`)).toBe(false);
+    }
+    expect(terminalCards.find((item) => item.subject.id === userOwnedNothing)?.whyNow).toMatch(/^Blocks 0 tasks/);
+    const handed = feed.items.filter((item) => item.dedupKey === `blocked-owner:${handedToBoard}:${transitionAt.toISOString()}`);
+    expect(handed).toEqual([expect.objectContaining({ sourceKind: "blocker_attention", whyNow: "Grant the deploy key" })]);
+
+    const summary = await attentionService(db).list(companyId, { userId: "board-user", summaryOnly: true });
+    expect(summary.countsBySourceKind.blocker_attention).toBe(feed.countsBySourceKind.blocker_attention);
+    expect(feed.countsBySourceKind.blocker_attention).toBe(4);
+
+    // Without a manager, the board is the agent owner's manager and the card returns.
+    await db.update(agents).set({ reportsTo: null }).where(eq(agents.id, workerId));
+    const unmanaged = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(unmanaged.items.some((item) => item.dedupKey === `blocker:${agentOwned.blockerId}`)).toBe(true);
+    // Blocking nothing still keeps it off the board.
+    expect(unmanaged.items.some((item) => item.dedupKey === `blocker:${agentOwnedNothing}`)).toBe(false);
   });
 
   it("suppresses a blocked dependency row while its blocker is actively progressing", async () => {
