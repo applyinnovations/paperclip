@@ -131,14 +131,26 @@ if $fhs_ci; then
   # file sync recognises a full disk by dash's "File size limit exceeded"
   # (bash in POSIX mode prints nothing). Answer `sh` with dash, first on PATH
   # and at /usr/bin/sh, as on upstream's runner. /bin/sh stays the image's.
-  # A wrapper, not a symlink: nixpkgs' dash (0.5.13) execs the last command
-  # of `sh -c` in place, so a tar killed by SIGXFSZ has no shell left to
-  # report it. Ubuntu's dash 0.5.12 waits and prints the message; the
-  # trailing `exit` keeps a shell waiting here too (pr-test-full-47qzz,
-  # file-sync-capacity.test.ts).
+  # Not a plain symlink: nixpkgs' dash (0.5.13) execs the last command of
+  # `sh -c` in place, so a tar killed by SIGXFSZ has no shell left to report
+  # it. Ubuntu's dash 0.5.12 waits and prints the message (pr-test-full-47qzz,
+  # file-sync-capacity.test.ts). The wrapper execs dash itself, so no extra
+  # process sits between the caller and its shell: tests that signal or
+  # watch that pid (native-github-access.test.ts, pr-test-full-k5rd4) see
+  # dash. For `sh -c`, it appends `exit $?` to the script so the last
+  # command is no longer last and dash waits for it, as 0.5.12 does.
   if dash_bin=$(command -v dash); then
     mkdir -p /usr/local/xlab-sh
-    printf '#!%s\n"%s" "$@"\nexit $?\n' "$dash_bin" "$dash_bin" >/usr/local/xlab-sh/sh
+    cat >/usr/local/xlab-sh/sh <<EOF
+#!$dash_bin
+if [ "\$#" -ge 2 ] && [ "\$1" = "-c" ]; then
+  script=\$2
+  shift 2
+  exec "$dash_bin" -c "\$script
+exit \\\$?" "\$@"
+fi
+exec "$dash_bin" "\$@"
+EOF
     chmod 755 /usr/local/xlab-sh/sh
     export PATH="/usr/local/xlab-sh:$PATH"
     [ -e /usr/bin/sh ] || ln -s /usr/local/xlab-sh/sh /usr/bin/sh
