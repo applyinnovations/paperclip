@@ -49,6 +49,14 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NESTED_CLONE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
+// Each case below does bounded real work and never waits on a timer: about 440
+// git processes, embedded PostgreSQL and file copies per fixture. That work
+// tracks host load, not a race: the same single case ran in 9.8 s and in 45 s
+// on one 4-CPU sandbox (APP-3489). So the file gets the same kind of
+// file-level budget as the other real-git integration files
+// (live-recovery-work, deferred-execution-receipt-work) instead of the 15 s
+// default.
+vi.setConfig({ testTimeout: 60_000 });
 describeEmbeddedPostgres("nested repository clone migration", () => {
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -482,7 +490,12 @@ describeEmbeddedPostgres("nested repository clone migration", () => {
     expect(git(f.checkout, "symbolic-ref", "--short", "HEAD")).toBe(`${f.prefix}main`);
     expect(git(f.checkout, "rev-parse", "HEAD")).toBe(unpushed);
     expect(await fs.readFile(path.join(f.checkout, "draft.md"), "utf8")).toBe("nested untracked work\n");
+  });
 
+  // Split from the restore test above: each needs several seconds of real Git
+  // work, and together they overran the 15 s budget in the l5gmd nightly.
+  it("does not expire a converted checkout whose managed branch has unpushed work", async () => {
+    const f = await fixture({ issueStatus: "done" });
     const second = await f.task("two");
     await nestedWork(second.checkout);
     await fs.rm(path.join(second.checkout, "node_modules"), { recursive: true });

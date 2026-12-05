@@ -425,7 +425,13 @@ describe("automatic retained workspace recovery", () => {
     expect(competingCleanup.every(row => row.action.id.startsWith("00000000"))).toBe(true);
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, canReconcile: () => true, onError: errors });
     const recovered = vi.fn(async () => {});
-    const worker = registerWorkspaceRecoveryWork(db, coordinator, f.environmentRuntime, recovered);
+    // The worker runs at most once per reconciliation interval (15 s). If its
+    // registration scan ran now, it would spend that interval on two passive
+    // cleanups, and the retry below would wait it out in real time: half this
+    // test's budget, which the l5gmd nightly exceeded. Hold the worker until
+    // just before the retry, so the retry's wake starts its first scan.
+    let admitted = false;
+    const worker = registerWorkspaceRecoveryWork(db, coordinator, f.environmentRuntime, recovered, () => admitted);
     try {
       await worker.ready;
       await db.update(agents).set({ status: "paused" }).where(eq(agents.companyId, f.companyId));
@@ -435,6 +441,7 @@ describe("automatic retained workspace recovery", () => {
       app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
       app.use(errorHandler);
       const body = { idempotencyKey: randomUUID(), observedRunId: f.runId };
+      admitted = true;
       const retry = await request(app).post(`/api/issues/${f.issueId}/retry`).send(body).expect(202);
       const repeated = await request(app).post(`/api/issues/${f.issueId}/retry`).send(body).expect(202);
       const coalesced = await request(app).post(`/api/issues/${f.issueId}/retry`)
