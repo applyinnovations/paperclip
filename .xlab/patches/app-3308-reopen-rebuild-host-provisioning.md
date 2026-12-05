@@ -1,6 +1,6 @@
 # Reopen restores files only; a rebuild failure names its step and is blamed on the saved commit only when restoring it failed
 
-- Branch: `APP-3308-reopen-rebuild-runs-host-provisioning-on-the-control-plane-for-sandboxed-environments`
+- Branch: `APP-3308-reopen-rebuild-runs-host-provisioning-on-the-control-plane-for-sandboxed-environments` ([#301](https://github.com/applyinnovations/paperclip/pull/301))
 - Upstream status: Not yet offered; generic, to be offered upstream after merge
 - Disposition: upstream-pr
 
