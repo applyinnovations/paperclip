@@ -1,12 +1,13 @@
-# On every push to xlab, enter the .xlab toolchain shell and publish whatever
-# the shared Nix cache (niks3) lacks, so `.xlab/dev.sh` and `nix develop
-# ./.xlab` in agent sandboxes and CI substitute the whole shell over the LAN
-# instead of from cache.nixos.org (APP-3104: 44 of the shell's 233 closure
-# paths, and the shell environment itself, were in niks3 on 2026-12-04).
-# Same shape as deployments' nix-flake-check-main: nix-v1 in clone mode with
-# CACHE_HANDOFF through Garage, then nix-cache-publish-v1 in finally. Runs no
-# tests and holds no credentials beyond PaC's read-only clone token; only
-# nix-v1's upload-cache step and publish-cache see the handoff and cache keys.
+# On every push to xlab, enter the .xlab toolchain shell, build the compressed
+# pnpm store (pnpmDeps, APP-3404), and publish whatever the shared Nix cache
+# (niks3) lacks, so `.xlab/dev.sh`, `.xlab/pnpm_cache.sh restore`, and
+# `nix develop ./.xlab` in agent sandboxes and CI substitute over the LAN
+# instead of downloading from cache.nixos.org / registry.npmjs.org.
+# Same shape as deployments' nix-flake-check-main: zero-PVC nix-v1 in clone
+# mode with CACHE_HANDOFF through Garage, then nix-cache-publish-v1 in finally.
+# Runs no tests and holds no credentials beyond PaC's read-only clone token;
+# only nix-v1's upload-cache step and publish-cache see the handoff and cache
+# keys.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -37,7 +38,7 @@ spec:
     - pipelineTaskName: publish-cache
       serviceAccountName: nix-cache-publisher
   timeouts:
-    pipeline: 30m
+    pipeline: 40m
   pipelineSpec:
     params:
       - name: revision
@@ -47,7 +48,7 @@ spec:
       - name: cache-handoff
     tasks:
       - name: shell
-        timeout: 20m
+        timeout: 25m
         taskRef:
           resolver: cluster
           params:
@@ -59,8 +60,15 @@ spec:
           - { name: REVISION, value: $(params.revision) }
           - { name: DEPTH, value: "1" }
           # path: evaluates .xlab alone, as dev.sh does, so the shell
-          # environment published here is the one agents ask for.
-          - { name: SCRIPT, value: "nix develop path:./.xlab --command true" }
+          # environment published here is the one agents ask for; then
+          # build-ci builds packages.x86_64-linux.pnpmDeps (compressed
+          # pnpm-store.tar.zst) inside this pod's 60Gi /nix + 20Gi /tmp
+          # volumes so agent sandboxes only substitute it.
+          - name: SCRIPT
+            value: |
+              set -euo pipefail
+              nix develop path:./.xlab --command true
+              nix develop path:./.xlab --command .xlab/pnpm_cache.sh build-ci
           - { name: CACHE_HANDOFF, value: "true" }
         workspaces:
           - { name: basic-auth, workspace: git-auth }
