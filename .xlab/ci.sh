@@ -60,7 +60,6 @@ ci_failed_code=0
 ci_failed_logs=()
 ci_failed_shards=()
 ci_failed_repro_cmds=()
-shm_tmp=""
 parallel_static_pid=""
 
 on_exit() {
@@ -105,9 +104,6 @@ on_exit() {
   fi
   if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
     rm -rf "$digest_dir"
-  fi
-  if [ -n "${shm_tmp:-}" ] && [ -d "$shm_tmp" ]; then
-    rm -rf "$shm_tmp"
   fi
 }
 trap on_exit EXIT
@@ -210,35 +206,27 @@ run_step_logged() {
   return "$status"
 }
 
-# Pick /dev/shm for TMPDIR when it is writable, has >= 2 GiB free, and permits
-# executing small shim scripts (not mounted noexec), speeding up SQLite and
-# embedded-Postgres I/O without risking ENOSPC on default 64 MiB k8s /dev/shm.
-pick_fast_tmpdir() {
-  local fallback=$1
+# Whether /dev/shm can hold the embedded-Postgres test clusters: writable,
+# >= 2 GiB free (default k8s /dev/shm is 64 MiB) and not mounted noexec.
+# Only Postgres goes there (PAPERCLIP_TEST_POSTGRES_TMPFS=1, from #293); TMPDIR
+# stays on /tmp, because the server rejects plugin local folders under /dev
+# (APP-37) and tests create those under os.tmpdir().
+shm_fits_test_postgres() {
   if [ "${CI_SHM_TMPDIR:-1}" != "1" ] || [ ! -d /dev/shm ] || [ ! -w /dev/shm ]; then
-    printf '%s\n' "$fallback"
-    return 0
+    return 1
   fi
   local avail_kb=""
   { read -r _; read -r _ _ _ avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null || true)
   if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || (( avail_kb < 2097152 )); then
-    printf '%s\n' "$fallback"
-    return 0
+    return 1
   fi
-  local probe
-  probe=$(mktemp -d /dev/shm/ci-test-tmp.XXXXXX 2>/dev/null) || {
-    printf '%s\n' "$fallback"
-    return 0
-  }
+  local probe ok=1
+  probe=$(mktemp -d /dev/shm/ci-test-probe.XXXXXX 2>/dev/null) || return 1
   printf '#!/bin/sh\nexit 0\n' >"$probe/.exec-check"
   chmod 700 "$probe/.exec-check"
-  if "$probe/.exec-check" 2>/dev/null; then
-    rm -f "$probe/.exec-check"
-    printf '%s\n' "$probe"
-  else
-    rm -rf "$probe"
-    printf '%s\n' "$fallback"
-  fi
+  if "$probe/.exec-check" 2>/dev/null; then ok=0; fi
+  rm -rf "$probe"
+  return "$ok"
 }
 
 # Deterministic 1-based round-robin sharding of a sorted array by name.
@@ -278,21 +266,15 @@ prepare_test_user() {
     # Its own HOME and TMPDIR: nix develop's TMPDIR is private to root.
     test_root=$(mktemp -d /tmp/ci-test.XXXXXX)
     mkdir "$test_root/home" "$test_root/tmp"
-    local test_tmpdir
-    test_tmpdir=$(pick_fast_tmpdir "$test_root/tmp")
-    if [ "$test_tmpdir" != "$test_root/tmp" ]; then
-      shm_tmp=$test_tmpdir
-      chmod g-s "$shm_tmp" 2>/dev/null || true
-      chmod 755 "$shm_tmp"
-      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
+    local postgres_tmpfs=()
+    if shm_fits_test_postgres; then
+      postgres_tmpfs=(PAPERCLIP_TEST_POSTGRES_TMPFS=1)
+      echo "::: using /dev/shm for embedded Postgres test clusters"
     fi
     grep -q '^ci-test:' /etc/passwd || echo "ci-test:x:1000:1000:CI tests:${test_root}/home:/bin/sh" >> /etc/passwd
     grep -q '^ci-test:' /etc/group || echo 'ci-test:x:1000:' >> /etc/group
     chmod 755 "$test_root"
     chown -R 1000:1000 . "$test_root/home" "$test_root/tmp"
-    if [ -n "$shm_tmp" ]; then
-      chown 1000:1000 "$shm_tmp"
-    fi
     # Root still reads the checkout below (git diff for pull requests).
     git config --global --add safe.directory "$PWD"
     # tini -s reaps orphaned test children, as an init would; nothing in the
@@ -309,16 +291,13 @@ prepare_test_user() {
     # as it would there.
     as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
       -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
-      HOME="$test_root/home" TMPDIR="$test_tmpdir" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      "${postgres_tmpfs[@]}"
       setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
   else
-    local fallback_tmp=${TMPDIR:-/tmp}
-    local fast_tmp
-    fast_tmp=$(pick_fast_tmpdir "$fallback_tmp")
-    if [ "$fast_tmp" != "$fallback_tmp" ]; then
-      shm_tmp=$fast_tmp
-      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
-      as_test_user=(env TMPDIR="$shm_tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+    if shm_fits_test_postgres; then
+      echo "::: using /dev/shm for embedded Postgres test clusters"
+      as_test_user=(env PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
     fi
   fi
 }
