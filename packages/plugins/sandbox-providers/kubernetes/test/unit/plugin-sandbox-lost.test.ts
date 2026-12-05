@@ -275,6 +275,21 @@ describe("onEnvironmentExecute when the sandbox pod is lost", () => {
     expect(result.stderr).not.toContain(SANDBOX_LOST_MARKER);
   });
 
+  it("still runs a command on a verified pod when the pre-exec pod read fails", async () => {
+    await execute("pc-lost-read-error-ok");
+    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    const result = await execute("pc-lost-read-error-ok");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("ok");
+    expect(h.execCalls).toBe(2);
+  });
+
+  it("fails the first exec on a lease when the pod read fails, rather than run unverified", async () => {
+    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    await expect(execute("pc-lost-read-error-first")).rejects.toThrow("etcd unavailable");
+    expect(h.execCalls).toBe(0);
+  });
+
   it("reports the loss when the exec WebSocket drops because the pod is terminating", async () => {
     await execute("pc-lost-terminating");
     h.execError = new Error("WebSocket closed");

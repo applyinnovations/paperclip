@@ -1172,10 +1172,15 @@ const plugin = definePlugin({
       // about whether the controller has since replaced the pod under the
       // same name, and a command that succeeds in the empty replacement would
       // never trip the post-exec loss check. A terminating pod still held by
-      // its preStop hook is the lease's own (workspace export).
+      // its preStop hook is the lease's own (workspace export). On a pod this
+      // worker has already verified, a failed pod read (API error, not a 404)
+      // does not block the exec: the post-exec check still classifies a
+      // failure. On first use the error propagates, as before.
       if (expectedPodUid) {
-        const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
-        if (!identity.ok && isFinalPodLoss(identity)) {
+        const identity = podAlreadyKnownReady
+          ? await checkPodIdentity(clients, namespace, podName, expectedPodUid).catch(() => null)
+          : await checkPodIdentity(clients, namespace, podName, expectedPodUid);
+        if (identity && !identity.ok && isFinalPodLoss(identity)) {
           const reason = await lossReason(identity);
           lostSandboxes.mark(lease.providerLeaseId, reason);
           readySandboxesByLease.delete(lease.providerLeaseId);
