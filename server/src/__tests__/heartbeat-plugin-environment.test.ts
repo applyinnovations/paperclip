@@ -20,6 +20,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { waitForRunToSettle } from "./helpers/run-settle.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
@@ -127,7 +128,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     heartbeats.push(heartbeat);
     const run = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", contextSnapshot: { issueId, projectId } });
     expect(run).not.toBeNull();
-    await vi.waitFor(async () => { expect((await heartbeat.getRun(run!.id))?.status).toBe("failed"); }, { timeout: 10_000 });
+    expect((await waitForRunToSettle(heartbeat, run!.id)).status).toBe("failed");
     await heartbeat.drainActiveRunExecutions();
     const failed = await heartbeat.getRun(run!.id);
     expect(failed).toMatchObject({ errorCode: "configuration_incomplete", error: expect.stringContaining("requires a managed AI connection"),
@@ -263,10 +264,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     });
 
     expect(run).not.toBeNull();
-    await vi.waitFor(async () => {
-      const latest = await heartbeat.getRun(run!.id);
-      expect(latest?.status).toBe("succeeded");
-    }, { timeout: 5_000 });
+    expect((await waitForRunToSettle(heartbeat, run!.id)).status).toBe("succeeded");
+    await heartbeat.drainActiveRunExecutions();
 
     expect(workerManager.call).toHaveBeenNthCalledWith(1, pluginId, "environmentAcquireLease", {
       creationOperationId: expect.any(String),
@@ -286,22 +285,20 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       // shipped by editing only the non-heartbeat one.
       adapterType: "codex_local",
     });
-    await vi.waitFor(() => {
-      expect(workerManager.call).toHaveBeenCalledWith(pluginId, "environmentReleaseLease", {
+    expect(workerManager.call).toHaveBeenCalledWith(pluginId, "environmentReleaseLease", {
+      driverKey: "sandbox",
+      companyId,
+      environmentId,
+      issueId: null,
+      config: { template: "base" },
+      providerLeaseId: "plugin-heartbeat-lease",
+      leaseMetadata: expect.objectContaining({
+        driver: "plugin",
+        pluginId,
+        pluginKey,
         driverKey: "sandbox",
-        companyId,
-        environmentId,
-        issueId: null,
-        config: { template: "base" },
-        providerLeaseId: "plugin-heartbeat-lease",
-        leaseMetadata: expect.objectContaining({
-          driver: "plugin",
-          pluginId,
-          pluginKey,
-          driverKey: "sandbox",
-        }),
-      });
-    }, { timeout: 5_000 });
+      }),
+    });
     expect(adapterExecute).toHaveBeenCalledTimes(1);
   }, 15_000);
 
@@ -510,14 +507,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
 
     expect(sharedRun).not.toBeNull();
     expect(overrideRun).not.toBeNull();
-    await vi.waitFor(async () => {
-      const [latestShared, latestOverride] = await Promise.all([
-        heartbeat.getRun(sharedRun!.id),
-        heartbeat.getRun(overrideRun!.id),
-      ]);
-      expect(latestShared?.status).toBe("succeeded");
-      expect(latestOverride?.status).toBe("succeeded");
-    }, { timeout: 5_000 });
+    expect((await waitForRunToSettle(heartbeat, sharedRun!.id)).status).toBe("succeeded");
+    expect((await waitForRunToSettle(heartbeat, overrideRun!.id)).status).toBe("succeeded");
 
     const acquireCalls = vi.mocked(workerManager.call).mock.calls
       .filter(([, method]) => method === "environmentAcquireLease");
@@ -729,10 +720,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     });
 
     expect(run).not.toBeNull();
-    await vi.waitFor(async () => {
-      const latest = await heartbeat.getRun(run!.id);
-      expect(latest?.status).toBe("succeeded");
-    }, { timeout: 5_000 });
+    expect((await waitForRunToSettle(heartbeat, run!.id)).status).toBe("succeeded");
+    await heartbeat.drainActiveRunExecutions();
 
     expect(workerManager.call).toHaveBeenNthCalledWith(1, pluginId, "environmentAcquireLease", {
       creationOperationId: expect.any(String),

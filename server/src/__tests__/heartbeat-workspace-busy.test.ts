@@ -127,6 +127,14 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
             resultJson: {},
           };
         }
+        // A successful run closes its task, as a real agent run would. A task
+        // left in_progress with no disposition makes recovery schedule an
+        // owner disposition-repair run, which these tests do not exercise
+        // and which doubled the runs each multi-run test waited on.
+        const issueId = typeof input.context.issueId === "string" ? input.context.issueId : null;
+        if (issueId) {
+          await db.update(issues).set({ status: "done", updatedAt: new Date() }).where(eq(issues.id, issueId));
+        }
         return {
           exitCode: 0,
           signal: null,
@@ -1057,17 +1065,14 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     // than error.
     const holderRun = await heartbeat.getRun(fixture.holderRunId);
     expect(holderRun?.status).toBe("running");
-    await expect
-      .poll(
-        () =>
-          db
-            .select({ status: agents.status, errorReason: agents.errorReason })
-            .from(agents)
-            .where(eq(agents.id, fixture.agentId))
-            .then((rows) => rows[0] ?? null),
-        { timeout: 5_000, interval: 50 },
-      )
-      .toEqual({ status: "idle", errorReason: null });
+    await heartbeat.drainActiveRunExecutions();
+    expect(
+      await db
+        .select({ status: agents.status, errorReason: agents.errorReason })
+        .from(agents)
+        .where(eq(agents.id, fixture.agentId))
+        .then((rows) => rows[0] ?? null),
+    ).toEqual({ status: "idle", errorReason: null });
 
     if (run!.wakeupRequestId) {
       const wakeup = await db
@@ -1113,7 +1118,8 @@ describeEmbeddedPostgres("shared-workspace run serialization", () => {
     expect(executedRunIds).toContain(retryRun!.id);
     expect(finishedRetry?.resultJson?.cancellation).toBeUndefined();
     if (adapterFails) {
-      await expect.poll(() => captureRunFailure.mock.calls.filter(([report]) => report.runId === retryRun!.id)).toHaveLength(1);
+      await waitForPendingRunFailureReports();
+      expect(captureRunFailure.mock.calls.filter(([report]) => report.runId === retryRun!.id)).toHaveLength(1);
       expect(captureRunFailure).toHaveBeenCalledWith(expect.objectContaining({
         runId: retryRun!.id,
         runStatus: "failed",
