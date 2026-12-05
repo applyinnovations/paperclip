@@ -5,8 +5,10 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { expect, it } from "vitest";
-import { getEmbeddedPostgresTestSupport } from "./test-embedded-postgres.js";
+import { beforeAll, expect, it } from "vitest";
+import {
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase,
+} from "./test-embedded-postgres.js";
 
 const previousAdmin = process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
 delete process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
@@ -16,14 +18,26 @@ finally {
   if (previousAdmin !== undefined) process.env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL = previousAdmin;
 }
 const execute = promisify(execFile);
+const clusterPrefix = "paperclip-test-command-";
+const clusterDirs = () => new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(clusterPrefix)));
+
+// The wrapper starts its cluster from this user's template cache under the
+// shared temporary directory. Build that template here, outside the readiness
+// window: a cold build (initdb and every migration) is the slow, bounded part
+// of a wrapper start and is not what these cases measure.
+beforeAll(async () => {
+  if (!supported) return;
+  const warm = await startEmbeddedPostgresTestDatabase("paperclip-command-warm-");
+  await warm.cleanup();
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
 it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test command's descendants before PostgreSQL on %s", async (signal) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-command-cancel-"));
   const ready = path.join(directory, "ready"), done = path.join(directory, "done");
-  const env: NodeJS.ProcessEnv = {
-    ...process.env, TEST_COMMAND_TREE_READY: ready, TEST_COMMAND_TREE_DONE: done,
-    TMPDIR: directory, TEMP: directory, TMP: directory,
-  };
+  // The wrapper keeps the shared temporary directory, where the template
+  // cache lives. Its own cluster directory must be gone after shutdown.
+  const env: NodeJS.ProcessEnv = { ...process.env, TEST_COMMAND_TREE_READY: ready, TEST_COMMAND_TREE_DONE: done };
+  const clustersBefore = clusterDirs();
   delete env.PAPERCLIP_TEST_POSTGRES_ADMIN_URL;
   delete env.PAPERCLIP_TEST_POSTGRES_TEMPLATE;
   const wrapper = spawn(process.execPath, [
@@ -44,8 +58,8 @@ it.skipIf(!supported).each(["SIGTERM", "SIGINT"] as const)("drains the test comm
     const descendants = JSON.parse(fs.readFileSync(ready, "utf8")) as { root: number; grandchild: number };
     wrapper.kill(signal);
     expect(await exited, output).toBe(signal === "SIGINT" ? 130 : 143);
-    expect(fs.readFileSync(done, "utf8")).toBe("database available during child shutdown");
-    expect(fs.readdirSync(directory).filter((name) => name.startsWith("paperclip-test-command-"))).toEqual([]);
+    expect(fs.existsSync(done) ? fs.readFileSync(done, "utf8") : null, output).toBe("database available during child shutdown");
+    expect([...clusterDirs()].filter((name) => !clustersBefore.has(name))).toEqual([]);
     for (const pid of Object.values(descendants)) {
       const result = await execute("/bin/ps", ["-p", String(pid), "-o", "stat="]).catch(() => ({ stdout: "" }));
       expect(result.stdout.trim() === "" || result.stdout.trim().startsWith("Z"), `descendant ${pid} still running`).toBe(true);

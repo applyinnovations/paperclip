@@ -47,13 +47,20 @@ describePostgres("heartbeat runtime services through adapter dispatch", () => {
         const services = input.context.paperclipRuntimeServices as RuntimeServiceRef[];
         captured.set(input.runId, { services: structuredClone(services), primaryUrl: input.context.paperclipRuntimePrimaryUrl, intents: input.context.paperclipRuntimeServiceIntents });
         expect(await fetch(services[0]!.url!).then(response => response.text())).toBe("heartbeat runtime fixture");
-        // Stop unfinished-task recovery from racing subsequent fixture runs.
-        await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, String(input.context.issueId)));
+        // Close the task so recovery queues no follow-up run of this agent.
+        // Left in progress, unfinished-task recovery wakes it; left in review
+        // with no reviewer, review-path recovery does. Either doubles every
+        // execute() and races the next fixture run. execute() reopens it.
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, String(input.context.issueId)));
         if (failures.has(input.agent.id)) throw new Error("Invalid fixture adapter configuration");
         return { exitCode: 0, signal: null, timedOut: false, resultJson: {}, runtimeServices: [{ id: randomUUID(), serviceName: "adapter-preview", url: "https://preview.example.test/fixture", providerRef: "fixture-preview" }] };
       },
       testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }),
     });
+    // The first dispatch in a worker also loads the heartbeat and workspace
+    // paths it reaches lazily (about 2 s here, several times that on a loaded
+    // CI node). Pay that once here, not inside the first case's budget.
+    await execute(await seed());
   }, 30_000);
 
   afterAll(async () => {
@@ -87,6 +94,7 @@ describePostgres("heartbeat runtime services through adapter dispatch", () => {
   }
 
   async function execute(f: Awaited<ReturnType<typeof seed>>) {
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
     const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     expect(run).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
