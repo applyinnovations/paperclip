@@ -21,7 +21,8 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, nextNe
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, gitRestorePointExpired,
-  classifyWorkspaceRestorationError, isGitCacheRestorationStep, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+  classifyWorkspaceRestorationError, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+import { WORKSPACE_REBUILD_FAILED_MESSAGE, workspaceReopenFailureMessage } from "./workspace-reopen-failure.js";
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
@@ -344,21 +345,6 @@ export type WorkspaceReopenDiagnostic = { step: WorkspaceReopenFailureStep; kind
 export function workspaceReopenDiagnostic(step: WorkspaceReopenFailureStep, error: unknown): WorkspaceReopenDiagnostic {
   if (error instanceof GitCacheRestorationFailure && error.step) return { step: error.step, kind: classifyWorkspaceRestorationError(error) };
   return { step, kind: error === undefined ? "unknown" : classifyWorkspaceRestorationError(error) };
-}
-
-const WORKSPACE_REBUILD_FAILED_MESSAGE = "Failed to rebuild the execution workspace";
-
-// The git-restore message tells the board to check repository access, so it is
-// reserved for failures in restoring the saved commit. Any other rebuild
-// failure on a workspace that happens to have a restoration recipe (a provision
-// command, a lock, the publish write) gets the generic message; its step and
-// kind travel in the diagnostic.
-export function workspaceReopenFailureMessage(
-  diagnostic: WorkspaceReopenDiagnostic | null, error: unknown, restoration: boolean,
-): string {
-  const gitRestoreFailure = error instanceof GitCacheRestorationFailure
-    || (diagnostic !== null && isGitCacheRestorationStep(diagnostic.step));
-  return restoration && gitRestoreFailure ? new GitCacheRestorationFailure().message : WORKSPACE_REBUILD_FAILED_MESSAGE;
 }
 
 export type ExecutionWorkspaceServiceOptions = {
@@ -4838,14 +4824,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
                 });
               };
             },
-            // Reopen only restores files. It never runs the provision command
-            // here: this process is the control plane, which is not where the
-            // run executes when its environment is a sandbox, SSH host or
-            // plugin, and may lack the toolchain the command needs. Every
-            // consumer of a reopen is a run, and that run's own preparation
-            // provisions the workspace where it executes (or skips it for
-            // low-trust and copy-only policy) through
-            // ensurePersistedExecutionWorkspaceAvailable.
+            // Reopen restores files only; the consuming run provisions where it executes.
             skipHostProvision: true,
             beforeSourceCopy: verifyCopyIdentity,
             afterSourceCopy: freshCheckouts ? async (sourceCwd: string, targetCwd: string) => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { classifyWorkspaceRestorationError, GitCacheRestorationFailure } from "../services/git-workspace-restoration.js";
-import { workspaceReopenDiagnostic, workspaceReopenFailureMessage } from "../services/execution-workspaces.js";
+import { workspaceReopenDiagnostic } from "../services/execution-workspaces.js";
 import { GitConnectionFailureError } from "../services/git-connection-failure.js";
 
 const gitError = (stderr: string, extra: Record<string, unknown> = {}) =>
@@ -44,29 +44,6 @@ describe("workspace restoration diagnostic", () => {
     expect(JSON.stringify(diagnostic)).not.toContain("sk-secret");
     expect(workspaceReopenDiagnostic("publish", undefined)).toEqual({ step: "publish", kind: "unknown" });
     expect(inner.message).toBe("The saved workspace commit could not be restored. Check repository access and retry.");
-  });
-
-  it("reports the git-restore message only for a failed git-cache step", () => {
-    const gitRestore = "The saved workspace commit could not be restored. Check repository access and retry.";
-    const generic = "Failed to rebuild the execution workspace";
-    const provisionError = new Error("scripts/provision-worktree.sh: line 826: pnpm: command not found");
-    // APP-3308: a provision failure on a workspace with a restoration recipe was
-    // reported as a repository access problem.
-    expect(workspaceReopenFailureMessage(workspaceReopenDiagnostic("workspace_rebuild", provisionError), provisionError, true))
-      .toBe(generic);
-    expect(workspaceReopenFailureMessage(workspaceReopenDiagnostic("expiration_locks", new Error("lock")), new Error("lock"), true))
-      .toBe(generic);
-    const savedCommit = new GitCacheRestorationFailure({ step: "saved_commit", kind: "commit_unavailable" });
-    expect(workspaceReopenFailureMessage(workspaceReopenDiagnostic("workspace_rebuild", savedCommit), savedCommit, true))
-      .toBe(gitRestore);
-    const stepless = new GitCacheRestorationFailure();
-    expect(workspaceReopenFailureMessage(workspaceReopenDiagnostic("workspace_rebuild", stepless), stepless, true))
-      .toBe(gitRestore);
-    expect(workspaceReopenFailureMessage({ step: "source_verify", kind: "remote_unavailable" }, new Error("x"), true))
-      .toBe(gitRestore);
-    // Without a restoration recipe there is no saved commit to blame.
-    expect(workspaceReopenFailureMessage({ step: "source_verify", kind: "remote_unavailable" }, new Error("x"), false))
-      .toBe(generic);
   });
 
   it("bounds command text and distinguishes network failures from filesystem failures", () => {

@@ -86,12 +86,8 @@ export async function verifiedManagedGitObjectSource(workspace: Workspace, sourc
   return sourcePath;
 }
 
-export const GIT_CACHE_RESTORATION_STEPS = ["recipe", "trash_recovery", "source_check", "source_materialize", "source_verify",
-  "restore_point", "saved_commit", "workspace_contents"] as const;
-export type GitCacheRestorationStep = typeof GIT_CACHE_RESTORATION_STEPS[number];
-export function isGitCacheRestorationStep(step: string): step is GitCacheRestorationStep {
-  return (GIT_CACHE_RESTORATION_STEPS as readonly string[]).includes(step);
-}
+export type GitCacheRestorationStep = "recipe" | "trash_recovery" | "source_check" | "source_materialize" | "source_verify"
+  | "restore_point" | "saved_commit" | "workspace_contents";
 export type WorkspaceRestorationFailureKind = "remote_unavailable" | "auth_rejected" | "commit_unavailable" | "timeout"
   | "verification" | "filesystem" | "git_command" | "unknown";
 

@@ -31,7 +31,8 @@ import {
 } from "../native-runtime/native-chat-workspace.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
 import type { environmentService } from "../environments.js";
-import type { executionWorkspaceService, WorkspaceReopenDiagnostic } from "../execution-workspaces.js";
+import type { executionWorkspaceService } from "../execution-workspaces.js";
+import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
@@ -81,21 +82,6 @@ export interface HeartbeatEnvironmentSelectionInput {
     findSharedWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findSharedWorkspaceHolder"];
     findExecutionWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"];
   };
-}
-
-/**
- * The run could not reopen its archived workspace. The message names the failed
- * step and kind so the run's setup error says where the rebuild stopped, not
- * only the user-facing summary.
- */
-export class ExecutionWorkspaceReopenFailure extends Error {
-  readonly diagnostic: WorkspaceReopenDiagnostic | null;
-
-  constructor(message: string, diagnostic: WorkspaceReopenDiagnostic | null) {
-    super(diagnostic ? `${message} (step: ${diagnostic.step}, kind: ${diagnostic.kind})` : message);
-    this.name = "ExecutionWorkspaceReopenFailure";
-    this.diagnostic = diagnostic;
-  }
 }
 
 function readNonEmptyString(value: unknown): string | null {
