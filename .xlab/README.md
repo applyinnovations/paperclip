@@ -438,7 +438,8 @@ What it does, so nobody has to:
 - Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
   from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
   never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
-  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`). Any
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
+  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
   cache miss or unreachable `niks3` logs one line and falls back to plain
   `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
 - Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of

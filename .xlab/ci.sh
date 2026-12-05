@@ -298,6 +298,11 @@ prepare_test_user() {
     grep -q '^ci-test:' /etc/group || echo 'ci-test:x:1000:' >> /etc/group
     chmod 755 "$test_root"
     chown -R 1000:1000 . "$test_root/home" "$test_root/tmp"
+    # Standalone package installs run as the test user and write to the pnpm
+    # store, which may live outside the checkout (/tmp/ci-pnpm-store).
+    if [ -n "${npm_config_store_dir:-}" ] && [ -d "$npm_config_store_dir" ]; then
+      chown -R 1000:1000 "$npm_config_store_dir"
+    fi
     # Root still reads the checkout below (git diff for pull requests).
     git config --global --add safe.directory "$PWD"
     # tini -s reaps orphaned test children, as an init would; nothing in the
@@ -430,7 +435,18 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
 fi
 
 if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
-  export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"
+  # In Tekton (nix-v1) the checkout is a 10Gi emptyDir and /tmp is the 20Gi
+  # scratch volume. A PR that changes pnpm-lock.yaml restores the old store
+  # and then fetches its own packages on top; with the Rust release build that
+  # pushed the checkout past 10Gi and the kubelet evicted the pod. Keep the
+  # store on scratch there. pnpm then copies into node_modules instead of
+  # hardlinking (about 3.6GiB, still inside the checkout's budget).
+  if $fhs_ci; then
+    default_store_dir=/tmp/ci-pnpm-store
+  else
+    default_store_dir=$PWD/.xlab/.cache/pnpm-store
+  fi
+  export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"
   if ! step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"; then
     ci_current_step=""
     ci_failed_step=""
