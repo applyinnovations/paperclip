@@ -51,7 +51,8 @@ export function distributionPluginsRoot(catalogRoot: string): string {
 /** Guard all activation paths, including persisted installs after a rollback. */
 export function distributionPluginActivationGuard(
   catalogRoot: string,
-  entries: readonly DistributionPlugin[],
+  /** The catalog, or a getter for one that can change at runtime. */
+  catalog: readonly DistributionPlugin[] | (() => readonly DistributionPlugin[]),
   selectedKeys: readonly string[] | null,
 ) {
   const root = distributionPluginsRoot(catalogRoot);
@@ -62,6 +63,7 @@ export function distributionPluginActivationGuard(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       packageRoot = path.resolve(input.packageRoot);
     }
+    const entries = typeof catalog === "function" ? catalog() : catalog;
     const entry = entries.find((candidate) => input.pluginKey ? candidate.pluginKey === input.pluginKey : candidate.localPath === packageRoot);
     const relative = path.relative(root, packageRoot);
     const inside = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));

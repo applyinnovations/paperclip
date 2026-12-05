@@ -206,6 +206,7 @@ import {
 } from "./services/bundled-plugins.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { createDistributionCatalogWatcherFromEnv, type DistributionCatalogWatcher } from "./services/distribution-catalog-watch.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -681,6 +682,8 @@ export async function createApp(
       distributionPlugins,
     },
   );
+  // PAPERCLIP_DISTRIBUTION_CATALOG_WATCH: the catalog may change at runtime.
+  let distributionCatalog: DistributionCatalogWatcher | null = null;
   const bundledPackageResolver = managedAutoInstallKeys === null ? undefined : createBundledPluginPackageResolver(bundledPluginInstalls);
   const managedBundledPluginKeys =
     managedAutoInstallKeys !== null
@@ -974,7 +977,7 @@ export async function createApp(
     {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       migrationDb: opts.pluginMigrationDb,
-      assertPackageActivation: bundledPackageResolver?.assertActivation ?? distributionPluginActivationGuard(bundledCatalogRoot, distributionPlugins, managedAutoInstallKeys ?? selfHostedAutoInstallKeys),
+      assertPackageActivation: bundledPackageResolver?.assertActivation ?? distributionPluginActivationGuard(bundledCatalogRoot, () => distributionCatalog?.entries() ?? distributionPlugins, managedAutoInstallKeys ?? selfHostedAutoInstallKeys),
       resolvePackageRoot: bundledPackageResolver?.resolve,
       prebuiltOnly: managedAutoInstallKeys !== null,
       enableLocalFilesystem: managedAutoInstallKeys === null,
@@ -1021,6 +1024,10 @@ export async function createApp(
   );
   runtimePluginLoader = loader;
   const pluginConfigFileLifecycle = pluginLifecycleManager(db, { loader, workerManager });
+  distributionCatalog = createDistributionCatalogWatcherFromEnv(process.env, {
+    db, catalogRoot: bundledCatalogRoot, initial: distributionPlugins, selectedKeys: bundledPluginInstalls.map((install) => install.key),
+    managed: managedAutoInstallKeys !== null, registry: pluginRegistry, loader, lifecycle: pluginConfigFileLifecycle, workerManager,
+  });
   const browserUse = browserUseService(db, undefined,
     { cancelWorkForScope: heartbeatService(db, { pluginWorkerManager: workerManager }).cancelBudgetScopeWork },
     (session, run) => toolGateway.browserUseSessionAuthorized({ ...session, runId: run.heartbeatRunId, invocationId: run.invocationId }));
@@ -1405,6 +1412,12 @@ export async function createApp(
     // during startup is lost) and applies every installed plugin's entries.
     .then(async () => {
       await pluginConfigFile?.reload();
+    })
+    // Watch only after boot reconciled the boot catalog; the re-read picks up
+    // a catalog that changed during startup.
+    .then(async () => {
+      distributionCatalog?.watch();
+      await distributionCatalog?.reload();
     });
   app.locals.bundledPluginsStartup = trackIdleWork(bundledPluginsStartup);
   // Manifest ids the managed auto-install list resolves to; the managed
@@ -1431,6 +1444,7 @@ export async function createApp(
         await deliveryWork.stop();
         devWatcher?.close();
         pluginConfigFile?.close();
+        distributionCatalog?.close();
         viteHtmlRenderer?.dispose();
         void viteDevServer?.close().catch(() => undefined);
         viteHmrServer?.close();
