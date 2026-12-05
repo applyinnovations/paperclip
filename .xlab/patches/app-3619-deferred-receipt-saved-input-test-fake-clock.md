@@ -1,6 +1,6 @@
 # Saved-input resume test steps its idle deadlines on the fake clock
 
-- Branch: `APP-3619-deferred-receipt-test-fake-clock`
+- Branch: `APP-3619-deferred-receipt-test-fake-clock` ([#306](https://github.com/applyinnovations/paperclip/pull/306))
 - Upstream status: Not yet offered; test-only
 - Disposition: keep-minimal
 
