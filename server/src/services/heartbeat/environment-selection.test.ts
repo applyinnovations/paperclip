@@ -60,7 +60,7 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null,
       },
       config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
-      services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db), instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: vi.fn(async () => null), findExecutionWorkspaceHolder: vi.fn(async () => null) },
+      services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db), instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: vi.fn(async () => null), findExecutionWorkspaceHolder: vi.fn(async () => null), issuesSvc: { addComment: vi.fn() } },
     };
     const workspace = async () => {
       const created = await executionWorkspaceService(db).create({ companyId: company.id, projectId: project.id, sourceIssueId: issue.id, name: "Saved workspace", mode: "isolated_workspace", strategyType: "git_worktree", cwd: home, providerRef: home });
@@ -176,16 +176,33 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     expect(result.nativeRecoveryExecutionWorkspaceId).toBeNull();
   });
 
-  it("does not make an archived issue workspace available for reuse", async () => {
-    const { input, workspace } = await fixture();
+  it("falls back to a fresh workspace and says so when the issue's reuse_existing workspace is archived (APP-3029)", async () => {
+    const { input, issue, workspace } = await fixture();
+    const saved = await workspace();
+    await executionWorkspaceService(db).update(saved.id, { status: "archived", cleanupReason: "reopen_failed" });
+    input.task.issueRef!.executionWorkspaceId = saved.id;
+    input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    const result = await selectHeartbeatEnvironment(db, input);
+    expect(result.inheritedWorkspaceFallback).toEqual({ previousExecutionWorkspaceId: saved.id, previousStatus: "archived" });
+    expect(result.requestedShouldReuseExisting).toBe(false);
+    expect(result.existingExecutionWorkspace).toBeNull();
+    expect(result.reusableExistingExecutionWorkspace).toBeNull();
+    expect(result.requestedReusableExecutionWorkspaceConfig).toBeNull();
+    expect(input.services.issuesSvc.addComment).toHaveBeenCalledWith(issue.id, expect.stringContaining(saved.id),
+      { runId: input.run.id }, expect.objectContaining({ authorType: "system" }));
+  });
+
+  it("keeps a native run's admitted binding to an archived workspace pinned instead of falling back", async () => {
+    const { input, workspace, recover } = await fixture();
     const saved = await workspace();
     await executionWorkspaceService(db).update(saved.id, { status: "archived" });
     input.task.issueRef!.executionWorkspaceId = saved.id;
     input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    recover(saved.id);
     const result = await selectHeartbeatEnvironment(db, input);
+    expect(result.inheritedWorkspaceFallback).toBeNull();
     expect(result.requestedShouldReuseExisting).toBe(true);
-    expect(result.reusableExistingExecutionWorkspace).toBeNull();
-    expect(result.requestedReusableExecutionWorkspaceConfig).toBeNull();
+    expect(input.services.issuesSvc.addComment).not.toHaveBeenCalled();
   });
 
   it("restores a reopened task's terminal workspace under its own admitted run", async () => {

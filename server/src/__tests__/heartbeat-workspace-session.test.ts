@@ -48,7 +48,7 @@ import {
   buildAnchorFallbackWorkspaceNotes,
   type ResolvedWorkspaceForRun,
 } from "../services/heartbeat.ts";
-import { stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
+import { resolveInheritedExecutionWorkspaceFallback, stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
 import type { TrustPresetResolution } from "../services/trust-preset-resolver.ts";
 
 const execFile = promisify(execFileCallback);
@@ -1861,6 +1861,43 @@ describe("effective run execution workspace config freshness", () => {
       } },
     });
     expect(realizeWorkspace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "archived", status: "archived", expected: "archived" },
+    { name: "missing", status: null, expected: "missing" },
+  ] as const)("falls back to a fresh workspace when the issue's own reuse_existing workspace is $name (APP-3029)", ({ status, expected }) => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: status,
+    });
+    const base = {
+      reuseRequest,
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: status,
+      bindingPinnedByRun: false,
+    };
+    expect(resolveInheritedExecutionWorkspaceFallback(base))
+      .toEqual({ previousExecutionWorkspaceId: "workspace-old", previousStatus: expected });
+    // Admitted native executions, retained Retry workspaces and fresh attempts restore exactly what they saved.
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, bindingPinnedByRun: true })).toBeNull();
+    // A binding the issue does not own (a native envelope's workspace) is never replaced.
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, issueExecutionWorkspaceId: "workspace-newer" })).toBeNull();
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, issueExecutionWorkspacePreference: null })).toBeNull();
+  });
+
+  it("keeps reusing an available inherited workspace", () => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "active",
+    });
+    expect(resolveInheritedExecutionWorkspaceFallback({
+      reuseRequest, issueExecutionWorkspaceId: "workspace-old", issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "active", bindingPinnedByRun: false,
+    })).toBeNull();
   });
 
   it("does not mistake a projectless native run-id binding for a missing persisted workspace", () => {

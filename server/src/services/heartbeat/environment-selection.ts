@@ -37,7 +37,14 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { WorkspaceBusyDeferral, type createHeartbeatRetries } from "./retries.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
-import { resolveNativeRecoveryExecutionWorkspaceBinding, resolveExecutionWorkspaceReuseRequestForIssue, WorkspaceValidationFailure } from "./workspaces.js";
+import {
+  formatInheritedExecutionWorkspaceFallbackComment,
+  resolveExecutionWorkspaceReuseRequestForIssue,
+  resolveInheritedExecutionWorkspaceFallback,
+  resolveNativeRecoveryExecutionWorkspaceBinding,
+  WorkspaceValidationFailure,
+} from "./workspaces.js";
+import type { issueService } from "../issues.js";
 
 type Issue = typeof issues.$inferSelect;
 
@@ -80,6 +87,7 @@ export interface HeartbeatEnvironmentSelectionInput {
     instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "get" | "getExperimental">;
     findSharedWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findSharedWorkspaceHolder"];
     findExecutionWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"];
+    issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
   };
 }
 
@@ -162,7 +170,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       bindingId: persistedNativeExecutionWorkspaceId,
       persistedWorkspaceFound: existingExecutionWorkspace !== null,
     });
-  const workspaceReuseRequest =
+  const issueOwnedReuseRequest =
     resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: requestedExecutionWorkspaceId,
       issueExecutionWorkspacePreference: controllerOnly ? null : nativeRecoveryExecutionWorkspaceId || retainedWorkspace
@@ -171,6 +179,28 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       existingExecutionWorkspaceStatus:
         existingExecutionWorkspace?.status ?? null,
     });
+  const inheritedWorkspaceFallback = controllerOnly || !issueId ? null : resolveInheritedExecutionWorkspaceFallback({
+    reuseRequest: issueOwnedReuseRequest,
+    issueExecutionWorkspaceId: issueRef?.executionWorkspaceId,
+    issueExecutionWorkspacePreference: issueRef?.executionWorkspacePreference,
+    existingExecutionWorkspaceStatus: existingExecutionWorkspace?.status ?? null,
+    bindingPinnedByRun: fresh || Boolean(persistedNativeExecutionWorkspaceId || nativeRecoveryExecutionWorkspaceId || retainedWorkspace),
+  });
+  if (inheritedWorkspaceFallback && issueId) {
+    // The archived row is not a source for this run; preparation creates and binds a fresh one.
+    existingExecutionWorkspace = null;
+    logger.warn({ runId: run.id, issueId, ...inheritedWorkspaceFallback },
+      "inherited execution workspace is unavailable; falling back to a fresh workspace");
+    await input.services.issuesSvc.addComment(issueId, formatInheritedExecutionWorkspaceFallbackComment(inheritedWorkspaceFallback),
+      { runId: run.id }, {
+        authorType: "system",
+        presentation: { kind: "system_notice", tone: "warning", title: "Started in a fresh workspace",
+          density: "compact", detailsDefaultOpen: false },
+      });
+  }
+  const workspaceReuseRequest = inheritedWorkspaceFallback
+    ? { ...issueOwnedReuseRequest, requestedShouldReuseExisting: false }
+    : issueOwnedReuseRequest;
   const requestedShouldReuseExisting =
     workspaceReuseRequest.requestedShouldReuseExisting;
   const reusableExistingExecutionWorkspace =
@@ -562,6 +592,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     existingExecutionWorkspace,
     nativeRecoveryExecutionWorkspaceId,
     workspaceReuseRequest,
+    inheritedWorkspaceFallback,
     requestedShouldReuseExisting,
     reusableExistingExecutionWorkspace,
     requestedReusableExecutionWorkspaceConfig,

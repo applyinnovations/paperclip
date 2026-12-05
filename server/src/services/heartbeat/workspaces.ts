@@ -2277,6 +2277,46 @@ export function resolveExecutionWorkspaceReuseRequestForIssue(input: {
   };
 }
 
+export interface InheritedExecutionWorkspaceFallback {
+  previousExecutionWorkspaceId: string;
+  previousStatus: "archived" | "missing";
+}
+
+/**
+ * APP-3029: an issue's own `reuse_existing` binding to a workspace that is
+ * archived or gone cannot be restored, and every retry fails the same way. When
+ * the binding came from the issue itself (not an admitted native execution, a
+ * retained Retry workspace or a fresh attempt, which must restore exactly what
+ * they saved), the run falls back to a fresh workspace from the issue's project
+ * workspace selection; preparation then rebinds the issue to it.
+ */
+export function resolveInheritedExecutionWorkspaceFallback(input: {
+  reuseRequest: ExecutionWorkspaceReuseRequestForIssue;
+  issueExecutionWorkspaceId: string | null | undefined;
+  issueExecutionWorkspacePreference: string | null | undefined;
+  existingExecutionWorkspaceStatus: string | null | undefined;
+  bindingPinnedByRun: boolean;
+}): InheritedExecutionWorkspaceFallback | null {
+  const { reuseRequest } = input;
+  if (input.bindingPinnedByRun) return null;
+  if (input.issueExecutionWorkspacePreference !== "reuse_existing") return null;
+  if (!reuseRequest.requestedShouldReuseExisting || reuseRequest.existingExecutionWorkspaceAvailable) return null;
+  const previousExecutionWorkspaceId = reuseRequest.requestedExecutionWorkspaceId;
+  if (!previousExecutionWorkspaceId || previousExecutionWorkspaceId !== readNonEmptyString(input.issueExecutionWorkspaceId)) {
+    return null;
+  }
+  const status = input.existingExecutionWorkspaceStatus ?? null;
+  if (status !== null && status !== "archived") return null;
+  return { previousExecutionWorkspaceId, previousStatus: status === null ? "missing" : "archived" };
+}
+
+export function formatInheritedExecutionWorkspaceFallbackComment(fallback: InheritedExecutionWorkspaceFallback) {
+  const state = fallback.previousStatus === "archived" ? "archived" : "no longer exists";
+  return `This issue was bound to execution workspace \`${fallback.previousExecutionWorkspaceId}\`, which is ${state} and cannot be reused. ` +
+    "Paperclip started this run in a fresh workspace from the issue's project workspace selection and rebinds the issue to it. " +
+    "Work committed only in the old workspace is not carried over; recover it from its branch if needed.";
+}
+
 export function resolveExecutionWorkspaceReuseProvisioningPolicy(input: {
   requestedShouldReuseExisting: boolean;
   workspaceConfigFreshness: ExecutionWorkspaceConfigFreshnessDecision;
@@ -2375,10 +2415,12 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   if (reuseFailure) throw new Error(reuseFailure);
   if (!restored) {
-    // Nothing to restore (the workspace is archived, closed or gone): every
-    // retry fails the same way until someone repairs the workspace or changes
-    // the issue's binding, so it is a validation failure, not a transient
-    // `setup_failed` for retries and stall wakes to repeat.
+    // Nothing to restore (the workspace is archived, closed or gone). An
+    // issue-owned binding already fell back to a fresh workspace during
+    // environment selection (resolveInheritedExecutionWorkspaceFallback), so
+    // this is a binding the run pinned. Every retry fails the same way until
+    // someone repairs the workspace or changes the binding, so it is a
+    // validation failure, not a transient `setup_failed` to repeat.
     throw new WorkspaceValidationFailure(
       formatInheritedExecutionWorkspaceReuseFailure({
         reason: "inherited_workspace_reuse_unavailable",

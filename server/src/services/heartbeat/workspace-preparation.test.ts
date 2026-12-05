@@ -169,7 +169,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
           hasSelectedWorkspaceSource: true, taskWorkspaceIntent: null, responsibleUserId: null },
         policy: { ...input.policy }, config: { config: input.agent.adapterConfig, sourceWorkspaceConfig: input.agent.adapterConfig, issueAssigneeOverrides: null },
         services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
-          instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null, findExecutionWorkspaceHolder: async () => null },
+          instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null, findExecutionWorkspaceHolder: async () => null, issuesSvc: { addComment: async () => null as never } },
       };
       const selection = await selectHeartbeatEnvironment(db, selectionInput);
       expect(selection).toMatchObject({ providerApiPlacement: { kind: "provider_api", provider: "cursor_cloud", controller: "paperclip" },
@@ -1108,7 +1108,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       config: { config: agentConfig, sourceWorkspaceConfig: buildExecutionWorkspaceAdapterConfig({ agentConfig, projectPolicy: null,
         issueSettings: settings, mode: "isolated_workspace", legacyUseProjectWorkspace: null }), issueAssigneeOverrides: null },
       services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
-        instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null, findExecutionWorkspaceHolder: async () => null },
+        instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null, findExecutionWorkspaceHolder: async () => null, issuesSvc: { addComment: async () => null as never } },
     });
     expect(selection.useIsolatedTaskDirectory).toBe(strategySource === "implicit");
     expect(selection.reusableExistingExecutionWorkspace?.id).toBe(task.executionWorkspaceId);
@@ -1616,6 +1616,51 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(reopened).toMatchObject({ ok: true });
     expect(await readFile(join(workspace.cwd!, "README.md"), "utf8")).toBe("source content\n");
     expect(await readFile(join(privateCwd, "confidential.txt"), "utf8")).toContain("OS storage");
+  });
+
+  it("starts a fresh workspace and rebinds the issue when its reuse_existing workspace was archived (APP-3029)", async () => {
+    const { input, issue } = await fixture(true);
+    const first = await prepareHeartbeatWorkspace(db, input);
+    const archived = first.persistedExecutionWorkspace!;
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(archived.id);
+    await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" }).where(eq(issues.id, issue.id));
+    await db.update(executionWorkspaces).set({ status: "archived", cleanupReason: "reopen_failed", closedAt: new Date() })
+      .where(eq(executionWorkspaces.id, archived.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: issue.companyId, agentId: input.agent.id, issueId: issue.id,
+      scopeKind: "issue", status: "running", runtimeMode: "legacy" }).returning();
+    input.run = run;
+    const task = await readIssue(issue.id);
+    input.task.issueRef = task;
+    const addComment = vi.fn(async () => null as never);
+    const selection = await selectHeartbeatEnvironment(db, {
+      run, agent: input.agent,
+      task: { issueRef: task, issueContext: task, issueId: issue.id, context: input.task.context,
+        executionProjectId: issue.projectId, workspaceProjectContext: { hasWorkspace: true }, boundSourceWorkspace: null,
+        hasSelectedWorkspaceSource: true, taskWorkspaceIntent: null, responsibleUserId: null },
+      policy: { ...input.policy },
+      config: { config: input.config.mergedConfig, sourceWorkspaceConfig: input.config.mergedConfig, issueAssigneeOverrides: null },
+      services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
+        instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null,
+        findExecutionWorkspaceHolder: async () => null, issuesSvc: { addComment } },
+    });
+    expect(selection.inheritedWorkspaceFallback).toEqual({ previousExecutionWorkspaceId: archived.id, previousStatus: "archived" });
+    expect(selection.requestedShouldReuseExisting).toBe(false);
+    expect(selection.existingExecutionWorkspace).toBeNull();
+    expect(selection.reusableExistingExecutionWorkspace).toBeNull();
+    expect(addComment).toHaveBeenCalledTimes(1);
+    expect(addComment).toHaveBeenCalledWith(issue.id, expect.stringContaining(archived.id), { runId: run.id },
+      expect.objectContaining({ authorType: "system" }));
+    input.reuse = { ...input.reuse, requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
+      existingExecutionWorkspace: selection.existingExecutionWorkspace,
+      reusableExistingExecutionWorkspace: selection.reusableExistingExecutionWorkspace,
+      workspaceReuseRequest: selection.workspaceReuseRequest };
+    const second = await prepareHeartbeatWorkspace(db, input);
+    expect(second.persistedExecutionWorkspace!.id).not.toBe(archived.id);
+    expect(second.persistedExecutionWorkspace!.status).toBe("active");
+    expect(await readFile(join(second.executionWorkspace.cwd, "README.md"), "utf8")).toBe("source content\n");
+    const rebound = await readIssue(issue.id);
+    expect(rebound.executionWorkspaceId).toBe(second.persistedExecutionWorkspace!.id);
+    expect(rebound.executionWorkspacePreference).toBe("reuse_existing");
   });
 
   it("cleans up a new local worktree after workspace persistence fails", async () => {

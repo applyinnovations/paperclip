@@ -537,7 +537,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
       config: { config, sourceWorkspaceConfig: sourceConfig(config), issueAssigneeOverrides: null },
       services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
         instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: vi.fn(async () => null),
-        findExecutionWorkspaceHolder: vi.fn(async () => null) },
+        findExecutionWorkspaceHolder: vi.fn(async () => null), issuesSvc: { addComment: vi.fn() } },
     };
     const prepare = async () => {
       const selected = await selectHeartbeatEnvironment(db, selectionInput);

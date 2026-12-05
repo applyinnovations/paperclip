@@ -174,7 +174,7 @@ describe("automatic retained workspace recovery", () => {
         config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
         services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: executionWorkspaceService(db),
           instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: async () => null,
-          findExecutionWorkspaceHolder: async () => null },
+          findExecutionWorkspaceHolder: async () => null, issuesSvc: { addComment: async () => null as never } },
       });
         await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, successor.id));
         const storage = { ...getStorageService(), provider: "s3" as const };
