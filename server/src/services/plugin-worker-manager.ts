@@ -86,6 +86,7 @@ import { redactPluginHostErrorMessage } from "./plugin-host-error-redaction.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
+import { requiresCompanyContext } from "./plugin-invocation-company-calls.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -3014,7 +3015,8 @@ export function createPluginWorkerHandle(
 
     try {
       const context = contextForWorkerMessage(request);
-      if (context.invalidInvocationScope) throw Object.assign(new Error("Missing or unknown invocation scope"), {
+      // An invalid scope denies only calls that act on company data.
+      if (context.invalidInvocationScope && requiresCompanyContext(method, request.params)) throw Object.assign(new Error("Missing or unknown invocation scope"), {
         code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
       });
       const source = context.invocationScope?.agentOrigin;
