@@ -1896,7 +1896,10 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+        texts: [title, description ?? ""], lock: true,
+        // APP-3747: issueSvc.create runs on another pool connection while this transaction stays open, and the
+        // child's parent_id key-share (and its own locked policy recheck) would wait on this lock forever.
+        lockTasks: false });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
@@ -2034,6 +2037,10 @@ export function routineService(
             priority: input.routine.priority,
             assigneeAgentId,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
+            // APP-3747: the dispatch check above reads the parent unlocked; create re-checks this actor
+            // against the current parent under its lock, in the transaction that inserts the child.
+            interactionActor: interactionActorAgentId
+              ? { agentId: interactionActorAgentId, companyId: interactionActorCompanyId } : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
             trustExplicitResponsibleUserId: true,
