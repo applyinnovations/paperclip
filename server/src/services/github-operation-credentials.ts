@@ -10,7 +10,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
-import { captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
+import { captureRunCompletionIdentity, captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
 import {
   agentGitHubTokenProfile,
   buildGitAuthInvocation,
@@ -32,10 +32,13 @@ export type GitHubCredentialSummary = {
   tokenProfile?: GitHubTokenProfile;
 };
 
+type GitHubCredentialRun = Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "nativeIssueId" | "contextSnapshot">;
+
 /** A raw GitHub token cannot enforce the low-trust read-only tool boundary. */
 async function allowsGitHubCredentialExport(
   db: Db,
-  run: typeof heartbeatRuns.$inferSelect,
+  run: GitHubCredentialRun,
 ) {
   const issueId =
     run.contextSnapshot?.issueId ??
@@ -135,12 +138,39 @@ export async function resolveGitHubOperationCredentials(
     agentId: string;
     runId: string;
   },
-  deps: {
-    githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
-  } = {},
+  deps: GitHubCredentialDeps = {},
 ) {
   const { run, context } = await captureRunIdentity(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
+  return resolveCapturedGitHubCredentials(db, run, context, deps);
+}
+
+export async function resolveGitHubCompletionCredentials(
+  db: Db,
+  input: { companyId: string; issueId: string; runId: string },
+) {
+  const [source] = await db.select({ agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId))).limit(1);
+  if (!source) throw forbidden("GitHub completion requires the bound task run");
+  const { run, context } = await captureRunCompletionIdentity(db, { ...input, agentId: source.agentId });
+  if (!run.activeIdentityContextId && !context) return { status: "absent" as const, env: {} as Record<string, string> };
+  if (!context || context.companyId !== run.companyId || context.status !== "accepted") {
+    throw forbidden("GitHub completion requires the run's accepted identity");
+  }
+  return resolveCapturedGitHubCredentials(db, run, context);
+}
+
+type GitHubCredentialDeps = {
+  githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
+};
+
+async function resolveCapturedGitHubCredentials(
+  db: Db,
+  run: GitHubCredentialRun,
+  context: RunIdentityContext,
+  deps: GitHubCredentialDeps = {},
+) {
   let summary: GitHubCredentialSummary;
   let env: Record<string, string> = {};
   // A sponsored guest's responsible person is an internal accountability field,
@@ -161,10 +191,10 @@ export async function resolveGitHubOperationCredentials(
       env,
     };
   }
-  const tokenProfile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
+  const tokenProfile = await agentGitHubTokenProfile(db, run.companyId, run.agentId);
   const githubApp = deps.githubApp ?? githubAppInstallationTokenSource();
   const appSummary = async (): Promise<GitHubCredentialSummary> => {
-    const app = await githubApp.resolve(input.companyId, { profile: tokenProfile });
+    const app = await githubApp.resolve(run.companyId, { profile: tokenProfile });
     if (app.status === "available") {
       env = buildGitAuthInvocation(app.credential).env;
       return {
@@ -194,10 +224,10 @@ export async function resolveGitHubOperationCredentials(
       const resolved = await resolveManagedGitHubCredential(
         db,
         secretService(db),
-        input.companyId,
+        run.companyId,
         {
-          agentId: input.agentId,
-          heartbeatRunId: input.runId,
+          agentId: run.agentId,
+          heartbeatRunId: run.id,
           allowStandingDelegation: false,
           responsibleUserId:
             context?.cause === "company_default"

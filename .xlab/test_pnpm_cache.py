@@ -460,7 +460,10 @@ class RepoPnpmCacheContractTests(unittest.TestCase):
 
         ci_text = CI_SH.read_text(encoding="utf-8")
         self.assertIn("XLAB_PNPM_CACHE", ci_text)
-        self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"', ci_text)
+        # Tekton keeps the store on the 20Gi /tmp scratch volume, off the 10Gi checkout.
+        self.assertIn("default_store_dir=/tmp/ci-pnpm-store", ci_text)
+        self.assertIn("default_store_dir=$PWD/.xlab/.cache/pnpm-store", ci_text)
+        self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"', ci_text)
         self.assertIn('step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"', ci_text)
         self.assertIn("step install pnpm install --frozen-lockfile --prefer-offline", ci_text)
 

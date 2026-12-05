@@ -20,25 +20,27 @@
  * recovery action, so a repeated sweep never wakes twice, and a later stall
  * (a new action after a Retry or another failure) wakes again.
  *
- * A wake that did not deliver (refused, or its run failed before the agent
- * started) is retried with a doubling backoff. A run that failed for a reason
- * a retry cannot fix (an archived `reuse_existing` workspace, a missing model,
- * denied project access) settles every stall for that waiter until one of the
- * waiter's setup prerequisites changes (see `setupPrerequisitesKey`): APP-2521
- * saw one waiter woken 24 times in 3.5 h, each run failing setup the same way.
- * A waiter with a stall wake still pending gets no second one until it settles.
+ * A wake that did not reach the agent is retried, boundedly. A refusal
+ * (wake-on-demand off, agent paused) is retried after ten minutes. A stall whose
+ * runs failed (the keyed wake's run or a resource-wait retry carrying it) is
+ * retried with a doubling wait and given up after MAX_FAILED_STALL_DELIVERIES
+ * failed runs; the stall stays listed on the waiter's page. A waiter whose last
+ * run failed setup on its bound remote workspace's hold is not woken again while
+ * reservation would still refuse that hold (remoteWorkspaceHoldRefusesStart):
+ * its run could only fail the same way. It is woken once the hold settles.
  */
-import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues,
-  projectAccessMembers, projects, projectWorkspaces, type Db } from "@paperclipai/db";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, type IssueBlockerStalledWakeContext, type IssueBlockerStallRelation } from "@paperclipai/shared";
+import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
+import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
+  type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
 import { verifyBlockerCancelledWake } from "../issue-blocker-cancelled.js";
-import { isConfigurationIncompleteFailedRun, WORKSPACE_VALIDATION_FAILURE_CODE } from "../../modules/wake-queue/domain/values.js";
-import { PROJECT_ACCESS_DENIED } from "../project-access-denial.js";
+import { preparedStatements } from "../prepared-statements.js";
+import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
+  remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
+import { waiterStallWakeSetup } from "./stall-wake-setup-prerequisites.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"];
 /** Waiters that may be woken: not finished, and not parked in the backlog by the board. */
@@ -52,77 +54,12 @@ const MAX_WAITERS_SCANNED_PER_STALL = 500;
 const waiterCursors = new Map<string, string>();
 /** Runs that still hold, or already delivered, a stall prompt. A failed setup never did. */
 const DELIVERING_RUN_STATUSES = ["queued", "scheduled_retry", "running", "succeeded"];
-/** A wake that has not run yet: a second stall wake for its waiter waits for it. */
-const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
-/** A refused wake (skipped, failed, cancelled) is retried, first after this, doubling per refusal. */
+/** A refused wake (skipped, failed, cancelled) is retried, but not more often than this. */
 const REFUSED_WAKE_RETRY_MS = 10 * 60_000;
-const REFUSED_WAKE_RETRY_MAX_MS = 6 * 60 * 60_000;
-/** Refusals counted for the backoff; more than this keeps the maximum delay. */
-const MAX_REFUSALS_READ = 8;
-
-/** Delay before retrying a stall wake that has been refused `refusals` times (at least once). */
-export function refusedStallWakeRetryDelayMs(refusals: number) {
-  return Math.min(REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, refusals - 1), REFUSED_WAKE_RETRY_MAX_MS);
-}
-
-/**
- * Whether a run's failure code means re-running the same wake fails the same
- * way: the run stopped in setup for a configuration, workspace or access
- * reason that only a person (or a change to the issue) can fix.
- */
-export function isDeterministicSetupFailureCode(errorCode: string | null | undefined) {
-  if (!errorCode) return false;
-  return isConfigurationIncompleteFailedRun({ errorCode }) || errorCode === WORKSPACE_VALIDATION_FAILURE_CODE
-    || errorCode === PROJECT_ACCESS_DENIED || errorCode.startsWith("low_trust_");
-}
-
-type WaiterSetupInputs = {
-  assigneeAgentId: string | null; projectId: string | null;
-  executionWorkspaceId: string | null; executionWorkspacePreference: string | null;
-  executionWorkspaceSettings: Record<string, unknown> | null;
-};
-
-/**
- * A digest of what a waiter's run setup depends on. A deterministic setup
- * failure is not retried while it is unchanged; repairing any input lets the
- * stall through again: the issue's workspace binding and settings, the bound
- * workspace's status (unarchived), the assignee (reassigned), the agent's
- * adapter, runtime configuration, environment and permissions (model or trust
- * fixed), the project, its visibility, git authority and repositories, and
- * the agent's access to it. Only fields a failed run does not itself touch are
- * read, so a failure never invalidates its own suppression.
- */
-export async function setupPrerequisitesKey(db: Db, companyId: string, waiter: WaiterSetupInputs) {
-  const [workspace] = waiter.executionWorkspaceId
-    ? await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
-      .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, waiter.executionWorkspaceId))).limit(1)
-    : [];
-  const [agent] = waiter.assigneeAgentId
-    ? await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig, runtimeConfig: agents.runtimeConfig,
-      defaultEnvironmentId: agents.defaultEnvironmentId, permissions: agents.permissions }).from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.id, waiter.assigneeAgentId))).limit(1)
-    : [];
-  let project: unknown = null;
-  if (waiter.projectId) {
-    const [row] = await db.select({ visibility: projects.visibility, gitAuthorizedByUserId: projects.gitAuthorizedByUserId })
-      .from(projects).where(and(eq(projects.companyId, companyId), eq(projects.id, waiter.projectId))).limit(1);
-    const repositories = await db.select({ id: projectWorkspaces.id, sourceType: projectWorkspaces.sourceType,
-      cwd: projectWorkspaces.cwd, repoUrl: projectWorkspaces.repoUrl, repoRef: projectWorkspaces.repoRef,
-      remoteProvider: projectWorkspaces.remoteProvider, remoteWorkspaceRef: projectWorkspaces.remoteWorkspaceRef })
-      .from(projectWorkspaces).where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, waiter.projectId)))
-      .orderBy(asc(projectWorkspaces.id));
-    const [member] = waiter.assigneeAgentId
-      ? await db.select({ id: projectAccessMembers.id }).from(projectAccessMembers)
-        .where(and(eq(projectAccessMembers.projectId, waiter.projectId), eq(projectAccessMembers.subjectType, "agent"),
-          eq(projectAccessMembers.subjectId, waiter.assigneeAgentId))).limit(1)
-      : [];
-    project = { ...row, repositories, agentIsMember: Boolean(member) };
-  }
-  return createHash("sha256").update(JSON.stringify([
-    waiter.executionWorkspaceId, waiter.executionWorkspacePreference, waiter.executionWorkspaceSettings ?? null,
-    workspace?.status ?? null, waiter.assigneeAgentId, agent ?? null, waiter.projectId, project,
-  ])).digest("hex").slice(0, 32);
-}
+/** Failed runs of one stall's wake before it is no longer retried; each retry waits twice as long. */
+const MAX_FAILED_STALL_DELIVERIES = 3;
+/** Re-check for a waiter whose workspace hold refuses a run; settling the hold is what lets it run. */
+const HELD_WORKSPACE_RECHECK_MS = 60 * 60_000;
 const NON_INVOKABLE_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 /** Company-wide passes resume after the last stall a capped pass reached, so every stall is visited. */
 const companyCursors = new Map<string, string>();
@@ -157,6 +94,13 @@ export function recoveryActionSweepCondition() {
       eq(issueRecoveryActions.ownerType, "board"),
       sql`exists (select 1 from ${issues} stalled where stalled.id = ${issueRecoveryActions.sourceIssueId}
         and stalled.company_id = ${issueRecoveryActions.companyId} and stalled.status = 'blocked')`),
+    // A legacy subtask moved to its own workspace whose wake is still owed.
+    // The pass returns its retry time, which schedules the company again.
+    and(eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence}#>>'{legacyWorkspaceRehome,wake}' = 'pending'`),
+    // Likewise a task continued once its workspace's writer let go.
+    and(eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}' = 'pending'`),
   )!;
 }
 
@@ -196,6 +140,98 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
 }
 
 type StallRow = Awaited<ReturnType<typeof readStalls>>[number];
+
+type Bound<Value> = Value | Placeholder;
+export type StallWaiterPageBinding = {
+  companyId: Bound<string>;
+  stalledIssueId: Bound<string>;
+  parentId: Bound<string | null>;
+  hasParent: boolean;
+  onlyIssueId?: Bound<string>;
+  after?: Bound<string>;
+  wakeKeySuffix: Bound<string>;
+};
+
+export function stallWaiterPageQuery(db: Db, bind: StallWaiterPageBinding) {
+  return db.select({ id: issues.id, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
+    status: issues.status, responsibleUserId: issues.responsibleUserId, executionWorkspaceId: issues.executionWorkspaceId,
+    relation: sql<"child" | "blocker">`case when ${issues.id} = ${bind.parentId} then 'child' else 'blocker' end` })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, bind.companyId),
+      ne(issues.id, bind.stalledIssueId),
+      inArray(issues.status, WAKEABLE_WAITER_STATUSES),
+      isNull(issues.hiddenAt),
+      sql`${issues.assigneeAgentId} is not null`,
+      bind.onlyIssueId !== undefined ? eq(issues.id, bind.onlyIssueId) : undefined,
+      bind.after !== undefined ? gt(issues.id, bind.after) : undefined,
+      sql`not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${bind.companyId}
+            and w.idempotency_key = 'issue_blocker_stalled:' || ${issues.id}::text || ${bind.wakeKeySuffix}
+            and w.status in (${sql.join(DELIVERED_OR_PENDING_WAKE_STATUSES.map(status => sql`${status}`), sql`, `)}))`,
+      or(
+        bind.hasParent ? eq(issues.id, bind.parentId as Bound<string>) : sql`false`,
+        sql`exists (select 1 from ${issueRelations} r where r.company_id = ${bind.companyId}
+              and r.type = 'blocks' and r.issue_id = ${bind.stalledIssueId} and r.related_issue_id = ${issues.id})`,
+      ),
+    )).orderBy(issues.id).limit(MAX_WAITERS_PER_STALL);
+}
+
+type StallWaiterPageShape = `${"child" | "blocker"}:${"all" | "one"}:${"first" | "after"}`;
+
+const stallWaiterPageStatements = preparedStatements((db, shape: StallWaiterPageShape) => {
+  const [parent, waiters, page] = shape.split(":");
+  return stallWaiterPageQuery(db, {
+    companyId: sql.placeholder("companyId"), stalledIssueId: sql.placeholder("stalledIssueId"),
+    parentId: sql.placeholder("parentId"), hasParent: parent === "child",
+    onlyIssueId: waiters === "one" ? sql.placeholder("onlyIssueId") : undefined,
+    after: page === "after" ? sql.placeholder("after") : undefined,
+    wakeKeySuffix: sql.placeholder("wakeKeySuffix"),
+  }).prepare(`issue_blocker_stall_waiter_page_${shape.replace(/:/g, "_")}`);
+});
+
+type StallWaiterPageInput = {
+  stall: Pick<StallRow, "companyId" | "issueId" | "actionId" | "parentId">;
+  onlyIssueId: string | null;
+  after: string | null;
+};
+
+export function stallWaiterPageStatement(db: Db, input: StallWaiterPageInput) {
+  const { stall } = input;
+  return {
+    statement: stallWaiterPageStatements(db,
+      `${stall.parentId ? "child" : "blocker"}:${input.onlyIssueId ? "one" : "all"}:${input.after ? "after" : "first"}`),
+    values: {
+      companyId: stall.companyId, stalledIssueId: stall.issueId, parentId: stall.parentId ?? null,
+      wakeKeySuffix: `:${stall.issueId}:${stall.actionId}`,
+      ...(input.onlyIssueId ? { onlyIssueId: input.onlyIssueId } : {}),
+      ...(input.after ? { after: input.after } : {}),
+    },
+  };
+}
+
+/**
+ * Whether a run of the waiter's assignee could only fail setup on its bound
+ * remote workspace's hold. The evidence is the assignee's own latest run on the
+ * task: it failed setup on that hold, so this agent uses the workspace and
+ * reservation already tried, and refused, to release the writer. The hold must
+ * still be one reservation refuses outright (an ended writer past the holder
+ * cutoff with its save unsettled, or a writer that cannot be named). Another
+ * assignee, a later run, or a settled hold lets the wake through.
+ */
+async function waiterWorkspaceRefusesStart(db: Db, companyId: string,
+  waiter: { id: string; assigneeAgentId: string | null; executionWorkspaceId: string | null }) {
+  if (!waiter.executionWorkspaceId || !waiter.assigneeAgentId) return false;
+  const [latest] = await db.select({ status: heartbeatRuns.status, error: heartbeatRuns.error }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, waiter.assigneeAgentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`))
+    .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (latest?.status !== "failed" || latest.error !== REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE) return false;
+  const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
+    .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, waiter.executionWorkspaceId)));
+  const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
+  if (!authority?.writerRunId) return false;
+  return remoteWorkspaceHoldRefusesStart(await readRemoteWorkspaceWriterHold(db, { companyId, authority }));
+}
 
 /** What a waiter's agent may see of a stalled issue it cannot read: that it is stalled, nothing more. */
 function redactedStallContext(stall: StallRow, relation: IssueBlockerStallRelation): IssueBlockerStalledWakeContext {
@@ -254,8 +290,10 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
   } else {
     const cursorKey = opts.companyId ?? "*";
     stalled = await readStalls(db, { companyId: opts.companyId, afterActionId: companyCursors.get(cursorKey) ?? null }, maxStalls);
-    if (stalled.length >= maxStalls) companyCursors.set(cursorKey, stalled.at(-1)!.actionId);
-    else companyCursors.delete(cursorKey);
+    if (stalled.length >= maxStalls) {
+      companyCursors.set(cursorKey, stalled.at(-1)!.actionId);
+      retryAt(Date.now());
+    } else companyCursors.delete(cursorKey);
   }
   const access = authorizationService(db);
   const agentCanRead = async (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) => (await access.decide({
@@ -281,85 +319,51 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
     for (;;) {
-      const waiters = await db.select({ id: issues.id, identifier: issues.identifier, assigneeAgentId: issues.assigneeAgentId,
-        status: issues.status, responsibleUserId: issues.responsibleUserId,
-        projectId: issues.projectId, executionWorkspaceId: issues.executionWorkspaceId,
-        executionWorkspacePreference: issues.executionWorkspacePreference, executionWorkspaceSettings: issues.executionWorkspaceSettings,
-        relation: sql<"child" | "blocker">`case when ${issues.id} = ${stall.parentId ?? null} then 'child' else 'blocker' end` })
-        .from(issues)
-        .where(and(
-          eq(issues.companyId, stall.companyId),
-          ne(issues.id, stall.issueId),
-          inArray(issues.status, WAKEABLE_WAITER_STATUSES),
-          isNull(issues.hiddenAt),
-          sql`${issues.assigneeAgentId} is not null`,
+      const page = stallWaiterPageStatement(db, {
+        stall, after, onlyIssueId:
           // A waiter's own sweep wakes only that waiter for its children and
           // blockers; the stalled issue's own pass covers all of its waiters.
-          opts.issueId && stall.issueId !== opts.issueId ? eq(issues.id, opts.issueId) : undefined,
-          after ? gt(issues.id, after) : undefined,
-          sql`not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${stall.companyId}
-            and w.idempotency_key = 'issue_blocker_stalled:' || ${issues.id}::text || ${`:${stall.issueId}:${stall.actionId}`}
-            and w.status in (${sql.join(DELIVERED_OR_PENDING_WAKE_STATUSES.map(status => sql`${status}`), sql`, `)}))`,
-          or(
-            stall.parentId ? eq(issues.id, stall.parentId) : sql`false`,
-            sql`exists (select 1 from ${issueRelations} r where r.company_id = ${stall.companyId}
-              and r.type = 'blocks' and r.issue_id = ${stall.issueId} and r.related_issue_id = ${issues.id})`,
-          ),
-        )).orderBy(issues.id).limit(MAX_WAITERS_PER_STALL);
+          opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
+      });
+      const waiters = await page.statement.execute(page.values);
       for (const waiter of waiters) {
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
-        let prerequisites: string | undefined;
-        const prerequisitesKey = async () => (prerequisites ??= await setupPrerequisitesKey(db, stall.companyId, waiter));
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.
         // A delivered or pending wake ends it. A refused one (wake-on-demand off,
-        // agent paused, run failed before the agent started) is retried with a
-        // doubling backoff, so re-enabling wakes still delivers the stall.
-        const attempts = await db.select({ status: agentWakeupRequests.status, requestedAt: agentWakeupRequests.requestedAt })
-          .from(agentWakeupRequests)
+        // agent paused) is retried once the refusal is old, so re-enabling wakes
+        // still delivers the stall. Failed runs carrying this stall (the keyed
+        // wake's run, or a resource-wait retry that keeps its context) are
+        // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
+        const [prior] = await db.select({
+          delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
+          lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
+        }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)))
-          .orderBy(desc(agentWakeupRequests.requestedAt)).limit(MAX_REFUSALS_READ);
-        if (attempts.some(attempt => (DELIVERED_OR_PENDING_WAKE_STATUSES as readonly string[]).includes(attempt.status))) {
-          result.alreadyWoken += 1;
-          continue;
-        }
-        // The waiter's latest stall wake that ran, for any stall or recovery
-        // action: if its setup failed in a way a retry cannot fix, every stall
-        // for this waiter would fail the same way until a prerequisite changes.
-        const [lastRun] = await db.select({ payload: agentWakeupRequests.payload, runErrorCode: heartbeatRuns.errorCode })
-          .from(agentWakeupRequests)
-          .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
-          .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
-            sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_BLOCKER_STALLED_WAKE_REASON}:${waiter.id}:%`}`,
-            isNotNull(agentWakeupRequests.runId)))
-          .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
-        if (lastRun && isDeterministicSetupFailureCode(lastRun.runErrorCode)
-          && (lastRun.payload as Record<string, unknown> | null)?.waiterSetupPrerequisites === await prerequisitesKey()) {
-          result.alreadyWoken += 1;
-          continue;
-        }
-        const latest = attempts[0];
-        if (latest) {
-          const retryDueAt = latest.requestedAt.getTime() + refusedStallWakeRetryDelayMs(attempts.length);
-          if (retryDueAt > Date.now()) {
+            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+        if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        // Fork (APP-2521): a setup failure a retry cannot fix settles every stall for this waiter.
+        const setup = waiterStallWakeSetup(db, stall.companyId, waiter);
+        if (await setup.settledByDeterministicFailure()) { result.alreadyWoken += 1; continue; }
+        const [failed] = await db.select({
+          runs: sql<number>`count(*)::int`,
+          lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
+        }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
+            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
+            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`));
+        const failedRuns = Number(failed?.runs ?? 0);
+        if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) { result.alreadyWoken += 1; continue; }
+        const lastAttemptAt = Math.max(prior?.lastRequestedAt ? new Date(prior.lastRequestedAt).getTime() : 0,
+          failed?.lastAt ? new Date(failed.lastAt).getTime() : 0);
+        if (lastAttemptAt > 0) {
+          const dueAt = lastAttemptAt + REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, failedRuns - 1);
+          if (dueAt > Date.now()) {
             result.alreadyWoken += 1;
-            retryAt(retryDueAt);
+            retryAt(dueAt);
             continue;
           }
-        }
-        // One stall wake at a time per waiter: another stall's wake still
-        // waiting to run makes this one wait for the next pass.
-        const [pendingStallWake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-          .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
-            sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_BLOCKER_STALLED_WAKE_REASON}:${waiter.id}:%`}`,
-            inArray(agentWakeupRequests.status, PENDING_WAKE_STATUSES))).limit(1);
-        if (pendingStallWake) {
-          result.deferred += 1;
-          retryAt(Date.now() + 60_000);
-          continue;
         }
         // A resource wait cancels the stall wake's run and schedules a retry
         // with no idempotency key; the retry keeps the stall in its context.
@@ -370,6 +374,13 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
             sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`)).limit(1);
         if (carried) { result.alreadyWoken += 1; continue; }
+        // Fork (APP-2521): one stall wake at a time per waiter.
+        if (await setup.hasPendingStallWake()) { result.deferred += 1; retryAt(Date.now() + 60_000); continue; }
+        if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
+          result.deferred += 1;
+          retryAt(Date.now() + HELD_WORKSPACE_RECHECK_MS);
+          continue;
+        }
         if (!(await acceptsWakes(waiter.assigneeAgentId!))) {
           result.deferred += 1;
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
@@ -381,7 +392,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         try {
           const wake = await enqueueWakeup(waiter.assigneeAgentId!, {
             source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
-            payload: { issueId: waiter.id, ...context, waiterSetupPrerequisites: await prerequisitesKey() }, idempotencyKey,
+            payload: { issueId: waiter.id, ...context, waiterSetupPrerequisites: await setup.prerequisitesKey() }, idempotencyKey,
             requestedByActorType: "system", requestedByActorId: "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               source: "issue.blocker_stalled", blockerStall: context },

@@ -2,5 +2,6 @@
 
 - Branch: `APP-550-build-board-only-put-api-agents-id-grants-audited-member-permissions-validator` ([#116](https://github.com/applyinnovations/paperclip/pull/116))
 - Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr — upstream's new `PATCH /agents/:id/permission-grants` (#20323) toggles single unscoped keys without the full replace, grant lock or before/after audit, so it does not supersede this; reconciling the two endpoints is flagged for Security Watch on APP-1766
 
 The board could not narrow an agent's grants: the member-permissions route refuses agent memberships and `PATCH /agents/:id/permissions` only toggles hiring, so the alerts-bridge agent (Alert Intake) could not be cut to a single `tasks:assign_scope` grant before its key was minted (APP-533, APP-58 condition 1). Board only (`agents:create` + `users:manage_permissions`), every agent gets 403 (CEO included); same body as member permissions; replaces the agent's grants in one transaction; audited as `agent.grants_updated` with previous and new keys and `before` / `after` summaries (`agent.assignment_grants_removed` on losing the last assignment grant). The previous-set read, replacement and audit run in one transaction under the per-agent grant lock (`changePrincipalGrantsAudited`), so overlapping PUTs never leave the union of two sets (APP-979)

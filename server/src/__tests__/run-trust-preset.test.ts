@@ -41,7 +41,9 @@ const credentials = vi.hoisted(() => ({
 vi.mock("../services/secrets.js", () => ({
   secretService: credentials.secretService,
 }));
-vi.mock("../services/git-credentials.js", () => ({
+vi.mock("../services/git-credentials.js", async (importOriginal) => ({
+  // Fork (app-1332): credential resolution reads the agent's token profile first.
+  agentGitHubTokenProfile: (await importOriginal<typeof import("../services/git-credentials.js")>()).agentGitHubTokenProfile,
   resolveManagedGitHubCredential: credentials.resolveManagedGitHubCredential,
   buildGitAuthInvocation: () => ({ env: { GH_TOKEN: "test-export-sentinel" } }),
 }));

@@ -60,7 +60,6 @@ ci_failed_code=0
 ci_failed_logs=()
 ci_failed_shards=()
 ci_failed_repro_cmds=()
-shm_tmp=""
 parallel_static_pid=""
 
 on_exit() {
@@ -106,9 +105,6 @@ on_exit() {
   if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
     rm -rf "$digest_dir"
   fi
-  if [ -n "${shm_tmp:-}" ] && [ -d "$shm_tmp" ]; then
-    rm -rf "$shm_tmp"
-  fi
 }
 trap on_exit EXIT
 
@@ -130,6 +126,34 @@ if $fhs_ci; then
   if [ ! -e "$loader" ]; then
     mkdir -p /lib64
     ln -s "$XLAB_GLIBC/lib/ld-linux-x86-64.so.2" "$loader"
+  fi
+  # Ubuntu's sh is dash, and upstream code reads its messages: the Daytona
+  # file sync recognises a full disk by dash's "File size limit exceeded"
+  # (bash in POSIX mode prints nothing). Answer `sh` with dash, first on PATH
+  # and at /usr/bin/sh, as on upstream's runner. /bin/sh stays the image's.
+  # Not a plain symlink: nixpkgs' dash (0.5.13) execs the last command of
+  # `sh -c` in place, so a tar killed by SIGXFSZ has no shell left to report
+  # it. Ubuntu's dash 0.5.12 waits and prints the message (pr-test-full-47qzz,
+  # file-sync-capacity.test.ts). The wrapper execs dash itself, so no extra
+  # process sits between the caller and its shell: tests that signal or
+  # watch that pid (native-github-access.test.ts, pr-test-full-k5rd4) see
+  # dash. For `sh -c`, it appends `exit $?` to the script so the last
+  # command is no longer last and dash waits for it, as 0.5.12 does.
+  if dash_bin=$(command -v dash); then
+    mkdir -p /usr/local/xlab-sh
+    cat >/usr/local/xlab-sh/sh <<EOF
+#!$dash_bin
+if [ "\$#" -ge 2 ] && [ "\$1" = "-c" ]; then
+  script=\$2
+  shift 2
+  exec "$dash_bin" -c "\$script
+exit \\\$?" "\$@"
+fi
+exec "$dash_bin" "\$@"
+EOF
+    chmod 755 /usr/local/xlab-sh/sh
+    export PATH="/usr/local/xlab-sh:$PATH"
+    [ -e /usr/bin/sh ] || ln -s /usr/local/xlab-sh/sh /usr/bin/sh
   fi
   # Tests and dependencies (such as embedded Postgres teardown calling /bin/ps
   # and /bin/rm) start children with PATH=/usr/bin:/bin or invoke /bin/*
@@ -200,35 +224,27 @@ run_step_logged() {
   return "$status"
 }
 
-# Pick /dev/shm for TMPDIR when it is writable, has >= 2 GiB free, and permits
-# executing small shim scripts (not mounted noexec), speeding up SQLite and
-# embedded-Postgres I/O without risking ENOSPC on default 64 MiB k8s /dev/shm.
-pick_fast_tmpdir() {
-  local fallback=$1
+# Whether /dev/shm can hold the embedded-Postgres test clusters: writable,
+# >= 2 GiB free (default k8s /dev/shm is 64 MiB) and not mounted noexec.
+# Only Postgres goes there (PAPERCLIP_TEST_POSTGRES_TMPFS=1, from #293); TMPDIR
+# stays on /tmp, because the server rejects plugin local folders under /dev
+# (APP-37) and tests create those under os.tmpdir().
+shm_fits_test_postgres() {
   if [ "${CI_SHM_TMPDIR:-1}" != "1" ] || [ ! -d /dev/shm ] || [ ! -w /dev/shm ]; then
-    printf '%s\n' "$fallback"
-    return 0
+    return 1
   fi
   local avail_kb=""
   { read -r _; read -r _ _ _ avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null || true)
   if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || (( avail_kb < 2097152 )); then
-    printf '%s\n' "$fallback"
-    return 0
+    return 1
   fi
-  local probe
-  probe=$(mktemp -d /dev/shm/ci-test-tmp.XXXXXX 2>/dev/null) || {
-    printf '%s\n' "$fallback"
-    return 0
-  }
+  local probe ok=1
+  probe=$(mktemp -d /dev/shm/ci-test-probe.XXXXXX 2>/dev/null) || return 1
   printf '#!/bin/sh\nexit 0\n' >"$probe/.exec-check"
   chmod 700 "$probe/.exec-check"
-  if "$probe/.exec-check" 2>/dev/null; then
-    rm -f "$probe/.exec-check"
-    printf '%s\n' "$probe"
-  else
-    rm -rf "$probe"
-    printf '%s\n' "$fallback"
-  fi
+  if "$probe/.exec-check" 2>/dev/null; then ok=0; fi
+  rm -rf "$probe"
+  return "$ok"
 }
 
 # Deterministic 1-based round-robin sharding of a sorted array by name.
@@ -248,6 +264,23 @@ shard_array() {
 # Postgres refuses root, and file-mode and ownership checks differ under root.
 as_test_user=()
 test_user_prepared=false
+# Whether a general shard of this lane selects upstream's dot-runner.test.ts,
+# asked of upstream's own sharder (--dry-run lists the shard's files).
+lane_runs_dot_runner() {
+  local entry cmd args
+  for entry in "${lane_steps[@]}"; do
+    cmd=${entry#*$'\t'}
+    case $cmd in *"test:run:general -- "*) ;; *) continue ;; esac
+    args=${cmd#*test:run:general -- }
+    # shellcheck disable=SC2086 # the shard's own word-split arguments
+    if node scripts/run-vitest-stable.mjs --mode general $args --dry-run 2>/dev/null |
+      grep -q 'dot-runner\.test\.ts'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 prepare_test_user() {
   if $test_user_prepared; then
     return 0
@@ -268,20 +301,19 @@ prepare_test_user() {
     # Its own HOME and TMPDIR: nix develop's TMPDIR is private to root.
     test_root=$(mktemp -d /tmp/ci-test.XXXXXX)
     mkdir "$test_root/home" "$test_root/tmp"
-    local test_tmpdir
-    test_tmpdir=$(pick_fast_tmpdir "$test_root/tmp")
-    if [ "$test_tmpdir" != "$test_root/tmp" ]; then
-      shm_tmp=$test_tmpdir
-      chmod g-s "$shm_tmp" 2>/dev/null || true
-      chmod 755 "$shm_tmp"
-      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
+    local postgres_tmpfs=()
+    if shm_fits_test_postgres; then
+      postgres_tmpfs=(PAPERCLIP_TEST_POSTGRES_TMPFS=1)
+      echo "::: using /dev/shm for embedded Postgres test clusters"
     fi
     grep -q '^ci-test:' /etc/passwd || echo "ci-test:x:1000:1000:CI tests:${test_root}/home:/bin/sh" >> /etc/passwd
     grep -q '^ci-test:' /etc/group || echo 'ci-test:x:1000:' >> /etc/group
     chmod 755 "$test_root"
     chown -R 1000:1000 . "$test_root/home" "$test_root/tmp"
-    if [ -n "$shm_tmp" ]; then
-      chown 1000:1000 "$shm_tmp"
+    # Standalone package installs run as the test user and write to the pnpm
+    # store, which may live outside the checkout (/tmp/ci-pnpm-store).
+    if [ -n "${npm_config_store_dir:-}" ] && [ -d "$npm_config_store_dir" ]; then
+      chown -R 1000:1000 "$npm_config_store_dir"
     fi
     # Root still reads the checkout below (git diff for pull requests).
     git config --global --add safe.directory "$PWD"
@@ -299,16 +331,13 @@ prepare_test_user() {
     # as it would there.
     as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
       -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
-      HOME="$test_root/home" TMPDIR="$test_tmpdir" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      "${postgres_tmpfs[@]}"
       setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
   else
-    local fallback_tmp=${TMPDIR:-/tmp}
-    local fast_tmp
-    fast_tmp=$(pick_fast_tmpdir "$fallback_tmp")
-    if [ "$fast_tmp" != "$fallback_tmp" ]; then
-      shm_tmp=$fast_tmp
-      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
-      as_test_user=(env TMPDIR="$shm_tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+    if shm_fits_test_postgres; then
+      echo "::: using /dev/shm for embedded Postgres test clusters"
+      as_test_user=(env PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
     fi
   fi
 }
@@ -353,7 +382,27 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
       '+refs/tags/v*:refs/ci/upstream-tags/v*'
     mapfile -t releases < <(git for-each-ref --sort=-v:refname --format='%(refname:lstrip=3)' refs/ci/upstream-tags/ \
       | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+    # A checkpoint pull request merges a green upstream master commit, not a
+    # release, and records it in .xlab/upstream-checkpoint.json. Compare with
+    # that commit when it is on upstream master, in HEAD and not yet in the
+    # base; it is newer than any release HEAD contains. Without this a
+    # checkpoint selects nearly the whole suite, which cannot finish in one
+    # pod's time.
+    upstream_base=
+    checkpoint=$(jq -r '.sha // empty' .xlab/upstream-checkpoint.json 2>/dev/null || true)
+    if [[ "$checkpoint" =~ ^[0-9a-f]{40}$ ]]; then
+      git fetch --quiet --no-tags --filter=blob:none https://github.com/paperclipai/paperclip.git \
+        '+refs/heads/master:refs/ci/upstream-master'
+      if git merge-base --is-ancestor "$checkpoint" refs/ci/upstream-master &&
+        git merge-base --is-ancestor "$checkpoint" HEAD &&
+        ! git merge-base --is-ancestor "$checkpoint" "$CI_BASE_REF"; then
+        diff_base=$checkpoint
+        upstream_base=$checkpoint
+        echo "::: upstream checkpoint ${checkpoint:0:12}: selecting tests that differ from upstream master there"
+      fi
+    fi
     for release in "${releases[@]}"; do
+      [ -z "$upstream_base" ] || break
       if git merge-base --is-ancestor "refs/ci/upstream-tags/${release}" HEAD &&
         ! git merge-base --is-ancestor "refs/ci/upstream-tags/${release}" "$CI_BASE_REF"; then
         diff_base="refs/ci/upstream-tags/${release}"
@@ -398,7 +447,18 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
 fi
 
 if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
-  export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"
+  # In Tekton (nix-v1) the checkout is a 10Gi emptyDir and /tmp is the 20Gi
+  # scratch volume. A PR that changes pnpm-lock.yaml restores the old store
+  # and then fetches its own packages on top; with the Rust release build that
+  # pushed the checkout past 10Gi and the kubelet evicted the pod. Keep the
+  # store on scratch there. pnpm then copies into node_modules instead of
+  # hardlinking (about 3.6GiB, still inside the checkout's budget).
+  if $fhs_ci; then
+    default_store_dir=/tmp/ci-pnpm-store
+  else
+    default_store_dir=$PWD/.xlab/.cache/pnpm-store
+  fi
+  export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"
   if ! step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"; then
     ci_current_step=""
     ci_failed_step=""
@@ -462,6 +522,13 @@ partition_changed_tests() {
   fi
 }
 
+# Retry a failed changed test once, as upstream's PR lane does
+# (scripts/ci/vitest-retry.mjs): the first test in a file pays the cold Vite
+# transform of its imports inside its own timeout, which a loaded node pushes
+# past vitest's 5s default. The root config's retry reporter names every pass
+# that needed the retry. PAPERCLIP_VITEST_RETRY=0 turns it off.
+vitest_retry=(--retry="${PAPERCLIP_VITEST_RETRY:-1}")
+
 # Run changed vitest suites with JSON reporting for the CI failure digest.
 # Uses explicit `|| return $?` so it works safely under `|| test_status=$?`.
 run_changed_vitest_suites() {
@@ -469,7 +536,7 @@ run_changed_vitest_suites() {
   if [ ${#server_tests[@]} -gt 0 ]; then
     log_file="$digest_dir/changed-server.log"
     rc=0
-    run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run \
+    run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-server.json" \
       "${server_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -483,7 +550,7 @@ run_changed_vitest_suites() {
     log_file="$digest_dir/changed-workspaces.log"
     rc=0
     run_step_logged "test workspaces" "$log_file" "${as_test_user[@]}" \
-      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run \
+      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run "${vitest_retry[@]}" \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-workspaces.json" \
       "${other_workspace_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -496,7 +563,7 @@ run_changed_vitest_suites() {
     rc=0
     run_step_logged "test runner-e2e" "$log_file" "${as_test_user[@]}" \
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
-      pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts \
+      pnpm exec vitest run "${vitest_retry[@]}" --config tests/runner-e2e/vitest.config.ts \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-runner-e2e.json" \
       "${runner_e2e_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -528,7 +595,7 @@ run_changed_vitest_suites() {
       log_file="$digest_dir/changed-standalone-${safe_dir}.log"
       rc=0
       run_step_logged "test $dir" "$log_file" "${as_test_user[@]}" \
-        env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run \
+        env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run "${vitest_retry[@]}" \
         --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-standalone-${safe_dir}.json" \
         "${files[@]}" || rc=$?
       if [ "$rc" -ne 0 ]; then
@@ -784,6 +851,28 @@ if [ "$scope" = changed ]; then
   partition_changed_tests
   run_changed_vitest_suites
 elif [ "$scope" = lane ]; then
+  # The shards are upstream's PR-lane shards, which run with one Vitest retry
+  # (scripts/ci/vitest-retry.mjs reads this; it defaults to 0 outside GitHub's
+  # PR workflow). Lanes share a node, so give them the same safety net.
+  export PAPERCLIP_VITEST_RETRY="${PAPERCLIP_VITEST_RETRY:-1}"
+  # A retry does not cover hooks: a server beforeAll that reloads the route
+  # graph cold can cross the 30s hookTimeout on a shared node. Read by
+  # server/vitest.config.ts.
+  export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-60000}"
+  # Upstream's dot-runner.test.ts builds release paperclip-runnerd in its
+  # beforeAll, with a 300s limit. The build step above compiled it as root;
+  # the shards run as the test user, with their own HOME (cargo registry) and
+  # without the Nix compiler variables, so cargo rebuilds nearly every crate
+  # inside the hook and, on a shared node, times out (pr-test-full-47qzz,
+  # 8/20). Build it once as the test user before the lane whose shards
+  # include that file, so the hook finds it current. Not fatal: the test
+  # still builds it itself.
+  if command -v cargo >/dev/null 2>&1 && lane_runs_dot_runner; then
+    step "prebuild paperclip-runnerd as the test user" "${as_test_user[@]}" \
+      cargo build --release --locked \
+      --manifest-path packages/paperclip-runner/runner/Cargo.toml \
+      -p paperclip-runner-core --bin paperclip-runnerd || ci_failed_step=""
+  fi
   # Every shard runs even after one fails, so one failure cannot hide the
   # rest (pnpm test:run stops at its first failed group). Each shard's output
   # is teed into $digest_dir so the EXIT trap failure digest always receives

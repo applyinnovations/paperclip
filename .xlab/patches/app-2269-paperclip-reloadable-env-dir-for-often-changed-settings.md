@@ -25,3 +25,7 @@ Each inline remainder is a value an upstream function captured once at construct
 - The coordinator only accepts queues listed in `DELIVERY_QUEUES`; reusing its retry lifecycle, as the sleep-aware background work rule requires, needs the one entry.
 
 Drop the matching part (`drop-on-upstream`) if upstream makes these settings live or adds a runtime config source. It is generic: offer it upstream after merge, and switch to `upstream-pr` with the PR link once offered.
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream now waits for the terminal-workspace worker in the background (`startupTimeline.background("terminal_workspaces", ...)`) instead of awaiting it. `registerWorkspaceRetentionReload` only registers a wake callback, so it follows that line without waiting for readiness. `startReloadableEnv` runs just before upstream's `markIdleStartup` (which may now wait on the idle-wake backup). `DELIVERY_QUEUES.reloadableEnv` is appended after upstream's new queues.

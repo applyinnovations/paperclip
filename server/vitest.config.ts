@@ -30,18 +30,22 @@ export default defineConfig({
     // producing flaky "Hook timed out in 10000ms" afterAll failures on CI. Give
     // the boot/teardown hooks generous headroom; 30s is far above the observed
     // worst-case teardown yet still catches a genuinely hung hook. teardownTimeout
-    // mirrors it for the same reason.
-    hookTimeout: 30000,
+    // mirrors it for the same reason. Nightly test-full lanes share one node,
+    // where a beforeAll that reloads the route graph (vi.resetModules() plus
+    // dynamic imports) crosses 30s cold; the lane runner raises it there through
+    // PAPERCLIP_VITEST_HOOK_TIMEOUT_MS, because vitest does not retry hooks.
+    hookTimeout: Number(process.env.PAPERCLIP_VITEST_HOOK_TIMEOUT_MS) || 30000,
     teardownTimeout: 30000,
     // The route/authz suites import very large modules (for example
     // src/routes/issues.ts and its dependency graph). The first test in each
-    // file pays the one-time transform cost inside its own timeout budget. On
-    // the loaded serial shard (maxWorkers=1) that cost can cross vitest's
-    // default 5s testTimeout and fail the first test, which also lets its
-    // fire-and-forget wake leak into the next test. Give each test generous
-    // headroom; 15s is far above the observed module-load cost yet still
-    // catches a genuinely hung test well inside the 20 minute job limit.
-    testTimeout: 15000,
+    // file can pay the one-time Vite transform cost inside its own timeout
+    // budget. Under file-parallel CI shards (up to 5 workers sharing Vite's
+    // transform server on 8-core runners, with --retry=0 on Cloud Readiness),
+    // simultaneous cold transforms regularly cross 15s and fail the first test,
+    // which also lets fire-and-forget wakes leak into the next test. Match
+    // hookTimeout/teardownTimeout at 30s so cold module loading never flakes
+    // while genuinely hung tests still fail well inside the 20 minute job limit.
+    testTimeout: 30000,
     // Server suites transitively import ~1,800 workspace TypeScript modules.
     // Persisting transformed modules across runs avoids re-transforming the
     // server graph on every invocation while preserving full fork isolation.

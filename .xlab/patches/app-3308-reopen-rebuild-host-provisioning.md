@@ -35,3 +35,7 @@ The logic is in a new file, `server/src/services/workspace-reopen-failure.ts`: `
 This is a generic bug fix in upstream's reopen path and nothing in it is xlab-specific: any install whose server lacks the project toolchain, or whose runs execute elsewhere, hits it. We still plan to offer it upstream as one PR after merge and link it here. Until upstream takes it, we carry it as `keep-minimal`. Drop this record (`drop-on-upstream`) when upstream stops provisioning on reopen, or resolves the run's environment there, and reports rebuild failures by step.
 
 The provision-script stopgap from APP-3300 ([#287](https://github.com/applyinnovations/paperclip/pull/287)) is not part of this patch and is not needed once it ships.
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream pruned `server/src/services/heartbeat/environment-selection.test.ts` (#22831), so the checkpoint keeps upstream's deletion and the appended `it` is gone with it. The integration check now lives in the fork-owned `server/src/services/heartbeat/environment-selection-reopen-failure.test.ts`. It uses its own small fixture: a closed `issue_terminal` workspace from the same issue, which takes the same reopen path as the git-cache-expired workspace the old `expired()` fixture built. `execution-workspaces.ts`, `environment-selection.ts` and the other two upstream test files merged cleanly onto the checkpoint.

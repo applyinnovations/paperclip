@@ -1,4 +1,7 @@
 import { readProcessStartedAt } from "./hot-restart.js";
+import { readLeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+import { runUsedConversationAdapter } from "./conversation-continuation.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
@@ -12,12 +15,19 @@ import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidenc
  * right before entering `adapter.execute(...)`. Once a preparing run is cancelled with `finishedAt`,
  * its controller lease is cleared or expired, and no process, post-run session, native coordinator,
  * or execution-started event exists, no adapter or provider work could have started.
+ *
+ * Only the shape this was written for is accepted: a control-plane cancellation
+ * that was requested and never acknowledged, with no environment lease, no
+ * outstanding workspace-restore obligation, and nothing that records native or
+ * remote execution or started provider work. Any other cancelled preparing run
+ * is left to upstream's evidence-based proof (`isCancelledNativeStartup`).
  */
 async function isCancelledLegacyPreparation(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
   coordinator: typeof nativeRunFinalizations.$inferSelect | undefined,
   now: Date,
+  hasLeases: boolean,
 ): Promise<boolean> {
   if (
     run.status !== "cancelled" ||
@@ -29,7 +39,17 @@ async function isCancelledLegacyPreparation(
     run.processGroupId ||
     run.processStartedAt ||
     run.sessionIdAfter ||
-    coordinator
+    coordinator ||
+    hasLeases ||
+    run.runtimeModeResolvedAt ||
+    run.nativeIssueId ||
+    run.nativeSessionId ||
+    (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "requested" ||
+    (run.resultJson?.executionRecovery as Record<string, unknown> | undefined)?.providerWorkStarted === true ||
+    hasRequiredWorkspaceRecovery(run.resultJson) ||
+    run.runnerProfileJson?.nativeExecutionInput != null ||
+    run.runnerProfileJson?.remoteWorkspace != null ||
+    run.runnerProfileJson?.nativeWorkspaceSync != null
   ) {
     return false;
   }
@@ -45,36 +65,28 @@ async function isCancelledLegacyPreparation(
   return !execution;
 }
 
-/** Why stopped execution cannot be proven yet. Ids and fixed reason codes only. */
-export interface ExecutionStopBlocker {
-  reason: "run_not_terminal" | "run_executing_in_this_process" | "run_cancellation_settling" | "controller_lease_held"
-    | "environment_lease_unreleased" | "native_owner_lease_held" | "native_controller_alive" | "process_alive"
-    | "remote_termination_unconfirmed" | "native_stop_unconfirmed" | "legacy_stop_unacknowledged" | "native_owner_release_raced";
-  runId?: string;
-  runStatus?: string;
-  leaseId?: string;
+/** Cancellation changes admission. Process and lease evidence controls cleanup. */
+export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
+  return (await agentExecutionStopBlocker(db, agentIds)) === null;
 }
 
-/** Cancellation changes admission. Process and lease evidence controls cleanup.
- * `onBlocked` receives the first unmet condition whenever this returns false. */
-export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], onBlocked?: (blocker: ExecutionStopBlocker) => void) {
-  const blocked = (blocker: ExecutionStopBlocker) => { onBlocked?.(blocker); return false; };
-  if (!agentIds.length) return true;
+export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
+  if (!agentIds.length) return null;
   const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
   const runIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
   const leases = await db.select().from(environmentLeases).where(or(
     inArray(environmentLeases.heartbeatRunId, runIds),
     inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
   ));
-  const unreleased = leases.find(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed");
-  if (unreleased) return blocked({ reason: "environment_lease_unreleased", leaseId: unreleased.id, runId: unreleased.heartbeatRunId ?? undefined });
+  const deferred = leases.find(lease => lease.status === "active" && readLeaseReleaseDeferral(lease.metadata));
+  if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
+  if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
   const coordinators = await db.select().from(nativeRunFinalizations)
     .where(inArray(nativeRunFinalizations.runId, runIds));
   const now = new Date();
   const abandoned = coordinators.filter(row => row.leaseOwner);
-  const heldOwner = abandoned.find(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
-      runs.find(run => run.id === row.runId)?.status !== "cancelled");
-  if (heldOwner) return blocked({ reason: "native_owner_lease_held", runId: heldOwner.runId });
+  if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
+      runs.find(run => run.id === row.runId)?.status !== "cancelled")) return "native_finalization_owned";
   const absent = (pid: number) => {
     try { process.kill(pid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
@@ -83,21 +95,18 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], onB
     if (!coordinator.controllerPid || absent(coordinator.controllerPid)) continue;
     const observed = await readProcessStartedAt(coordinator.controllerPid).catch(() => null);
     if (!observed || !coordinator.controllerProcessStartedAt ||
-        new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) {
-      return blocked({ reason: "native_controller_alive", runId: coordinator.runId });
-    }
+        new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return "native_controller_alive";
   }
   for (const run of runs) {
     const checkNow = new Date();
-    const at = { runId: run.id, runStatus: run.status };
-    if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return blocked({ reason: "run_not_terminal", ...at });
-    if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > checkNow) return blocked({ reason: "controller_lease_held", ...at });
+    if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
+    if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > checkNow) return "run_controller_lease_held";
     const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
     const remoteRunLeases = runLeases.filter(lease => lease.provider && lease.provider !== "local");
     if (remoteRunLeases.length > 0) {
       if (run.status === "cancelled") {
         const resolved = await Promise.all(remoteRunLeases.map(lease => resolveRemoteTerminationLease(db, lease)));
-        if (!resolved.every(hasRemoteTerminationReceipt)) return blocked({ reason: "remote_termination_unconfirmed", ...at });
+        if (!resolved.every(hasRemoteTerminationReceipt)) return "remote_stop_unconfirmed";
       }
       continue;
     }
@@ -110,17 +119,17 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], onB
         if (run.processGroupId === run.processPid) groupAlive = false;
       }
     }
-    if (processAlive || groupAlive) return blocked({ reason: "process_alive", ...at });
+    if (processAlive || groupAlive) return "run_process_alive";
     if (run.status !== "cancelled" || !run.startedAt) continue;
     const coordinator = coordinators.find(row => row.runId === run.id);
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
-        !await isCancelledNativeStartup(db, run, coordinator)) return blocked({ reason: "native_stop_unconfirmed", ...at });
+        !await isCancelledNativeStartup(db, run, coordinator)) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        run.executionStage !== "settled" &&
-        !await isCancelledLegacyPreparation(db, run, coordinator, checkNow) &&
-        !await isCancelledNativeStartup(db, run, coordinator)) return blocked({ reason: "legacy_stop_unacknowledged", ...at });
+        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !await isCancelledLegacyPreparation(db, run, coordinator, checkNow, runLeases.length > 0) &&
+        !await isCancelledNativeStartup(db, run, coordinator)) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
@@ -131,7 +140,7 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[], onB
         eq(nativeRunFinalizations.controllerGeneration, coordinator.controllerGeneration),
         eq(nativeRunFinalizations.phase, coordinator.phase), isNull(nativeRunFinalizations.resultId)))
       .returning({ runId: nativeRunFinalizations.runId });
-    if (!cleared) return blocked({ reason: "native_owner_release_raced", runId: coordinator.runId });
+    if (!cleared) return "native_finalization_release_raced";
   }
-  return true;
+  return null;
 }

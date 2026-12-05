@@ -5,7 +5,7 @@
 - Upstream status: Not yet offered; the edits to upstream's four test files are generic and are to be offered upstream after merge
 - Disposition: keep-minimal
 
-The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed group 2 heartbeat tests (groups 1 and 3: `app-2454-…md`, `app-3489-…md`). Each failure was a wall-clock wait or the 15 s test budget overrunning on a CPU-starved lane. The product cause found on the way (a synchronous `tailscale` spawn in `loadConfig()`) is upstream's fix, carried separately in `app-3526-tailnet-bind-detection-upstream-cherry-pick.md`.
+The nightly `test-full-l5gmd` (2 Dec, xlab `e3740912`) failed group 2 heartbeat tests (groups 1 and 3: `app-2454-…md`, `app-3489-…md`). Each failure was a wall-clock wait or the 15 s test budget overrunning on a CPU-starved lane. The product cause found on the way (a synchronous `tailscale` spawn in `loadConfig()`) is upstream's fix ([paperclipai/paperclip#20843](https://github.com/paperclipai/paperclip/pull/20843), `1d52436bf8`). xlab carried it as a cherry-pick until the APP-1766 checkpoint, which contains it.
 
 | File | Nightly failure |
 | --- | --- |
@@ -42,3 +42,9 @@ The failing cases are upstream's own tests, unchanged at upstream `master`, and 
 So the edits stay minimal and in place. They change the wait calls and add one import of the fork-only helper per file. `heartbeat-dependency-scheduling` also has its mock adapter close the task in the blocked-descendants case (two `issues` updates), which is the test-data fix described above. Every assertion is kept, apart from the worktree test's `lastRunId === runId` poll condition: that run is followed by an `issue_review_path_lost` run, so after a full drain the runtime state rightly points at the follow-up, and the test still asserts that follow-up run exists.
 
 **Removal:** offer the four upstream test edits upstream (with `run-settle.ts`) after merge. If upstream takes them or changes those tests first, take upstream's version at the checkpoint and delete those rows.
+
+## Checkpoint `master@f91e05406d0c` (APP-1766, paperclip#255)
+
+- **Tailnet cherry-pick dropped.** Upstream `f91e054` contains `1d52436bf8`, so, following the cherry-pick record's own removal rule, every file in it takes upstream's side and `app-3526-tailnet-bind-detection-upstream-cherry-pick.md` is deleted. `config.ts`, the regression test and the benchmark were already upstream's in the checkpoint tree. `doc/DEVELOPING.md` stays the checkpoint's (upstream's restructured file).
+- **`heartbeat-workspace-busy` is gone.** Upstream pruned this suite in #22831 (`4553c2396b`), so its edits go with it.
+- **`heartbeat-process-recovery` is now upstream's.** Upstream split the suite into `heartbeat-process-recovery.helper.ts` plus `-part-1`…`-part-4` files. The "fences adapter registration" edit applies unchanged to the same case in the helper. That row is now an edit to an upstream test file, under the same `keep-minimal` reasoning as the other four.
