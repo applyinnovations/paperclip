@@ -49,6 +49,14 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_NESTED_CLONE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
+// Each case below does bounded real work and never waits on a timer: about 440
+// git processes, embedded PostgreSQL and file copies per fixture. That work
+// tracks host load, not a race: the same single case ran in 9.8 s and in 45 s
+// on one 4-CPU sandbox (APP-3489). So the file gets the same kind of
+// file-level budget as the other real-git integration files
+// (live-recovery-work, deferred-execution-receipt-work) instead of the 15 s
+// default.
+vi.setConfig({ testTimeout: 60_000 });
 describeEmbeddedPostgres("nested repository clone migration", () => {
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
