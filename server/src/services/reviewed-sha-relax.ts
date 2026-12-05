@@ -1,6 +1,6 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents } from "@paperclipai/db";
+import { activityLog, agents, heartbeatRuns, issueWorkProducts } from "@paperclipai/db";
 import type {
   IssueExecutionPolicy,
   IssueExecutionStage,
@@ -103,6 +103,53 @@ async function isAboveInChainOfCommand(
   return false;
 }
 
+/**
+ * True when the issue's durable history shows `agentId` implementing it, even
+ * if it has since been reassigned: the activity log records the agent as the
+ * issue's assignee (before or after an update) or as the agent that checked it
+ * out, or one of the agent's runs created a work product on the issue. The
+ * current assignee and return assignee are mutable, so they alone cannot rule
+ * out a manager who built the work and then handed the issue down.
+ */
+export async function hasImplementedIssue(
+  db: Pick<Db, "select">,
+  input: { companyId: string; issueId: string; agentId: string },
+): Promise<boolean> {
+  const [assignment] = await db
+    .select({ id: activityLog.id })
+    .from(activityLog)
+    .where(
+      and(
+        eq(activityLog.companyId, input.companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, input.issueId),
+        or(
+          sql`${activityLog.details}->>'assigneeAgentId' = ${input.agentId}`,
+          sql`${activityLog.details}->'_previous'->>'assigneeAgentId' = ${input.agentId}`,
+          sql`${activityLog.details}->'changes'->'assigneeAgentId'->>'from' = ${input.agentId}`,
+          sql`${activityLog.details}->'changes'->'assigneeAgentId'->>'to' = ${input.agentId}`,
+          and(eq(activityLog.action, "issue.checked_out"), sql`${activityLog.details}->>'agentId' = ${input.agentId}`),
+        ),
+      ),
+    )
+    .limit(1);
+  if (assignment) return true;
+
+  const [workProduct] = await db
+    .select({ id: issueWorkProducts.id })
+    .from(issueWorkProducts)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueWorkProducts.createdByRunId))
+    .where(
+      and(
+        eq(issueWorkProducts.companyId, input.companyId),
+        eq(issueWorkProducts.issueId, input.issueId),
+        eq(heartbeatRuns.agentId, input.agentId),
+      ),
+    )
+    .limit(1);
+  return Boolean(workProduct);
+}
+
 export interface ReviewedShaRelaxRequest {
   actorAgentId: string;
   /** The request's comment, which records why the stage is relaxed. */
@@ -144,6 +191,11 @@ export async function assertReviewedShaRelaxAllowed(
   const isManager =
     !excluded.has(actorAgentId) &&
     chainRootAgentId !== null &&
+    !(await hasImplementedIssue(db, {
+      companyId: input.companyId,
+      issueId: input.issueId,
+      agentId: actorAgentId,
+    })) &&
     (await isAboveInChainOfCommand(db, {
       companyId: input.companyId,
       managerAgentId: actorAgentId,

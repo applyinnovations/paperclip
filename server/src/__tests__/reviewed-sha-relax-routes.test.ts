@@ -379,6 +379,66 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
     expect(await relaxActivities(issueId)).toHaveLength(0);
   });
 
+  it("refuses a manager who implemented the issue and then reassigned it to a subordinate", async () => {
+    const seeded = await seedCompany("RSF");
+    const { issueId, stageId, participantId } = await seedChangesRequested(seeded, "RSF-1");
+    const stored = await loadIssue(issueId);
+    // The CTO built the work first, then handed the issue down through the
+    // real route, so the reassignment is recorded the way production records it.
+    await db.update(issues).set({
+      assigneeAgentId: seeded.ctoAgentId,
+      executionPolicy: null,
+      executionState: null,
+    }).where(eq(issues.id, issueId));
+    const ctoAsImplementer = await asAgent(seeded.companyId, seeded.ctoAgentId, issueId);
+    const reassign = await ctoAsImplementer.patch(`/api/issues/${issueId}`).send({
+      assigneeAgentId: seeded.implementerAgentId,
+    });
+    expect(reassign.status, JSON.stringify(reassign.body)).toBe(200);
+    await settleRuns(issueId);
+    await db.update(issues).set({
+      assigneeAgentId: seeded.implementerAgentId,
+      executionPolicy: stored.executionPolicy,
+      executionState: stored.executionState,
+    }).where(eq(issues.id, issueId));
+
+    const cto = await asAgent(seeded.companyId, seeded.ctoAgentId, issueId);
+    const res = await cto.patch(`/api/issues/${issueId}`).send({
+      executionPolicy: relaxedPolicy(seeded, stageId, participantId),
+      comment: "Not a PR build.",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "reviewed_sha_relax_not_manager", stageIds: [stageId] });
+    expect((await loadIssue(issueId)).executionPolicy).toMatchObject({ stages: [{ requireReviewedSha: true }] });
+    expect(await relaxActivities(issueId)).toHaveLength(0);
+  });
+
+  it("refuses a manager whose run created a work product on the issue", async () => {
+    const seeded = await seedCompany("RSW");
+    const { issueId, stageId, participantId } = await seedChangesRequested(seeded, "RSW-1");
+    const ctoBuildRunId = await seedRun(seeded.companyId, seeded.ctoAgentId, issueId);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, ctoBuildRunId));
+    await db.insert(issueWorkProducts).values({
+      companyId: seeded.companyId,
+      issueId,
+      type: "artifact",
+      provider: "paperclip",
+      title: "Verification notes",
+      status: "active",
+      createdByRunId: ctoBuildRunId,
+    });
+
+    const cto = await asAgent(seeded.companyId, seeded.ctoAgentId, issueId);
+    const res = await cto.patch(`/api/issues/${issueId}`).send({
+      executionPolicy: relaxedPolicy(seeded, stageId, participantId),
+      comment: "Not a PR build.",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(422);
+    expect(res.body.details).toMatchObject({ code: "reviewed_sha_relax_not_manager", stageIds: [stageId] });
+    expect((await loadIssue(issueId)).executionPolicy).toMatchObject({ stages: [{ requireReviewedSha: true }] });
+    expect(await relaxActivities(issueId)).toHaveLength(0);
+  });
+
   it("refuses a relax without a reason with reviewed_sha_relax_reason_required", async () => {
     const seeded = await seedCompany("RSR");
     const { issueId, stageId, participantId } = await seedChangesRequested(seeded, "RSR-1");
