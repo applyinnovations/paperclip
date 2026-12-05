@@ -487,7 +487,8 @@ def restore_from_substituter(
                 proc.kill()
                 proc.wait()
         cleanup_dest(dest, existed)
-        sys.stderr.write(f"::: pnpm-cache: stream restore from {base} failed ({exc}); trying fallback\n")
+        root_exc = feed_errors[0] if feed_errors else exc
+        sys.stderr.write(f"::: pnpm-cache: stream restore from {base} failed ({root_exc}); trying fallback\n")
         return False
 
 
