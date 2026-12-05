@@ -43,13 +43,61 @@ fi
 log() { printf '::: %s\n' "$*" >&2; }
 
 has_toolchain() {
+  local need_rust=${1:-false}
   # XLAB_GLIBC alone is not enough: an interactive `nix develop` shell keeps
   # it even after something reset PATH.
-  [ -n "${XLAB_GLIBC:-}" ] && command -v cargo >/dev/null 2>&1 && command -v lsof >/dev/null 2>&1
+  if [ "$need_rust" = true ]; then
+    [ -n "${XLAB_GLIBC:-}" ] && command -v cargo >/dev/null 2>&1 && command -v lsof >/dev/null 2>&1
+  else
+    [ -n "${XLAB_GLIBC:-}" ] && command -v lsof >/dev/null 2>&1
+  fi
+}
+
+needs_rust_for_args() {
+  local cmd=${1:-}
+  if [ "${XLAB_DEV_RUNNERD:-0}" = 1 ] || [ "${XLAB_DEV_RUST:-0}" = 1 ] || [ "${XLAB_DEV_NEED_RUST:-0}" = 1 ]; then
+    return 0
+  fi
+  case $cmd in
+    runnerd) return 0 ;;
+    run)
+      case "${2:-}" in
+        cargo | rustc | rustfmt) return 0 ;;
+      esac
+      ;;
+    typecheck)
+      if changed_files | grep -qE "^${runner_dir}/runner/"; then return 0; fi
+      ;;
+  esac
+  return 1
+}
+
+maybe_start_pnpm_prefetch() {
+  [ "${XLAB_PNPM_CACHE:-1}" != "0" ] || return 0
+  [ -x "$root/.xlab/pnpm_cache.sh" ] || return 0
+  [ -z "${XLAB_PNPM_PREFETCH_LOCK:-}" ] || return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  local store_dir=${npm_config_store_dir:-"${XDG_DATA_HOME:-$HOME/.local/share}/pnpm/store"}
+  if [ -d "$store_dir/v3/files" ] && [ -n "$(find "$store_dir/v3/files" -mindepth 1 -maxdepth 2 -print -quit 2>/dev/null)" ]; then
+    return 0
+  fi
+  local lock_file
+  lock_file=$(mktemp "${TMPDIR:-/tmp}/xlab-pnpm-prefetch.XXXXXX" 2>/dev/null) || return 0
+  printf 'pending\n' >"$lock_file"
+  export XLAB_PNPM_PREFETCH_LOCK=$lock_file
+  # Overlap pnpmDeps NAR substitution from niks3 with `nix develop` so the two
+  # downloads run concurrently on cold sandboxes (APP-3405).
+  (
+    exec 9>"$lock_file"
+    flock -x 9
+    "$root/.xlab/pnpm_cache.sh" prefetch "$lock_file" "$store_dir"
+  ) </dev/null >/dev/null 2>&1 &
 }
 
 enter_toolchain() {
-  if has_toolchain; then return 0; fi
+  local need_rust=false
+  if needs_rust_for_args "$@"; then need_rust=true; fi
+  if has_toolchain "$need_rust"; then return 0; fi
   if ! command -v nix >/dev/null 2>&1; then
     echo "dev.sh: nix is not on PATH; it is in every agent-runtime image and CI image" >&2
     exit 127
@@ -64,7 +112,12 @@ enter_toolchain() {
   # every run, adding 10-20 s to each DB suite, and ~94 MB was left behind
   # per run. Remember the caller's TMPDIR so the toolchain can restore it.
   export XLAB_DEV_OUTER_TMPDIR=${TMPDIR:-/tmp}
-  exec nix develop "path:$root/.xlab" --command "$root/.xlab/dev.sh" "$@"
+  maybe_start_pnpm_prefetch
+  local flake_ref="path:$root/.xlab#js"
+  if [ "$need_rust" = true ]; then
+    flake_ref="path:$root/.xlab"
+  fi
+  exec nix develop "$flake_ref" --command "$root/.xlab/dev.sh" "$@"
 }
 
 cache_dir=$root/.xlab/.cache
@@ -81,8 +134,8 @@ dev_loop_py=$root/.xlab/dev_loop.py
 clean_env() {
   local keep=(PATH HOME USER LANG LC_ALL TERM TMPDIR TZ CI NO_COLOR FORCE_COLOR
     XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME COREPACK_HOME COREPACK_ENABLE_DOWNLOAD_PROMPT
-    COREPACK_ENABLE_AUTO_PIN npm_config_store_dir npm_config_cache CARGO_HOME CARGO_TARGET_DIR
-    NIX_LD NIX_LD_LIBRARY_PATH NIX_SSL_CERT_FILE SSL_CERT_FILE XLAB_GLIBC XLAB_LIBSTDCXX
+    COREPACK_ENABLE_AUTO_PIN npm_config_store_dir npm_config_cache npm_config_nodedir CARGO_HOME CARGO_TARGET_DIR
+    NIX_LD NIX_LD_LIBRARY_PATH NIX_SSL_CERT_FILE SSL_CERT_FILE XLAB_GLIBC XLAB_LIBSTDCXX XLAB_DEV_SHELL
     PAPERCLIP_VITEST_MAX_WORKERS PAPERCLIP_TEST_POSTGRES_TEMPLATE PAPERCLIP_TYPECHECK_LOW_MEMORY
     PAPERCLIP_TSC_EMIT_ONLY VITEST_MAX_WORKERS CI_WORKSPACE_CONCURRENCY)
   local args=() name
@@ -134,19 +187,52 @@ install_inputs() {
     | sha256sum | cut -d' ' -f1
 }
 stamp=node_modules/.xlab-dev-install
+plugin_deps_built=false
 ensure_install() {
   local want
   want=$(install_inputs)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then return; fi
-  local start=$SECONDS
+  local start=$SECONDS restore_status="" status_file=""
   if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/pnpm_cache.sh" ]; then
-    "$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}" || \
+    status_file=$(mktemp "${TMPDIR:-/tmp}/xlab-pnpm-status.XXXXXX" 2>/dev/null || true)
+    XLAB_PNPM_RESTORE_STATUS_FILE="$status_file" \
+      "$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}" || \
       log "pnpm-cache restore failed; falling back to plain pnpm install"
+    if [ -n "$status_file" ] && [ -f "$status_file" ]; then
+      restore_status=$(cat "$status_file" 2>/dev/null || true)
+      rm -f "$status_file" 2>/dev/null || true
+    fi
   fi
-  log "pnpm install (lockfile or manifests changed)"
-  pnpm install --frozen-lockfile --prefer-offline
-  # Upstream's test:run checks the workspace symlinks before vitest.
-  node cli/node_modules/tsx/dist/cli.mjs scripts/ensure-workspace-package-links.ts
+  if [ "$restore_status" = exact ] && [ "${XLAB_FAST_INSTALL:-1}" != "0" ] && [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
+    log "pnpm install (exact niks3 store restored; offline fast-path)"
+    pnpm install --frozen-lockfile --offline --no-verify-store-integrity --ignore-scripts
+    # Run dependency/workspace postinstalls + workspace symlink repair in
+    # parallel with building @paperclipai/shared + @paperclipai/plugin-sdk dist/.
+    node "$root/.xlab/postinstall_fast.mjs" &
+    local post_pid=$!
+    local plugin_pid=""
+    if [ -f "$root/scripts/ensure-plugin-build-deps.mjs" ]; then
+      node "$root/scripts/ensure-plugin-build-deps.mjs" &
+      plugin_pid=$!
+    fi
+    local post_rc=0 plugin_rc=0
+    wait "$post_pid" || post_rc=$?
+    if [ -n "$plugin_pid" ]; then
+      wait "$plugin_pid" || plugin_rc=$?
+    fi
+    if [ "$post_rc" -ne 0 ]; then return "$post_rc"; fi
+    if [ "$plugin_rc" -ne 0 ]; then return "$plugin_rc"; fi
+    [ -n "$plugin_pid" ] && plugin_deps_built=true
+  else
+    log "pnpm install (lockfile or manifests changed)"
+    pnpm install --frozen-lockfile --prefer-offline
+    # Upstream's test:run checks the workspace symlinks before vitest.
+    if [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
+      node "$root/.xlab/postinstall_fast.mjs" --links-only
+    else
+      node cli/node_modules/tsx/dist/cli.mjs scripts/ensure-workspace-package-links.ts
+    fi
+  fi
   mkdir -p node_modules
   echo "$want" >"$stamp"
   log "pnpm install done in $((SECONDS - start))s"
@@ -192,7 +278,9 @@ prepare() {
   # @paperclipai/plugin-sdk (and shared under it) resolve to dist/, and the
   # server imports the SDK. This script fingerprints their sources and
   # rebuilds only when they changed (upstream's test:run:general runs it too).
-  node scripts/ensure-plugin-build-deps.mjs
+  if [ "$plugin_deps_built" != true ]; then
+    node scripts/ensure-plugin-build-deps.mjs
+  fi
   if [ "${XLAB_DEV_RUNNERD:-0}" = 1 ]; then build_runnerd; fi
 }
 
@@ -298,11 +386,15 @@ cmd_pr_check() {
     return 0
   fi
 
-  if ! has_toolchain; then
+  local need_rust=false
+  if [ "$needs_runner_rust" = true ]; then need_rust=true; fi
+  if ! has_toolchain "$need_rust"; then
     rm -f "$plan_tmp"
     export XLAB_PR_CHECK_STATIC_DONE=1
+    if [ "$need_rust" = true ]; then export XLAB_DEV_NEED_RUST=1; fi
     if [ ${#orig_args[@]} -gt 0 ]; then enter_toolchain pr-check "${orig_args[@]}"; else enter_toolchain pr-check; fi
   fi
+  unset XLAB_DEV_NEED_RUST
 
   if [ "$needs_runner_rust" = true ]; then XLAB_DEV_RUNNERD=1 prepare; else prepare; fi
   if [ "$scope_mode" = scoped ]; then

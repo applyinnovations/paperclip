@@ -26,6 +26,10 @@
 #       max-jobs=0, fallback=false) and stream-extract into store-dir (default:
 #       $npm_config_store_dir or $XDG_DATA_HOME/pnpm/store). Skips if store-dir
 #       is already populated. Falls back cleanly on any error with one log line.
+#   .xlab/pnpm_cache.sh prefetch <status-file> [store-dir]
+#       Substitute the compressed pnpmDeps archive into /nix/store without
+#       extracting (used by .xlab/dev.sh to overlap pnpmDeps download with
+#       `nix develop` on cold sandboxes). Never builds (max-jobs=0, fallback=false).
 #   .xlab/pnpm_cache.sh build-ci [--strict]
 #       Build pnpmDeps in Tekton (devshell-cache.yaml) using staged manifests.
 #       When the pin is stale, probes and logs the refreshed pnpm-deps.json
@@ -228,12 +232,26 @@ store_is_warm() {
   [ -d "$dir/v3/files" ] && [ -n "$(find "$dir/v3/files" -mindepth 1 -maxdepth 2 -print -quit 2>/dev/null)" ]
 }
 
+write_restore_status() {
+  if [ -n "${XLAB_PNPM_RESTORE_STATUS_FILE:-}" ]; then
+    printf '%s\n' "$1" >"$XLAB_PNPM_RESTORE_STATUS_FILE" 2>/dev/null || true
+  fi
+}
+
 extract_archive() {
   local archive=$1 dest=$2
   local existed=false
   [ -d "$dest" ] && existed=true
   mkdir -p "$dest" || return $?
-  if ! tar --zstd -xf "$archive" -C "$dest"; then
+  local extract_ok=false
+  if command -v zstd >/dev/null 2>&1; then
+    if zstd -d -T0 -q --stdout "$archive" | tar -xf - -C "$dest"; then
+      extract_ok=true
+    fi
+  elif tar --zstd -xf "$archive" -C "$dest"; then
+    extract_ok=true
+  fi
+  if ! $extract_ok; then
     chmod -R u+w "$dest" 2>/dev/null || true
     if $existed; then
       find "$dest" -mindepth 1 -delete 2>/dev/null || true
@@ -243,6 +261,83 @@ extract_archive() {
     return 1
   fi
   chmod -R u+w "$dest" || return $?
+}
+
+realise_pnpm_deps() {
+  local store_path=$1
+  if [ -f "$store_path/pnpm-store.tar.zst" ]; then
+    return 0
+  fi
+  # Substitute ONLY: max-jobs=0 and fallback=false guarantee a sandbox
+  # never builds pnpmDeps locally (APP-3217/APP-3404).
+  local realise_args=(--realise "$store_path" --option max-jobs 0 --option fallback false --option connect-timeout 5)
+  if [ -n "${XLAB_PNPM_CACHE_SUBSTITUTERS:-}" ]; then
+    realise_args+=(--option substituters "$XLAB_PNPM_CACHE_SUBSTITUTERS")
+  fi
+  nix-store "${realise_args[@]}" >/dev/null 2>&1 && [ -f "$store_path/pnpm-store.tar.zst" ]
+}
+
+# Compute the Nix Fixed-Output Derivation store path for recursive sha256
+# paperclip-pnpm-deps directly from outputHash without invoking `nix eval`
+# (avoids racing `nix develop` for the nixpkgs flake input during prefetch).
+fod_out_path() {
+  local sri=$1
+  python3 - "$sri" <<'PY'
+import base64, hashlib, sys
+
+sri = sys.argv[1]
+if not sri.startswith("sha256-"):
+    sys.exit(1)
+try:
+    raw = base64.b64decode(sri.split("-", 1)[1], validate=True)
+except Exception:
+    sys.exit(1)
+if len(raw) != 32:
+    sys.exit(1)
+
+nix_b32 = "0123456789abcdfghijklmnpqrsvwxyz"
+fp = f"source:sha256:{raw.hex()}:/nix/store:paperclip-pnpm-deps"
+digest = hashlib.sha256(fp.encode("utf-8")).digest()
+h = bytearray(20)
+for i, b in enumerate(digest):
+    h[i % 20] ^= b
+out = []
+for n in range(31, -1, -1):
+    bit = n * 5
+    i = bit // 8
+    j = bit % 8
+    c = (h[i] >> j) & 0x1F
+    if i + 1 < 20 and j > 3:
+        c |= (h[i + 1] << (8 - j)) & 0x1F
+    out.append(nix_b32[c & 0x1F])
+sys.stdout.write(f"/nix/store/{''.join(out)}-paperclip-pnpm-deps")
+PY
+}
+
+cmd_prefetch() {
+  local status_file=${1:-}
+  local store_dir=${2:-}
+  if [ -z "$store_dir" ]; then
+    store_dir=$(default_store_dir)
+  fi
+  if store_is_warm "$store_dir"; then
+    [ -n "$status_file" ] && printf 'warm\n' >"$status_file" 2>/dev/null || true
+    return 0
+  fi
+  local pinned_hash store_path=""
+  pinned_hash=$(json_field outputHash)
+  if ! is_real_hash "$pinned_hash" || ! command -v nix-store >/dev/null 2>&1; then
+    [ -n "$status_file" ] && printf 'miss\n' >"$status_file" 2>/dev/null || true
+    return 0
+  fi
+  if store_path=$(fod_out_path "$pinned_hash" 2>/dev/null) && [ -n "$store_path" ]; then
+    if realise_pnpm_deps "$store_path"; then
+      [ -n "$status_file" ] && printf 'ok\t%s\n' "$store_path" >"$status_file" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  [ -n "$status_file" ] && printf 'miss\n' >"$status_file" 2>/dev/null || true
+  return 0
 }
 
 cmd_restore() {
@@ -266,8 +361,18 @@ cmd_restore() {
     store_dir=$(default_store_dir)
   fi
 
+  local prefetch_state="" prefetch_path=""
+  if [ -n "${XLAB_PNPM_PREFETCH_LOCK:-}" ] && [ -f "$XLAB_PNPM_PREFETCH_LOCK" ]; then
+    if command -v flock >/dev/null 2>&1; then
+      flock -s "$XLAB_PNPM_PREFETCH_LOCK" true 2>/dev/null || true
+    fi
+    IFS=$'\t' read -r prefetch_state prefetch_path <"$XLAB_PNPM_PREFETCH_LOCK" || true
+    rm -f "$XLAB_PNPM_PREFETCH_LOCK" 2>/dev/null || true
+  fi
+
   if store_is_warm "$store_dir"; then
     log "store already warm at $store_dir; skipping restore"
+    write_restore_status warm
     return 0
   fi
 
@@ -276,20 +381,20 @@ cmd_restore() {
   pinned_manifests=$(json_field manifestsSha256)
   actual_manifests=$(cmd_manifests_sha256)
 
-  if is_real_hash "$pinned_hash" && command -v nix >/dev/null 2>&1 && command -v nix-store >/dev/null 2>&1; then
+  local expected_fod=""
+  if is_real_hash "$pinned_hash"; then
+    expected_fod=$(fod_out_path "$pinned_hash" 2>/dev/null || true)
+  fi
+
+  if [ "$prefetch_state" = "ok" ] && [ -n "$prefetch_path" ] && [ "$prefetch_path" = "$expected_fod" ] && [ -f "$prefetch_path/pnpm-store.tar.zst" ]; then
+    archive="$prefetch_path/pnpm-store.tar.zst"
+    source_desc="$prefetch_path"
+  elif [ "$prefetch_state" != "miss" ] && is_real_hash "$pinned_hash" && command -v nix >/dev/null 2>&1 && command -v nix-store >/dev/null 2>&1; then
     local store_path=""
     if store_path=$(nix eval --raw "path:$root/.xlab#packages.x86_64-linux.pnpmDeps.outPath" 2>/dev/null) && [ -n "$store_path" ]; then
-      # Substitute ONLY: max-jobs=0 and fallback=false guarantee a sandbox
-      # never builds pnpmDeps locally (APP-3217/APP-3404).
-      local realise_args=(--realise "$store_path" --option max-jobs 0 --option fallback false --option connect-timeout 5)
-      if [ -n "${XLAB_PNPM_CACHE_SUBSTITUTERS:-}" ]; then
-        realise_args+=(--option substituters "$XLAB_PNPM_CACHE_SUBSTITUTERS")
-      fi
-      if [ -f "$store_path/pnpm-store.tar.zst" ] || nix-store "${realise_args[@]}" >/dev/null 2>&1; then
-        if [ -f "$store_path/pnpm-store.tar.zst" ]; then
-          archive="$store_path/pnpm-store.tar.zst"
-          source_desc="$store_path"
-        fi
+      if realise_pnpm_deps "$store_path"; then
+        archive="$store_path/pnpm-store.tar.zst"
+        source_desc="$store_path"
       fi
     fi
   fi
@@ -308,19 +413,23 @@ cmd_restore() {
       reason="nix/nix-store not on PATH"
     fi
     log "falling back to plain install ($reason)"
+    write_restore_status fallback
     $fallback_ok && return 0 || return 1
   fi
 
   if ! extract_archive "$archive" "$store_dir"; then
     log "falling back to plain install (failed to extract $archive)"
+    write_restore_status fallback
     $fallback_ok && return 0 || return 1
   fi
 
   local elapsed=$((SECONDS - start))
   if [ "$actual_manifests" = "$pinned_manifests" ]; then
     log "restored exact store from $source_desc into $store_dir in ${elapsed}s (offline-ready)"
+    write_restore_status exact
   else
     log "restored partial store from $source_desc into $store_dir in ${elapsed}s (stale hash: manifests changed since pin; pnpm will fetch delta)"
+    write_restore_status partial
   fi
   return 0
 }
@@ -493,6 +602,7 @@ case $sub in
   out-path) cmd_out_path "$@" ;;
   check-fresh) cmd_check_fresh "$@" ;;
   status) cmd_status "$@" ;;
+  prefetch) cmd_prefetch "$@" ;;
   restore) cmd_restore "$@" ;;
   build-ci) cmd_build_ci "$@" ;;
   compute-hash) cmd_compute_hash "$@" ;;

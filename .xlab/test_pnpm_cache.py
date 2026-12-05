@@ -810,6 +810,160 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
             any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in disabled_calls)
         )
 
+    def test_lean_js_devshell_contract_and_prefetch_fod_path(self):
+        flake_text = FLAKE_FILE.read_text(encoding="utf-8")
+        self.assertIn("js = pkgs.mkShellNoCC", flake_text)
+        self.assertIn("default = pkgs.mkShell", flake_text)
+        self.assertIn('XLAB_DEV_SHELL = "js"', flake_text)
+        self.assertIn("npm_config_nodedir", flake_text)
+
+        pipeline_text = DEVSHELL_PIPELINE.read_text(encoding="utf-8")
+        self.assertIn("nix develop path:./.xlab#js --command true", pipeline_text)
+
+        # Verify prefetch computes the exact FOD store path without `nix eval`
+        # and enforces max-jobs=0 + fallback=false when not already in /nix/store.
+        meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(meta["outputHash"], "sha256-INdHVhRJpkASKKiIP1dz+wjpUpwullTHnUwVHZNNErU=")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            status_file = tmp / "prefetch.status"
+            calls_log = tmp / "calls.log"
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            self._write_exec(
+                fake_bin / "nix-store",
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(calls_log)!r}\nexit 1\n",
+            )
+            synthetic_meta = tmp / "pnpm-deps.json"
+            synthetic_meta.write_text(
+                json.dumps(
+                    {
+                        **meta,
+                        "outputHash": "sha256-BaUzRijrN2mLm8V9LVX3IXFAR2yKmAKXG1YbUJ6LlyI=",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["XLAB_PNPM_CACHE_ROOT"] = str(REPO_ROOT)
+            env["XLAB_PNPM_DEPS_META"] = str(synthetic_meta)
+            res = subprocess.run(
+                ["bash", str(SCRIPT), "prefetch", str(status_file), str(tmp / "empty-store")],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(status_file.read_text(encoding="utf-8").strip(), "miss")
+            logged = calls_log.read_text(encoding="utf-8")
+            self.assertRegex(logged, r"--realise /nix/store/[0-9a-z]{32}-paperclip-pnpm-deps")
+            self.assertIn("--option max-jobs 0", logged)
+            self.assertIn("--option fallback false", logged)
+
+            # Also verify the real pinned outputHash resolves to the exact published store path.
+            fod_check = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source <(sed "/^sub=/,\\$d" {str(SCRIPT)!r}); fod_out_path {meta["outputHash"]!r}',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fod_check.returncode, 0, fod_check.stderr)
+            self.assertEqual(
+                fod_check.stdout.strip(),
+                "/nix/store/jcdhf760ciqxzc7p60nw2a559y05hvpj-paperclip-pnpm-deps",
+            )
+
+    def test_postinstall_fast_runs_hooks_respects_optional_and_repairs_links(self):
+        if shutil.which("node") is None:
+            self.skipTest("node not on PATH")
+        postinstall_script = REPO_ROOT / ".xlab" / "postinstall_fast.mjs"
+        self.assertTrue(postinstall_script.is_file())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            (repo / "pnpm-lock.yaml").write_text(
+                "lockfileVersion: '9.0'\nsnapshots:\n  opt-native@1.0.0:\n    optional: true\n  req-pkg@1.0.0:\n    dependencies: {}\n",
+                encoding="utf-8",
+            )
+            (repo / "package.json").write_text(
+                json.dumps({"name": "root", "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('root-ran.txt','ok')\""}}),
+                encoding="utf-8",
+            )
+            # Workspace packages: @p/shared and server depending on workspace:*
+            shared = repo / "packages" / "shared"
+            shared.mkdir(parents=True)
+            (shared / "package.json").write_text(json.dumps({"name": "@p/shared"}), encoding="utf-8")
+            server = repo / "server"
+            (server / "node_modules").mkdir(parents=True)
+            (server / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "@p/server",
+                        "dependencies": {"@p/shared": "workspace:*"},
+                        "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('server-ran.txt','ok')\""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Dependency packages inside node_modules/.pnpm
+            req_dir = repo / "node_modules" / ".pnpm" / "req-pkg@1.0.0" / "node_modules" / "req-pkg"
+            req_dir.mkdir(parents=True)
+            (req_dir / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "req-pkg",
+                        "version": "1.0.0",
+                        "scripts": {"postinstall": "node -e \"require('fs').writeFileSync('dep-ran.txt','ok')\""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            opt_dir = repo / "node_modules" / ".pnpm" / "opt-native@1.0.0" / "node_modules" / "opt-native"
+            opt_dir.mkdir(parents=True)
+            (opt_dir / "package.json").write_text(
+                json.dumps({"name": "opt-native", "version": "1.0.0", "scripts": {"install": "exit 1"}}),
+                encoding="utf-8",
+            )
+
+            env = {**os.environ, "XLAB_POSTINSTALL_ROOT": str(repo)}
+            res = subprocess.run(
+                ["node", str(postinstall_script)],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((req_dir / "dep-ran.txt").is_file())
+            self.assertTrue((repo / "root-ran.txt").is_file())
+            self.assertTrue((server / "server-ran.txt").is_file())
+            self.assertIn("optional opt-native@1.0.0 install skipped", res.stderr)
+            # Workspace symlink was repaired
+            link = server / "node_modules" / "@p" / "shared"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), shared.resolve())
+
+            # Required dependency failure must fail hard (non-zero).
+            (req_dir / "package.json").write_text(
+                json.dumps({"name": "req-pkg", "version": "1.0.0", "scripts": {"postinstall": "exit 1"}}),
+                encoding="utf-8",
+            )
+            res_fail = subprocess.run(
+                ["node", str(postinstall_script)],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("req-pkg@1.0.0 postinstall failed", res_fail.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

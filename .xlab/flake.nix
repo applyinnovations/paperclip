@@ -137,6 +137,53 @@
           }
           // hashAttrs
         );
+      jsShellPackages = [
+        pkgs.nodejs_24
+        pkgs.corepack_24
+        pkgs.git
+        pkgs.gh
+        pkgs.curl
+        pkgs.jq
+        pkgs.coreutils
+        pkgs.findutils
+        pkgs.gnugrep
+        pkgs.gnused
+        pkgs.bash
+        pkgs.cacert
+        # Upstream CI runs on Ubuntu, and tests use what it ships: ci.sh
+        # links the toolchain into /usr/bin for tests that start children
+        # with PATH=/usr/bin:/bin, finds port owners with lsof, opens PTYs
+        # with python3, and drops to an unprivileged user (setpriv) under
+        # a child reaper (tini).
+        pkgs.getconf
+        pkgs.procps
+        pkgs.util-linux
+        pkgs.gnutar
+        pkgs.gzip
+        pkgs.zstd
+        pkgs.lsof
+        pkgs.iproute2
+        pkgs.psmisc
+        pkgs.openssh
+        pkgs.python3
+        pkgs.tini
+        pkgs.which
+      ];
+
+      commonShellEnv = {
+        # corepack runs exactly the pnpm pinned in package.json (packageManager),
+        # as upstream CI does; nixpkgs' pnpm 9 is marked end-of-life.
+        COREPACK_ENABLE_DOWNLOAD_PROMPT = "0";
+        COREPACK_ENABLE_AUTO_PIN = "0";
+        # ci.sh links this glibc's loader into /lib64 on loader-less CI images,
+        # and this libstdc++ beside embedded Postgres' bundled ICU, which
+        # expects the distribution's.
+        XLAB_GLIBC = "${pkgs.glibc}";
+        XLAB_LIBSTDCXX = "${pkgs.stdenv.cc.cc.lib}/lib/libstdc++.so.6";
+        # Point node-gyp at Nix's bundled Node headers so optional native builds
+        # never fetch headers from nodejs.org.
+        npm_config_nodedir = "${pkgs.nodejs_24}";
+      };
     in
     {
       lib.mkPnpmDeps = mkPnpmDeps;
@@ -148,54 +195,33 @@
         pnpmDepsProbe = mkPnpmDeps { hash = pkgs.lib.fakeHash; };
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          pkgs.nodejs_24
-          pkgs.corepack_24
-          pkgs.git
-          pkgs.gh
-          pkgs.curl
-          pkgs.jq
-          pkgs.coreutils
-          pkgs.findutils
-          pkgs.gnugrep
-          pkgs.gnused
-          pkgs.bash
-          pkgs.cacert
-          # Upstream CI runs on Ubuntu, and tests use what it ships: ci.sh
-          # links the toolchain into /usr/bin for tests that start children
-          # with PATH=/usr/bin:/bin, finds port owners with lsof, opens PTYs
-          # with python3, and drops to an unprivileged user (setpriv) under
-          # a child reaper (tini).
-          pkgs.getconf
-          pkgs.procps
-          pkgs.util-linux
-          pkgs.gnutar
-          pkgs.gzip
-          pkgs.zstd
-          pkgs.lsof
-          pkgs.iproute2
-          pkgs.psmisc
-          pkgs.openssh
-          pkgs.python3
-          pkgs.tini
-          pkgs.which
-          # paperclip-runner's typecheck and build run cargo (fmt, check and
-          # the runnerd release binary). It pins Rust 1.97.1 for rustup; plain
-          # cargo ignores rust-toolchain.toml and builds it with nixpkgs' Rust.
-          pkgs.cargo
-          pkgs.rustc
-          pkgs.rustfmt
-        ];
-        # corepack runs exactly the pnpm pinned in package.json (packageManager),
-        # as upstream CI does; nixpkgs' pnpm 9 is marked end-of-life.
-        COREPACK_ENABLE_DOWNLOAD_PROMPT = "0";
-        COREPACK_ENABLE_AUTO_PIN = "0";
-        # ci.sh links this glibc's loader into /lib64 on loader-less CI images,
-        # and this libstdc++ beside embedded Postgres' bundled ICU, which
-        # expects the distribution's.
-        XLAB_GLIBC = "${pkgs.glibc}";
-        XLAB_LIBSTDCXX = "${pkgs.stdenv.cc.cc.lib}/lib/libstdc++.so.6";
+      devShells.${system} = {
+        # Full CI + Rust toolchain (default for Tekton CI and paperclip-runnerd).
+        default = pkgs.mkShell (
+          commonShellEnv
+          // {
+            packages = jsShellPackages ++ [
+              # paperclip-runner's typecheck and build run cargo (fmt, check and
+              # the runnerd release binary). It pins Rust 1.97.1 for rustup; plain
+              # cargo ignores rust-toolchain.toml and builds it with nixpkgs' Rust.
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.rustfmt
+            ];
+            XLAB_DEV_SHELL = "full";
+          }
+        );
+
+        # Lean JS/TS/test toolchain without the ~2.5 GiB Rust + GCC closure.
+        # Used by .xlab/dev.sh for install/test/typecheck unless Rust is needed
+        # (APP-3405: keeps cold fresh-sandbox /nix usage ~3.6 GiB and <60s).
+        js = pkgs.mkShellNoCC (
+          commonShellEnv
+          // {
+            packages = jsShellPackages;
+            XLAB_DEV_SHELL = "js";
+          }
+        );
       };
     };
 }
