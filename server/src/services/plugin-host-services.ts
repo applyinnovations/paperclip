@@ -75,6 +75,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
+import { PluginWakeRefusedError } from "./plugin-wake-refusal.js";
 import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
 import { githubAppWebhookVerifier } from "./github-app-webhooks.js";
 import {
@@ -1072,6 +1073,47 @@ export function buildHostServices(
       throw new Error(`${entityName} not found`);
     }
     return record;
+  };
+
+  /**
+   * Check a plugin wake request against the host's wake rules and return the
+   * assignee to wake. Each refusal is a typed {@link PluginWakeRefusedError}
+   * (an expected outcome, logged below `error`), not a plain `Error`. Messages
+   * are unchanged, because deployed plugins match on them.
+   */
+  const assertIssueWakeable = async (
+    companyId: string,
+    issue: { id: string; identifier: string | null; status: string; assigneeAgentId: string | null; projectId: string | null },
+  ): Promise<string> => {
+    const refusal = { issueId: issue.id, issueIdentifier: issue.identifier };
+    if (!issue.assigneeAgentId) {
+      throw new PluginWakeRefusedError("Issue has no assigned agent to wake", { ...refusal, reason: "no_assignee" });
+    }
+    if (["backlog", "done", "cancelled"].includes(issue.status)) {
+      throw new PluginWakeRefusedError(`Issue is not wakeable in status: ${issue.status}`, {
+        ...refusal,
+        reason: "not_wakeable_status",
+        status: issue.status,
+      });
+    }
+    const relations = await issues.getRelationSummaries(issue.id);
+    const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
+    if (unresolvedBlockers.length > 0) {
+      throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
+        ...refusal,
+        reason: "blocked_by_unresolved_blockers",
+        blockerIssueIds: unresolvedBlockers.map((blocker) => blocker.id),
+        blockerIdentifiers: unresolvedBlockers.map((blocker) => blocker.identifier ?? null),
+      });
+    }
+    const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
+      issueId: issue.id,
+      projectId: issue.projectId,
+    });
+    if (budgetBlock) {
+      throw new PluginWakeRefusedError(budgetBlock.reason, { ...refusal, reason: "budget_blocked" });
+    }
+    return issue.assigneeAgentId;
   };
 
   /**
@@ -2512,26 +2554,9 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        if (!issue.assigneeAgentId) {
-          throw new Error("Issue has no assigned agent to wake");
-        }
-        if (["backlog", "done", "cancelled"].includes(issue.status)) {
-          throw new Error(`Issue is not wakeable in status: ${issue.status}`);
-        }
-        const relations = await issues.getRelationSummaries(issue.id);
-        const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolvedBlockers.length > 0) {
-          throw new Error("Issue is blocked by unresolved blockers");
-        }
-        const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
-          issueId: issue.id,
-          projectId: issue.projectId,
-        });
-        if (budgetBlock) {
-          throw new Error(budgetBlock.reason);
-        }
+        const assigneeAgentId = await assertIssueWakeable(companyId, issue);
         const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
-        const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+        const run = await heartbeat.wakeup(assigneeAgentId, {
           source: "assignment",
           triggerDetail: "system",
           reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2566,7 +2591,7 @@ export function buildHostServices(
           },
           details: {
             identifier: issue.identifier,
-            assigneeAgentId: issue.assigneeAgentId,
+            assigneeAgentId,
             runId: run?.id ?? null,
             reason: params.reason ?? "plugin_issue_wakeup_requested",
             contextSource,
@@ -2580,26 +2605,9 @@ export function buildHostServices(
         const results = [];
         for (const issueId of [...new Set(params.issueIds)]) {
           const issue = requireInCompany("Issue", await issues.getById(issueId), companyId);
-          if (!issue.assigneeAgentId) {
-            throw new Error("Issue has no assigned agent to wake");
-          }
-          if (["backlog", "done", "cancelled"].includes(issue.status)) {
-            throw new Error(`Issue is not wakeable in status: ${issue.status}`);
-          }
-          const relations = await issues.getRelationSummaries(issue.id);
-          const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolvedBlockers.length > 0) {
-            throw new Error("Issue is blocked by unresolved blockers");
-          }
-          const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
-            issueId: issue.id,
-            projectId: issue.projectId,
-          });
-          if (budgetBlock) {
-            throw new Error(budgetBlock.reason);
-          }
+          const assigneeAgentId = await assertIssueWakeable(companyId, issue);
           const contextSource = params.contextSource ?? "plugin.issue.requestWakeups";
-          const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+          const run = await heartbeat.wakeup(assigneeAgentId, {
             source: "assignment",
             triggerDetail: "system",
             reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2634,7 +2642,7 @@ export function buildHostServices(
             },
             details: {
               identifier: issue.identifier,
-              assigneeAgentId: issue.assigneeAgentId,
+              assigneeAgentId,
               runId: run?.id ?? null,
               reason: params.reason ?? "plugin_issue_wakeup_requested",
               contextSource,

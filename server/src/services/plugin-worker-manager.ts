@@ -1,6 +1,7 @@
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { isPluginWakeRefusedError } from "./plugin-wake-refusal.js";
 /**
  * PluginWorkerManager — spawns and manages out-of-process plugin worker child
  * processes, routes JSON-RPC 2.0 calls over stdio, and handles lifecycle
@@ -2997,13 +2998,25 @@ export function createPluginWorkerHandle(
       // headers, bound query values) into the message, so scrub it before it
       // reaches the log or the worker (APP-335).
       const errorMessage = redactPluginHostErrorMessage(err instanceof Error ? err.message : String(err));
-      log.error({ method, err: errorMessage }, "host handler error");
+      // An expected refusal (e.g. waking a blocked issue) is an outcome the
+      // plugin asked about, not a host fault: log it below `error` with the
+      // issue and reason, and hand the worker the typed data (APP-2766).
+      const wakeRefusal = isPluginWakeRefusedError(err) ? err.data : undefined;
+      if (wakeRefusal) {
+        log.info(
+          { method, issueId: wakeRefusal.issueId, code: wakeRefusal.reason, refusal: wakeRefusal, err: errorMessage },
+          "host handler refused wake request",
+        );
+      } else {
+        log.error({ method, err: errorMessage }, "host handler error");
+      }
       try {
         sendMessage(
           createErrorResponse(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            wakeRefusal,
           ),
         );
       } catch {

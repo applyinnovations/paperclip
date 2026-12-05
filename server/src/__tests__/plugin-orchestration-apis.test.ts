@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
   activityLog,
   agentWakeupRequests,
@@ -727,7 +728,17 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
         companyId,
         reason: "mission_advance",
       }),
-    ).rejects.toThrow("Issue is blocked by unresolved blockers");
+    ).rejects.toMatchObject({
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Issue is blocked by unresolved blockers",
+      data: {
+        kind: "wake_refused",
+        reason: "blocked_by_unresolved_blockers",
+        issueId: blockedIssueId,
+        blockerIssueIds: [blockerIssueId],
+      },
+    });
   });
 
   it("narrows orchestration cost summaries by subtree and billing code", async () => {
