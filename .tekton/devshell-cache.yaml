@@ -68,6 +68,7 @@ spec:
             value: |
               set -euo pipefail
               nix develop path:./.xlab --command true
+              nix develop path:./.xlab#js --command true
               nix develop path:./.xlab --command .xlab/pnpm_cache.sh build-ci
           - { name: CACHE_HANDOFF, value: "true" }
         workspaces:

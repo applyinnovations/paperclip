@@ -22,7 +22,7 @@ import { documentService } from "../services/documents.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../services/connector-runtime.js";
 import { VOICE_RESULT_NOTIFICATION } from "@paperclipai/shared";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { applyPendingMigrations, chatActions, instanceUserRoles, principalPermissionGrants, environments, chatVoiceInboundCalls, chatVoicePhoneLines, chatVoiceReports, heartbeatRuns, toolCatalogEntries, toolProfileBindings, chatVoiceCallbacks, agentWakeupRequests, issueThreadInteractions, issueQuestionResponseDeliveries, issueComments, agents, chatConversations, chatDeliveries, chatEndpoints, chatPublications, chatVoiceReplies, chatVoiceSessions, chatVoiceToolCalls, companies, companyMemberships, companySecrets, connectionGrants, connectionGrantMembers, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, issues, toolApplications, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { configureSpekoSessionTools } from "../services/voice/speko-tool-setup.js";
@@ -1732,14 +1732,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     ], costMicroUsd: "120000", durationSeconds: 60, providerUpdatedAt: new Date()} as never);
     const ended = f.sign({type: "call.report", session_id: f.event.session_id, organization_id: f.event.organization_id});
     await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
-    await f.service.reconcile(1000);
+    await f.service.reconcile(1000, f.companyId);
     const docs = documentService(db), key = `voice-transcript-${f.call.sessionId}`;
     const first = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
     expect(first).toMatchObject({sourceTrust: {preset: "low_trust_review", disposition: "quarantined"}});
     expect(first?.body).toContain("**Caller**"); expect(first?.body).toContain("**Agent**");
     expect(first?.body).toContain("Here is your draft"); expect(first?.body).toContain("interrupted");
     await db.update(chatVoiceReports).set({nextCheckAt: new Date(0)}).where(eq(chatVoiceReports.sessionId, f.call.sessionId!));
-    await f.service.reconcile(1000);
+    await f.service.reconcile(1000, f.companyId);
     const repeated = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
     expect(repeated?.latestRevisionId).toBe(first?.latestRevisionId);
     expect(await docs.listIssueDocuments(f.call.intakeIssueId!)).toHaveLength(1);
@@ -2088,11 +2088,26 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
     await db.update(chatVoiceSessions).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(chatVoiceSessions.id, started.session.id));
     f.transport.inspectSession.mockResolvedValue({ status: "ended", endedAt: new Date().toISOString() });
-    await f.service.reconcile(1000);
+    await f.service.reconcile(1000, f.companyId);
     const [row] = await db.select().from(chatVoiceSessions).where(eq(chatVoiceSessions.id, started.session.id));
     expect(row.state).toBe("ended");
     expect(row.endedAt).toBeInstanceOf(Date);
     expect(f.transport.endSession).not.toHaveBeenCalledWith((await f.transport.createBrowserSession.mock.results[0]!.value).sessionId);
+  });
+
+  it("limits a company-scoped reconcile to that company's sessions", async () => {
+    const own = await nativeServiceFixture(), other = await nativeServiceFixture();
+    const sessions = [await own.service.start(own.input), await other.service.start(other.input)].map(started => started.session.id);
+    await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
+    await db.update(chatVoiceSessions).set({ updatedAt: new Date(Date.now() - 60_000) }).where(inArray(chatVoiceSessions.id, sessions));
+    // Both providers report a hangup, so an unscoped pass would end both.
+    for (const f of [own, other]) f.transport.inspectSession.mockResolvedValue({ status: "ended", endedAt: new Date().toISOString() });
+    const states = async () => Object.fromEntries((await db.select().from(chatVoiceSessions).where(inArray(chatVoiceSessions.id, sessions)))
+      .map(row => [row.id, row.state]));
+    await own.service.reconcile(1000, own.companyId);
+    expect(await states()).toEqual({ [sessions[0]!]: "ended", [sessions[1]!]: expect.not.stringMatching(/^ended$/) });
+    await other.service.reconcile(1000, other.companyId);
+    expect(await states()).toEqual({ [sessions[0]!]: "ended", [sessions[1]!]: "ended" });
   });
 
   it("retries definitively rejected tool setup and repairs completed tools on reconnect", async () => {

@@ -429,7 +429,16 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
   needs_runner_rust=$(jq -r '.needs_runner_rust' <<<"$scope_json")
 fi
 
-step install pnpm install --frozen-lockfile
+if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
+  export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"
+  if ! step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"; then
+    ci_current_step=""
+    ci_failed_step=""
+    ci_failed_code=0
+    echo "::: pnpm-cache: restore failed; continuing with plain pnpm install" >&2
+  fi
+fi
+step install pnpm install --frozen-lockfile --prefer-offline
 step preflight pnpm run preflight:workspace-links
 
 declare -A standalone_installed=()
