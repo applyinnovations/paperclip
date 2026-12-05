@@ -125,7 +125,7 @@ install_inputs() {
   local f
   git ls-files -z --cached --others --exclude-standard -- \
     pnpm-lock.yaml pnpm-workspace.yaml .npmrc package.json '**/package.json' 'patches/**' \
-    | sort -zu \
+    | LC_ALL=C sort -zu \
     | while IFS= read -r -d '' f; do
         # A deleted tracked file is listed but has nothing to hash; its
         # absence still changes the fingerprint.
@@ -139,6 +139,10 @@ ensure_install() {
   want=$(install_inputs)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then return; fi
   local start=$SECONDS
+  if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/pnpm_cache.sh" ]; then
+    "$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}" || \
+      log "pnpm-cache restore failed; falling back to plain pnpm install"
+  fi
   log "pnpm install (lockfile or manifests changed)"
   pnpm install --frozen-lockfile --prefer-offline
   # Upstream's test:run checks the workspace symlinks before vitest.

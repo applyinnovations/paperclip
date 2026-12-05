@@ -66,7 +66,7 @@ list_manifest_files() {
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git ls-files -z --cached --others --exclude-standard -- \
       pnpm-lock.yaml pnpm-workspace.yaml .npmrc package.json '**/package.json' 'patches/**' \
-      | sort -zu
+      | LC_ALL=C sort -zu
   else
     python3 - "$root" <<'PY'
 import os, sys

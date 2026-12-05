@@ -1,4 +1,5 @@
-"""Unit tests for .xlab/pnpm_cache.sh, .xlab/pnpm-deps.json, and .tekton/devshell-cache.yaml (APP-3404)."""
+"""Unit and behavioral tests for .xlab/pnpm_cache.sh, .xlab/dev.sh, .xlab/ci.sh,
+.xlab/pnpm-deps.json, and .tekton/devshell-cache.yaml (APP-3404, APP-3405)."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -14,6 +16,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / ".xlab" / "pnpm_cache.sh"
+DEV_SH = REPO_ROOT / ".xlab" / "dev.sh"
+CI_SH = REPO_ROOT / ".xlab" / "ci.sh"
 META_FILE = REPO_ROOT / ".xlab" / "pnpm-deps.json"
 DEVSHELL_PIPELINE = REPO_ROOT / ".tekton" / "devshell-cache.yaml"
 FLAKE_FILE = REPO_ROOT / ".xlab" / "flake.nix"
@@ -162,6 +166,25 @@ exit {realise_exit}
         (self.repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n# changed\n", encoding="utf-8")
         lock_key2 = self.run_cmd("key", "--lockfile-only").stdout.strip()
         self.assertNotEqual(lock_key1, lock_key2)
+
+    def test_manifests_sha256_is_locale_independent_and_matches_non_git_fallback(self):
+        # Regression test: GNU `sort -zu` under en_US.UTF-8 sorts `.npmrc` differently
+        # from Tekton's POSIX/C locale and Python's byte-order sort.
+        r_c = self.run_cmd("manifests-sha256", extra_env={"LC_ALL": "C"})
+        self.assertEqual(r_c.returncode, 0, r_c.stderr)
+        r_utf8 = self.run_cmd("manifests-sha256", extra_env={"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"})
+        self.assertEqual(r_utf8.returncode, 0, r_utf8.stderr)
+        self.assertEqual(r_c.stdout.strip(), r_utf8.stdout.strip())
+
+        # Copy without .git to verify the Python fallback yields the exact same hash.
+        nongit = self.tmp / "nongit-repo"
+        shutil.copytree(self.repo, nongit, ignore=shutil.ignore_patterns(".git"))
+        r_nongit = self.run_cmd(
+            "manifests-sha256",
+            extra_env={"XLAB_PNPM_CACHE_ROOT": str(nongit), "LC_ALL": "C"},
+        )
+        self.assertEqual(r_nongit.returncode, 0, r_nongit.stderr)
+        self.assertEqual(r_nongit.stdout.strip(), r_c.stdout.strip())
 
     def test_stage_src_copies_only_manifests_and_patches(self):
         dest = self.tmp / "staged"
@@ -428,6 +451,364 @@ class RepoPnpmCacheContractTests(unittest.TestCase):
         self.assertIn("pnpm-store.tar.zst", text)
         self.assertIn("pkgs.zstd", text)
         self.assertNotIn("--force", text.split("installFlags=(", 1)[1].split(")", 1)[0])
+
+    def test_dev_and_ci_wire_pnpm_cache_restore(self):
+        dev_text = DEV_SH.read_text(encoding="utf-8")
+        self.assertIn("XLAB_PNPM_CACHE", dev_text)
+        self.assertIn('"$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}"', dev_text)
+        self.assertIn("pnpm install --frozen-lockfile --prefer-offline", dev_text)
+
+        ci_text = CI_SH.read_text(encoding="utf-8")
+        self.assertIn("XLAB_PNPM_CACHE", ci_text)
+        self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"', ci_text)
+        self.assertIn('step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"', ci_text)
+        self.assertIn("step install pnpm install --frozen-lockfile --prefer-offline", ci_text)
+
+
+class DevAndCiPnpmCacheIntegrationTests(unittest.TestCase):
+    """Behavioral tests for .xlab/dev.sh install and .xlab/ci.sh cache restore wiring (APP-3405)."""
+
+    def _write_exec(self, path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _make_dev_repo(self) -> tuple[Path, Path, Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        repo = base / "repo"
+        xlab = repo / ".xlab"
+        bin_dir = base / "bin"
+        xlab.mkdir(parents=True)
+        bin_dir.mkdir()
+
+        shutil.copy2(DEV_SH, xlab / "dev.sh")
+        (xlab / "dev.sh").chmod((xlab / "dev.sh").stat().st_mode | stat.S_IXUSR)
+
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+        (repo / "pnpm-workspace.yaml").write_text("packages:\n  - packages/*\n", encoding="utf-8")
+        (repo / ".npmrc").write_text("auto-install-peers=false\n", encoding="utf-8")
+        (repo / "package.json").write_text('{"name":"root","private":true}\n', encoding="utf-8")
+        (repo / "scripts").mkdir()
+        (repo / "scripts" / "ensure-workspace-package-links.ts").write_text("// noop\n", encoding="utf-8")
+        (repo / "scripts" / "ensure-plugin-build-deps.mjs").write_text("// noop\n", encoding="utf-8")
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+        log_file = base / "calls.jsonl"
+        for tool in ("cargo", "lsof"):
+            self._write_exec(bin_dir / tool, "#!/usr/bin/env bash\nexit 0\n")
+        self._write_exec(
+            bin_dir / "node",
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "node", "args": sys.argv[1:]}}) + "\\n")
+""",
+        )
+        self._write_exec(
+            bin_dir / "pnpm",
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "pnpm",
+        "args": sys.argv[1:],
+        "store_dir": os.environ.get("npm_config_store_dir", ""),
+    }}) + "\\n")
+""",
+        )
+        return repo, bin_dir, log_file
+
+    def _read_calls(self, log_file: Path) -> list[dict]:
+        if not log_file.exists():
+            return []
+        return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_dev_sh_install_calls_restore_before_pnpm_install_and_skips_when_disabled(self):
+        repo, bin_dir, log_file = self._make_dev_repo()
+        stub_cache = repo / ".xlab" / "pnpm_cache.sh"
+        self._write_exec(
+            stub_cache,
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "pnpm_cache",
+        "args": sys.argv[1:],
+        "store_dir": os.environ.get("npm_config_store_dir", ""),
+    }}) + "\\n")
+""",
+        )
+
+        store_dir = str(repo.parent / "sandbox-pnpm-store")
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["XLAB_GLIBC"] = "1"
+        env["npm_config_store_dir"] = store_dir
+        env.pop("XLAB_PNPM_CACHE", None)
+
+        # 1) Default behavior: restore runs strictly before pnpm install.
+        res = subprocess.run(
+            ["bash", str(repo / ".xlab" / "dev.sh"), "install"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self._read_calls(log_file)
+        tools = [c["tool"] for c in calls]
+        self.assertIn("pnpm_cache", tools)
+        self.assertIn("pnpm", tools)
+        self.assertLess(tools.index("pnpm_cache"), tools.index("pnpm"))
+        cache_call = next(c for c in calls if c["tool"] == "pnpm_cache")
+        self.assertEqual(cache_call["args"], ["restore", "--fallback-ok", store_dir])
+        pnpm_call = next(c for c in calls if c["tool"] == "pnpm")
+        self.assertEqual(pnpm_call["args"], ["install", "--frozen-lockfile", "--prefer-offline"])
+
+        # 2) Second run with unchanged stamp skips both restore and pnpm install.
+        log_file.unlink()
+        res_warm = subprocess.run(
+            ["bash", str(repo / ".xlab" / "dev.sh"), "install"],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_warm.returncode, 0, res_warm.stderr)
+        warm_tools = [c["tool"] for c in self._read_calls(log_file)]
+        self.assertNotIn("pnpm_cache", warm_tools)
+        self.assertNotIn("pnpm", warm_tools)
+
+        # 3) XLAB_PNPM_CACHE=0 skips pnpm_cache.sh completely while still running pnpm install.
+        (repo / "node_modules" / ".xlab-dev-install").unlink()
+        log_file.unlink()
+        env_disabled = {**env, "XLAB_PNPM_CACHE": "0"}
+        res_disabled = subprocess.run(
+            ["bash", str(repo / ".xlab" / "dev.sh"), "install"],
+            cwd=repo,
+            env=env_disabled,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_disabled.returncode, 0, res_disabled.stderr)
+        disabled_calls = self._read_calls(log_file)
+        disabled_tools = [c["tool"] for c in disabled_calls]
+        self.assertNotIn("pnpm_cache", disabled_tools)
+        self.assertIn("pnpm", disabled_tools)
+
+        # 4) Real pnpm_cache.sh fallback on niks3 miss: dev.sh install still runs pnpm install and exits 0.
+        shutil.copy2(SCRIPT, stub_cache)
+        stub_cache.chmod(stub_cache.stat().st_mode | stat.S_IXUSR)
+        (repo / ".xlab" / "pnpm-deps.json").write_text(
+            json.dumps(
+                {
+                    "lockfileSha256": "0" * 64,
+                    "manifestsSha256": "0" * 64,
+                    "outputHash": FAKE_HASH,
+                    "pnpmVersion": "9.15.9",
+                    "storeVersion": "v3",
+                    "system": "x86_64-linux",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (repo / "node_modules" / ".xlab-dev-install").unlink()
+        log_file.unlink()
+        env_fallback = {
+            **env,
+            "XLAB_PNPM_CACHE_ROOT": str(repo),
+            "XLAB_PNPM_DEPS_META": str(repo / ".xlab" / "pnpm-deps.json"),
+        }
+        res_fallback = subprocess.run(
+            ["bash", str(repo / ".xlab" / "dev.sh"), "install"],
+            cwd=repo,
+            env=env_fallback,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_fallback.returncode, 0, res_fallback.stderr)
+        self.assertIn("falling back to plain install", res_fallback.stderr)
+        fallback_calls = self._read_calls(log_file)
+        self.assertTrue(
+            any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in fallback_calls),
+            f"expected pnpm install after fallback, got {fallback_calls}",
+        )
+
+    def _make_ci_repo(self) -> tuple[Path, Path, Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        repo = base / "repo"
+        xlab = repo / ".xlab"
+        bin_dir = base / "bin"
+        xlab.mkdir(parents=True)
+        bin_dir.mkdir()
+
+        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py"):
+            shutil.copy2(REPO_ROOT / ".xlab" / name, xlab / name)
+        (xlab / "full-test-lanes.txt").write_text("1 serialized 1/1\n", encoding="utf-8")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+        (repo / "pnpm-workspace.yaml").write_text("packages:\n  - packages/*\n", encoding="utf-8")
+        (repo / ".npmrc").write_text("auto-install-peers=false\n", encoding="utf-8")
+        (repo / "package.json").write_text('{"name":"root","private":true}\n', encoding="utf-8")
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+        log_file = base / "ci-calls.jsonl"
+        self._write_exec(
+            bin_dir / "pnpm",
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "pnpm",
+        "args": sys.argv[1:],
+        "store_dir": os.environ.get("npm_config_store_dir", ""),
+    }}) + "\\n")
+""",
+        )
+        return repo, bin_dir, log_file
+
+    def test_ci_sh_calls_restore_before_pnpm_install_and_continues_on_fallback(self):
+        repo, bin_dir, log_file = self._make_ci_repo()
+        stub_cache = repo / ".xlab" / "pnpm_cache.sh"
+        self._write_exec(
+            stub_cache,
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "pnpm_cache",
+        "args": sys.argv[1:],
+        "store_dir": os.environ.get("npm_config_store_dir", ""),
+    }}) + "\\n")
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["CI_TEST_SCOPE"] = "lane"
+        env["CI_TEST_LANE"] = "1"
+        env["CI_SHM_TMPDIR"] = "0"
+        env.pop("XLAB_GLIBC", None)
+        env.pop("npm_config_store_dir", None)
+        env.pop("XLAB_PNPM_CACHE", None)
+
+        expected_store = str(repo / ".xlab" / ".cache" / "pnpm-store")
+
+        # 1) Default CI run restores into $PWD/.xlab/.cache/pnpm-store and exports npm_config_store_dir before pnpm install.
+        res = subprocess.run(
+            ["bash", str(repo / ".xlab" / "ci.sh")],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        calls = self._read_calls(log_file)
+        tools = [c["tool"] for c in calls]
+        self.assertIn("pnpm_cache", tools)
+        self.assertIn("pnpm", tools)
+        self.assertLess(tools.index("pnpm_cache"), tools.index("pnpm"))
+        cache_call = next(c for c in calls if c["tool"] == "pnpm_cache")
+        self.assertEqual(cache_call["args"], ["restore", "--fallback-ok", expected_store])
+        self.assertEqual(cache_call["store_dir"], expected_store)
+        install_call = next(c for c in calls if c["tool"] == "pnpm")
+        self.assertEqual(install_call["args"], ["install", "--frozen-lockfile", "--prefer-offline"])
+        self.assertEqual(install_call["store_dir"], expected_store)
+
+        # 2) Real pnpm_cache.sh miss fallback: ci.sh logs fallback and continues cleanly to pnpm install.
+        shutil.copy2(SCRIPT, stub_cache)
+        stub_cache.chmod(stub_cache.stat().st_mode | stat.S_IXUSR)
+        (repo / ".xlab" / "pnpm-deps.json").write_text(
+            json.dumps(
+                {
+                    "lockfileSha256": "0" * 64,
+                    "manifestsSha256": "0" * 64,
+                    "outputHash": "sha256-BaUzRijrN2mLm8V9LVX3IXFAR2yKmAKXG1YbUJ6LlyI=",
+                    "pnpmVersion": "9.15.9",
+                    "storeVersion": "v3",
+                    "system": "x86_64-linux",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Stub nix / nix-store to simulate an unreachable niks3 cache miss.
+        self._write_exec(bin_dir / "nix", "#!/usr/bin/env bash\nprintf '/nix/store/missing-pnpm-deps'\n")
+        self._write_exec(bin_dir / "nix-store", "#!/usr/bin/env bash\nexit 1\n")
+        log_file.unlink()
+        env_fallback = {
+            **env,
+            "XLAB_PNPM_CACHE_ROOT": str(repo),
+            "XLAB_PNPM_DEPS_META": str(repo / ".xlab" / "pnpm-deps.json"),
+        }
+        res_fallback = subprocess.run(
+            ["bash", str(repo / ".xlab" / "ci.sh")],
+            cwd=repo,
+            env=env_fallback,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_fallback.returncode, 0, res_fallback.stdout + res_fallback.stderr)
+        self.assertIn("::: pnpm-cache", res_fallback.stdout)
+        self.assertIn("falling back to plain install", res_fallback.stderr)
+        fallback_calls = self._read_calls(log_file)
+        self.assertTrue(
+            any(
+                c["tool"] == "pnpm"
+                and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"]
+                and c["store_dir"] == expected_store
+                for c in fallback_calls
+            ),
+            f"expected pnpm install with exported store_dir after fallback, got {fallback_calls}",
+        )
+
+        # 3) Unexpected non-zero exit from pnpm_cache.sh still continues cleanly to pnpm install.
+        self._write_exec(stub_cache, "#!/usr/bin/env bash\nexit 1\n")
+        log_file.unlink()
+        res_err = subprocess.run(
+            ["bash", str(repo / ".xlab" / "ci.sh")],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_err.returncode, 0, res_err.stdout + res_err.stderr)
+        self.assertIn("continuing with plain pnpm install", res_err.stderr)
+        self.assertTrue(
+            any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in self._read_calls(log_file))
+        )
+
+        # 4) XLAB_PNPM_CACHE=0 skips pnpm_cache.sh completely while still running pnpm install.
+        self._write_exec(
+            stub_cache,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "pnpm_cache", "args": sys.argv[1:]}}) + "\\n")
+""",
+        )
+        log_file.unlink()
+        res_disabled = subprocess.run(
+            ["bash", str(repo / ".xlab" / "ci.sh")],
+            cwd=repo,
+            env={**env, "XLAB_PNPM_CACHE": "0"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_disabled.returncode, 0, res_disabled.stdout + res_disabled.stderr)
+        disabled_calls = self._read_calls(log_file)
+        self.assertNotIn("pnpm_cache", [c["tool"] for c in disabled_calls])
+        self.assertTrue(
+            any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in disabled_calls)
+        )
 
 
 if __name__ == "__main__":
