@@ -859,6 +859,10 @@ elif [ "$scope" = lane ]; then
   # graph cold can cross the 30s hookTimeout on a shared node. Read by
   # server/vitest.config.ts.
   export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-60000}"
+  # Same for a test: heartbeat-stale-queue-invalidation's serialized issue
+  # claims take ~5s idle and 9-15s loaded, and cross 30s on the shared node
+  # (pr-test-full-l65ds). Lanes only; local and PR runs keep 30s.
+  export PAPERCLIP_VITEST_TEST_TIMEOUT_MS="${PAPERCLIP_VITEST_TEST_TIMEOUT_MS:-60000}"
   # Upstream's dot-runner.test.ts builds release paperclip-runnerd in its
   # beforeAll, with a 300s limit. The build step above compiled it as root;
   # the shards run as the test user, with their own HOME (cargo registry) and
