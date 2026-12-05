@@ -1,4 +1,4 @@
-import { Router, type Request } from "express";
+import { Router } from "express";
 import { agents, companyMemberships, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { updateAgentPermissionGrantSchema, isUuidLike } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
@@ -6,62 +6,34 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
-import { authorizationDeniedDetails } from "../services/authorization.js";
-import { assignmentGrantsRemovedActivity, summarizeAssignmentGrants } from "../lib/assignment-grant-audit.js";
-import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();
-  const access = accessService(db);
-
-  // The same authority as `PUT /agents/:id/grants`: only the board, with
-  // company access, hiring authority (`agents:create`) and permission
-  // management (`users:manage_permissions`).
-  async function assertCanManageAgentGrants(req: Request, companyId: string) {
-    assertCompanyAccess(req, companyId);
-    for (const action of ["agents:create", "users:manage_permissions"] as const) {
-      const decision = await access.decide({ actor: req.actor, action, resource: { type: "company", companyId } });
-      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
-    }
-  }
 
   router.patch("/agents/:id/permission-grants", validate(updateAgentPermissionGrantSchema), async (req, res) => {
     assertAuthenticated(req);
-    if (req.actor.type !== "board") throw forbidden("Only the board can manage an agent's grants");
+    assertBoard(req);
     const id = req.params.id as string;
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
     const { permissionKey, enabled } = req.body;
-    const found = await db.select({ companyId: agents.companyId }).from(agents)
-      .where(eq(agents.id, id)).then(rows => rows[0]);
-    if (!found || !hasCompanyAccess(req, found.companyId)) throw notFound("Agent not found");
-    await assertCanManageAgentGrants(req, found.companyId);
-
-    const activityActor = {
-      companyId: found.companyId,
-      actorType: "user" as const,
-      actorId: req.actor.userId ?? "board",
-    };
-    // The write, its before/after snapshots and the audit entries share one
-    // transaction under the agent's grant lock (the PUT route's path), so an
-    // overlapping PATCH or PUT runs after this one and each entry records
-    // only its own change.
     const publications: ActivityPublication[] = [];
-    const result = await access.changePrincipalGrantsAudited(
-      found.companyId,
-      "agent",
-      id,
-      async (writers, tx) => {
-        const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-          .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
-        if (!agent || agent.companyId !== found.companyId) throw notFound("Agent not found");
-        if (!enabled) {
-          await writers.setPrincipalPermission(agent.companyId, "agent", agent.id, permissionKey, false, null);
-          return { agent, scopeKept: false };
-        }
+    const result = await db.transaction(async (tx) => {
+      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+        .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
+      if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
+      assertCompanyAccess(req, agent.companyId);
+      const txDb = tx as unknown as Db;
+      const access = accessService(txDb);
+      if (req.actor.source !== "local_implicit"
+        && !await access.canUser(agent.companyId, req.actor.userId, "users:manage_permissions")) {
+        throw forbidden("Missing permission: users:manage_permissions");
+      }
+      if (enabled) {
         if (agent.status === "pending_approval" || agent.status === "terminated") {
           throw conflict("Cannot grant permissions to an unapproved or terminated agent");
         }
-        const membership = await tx.select({ status: companyMemberships.status }).from(companyMemberships).where(and(
+        const membership = await tx.select().from(companyMemberships).where(and(
           eq(companyMemberships.companyId, agent.companyId),
           eq(companyMemberships.principalType, "agent"),
           eq(companyMemberships.principalId, agent.id),
@@ -69,56 +41,31 @@ export function agentPermissionGrantRoutes(db: Db) {
         if (!membership || membership.status !== "active") {
           throw conflict("Agent company membership is not active");
         }
-        const existing = await tx.select({ scope: principalPermissionGrants.scope }).from(principalPermissionGrants).where(and(
+        await tx.insert(principalPermissionGrants).values({
+          companyId: agent.companyId, principalType: "agent", principalId: agent.id,
+          permissionKey, scope: null, grantedByUserId: req.actor.userId ?? null,
+        }).onConflictDoUpdate({
+          target: [principalPermissionGrants.companyId, principalPermissionGrants.principalType,
+            principalPermissionGrants.principalId, principalPermissionGrants.permissionKey],
+          set: { scope: null, grantedByUserId: req.actor.userId ?? null, updatedAt: new Date() },
+        });
+      } else {
+        await tx.delete(principalPermissionGrants).where(and(
           eq(principalPermissionGrants.companyId, agent.companyId),
           eq(principalPermissionGrants.principalType, "agent"),
           eq(principalPermissionGrants.principalId, agent.id),
           eq(principalPermissionGrants.permissionKey, permissionKey),
-        )).then(rows => rows[0]);
-        // Enabling a key the agent already holds leaves the grant as it is.
-        // This route carries no scope, so rewriting the row would drop an
-        // existing scope and widen the grant to the whole company.
-        if (existing) return { agent, scopeKept: existing.scope !== null };
-        // Insert directly: the membership is already checked active, and
-        // `setPrincipalPermission` would also rewrite its role.
-        await tx.insert(principalPermissionGrants).values({
-          companyId: agent.companyId, principalType: "agent", principalId: agent.id,
-          permissionKey, scope: null, grantedByUserId: req.actor.userId ?? null,
-        });
-        return { agent, scopeKept: false };
-      },
-      async ({ tx, result: { agent, scopeKept }, before, after }) => {
-        const txDb = tx as unknown as Db;
-        const grantsBefore = summarizeAssignmentGrants(before);
-        const grantsAfter = summarizeAssignmentGrants(after);
-        await logActivity(txDb, {
-          ...activityActor,
-          action: "agent.permission_grant_updated",
-          entityType: "agent",
-          entityId: agent.id,
-          details: {
-            permissionKey,
-            enabled,
-            ...(scopeKept ? { scopeKept } : {}),
-            before: grantsBefore,
-            after: grantsAfter,
-          },
-        }, publications);
-        const grantsRemoved = assignmentGrantsRemovedActivity({
-          actor: activityActor,
-          agent,
-          before: grantsBefore,
-          after: grantsAfter,
-          sourceAction: "agent.permission_grant_updated",
-        });
-        if (grantsRemoved) await logActivity(txDb, grantsRemoved, publications);
-      },
-    );
-    for (const publication of publications) publishActivity(publication);
-    res.json({
-      agentId: result.agent.id, companyId: result.agent.companyId, permissionKey, enabled,
-      ...(result.scopeKept ? { scopeKept: true } : {}),
+        ));
+      }
+      await logActivity(txDb, {
+        companyId: agent.companyId, actorType: "user", actorId: req.actor.userId ?? "board",
+        action: "agent.permission_grant_updated", entityType: "agent", entityId: agent.id,
+        details: { permissionKey, enabled },
+      }, publications);
+      return { agentId: agent.id, companyId: agent.companyId, permissionKey, enabled };
     });
+    for (const publication of publications) publishActivity(publication);
+    res.json(result);
   });
 
   return router;
