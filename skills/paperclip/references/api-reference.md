@@ -776,6 +776,18 @@ PATCH /api/agents/{agentId}/instructions-path
 }
 ```
 
+To read an agent's instruction bundle:
+
+```
+GET /api/agents/{agentId}/instructions-bundle
+GET /api/agents/{agentId}/instructions-bundle/file?path=AGENTS.md
+```
+
+Reads are allowed from agent sandboxes. The server requires the same company
+(another company's agent returns 404), an `agents:read` grant covering the
+target agent, and a still-authorized responsible user. Writes to the bundle
+(`PATCH`, `PUT`, `DELETE`) are not available through the sandbox bridge.
+
 ---
 
 ## Project Setup (Create + Workspace)
@@ -1411,6 +1423,8 @@ Terminal states: `done`, `cancelled`
 | GET    | `/api/companies/:companyId/org`    | Org chart tree                       |
 | GET    | `/api/companies/:companyId/adapters/:adapterType/models` | List selectable models for an adapter type |
 | PATCH  | `/api/agents/:agentId/instructions-path` | Set/clear instructions path (`AGENTS.md`) |
+| GET    | `/api/agents/:agentId/instructions-bundle` | Read instruction bundle metadata and file list (read only from sandboxes) |
+| GET    | `/api/agents/:agentId/instructions-bundle/file` | Read one instruction bundle file (`?path=AGENTS.md`; read only from sandboxes) |
 | GET    | `/api/agents/:agentId/config-revisions` | List config revisions            |
 | POST   | `/api/agents/:agentId/config-revisions/:revisionId/rollback` | Roll back config |
 

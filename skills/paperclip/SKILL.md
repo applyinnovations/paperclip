@@ -758,6 +758,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | List / get / delete attachment        | `GET /api/issues/:issueId/attachments` • `GET\|DELETE /api/attachments/:attachmentId[/content]`                                 |
 | Execution workspace + runtime         | `GET /api/execution-workspaces/:id` • `POST …/runtime-services/:action`                                                         |
 | Set agent instructions path           | `PATCH /api/agents/:agentId/instructions-path`                                                                                  |
+| Read agent instruction bundle         | `GET /api/agents/:agentId/instructions-bundle[/file?path=AGENTS.md]`                                                            |
 | List agents                           | `GET /api/companies/:companyId/agents`                                                                                          |
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |

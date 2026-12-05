@@ -1604,6 +1604,27 @@ describe("sandbox callback bridge", () => {
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
   });
 
+  it("allows instruction bundle reads but keeps bundle writes and other bundle routes denied", () => {
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle",
+      "/api/agents/agent-1/instructions-bundle/file",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path })).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path }))
+          .toBe(`Route not allowed: ${method} ${path}`);
+      }
+    }
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle/candidates",
+      "/api/agents/agent-1/instructions-bundle/history",
+      "/api/agents/agent-1/instructions-bundle/file/extra",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path }))
+        .toBe(`Route not allowed: GET ${path}`);
+    }
+  });
+
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
     const allowed: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/companies/co-1/agent-commentary" },
@@ -1616,6 +1637,8 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle/file" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },
