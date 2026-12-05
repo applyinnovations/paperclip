@@ -54,8 +54,8 @@ spec:
         params:
           - name: SCRIPT
             value:
-              - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop ./.xlab --command .xlab/ci.sh
-              - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop ./.xlab --command .xlab/ci.sh
-              - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop ./.xlab --command .xlab/ci.sh
-              - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop ./.xlab --command .xlab/ci.sh
-              - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop ./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop path:./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop path:./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop path:./.xlab --command .xlab/ci.sh
+              - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop path:./.xlab --command .xlab/ci.sh

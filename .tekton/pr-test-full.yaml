@@ -1,0 +1,86 @@
+# On-demand full test suite for pull requests targeting xlab, triggered ONLY by
+# a `/test-full` comment on a pull request (APP-3474).
+#
+# Runs the same 5 lanes as the nightly suite (.xlab/full-test-lanes.txt) on the
+# exact PR HEAD commit so agents or reviewers can verify a checkpoint or high-
+# risk PR without waiting on a human with cluster write access.
+#
+# Deliberately omits `pipelinesascode.tekton.dev/on-event`: in Pipelines-as-Code
+# v0.54.1, a non-matching `on-comment` falls through to `on-event`+`on-target-branch`,
+# so omitting `on-event` guarantees this pipeline never runs automatically on PR
+# open or synchronize events and only fires on a `/test-full` comment.
+#
+# Uses generateName `pr-test-full-` to stay distinct from nightly `test-full-*`
+# pods/alerts. Zero PVCs (nix-v1 clone mode); priorityClassName `ci-nightly`
+# (value 0, preemptionPolicy: Never) so admitted lanes are not evicted by PR
+# checks and never evict other pods.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: pr-test-full-
+  annotations:
+    pipelinesascode.tekton.dev/on-comment: "^/test-full(\\s|$)"
+    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - name: revision
+      value: "{{ revision }}"
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      priorityClassName: ci-nightly
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+  timeouts:
+    # The lanes' 480m plus 10m for the pipeline's own start and finish.
+    pipeline: 490m
+  taskRunSpecs:
+    - pipelineTaskName: lanes
+      podTemplate:
+        hostUsers: false
+        priorityClassName: ci-nightly
+      stepSpecs:
+        # Sized from the lanes' observed peaks (10.3-12.7 GiB working set) with
+        # a 16Gi limit safely inside the 24Gi contract ceiling.
+        - name: run
+          computeResources:
+            requests: { cpu: "3", memory: 12Gi }
+            limits: { memory: 16Gi }
+  pipelineSpec:
+    params:
+      - name: revision
+        type: string
+    workspaces:
+      - name: git-auth
+    tasks:
+      - name: lanes
+        timeout: 480m
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: nix-v1 }
+            - { name: namespace, value: tekton-buildkit }
+        params:
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+        matrix:
+          params:
+            - name: SCRIPT
+              value:
+                - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop path:./.xlab --command .xlab/ci.sh
+                - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop path:./.xlab --command .xlab/ci.sh
+                - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh
+                - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop path:./.xlab --command .xlab/ci.sh
+                - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop path:./.xlab --command .xlab/ci.sh
+        workspaces:
+          - { name: basic-auth, workspace: git-auth }
+  workspaces:
+    - name: git-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"

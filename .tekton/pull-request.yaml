@@ -1,9 +1,11 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
 # change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
 # Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
-# and skip install/typecheck/build/vitest; code PRs run frozen install,
-# low-memory typecheck and emit-only build only for affected packages and their
-# transitive dependents (skipping unchanged Rust builds), plus affected tests.
+# and skip install/typecheck/build/vitest; code PRs run frozen install, then
+# overlap low-memory typecheck + emit-only build with affected vitest suites in
+# the same pod (avoiding a second cold clone/install/pod startup) and print a
+# compact <= 4 KiB failure digest on any failure. `path:./.xlab` evaluates the
+# flake from .xlab alone instead of copying the whole checkout into /nix/store.
 # Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
 # read-only clone token, which only nix-v1's clone step sees.
 #
@@ -82,7 +84,7 @@ spec:
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
           - name: SCRIPT
-            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop ./.xlab --command .xlab/ci.sh
+            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop path:./.xlab --command .xlab/ci.sh
         workspaces:
           - { name: basic-auth, workspace: git-auth }
   workspaces:
