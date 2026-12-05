@@ -289,6 +289,74 @@ exit {realise_exit}
         self.assertEqual(res_ok.returncode, 0)
         self.assertIn("falling back to plain install", res_ok.stderr)
 
+    def test_restore_propagates_tar_failure_even_when_chmod_succeeds(self):
+        # Regression test: `if ! extract_archive` disables Bash errexit inside
+        # extract_archive, so a failing `tar` must still fail restore rather
+        # than being masked by a succeeding `chmod -R u+w`.
+        manifests_sha = self.run_cmd("manifests-sha256").stdout.strip()
+        lock_sha = self.run_cmd("lockfile-sha256").stdout.strip()
+        self.write_meta(
+            manifests_sha=manifests_sha,
+            lock_sha=lock_sha,
+            output_hash="sha256-BaUzRijrN2mLm8V9LVX3IXFAR2yKmAKXG1YbUJ6LlyI=",
+        )
+        fake_out = self.tmp / "fake-corrupt-out"
+        fake_out.mkdir()
+        (fake_out / "pnpm-store.tar.zst").write_bytes(b"not-a-valid-tar-zst")
+        self.install_fake_nix(out_path=str(fake_out), realise_exit=0)
+
+        # Stub tar to write a partial file and fail (exit 2), while real chmod succeeds.
+        fake_tar = self.fake_bin / "tar"
+        fake_tar.write_text(
+            """#!/usr/bin/env bash
+dest=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-C" ]; then dest=$2; shift 2; continue; fi
+  shift
+done
+if [ -n "$dest" ]; then
+  mkdir -p "$dest/v3/files/00"
+  printf 'partial' > "$dest/v3/files/00/corrupt"
+fi
+echo "tar: simulated extraction failure" >&2
+exit 2
+""",
+            encoding="utf-8",
+        )
+        fake_tar.chmod(0o755)
+
+        # 1) Ordinary restore (new dir): exits non-zero, logs fallback, cleans up partial dir.
+        dest_new = self.tmp / "broken-new-store"
+        res = self.run_cmd(
+            "restore",
+            str(dest_new),
+            extra_env={"PATH": f"{self.fake_bin}:{os.environ['PATH']}"},
+        )
+        self.assertEqual(res.returncode, 1, f"expected failure on broken tar, stderr={res.stderr!r}")
+        self.assertIn("falling back to plain install (failed to extract", res.stderr)
+        self.assertNotIn("restored exact store", res.stderr)
+        self.assertNotIn("restored partial store", res.stderr)
+        self.assertNotIn("offline-ready", res.stderr)
+        self.assertFalse(dest_new.exists(), "partial extracted directory should be cleaned up")
+
+        # 2) restore --fallback-ok (pre-existing empty dir): exits 0 with fallback log,
+        # never claims restored, and empties partial files without deleting the dir itself.
+        dest_existing = self.tmp / "broken-existing-store"
+        dest_existing.mkdir()
+        res_ok = self.run_cmd(
+            "restore",
+            "--fallback-ok",
+            str(dest_existing),
+            extra_env={"PATH": f"{self.fake_bin}:{os.environ['PATH']}"},
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("falling back to plain install (failed to extract", res_ok.stderr)
+        self.assertNotIn("restored exact store", res_ok.stderr)
+        self.assertNotIn("restored partial store", res_ok.stderr)
+        self.assertNotIn("offline-ready", res_ok.stderr)
+        self.assertTrue(dest_existing.is_dir(), "pre-existing empty dir should be kept")
+        self.assertEqual(list(dest_existing.iterdir()), [], "partial extracted files should be removed")
+
     @unittest.skipUnless(shutil.which("zstd"), "zstd required for archive extraction tests")
     def test_restore_falls_back_to_ci_cache_archive_when_niks3_misses(self):
         manifests_sha = self.run_cmd("manifests-sha256").stdout.strip()

@@ -230,9 +230,19 @@ store_is_warm() {
 
 extract_archive() {
   local archive=$1 dest=$2
-  mkdir -p "$dest"
-  tar --zstd -xf "$archive" -C "$dest"
-  chmod -R u+w "$dest"
+  local existed=false
+  [ -d "$dest" ] && existed=true
+  mkdir -p "$dest" || return $?
+  if ! tar --zstd -xf "$archive" -C "$dest"; then
+    chmod -R u+w "$dest" 2>/dev/null || true
+    if $existed; then
+      find "$dest" -mindepth 1 -delete 2>/dev/null || true
+    else
+      rm -rf "$dest" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  chmod -R u+w "$dest" || return $?
 }
 
 cmd_restore() {
@@ -347,11 +357,9 @@ check_disk_guard() {
 
 probe_hash_from_stage() {
   local stage_dir=$1 log_file=$2
-  set +e
   nix build --no-link --no-write-lock-file --print-build-logs \
     --override-input pnpmSrc "path:$stage_dir" \
-    "path:$root/.xlab#packages.x86_64-linux.pnpmDepsProbe" >"$log_file" 2>&1
-  set -e
+    "path:$root/.xlab#packages.x86_64-linux.pnpmDepsProbe" >"$log_file" 2>&1 || true
   python3 - "$log_file" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -462,7 +470,8 @@ cmd_build_ci() {
       log "WARNING: hash probe failed (see tail below); consumers will fall back cleanly"
       tail -n 25 "$log_file" >&2
     fi
-    $strict && return 1 || return 0
+    if $strict; then return 1; fi
+    return 0
   fi
 
   local start=$SECONDS store_path
@@ -487,6 +496,6 @@ case $sub in
   restore) cmd_restore "$@" ;;
   build-ci) cmd_build_ci "$@" ;;
   compute-hash) cmd_compute_hash "$@" ;;
-  -h | --help | help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h | --help | help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "pnpm_cache.sh: unknown command '$sub'" >&2; exit 2 ;;
 esac
