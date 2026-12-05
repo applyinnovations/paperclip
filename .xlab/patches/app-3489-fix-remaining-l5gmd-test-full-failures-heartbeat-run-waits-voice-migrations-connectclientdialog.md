@@ -1,6 +1,6 @@
 # Test-full fixes from nightly `test-full-l5gmd`, group 3 (APP-3489): snapshot read-back abort, scoped voice reconcile, deterministic waits
 
-- Branch: `APP-3489-fix-remaining-l5gmd-test-full-failures-heartbeat-run-waits-voice-migrations-connectclientdialog`
+- Branch: `APP-3489-fix-remaining-l5gmd-test-full-failures-heartbeat-run-waits-voice-migrations-connectclientdialog` ([#295](https://github.com/applyinnovations/paperclip/pull/295))
 - Upstream status: Not yet offered; both product fixes are generic and are offered upstream after merge
 - Disposition: upstream-pr
 
