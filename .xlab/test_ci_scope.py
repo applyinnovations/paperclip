@@ -82,6 +82,23 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(plan["build_packages"], [])
         self.assertFalse(plan["needs_runner_rust"])
 
+    def test_install_path_change_runs_install_only(self):
+        # The niks3 store restore and install scripts decide how CI installs;
+        # changing one must exercise the install, but nothing else (APP-3537).
+        for path in sorted(ci_scope.INSTALL_SCOPE_EXACT):
+            self.assertFalse(ci_scope.is_non_code_path(path), path)
+            plan = ci_scope.plan_scope([path, ".xlab/ci.sh", "docs/intro.md"], self.packages)
+            self.assertEqual(plan["mode"], "scoped", path)
+            self.assertTrue(plan["run_install"], path)
+            self.assertIn(f"install path changed: {path}", plan["reason"])
+            self.assertEqual(plan["affected_packages"], [], path)
+            self.assertEqual(plan["typecheck_packages"], [], path)
+            self.assertEqual(plan["build_packages"], [], path)
+            self.assertEqual(plan["standalone_dirs"], [], path)
+            self.assertFalse(plan["needs_plugin_sdk_deps"], path)
+            self.assertFalse(plan["needs_runner_ts_deps"], path)
+            self.assertFalse(plan["needs_runner_rust"], path)
+
     def test_announcement_assets_are_not_skipped(self):
         # ui/src/lib/announcement-preview.ts imports this asset with ?raw;
         # deleting or renaming it must still build the UI.
