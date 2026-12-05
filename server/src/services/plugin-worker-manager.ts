@@ -86,24 +86,11 @@ import { redactPluginHostErrorMessage } from "./plugin-host-error-redaction.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
+import { requiresCompanyContext } from "./plugin-invocation-company-calls.js";
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-/**
- * Worker→host methods that take their company from the invocation scope when
- * the params name none (the SDK gate's `resolveRequiredCompanyId` callers).
- */
-const COMPANY_CONTEXT_METHODS: ReadonlySet<string> = new Set([
-  "config.get",
-  "secrets.resolve",
-  "githubApp.getInstallationToken",
-  "githubApp.getApprovalsToken",
-  "githubApp.listBranchUpdates",
-  "projects.resolveGitCredential",
-  "projects.getInstanceSecrets",
-]);
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
@@ -2939,20 +2926,6 @@ export function createPluginWorkerHandle(
     return null;
   }
 
-  /**
-   * Whether a worker→host call acts on company data: it names a company (or
-   * all companies, as the SDK gate's `requestedCompanyScope` reads them) or
-   * takes its company from the invocation scope (the gate's
-   * `resolveRequiredCompanyId` methods). Only such calls are refused when the
-   * worker's invocation scope is missing or unknown.
-   */
-  function requiresCompanyContext(method: string, params: unknown): boolean {
-    if (method === "companies.list" || COMPANY_CONTEXT_METHODS.has(method)) return true;
-    if (!isRecord(params)) return false;
-    if (readNonEmptyString(params.companyId) || params.scopeKind === "company") return true;
-    return method === "events.subscribe" && isRecord(params.filter) && Boolean(readNonEmptyString(params.filter.companyId));
-  }
-
   function contextForWorkerMessage(message: JsonRpcRequest | JsonRpcNotification): WorkerHostCallContext {
     const invocationId = readNonEmptyString(
       (message as { paperclipInvocationId?: unknown }).paperclipInvocationId,
@@ -3042,10 +3015,7 @@ export function createPluginWorkerHandle(
 
     try {
       const context = contextForWorkerMessage(request);
-      // An invalid scope denies only calls that act on company data. A
-      // company-less call (http.fetch, metrics.write, instance-scoped state)
-      // carries no company or agent authority, so a scheduled job or background
-      // loop may make one while another invocation is in flight (APP-3729).
+      // xlab APP-3729: an invalid scope denies only calls that act on company data.
       if (context.invalidInvocationScope && requiresCompanyContext(method, request.params)) throw Object.assign(new Error("Missing or unknown invocation scope"), {
         code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
       });
