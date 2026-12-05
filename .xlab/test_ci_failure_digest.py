@@ -394,7 +394,7 @@ class CiShellToDigestBehavioralTest(unittest.TestCase):
         stub_bin.mkdir()
 
         subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
-        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py"):
+        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py", "pnpm_install.sh"):
             shutil.copy2(HERE / name, xlab / name)
         (xlab / "full-test-lanes.txt").write_text(lanes_text, encoding="utf-8")
         if include_dummy_test:
@@ -613,6 +613,7 @@ esac
                     "ci_scope.py",
                     "ci_test_map.py",
                     "full_test_lanes.py",
+                    "pnpm_install.sh",
                 ):
                     shutil.copy2(HERE / name, xlab / name)
                 (xlab / "ci-test-map.txt").write_text("", encoding="utf-8")
