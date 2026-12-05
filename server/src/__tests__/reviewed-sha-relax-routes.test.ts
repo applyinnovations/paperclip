@@ -296,10 +296,10 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
     expect(relax.status, JSON.stringify(relax.body)).toBe(200);
 
     const relaxed = await loadIssue(issueId);
-    expect((relaxed.executionPolicy as IssueExecutionPolicy).stages).toEqual([
+    expect((relaxed.executionPolicy as unknown as IssueExecutionPolicy).stages).toEqual([
       expect.not.objectContaining({ requireReviewedSha: true }),
     ]);
-    expect((relaxed.executionPolicy as IssueExecutionPolicy).stages[0]).toMatchObject({ id: stageId, type: "review" });
+    expect((relaxed.executionPolicy as unknown as IssueExecutionPolicy).stages[0]).toMatchObject({ id: stageId, type: "review" });
     expect(relaxed.status).toBe(before.status);
     expect(relaxed.assigneeAgentId).toBe(seeded.implementerAgentId);
     expect(relaxed.executionState).toMatchObject({
