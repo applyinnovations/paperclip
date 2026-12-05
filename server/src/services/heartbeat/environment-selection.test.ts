@@ -176,16 +176,30 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     expect(result.nativeRecoveryExecutionWorkspaceId).toBeNull();
   });
 
-  it("does not make an archived issue workspace available for reuse", async () => {
+  it("falls back to a fresh workspace when the issue's reuse_existing workspace is archived (APP-3029)", async () => {
     const { input, workspace } = await fixture();
+    const saved = await workspace();
+    await executionWorkspaceService(db).update(saved.id, { status: "archived", cleanupReason: "reopen_failed" });
+    input.task.issueRef!.executionWorkspaceId = saved.id;
+    input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    const result = await selectHeartbeatEnvironment(db, input);
+    expect(result.inheritedWorkspaceFallback).toEqual({ previousExecutionWorkspaceId: saved.id, previousStatus: "archived" });
+    expect(result.requestedShouldReuseExisting).toBe(false);
+    expect(result.existingExecutionWorkspace).toBeNull();
+    expect(result.reusableExistingExecutionWorkspace).toBeNull();
+    expect(result.requestedReusableExecutionWorkspaceConfig).toBeNull();
+  });
+
+  it("keeps a native run's admitted binding to an archived workspace pinned instead of falling back", async () => {
+    const { input, workspace, recover } = await fixture();
     const saved = await workspace();
     await executionWorkspaceService(db).update(saved.id, { status: "archived" });
     input.task.issueRef!.executionWorkspaceId = saved.id;
     input.task.issueRef!.executionWorkspacePreference = "reuse_existing";
+    recover(saved.id);
     const result = await selectHeartbeatEnvironment(db, input);
+    expect(result.inheritedWorkspaceFallback).toBeNull();
     expect(result.requestedShouldReuseExisting).toBe(true);
-    expect(result.reusableExistingExecutionWorkspace).toBeNull();
-    expect(result.requestedReusableExecutionWorkspaceConfig).toBeNull();
   });
 
   it("restores a reopened task's terminal workspace under its own admitted run", async () => {
@@ -238,8 +252,40 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
       } finally { restoration.removed = false; }
     });
 
-    it("fails the run instead of binding a new workspace when the restore fails", async () => {
+    it("falls back to a fresh workspace when the issue's own restore fails (APP-3029)", async () => {
+      const { input, saved, svc } = await expired();
+      vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue")
+        .mockResolvedValue({ ok: false, code: "rebuild_failed", message: "Workspace restore failed" });
+      try {
+        const result = await selectHeartbeatEnvironment(db, input);
+        expect(result.inheritedWorkspaceFallback).toEqual({ previousExecutionWorkspaceId: saved.id,
+          previousStatus: "unrestorable", restorationFailure: "Workspace restore failed" });
+        expect(result.requestedShouldReuseExisting).toBe(false);
+        expect(result.existingExecutionWorkspace).toBeNull();
+        expect(result.reusableExistingExecutionWorkspace).toBeNull();
+      } finally { restoration.removed = false; }
+    });
+
+    it("still fails a refused reopen instead of binding a new workspace", async () => {
       const { input, svc } = await expired();
+      vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue")
+        .mockResolvedValue({ ok: false, code: "not_reopenable", message: "Execution workspace is not reopenable" });
+      try {
+        await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("Execution workspace is not reopenable");
+      } finally { restoration.removed = false; }
+    });
+
+    it("still fails an authorization error from reopen", async () => {
+      const { input, svc } = await expired();
+      vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockRejectedValue(new Error("Forbidden workspace access"));
+      try {
+        await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("Forbidden workspace access");
+      } finally { restoration.removed = false; }
+    });
+
+    it("still fails a native run whose admitted workspace cannot be restored", async () => {
+      const { input, saved, svc, recover } = await expired();
+      recover(saved.id);
       vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue")
         .mockResolvedValue({ ok: false, code: "rebuild_failed", message: "Workspace restore failed" });
       try {

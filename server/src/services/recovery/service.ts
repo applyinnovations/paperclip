@@ -4208,68 +4208,66 @@ export function recoveryService(
         : null,
     });
 
-    const shouldPostEscalationComment =
-      recoveryAction.attemptCount === 1 ||
-      input.recoveryCause === "workspace_validation_failed" ||
-      input.recoveryCause === "configuration_incomplete";
-    if (shouldPostEscalationComment) {
-      const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
+    // APP-3029: every move to `blocked` must leave a notice naming the cause
+    // and the next action. A reused recovery action used to stay silent after
+    // its first attempt, so a later failed run stranded the issue with no
+    // explanation. Dedupe per action and source run instead.
+    const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
+    const noticeSourceRunId = (notice ?? escalationNotice).metadata.sourceRunId ?? null;
 
-      const hasEscalationComment = await tx
-        .select({
-          id: issueComments.id,
-          body: issueComments.body,
-          metadata: issueComments.metadata,
-        })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.issueId, input.issue.id),
-            eq(issueComments.authorType, "system"),
-          ),
-        )
-        .orderBy(desc(issueComments.createdAt))
-        .limit(50)
-        .then((rows) =>
-          rows.some(
-            (row) =>
-              (noticeMetadataReferencesRecoveryAction(
-                row.metadata,
-                recoveryAction.id,
-              ) || (row.body ?? "").includes(escalationCommentMarker))
-              // Task threads attach notices to runs. A reused incident needs
-              // one notice for each failed run so its latest repair stays visible.
-              && (readConfigurationIncompletePayload(input.latestRun)?.reason !== "workspace_base_ref_unresolved"
-                || row.metadata?.sourceRunId === input.latestRun?.id),
-          ),
+    const hasEscalationComment = await tx
+      .select({
+        id: issueComments.id,
+        body: issueComments.body,
+        metadata: issueComments.metadata,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.issueId, input.issue.id),
+          eq(issueComments.authorType, "system"),
+        ),
+      )
+      .orderBy(desc(issueComments.createdAt))
+      .limit(50)
+      .then((rows) =>
+        rows.some(
+          (row) =>
+            (noticeMetadataReferencesRecoveryAction(
+              row.metadata,
+              recoveryAction.id,
+            ) || (row.body ?? "").includes(escalationCommentMarker))
+            // Task threads attach notices to runs. A reused incident needs
+            // one notice for each failed run so its latest repair stays visible.
+            && (noticeSourceRunId === null || row.metadata?.sourceRunId === noticeSourceRunId),
+        ),
+      );
+
+    if (!hasEscalationComment) {
+      if (notice) {
+        await transactionIssuesSvc.addComment(
+          input.issue.id,
+          notice.body,
+          {},
+          {
+            authorType: "system",
+            presentation: notice.presentation,
+            metadata: notice.metadata,
+          },
+          tx,
         );
-
-      if (!hasEscalationComment) {
-        if (notice) {
-          await transactionIssuesSvc.addComment(
-            input.issue.id,
-            notice.body,
-            {},
-            {
-              authorType: "system",
-              presentation: notice.presentation,
-              metadata: notice.metadata,
-            },
-            tx,
-          );
-        } else {
-          await transactionIssuesSvc.addComment(
-            input.issue.id,
-            escalationNotice.body,
-            {},
-            {
-              authorType: "system",
-              presentation: escalationNotice.presentation,
-              metadata: escalationNotice.metadata,
-            },
-            tx,
-          );
-        }
+      } else {
+        await transactionIssuesSvc.addComment(
+          input.issue.id,
+          escalationNotice.body,
+          {},
+          {
+            authorType: "system",
+            presentation: escalationNotice.presentation,
+            metadata: escalationNotice.metadata,
+          },
+          tx,
+        );
       }
     }
 

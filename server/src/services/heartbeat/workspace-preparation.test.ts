@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { captureDirectorySnapshot, directorySnapshotSha256, serializeDirectorySnapshot } from "@paperclipai/adapter-utils/workspace-restore-merge";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, companyObservability, issueRecoveryActions, agents, authUsers, companyMemberships, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, executionWorkspaceRepositoryAccess, heartbeatRuns, issueComments, issues, issueAccessGrants, nativeRunFinalizations, plugins, projects, projectWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -20,7 +20,8 @@ import { executionWorkspaceService, toExecutionWorkspace } from "../execution-wo
 import { instanceSettingsService } from "../instance-settings.js";
 import { workspaceOperationService } from "../workspace-operations.js";
 import { nativeWorkspaceSyncInternals, prepareNativeWorkspaceSync } from "../native-runtime/native-workspace-sync.js";
-import { createHeartbeatWorkspaceResolver, prepareProjectRepositoryWorkspaces, resolveExecutionWorkspaceReuseRequestForIssue } from "./workspaces.js";
+import { createHeartbeatWorkspaceResolver, prepareProjectRepositoryWorkspaces, publishInheritedExecutionWorkspaceFallbackNotice, resolveExecutionWorkspaceReuseRequestForIssue } from "./workspaces.js";
+import { issueService } from "../issues.js";
 import { prepareHeartbeatWorkspace, type HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
@@ -1616,6 +1617,102 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(reopened).toMatchObject({ ok: true });
     expect(await readFile(join(workspace.cwd!, "README.md"), "utf8")).toBe("source content\n");
     expect(await readFile(join(privateCwd, "confidential.txt"), "utf8")).toContain("OS storage");
+  });
+
+  describe("APP-3029 fallback from an unavailable reuse_existing workspace", () => {
+    const fallbackNotices = (issueId: string) => db.select().from(issueComments)
+      .where(eq(issueComments.issueId, issueId)).then(rows => rows.filter(row => row.body.includes("fresh workspace")));
+
+    async function unavailable(kind: "archived" | "unrestorable") {
+      const f = await fixture(true);
+      const first = await prepareHeartbeatWorkspace(db, f.input);
+      const previous = first.persistedExecutionWorkspace!;
+      expect((await readIssue(f.issue.id)).executionWorkspaceId).toBe(previous.id);
+      await db.update(issues).set({ executionWorkspacePreference: "reuse_existing" }).where(eq(issues.id, f.issue.id));
+      await db.update(executionWorkspaces).set(kind === "archived"
+        ? { status: "archived", cleanupReason: "reopen_failed", closedAt: new Date() }
+        // Real restoration path: the issue's own terminal workspace enters reopen, and its
+        // saved git-cache restoration recipe no longer validates, so the rebuild fails.
+        : { status: "archived", cleanupReason: "issue_terminal", closedAt: new Date(),
+          metadata: { ...(previous.metadata ?? {}), gitCacheRestoration: { schema: "paperclip.git-cache-restoration.v0" } } })
+        .where(eq(executionWorkspaces.id, previous.id));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.issue.companyId, agentId: f.input.agent.id, issueId: f.issue.id,
+        scopeKind: "issue", status: "running", runtimeMode: "legacy" }).returning();
+      f.input.run = run;
+      const task = await readIssue(f.issue.id);
+      f.input.task.issueRef = task;
+      const executionWorkspacesSvc = executionWorkspaceService(db);
+      const reopen = vi.spyOn(executionWorkspacesSvc, "reopenClosedIsolatedExecutionWorkspaceForIssue");
+      const selection = await selectHeartbeatEnvironment(db, {
+        run, agent: f.input.agent,
+        task: { issueRef: task, issueContext: task, issueId: f.issue.id, context: f.input.task.context,
+          executionProjectId: f.issue.projectId, workspaceProjectContext: { hasWorkspace: true }, boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: true, taskWorkspaceIntent: null, responsibleUserId: null },
+        policy: { ...f.input.policy },
+        config: { config: f.input.config.mergedConfig, sourceWorkspaceConfig: f.input.config.mergedConfig, issueAssigneeOverrides: null },
+        services: { environmentsSvc: environmentService(db), executionWorkspacesSvc, instanceSettings: instanceSettingsService(db),
+          findSharedWorkspaceHolder: async () => null, findExecutionWorkspaceHolder: async () => null },
+      });
+      f.input.reuse = { ...f.input.reuse, requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
+        existingExecutionWorkspace: selection.existingExecutionWorkspace,
+        reusableExistingExecutionWorkspace: selection.reusableExistingExecutionWorkspace,
+        workspaceReuseRequest: selection.workspaceReuseRequest };
+      return { ...f, previous, run, selection, reopen };
+    }
+
+    it.each(["archived", "unrestorable"] as const)("starts a fresh workspace, rebinds the issue and posts one notice when it is %s", async kind => {
+      const { input, issue, previous, run, selection, reopen } = await unavailable(kind);
+      if (kind === "unrestorable") {
+        expect(await reopen.mock.results[0]!.value).toMatchObject({ ok: false, code: "rebuild_failed" });
+        expect(selection.inheritedWorkspaceFallback).toMatchObject({ previousExecutionWorkspaceId: previous.id, previousStatus: "unrestorable" });
+      } else {
+        expect(reopen).not.toHaveBeenCalled();
+        expect(selection.inheritedWorkspaceFallback).toEqual({ previousExecutionWorkspaceId: previous.id, previousStatus: "archived" });
+      }
+      expect(selection.requestedShouldReuseExisting).toBe(false);
+      expect(selection.existingExecutionWorkspace).toBeNull();
+      expect(selection.reusableExistingExecutionWorkspace).toBeNull();
+      // Selection alone publishes nothing.
+      expect(await fallbackNotices(issue.id)).toHaveLength(0);
+      const second = await prepareHeartbeatWorkspace(db, input);
+      const fresh = second.persistedExecutionWorkspace!;
+      expect(fresh.id).not.toBe(previous.id);
+      expect(fresh.status).toBe("active");
+      expect(await readFile(join(second.executionWorkspace.cwd, "README.md"), "utf8")).toBe("source content\n");
+      const rebound = await readIssue(issue.id);
+      expect(rebound.executionWorkspaceId).toBe(fresh.id);
+      expect(rebound.executionWorkspacePreference).toBe("reuse_existing");
+      const notice = { fallback: selection.inheritedWorkspaceFallback, companyId: issue.companyId, issueId: issue.id, runId: run.id,
+        persistedExecutionWorkspaceId: fresh.id, issuesSvc: issueService(db) };
+      expect(await publishInheritedExecutionWorkspaceFallbackNotice(db, notice)).toBe(true);
+      const notices = await fallbackNotices(issue.id);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({ authorType: "system" });
+      expect(notices[0]!.body).toContain(previous.id);
+      expect(notices[0]!.body).toContain(fresh.id);
+    });
+
+    it("leaves the old binding and posts no notice when provisioning the fresh workspace fails", async () => {
+      const { input, issue, previous, run, selection } = await unavailable("unrestorable");
+      vi.spyOn(input.services.executionWorkspacesSvc, "create").mockRejectedValueOnce(new Error("Workspace persistence failed"));
+      await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("Workspace persistence failed");
+      expect((await readIssue(issue.id)).executionWorkspaceId).toBe(previous.id);
+      // The run never reaches the publish point; even if it did, the binding has not moved.
+      expect(await publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: selection.inheritedWorkspaceFallback,
+        companyId: issue.companyId, issueId: issue.id, runId: run.id, persistedExecutionWorkspaceId: randomUUID(),
+        issuesSvc: issueService(db) })).toBe(false);
+      expect(await fallbackNotices(issue.id)).toHaveLength(0);
+    });
+
+    it("does not fail a prepared run when the notice cannot be posted", async () => {
+      const { input, issue, run, selection } = await unavailable("archived");
+      const second = await prepareHeartbeatWorkspace(db, input);
+      const addComment = vi.fn(async () => { throw new Error("comment store unavailable"); });
+      await expect(publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: selection.inheritedWorkspaceFallback,
+        companyId: issue.companyId, issueId: issue.id, runId: run.id,
+        persistedExecutionWorkspaceId: second.persistedExecutionWorkspace!.id, issuesSvc: { addComment } })).resolves.toBe(false);
+      expect(addComment).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("cleans up a new local worktree after workspace persistence fails", async () => {

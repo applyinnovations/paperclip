@@ -143,6 +143,32 @@ describe("stranded recovery notice seeds", () => {
 });
 
 describe("buildStrandedRecoveryEscalationNotice", () => {
+  it.each(["setup_failed", "workspace_validation_failed"])(
+    "names a %s cause and its action in the body instead of a bare block (APP-3029)", (errorCode) => {
+      const cause = "Issue APP-1 requested inherited execution workspace reuse for ws-1, but the workspace could not be restored. "
+        + "Repair or unarchive the referenced execution workspace, or intentionally clear the issue's reuse_existing workspace binding before retrying.";
+      const notice = buildStrandedRecoveryEscalationNotice({
+        seed: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "in_progress" }),
+        recoveryCause: "execution_review_participant_recovery",
+        recoveryActionId: "action-1",
+        recoveryOwner: null,
+        sourceRun: { id: "run-1", status: "failed", errorCode, errorSummary: cause },
+      });
+      expect(notice.body).toContain("no live execution path");
+      expect(notice.body).toContain(`The latest run failed before the agent started: ${cause}`);
+      expect(notice.metadata.sourceRunId).toBe("run-1");
+    });
+
+  it("keeps the body unchanged for failures after the agent started", () => {
+    const notice = buildStrandedRecoveryEscalationNotice({
+      seed: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "in_progress" }),
+      recoveryActionId: "action-1",
+      recoveryOwner: null,
+      sourceRun: { id: "run-1", status: "failed", errorCode: "adapter_failed", errorSummary: "exit 1" },
+    });
+    expect(notice.body).not.toContain("failed before the agent started");
+  });
+
   it("names a workspace timeout and its repair instead of claiming generic continuation", () => {
     const notice = buildStrandedRecoveryEscalationNotice({
       seed: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "in_progress" }),
@@ -185,7 +211,8 @@ describe("buildStrandedRecoveryEscalationNotice", () => {
       sourceRun,
     });
 
-    expect(notice.body).toBe(seed.body);
+    // APP-3029: the body names the pre-start failure after the seed explanation.
+    expect(notice.body).toBe(`${seed.body}\n\nThe latest run failed before the agent started: ${sourceRun.errorSummary}`);
     expect(notice.presentation).toMatchObject({
       kind: "system_notice",
       tone: "danger",
