@@ -68,6 +68,9 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each(["success", "pr
   for (const name of ["dd", "base64", "bash"] as const) {
     await fs.symlink(requiredTools[name]!, path.join(bin, name));
   }
+  // bash run as `sh` does not report a SIGXFSZ child (dash does), so pin the
+  // shell that gives the product no capacity text of its own.
+  await fs.symlink(requiredTools.bash!, path.join(bin, "sh"));
   const tar = requiredTools.tar!;
   const specialMode = scenario.startsWith("preserve special");
   const modeRegression = scenario.startsWith("preserve modes") || specialMode;
@@ -224,6 +227,8 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
   const remote = path.join(root, "remote"), bin = path.join(root, "bin");
   await fs.mkdir(remote); await fs.mkdir(bin);
   for (const name of ["base64", "bash"] as const) await fs.symlink(requiredTools[name]!, path.join(bin, name));
+  // As above: the silent bash-as-`sh` must still select streaming.
+  await fs.symlink(requiredTools.bash!, path.join(bin, "sh"));
   const dd = path.join(bin, "dd");
   const batch = scenario === "second stream fails";
   const ddFailure = `#!/bin/sh\n'${requiredTools.dd}' "$@"\nstatus=$?\ncase " $* " in ${batch ? "*/second.pcws*" : '*" if="*'}) exit 23 ;; esac\nexit "$status"\n`;
