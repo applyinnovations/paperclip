@@ -21,7 +21,7 @@ import { hasPendingNestedCloneMigration, isNestedCloneMigrationCandidate, nextNe
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
 import { readGitCacheRestoration, restoreGitCacheBase, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, gitRestorePointExpired,
-  classifyWorkspaceRestorationError, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
+  classifyWorkspaceRestorationError, isGitCacheRestorationStep, verifyRemoteGitCommit, type GitCacheRestorationStep, type WorkspaceRestorationFailureKind } from "./git-workspace-restoration.js";
 
 export const GIT_RESTORE_POINT_EXPIRED_WARNING = "The saved state of this workspace expired, so it was reopened as a fresh workspace on its branch. Unpushed and uncommitted work from before it was cleaned up is no longer available.";
 import { parseObject } from "../adapters/utils.js";
@@ -344,6 +344,21 @@ export type WorkspaceReopenDiagnostic = { step: WorkspaceReopenFailureStep; kind
 export function workspaceReopenDiagnostic(step: WorkspaceReopenFailureStep, error: unknown): WorkspaceReopenDiagnostic {
   if (error instanceof GitCacheRestorationFailure && error.step) return { step: error.step, kind: classifyWorkspaceRestorationError(error) };
   return { step, kind: error === undefined ? "unknown" : classifyWorkspaceRestorationError(error) };
+}
+
+const WORKSPACE_REBUILD_FAILED_MESSAGE = "Failed to rebuild the execution workspace";
+
+// The git-restore message tells the board to check repository access, so it is
+// reserved for failures in restoring the saved commit. Any other rebuild
+// failure on a workspace that happens to have a restoration recipe (a provision
+// command, a lock, the publish write) gets the generic message; its step and
+// kind travel in the diagnostic.
+export function workspaceReopenFailureMessage(
+  diagnostic: WorkspaceReopenDiagnostic | null, error: unknown, restoration: boolean,
+): string {
+  const gitRestoreFailure = error instanceof GitCacheRestorationFailure
+    || (diagnostic !== null && isGitCacheRestorationStep(diagnostic.step));
+  return restoration && gitRestoreFailure ? new GitCacheRestorationFailure().message : WORKSPACE_REBUILD_FAILED_MESSAGE;
 }
 
 export type ExecutionWorkspaceServiceOptions = {
@@ -4568,8 +4583,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
         const diagnostic = workspaceReopenDiagnostic(step, error);
         logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: snapshot.id,
           issueId: issue.id, companyId: issue.companyId, ...diagnostic }, "execution workspace reopen rebuild failed");
-        return { ok: false, code: "rebuild_failed", diagnostic,
-          message: restoration ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+        return { ok: false, code: "rebuild_failed", diagnostic, message: workspaceReopenFailureMessage(diagnostic, error, restoration) };
       };
       try { recipe = readGitCacheRestoration(snapshot); }
       catch (error) { return rebuildFailed("recipe", error, true); }
@@ -4750,6 +4764,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
 
         let rebuildError: string | null = null;
         let rebuildDiagnostic: WorkspaceReopenDiagnostic | null = null;
+        let rebuildCause: unknown;
         let taskDirectoryWarning: string | null = null;
         const taskDirectoryState = readTaskDirectoryRetention(row);
         try {
@@ -4823,7 +4838,15 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
                 });
               };
             },
-            skipHostProvision: trust.kind === "low_trust_review" || copyOnlyProvisioning,
+            // Reopen only restores files. It never runs the provision command
+            // here: this process is the control plane, which is not where the
+            // run executes when its environment is a sandbox, SSH host or
+            // plugin, and may lack the toolchain the command needs. Every
+            // consumer of a reopen is a run, and that run's own preparation
+            // provisions the workspace where it executes (or skips it for
+            // low-trust and copy-only policy) through
+            // ensurePersistedExecutionWorkspaceAvailable.
+            skipHostProvision: true,
             beforeSourceCopy: verifyCopyIdentity,
             afterSourceCopy: freshCheckouts ? async (sourceCwd: string, targetCwd: string) => {
               await verifyCopyIdentity?.(sourceCwd, targetCwd);
@@ -4874,6 +4897,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
         } catch (error) {
           rebuildError = error instanceof Error ? error.message : String(error);
           rebuildDiagnostic = workspaceReopenDiagnostic("workspace_rebuild", error);
+          rebuildCause = error;
         }
 
         if (rebuildError) {
@@ -4925,7 +4949,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             },
           });
           return { ok: false, code: "rebuild_failed", ...(rebuildDiagnostic ? { diagnostic: rebuildDiagnostic } : {}),
-            message: recipe ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+            message: workspaceReopenFailureMessage(rebuildDiagnostic, rebuildCause, recipe !== null) };
         }
 
         // The rebuild succeeded. Publish the row as active in one write, and clear
@@ -5014,8 +5038,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           for (const id of identities.issueIds) issueIds.add(id);
         }
       } catch {
-        return { ok: false, code: "rebuild_failed", message: freshSnapshot.metadata?.gitCacheRestoration
-          ? new GitCacheRestorationFailure().message : "Failed to rebuild the execution workspace" };
+        return { ok: false, code: "rebuild_failed", message: WORKSPACE_REBUILD_FAILED_MESSAGE };
       }
       return withWorkspaceSourceLocks(db, { companyId: freshSnapshot.companyId, projectIds: [...projectIds], issueIds: [...issueIds] }, reopenSource);
       };
