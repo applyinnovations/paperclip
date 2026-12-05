@@ -1116,12 +1116,13 @@ describeEmbeddedPostgres("attention service", () => {
       run(unkeyedKeptFailureId, reviewerId, "failed", {}, failedAt),
       run(randomUUID(), workerId, "succeeded", { taskId: taskIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { wakeReason: "timer" }, laterAt),
-      run(randomUUID(), reviewerId, "succeeded", { issueId: issueKeyedId }, laterAt),
+      // Another agent's newer run only hides the failure when it succeeded (APP-2069).
+      run(randomUUID(), reviewerId, "cancelled", { issueId: issueKeyedId }, laterAt),
       run(randomUUID(), reviewerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId, taskId: issueKeyedId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: "", taskId: issueKeyedId }, laterAt),
-      run(sameMillisecondRunId, workerId, "succeeded", { issueId: issueKeyedId }, failedAt),
+      run(sameMillisecondRunId, workerId, "cancelled", { issueId: issueKeyedId }, failedAt),
       run(randomUUID(), workerId, "succeeded", { issueId: issueKeyedId }, new Date("2026-07-09T11:59:00.000Z")),
     ]);
     await db.execute(sql`update heartbeat_runs set created_at = created_at + interval '400 microseconds'
@@ -1144,6 +1145,53 @@ describeEmbeddedPostgres("attention service", () => {
 
     expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
       .toEqual([issueKeyedFailureId, unkeyedKeptFailureId].sort());
+  });
+
+  it("drops failed-run attention for terminal issues and after a newer successful run by any agent", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ATT");
+    const doneIssueId = await insertIssue({ companyId, identifier: "ATT-1", title: "Done work", status: "done" });
+    const cancelledIssueId = await insertIssue({ companyId, identifier: "ATT-2", title: "Cancelled work", status: "cancelled" });
+    const reassignedIssueId = await insertIssue({ companyId, identifier: "ATT-3", title: "Reassigned work", status: "in_progress" });
+    const openIssueId = await insertIssue({ companyId, identifier: "ATT-4", title: "Open work", status: "todo" });
+    const failedAt = new Date("2026-07-09T12:00:00.000Z");
+    const laterAt = new Date("2026-07-09T12:01:00.000Z");
+    const run = (id: string, agentId: string, status: string, contextSnapshot: Record<string, unknown>, at: Date) => ({
+      id, companyId, agentId, invocationSource: "automation", status, contextSnapshot,
+      createdAt: at, updatedAt: at, finishedAt: at, ...(status === "failed" ? { error: "adapter failed" } : {}),
+    });
+    const doneFailureId = randomUUID();
+    const cancelledFailureId = randomUUID();
+    const reassignedFailureId = randomUUID();
+    const openFailureId = randomUUID();
+    const taskKeyedDoneFailureId = randomUUID();
+    const failures = [doneFailureId, cancelledFailureId, reassignedFailureId, openFailureId, taskKeyedDoneFailureId];
+
+    await db.insert(heartbeatRuns).values([
+      run(doneFailureId, workerId, "failed", { issueId: doneIssueId }, failedAt),
+      run(taskKeyedDoneFailureId, workerId, "timed_out", { taskId: doneIssueId }, failedAt),
+      run(cancelledFailureId, workerId, "failed", { issueId: cancelledIssueId }, failedAt),
+      run(reassignedFailureId, workerId, "failed", { issueId: reassignedIssueId }, failedAt),
+      run(randomUUID(), reviewerId, "succeeded", { issueId: reassignedIssueId }, laterAt),
+      run(openFailureId, workerId, "failed", { issueId: openIssueId }, failedAt),
+      // Neither an earlier success nor a later non-success by another agent clears the open issue.
+      run(randomUUID(), reviewerId, "succeeded", { issueId: openIssueId }, new Date("2026-07-09T11:59:00.000Z")),
+      run(randomUUID(), reviewerId, "failed", { issueId: openIssueId }, laterAt),
+    ]);
+    await db.insert(heartbeatRunEvents).values(failures.map((runId) => ({
+      companyId,
+      runId,
+      agentId: workerId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+      createdAt: new Date("2026-07-09T12:00:01.000Z"),
+    })));
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id)).toEqual([openFailureId]);
+    expect(feed.countsBySourceKind.failed_run).toBe(1);
+    expect((await listAttentionExhaustedRuns(db, companyId)).map((row) => row.id)).toEqual([openFailureId]);
   });
 
   it("keeps newer-run response size bounded despite unrelated retained history", async () => {
@@ -1253,8 +1301,9 @@ describeEmbeddedPostgres("attention service", () => {
         createdAt: new Date("2026-07-09T12:00:01.000Z"),
       })));
     }
+    // Not "succeeded": a newer success by any agent would also clear the kept reviewer failures (APP-2069).
     await db.insert(heartbeatRuns).values({
-      id: randomUUID(), companyId, agentId: workerId, invocationSource: "automation", status: "succeeded",
+      id: randomUUID(), companyId, agentId: workerId, invocationSource: "automation", status: "cancelled",
       contextSnapshot: { issueId }, createdAt: laterAt, updatedAt: laterAt, finishedAt: laterAt,
     });
 

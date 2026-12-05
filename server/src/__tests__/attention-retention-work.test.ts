@@ -952,6 +952,25 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     await start(); for (const item of feed.items) await archived(item.sourceKind, item.subject.id); await quiet();
   });
 
+  it("drops failed runs on terminal issues or superseded by another agent's success, matching the feed", async () => {
+    const [otherAgent] = await db.insert(agents).values({ companyId, name: "Other", role: "engineer", status: "idle" }).returning();
+    const done = await insertIssue("done"), cancelled = await insertIssue("cancelled");
+    const reassigned = await insertIssue("in_progress"), open = await insertIssue("todo");
+    const failed = async (issueId: string) => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "failed", contextSnapshot: { issueId },
+        createdAt: old(), updatedAt: old(), finishedAt: old() }).returning();
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: run.id, seq: 1, eventType: "lifecycle", message: "Bounded retry exhausted: terminal" });
+      return run.id;
+    };
+    await failed(done.id); await failed(cancelled.id); await failed(reassigned.id);
+    const openRunId = await failed(open.id);
+    await db.insert(heartbeatRuns).values({ companyId, agentId: otherAgent.id, status: "succeeded", contextSnapshot: { issueId: reassigned.id },
+      createdAt: new Date(), updatedAt: new Date(), finishedAt: new Date() });
+    const feed = await attentionService(db).list(companyId, { all: true, allowUnscopedAll: true, includeDismissed: true, excludeSources: ["approval", "join_request"] });
+    expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id)).toEqual([openRunId]);
+    expect((await loadAll()).filter(item => item.sourceKind === "failed_run").map(item => item.sourceId)).toEqual([openRunId]);
+  });
+
   it("keeps unseen sources, cancels their deadline, and reactivates when unkept or revived", async () => {
     const row = await insertIssue("in_review", { assigneeUserId: "board" });
     await decisionRetentionService(db).setKeep({ ...mutation("review", row.id), keep: true });
