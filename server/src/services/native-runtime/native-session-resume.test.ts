@@ -1117,19 +1117,26 @@ const recoveryFakeCodex = resolve(
         ),
         previousDriverSessionId: checkpoint.sessionId,
       });
-      const [epoch] = await readdir(join(root, "authority-epochs"));
+      const [continuityArchive] = await readdir(
+        join(root, "continuity-breaks"),
+      );
+      // The continuity break moves the archived authority epochs aside with
+      // the rest of the retired session's state (NATIVE_CONTINUITY_STATE_ENTRIES).
+      expect(existsSync(join(root, "authority-epochs"))).toBe(false);
+      const archivedEpochs = join(
+        root,
+        "continuity-breaks",
+        continuityArchive!,
+        "authority-epochs",
+      );
+      const [epoch] = await readdir(archivedEpochs);
       const digest = (value: Buffer) =>
         createHash("sha256").update(value).digest("hex");
       expect(
         digest(
-          await readFile(
-            join(root, "authority-epochs", epoch!, "runner-state.json"),
-          ),
+          await readFile(join(archivedEpochs, epoch!, "runner-state.json")),
         ),
       ).toBe(digest(damagedRunnerBytes));
-      const [continuityArchive] = await readdir(
-        join(root, "continuity-breaks"),
-      );
       const archivedProvider = JSON.parse(
         await readFile(
           join(
