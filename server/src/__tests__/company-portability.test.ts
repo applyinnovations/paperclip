@@ -4760,6 +4760,8 @@ describe("company portability", () => {
     const monitorUpdates: Array<Record<string, unknown>> = [];
     const db = {
       transaction: async (write: (tx: unknown) => Promise<unknown>) => write(db),
+      // Company blocking-graph advisory lock taken before relations are inserted.
+      execute: async () => [],
       insert: () => ({
         values: (rows: Array<Record<string, unknown>>) => ({
           onConflictDoNothing: async () => {

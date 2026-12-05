@@ -91,6 +91,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { logger } from "../middleware/logger.js";
+import { hasUnresolvedBlockersAfterCycleRepair } from "./issue-blocking-cycles.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { accessService } from "./access.js";
 import {
@@ -2518,9 +2519,7 @@ export function buildHostServices(
         if (["backlog", "done", "cancelled"].includes(issue.status)) {
           throw new Error(`Issue is not wakeable in status: ${issue.status}`);
         }
-        const relations = await issues.getRelationSummaries(issue.id);
-        const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolvedBlockers.length > 0) {
+        if (await hasUnresolvedBlockersAfterCycleRepair(db, issues.getRelationSummaries, { companyId, issueId: issue.id, pluginId })) {
           throw new Error("Issue is blocked by unresolved blockers");
         }
         const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
@@ -2586,9 +2585,7 @@ export function buildHostServices(
           if (["backlog", "done", "cancelled"].includes(issue.status)) {
             throw new Error(`Issue is not wakeable in status: ${issue.status}`);
           }
-          const relations = await issues.getRelationSummaries(issue.id);
-          const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolvedBlockers.length > 0) {
+          if (await hasUnresolvedBlockersAfterCycleRepair(db, issues.getRelationSummaries, { companyId, issueId: issue.id, pluginId })) {
             throw new Error("Issue is blocked by unresolved blockers");
           }
           const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
