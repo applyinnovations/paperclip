@@ -259,7 +259,12 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // A long advisory-lock transaction must not borrow the normal pool that its
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
-const dedicatedDbFactories = new WeakMap<object, () => Db>();
+const dedicatedDbFactories = new WeakMap<object, (applicationName: string) => Db>();
+/** Default `application_name` for a dedicated connection whose caller did not
+ * name its subsystem. Callers should pass their own so `pg_stat_activity`
+ * shows which subsystem holds a lock connection. */
+export const DEFAULT_DEDICATED_DB_APPLICATION_NAME = "paperclip-dedicated-lock";
+const DEDICATED_APPLICATION_NAME_PATTERN = /^paperclip-[a-z0-9-]{1,53}$/;
 const ownedDatabaseListenerFactories = new WeakMap<object, () => Db>();
 
 export interface OwnedDatabaseListener {
@@ -277,10 +282,18 @@ export function createOwnedDatabaseListener(db: Db): OwnedDatabaseListener {
   };
 }
 
-export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>): Promise<T> {
+export interface DedicatedDbConnectionOptions {
+  /** `application_name` for the connection, `paperclip-<subsystem>`. */
+  applicationName?: string;
+}
+
+export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>,
+  options: DedicatedDbConnectionOptions = {}): Promise<T> {
   const factory = dedicatedDbFactories.get(db);
   if (!factory) throw new Error("dedicated_connection_requires_create_db");
-  const dedicated = factory();
+  const applicationName = options.applicationName ?? DEFAULT_DEDICATED_DB_APPLICATION_NAME;
+  if (!DEDICATED_APPLICATION_NAME_PATTERN.test(applicationName)) throw new Error("dedicated_connection_invalid_application_name");
+  const dedicated = factory(applicationName);
   try { return await action(dedicated); }
   finally { await dedicated.$client.end({ timeout: 1 }); }
 }
@@ -374,8 +387,8 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   // that know the complete operation is idempotent.
   const db = installDatabaseWorkSignals(drizzlePg(sql, { schema }), owner);
   installDatabaseResponseCapture(db, schema);
-  dedicatedDbFactories.set(db, () => createDbClient(url, {
-    ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+  dedicatedDbFactories.set(db, (applicationName) => createDbClient(url, {
+    ...resolved, maxConnections: 1, applicationName,
   }, db));
   ownedDatabaseListenerFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: 1,

@@ -338,7 +338,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         await ownership.assertHeld();
         return { acquired: true, value } as const;
       });
-    }));
+    }), { applicationName: "paperclip-workspace-finalization-lock" });
   } catch (error) {
     finishAcquisition(true);
     throw error;

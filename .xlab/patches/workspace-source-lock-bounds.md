@@ -1,0 +1,15 @@
+# Workspace source locks: bounded waiters and holders, quarantine after a lost lease
+
+- Branch: `APP-1500-fix-paperclip-workspace-finalization-lock-postgres-connection-leak-and-unbounded-advisory-lock-waiter-fan-out` ([#191](https://github.com/applyinnovations/paperclip/pull/191))
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr
+
+Under about 50 concurrent runs, `withWorkspaceSourceLocks` used up the `paperclip` role's 40 connections. 17 holders sat `idle in transaction` on `pg_advisory_xact_lock` for up to 2h46m, and 16 waiters each kept a dedicated connection (APP-1496, APP-1500).
+
+- Waiters in one process queue on an in-process gate and hold no connection.
+- Blocking waits have a deadline (`PAPERCLIP_WORKSPACE_SOURCE_LOCK_WAIT_MS`, `lock_timeout`) and fail with `workspace_source_busy`. They fail with `WorkspaceSourceReentrant` when the key belongs to the caller's own scope.
+- A holder fails at `PAPERCLIP_WORKSPACE_SOURCE_LOCK_MAX_HOLD_MS`, or when a probe finds its session gone. Its session has local `idle_in_transaction_session_timeout` and `statement_timeout` values. On failure its work is aborted and its connection closed.
+- Each holder writes a hold record under the instance root (`workspace-source-holds/`) and removes it only once its work has stopped. A successor that finds a record whose holder is not proven stopped (same process: its work still runs; another process: the owner-proof rules) refuses the source with `workspace_source_quarantined`. No time limit lifts this.
+- Dedicated connections name their subsystem in `application_name`.
+
+No schema migration.

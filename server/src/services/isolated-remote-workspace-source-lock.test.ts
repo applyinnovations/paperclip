@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createDb, withDedicatedDbConnection } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { IsolatedRepositorySourceBusy, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { withIndependentWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { WorkspaceSourceReentrant, withIndependentWorkspaceSourceLocks } from "./workspace-source-lock.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -120,5 +120,85 @@ describePostgres("workspace source ownership during preparation", () => {
       release();
     }
     expect(await preparation).toEqual({ value: "prepared" });
+  });
+
+  // APP-1500: lock connections must neither wait forever nor multiply per waiter.
+  describe("bounded waiting", () => {
+    const sourceLockConnections = async () => Number((await db.execute<{ count: string }>(sql`
+      select count(*) from pg_stat_activity where datname = current_database()
+      and application_name = 'paperclip-workspace-source-lock'`))[0]!.count);
+    const withEnv = async <T>(values: Record<string, string>, work: () => Promise<T>) => {
+      const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+      Object.assign(process.env, values);
+      try { return await work(); } finally {
+        for (const [key, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+      }
+    };
+
+    it("fails a preparation dispatched inside its own issue's held scope instead of hanging", async () => {
+      const companyId = randomUUID(), issueId = randomUUID();
+      const outcome = await withEnv({ PAPERCLIP_WORKSPACE_SOURCE_REENTRANT_WAIT_MS: "300" }, () =>
+        withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+          const started = Date.now();
+          const nested = await withIndependentWorkspaceSourceLocks(db, { companyId, issueIds: [issueId] }, async () => "deadlocked")
+            .then(value => ({ value }), error => ({ error }));
+          return { nested, elapsed: Date.now() - started };
+        }));
+      expect(outcome.nested).toEqual({ error: expect.any(WorkspaceSourceReentrant) });
+      expect(outcome.elapsed).toBeLessThan(5_000);
+      await vi.waitFor(async () => expect(await sourceLockConnections()).toBe(0));
+      await expect(withIsolatedRepositorySourceLock(db, companyId, issueId, async () => "released", true)).resolves.toBe("released");
+    });
+
+    it("queues same-process waiters without a database connection each", async () => {
+      const companyId = randomUUID(), issueId = randomUUID();
+      let entered!: () => void, release!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const order: number[] = [];
+      const holder = withIsolatedRepositorySourceLock(db, companyId, issueId, async () => { entered(); await pending; });
+      await started;
+      const waiters = Array.from({ length: 8 }, (_, index) =>
+        withIsolatedRepositorySourceLock(db, companyId, issueId, async () => { order.push(index); }));
+      try {
+        await delay(300);
+        expect(await sourceLockConnections()).toBe(1);
+        await expect(withIsolatedRepositorySourceLock(db, companyId, issueId, async () => "overlap", true))
+          .rejects.toBeInstanceOf(IsolatedRepositorySourceBusy);
+        expect(order).toEqual([]);
+      } finally { release(); }
+      await holder;
+      await Promise.all(waiters);
+      expect(order.sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+      await vi.waitFor(async () => expect(await sourceLockConnections()).toBe(0));
+    });
+
+    it("gives up on a holder in another process and releases its connection", async () => {
+      const companyId = randomUUID(), issueId = randomUUID();
+      const other = createDb(database.connectionString, { maxConnections: 1 });
+      let entered!: () => void, release!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const foreign = withDedicatedDbConnection(other, connection => connection.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`isolated_repository_source:${companyId}:${issueId}`}, 0))`);
+        entered();
+        await pending;
+      }));
+      try {
+        await started;
+        const started2 = Date.now();
+        await withEnv({ PAPERCLIP_WORKSPACE_SOURCE_LOCK_WAIT_MS: "500" }, () =>
+          expect(withIsolatedRepositorySourceLock(db, companyId, issueId, async () => "waited")).rejects.toBeInstanceOf(IsolatedRepositorySourceBusy));
+        expect(Date.now() - started2).toBeLessThan(5_000);
+        await vi.waitFor(async () => expect(await sourceLockConnections()).toBe(0));
+      } finally {
+        release();
+        await foreign;
+        await other.$client.end({ timeout: 1 });
+      }
+      await expect(withIsolatedRepositorySourceLock(db, companyId, issueId, async () => "free")).resolves.toBe("free");
+    });
   });
 });

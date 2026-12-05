@@ -142,10 +142,13 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     await started;
     const preparation = prepareHeartbeatWorkspace(db, f.input).then(value => { prepared = true; return value; });
     try {
-      await vi.waitFor(async () => {
-        const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
-      });
+      // The preparation holds its issue key and queues for the project key in
+      // process (APP-1500), so no connection blocks inside Postgres.
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const rows = await db.execute(sql`select count(*) filter (where wait_event = 'advisory')::int waiting,
+        count(*) filter (where application_name = 'paperclip-workspace-source-lock')::int held
+        from pg_stat_activity where datname=current_database()`);
+      expect(rows[0]).toMatchObject({ waiting: 0, held: 2 });
       expect(prepared).toBe(false);
       expect(await readFile(join(cwd, "legacy.txt"), "utf8")).toBe("legacy bytes remain unchanged\n");
     } finally { release(); await owner; }

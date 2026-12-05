@@ -336,7 +336,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         });
         result.expired = true;
         return result;
-      })), true);
+      }), { applicationName: "paperclip-task-directory-retention-lock" }), true);
   } catch (error) {
     if (pending) await abandonGitRestorePoint(db, pending).catch(() => undefined);
     options.signal?.throwIfAborted();

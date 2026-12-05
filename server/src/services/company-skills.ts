@@ -3792,7 +3792,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       return id;
     };
     const packageSnapshotId = options.packageSnapshotId ?? (options.release || !skillPackageStorageEnabled() ? null : options.database
-      ? await withDedicatedDbConnection(packageDb, connection => preparePackage(skillPackageStore(connection)))
+      ? await withDedicatedDbConnection(packageDb, connection => preparePackage(skillPackageStore(connection)), { applicationName: "paperclip-skill-package" })
       : await preparePackage(packages));
     if (options.packageSnapshotId) {
       const metadata = new Map(fileInventory.map(file => [file.path, file]));
