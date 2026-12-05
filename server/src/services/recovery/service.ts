@@ -15,6 +15,7 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
+import { RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
@@ -58,6 +59,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { assigneeHoldOwnsIssue } from "../routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   hasCommittedNativeBoardResponseWait,
@@ -575,6 +577,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   PLUGIN_WORKER_UNAVAILABLE_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
+  RUN_MCP_UNAVAILABLE_CODE,
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -4728,6 +4731,12 @@ export function recoveryService(
         latestRun.status === "cancelled" &&
         (latestRun.errorCode === "agent_paused" || isOperatorCancelledRun(latestRun, agentId))
       ) {
+        result.skipped += 1;
+        continue;
+      }
+      // A pause wake intent or a held routine run owns this task's next run (APP-2772).
+      if (await assigneeHoldOwnsIssue(db, { companyId: issue.companyId, issueId: issue.id, agentId,
+        agentPaused: agent?.status === "paused" && agent.companyId === issue.companyId })) {
         result.skipped += 1;
         continue;
       }

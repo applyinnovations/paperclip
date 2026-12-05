@@ -288,8 +288,8 @@ export function voiceInboundService(db: Db, options: {
   const retention = voiceInboundRetention(db);
   const pruneHistory = retention.prune;
   /** Explicit one-shot compatibility path; never used by periodic maintenance. */
-  async function reconcile(limit: number) {
-    const rows = (await cleanup.load()).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
+  async function reconcile(limit: number, companyId?: string) {
+    const rows = (await cleanup.load(companyId ? { kind: "company", id: companyId } : undefined)).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
     for (const row of rows) await cleanup.check(row.id).catch(error => logger.warn({ err: error, callId: row.id }, "Incoming call cleanup remains pending"));
     await pruneHistory();
   }

@@ -16,7 +16,8 @@ import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
-import { configuredRunMcpServers, runMcpServersForRun } from "../run-mcp-servers.js";
+import { configuredRunMcpServers } from "../run-mcp-servers.js";
+import { resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -28,6 +29,8 @@ import {
   createManagedMcpRunConfig,
   revokeHeartbeatRunGatewayTokens,
 } from "./run-preparation.js";
+import { holdDispatchDuringShutdown, SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
+import { isProcessRunAdmissionClosed } from "./run-admission.js";
 import {
   WorkspaceValidationFailure,
   isWorkspaceValidationFailure,
@@ -838,17 +841,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       // Operator-run MCP servers (PAPERCLIP_RUN_MCP_SERVERS_FILE) for allowed
       // agents, reached through this server's /api/run-mcp proxy with the
-      // run's own JWT. The upstream credential never enters the run.
-      const runMcpServers = runMcpServersForRun(configuredRunMcpServers(), {
-        companyId: agent.companyId,
-        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id),
-        runToken: authToken,
-        apiBaseUrl: configuredPaperclipApiBaseUrl() ? paperclipApiBaseUrl() : null,
-      });
-      runtimeMcpServers.push(...runMcpServers);
-      for (const server of runMcpServers) {
-        await onLog("stdout", `[paperclip] MCP server "${server.name}" added through the Paperclip run proxy.\n`);
-      }
+      // run's own JWT. The upstream credential never enters the run. Each is
+      // proven to answer first, or the run fails before agent work (APP-2382).
+      runtimeMcpServers.push(...await resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id), runToken: authToken,
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }));
       const runtimeMcp = createAdapterRuntimeMcpAccess(runtimeMcpServers);
       if (runtimeTools && runtimeToolDelivery === "invocation_context") {
         adapterContext.paperclipRuntimeTools = runtimeTools;
@@ -864,9 +863,27 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      // Once shutdown has closed the listener, a provider started now would
+      // find no Paperclip server for its MCP tools. Leave the run to the drain.
+      const holdForShutdown = () => holdDispatchDuringShutdown({
+        signal: executionControl.controller.signal,
+        onHeld: () => onLog("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE),
+        isRunStillRunning: async () => (await getRun(run.id))?.status === "running",
+      });
+      await holdForShutdown();
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
+            // Dispatch admission can wait on accounting locks, and shutdown may
+            // begin meanwhile. Check again at adapter entry. The handed-off
+            // reservation is released as work that never started.
+            if (isProcessRunAdmissionClosed()) return (async () => {
+              await db.update(heartbeatRuns).set({ costAccountingPending: true,
+                usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+              }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
+              await holdForShutdown();
+              throw new Error("Run was released by its shutdown hold while shutdown was in progress");
+            })();
             input.effects.onLegacyAdapterEntered();
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,

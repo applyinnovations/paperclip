@@ -173,7 +173,11 @@ export async function uploadWorkspaceSnapshot(input: WorkspaceSnapshotUpload): P
       const before = await handle.stat(), digest = createHash("sha256"); let bytes = 0;
       if (!before.isFile() || (before.mode & 0o777) !== 0o600 || before.nlink !== 1
         || typeof process.getuid === "function" && before.uid !== process.getuid()) failure("readback_file_changed");
-      for await (const chunk of createReadStream(file, { fd: handle.fd, autoClose: false, signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES })) {
+      // Check the signal in the same tick that creates the stream: a file
+      // stream given an already-aborted signal throws an uncaught AbortError.
+      // The FileHandle stream leaves the descriptor to `handle.close()`.
+      input.signal?.throwIfAborted();
+      for await (const chunk of handle.createReadStream({ autoClose: false, signal: input.signal, highWaterMark: WORKSPACE_ARCHIVE_IO_BUFFER_BYTES })) {
         digest.update(chunk); bytes += chunk.length;
       }
       const after = await handle.stat(), named = await lstat(file);

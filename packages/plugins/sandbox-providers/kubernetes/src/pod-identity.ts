@@ -8,10 +8,12 @@
  * resumed lease) keep exec'ing into that fresh pod as if nothing happened.
  *
  * A lease therefore records the UID of the pod it started on, and the plugin
- * treats any other UID, a missing pod or a terminating pod as "sandbox lost".
- * A lost lease is never exec'd into again in this worker: every later command
- * fails fast with the same reason, carrying `SANDBOX_LOST_MARKER` so the host
- * can tell the loss of the sandbox apart from a failing command.
+ * treats any other UID, a missing pod or a terminating pod as "sandbox lost",
+ * carrying `SANDBOX_LOST_MARKER` so the host can tell the loss of the sandbox
+ * apart from a failing command. A gone, replaced or stopped pod is never
+ * exec'd into again in this worker: every later command fails fast. A
+ * terminating pod whose container the preStop hook still holds stays usable,
+ * so the host can export its workspace before it exits.
  */
 
 import type { KubeClients } from "./kube-client.js";
@@ -39,8 +41,25 @@ export type PodIdentityCheck =
 
 type PodLike = {
   metadata?: { uid?: string; deletionTimestamp?: unknown };
-  status?: { phase?: string };
+  status?: {
+    phase?: string;
+    containerStatuses?: Array<{ name?: string; state?: { running?: unknown } }>;
+  };
 };
+
+/** The container the Sandbox runs its commands in (sandbox-cr-builder). */
+const AGENT_CONTAINER = "agent";
+
+/**
+ * True while the agent container still runs. Without container statuses
+ * (an older or partial pod object) the container is assumed to be running.
+ */
+function agentContainerRunning(pod: PodLike): boolean {
+  const statuses = pod.status?.containerStatuses;
+  if (!Array.isArray(statuses)) return true;
+  const agent = statuses.find((status) => status?.name === AGENT_CONTAINER);
+  return agent ? Boolean(agent.state?.running) : true;
+}
 
 /** The pod's UID, or null when the pod is gone. Other API errors propagate. */
 export async function readPodUid(
@@ -79,6 +98,12 @@ export function evaluatePodIdentity(
     };
   }
   if (pod.metadata?.deletionTimestamp) {
+    // The preStop hook holds a deleted pod's container for the grace period, so
+    // the host can still export its workspace (sandbox-prestop.ts). Once the
+    // container has stopped, nothing is left to export.
+    if (!agentContainerRunning(pod)) {
+      return { ok: false, kind: "stopped", reason: `Sandbox pod ${podName} is terminating and its container has stopped` };
+    }
     return { ok: false, kind: "terminating", reason: `Sandbox pod ${podName} is terminating` };
   }
   const phase = pod.status?.phase;
@@ -86,6 +111,24 @@ export function evaluatePodIdentity(
     return { ok: false, kind: "stopped", reason: `Sandbox pod ${podName} is ${phase}` };
   }
   return { ok: true, uid };
+}
+
+/**
+ * True when no further command can run in the lease's sandbox. A terminating
+ * pod whose container still runs is not final: the run is over, but the host
+ * can and must still export its workspace from it.
+ */
+export function isFinalPodLoss(check: PodIdentityCheck): boolean {
+  return !check.ok && check.kind !== "terminating";
+}
+
+/**
+ * True when an exec ended because its process was killed by a signal
+ * (128 + signal number, e.g. 143 for SIGTERM), as the preStop hook does to a
+ * run when the pod is deleted.
+ */
+export function isSignalExit(exitCode: number | null | undefined): boolean {
+  return typeof exitCode === "number" && exitCode > 128 && exitCode < 160;
 }
 
 /** Read the pod and evaluate it against the lease's recorded UID. */
@@ -114,6 +157,17 @@ export function isExecWithoutExitCode(stderr: string | null | undefined): boolea
 export function sandboxLostMessage(reason: string): string {
   return `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: ${reason}. ` +
     "Its workspace cannot be recovered from this lease; a new lease is required.\n";
+}
+
+/**
+ * Stderr line for a run stopped because its pod is being deleted. The pod's
+ * container is still held by the preStop hook, so the host's post-run export
+ * keeps the workspace; the retry needs a new lease and starts from it.
+ */
+export function sandboxTerminatingMessage(reason: string): string {
+  return `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: ${reason}. ` +
+    "The run was stopped; the workspace is exported from the pod before it exits " +
+    "and the retry on a new lease starts from it.\n";
 }
 
 /** True when a message (stderr or error text) reports a lost sandbox. */

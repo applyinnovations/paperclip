@@ -2560,6 +2560,7 @@ Set `PAPERCLIP_METRICS_PORT` to serve Prometheus metrics at `GET /metrics` on a 
 - Node default metrics: `process_resident_memory_bytes`, `nodejs_heap_size_used_bytes`, `nodejs_heap_size_total_bytes`, `nodejs_external_memory_bytes`, `nodejs_eventloop_lag_seconds`, GC and handle counts
 - `nodejs_array_buffers_bytes`: memory held by `ArrayBuffer`s and `Buffer`s
 - `paperclip_plugin_worker_resident_memory_bytes{plugin_id}`: RSS of each plugin worker child process, read from `/proc` on Linux. Sandbox providers run transfers in these workers, so this memory counts toward the container but not toward the server's own RSS.
+- `paperclip_plugin_worker_memory_bytes{plugin_id,pool}`: each running plugin worker's last self-reported `process.memoryUsage()` (`pool` is `rss`, `heap_total`, `heap_used`, `external` or `array_buffers`). Worker memory limits and sampling are configured with `PAPERCLIP_PLUGIN_WORKER_MAX_OLD_SPACE_MB`, `PAPERCLIP_PLUGIN_WORKER_MAX_RSS_MB` and `PAPERCLIP_PLUGIN_WORKER_MEMORY_SAMPLE_MS` (see `doc/plugins/PLUGIN_SPEC.md`, "Memory limits").
 - `paperclip_sandbox_transfers_active`, `paperclip_sandbox_transfers_queued`, `paperclip_sandbox_transfers_limit`
 
 ## Worktree-local Instances
@@ -2893,6 +2894,15 @@ Live getters preserve updated copies and expose acquired reservations even if
 preparation fails. The executor keeps release and environment-cleanup ordering;
 a separate release closure defers cleanup failures without replacing run results.
 See `tests/e2e/instruction-working-copy/README.md` for isolated browser acceptance.
+
+`server/src/services/heartbeat/shutdown-dispatch-hold.ts` keeps a prepared legacy
+run from starting its provider once shutdown has closed run admission. The HTTP
+listener is already closed then, so the provider's MCP clients would find no
+Paperclip server and the agent would run without tools. The held run is left to
+the graceful shutdown drain, which interrupts it and enqueues its retry, or to
+the next server's recovery. Admission is checked before dispatch admission and
+again at adapter entry, because shutdown can begin while admission waits on
+accounting locks.
 
 Task assignment Markdown is rendered by `server/src/services/heartbeat/task-markdown.ts`.
 `heartbeat.ts` re-exports it for existing callers. Keep prompt

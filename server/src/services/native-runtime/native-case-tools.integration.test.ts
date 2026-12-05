@@ -315,8 +315,10 @@ describe("native case tools through authenticated production routes", () => {
   });
   it("reads every large case field and current routing version through the dedicated native tool", async () => {
     const f = await fixture();
-    const fields = { notes: "🧾\n\"".repeat(8_000), rows: Array.from({ length: 800 }, (_, index) => ({ index, exact: "row" })),
-      ["long-key-".repeat(2_000)]: ["exact final value", null] };
+    // Sized to span several read pages per section and keep the generic
+    // response over 24 KiB, without hundreds of KiB of paging per test.
+    const fields = { notes: "🧾\n\"".repeat(2_000), rows: Array.from({ length: 200 }, (_, index) => ({ index, exact: "row" })),
+      ["long-key-".repeat(500)]: ["exact final value", null] };
     await server.db.update(cases).set({ fields, summary: "Large summary 🧾".repeat(400), phase: "verification", handoffVersion: 5 }).where(eq(cases.id, f.record.id));
     await server.db.update(issues).set({ statusVersion: 9 }).where(eq(issues.id, f.issueId));
     expect(f.authority.definitions().map(tool => tool.name)).not.toContain("call_api");

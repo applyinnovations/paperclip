@@ -240,13 +240,17 @@ export function voiceSessionService(db: Db, options: {
   function registerReportWork(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
     return reports.register(coordinator, canRun);
   }
-  /** Explicit one-shot recovery for diagnostics/tests; never register on a recurring lane. */
-  async function reconcile(limit = 25) {
-    const due = (await recovery.load()).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
+  /**
+   * Explicit one-shot recovery for diagnostics/tests; never register on a recurring lane.
+   * `companyId` limits session recovery, reply push, inbound cleanup and reports to that company.
+   */
+  async function reconcile(limit = 25, companyId?: string) {
+    const scope = companyId ? { kind: "company" as const, id: companyId } : undefined;
+    const due = (await recovery.load(scope)).filter(row => row.dueAt <= Date.now()).sort((a, b) => a.dueAt - b.dueAt || a.id.localeCompare(b.id)).slice(0, limit);
     for (const row of due) await recovery.check(row.id).catch(() => undefined);
-    await pushReplies(limit);
-    await inbound.reconcile(limit);
-    await reports.reconcile(limit);
+    await pushReplies(limit, companyId);
+    await inbound.reconcile(limit, companyId);
+    await reports.reconcile(limit, scope);
     return due.length;
   }
   async function pushReplies(limit = 25, companyId?: string, endpointId?: string) {

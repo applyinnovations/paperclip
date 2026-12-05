@@ -223,6 +223,27 @@ describe("run MCP proxy route", () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
+  it("answers the run-start probe with the proxy's checks and without contacting upstream", async () => {
+    const { server, upstream, tokens } = app();
+    const res = await request(server).get("/api/run-mcp/grafana/probe");
+    expect(res.status).toBe(204);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(tokens.get).toHaveBeenCalledOnce();
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an agent API key", { actor: { type: "agent", source: "agent_key", agentId: AGENT, companyId: APPLY } }, 401],
+    ["a finished run", { run: { status: "succeeded", agentName: "Cycle Time Engineer" } }, 403],
+    ["an agent not on the allowlist", { run: { status: "running", agentName: "CEO" } }, 403],
+    ["an unavailable upstream credential", { token: { reason: "token_endpoint_unreachable" } }, 503],
+  ])("fails the run-start probe for %s", async (_label, options, status) => {
+    const { server, upstream } = app(options as never);
+    expect((await request(server).get("/api/run-mcp/grafana/probe")).status).toBe(status);
+    expect((await request(server).get("/api/run-mcp/other/probe")).status).toBe(status === 401 ? 401 : 404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
   it("drops a token the upstream rejects", async () => {
     const { server, tokens } = app({ upstream: async () => new Response("", { status: 401 }) });
     expect((await request(server).post("/api/run-mcp/grafana").send(body)).status).toBe(401);

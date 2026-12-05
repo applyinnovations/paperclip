@@ -47,10 +47,16 @@ import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, 
 import {
   checkPodIdentity,
   isExecWithoutExitCode,
+  isFinalPodLoss,
+  isSignalExit,
   LostSandboxRegistry,
   readPodUid,
   sandboxLostMessage,
+  sandboxTerminatingMessage,
+  type PodIdentityCheck,
 } from "./pod-identity.js";
+import { SANDBOX_RELEASE_GRACE_SEC } from "./sandbox-prestop.js";
+import { describeGoneSandboxCause, isExecPodNotFoundError } from "./sandbox-gone.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -138,24 +144,36 @@ function leasePodUid(metadata: Record<string, unknown> | null | undefined): stri
  * every pod operation, not only the first: readiness is cached per lease, but
  * the controller can replace the pod under the same name between any two
  * operations, and a successful exec into the replacement never reveals that.
- * A lease recorded before pod UIDs were has nothing to compare and passes.
- * Kubernetes API errors propagate (not a confirmed loss).
+ * A terminating pod still held by its preStop hook is the lease's own (the
+ * post-run export reads the workspace back from it) and passes. A gone pod
+ * names its cause (Sandbox expired or deleted). A lease recorded before pod
+ * UIDs were has nothing to compare and passes. Kubernetes API errors
+ * propagate (not a confirmed loss).
  */
 async function assertLeasePodIdentity(
   clients: ReturnType<typeof makeKubeClients>,
   namespace: string,
   providerLeaseId: string,
   podName: string,
-  expectedUid: string | null,
+  leaseMetadata: Record<string, unknown> | null | undefined,
 ): Promise<void> {
   const knownLost = lostSandboxes.reason(providerLeaseId);
   if (knownLost) throw new Error(sandboxLostMessage(knownLost).trim());
+  const expectedUid = leasePodUid(leaseMetadata);
   if (!expectedUid) return;
   const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
-  if (identity.ok) return;
-  lostSandboxes.mark(providerLeaseId, identity.reason);
+  if (identity.ok || !isFinalPodLoss(identity)) return;
+  const reason = identity.kind === "gone"
+    ? `${identity.reason} ${await describeGoneSandboxCause({
+      clients,
+      namespace,
+      sandboxName: providerLeaseId,
+      leaseMetadata,
+    })}`
+    : identity.reason;
+  lostSandboxes.mark(providerLeaseId, reason);
   readySandboxesByLease.delete(providerLeaseId);
-  throw new Error(sandboxLostMessage(identity.reason).trim());
+  throw new Error(sandboxLostMessage(reason).trim());
 }
 
 function forgetLeaseState(providerLeaseId: string): void {
@@ -245,7 +263,9 @@ async function resolveSyncPodExec(
     throw new Error("Kubernetes file sync could not resolve the Sandbox pod name.");
   }
   // A sync into (or out of) a replacement pod would move an empty workspace.
-  await assertLeasePodIdentity(clients, namespace, lease.providerLeaseId, podName, leasePodUid(lease.metadata));
+  // A terminating pod still held by its preStop hook is the lease's own: the
+  // post-run export reads the workspace back from it.
+  await assertLeasePodIdentity(clients, namespace, lease.providerLeaseId, podName, lease.metadata);
 
   // Bind the streaming exec: raw tar bytes move over stdin/stdout straight to and
   // from a host file, so neither side buffers the whole payload. The file-sync
@@ -288,7 +308,7 @@ async function createAgentWorkspaceDir(
       ? lease.metadata.podName
       : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
   if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
-  await assertLeasePodIdentity(clients, namespace, providerLeaseId, podName, leasePodUid(lease.metadata));
+  await assertLeasePodIdentity(clients, namespace, providerLeaseId, podName, lease.metadata);
   const result = await execInPod(kc, namespace, podName, "agent", ["mkdir", "-p", dir], undefined, 30_000);
   if (result.exitCode !== 0) {
     throw new Error(`Kubernetes workspace setup could not create ${dir}: ${result.stderr.trim().slice(0, 500)}`);
@@ -305,6 +325,29 @@ const TERMINATION_CONFIRM_TIMEOUT_MS = 60_000;
  * deadline there is no receipt, and the host retries the release, which then
  * confirms. A receipt must never stand for a delete request alone.
  */
+/**
+ * A Sandbox pod deleted mid-run is held by its preStop hook for the grace
+ * period so the host can export the workspace (sandbox-prestop.ts). Once the
+ * lease is released the host is done with it: delete the pod again with a
+ * short grace period so it (and the node capacity a preemptor waits for) goes
+ * now. Best effort; the grace period bounds the wait either way.
+ */
+async function endSandboxPodGracePeriod(
+  clients: ReturnType<typeof makeKubeClients>,
+  namespace: string,
+  podName: string,
+): Promise<void> {
+  try {
+    await clients.core.deleteNamespacedPod({
+      namespace,
+      name: podName,
+      gracePeriodSeconds: SANDBOX_RELEASE_GRACE_SEC,
+    });
+  } catch {
+    // 404: already gone. Anything else: the grace period still bounds it.
+  }
+}
+
 async function terminationReceiptOnceGone(
   clients: ReturnType<typeof makeKubeClients>,
   input: { namespace: string; name: string; backend: "sandbox-cr" | "job"; podName: string | null },
@@ -549,6 +592,7 @@ const plugin = definePlugin({
           imagePullSecrets: config.imagePullSecrets,
           activeDeadlineSec: config.podActivityDeadlineSec,
           shutdownTime: new Date(shutdown.shutdownMs).toISOString(),
+          terminationGraceSec: config.podTerminationGraceSec,
         })
       : buildJobManifest({
           namespace,
@@ -660,6 +704,9 @@ const plugin = definePlugin({
       jobName,
       podName,
       podUid,
+      // The deadline the Sandbox was created with, so a later "pod gone"
+      // can say the Sandbox expired (sandbox-gone.ts).
+      ...(isSandboxCrBackend ? { shutdownTime: new Date(shutdown.shutdownMs).toISOString() } : {}),
       secretName,
       phase: "Pending",
       backend: config.backend,
@@ -856,13 +903,17 @@ const plugin = definePlugin({
         ?? (err as { code?: number; statusCode?: number }).statusCode;
       if (code !== 404) throw err;
     }
+    const releasedPodName = typeof params.leaseMetadata?.podName === "string" && params.leaseMetadata.podName
+      ? params.leaseMetadata.podName
+      : null;
+    if (leaseBackend === "sandbox-cr" && releasedPodName) {
+      await endSandboxPodGracePeriod(clients, namespace, releasedPodName);
+    }
     return terminationReceiptOnceGone(clients, {
       namespace,
       name: params.providerLeaseId,
       backend: leaseBackend,
-      podName: typeof params.leaseMetadata?.podName === "string" && params.leaseMetadata.podName
-        ? params.leaseMetadata.podName
-        : null,
+      podName: releasedPodName,
     });
   },
 
@@ -908,6 +959,7 @@ const plugin = definePlugin({
       backend: leaseBackend,
       podName,
       secretName,
+      ...(leaseBackend === "sandbox-cr" ? { podGracePeriodSec: SANDBOX_RELEASE_GRACE_SEC } : {}),
     });
     return terminationReceiptOnceGone(clients, {
       namespace,
@@ -1010,34 +1062,59 @@ const plugin = definePlugin({
       const executeStartedAt = Date.now();
 
       const expectedPodUid = leasePodUid(lease.metadata);
-      const sandboxLostResult = (reason: string, lostPodName: string | null) => ({
+      type SandboxLoss = { reason: string; final: boolean };
+      // `final: false` is a terminating pod whose container the preStop hook
+      // still holds: the run is over, but its workspace can still be exported.
+      const sandboxLostResult = (loss: SandboxLoss, lostPodName: string | null) => ({
         exitCode: null,
         timedOut: false,
         stdout: "",
-        stderr: sandboxLostMessage(reason),
+        stderr: loss.final ? sandboxLostMessage(loss.reason) : sandboxTerminatingMessage(loss.reason),
         metadata: {
           provider: "kubernetes",
           backend: "sandbox-cr",
           namespace,
           sandboxName: lease.providerLeaseId,
           podName: lostPodName,
-          sandboxLost: { reason },
+          sandboxLost: { reason: loss.reason, workspaceExportable: !loss.final },
         },
       });
-      // After an exec failed without a command exit code, find out whether the
-      // pod itself went away. Only a confirmed loss marks the lease; an API
-      // error leaves the original result in place.
+      // After an exec failed without a command exit code, or was killed by a
+      // signal, find out whether the pod itself is going away. Only a confirmed
+      // final loss marks the lease; an API error leaves the original result.
       const leaseId = lease.providerLeaseId;
-      const confirmSandboxLost = async (target: string): Promise<string | null> => {
-        const identity = await checkPodIdentity(clients, namespace, target, expectedPodUid).catch(() => null);
+      // A gone pod names its cause: the Sandbox expired (with its
+      // shutdownTime) or was deleted.
+      const lossReason = async (identity: PodIdentityCheck & { ok: false }): Promise<string> =>
+        identity.kind === "gone"
+          ? `${identity.reason} ${await describeGoneSandboxCause({
+            clients,
+            namespace,
+            sandboxName: leaseId,
+            leaseMetadata: lease.metadata,
+          })}`
+          : identity.reason;
+      // `execError` is the exec failure that prompted the check: when the pod
+      // read itself fails, an exec refused with HTTP 404 still proves the pod
+      // is gone.
+      const confirmSandboxLost = async (target: string, execError?: unknown): Promise<SandboxLoss | null> => {
+        let identity: PodIdentityCheck | null = await checkPodIdentity(clients, namespace, target, expectedPodUid)
+          .catch(() => null);
+        if (!identity && isExecPodNotFoundError(execError)) {
+          identity = { ok: false, kind: "gone", reason: `Sandbox pod ${target} no longer exists` };
+        }
         if (!identity || identity.ok) return null;
-        lostSandboxes.mark(leaseId, identity.reason);
-        readySandboxesByLease.delete(leaseId);
-        return identity.reason;
+        const reason = await lossReason(identity);
+        const final = isFinalPodLoss(identity);
+        if (final) {
+          lostSandboxes.mark(leaseId, reason);
+          readySandboxesByLease.delete(leaseId);
+        }
+        return { reason, final };
       };
 
       const knownLost = lostSandboxes.reason(lease.providerLeaseId);
-      if (knownLost) return sandboxLostResult(knownLost, podName);
+      if (knownLost) return sandboxLostResult({ reason: knownLost, final: true }, podName);
 
       if (!podAlreadyKnownReady) {
         try {
@@ -1094,13 +1171,15 @@ const plugin = definePlugin({
       // Before every exec, not only the first: cached readiness says nothing
       // about whether the controller has since replaced the pod under the
       // same name, and a command that succeeds in the empty replacement would
-      // never trip the post-exec loss check.
+      // never trip the post-exec loss check. A terminating pod still held by
+      // its preStop hook is the lease's own (workspace export).
       if (expectedPodUid) {
         const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
-        if (!identity.ok) {
-          lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+        if (!identity.ok && isFinalPodLoss(identity)) {
+          const reason = await lossReason(identity);
+          lostSandboxes.mark(lease.providerLeaseId, reason);
           readySandboxesByLease.delete(lease.providerLeaseId);
-          return sandboxLostResult(identity.reason, podName);
+          return sandboxLostResult({ reason, final: true }, podName);
         }
       }
 
@@ -1170,8 +1249,8 @@ const plugin = definePlugin({
               flushTimeoutMs,
             );
           } catch (err) {
-            const lostReason = await confirmSandboxLost(podName);
-            if (lostReason) return sandboxLostResult(lostReason, podName);
+            const loss = await confirmSandboxLost(podName, err);
+            if (loss) return sandboxLostResult(loss, podName);
             return {
               exitCode: null,
               timedOut: true,
@@ -1246,8 +1325,8 @@ const plugin = definePlugin({
         );
       } catch (err) {
         // The WebSocket may have dropped because the pod went away.
-        const lostReason = await confirmSandboxLost(podName);
-        if (lostReason) return sandboxLostResult(lostReason, podName);
+        const loss = await confirmSandboxLost(podName, err);
+        if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
         // the caller can retry instead of hanging forever.
         return {
@@ -1265,10 +1344,12 @@ const plugin = definePlugin({
         };
       }
 
-      if (isExecWithoutExitCode(execResult.stderr)) {
-        const lostReason = await confirmSandboxLost(podName);
-        if (lostReason) {
-          const lost = sandboxLostResult(lostReason, podName);
+      // A command killed by a signal may be the run the preStop hook stopped
+      // because the pod is being deleted (preemption, eviction, shutdownTime).
+      if (isExecWithoutExitCode(execResult.stderr) || isSignalExit(execResult.exitCode)) {
+        const loss = await confirmSandboxLost(podName);
+        if (loss) {
+          const lost = sandboxLostResult(loss, podName);
           return { ...lost, stdout: execResult.stdout, stderr: `${execResult.stderr}${lost.stderr}` };
         }
       }

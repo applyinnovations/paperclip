@@ -42,6 +42,11 @@ export default defineConfig({
     // headroom; 15s is far above the observed module-load cost yet still
     // catches a genuinely hung test well inside the 20 minute job limit.
     testTimeout: 15000,
+    // Server suites transitively import ~1,800 workspace TypeScript modules.
+    // Persisting transformed modules across runs avoids re-transforming the
+    // server graph on every invocation while preserving full fork isolation.
+    // Set PAPERCLIP_VITEST_FS_MODULE_CACHE=0 (or pass --no-fsModuleCache) to disable.
+    fsModuleCache: process.env.PAPERCLIP_VITEST_FS_MODULE_CACHE !== "0",
     isolate: true,
     maxConcurrency: 1,
     // Serial by default; CI's serialized shards also pass --maxWorkers=1.

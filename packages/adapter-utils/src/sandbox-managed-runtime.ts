@@ -9,6 +9,7 @@ import {
   promises as fs,
 } from "node:fs";
 import os from "node:os";
+import { isSandboxLostError } from "./sandbox-lost.js";
 import { assertWorkspaceManifestDiskSpace, createWorkspaceManifest, WorkspaceManifestMap, workspacePaths, workspacePathMatcher, writeWorkspacePaths, isPathManifest, type WorkspacePaths } from "./workspace-manifest.js";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -351,8 +352,8 @@ export function postRunRestoreCommandTimeoutMs(runTimeoutMs: number): number {
 /**
  * Retry a copy-back attempt only while it has written nothing into the host
  * workspace. The baseline stays valid until then, so a fresh attempt is the
- * same merge. Never retry an unsafe archive or a permission failure, and never
- * retry once the merge has started writing host files.
+ * same merge. Never retry an unsafe archive, a permission failure or a lost
+ * sandbox, and never retry once the merge has started writing host files.
  */
 async function retryWorkspaceRestoreBeforeHostWrite(
   delaysMs: readonly number[],
@@ -365,7 +366,8 @@ async function retryWorkspaceRestoreBeforeHostWrite(
       return;
     } catch (error) {
       const code = classifyWorkspaceRestoreFailure(error);
-      const retryable = code === "restore_failed" || code === "restore_lock_timeout";
+      // A lost sandbox never comes back; another attempt only fails again.
+      const retryable = (code === "restore_failed" || code === "restore_lock_timeout") && !isSandboxLostError(error);
       if (hostWriteStarted || !retryable || retry >= delaysMs.length) throw error;
       await delay(delaysMs[retry]!);
     }
