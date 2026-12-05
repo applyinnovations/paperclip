@@ -1,8 +1,12 @@
 /**
  * Pins the two GitHub credential paths that are not agent token-profile enforcement (APP-2739):
  *
- * - Native PR completion verifies PR state on the server. Only a run with no identity context
- *   uses the company credential, and that token never reaches the agent.
+ * - Native PR completion verifies PR state on the server. A run whose own GitHub resolution is
+ *   `unavailable` never falls back to the company credential. A run that resolves `absent` (no
+ *   identity context, or upstream's unconfigured case: a write-profile run with an identity context
+ *   but no managed GitHub identity and no App) verifies with the company credential on the server
+ *   only, and that token never reaches the agent. The second `absent` case awaits the CTO decision
+ *   on APP-2739.
  * - The plugin RPC `githubApp.getInstallationToken` returns the company's full App token, but only to a
  *   plugin granted `github.app.token`.
  *
