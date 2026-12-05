@@ -450,6 +450,36 @@ describe("plugin-worker-manager stderr failure context", () => {
     } finally { await handle.stop().catch(() => undefined); }
   });
 
+  it("does not deny unscoped background calls while only a finished event notification scope is held (APP-3770)", async () => {
+    const metricsWrite = vi.fn(async () => ({ ok: true }));
+    const companiesGet = vi.fn(async (params: { companyId: string }) => ({ id: params.companyId }));
+    const gated = createHostClientHandlers({
+      pluginId: "test.plugin", capabilities: ["companies.read"],
+      services: { companies: { get: companiesGet } } as unknown as HostServices,
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "metrics.write": metricsWrite as never, "companies.get": gated["companies.get"] },
+    });
+    try {
+      await handle.start();
+      // An onEvent notification registers a company scope held by a 15-minute TTL.
+      handle.notify("onEvent", { event: { eventId: "e-1", eventType: "issue.updated", companyId: "company-a" } });
+      // getData without a companyId registers no scope, so its nested host call
+      // is an unscoped background call, like a reconcile pass on a timer.
+      await expect(handle.call("getData", { key: "probe", params: {
+        mode: "missing", hostMethod: "metrics.write", hostParams: { name: "probe", value: 1 },
+      } } as never)).resolves.toEqual({ ok: true });
+      expect(metricsWrite).toHaveBeenCalledTimes(1);
+      // The held notification scope still grants no company access to unscoped calls.
+      await expect(handle.call("getData", { key: "probe", params: {
+        mode: "missing", requestedCompanyId: "company-a",
+      } } as never)).rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+      expect(companiesGet).not.toHaveBeenCalled();
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
   it("passes echoed invocation scope to worker-to-host handlers", async () => {
     const companiesGet = vi.fn(async () => ({ id: "company-1" }) as Company);
     const handle = createPluginWorkerHandle("test.plugin", {

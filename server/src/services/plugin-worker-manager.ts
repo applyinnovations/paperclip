@@ -588,6 +588,8 @@ interface ActiveInvocation {
   providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
   timer?: ReturnType<typeof setTimeout>;
+  // Registered by `notify`: no response settles it, so it lives until its TTL.
+  notification?: boolean;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
   // parentage, so a worker never supplies the parent itself.
@@ -1407,6 +1409,7 @@ export function createPluginWorkerHandle(
     };
     const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
     if (ttlMs !== undefined) {
+      entry.notification = true;
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
       }, ttlMs);
@@ -2947,7 +2950,15 @@ export function createPluginWorkerHandle(
       if (proactiveCompanyId && proactiveCompanyScopes.has(proactiveCompanyId)) {
         return { invocationScope: { companyId: proactiveCompanyId } };
       }
-      const hasActiveInvocation = activeInvocations.size > 0 ||
+      // Only an in-flight host→worker *call* makes an unscoped worker→host call
+      // ambiguous. Notification scopes (`notify`, e.g. `onEvent`) get no
+      // completion signal and are held by a TTL long after their handler
+      // returned; counting them denied every unscoped background call (PR
+      // reconcile `http.fetch`, `metrics.write`, webhook `verifyWebhook`) for
+      // 15 minutes after each event (APP-3770). An unscoped context carries no
+      // company, so the governed-access gate still refuses company-scoped calls.
+      const hasActiveInvocation =
+        Array.from(activeInvocations.values()).some((entry) => !entry.notification) ||
         Array.from(pendingRequests.values()).some((pending) => pending.invocationId);
       return hasActiveInvocation ? { invalidInvocationScope: true } : {};
     }

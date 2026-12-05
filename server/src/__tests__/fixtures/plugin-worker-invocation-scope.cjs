@@ -125,6 +125,9 @@ rl.on("line", (line) => {
     return;
   }
 
+  // Host→worker notifications (e.g. onEvent) carry no id and need no reply.
+  if (message.id === undefined && method === "onEvent") return;
+
   if (method === "shutdown") {
     send({
       jsonrpc: "2.0",
