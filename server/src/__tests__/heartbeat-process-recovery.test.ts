@@ -1,6 +1,6 @@
 import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
-import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
+import { enableRunFailureReporting, hideHostEnvironmentRedactedIn } from "./helpers/run-failure-reporting.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import * as conversationContinuation from "../services/conversation-continuation.js";
@@ -87,6 +87,7 @@ import {
   issueQuestionResponseDeliveries,
   issueApprovals,
   issueDocuments,
+  issueExecutionDecisions,
   issuePlanDecompositions,
   issueRecoveryActions,
   issueRelations,
@@ -143,6 +144,9 @@ import {
   commitNativeStatusDecision,
   NativeStatusRaceError,
 } from "../services/native-runtime/status-decision-committer.js";
+
+const THIS_TEST_FILE = "heartbeat-process-recovery.test.ts";
+
 const mockTelemetryClient = vi.hoisted(() => ({
   track: vi.fn(),
   hashPrivateRef: vi.fn(() => "test-private-reference"),
@@ -265,7 +269,7 @@ import {
   CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL,
 } from "../vendor/paperclip-runner/testing.js";
-import { recoveryService } from "../services/recovery/service.ts";
+import { recoveryService, reviewParticipantHasNoRunInCurrentCycle } from "../services/recovery/service.ts";
 import {
   readHotRestartIntent,
   readProcessStartedAt,
@@ -2060,7 +2064,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       const report = await waitForValue(async () => mockCaptureRunFailure.mock.calls.find(([event]) => event.runId === runId)?.[0]);
       expect(report?.diagnostics).toMatchObject({
         execution: { failurePhase: "setup" },
-        exceptions: [{ message, stack: expect.stringContaining("heartbeat-process-recovery.test.ts") }, { code: "ECONNRESET" }],
+        exceptions: [{ message, stack: expect.stringContaining(THIS_TEST_FILE) }, { code: "ECONNRESET" }],
       });
       const [wakeup] = await db.select().from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.id, wakeupRequestId));
@@ -6086,7 +6090,7 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     const report = await waitForValue(async () => mockCaptureRunFailure.mock.calls.find(([event]) => event.runId === runId)?.[0]);
     expect(report?.diagnostics).toMatchObject({
       execution: { failurePhase: "execute" },
-      exceptions: [{ stack: expect.stringContaining("heartbeat-process-recovery.test.ts") }],
+      exceptions: [{ stack: expect.stringContaining(THIS_TEST_FILE) }],
     });
 
     const interaction = await waitForValue(async () => {
@@ -10749,6 +10753,209 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       currentStageId: stageId,
       currentStageType: "review",
     });
+  });
+
+  async function seedReviewWithoutCurrentCycleRun(input: {
+    priorRun: "none" | "cancelled_issue_reassigned" | "succeeded";
+    issueUpdatedAt?: Date;
+  }) {
+    const fixture = await seedInReviewParticipantRunFixture();
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db
+      .update(issues)
+      .set({
+        executionRunId: null,
+        executionAgentNameKey: null,
+        executionLockedAt: null,
+        updatedAt: input.issueUpdatedAt ?? new Date("2026-03-19T00:10:00.000Z"),
+      })
+      .where(eq(issues.id, fixture.issueId));
+    if (input.priorRun === "none") {
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    } else if (input.priorRun === "succeeded") {
+      // The reviewer's successful run from an earlier cycle (it reviewed the
+      // previous PR head); the issue later came back for a new head.
+      await db
+        .update(heartbeatRuns)
+        .set({
+          status: "succeeded",
+          startedAt: new Date("2026-03-19T00:00:00.000Z"),
+          finishedAt,
+          updatedAt: finishedAt,
+        })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      await db
+        .update(agentWakeupRequests)
+        .set({ status: "completed", finishedAt, updatedAt: finishedAt })
+        .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    } else {
+      // The reviewer's run from an earlier cycle, cancelled when its own
+      // decision moved the issue away; the issue later came back for review.
+      await db
+        .update(heartbeatRuns)
+        .set({
+          status: "cancelled",
+          errorCode: "issue_reassigned",
+          startedAt: new Date("2026-03-19T00:00:00.000Z"),
+          finishedAt,
+          updatedAt: finishedAt,
+        })
+        .where(eq(heartbeatRuns.id, fixture.runId));
+      await db
+        .update(agentWakeupRequests)
+        .set({ status: "cancelled", finishedAt, updatedAt: finishedAt })
+        .where(eq(agentWakeupRequests.id, fixture.wakeupRequestId));
+    }
+    return fixture;
+  }
+
+  async function findReviewDispatchRun(agentId: string, excludeRunId: string) {
+    return db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId))
+      .then(
+        (runs) =>
+          runs.find(
+            (row) =>
+              row.id !== excludeRunId &&
+              (row.contextSnapshot as Record<string, unknown> | null)
+                ?.retryReason === "execution_review_participant_recovery",
+          ) ?? null,
+      );
+  }
+
+  it("dispatches a pending execution-review participant that never ran for the review (APP-1401)", async () => {
+    const { agentId, issueId, runId, stageId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "none" });
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const dispatchRun = await findReviewDispatchRun(agentId, runId);
+    expect(dispatchRun).not.toBeNull();
+    expect(dispatchRun?.retryOfRunId ?? null).toBeNull();
+    expect(dispatchRun?.contextSnapshot).toMatchObject({
+      issueId,
+      currentStageId: stageId,
+      currentStageType: "review",
+    });
+
+    // The dispatched wake is now the live path; a second sweep leaves it.
+    const second = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(second.reviewParticipantRequeued).toBe(0);
+  });
+
+  it("dispatches a fresh review when the reviewer's only run was cancelled by an earlier reassignment (APP-1401)", async () => {
+    const { agentId, issueId, runId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "cancelled_issue_reassigned" });
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const dispatchRun = await findReviewDispatchRun(agentId, runId);
+    expect(dispatchRun).not.toBeNull();
+    expect(dispatchRun?.retryOfRunId ?? null).toBeNull();
+    expect(dispatchRun?.contextSnapshot).toMatchObject({ supersededRunId: runId });
+  });
+
+  it("dispatches a fresh review when the reviewer's latest successful run decided an earlier cycle (APP-1401)", async () => {
+    const { companyId, agentId, issueId, runId, stageId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "succeeded" });
+    // That run requested changes on the previous head; the executor then
+    // resubmitted, so the same stage is pending again with no run for it.
+    await db.insert(issueExecutionDecisions).values({
+      companyId,
+      issueId,
+      stageId,
+      stageType: "review",
+      actorAgentId: agentId,
+      outcome: "changes_requested",
+      body: "Fix the failing check.",
+      createdByRunId: runId,
+      createdAt: new Date("2026-03-19T00:04:00.000Z"),
+    });
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const dispatchRun = await findReviewDispatchRun(agentId, runId);
+    expect(dispatchRun).not.toBeNull();
+    // A fresh dispatch for the new cycle, not a retry of the old cycle's run.
+    expect(dispatchRun?.retryOfRunId ?? null).toBeNull();
+    expect(dispatchRun?.contextSnapshot).toMatchObject({
+      issueId,
+      currentStageId: stageId,
+      supersededRunId: runId,
+    });
+
+    const second = await heartbeatService(db).reconcileStrandedAssignedIssues();
+    expect(second.reviewParticipantRequeued).toBe(0);
+  });
+
+  it("classifies only terminal runs that precede a later decision as earlier-cycle runs (APP-1401)", () => {
+    const succeeded = { status: "succeeded", errorCode: null, contextSnapshot: {} };
+    expect(reviewParticipantHasNoRunInCurrentCycle(succeeded)).toBe(false);
+    expect(reviewParticipantHasNoRunInCurrentCycle(succeeded, { decisionRecordedSinceRun: false })).toBe(false);
+    expect(reviewParticipantHasNoRunInCurrentCycle(succeeded, { decisionRecordedSinceRun: true })).toBe(true);
+    expect(
+      reviewParticipantHasNoRunInCurrentCycle(
+        { status: "failed", errorCode: "adapter_failed", contextSnapshot: {} },
+        { decisionRecordedSinceRun: true },
+      ),
+    ).toBe(true);
+    // A live run is never superseded by a decision.
+    expect(
+      reviewParticipantHasNoRunInCurrentCycle(
+        { status: "running", errorCode: null, contextSnapshot: {} },
+        { decisionRecordedSinceRun: true },
+      ),
+    ).toBe(false);
+  });
+
+  it("gives a fresh review hand-off its grace period before dispatching the reviewer (APP-1401)", async () => {
+    const { agentId, runId } = await seedReviewWithoutCurrentCycleRun({
+      priorRun: "none",
+      issueUpdatedAt: new Date(),
+    });
+    const deadlines: number[] = [];
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({
+      onDeferredDeadline: (at) => deadlines.push(at),
+    });
+    expect(result.reviewParticipantRequeued).toBe(0);
+    expect(deadlines.length).toBe(1);
+    expect(await findReviewDispatchRun(agentId, runId)).toBeNull();
+  });
+
+  it("backs off dispatching a reviewer whose review wake was just refused (APP-1401)", async () => {
+    const { companyId, agentId, issueId, runId } =
+      await seedReviewWithoutCurrentCycleRun({ priorRun: "none" });
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_dependencies_blocked",
+      payload: { issueId },
+      status: "skipped",
+      finishedAt: new Date(Date.now() - 60_000),
+    });
+    const deadlines: number[] = [];
+
+    const result = await heartbeatService(db).reconcileStrandedAssignedIssues({
+      onDeferredDeadline: (at) => deadlines.push(at),
+    });
+    expect(result.reviewParticipantRequeued).toBe(0);
+    expect(deadlines.length).toBe(1);
+    expect(await findReviewDispatchRun(agentId, runId)).toBeNull();
   });
 
   it("re-enqueues a stranded execution-review participant when another agent has a queued issue wake", async () => {
@@ -16753,3 +16960,5 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
 
 enableRunFailureReporting();
+// Reports must name this file in their stacks wherever the suite runs (APP-1694).
+hideHostEnvironmentRedactedIn(THIS_TEST_FILE);

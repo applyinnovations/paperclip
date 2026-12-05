@@ -409,6 +409,47 @@ describe("HTTP logger redaction", () => {
     });
   });
 
+  it("logs the structured reason for a client 422 rejected by a route guard (APP-1401)", async () => {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    const app = express();
+    app.use(express.json());
+    app.use(
+      createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)),
+    );
+    app.patch("/api/issues/:id", () => {
+      throw new HttpError(422, "Agent in_review needs a review path", {
+        code: "invalid_issue_disposition",
+        missing: "review_path",
+        token: "redact-me",
+      });
+    });
+    app.use(errorHandler);
+    await request(app)
+      .patch("/api/issues/issue-1")
+      .send({ status: "in_review", comment: "fresh review" })
+      .expect(422);
+    const log = JSON.parse(chunks.join("").trim());
+    expect(log.res.statusCode).toBe(422);
+    expect(log.routePath).toBe("/api/issues/:id");
+    expect(log.reqBody).toEqual({ status: "in_review", comment: "fresh review" });
+    expect(log.errorReason).toEqual({
+      message: "Agent in_review needs a review path",
+      code: "invalid_issue_disposition",
+      details: {
+        code: "invalid_issue_disposition",
+        missing: "review_path",
+        token: "[REDACTED]",
+      },
+    });
+    expect(log.errorContext).toBeUndefined();
+  });
+
   it("defines the HTTP auth and cookie header paths that must be redacted", () => {
     expect(HTTP_LOG_REDACT_PATHS).toContain("req.headers.authorization");
     expect(HTTP_LOG_REDACT_PATHS).toContain("req.headers.cookie");
