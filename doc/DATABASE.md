@@ -665,6 +665,7 @@ DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 6
 DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
 DATABASE_MAX_LIFETIME_SECONDS=1800   # recycle a pooled connection after this long; default: 30-60 min (random)
 DATABASE_APPLICATION_NAME=paperclip  # application_name in pg_stat_activity; default: paperclip
+DATABASE_JIT=false                   # PostgreSQL jit for Paperclip's sessions; default: false (jit=off)
 ```
 
 An explicit `DATABASE_PREPARED_STATEMENTS=true` enables named prepared statements
