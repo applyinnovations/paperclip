@@ -1375,6 +1375,43 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       expect(ids).not.toContain(privateIssueId);
     });
 
+    it("pages issues.list by offset once, after the read filter (APP-2912)", async () => {
+      const { companyId } = await seedCompanyAndAgent();
+      const openIds = Array.from({ length: 7 }, () => randomUUID()).sort();
+      const privateIds = Array.from({ length: 3 }, () => randomUUID());
+      await db.insert(issues).values([
+        ...openIds.map((id, index) => ({
+          id,
+          companyId,
+          title: `Open ${index + 1}`,
+          status: "todo",
+          priority: "medium",
+          visibility: "open",
+        })),
+        ...privateIds.map((id, index) => ({
+          id,
+          companyId,
+          title: `Private ${index + 1}`,
+          status: "todo",
+          priority: "medium",
+          visibility: "private",
+        })),
+      ]);
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.slack-digest", createEventBusStub());
+      const page = async (window: { limit?: number; offset?: number }) =>
+        (await services.issues.list({ companyId, sortField: "id", sortDir: "asc", ...window } as any)).map(
+          (issue) => issue.id,
+        );
+
+      expect(await page({})).toEqual(openIds);
+      expect(await page({ limit: 3, offset: 0 })).toEqual(openIds.slice(0, 3));
+      expect(await page({ limit: 3, offset: 3 })).toEqual(openIds.slice(3, 6));
+      expect(await page({ limit: 3, offset: 6 })).toEqual(openIds.slice(6));
+      expect(await page({ limit: 3, offset: 9 })).toEqual([]);
+      expect(await page({ limit: 3, offset: 1 })).toEqual(openIds.slice(1, 4));
+      expect(await page({ offset: 5 })).toEqual(openIds.slice(5));
+    });
+
     it("returns null from issues.get for a private issue", async () => {
       const { companyId, openIssueId, privateIssueId } = await seedOpenAndPrivate();
       const services = buildHostServices(db, "plugin-record-id", "paperclip.slack-digest", createEventBusStub());
