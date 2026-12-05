@@ -131,11 +131,17 @@ if $fhs_ci; then
   # file sync recognises a full disk by dash's "File size limit exceeded"
   # (bash in POSIX mode prints nothing). Answer `sh` with dash, first on PATH
   # and at /usr/bin/sh, as on upstream's runner. /bin/sh stays the image's.
+  # A wrapper, not a symlink: nixpkgs' dash (0.5.13) execs the last command
+  # of `sh -c` in place, so a tar killed by SIGXFSZ has no shell left to
+  # report it. Ubuntu's dash 0.5.12 waits and prints the message; the
+  # trailing `exit` keeps a shell waiting here too (pr-test-full-47qzz,
+  # file-sync-capacity.test.ts).
   if dash_bin=$(command -v dash); then
     mkdir -p /usr/local/xlab-sh
-    ln -sfn "$dash_bin" /usr/local/xlab-sh/sh
+    printf '#!%s\n"%s" "$@"\nexit $?\n' "$dash_bin" "$dash_bin" >/usr/local/xlab-sh/sh
+    chmod 755 /usr/local/xlab-sh/sh
     export PATH="/usr/local/xlab-sh:$PATH"
-    [ -e /usr/bin/sh ] || ln -s "$dash_bin" /usr/bin/sh
+    [ -e /usr/bin/sh ] || ln -s /usr/local/xlab-sh/sh /usr/bin/sh
   fi
   # Tests and dependencies (such as embedded Postgres teardown calling /bin/ps
   # and /bin/rm) start children with PATH=/usr/bin:/bin or invoke /bin/*
@@ -246,6 +252,23 @@ shard_array() {
 # Postgres refuses root, and file-mode and ownership checks differ under root.
 as_test_user=()
 test_user_prepared=false
+# Whether a general shard of this lane selects upstream's dot-runner.test.ts,
+# asked of upstream's own sharder (--dry-run lists the shard's files).
+lane_runs_dot_runner() {
+  local entry cmd args
+  for entry in "${lane_steps[@]}"; do
+    cmd=${entry#*$'\t'}
+    case $cmd in *"test:run:general -- "*) ;; *) continue ;; esac
+    args=${cmd#*test:run:general -- }
+    # shellcheck disable=SC2086 # the shard's own word-split arguments
+    if node scripts/run-vitest-stable.mjs --mode general $args --dry-run 2>/dev/null |
+      grep -q 'dot-runner\.test\.ts'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 prepare_test_user() {
   if $test_user_prepared; then
     return 0
@@ -799,6 +822,20 @@ elif [ "$scope" = lane ]; then
   # graph cold can cross the 30s hookTimeout on a shared node. Read by
   # server/vitest.config.ts.
   export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-60000}"
+  # Upstream's dot-runner.test.ts builds release paperclip-runnerd in its
+  # beforeAll, with a 300s limit. The build step above compiled it as root;
+  # the shards run as the test user, with their own HOME (cargo registry) and
+  # without the Nix compiler variables, so cargo rebuilds nearly every crate
+  # inside the hook and, on a shared node, times out (pr-test-full-47qzz,
+  # 8/20). Build it once as the test user before the lane whose shards
+  # include that file, so the hook finds it current. Not fatal: the test
+  # still builds it itself.
+  if command -v cargo >/dev/null 2>&1 && lane_runs_dot_runner; then
+    step "prebuild paperclip-runnerd as the test user" "${as_test_user[@]}" \
+      cargo build --release --locked \
+      --manifest-path packages/paperclip-runner/runner/Cargo.toml \
+      -p paperclip-runner-core --bin paperclip-runnerd || ci_failed_step=""
+  fi
   # Every shard runs even after one fails, so one failure cannot hide the
   # rest (pnpm test:run stops at its first failed group). Each shard's output
   # is teed into $digest_dir so the EXIT trap failure digest always receives
