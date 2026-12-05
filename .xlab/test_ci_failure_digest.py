@@ -581,6 +581,182 @@ esac
             block2,
         )
 
+    def test_changed_scope_preserves_test_failure_exit_code_in_parallel_and_sequential_modes(self):
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+
+        for parallel_flag in ("1", "0"):
+            with self.subTest(parallel=parallel_flag):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                base = pathlib.Path(tmp.name)
+                repo = base / "repo"
+                xlab = repo / ".xlab"
+                stub_bin = base / "bin"
+                xlab.mkdir(parents=True)
+                stub_bin.mkdir()
+
+                git_env = {
+                    **os.environ,
+                    "GIT_AUTHOR_NAME": "t",
+                    "GIT_AUTHOR_EMAIL": "t@t",
+                    "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                }
+                subprocess.run([real_git, "init", "--quiet", "-b", "xlab", str(repo)], env=git_env, check=True)
+
+                for name in (
+                    "ci.sh",
+                    "ci_failure_digest.py",
+                    "ci_scope.py",
+                    "ci_test_map.py",
+                    "full_test_lanes.py",
+                ):
+                    shutil.copy2(HERE / name, xlab / name)
+                (xlab / "ci-test-map.txt").write_text("", encoding="utf-8")
+                (xlab / "test_ok.py").write_text(
+                    "import unittest\nclass Ok(unittest.TestCase):\n    def test_ok(self): pass\n",
+                    encoding="utf-8",
+                )
+                (repo / "pnpm-workspace.yaml").write_text(
+                    "packages:\n"
+                    "  - 'server'\n"
+                    "  - 'packages/plugins/sdk'\n"
+                    "  - 'packages/paperclip-runner'\n",
+                    encoding="utf-8",
+                )
+                (repo / "packages/plugins/sdk").mkdir(parents=True)
+                (repo / "packages/plugins/sdk/package.json").write_text(
+                    json.dumps({"name": "@paperclipai/plugin-sdk", "scripts": {"ensure-build-deps": "true"}}),
+                    encoding="utf-8",
+                )
+                (repo / "packages/paperclip-runner").mkdir(parents=True)
+                (repo / "packages/paperclip-runner/package.json").write_text(
+                    json.dumps({"name": "@paperclipai/paperclip-runner", "scripts": {"build:typescript": "true"}}),
+                    encoding="utf-8",
+                )
+                (repo / "server/src/__tests__").mkdir(parents=True)
+                (repo / "server/package.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "@paperclipai/server",
+                            "dependencies": {
+                                "@paperclipai/plugin-sdk": "workspace:*",
+                                "@paperclipai/paperclip-runner": "workspace:*",
+                            },
+                            "scripts": {
+                                "typecheck": (
+                                    "pnpm --filter @paperclipai/paperclip-runner run build:typescript && "
+                                    "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && true"
+                                ),
+                                "build": "pnpm run prepare:runner-vendor && true",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                subprocess.run([real_git, "-C", str(repo), "add", "."], env=git_env, check=True)
+                subprocess.run([real_git, "-C", str(repo), "commit", "--quiet", "-m", "base"], env=git_env, check=True)
+                subprocess.run([real_git, "-C", str(repo), "branch", "ci-base"], env=git_env, check=True)
+
+                # Add a changed server test file on HEAD.
+                (repo / "server/src/__tests__/issues.test.ts").write_text(
+                    "test('creates issue', () => {});\n", encoding="utf-8"
+                )
+                subprocess.run(
+                    [real_git, "-C", str(repo), "add", "server/src/__tests__/issues.test.ts"],
+                    env=git_env,
+                    check=True,
+                )
+                subprocess.run(
+                    [real_git, "-C", str(repo), "commit", "--quiet", "-m", "add failing server test"],
+                    env=git_env,
+                    check=True,
+                )
+
+                # Offline git wrapper: skip external upstream tag fetch while delegating all other git commands.
+                git_stub = stub_bin / "git"
+                git_stub.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"if [ \"${{1:-}}\" = fetch ]; then exit 0; fi\n"
+                    f"exec {real_git!r} \"$@\"\n",
+                    encoding="utf-8",
+                )
+                git_stub.chmod(git_stub.stat().st_mode | stat.S_IEXEC)
+
+                # Standalone pnpm stub: install/preflight/typecheck/build succeed, vitest writes JSON and fails with exit 2.
+                pnpm_stub = stub_bin / "pnpm"
+                pnpm_stub.write_text(
+                    f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "m" ] && [ "${{2:-}}" = "ls" ]; then
+  printf '[{{"path":"{repo}/server"}},{{"path":"{repo}/packages/plugins/sdk"}},{{"path":"{repo}/packages/paperclip-runner"}}]\\n'
+  exit 0
+fi
+if [ "${{1:-}}" = "exec" ] && [ "${{2:-}}" = "vitest" ]; then
+  out_json=""
+  for arg in "$@"; do
+    case "$arg" in
+      --outputFile.json=*) out_json="${{arg#--outputFile.json=}}" ;;
+    esac
+  done
+  if [ -n "$out_json" ]; then
+    cat >"$out_json" <<'JSON'
+{{"testResults":[{{"name":"{repo}/server/src/__tests__/issues.test.ts","status":"failed","assertionResults":[{{"fullName":"issues creates issue","status":"failed","failureMessages":["AssertionError: expected 500 to be 201"]}}]}}]}}
+JSON
+  fi
+  echo " FAIL  server/src/__tests__/issues.test.ts > issues creates issue"
+  echo "AssertionError: expected 500 to be 201"
+  exit 2
+fi
+exit 0
+""",
+                    encoding="utf-8",
+                )
+                pnpm_stub.chmod(pnpm_stub.stat().st_mode | stat.S_IEXEC)
+
+                env = {
+                    **git_env,
+                    "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+                    "CI_TEST_SCOPE": "changed",
+                    "CI_BASE_REF": "ci-base",
+                    "CI_PARALLEL_TYPECHECK_AND_TEST": parallel_flag,
+                    "CI_SHM_TMPDIR": "0",
+                }
+                env.pop("XLAB_GLIBC", None)
+
+                proc = subprocess.run(
+                    ["bash", str(repo / ".xlab/ci.sh")],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    2,
+                    f"parallel={parallel_flag} stdout={proc.stdout}\nstderr={proc.stderr}",
+                )
+                if parallel_flag == "1":
+                    self.assertIn("::: overlapping typecheck+build", proc.stdout)
+                else:
+                    self.assertNotIn("::: overlapping typecheck+build", proc.stdout)
+
+                block = self._extract_digest(proc.stdout)
+                self.assertIn("Failed step: test server (exit 2)\n", block)
+                self.assertIn("Failed test files (1):\n", block)
+                self.assertIn(
+                    "  - server/src/__tests__/issues.test.ts :: issues creates issue — AssertionError: expected 500 to be 201\n",
+                    block,
+                )
+                self.assertIn(
+                    "Reproduce locally:\n"
+                    "  .xlab/dev.sh test server/src/__tests__/issues.test.ts\n",
+                    block,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

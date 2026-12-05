@@ -459,10 +459,11 @@ run_changed_vitest_suites() {
   local rc=0 log_file
   if [ ${#server_tests[@]} -gt 0 ]; then
     log_file="$digest_dir/changed-server.log"
-    if ! run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run \
+    rc=0
+    run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-server.json" \
-      "${server_tests[@]}"; then
-      rc=$?
+      "${server_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
     fi
@@ -471,32 +472,35 @@ run_changed_vitest_suites() {
     # Workspace projects outside server set no maxWorkers, so on a 32-core CI
     # node Vitest would otherwise spawn 31 forks inside a 2-CPU pod.
     log_file="$digest_dir/changed-workspaces.log"
-    if ! run_step_logged "test workspaces" "$log_file" "${as_test_user[@]}" \
+    rc=0
+    run_step_logged "test workspaces" "$log_file" "${as_test_user[@]}" \
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-workspaces.json" \
-      "${other_workspace_tests[@]}"; then
-      rc=$?
+      "${other_workspace_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
     fi
   fi
   if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
     log_file="$digest_dir/changed-runner-e2e.log"
-    if ! run_step_logged "test runner-e2e" "$log_file" "${as_test_user[@]}" \
+    rc=0
+    run_step_logged "test runner-e2e" "$log_file" "${as_test_user[@]}" \
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
       pnpm exec vitest run --config tests/runner-e2e/vitest.config.ts \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-runner-e2e.json" \
-      "${runner_e2e_tests[@]}"; then
-      rc=$?
+      "${runner_e2e_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
     fi
   fi
   if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
     log_file="$digest_dir/changed-runner-e2e-node.log"
-    if ! run_step_logged "test runner-e2e node" "$log_file" "${as_test_user[@]}" \
-      node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}"; then
-      rc=$?
+    rc=0
+    run_step_logged "test runner-e2e node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
     fi
@@ -513,11 +517,12 @@ run_changed_vitest_suites() {
       fi
       safe_dir=${dir//\//-}
       log_file="$digest_dir/changed-standalone-${safe_dir}.log"
-      if ! run_step_logged "test $dir" "$log_file" "${as_test_user[@]}" \
+      rc=0
+      run_step_logged "test $dir" "$log_file" "${as_test_user[@]}" \
         env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run \
         --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-standalone-${safe_dir}.json" \
-        "${files[@]}"; then
-        rc=$?
+        "${files[@]}" || rc=$?
+      if [ "$rc" -ne 0 ]; then
         ci_failed_logs+=("$log_file")
         return "$rc"
       fi
@@ -798,9 +803,11 @@ elif [ "$scope" = lane ]; then
   fi
 else
   full_log="$digest_dir/full-test.log"
-  if ! run_step_logged test "$full_log" "${as_test_user[@]}" pnpm test:run; then
+  full_rc=0
+  run_step_logged test "$full_log" "${as_test_user[@]}" pnpm test:run || full_rc=$?
+  if [ "$full_rc" -ne 0 ]; then
     ci_failed_logs+=("$full_log")
     ci_failed_repro_cmds+=(".xlab/dev.sh run pnpm test:run")
-    exit "${ci_failed_code:-1}"
+    exit "$full_rc"
   fi
 fi
