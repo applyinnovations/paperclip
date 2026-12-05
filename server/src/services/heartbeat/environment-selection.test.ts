@@ -13,6 +13,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
+import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 
 const restoration = vi.hoisted(() => ({ removed: false }));
@@ -244,6 +245,20 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
         .mockResolvedValue({ ok: false, code: "rebuild_failed", message: "Workspace restore failed" });
       try {
         await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("Workspace restore failed");
+      } finally { restoration.removed = false; }
+    });
+
+    it("names the failed reopen step and kind in the run's setup error", async () => {
+      const { input, svc } = await expired();
+      vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({ ok: false, code: "rebuild_failed",
+        message: "Failed to rebuild the execution workspace", diagnostic: { step: "workspace_rebuild", kind: "unknown" } });
+      try {
+        const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);
+        expect(error).toBeInstanceOf(ExecutionWorkspaceReopenFailure);
+        expect(error).toMatchObject({
+          message: "Failed to rebuild the execution workspace (step: workspace_rebuild, kind: unknown)",
+          diagnostic: { step: "workspace_rebuild", kind: "unknown" },
+        });
       } finally { restoration.removed = false; }
     });
 
