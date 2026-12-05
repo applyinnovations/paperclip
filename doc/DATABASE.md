@@ -1250,6 +1250,49 @@ Private-project authorization uses the separate `project_access_members` table. 
 
 This policy makes training exports self-describing while keeping the decision record usable after a comment deletion without retaining content the author removed.
 
+## Heartbeat run payload retention
+
+A `heartbeat_runs` row carries payloads that only matter while its run is live
+or about to be resumed: `stdout_excerpt`/`stderr_excerpt` (the full log is in
+the run log store), the rendered wake and task context in `context_snapshot`,
+and raw output copies in `result_json`. Kept forever they make the table the
+largest in the database and its main source of disk reads.
+
+A background worker (`server/src/services/heartbeat-run-retention.ts`, delivery
+queue `heartbeat-run-retention`) slims finished runs (`succeeded`, `failed`,
+`cancelled`, `timed_out`, `interrupted`) whose `finished_at` is older than
+`PAPERCLIP_HEARTBEAT_RUN_RETENTION_DAYS` (default `7`; `0` disables it):
+
+- the excerpts keep their last 2048 characters;
+- `result_json` drops its `stdout` and `stderr` copies; every other key, including
+  the ones partial indexes match on, stays;
+- `context_snapshot` drops rendered prompt text (`paperclipTaskMarkdown*`,
+  `paperclipFreshSessionHandoffMarkdown`, `paperclipContinuationSummary`,
+  `paperclipWakeComment`). Values up to 1 KB serialized stay unchanged. Larger
+  values keep their strings of up to 256 characters, numbers, booleans and
+  nulls, three levels deep, so every ID that queries read survives:
+  `issueId`, `paperclipIssue.id`, `paperclipWake.messages[*].id`,
+  `executionContinuation.objectiveSource` and `paperclipEnvironment.driver`.
+  Delivery receipts (`firstTurnQueuedInput`, `wakeCommentIds`,
+  `queuedCommentSourceWakeIds`, `executionRetryAccounting`) stay verbatim. The
+  snapshot gains `paperclipRunPayloadRetention: { version, slimmedAt }`.
+
+A run is slimmed only once a newer run exists for the same agent and issue, or
+the issue is `done` or `cancelled`. The run a resumed session compares against
+therefore stays complete. Candidates are found by `pg_column_size`, which reads
+the stored (compressed) size without detoasting, so a sweep is a heap scan. A
+row is picked when an excerpt is stored larger than its kept tail could be, or
+when its snapshot is over 4 KB and has no retention marker yet. A slimmed row is
+therefore not picked again, even if it stays large. Each sweep handles up to 1,000 rows in batches
+of 50, continues every few seconds while a backlog remains, and then rechecks
+hourly. Each row update is guarded by its `xmin`, so a row that changed after
+it was read waits for the next pass. The worker stops during task drain, warm
+standby and shutdown, and it never holds an idle instance awake.
+
+Postgres reuses the freed TOAST space for new rows but does not return it to the
+operating system. Reclaiming it needs a one-off `VACUUM FULL heartbeat_runs` or
+`pg_repack`.
+
 ## Decision queues and triage provenance
 
 The decisions desk stores queue membership, decide-by/snooze state, and retention state in `decision_queues`, `decision_queue_items`, `decision_triage`, and `decision_retention`. These sidecars use the stable attention identity `(source_kind, source_id)` so all attention source kinds can participate without copying source titles, bodies, projects, or other visibility-sensitive data.
