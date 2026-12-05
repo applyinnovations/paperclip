@@ -38,6 +38,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { waitForRunToSettle } from "./helpers/run-settle.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -638,8 +639,9 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       contextSnapshot: { issueId: blockedIssueId, wakeReason: "issue_assigned" },
     });
     expect(blockedWake).toBeNull();
+    await heartbeat.drainActiveRunExecutions();
 
-    const blockedWakeRequest = await waitForCondition(async () => {
+    const blockedWakeRequest = await (async () => {
       const wakeup = await db
         .select({
           status: agentWakeupRequests.status,
@@ -659,7 +661,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
         wakeup.status === "skipped" &&
         wakeup.reason === "issue_dependencies_blocked",
       );
-    });
+    })();
     expect(blockedWakeRequest).toBe(true);
 
     const blockedRunsBeforeResolution = await db
@@ -710,8 +712,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     const readyRunCanFinish = new Promise<void>((resolve) => {
       finishReadyRun = resolve;
     });
+    // The ready and promoted runs close their tasks, as a real agent run
+    // would. A task left open with no disposition schedules owner
+    // disposition-repair runs that this scenario does not exercise.
     mockAdapterExecute.mockImplementationOnce(async () => {
       await readyRunCanFinish;
+      await db.update(issues).set({ status: "done", updatedAt: new Date() }).where(eq(issues.id, readyIssueId));
       return {
         exitCode: 0,
         signal: null,
@@ -741,14 +747,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     });
     finishReadyRun();
 
-    await waitForCondition(async () => {
-      const run = await db
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, readyWake!.id))
-        .then((rows) => rows[0] ?? null);
-      return run?.status === "succeeded";
-    });
+    await waitForRunToSettle(heartbeat, readyWake!.id);
 
     const readyRun = await db
       .select()
@@ -763,6 +762,18 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
       .set({ status: "done", updatedAt: new Date() })
       .where(eq(issues.id, blockerId));
 
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      await db.update(issues).set({ status: "done", updatedAt: new Date() }).where(eq(issues.id, blockedIssueId));
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        errorMessage: null,
+        summary: "Unblocked dependency scheduling run complete.",
+        provider: "test",
+        model: "test-model",
+      };
+    });
     const promotedWake = await heartbeat.wakeup(agentId, {
       source: "automation",
       triggerDetail: "system",
@@ -776,14 +787,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     });
     expect(promotedWake).not.toBeNull();
 
-    await waitForCondition(async () => {
-      const run = await db
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, promotedWake!.id))
-        .then((rows) => rows[0] ?? null);
-      return run?.status === "succeeded";
-    });
+    await waitForRunToSettle(heartbeat, promotedWake!.id);
 
     const promotedBlockedRun = await db
       .select({
@@ -807,13 +811,12 @@ describeEmbeddedPostgres("heartbeat dependency-aware queued run selection", () =
     expect(promotedBlockedRun?.status).toBe("succeeded");
     expect(blockedWakeRequestCount).toBeGreaterThanOrEqual(2);
 
-    const noActiveRuns = await waitForCondition(async () => {
-      const rows = await db
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns);
-      return rows.every((run) => run.status !== "queued" && run.status !== "running");
-    }, 10_000);
-    expect(noActiveRuns).toBe(true);
+    await heartbeat.drainActiveRunExecutions();
+    const activeRuns = await db
+      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.status, ["queued", "running"]));
+    expect(activeRuns).toEqual([]);
   });
 
   it("admits an issue_blocker_stalled wake while a blocker is unresolved", async () => {

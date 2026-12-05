@@ -8971,13 +8971,25 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       });
       let registered = false;
       let registrationAttempted = false;
+      // Signals the test awaits instead of polling the flags against
+      // vi.waitFor's 1 s default, which a loaded CI shard overran.
+      let signalRegistrationAttempted!: () => void;
+      const registrationAttemptedSignal = new Promise<void>((resolve) => {
+        signalRegistrationAttempted = resolve;
+      });
+      let signalRegistered!: () => void;
+      const registeredSignal = new Promise<void>((resolve) => {
+        signalRegistered = resolve;
+      });
       let providerStarts = 0;
       mockAdapterExecute.mockImplementationOnce(async (input) => {
         context = input as typeof context;
         await registrationGate;
         registrationAttempted = true;
+        signalRegistrationAttempted();
         await context.onCancellationReady?.();
         registered = true;
+        signalRegistered();
         // This is the real engine's next permission check, before buildRuntime.
         if (!context.signal?.aborted) providerStarts += 1;
         await adapterGate;
@@ -9051,7 +9063,9 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         },
       );
       try {
-        await vi.waitFor(async () => {
+        // Wait until the Stop blocks on the held row lock. The test's own
+        // timeout bounds this poll; vi.waitFor's 1 s default does not.
+        for (;;) {
           const [row] = await db.execute<{ count: number }>(sql`
           select count(*)::int as count from pg_stat_activity activity
           where datname = current_database() and ${pid} = any(pg_blocking_pids(activity.pid))
@@ -9059,10 +9073,12 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
             and exists (select 1 from pg_locks locks where locks.pid = activity.pid
               and locks.relation = 'heartbeat_runs'::regclass)
         `);
-          expect(row!.count).toBeGreaterThan(0);
-        });
+          if (row!.count > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
         releaseRegistration();
-        await vi.waitFor(() => expect(registrationAttempted).toBe(true));
+        await registrationAttemptedSignal;
+        expect(registrationAttempted).toBe(true);
         // Readiness must remain behind the earlier Stop, without publishing a
         // joinable owner that would deadlock a duplicate Stop on this barrier.
         expect(adapterExecutionControls.has(runId)).toBe(false);
@@ -9074,7 +9090,8 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
         const result = await stopping;
         expect(result.error).toBeNull();
         expect(result.run).toMatchObject({ status: "cancelled" });
-        await vi.waitFor(() => expect(registered).toBe(true));
+        await registeredSignal;
+        expect(registered).toBe(true);
         expect(context.signal?.aborted).toBe(true);
         expect(providerStarts).toBe(0);
         releaseAdapter();
