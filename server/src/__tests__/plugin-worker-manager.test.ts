@@ -629,6 +629,57 @@ describe("plugin-worker-manager stderr failure context", () => {
       await handle.stop().catch(() => undefined);
     }
   });
+
+  // APP-3729: a scheduled job or background loop runs outside any invocation,
+  // so its calls carry no (or a stale) invocation id while an event delivery or
+  // agent tool call is in flight. Company-less calls must still succeed; only
+  // calls that act on company data are refused.
+  it("admits company-less host calls with a missing or unknown invocation id while an invocation is active", async () => {
+    const metricsWrite = vi.fn(async () => undefined);
+    const httpFetch = vi.fn(async () => ({ status: 200, statusText: "OK", headers: {}, body: "" }));
+    const stateGet = vi.fn(async () => "pending");
+    const companiesGet = vi.fn(async () => ({ id: "company-a" }));
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: {
+        "metrics.write": metricsWrite as never,
+        "http.fetch": httpFetch as never,
+        "state.get": stateGet as never,
+        "companies.get": companiesGet as never,
+      },
+    });
+    const companyLess = [
+      { hostMethod: "metrics.write", hostParams: { name: "intake_wakes", value: 1 }, result: null },
+      { hostMethod: "http.fetch", hostParams: { url: "https://api.github.com/", init: {} }, result: { status: 200, statusText: "OK", headers: {}, body: "" } },
+      { hostMethod: "state.get", hostParams: { scopeKind: "instance", namespace: "intake", stateKey: "pending-wakes" }, result: "pending" },
+    ];
+    const invocations = [
+      (params: Record<string, unknown>) => handle.call("getData", { key: "probe", companyId: "company-a", params } as HostToWorkerMethods["getData"][0]),
+      (params: Record<string, unknown>) => handle.call("executeTool", { toolName: "probe", parameters: params,
+        runContext: { companyId: "company-a", agentId: "agent-a", runId: "run-a" } } as unknown as HostToWorkerMethods["executeTool"][0]),
+    ];
+    try {
+      await handle.start();
+      for (const invoke of invocations) {
+        for (const mode of ["omit", "unknown"]) {
+          for (const call of companyLess) {
+            await expect(invoke({ mode, hostMethod: call.hostMethod, hostParams: call.hostParams })).resolves.toEqual(call.result);
+          }
+          await expect(invoke({ mode, hostMethod: "companies.get", requestedCompanyId: "company-a" }))
+            .rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+          await expect(invoke({ mode, hostMethod: "state.get", hostParams: { scopeKind: "company", scopeId: "company-a", namespace: "ns", stateKey: "k" } }))
+            .rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+        }
+      }
+      expect(metricsWrite).toHaveBeenCalledTimes(4);
+      expect(httpFetch).toHaveBeenCalledTimes(4);
+      expect(stateGet).toHaveBeenCalledTimes(4);
+      expect(companiesGet).not.toHaveBeenCalled();
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
 });
 
 
