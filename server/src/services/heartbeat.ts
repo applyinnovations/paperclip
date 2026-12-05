@@ -1,6 +1,7 @@
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
+import { createShutdownRunWait } from "./heartbeat/shutdown-run-wait.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
@@ -4431,6 +4432,11 @@ export function heartbeatService(
     resolveSchedulingSuppression: getSchedulingSuppression,
     drainRunningRunsForShutdown,
     drainActiveRunExecutions,
+    waitForRunningRunsToFinishForShutdown: createShutdownRunWait(db, {
+      listLiveRunIds: () => [...new Set([...activeRunExecutions, ...runningProcesses.keys()])],
+      listExecutionPromises: () => activeRunExecutionPromises,
+      log: logger,
+    }),
     startTaskDrain,
     stopTaskDrain,
     getTaskDrainStatus,

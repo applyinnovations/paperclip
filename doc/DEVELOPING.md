@@ -985,6 +985,21 @@ look like a zero-loss restart.
 
 A healthy guarded deploy must compare the report against `/api/health` (`version` or `serverVersion`) and treat any `lostRunIds` entry as a continuity failure that needs recovery before marking deployment complete.
 
+### Letting runs finish before shutdown
+
+By default, SIGTERM interrupts every in-flight run (`server_shutdown_interrupted`,
+with the usual bounded retry). Set `PAPERCLIP_SHUTDOWN_RUN_DRAIN_TIMEOUT_SEC` to a
+positive number of seconds to let them finish first. The server closes run
+admission, so queued runs and new wakeups stay queued for the next server, and
+then waits up to that many seconds for this process's running runs to end. The
+HTTP API, `/api/health`, background workers and Stop keep working during the
+wait, but whether outside clients still reach a terminating instance depends on
+your load balancer (many stop routing to it at once). Runs still going at the deadline are interrupted exactly as without the
+setting. Native `paperclip_runner` runs are not waited for, because the drain
+suspends them for adoption. Give the process manager a stop timeout (for
+Kubernetes, `terminationGracePeriodSeconds`) of at least the timeout plus about
+two minutes for the rest of the shutdown.
+
 ### Recovering a deploy blocked by missing process metadata
 
 If the currently installed version already has a running local-agent heartbeat

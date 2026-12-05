@@ -241,6 +241,7 @@ vi.mock("../adapters/index.ts", async () => {
   };
 });
 
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import {
   INTERACTION_CONTINUATION_INFRA_RETRY_REASON,
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
@@ -1636,6 +1637,72 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
 
     return { companyId, agentId, runId, wakeupRequestId, issueId };
   }
+
+  it("lets runs finish inside the shutdown run drain window and interrupts only what is left", async () => {
+    const finishing = await seedQueuedIssueRunFixture();
+    const failing = await seedQueuedIssueRunFixture();
+    const stuck = await seedQueuedIssueRunFixture();
+    // A per-agent key satisfies the codex_local credential gate without a host login.
+    await db.update(agents).set({ adapterConfig: { env: { OPENAI_API_KEY: "test-placeholder" } } })
+      .where(inArray(agents.id, [finishing.agentId, failing.agentId, stuck.agentId]));
+    let releaseFinishing!: () => void;
+    let releaseFailing!: () => void;
+    const finishingGate = new Promise<void>(resolve => { releaseFinishing = resolve; });
+    const failingGate = new Promise<void>(resolve => { releaseFailing = resolve; });
+    const started = new Set<string>();
+    mockAdapterExecute.mockImplementation(async (input: AdapterExecutionContext) => {
+      started.add(input.runId);
+      if (input.runId === finishing.runId) await finishingGate;
+      else if (input.runId === failing.runId) {
+        await failingGate;
+        return { exitCode: 1, signal: null, timedOut: false, errorMessage: "Adapter failed",
+          provider: "test", model: "test-model" };
+      } else {
+        await new Promise<void>(resolve => {
+          if (input.signal?.aborted) resolve();
+          input.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { exitCode: null, signal: "SIGTERM", timedOut: false, errorMessage: "aborted",
+          provider: "test", model: "test-model" };
+      }
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+        summary: "Task completed.", provider: "test", model: "test-model" };
+    });
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await vi.waitFor(() => expect(started).toEqual(new Set([finishing.runId, failing.runId, stuck.runId])),
+      { timeout: 60_000 });
+    // Queued before the signal; must stay queued for the next server.
+    const late = await seedQueuedIssueRunFixture();
+
+    closeProcessRunAdmission();
+    try {
+      const wait = heartbeat.waitForRunningRunsToFinishForShutdown({ signal: "SIGTERM", timeoutMs: 15_000 });
+      await heartbeat.resumeQueuedRuns();
+      releaseFinishing();
+      releaseFailing();
+      const result = await wait;
+      expect(result).toMatchObject({ finishedDuringDrain: 2, stillRunningAtDeadline: 1,
+        stillRunningRunIds: [stuck.runId] });
+      expect(new Set(result.finishedRunIds)).toEqual(new Set([finishing.runId, failing.runId]));
+      expect(await heartbeat.getRun(finishing.runId)).toMatchObject({ status: "succeeded" });
+      expect(await heartbeat.getRun(failing.runId)).toMatchObject({ status: "failed", error: "Adapter failed" });
+      expect(await heartbeat.getRun(late.runId)).toMatchObject({ status: "queued" });
+      expect(started.has(late.runId)).toBe(false);
+
+      const drain = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date());
+      expect(drain.interruptedRunIds).toEqual([stuck.runId]);
+      await heartbeat.drainActiveRunExecutions();
+      expect(await heartbeat.getRun(stuck.runId)).toMatchObject({
+        status: "interrupted",
+        errorCode: "server_shutdown_interrupted",
+      });
+    } finally {
+      resetProcessRunAdmissionForTests();
+      releaseFinishing();
+      releaseFailing();
+    }
+  }, 120_000);
 
   it.each(["owned", "forged"] as const)("keeps unresolved-ref recovery and reporting while persisting only owned diagnostics: %s", async provenance => {
     const { companyId, agentId, issueId, runId, wakeupRequestId } = await seedQueuedIssueRunFixture();
