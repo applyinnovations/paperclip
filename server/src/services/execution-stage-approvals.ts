@@ -891,6 +891,18 @@ export async function countPendingExecutionStageApprovals(
     dismissals?: ReadonlyMap<string, number>;
   } = {},
 ): Promise<number> {
+  return (await listPendingExecutionStageApprovalIssueIds(db, companyId, options)).length;
+}
+
+/** Issues whose pending human stage the sidebar counts under `approvals`. */
+export async function listPendingExecutionStageApprovalIssueIds(
+  db: Db,
+  companyId: string,
+  options: {
+    readCondition?: SQL<boolean>;
+    dismissals?: ReadonlyMap<string, number>;
+  } = {},
+): Promise<string[]> {
   const rows = await db
     .select({
       id: issues.id,
@@ -908,7 +920,7 @@ export async function countPendingExecutionStageApprovals(
       ),
     );
 
-  let count = 0;
+  const issueIds: string[] = [];
   const dismissals = options.dismissals;
   for (const row of rows) {
     const stage = isPendingHumanExecutionStage(row);
@@ -918,9 +930,9 @@ export async function countPendingExecutionStageApprovals(
       const dismissedAt = dismissals.get(approvalKey);
       if (dismissedAt != null && dismissedAt >= row.updatedAt.getTime()) continue;
     }
-    count += 1;
+    issueIds.push(row.id);
   }
-  return count;
+  return issueIds;
 }
 
 export interface ResolveExecutionStageApprovalInput {
