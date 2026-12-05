@@ -1,6 +1,6 @@
 # Don't row-lock the parent task in the routine dispatch transaction (`lockTasks: false`)
 
-- Branch: `APP-3747-fix-routines-ts-cross-connection-self-deadlock-hanging-companies-lock-after-d2d37532`
+- Branch: `APP-3747-fix-routines-ts-cross-connection-self-deadlock-hanging-companies-lock-after-d2d37532` ([#309](https://github.com/applyinnovations/paperclip/pull/309))
 - Upstream status: Not yet offered; generic bug fix, upstream candidate (upstream `runRoutine` has the same shape)
 - Disposition: keep-minimal
 
