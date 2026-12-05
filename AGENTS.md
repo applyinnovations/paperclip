@@ -202,6 +202,29 @@ set `auto`; CI's serialized shards pass `--maxWorkers=1` and are unaffected.
 runtime service activation is already spawning" is load-sensitive: rerun it on
 its own before blaming a change for it.
 
+### Mandatory local dev loop in agent sandboxes
+
+- **Never run bare `pnpm test` or `pnpm test:run` in an agent sandbox.** The
+  unscoped full suite exhausts sandbox CPU/memory and runs without the clean
+  environment wrapper, so empty sandbox provider variables (such as
+  `OPENAI_BASE_URL=`) break module imports before tests start.
+- Follow the tight local verification loop instead of pushing repeatedly to
+  debug in CI:
+  1. Edit the code and run only the targeted test file(s) via the repository's
+     local dev wrapper (`dev.sh test <file>` when provided by the checkout's
+     local toolchain, or scoped `pnpm verify`).
+  2. Run the local scoped PR gate (`dev.sh pr-check`) before pushing so static
+     checks, scoped typecheck, and exact affected tests pass locally first.
+  3. When tests fail, iterate on only the failing files (`dev.sh retry-failed`)
+     until every previously failing file passes, then run one final clean
+     `pr-check` and push once.
+  4. Where the checkout provides a local `install-hooks` subcommand, install
+     the pre-push gate so unverified commits are caught locally (use
+     `ALLOW_WIP_PUSH=1` or a `wip:` / `wip(` commit prefix only for intentional
+     WIP saves).
+
+If anything cannot be run, explicitly report what was not run and why.
+
 ### Maps and Storybook
 
 The [feature map](maps/feature-map/README.md) and the sibling

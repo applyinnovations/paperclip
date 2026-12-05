@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pull request checks for the xlab branch. Run inside the .xlab toolchain:
-#   nix develop ./.xlab --command .xlab/ci.sh
+#   nix develop path:./.xlab --command .xlab/ci.sh
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 export COREPACK_HOME="${COREPACK_HOME:-$PWD/.xlab/.cache/corepack}"
@@ -19,8 +19,21 @@ export CI=true
 #                   lane that lists them
 scope=${CI_TEST_SCOPE:-full}
 workspace_concurrency=${CI_WORKSPACE_CONCURRENCY:-2}
+parallel_typecheck_and_test=${CI_PARALLEL_TYPECHECK_AND_TEST:-1}
+shard_total=${CI_TEST_SHARD_TOTAL:-1}
+shard_index=${CI_TEST_SHARD_INDEX:-1}
 run_static=true
 lane_steps=()
+
+if [[ ! "$shard_total" =~ ^[1-9][0-9]*$ ]]; then
+  echo "invalid CI_TEST_SHARD_TOTAL=${shard_total} (must be a positive integer)" >&2
+  exit 2
+fi
+if [[ ! "$shard_index" =~ ^[1-9][0-9]*$ ]] || (( shard_index < 1 || shard_index > shard_total )); then
+  echo "invalid CI_TEST_SHARD_INDEX=${shard_index} (must be 1..${shard_total})" >&2
+  exit 2
+fi
+
 case $scope in
   full | changed) ;;
   lane)
@@ -38,11 +51,73 @@ case $scope in
     ;;
 esac
 
+# Failure digest & temporary resource tracking.
+digest_dir=$(mktemp -d /tmp/ci-digest.XXXXXX)
+chmod 777 "$digest_dir"
+ci_current_step=""
+ci_failed_step=""
+ci_failed_code=0
+ci_failed_logs=()
+ci_failed_shards=()
+ci_failed_repro_cmds=()
+shm_tmp=""
+parallel_static_pid=""
+
+on_exit() {
+  local exit_code=$?
+  set +e
+  if [ -n "${parallel_static_pid:-}" ]; then
+    kill "$parallel_static_pid" 2>/dev/null || true
+    wait "$parallel_static_pid" 2>/dev/null || true
+    parallel_static_pid=""
+  fi
+  if [ "$exit_code" -ne 0 ] && [ -f .xlab/ci_failure_digest.py ]; then
+    local failed_step=${ci_failed_step:-${ci_current_step:-ci.sh}}
+    local digest_args=(
+      --step "$failed_step"
+      --exit-code "$exit_code"
+      --repo-root "$PWD"
+    )
+    if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
+      digest_args+=(--digest-dir "$digest_dir")
+    fi
+    if [ ${#ci_failed_logs[@]} -gt 0 ]; then
+      local log_file
+      for log_file in "${ci_failed_logs[@]}"; do
+        if [ -f "$log_file" ]; then
+          digest_args+=(--log-file "$log_file")
+        fi
+      done
+    fi
+    if [ ${#ci_failed_shards[@]} -gt 0 ]; then
+      local shard
+      for shard in "${ci_failed_shards[@]}"; do
+        digest_args+=(--failed-shard "$shard")
+      done
+    fi
+    if [ ${#ci_failed_repro_cmds[@]} -gt 0 ]; then
+      local repro_cmd
+      for repro_cmd in "${ci_failed_repro_cmds[@]}"; do
+        digest_args+=(--repro-cmd "$repro_cmd")
+      done
+    fi
+    python3 -I .xlab/ci_failure_digest.py "${digest_args[@]}" || true
+  fi
+  if [ -n "${digest_dir:-}" ] && [ -d "$digest_dir" ]; then
+    rm -rf "$digest_dir"
+  fi
+  if [ -n "${shm_tmp:-}" ] && [ -d "$shm_tmp" ]; then
+    rm -rf "$shm_tmp"
+  fi
+}
+trap on_exit EXIT
+
 # Upstream CI runs as an ordinary user on Ubuntu, and parts of the suite
 # assume it. Tekton's nix-v1 step runs this script as root (inside a user
 # namespace) on the nixos/nix image, which has no FHS loader and nothing in
-# /usr/bin. When the root filesystem is ours to change (CI, never a
-# workstation), make it look like upstream's runner instead of editing tests.
+# /usr/bin (and only /bin/sh in /bin). When the root filesystem is ours to
+# change (CI, never a workstation), make it look like upstream's usrmerged
+# Ubuntu runner instead of editing tests.
 fhs_ci=false
 if [ -w / ] && [ "$(id -u)" = 0 ] && [ -n "${XLAB_GLIBC:-}" ]; then
   fhs_ci=true
@@ -66,24 +141,34 @@ if $fhs_ci; then
     export PATH="/usr/local/xlab-sh:$PATH"
     [ -e /usr/bin/sh ] || ln -s "$dash_bin" /usr/bin/sh
   fi
-  # Tests start children with PATH=/usr/bin:/bin (git, bash, getconf, ps...).
+  # Tests and dependencies (such as embedded Postgres teardown calling /bin/ps
+  # and /bin/rm) start children with PATH=/usr/bin:/bin or invoke /bin/*
+  # directly. Mirror every /nix/store binary on PATH into both /usr/bin and
+  # /bin (when writable) for full Ubuntu FHS parity.
+  mkdir -p /usr/bin
+  link_bin=false
+  if [ -d /bin ] && [ -w /bin ]; then
+    link_bin=true
+  fi
   IFS=: read -ra path_dirs <<<"$PATH"
   for dir in "${path_dirs[@]}"; do
     case $dir in /nix/store/*) ;; *) continue ;; esac
     for bin in "$dir"/*; do
       name=${bin##*/}
-      if [ -x "$bin" ] && [ ! -e "/usr/bin/$name" ]; then ln -s "$bin" "/usr/bin/$name"; fi
+      if [ -x "$bin" ] && [ ! -d "$bin" ]; then
+        if [ ! -e "/usr/bin/$name" ] && [ ! -L "/usr/bin/$name" ]; then
+          ln -s "$bin" "/usr/bin/$name"
+        fi
+        if $link_bin && [ ! -e "/bin/$name" ] && [ ! -L "/bin/$name" ]; then
+          ln -s "$bin" "/bin/$name"
+        fi
+      fi
     done
   done
-  # Ubuntu merges /bin into /usr/bin; nixos/nix ships only /bin/sh. Upstream
-  # code and fixtures call tools by absolute /bin path: /bin/bash (sandbox
-  # run-log streaming), /bin/ps (packages/db test-process-tree.ts, which the
-  # shared-Postgres wrapper of every test-full shard polls on shutdown).
-  # Mirror the merge so every linked tool also answers at /bin/<name>.
-  for bin in /usr/bin/*; do
-    name=${bin##*/}
-    if [ -x "$bin" ] && [ ! -e "/bin/$name" ]; then ln -s "$bin" "/bin/$name"; fi
-  done
+  # Fallback in case bash lived outside /nix/store/*.
+  if $link_bin && [ ! -e /bin/bash ] && [ ! -L /bin/bash ] && [ -e /usr/bin/bash ]; then
+    ln -s /usr/bin/bash /bin/bash
+  fi
 fi
 
 # Runs and times a command, returning its status: under set -e a failed step
@@ -91,14 +176,151 @@ fi
 step() {
   local name=$1; shift
   local start=$SECONDS status=0
+  ci_current_step=$name
   echo "::: ${name}"
   "$@" || status=$?
   if [ "$status" = 0 ]; then
     echo "::: ${name} done in $((SECONDS - start))s"
+    ci_current_step=""
   else
     echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$name
+    ci_failed_code=$status
   fi
   return "$status"
+}
+
+# Like step(), but also tees stdout+stderr to a log file so the failure digest
+# can parse Vitest terminal output and crash excerpts even when no JSON report
+# was written (e.g., lane shards, full-suite runs, or early runner crashes).
+run_step_logged() {
+  local name=$1 log_file=$2; shift 2
+  local start=$SECONDS status=0
+  ci_current_step=$name
+  echo "::: ${name}"
+  "$@" 2>&1 | tee "$log_file" || status=$?
+  if [ "$status" = 0 ]; then
+    echo "::: ${name} done in $((SECONDS - start))s"
+    ci_current_step=""
+  else
+    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$name
+    ci_failed_code=$status
+  fi
+  return "$status"
+}
+
+# Pick /dev/shm for TMPDIR when it is writable, has >= 2 GiB free, and permits
+# executing small shim scripts (not mounted noexec), speeding up SQLite and
+# embedded-Postgres I/O without risking ENOSPC on default 64 MiB k8s /dev/shm.
+pick_fast_tmpdir() {
+  local fallback=$1
+  if [ "${CI_SHM_TMPDIR:-1}" != "1" ] || [ ! -d /dev/shm ] || [ ! -w /dev/shm ]; then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  local avail_kb=""
+  { read -r _; read -r _ _ _ avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null || true)
+  if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || (( avail_kb < 2097152 )); then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+  local probe
+  probe=$(mktemp -d /dev/shm/ci-test-tmp.XXXXXX 2>/dev/null) || {
+    printf '%s\n' "$fallback"
+    return 0
+  }
+  printf '#!/bin/sh\nexit 0\n' >"$probe/.exec-check"
+  chmod 700 "$probe/.exec-check"
+  if "$probe/.exec-check" 2>/dev/null; then
+    rm -f "$probe/.exec-check"
+    printf '%s\n' "$probe"
+  else
+    rm -rf "$probe"
+    printf '%s\n' "$fallback"
+  fi
+}
+
+# Deterministic 1-based round-robin sharding of a sorted array by name.
+shard_array() {
+  local -n _shard_src=$1
+  local _idx=$2 _total=$3
+  local _shard_out=() _shard_i
+  for ((_shard_i = 0; _shard_i < ${#_shard_src[@]}; _shard_i++)); do
+    if (( (_shard_i % _total) + 1 == _idx )); then
+      _shard_out+=("${_shard_src[_shard_i]}")
+    fi
+  done
+  _shard_src=("${_shard_out[@]}")
+}
+
+# The tests run as an unprivileged user when the script runs as root: embedded
+# Postgres refuses root, and file-mode and ownership checks differ under root.
+as_test_user=()
+test_user_prepared=false
+prepare_test_user() {
+  if $test_user_prepared; then
+    return 0
+  fi
+  test_user_prepared=true
+  if $fhs_ci; then
+    # Embedded Postgres' bundled ICU needs the distribution's libstdc++; its
+    # binaries search their own lib directory ($ORIGIN/../lib) first.
+    for lib in node_modules/.pnpm/@embedded-postgres+linux-x64@*/node_modules/@embedded-postgres/linux-x64/native/lib; do
+      if [ -d "$lib" ]; then ln -sf "$XLAB_LIBSTDCXX" "$lib/libstdc++.so.6"; fi
+    done
+    # The pod's volumes have an fsGroup, so their directories are setgid and
+    # new directories inherit it. Some tests reject setgid entries in trees
+    # they create (upstream's runner puts them under /tmp), so stop the
+    # inheritance at the roots and in the checkout.
+    chmod g-s /tmp
+    find . -type d -perm -2000 -exec chmod g-s {} +
+    # Its own HOME and TMPDIR: nix develop's TMPDIR is private to root.
+    test_root=$(mktemp -d /tmp/ci-test.XXXXXX)
+    mkdir "$test_root/home" "$test_root/tmp"
+    local test_tmpdir
+    test_tmpdir=$(pick_fast_tmpdir "$test_root/tmp")
+    if [ "$test_tmpdir" != "$test_root/tmp" ]; then
+      shm_tmp=$test_tmpdir
+      chmod g-s "$shm_tmp" 2>/dev/null || true
+      chmod 755 "$shm_tmp"
+      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
+    fi
+    grep -q '^ci-test:' /etc/passwd || echo "ci-test:x:1000:1000:CI tests:${test_root}/home:/bin/sh" >> /etc/passwd
+    grep -q '^ci-test:' /etc/group || echo 'ci-test:x:1000:' >> /etc/group
+    chmod 755 "$test_root"
+    chown -R 1000:1000 . "$test_root/home" "$test_root/tmp"
+    if [ -n "$shm_tmp" ]; then
+      chown 1000:1000 "$shm_tmp"
+    fi
+    # Root still reads the checkout below (git diff for pull requests).
+    git config --global --add safe.directory "$PWD"
+    # tini -s reaps orphaned test children, as an init would; nothing in the
+    # step does, and some tests wait for a killed child to disappear. The
+    # tests also run without the compiler variables the Nix shell exports
+    # (AR=ar, CC=gcc, ...): Ubuntu sets none, and the redactor masks their
+    # short values inside unrelated strings.
+    # nix-v1 mounts its scratch volume at /tmp, so the tests' temporary
+    # directories sit on a different filesystem from /. Git then stops its
+    # repository search at /tmp and reports "not a git repository (or any
+    # parent up to mount point /)" instead of "(or any of the parent
+    # directories)", which the server matches to recognise a plain directory.
+    # Upstream's /tmp is on the root filesystem; let Git search across mounts
+    # as it would there.
+    as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
+      -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
+      HOME="$test_root/home" TMPDIR="$test_tmpdir" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
+      setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
+  else
+    local fallback_tmp=${TMPDIR:-/tmp}
+    local fast_tmp
+    fast_tmp=$(pick_fast_tmpdir "$fallback_tmp")
+    if [ "$fast_tmp" != "$fallback_tmp" ]; then
+      shm_tmp=$fast_tmp
+      echo "::: using /dev/shm TMPDIR (${shm_tmp}) for test I/O"
+      as_test_user=(env TMPDIR="$shm_tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+    fi
+  fi
 }
 
 if $run_static; then
@@ -209,31 +431,213 @@ step install pnpm install --frozen-lockfile
 step preflight pnpm run preflight:workspace-links
 
 declare -A standalone_installed=()
+declare -A prebuilt_dist_packages=()
 
-if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
-  if [ "$needs_plugin_sdk_deps" = true ]; then
-    step prep-plugin-sdk pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+# Partition selected changed tests into vitest groups and apply optional sharding.
+server_tests=()
+other_workspace_tests=()
+runner_e2e_tests=()
+runner_e2e_node_tests=()
+declare -A standalone_tests=()
+partition_changed_tests() {
+  local members file dir
+  mapfile -t members < <(pnpm m ls --depth -1 --json | jq -r '.[].path')
+  server_tests=()
+  other_workspace_tests=()
+  runner_e2e_tests=()
+  runner_e2e_node_tests=()
+  standalone_tests=()
+  for file in "${tests[@]}"; do
+    # tests/runner-e2e is no root vitest project, and the root run drops its
+    # files without a word (APP-1274). They run under their own config, as
+    # `pnpm test:e2e:runner:unit` does; its node:test files run under node.
+    case $file in
+      tests/runner-e2e/*)
+        if grep -qE "from ['\"]node:test['\"]" "$file"; then
+          runner_e2e_node_tests+=("$file")
+        else
+          runner_e2e_tests+=("$file")
+        fi
+        continue
+        ;;
+    esac
+    dir=$(dirname "$file")
+    while [ "$dir" != . ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
+    if [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
+      standalone_tests[$dir]+="${file#"$dir"/}"$'\n'
+    elif [[ "$file" == server/* ]]; then
+      server_tests+=("$file")
+    else
+      other_workspace_tests+=("$file")
+    fi
+  done
+  if (( shard_total > 1 )); then
+    shard_array server_tests "$shard_index" "$shard_total"
+    shard_array other_workspace_tests "$shard_index" "$shard_total"
+    if (( shard_index != 1 )); then
+      runner_e2e_tests=()
+      runner_e2e_node_tests=()
+      standalone_tests=()
+    fi
+    echo "::: test shard ${shard_index}/${shard_total}: server=${#server_tests[@]} workspaces=${#other_workspace_tests[@]}"
   fi
-  if [ "$needs_runner_ts_deps" = true ] && [ "$needs_runner_rust" != true ]; then
-    step prep-runner-ts pnpm --filter @paperclipai/paperclip-runner run build:typescript
+}
+
+# Retry a failed changed test once, as upstream's PR lane does
+# (scripts/ci/vitest-retry.mjs): the first test in a file pays the cold Vite
+# transform of its imports inside its own timeout, which a loaded node pushes
+# past vitest's 5s default. The root config's retry reporter names every pass
+# that needed the retry. PAPERCLIP_VITEST_RETRY=0 turns it off.
+vitest_retry=(--retry="${PAPERCLIP_VITEST_RETRY:-1}")
+
+# Run changed vitest suites with JSON reporting for the CI failure digest.
+# Uses explicit `|| return $?` so it works safely under `|| test_status=$?`.
+run_changed_vitest_suites() {
+  local rc=0 log_file
+  if [ ${#server_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-server.log"
+    rc=0
+    run_step_logged "test server" "$log_file" "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" \
+      --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-server.json" \
+      "${server_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
   fi
+  if [ ${#other_workspace_tests[@]} -gt 0 ]; then
+    # Workspace projects outside server set no maxWorkers, so on a 32-core CI
+    # node Vitest would otherwise spawn 31 forks inside a 2-CPU pod.
+    log_file="$digest_dir/changed-workspaces.log"
+    rc=0
+    run_step_logged "test workspaces" "$log_file" "${as_test_user[@]}" \
+      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run "${vitest_retry[@]}" \
+      --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-workspaces.json" \
+      "${other_workspace_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-runner-e2e.log"
+    rc=0
+    run_step_logged "test runner-e2e" "$log_file" "${as_test_user[@]}" \
+      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
+      pnpm exec vitest run "${vitest_retry[@]}" --config tests/runner-e2e/vitest.config.ts \
+      --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-runner-e2e.json" \
+      "${runner_e2e_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-runner-e2e-node.log"
+    rc=0
+    run_step_logged "test runner-e2e node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#standalone_tests[@]} -gt 0 ]; then
+    local dir safe_dir
+    local -a files=()
+    for dir in "${!standalone_tests[@]}"; do
+      mapfile -t files < <(printf '%s' "${standalone_tests[$dir]}")
+      if [ -z "${standalone_installed[$dir]:-}" ]; then
+        step "install $dir" "${as_test_user[@]}" \
+          pnpm install --dir "$dir" --ignore-workspace --no-lockfile --no-frozen-lockfile || return $?
+        "${as_test_user[@]}" node scripts/link-plugin-dev-sdk.mjs || return $?
+      fi
+      safe_dir=${dir//\//-}
+      log_file="$digest_dir/changed-standalone-${safe_dir}.log"
+      rc=0
+      run_step_logged "test $dir" "$log_file" "${as_test_user[@]}" \
+        env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run "${vitest_retry[@]}" \
+        --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-standalone-${safe_dir}.json" \
+        "${files[@]}" || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        ci_failed_logs+=("$log_file")
+        return "$rc"
+      fi
+    done
+  fi
+  return 0
+}
+
+# Run scoped typecheck + build. In parallel mode, prep-plugin-sdk,
+# prep-runner-ts, and any dist-exporting packages have already been built
+# synchronously, and @paperclipai/server typecheck invokes typecheck-layers.mjs
+# directly so it does not re-emit packages/paperclip-runner/dist while vitest
+# imports it.
+server_typecheck_prefix="pnpm --filter @paperclipai/paperclip-runner run build:typescript && pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && "
+server_fast_typecheck_cmd=""
+if [ -f server/package.json ]; then
+  raw_server_tc=$(jq -r '.scripts.typecheck // ""' server/package.json)
+  if [[ "$raw_server_tc" == "${server_typecheck_prefix}"* ]]; then
+    server_fast_typecheck_cmd=${raw_server_tc#"$server_typecheck_prefix"}
+  fi
+fi
+
+run_scoped_static_and_build() {
+  local mode=$1 wc=$2 step_file=${3:-}
+  local rc=0
+
+  record_static_failure() {
+    local name=$1 code=$2
+    if [ -n "$step_file" ]; then
+      printf '%s\n' "$name" >"$step_file"
+    fi
+    return "$code"
+  }
+
   if $run_static; then
     if [ ${#tc_packages[@]} -gt 0 ]; then
-      tc_filters=()
-      for pkg in "${tc_packages[@]}"; do
-        tc_filters+=(--filter "$pkg")
-      done
-      step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
-        pnpm --workspace-concurrency="$workspace_concurrency" "${tc_filters[@]}" typecheck
+      if [ "$mode" = parallel ] && [ -n "$server_fast_typecheck_cmd" ]; then
+        local other_tc_filters=() has_server_tc=false pkg
+        for pkg in "${tc_packages[@]}"; do
+          if [ "$pkg" = "@paperclipai/server" ]; then
+            has_server_tc=true
+          else
+            other_tc_filters+=(--filter "$pkg")
+          fi
+        done
+        if [ ${#other_tc_filters[@]} -gt 0 ]; then
+          step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+            pnpm --workspace-concurrency="$wc" "${other_tc_filters[@]}" typecheck || {
+            rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
+          }
+        fi
+        if $has_server_tc; then
+          step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+            bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
+            rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
+          }
+        fi
+      else
+        local tc_filters=() pkg
+        for pkg in "${tc_packages[@]}"; do
+          tc_filters+=(--filter "$pkg")
+        done
+        step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+          pnpm --workspace-concurrency="$wc" "${tc_filters[@]}" typecheck || {
+          rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
+        }
+      fi
     else
       echo "::: typecheck skipped: no workspace packages affected"
     fi
   fi
+
   if [ ${#build_packages[@]} -gt 0 ]; then
-    other_build_filters=()
-    has_server_build=false
-    has_runner_build=false
+    local other_build_filters=() has_server_build=false has_runner_build=false pkg
     for pkg in "${build_packages[@]}"; do
+      if [ -n "${prebuilt_dist_packages[$pkg]:-}" ]; then
+        continue
+      fi
       if [ "$pkg" = "@paperclipai/server" ]; then
         has_server_build=true
       else
@@ -245,24 +649,134 @@ if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
     done
     if [ ${#other_build_filters[@]} -gt 0 ]; then
       step build env PAPERCLIP_TSC_EMIT_ONLY=1 \
-        pnpm --workspace-concurrency="$workspace_concurrency" "${other_build_filters[@]}" build
+        pnpm --workspace-concurrency="$wc" "${other_build_filters[@]}" build || {
+        rc=$?; record_static_failure "build" "$rc"; return "$rc"
+      }
     fi
     if [ "$needs_runner_rust" = true ] && ! $has_runner_build && ! $has_server_build; then
-      step "build @paperclipai/paperclip-runner" pnpm --filter @paperclipai/paperclip-runner build
+      step "build @paperclipai/paperclip-runner" pnpm --filter @paperclipai/paperclip-runner build || {
+        rc=$?; record_static_failure "build @paperclipai/paperclip-runner" "$rc"; return "$rc"
+      }
     fi
     if $has_server_build; then
+      local server_fast_cmd=""
       if [ "$needs_runner_rust" = true ]; then
-        step "build @paperclipai/server" env PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build
+        step "build @paperclipai/server" env PAPERCLIP_TSC_EMIT_ONLY=1 \
+          pnpm --filter @paperclipai/server build || {
+          rc=$?; record_static_failure "build @paperclipai/server" "$rc"; return "$rc"
+        }
       elif server_fast_cmd=$(python3 -I .xlab/ci_scope.py server-fast-build-cmd); then
         step "build @paperclipai/server (runner rust unchanged)" \
-          env PAPERCLIP_TSC_EMIT_ONLY=1 bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_cmd"
+          env PAPERCLIP_TSC_EMIT_ONLY=1 bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_cmd" || {
+          rc=$?; record_static_failure "build @paperclipai/server (runner rust unchanged)" "$rc"; return "$rc"
+        }
       else
-        step "build @paperclipai/server" env PAPERCLIP_TSC_EMIT_ONLY=1 pnpm --filter @paperclipai/server build
+        step "build @paperclipai/server" env PAPERCLIP_TSC_EMIT_ONLY=1 \
+          pnpm --filter @paperclipai/server build || {
+          rc=$?; record_static_failure "build @paperclipai/server" "$rc"; return "$rc"
+        }
       fi
     fi
   else
     echo "::: build skipped: no workspace packages affected"
   fi
+  return 0
+}
+
+if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
+  if [ "$needs_plugin_sdk_deps" = true ]; then
+    step prep-plugin-sdk pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+  fi
+  if [ "$needs_runner_ts_deps" = true ] && [ "$needs_runner_rust" != true ]; then
+    step prep-runner-ts pnpm --filter @paperclipai/paperclip-runner run build:typescript
+  fi
+
+  # Overlap typecheck+build with vitest on a single pod when safe: vitest
+  # executes workspace .ts directly and only needs the prep steps above, so
+  # overlapping the ~4m typecheck with the ~4m server tests cuts wall time
+  # without paying a second cold install/pod startup.
+  use_parallel=false
+  if [[ "$parallel_typecheck_and_test" =~ ^(1|true)$ ]] \
+    && [ "$needs_runner_rust" != true ] \
+    && [ ${#tests[@]} -gt 0 ] \
+    && [ ${#standalone_dirs[@]} -eq 0 ]; then
+    has_static_or_build=false
+    if ($run_static && [ ${#tc_packages[@]} -gt 0 ]) || [ ${#build_packages[@]} -gt 0 ]; then
+      has_static_or_build=true
+    fi
+    server_tc_safe=true
+    if [ ${#tc_packages[@]} -gt 0 ]; then
+      for pkg in "${tc_packages[@]}"; do
+        if [ "$pkg" = "@paperclipai/server" ]; then
+          if [ "$needs_plugin_sdk_deps" != true ] || [ "$needs_runner_ts_deps" != true ] || [ -z "$server_fast_typecheck_cmd" ]; then
+            server_tc_safe=false
+          fi
+          break
+        fi
+      done
+    fi
+    if $has_static_or_build && $server_tc_safe; then
+      use_parallel=true
+    fi
+  fi
+
+  if $use_parallel; then
+    # Build any dist-exporting package synchronously before forking so build
+    # never overwrites dist/*.js while vitest is importing it.
+    if [ ${#build_packages[@]} -gt 0 ]; then
+      for dist_pkg in "@paperclipai/plugin-sdk" "@paperclipai/paperclip-eval-kernel"; do
+        for pkg in "${build_packages[@]}"; do
+          if [ "$pkg" = "$dist_pkg" ]; then
+            step "build ${dist_pkg} (pre-parallel)" env PAPERCLIP_TSC_EMIT_ONLY=1 \
+              pnpm --filter "$dist_pkg" build
+            prebuilt_dist_packages[$dist_pkg]=1
+            break
+          fi
+        done
+      done
+    fi
+
+    prepare_test_user
+    partition_changed_tests
+
+    parallel_static_log="$digest_dir/parallel-static.log"
+    parallel_static_step_file="$digest_dir/parallel-static-failed-step.txt"
+    parallel_wc=${CI_PARALLEL_WORKSPACE_CONCURRENCY:-1}
+    echo "::: overlapping typecheck+build (workspace-concurrency=${parallel_wc}) with vitest"
+    (
+      trap - EXIT
+      exec >"$parallel_static_log" 2>&1
+      run_scoped_static_and_build parallel "$parallel_wc" "$parallel_static_step_file"
+    ) &
+    parallel_static_pid=$!
+
+    test_status=0
+    run_changed_vitest_suites || test_status=$?
+
+    static_status=0
+    wait "$parallel_static_pid" || static_status=$?
+    parallel_static_pid=""
+
+    echo "::: --- parallel typecheck+build output ---"
+    cat "$parallel_static_log"
+    echo "::: --- end parallel typecheck+build output ---"
+
+    if [ "$static_status" -ne 0 ] && [ "$test_status" -ne 0 ]; then
+      static_step=$(cat "$parallel_static_step_file" 2>/dev/null || echo "typecheck/build")
+      ci_failed_step="${static_step} + ${ci_failed_step:-test}"
+      ci_failed_logs+=("$parallel_static_log")
+      exit "$test_status"
+    elif [ "$static_status" -ne 0 ]; then
+      ci_failed_step=$(cat "$parallel_static_step_file" 2>/dev/null || echo "typecheck/build")
+      ci_failed_logs+=("$parallel_static_log")
+      exit "$static_status"
+    elif [ "$test_status" -ne 0 ]; then
+      exit "$test_status"
+    fi
+    exit 0
+  fi
+
+  run_scoped_static_and_build sequential "$workspace_concurrency"
   for dir in "${standalone_dirs[@]}"; do
     step "install $dir" pnpm install --dir "$dir" --ignore-workspace --no-lockfile --no-frozen-lockfile
     node scripts/link-plugin-dev-sdk.mjs
@@ -288,137 +802,57 @@ if [ "$scope" = changed ] && [ ${#tests[@]} -eq 0 ]; then
   exit 0
 fi
 
-# The tests run as this user when the script runs as root: embedded Postgres
-# refuses root, and file-mode and ownership checks differ under root.
-as_test_user=()
-if $fhs_ci; then
-  # Embedded Postgres' bundled ICU needs the distribution's libstdc++; its
-  # binaries search their own lib directory ($ORIGIN/../lib) first.
-  for lib in node_modules/.pnpm/@embedded-postgres+linux-x64@*/node_modules/@embedded-postgres/linux-x64/native/lib; do
-    if [ -d "$lib" ]; then ln -sf "$XLAB_LIBSTDCXX" "$lib/libstdc++.so.6"; fi
-  done
-  # The pod's volumes have an fsGroup, so their directories are setgid and
-  # new directories inherit it. Some tests reject setgid entries in trees
-  # they create (upstream's runner puts them under /tmp), so stop the
-  # inheritance at the roots and in the checkout.
-  chmod g-s /tmp
-  find . -type d -perm -2000 -exec chmod g-s {} +
-  # Its own HOME and TMPDIR: nix develop's TMPDIR is private to root.
-  test_root=$(mktemp -d /tmp/ci-test.XXXXXX)
-  mkdir "$test_root/home" "$test_root/tmp"
-  grep -q '^ci-test:' /etc/passwd || echo "ci-test:x:1000:1000:CI tests:${test_root}/home:/bin/sh" >> /etc/passwd
-  grep -q '^ci-test:' /etc/group || echo 'ci-test:x:1000:' >> /etc/group
-  chmod 755 "$test_root"
-  chown -R 1000:1000 . "$test_root/home" "$test_root/tmp"
-  # Root still reads the checkout below (git diff for pull requests).
-  git config --global --add safe.directory "$PWD"
-  # tini -s reaps orphaned test children, as an init would; nothing in the
-  # step does, and some tests wait for a killed child to disappear. The
-  # tests also run without the compiler variables the Nix shell exports
-  # (AR=ar, CC=gcc, ...): Ubuntu sets none, and the redactor masks their
-  # short values inside unrelated strings.
-  # nix-v1 mounts its scratch volume at /tmp, so the tests' temporary
-  # directories sit on a different filesystem from /. Git then stops its
-  # repository search at /tmp and reports "not a git repository (or any
-  # parent up to mount point /)" instead of "(or any of the parent
-  # directories)", which the server matches to recognise a plain directory.
-  # Upstream's /tmp is on the root filesystem; let Git search across mounts
-  # as it would there.
-  as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
-    -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
-    HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
-    setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
-fi
+prepare_test_user
 
 # Pull requests run the test files they add or change. Import-graph selection
 # (vitest --changed) still picks most of the suite for any server change, and
 # the full suite takes hours on one pod, so it runs nightly from
 # .xlab/tekton/test-full.yaml, spread over lanes, and before a deploy.
 if [ "$scope" = changed ]; then
-  # Retry a failed test once, as upstream's PR lane does
-  # (scripts/ci/vitest-retry.mjs): the first test in a file pays the cold Vite
-  # transform of its imports inside its own timeout, which a loaded node pushes
-  # past vitest's 5s default. The root config's retry reporter names every pass
-  # that needed the retry. PAPERCLIP_VITEST_RETRY=0 turns it off.
-  export PAPERCLIP_VITEST_RETRY="${PAPERCLIP_VITEST_RETRY:-1}"
-  vitest_retry=(--retry="$PAPERCLIP_VITEST_RETRY")
-  # Packages excluded from the pnpm workspace (sandbox providers) install
-  # standalone without a lockfile, as upstream builds them, and run their own
-  # vitest config; the root vitest projects do not include them.
-  mapfile -t members < <(pnpm m ls --depth -1 --json | jq -r '.[].path')
-  server_tests=()
-  other_workspace_tests=()
-  runner_e2e_tests=()
-  runner_e2e_node_tests=()
-  declare -A standalone_tests=()
-  for file in "${tests[@]}"; do
-    # tests/runner-e2e is no root vitest project, and the root run drops its
-    # files without a word (APP-1274). They run under their own config, as
-    # `pnpm test:e2e:runner:unit` does; its node:test files run under node.
-    case $file in
-      tests/runner-e2e/*)
-        if grep -qE "from ['\"]node:test['\"]" "$file"; then
-          runner_e2e_node_tests+=("$file")
-        else
-          runner_e2e_tests+=("$file")
-        fi
-        continue
-        ;;
-    esac
-    dir=$(dirname "$file")
-    while [ "$dir" != . ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
-    if [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
-      standalone_tests[$dir]+="${file#"$dir"/}"$'\n'
-    elif [[ "$file" == server/* ]]; then
-      server_tests+=("$file")
-    else
-      other_workspace_tests+=("$file")
-    fi
-  done
-  if [ ${#server_tests[@]} -gt 0 ]; then
-    step "test server" "${as_test_user[@]}" pnpm exec vitest run "${vitest_retry[@]}" "${server_tests[@]}"
-  fi
-  if [ ${#other_workspace_tests[@]} -gt 0 ]; then
-    # Workspace projects outside server set no maxWorkers, so on a 32-core CI
-    # node Vitest would otherwise spawn 31 forks inside a 2-CPU pod.
-    step "test workspaces" "${as_test_user[@]}" \
-      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run "${vitest_retry[@]}" "${other_workspace_tests[@]}"
-  fi
-  if [ ${#runner_e2e_tests[@]} -gt 0 ]; then
-    step "test runner-e2e" "${as_test_user[@]}" \
-      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
-      pnpm exec vitest run "${vitest_retry[@]}" --config tests/runner-e2e/vitest.config.ts "${runner_e2e_tests[@]}"
-  fi
-  if [ ${#runner_e2e_node_tests[@]} -gt 0 ]; then
-    step "test runner-e2e node" "${as_test_user[@]}" node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}"
-  fi
-  for dir in "${!standalone_tests[@]}"; do
-    mapfile -t files < <(printf '%s' "${standalone_tests[$dir]}")
-    if [ -z "${standalone_installed[$dir]:-}" ]; then
-      step "install $dir" "${as_test_user[@]}" pnpm install --dir "$dir" --ignore-workspace --no-lockfile --no-frozen-lockfile
-      "${as_test_user[@]}" node scripts/link-plugin-dev-sdk.mjs
-    fi
-    step "test $dir" "${as_test_user[@]}" \
-      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm --dir "$dir" exec vitest run "${vitest_retry[@]}" "${files[@]}"
-  done
+  partition_changed_tests
+  run_changed_vitest_suites
 elif [ "$scope" = lane ]; then
   # The shards are upstream's PR-lane shards, which run with one Vitest retry
   # (scripts/ci/vitest-retry.mjs reads this; it defaults to 0 outside GitHub's
   # PR workflow). Lanes share a node, so give them the same safety net.
   export PAPERCLIP_VITEST_RETRY="${PAPERCLIP_VITEST_RETRY:-1}"
+  # A retry does not cover hooks: a server beforeAll that reloads the route
+  # graph cold can cross the 30s hookTimeout on a shared node. Read by
+  # server/vitest.config.ts.
+  export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-60000}"
   # Every shard runs even after one fails, so one failure cannot hide the
-  # rest (pnpm test:run stops at its first failed group).
+  # rest (pnpm test:run stops at its first failed group). Each shard's output
+  # is teed into $digest_dir so the EXIT trap failure digest always receives
+  # Vitest test failures, crash excerpts, and exact repro commands.
   failed=()
+  shard_idx=0
   for entry in "${lane_steps[@]}"; do
     [ "$entry" != static ] || continue
+    shard_idx=$((shard_idx + 1))
     label=${entry%%$'\t'*}
-    read -ra shard_command <<<"${entry#*$'\t'}"
-    step "test ${label}" "${as_test_user[@]}" "${shard_command[@]}" || failed+=("$label")
+    shard_cmd_str=${entry#*$'\t'}
+    read -ra shard_command <<<"$shard_cmd_str"
+    safe_label=$(printf '%s' "$label" | tr -cs 'A-Za-z0-9._-' '-')
+    shard_log="$digest_dir/shard-${shard_idx}-${safe_label}.log"
+    if ! run_step_logged "test ${label}" "$shard_log" "${as_test_user[@]}" "${shard_command[@]}"; then
+      failed+=("$label")
+      ci_failed_logs+=("$shard_log")
+      ci_failed_repro_cmds+=(".xlab/dev.sh run ${shard_cmd_str}")
+    fi
   done
   if [ ${#failed[@]} -gt 0 ]; then
     printf '::: failed shard: %s\n' "${failed[@]}"
+    ci_failed_shards=("${failed[@]}")
+    ci_failed_step="lane ${CI_TEST_LANE}"
     exit 1
   fi
 else
-  step test "${as_test_user[@]}" pnpm test:run
+  full_log="$digest_dir/full-test.log"
+  full_rc=0
+  run_step_logged test "$full_log" "${as_test_user[@]}" pnpm test:run || full_rc=$?
+  if [ "$full_rc" -ne 0 ]; then
+    ci_failed_logs+=("$full_log")
+    ci_failed_repro_cmds+=(".xlab/dev.sh run pnpm test:run")
+    exit "$full_rc"
+  fi
 fi

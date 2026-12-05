@@ -23,6 +23,7 @@ import {
   startTestPostgresDatabase,
   testPostgresAdminUrl,
 } from "./test-postgres-admin.js";
+import { resolveEmbeddedPostgresTempRoot } from "./test-embedded-postgres-temp-root.js";
 
 // Time budget (ms) for a vitest test in the embedded-Postgres cost class: a
 // test that starts an embedded Postgres cluster and runs migrations. Measured
@@ -41,6 +42,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => TestPostgresInstance;
@@ -126,10 +128,30 @@ async function getAvailablePort(): Promise<number> {
 
 const EMBEDDED_POSTGRES_USER = "paperclip";
 const EMBEDDED_POSTGRES_PASSWORD = "paperclip";
-const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C"];
+const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C", "--no-sync"];
+// Ephemeral test clusters are discarded on teardown and never need crash
+// recovery. Disabling fsync, synchronous_commit, and full_page_writes avoids
+// per-transaction disk flushes during migrations and tests while keeping full
+// transactional visibility and isolation for every connection.
+const EMBEDDED_POSTGRES_POSTGRES_FLAGS = [
+  "-c", "fsync=off",
+  "-c", "synchronous_commit=off",
+  "-c", "full_page_writes=off",
+];
 
-async function createEmbeddedPostgresTestInstance(tempDirPrefix: string) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+let tempRootResolver: () => string = () => resolveEmbeddedPostgresTempRoot();
+
+export function __setEmbeddedPostgresTempRootResolverForTests(
+  resolver: (() => string) | null,
+): void {
+  tempRootResolver = resolver ?? (() => resolveEmbeddedPostgresTempRoot());
+}
+
+async function createEmbeddedPostgresTestInstance(
+  tempDirPrefix: string,
+  tempRoot: string = tempRootResolver(),
+) {
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, tempDirPrefix));
   try {
     return await createEmbeddedPostgresTestInstanceAt(dataDir);
   } catch (error) {
@@ -156,6 +178,7 @@ async function createEmbeddedPostgresTestInstanceAt(dataDir: string) {
     port,
     persistent: true,
     initdbFlags: EMBEDDED_POSTGRES_INITDB_FLAGS,
+    postgresFlags: EMBEDDED_POSTGRES_POSTGRES_FLAGS,
     onLog: (message) => logBuffer.append(message),
     onError: (message) => logBuffer.append(message),
   }), dataDir);
@@ -234,6 +257,7 @@ function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgre
 async function startEmbeddedPostgresWithRetry(
   tempDirPrefix: string,
   options?: EmbeddedPostgresTestDatabaseOptions,
+  tempRoot?: string,
 ): Promise<{
   port: number;
   dataDir: string;
@@ -242,7 +266,7 @@ async function startEmbeddedPostgresWithRetry(
   let lastError = new Error("embedded Postgres startup failed");
 
   for (let attempt = 1; attempt <= EMBEDDED_POSTGRES_START_MAX_ATTEMPTS; attempt += 1) {
-    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix);
+    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix, tempRoot);
     try {
       await created.instance.initialise();
       applyPostgresConfigOverrides(created.dataDir, options);
@@ -378,7 +402,7 @@ function templateOwnerTag(): string {
 }
 
 function templateRootDir(): string {
-  return path.join(os.tmpdir(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
+  return path.join(tempRootResolver(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
 }
 
 // Why `dir` cannot be trusted as a private directory of the current user, or
@@ -498,8 +522,13 @@ async function stopForTemplatePublish(instance: EmbeddedPostgresInstance): Promi
 // callers then use the fresh path for this process.
 async function buildEmbeddedPostgresTemplate(templateDir: string): Promise<boolean> {
   const rootDir = path.dirname(templateDir);
+  // Build inside the template cache root so atomic `fs.renameSync` into
+  // `templateDir` stays on the same filesystem even if `/dev/shm` free space
+  // changes between destination selection and builder creation.
   const { port, dataDir, instance } = await startEmbeddedPostgresWithRetry(
     "paperclip-embedded-postgres-template-build-",
+    undefined,
+    rootDir,
   );
   let published = false;
   try {
@@ -578,7 +607,7 @@ async function startEmbeddedPostgresFromTemplateWithRetry(
     if (!isUsableTemplate(templateDir)) {
       throw new Error(`embedded Postgres template ${templateDir} is no longer usable`);
     }
-    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+    const rootDir = fs.mkdtempSync(path.join(tempRootResolver(), tempDirPrefix));
     const dataDir = path.join(rootDir, "data");
     let created: Awaited<ReturnType<typeof createEmbeddedPostgresTestInstanceAt>> | null = null;
     try {
@@ -616,6 +645,8 @@ export const __startEmbeddedPostgresWithRetryForTests = startEmbeddedPostgresWit
 export const __embeddedPostgresStartMaxAttemptsForTests = EMBEDDED_POSTGRES_START_MAX_ATTEMPTS;
 export const __embeddedPostgresTemplateRootDirForTests = templateRootDir;
 export const __isUsableEmbeddedPostgresTemplateForTests = isUsableTemplate;
+export const __embeddedPostgresInitdbFlagsForTests = EMBEDDED_POSTGRES_INITDB_FLAGS;
+export const __embeddedPostgresPostgresFlagsForTests = EMBEDDED_POSTGRES_POSTGRES_FLAGS;
 export function __lastEmbeddedPostgresStartModeForTests(): EmbeddedPostgresStartMode | null {
   return lastStartMode;
 }
