@@ -2037,6 +2037,10 @@ export function routineService(
             priority: input.routine.priority,
             assigneeAgentId,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
+            // APP-3747: the dispatch check above reads the parent unlocked; create re-checks this actor
+            // against the current parent under its lock, in the transaction that inserts the child.
+            interactionActor: interactionActorAgentId
+              ? { agentId: interactionActorAgentId, companyId: interactionActorCompanyId } : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
             trustExplicitResponsibleUserId: true,
