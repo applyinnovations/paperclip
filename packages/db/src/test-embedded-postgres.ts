@@ -236,6 +236,14 @@ const EMBEDDED_POSTGRES_START_MAX_ATTEMPTS = 5;
 
 export type EmbeddedPostgresTestDatabaseOptions = {
   maxConnections?: number;
+  /**
+   * Fork (app-2804): `cleanup()` renames the stopped cluster's directory and
+   * deletes it in the background, so a suite's teardown hook does not wait on a
+   * delete of hundreds of thousands of relation files. Default true. A
+   * process that exits right after cleanup (the `test:postgres` wrapper) sets
+   * false, so the directory is gone before it exits, as upstream does.
+   */
+  removeDataDirInBackground?: boolean;
 };
 
 function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgresTestDatabaseOptions): void {
@@ -756,7 +764,9 @@ export async function startEmbeddedPostgresTestDatabase(
         // a null socket.
         try { await closeRegisteredClients(connectionString); }
         finally {
-          await stopEmbeddedPostgresBounded(instance, () => discardTestDirInBackground(dataDir, cleanupEmbeddedPostgresTestDirs));
+          await stopEmbeddedPostgresBounded(instance, () => options?.removeDataDirInBackground === false
+            ? cleanupEmbeddedPostgresTestDirs(dataDir)
+            : discardTestDirInBackground(dataDir, cleanupEmbeddedPostgresTestDirs));
         }
       },
     };
