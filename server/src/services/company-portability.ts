@@ -123,6 +123,7 @@ import {
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import { importUpdatedAgentInstructions, type ImportInstructionActor } from "./company-import-instructions.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -769,6 +770,8 @@ type ImportBehaviorOptions = {
   pauseAutomations?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
+  /** Importing request's actor; commits versioned instructions of updated agents. */
+  instructionActor?: ImportInstructionActor | null;
 };
 
 type AgentLike = {
@@ -5992,15 +5995,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               });
               continue;
             }
-            try {
-              const materialized = await instructions.materializeManagedBundle(updated, bundleFiles, {
-                clearLegacyPromptTemplate: true,
-                replaceExisting: true,
-              });
-              updated = await agents.update(updated.id, { adapterConfig: materialized.adapterConfig }) ?? updated;
-            } catch (err) {
-              warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
-            }
+            const importedInstructions = await importUpdatedAgentInstructions(db, { instructions, updateAgent: agents.update }, {
+              agent: updated, existing: existingImportAgent, files: bundleFiles, slug: manifestAgent.slug,
+              actor: options?.instructionActor, actorUserId, warnings,
+            });
+            updated = importedInstructions.agent;
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
               updated.id,
@@ -6021,6 +6020,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               action: "updated",
               name: updated.name,
               reason: planAgent.reason,
+              ...importedInstructions.outcome,
             });
             continue;
           }
