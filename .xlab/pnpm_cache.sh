@@ -386,6 +386,46 @@ cmd_restore() {
     expected_fod=$(fod_out_path "$pinned_hash" 2>/dev/null || true)
   fi
 
+  # Fast path: parallel HTTP Range streaming directly from niks3 with full
+  # NAR SHA-256 verification against the pinned FOD outputHash (APP-3405).
+  # Overlaps download + extraction (~9-14s vs ~50-75s single-stream) and saves
+  # 874 MiB of /nix disk. Falls through cleanly to nix-store --realise on any
+  # miss, non-HTTP substituter, or test stub.
+  if [ "${XLAB_PNPM_STREAM_RESTORE:-1}" != "0" ] \
+    && [ -n "$expected_fod" ] \
+    && [ ! -f "$expected_fod/pnpm-store.tar.zst" ] \
+    && [ -f "$script_dir/pnpm_cache_stream.py" ] \
+    && command -v python3 >/dev/null 2>&1 \
+    && command -v zstd >/dev/null 2>&1; then
+    local stream_subs=""
+    if [ -n "${XLAB_PNPM_CACHE_SUBSTITUTERS:-}" ]; then
+      stream_subs=$XLAB_PNPM_CACHE_SUBSTITUTERS
+    elif command -v nix >/dev/null 2>&1; then
+      local s1="" s2=""
+      s1=$(nix config show substituters 2>/dev/null || true)
+      s2=$(nix config show extra-substituters 2>/dev/null || true)
+      stream_subs="${s1} ${s2}"
+    fi
+    if [[ "$stream_subs" == *http://* ]] || [[ "$stream_subs" == *https://* ]]; then
+      local stream_src=""
+      if stream_src=$(python3 -I "$script_dir/pnpm_cache_stream.py" \
+        --store-path "$expected_fod" \
+        --output-hash "$pinned_hash" \
+        --dest "$store_dir" \
+        --substituters "$stream_subs") && [ -n "$stream_src" ]; then
+        local elapsed=$((SECONDS - start))
+        if [ "$actual_manifests" = "$pinned_manifests" ]; then
+          log "restored exact store via parallel stream from $stream_src into $store_dir in ${elapsed}s (offline-ready)"
+          write_restore_status exact
+        else
+          log "restored partial store via parallel stream from $stream_src into $store_dir in ${elapsed}s (stale hash: manifests changed since pin; pnpm will fetch delta)"
+          write_restore_status partial
+        fi
+        return 0
+      fi
+    fi
+  fi
+
   if [ "$prefetch_state" = "ok" ] && [ -n "$prefetch_path" ] && [ "$prefetch_path" = "$expected_fod" ] && [ -f "$prefetch_path/pnpm-store.tar.zst" ]; then
     archive="$prefetch_path/pnpm-store.tar.zst"
     source_desc="$prefetch_path"

@@ -964,6 +964,183 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
             self.assertNotEqual(res_fail.returncode, 0)
             self.assertIn("req-pkg@1.0.0 postinstall failed", res_fail.stderr)
 
+    def test_pnpm_cache_stream_parallel_range_verify_and_tamper_rejection(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd not on PATH")
+        import base64
+        import hashlib
+        import http.server
+        import importlib.util
+        import struct
+        import threading
+
+        stream_script = REPO_ROOT / ".xlab" / "pnpm_cache_stream.py"
+        spec = importlib.util.spec_from_file_location("pnpm_cache_stream", stream_script)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def nar_str(b: bytes) -> bytes:
+            pad = (-len(b)) % 8
+            return struct.pack("<Q", len(b)) + b + (b"\x00" * pad)
+
+        def build_nar(files: dict[bytes, bytes]) -> bytes:
+            parts = [nar_str(b"nix-archive-1"), nar_str(b"("), nar_str(b"type"), nar_str(b"directory")]
+            for name in sorted(files):
+                parts.extend([
+                    nar_str(b"entry"),
+                    nar_str(b"("),
+                    nar_str(b"name"),
+                    nar_str(name),
+                    nar_str(b"node"),
+                    nar_str(b"("),
+                    nar_str(b"type"),
+                    nar_str(b"regular"),
+                    nar_str(b"contents"),
+                    nar_str(files[name]),
+                    nar_str(b")"),
+                    nar_str(b")"),
+                ])
+            parts.append(nar_str(b")"))
+            return b"".join(parts)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            src_store = tmp / "src-store"
+            (src_store / "v3" / "files" / "ab").mkdir(parents=True)
+            sample_file = src_store / "v3" / "files" / "ab" / "hello.txt"
+            sample_file.write_text("cached-payload" * 1000, encoding="utf-8")
+            sample_file.chmod(0o444)
+            archive = tmp / "pnpm-store.tar.zst"
+            _make_zst_archive(src_store, archive)
+
+            nar_bytes = build_nar({b".store-version": b"v3\n", b"pnpm-store.tar.zst": archive.read_bytes()})
+            nar_digest = hashlib.sha256(nar_bytes).digest()
+            output_hash = "sha256-" + base64.b64encode(nar_digest).decode("ascii")
+            nix32 = mod.sha256_to_nix32(nar_digest)
+            store_hash = "a" * 32
+            store_path = f"/nix/store/{store_hash}-paperclip-pnpm-deps"
+
+            zst_proc = subprocess.run(["zstd", "-q", "--stdout"], input=nar_bytes, capture_output=True, check=True)
+            nar_zst = zst_proc.stdout
+            narinfo_body = (
+                f"StorePath: {store_path}\n"
+                f"URL: nar/test.nar.zst\n"
+                f"Compression: zstd\n"
+                f"NarHash: sha256:{nix32}\n"
+            ).encode("utf-8")
+
+            tamper_mode = {"enabled": False}
+
+            class RangeHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    pass
+
+                def _payload(self):
+                    if self.path == f"/{store_hash}.narinfo":
+                        return narinfo_body
+                    if self.path == "/nar/test.nar.zst":
+                        if tamper_mode["enabled"]:
+                            bad_nar = build_nar({b".store-version": b"v9\n", b"pnpm-store.tar.zst": archive.read_bytes()})
+                            return subprocess.run(["zstd", "-q", "--stdout"], input=bad_nar, capture_output=True, check=True).stdout
+                        return nar_zst
+                    return None
+
+                def do_HEAD(self):
+                    data = self._payload()
+                    if data is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+
+                def do_GET(self):
+                    data = self._payload()
+                    if data is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    rng = self.headers.get("Range")
+                    if rng and rng.startswith("bytes="):
+                        s_str, e_str = rng[6:].split("-", 1)
+                        s, e = int(s_str), int(e_str)
+                        slice_data = data[s : e + 1]
+                        self.send_response(206)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {s}-{e}/{len(data)}")
+                        self.send_header("Content-Length", str(len(slice_data)))
+                        self.end_headers()
+                        self.wfile.write(slice_data)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                dest_ok = tmp / "restored-ok"
+                res_ok = subprocess.run(
+                    [
+                        "python3",
+                        str(stream_script),
+                        "--store-path",
+                        store_path,
+                        "--output-hash",
+                        output_hash,
+                        "--dest",
+                        str(dest_ok),
+                        "--substituters",
+                        base_url,
+                        "--workers",
+                        "4",
+                        "--chunk-mib",
+                        "1",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                self.assertEqual(res_ok.stdout.strip(), f"{base_url}/{store_hash}")
+                restored_file = dest_ok / "v3" / "files" / "ab" / "hello.txt"
+                self.assertEqual(restored_file.read_text(encoding="utf-8"), "cached-payload" * 1000)
+                self.assertTrue(restored_file.stat().st_mode & stat.S_IWUSR)
+
+                # Tampered NAR payload must fail SHA-256 verification and clean destination.
+                tamper_mode["enabled"] = True
+                dest_bad = tmp / "restored-bad"
+                res_bad = subprocess.run(
+                    [
+                        "python3",
+                        str(stream_script),
+                        "--store-path",
+                        store_path,
+                        "--output-hash",
+                        output_hash,
+                        "--dest",
+                        str(dest_bad),
+                        "--substituters",
+                        base_url,
+                        "--workers",
+                        "2",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res_bad.returncode, 0)
+                self.assertIn("NAR SHA-256 mismatch", res_bad.stderr)
+                self.assertFalse(dest_bad.exists())
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

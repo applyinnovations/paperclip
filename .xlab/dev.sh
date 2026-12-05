@@ -72,28 +72,6 @@ needs_rust_for_args() {
   return 1
 }
 
-maybe_start_pnpm_prefetch() {
-  [ "${XLAB_PNPM_CACHE:-1}" != "0" ] || return 0
-  [ -x "$root/.xlab/pnpm_cache.sh" ] || return 0
-  [ -z "${XLAB_PNPM_PREFETCH_LOCK:-}" ] || return 0
-  command -v flock >/dev/null 2>&1 || return 0
-  local store_dir=${npm_config_store_dir:-"${XDG_DATA_HOME:-$HOME/.local/share}/pnpm/store"}
-  if [ -d "$store_dir/v3/files" ] && [ -n "$(find "$store_dir/v3/files" -mindepth 1 -maxdepth 2 -print -quit 2>/dev/null)" ]; then
-    return 0
-  fi
-  local lock_file
-  lock_file=$(mktemp "${TMPDIR:-/tmp}/xlab-pnpm-prefetch.XXXXXX" 2>/dev/null) || return 0
-  printf 'pending\n' >"$lock_file"
-  export XLAB_PNPM_PREFETCH_LOCK=$lock_file
-  # Overlap pnpmDeps NAR substitution from niks3 with `nix develop` so the two
-  # downloads run concurrently on cold sandboxes (APP-3405).
-  (
-    exec 9>"$lock_file"
-    flock -x 9
-    "$root/.xlab/pnpm_cache.sh" prefetch "$lock_file" "$store_dir"
-  ) </dev/null >/dev/null 2>&1 &
-}
-
 enter_toolchain() {
   local need_rust=false
   if needs_rust_for_args "$@"; then need_rust=true; fi
@@ -112,7 +90,6 @@ enter_toolchain() {
   # every run, adding 10-20 s to each DB suite, and ~94 MB was left behind
   # per run. Remember the caller's TMPDIR so the toolchain can restore it.
   export XLAB_DEV_OUTER_TMPDIR=${TMPDIR:-/tmp}
-  maybe_start_pnpm_prefetch
   local flake_ref="path:$root/.xlab#js"
   if [ "$need_rust" = true ]; then
     flake_ref="path:$root/.xlab"
