@@ -1,5 +1,4 @@
-// xlab APP-3729 (`.xlab/patches/plugin-company-less-calls-outside-invocation.md`):
-// a scheduled job or background loop runs outside any invocation, so its calls
+// A scheduled job or background loop runs outside any invocation, so its calls
 // carry no (or a stale) invocation id while an event delivery or agent tool call
 // is in flight. Company-less calls must still succeed; only calls that act on
 // company data are refused.

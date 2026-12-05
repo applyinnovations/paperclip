@@ -1,6 +1,5 @@
 /**
- * Which worker→host calls act on company data (xlab patch
- * `.xlab/patches/plugin-company-less-calls-outside-invocation.md`, APP-3729).
+ * Which worker→host calls act on company data.
  *
  * `dispatchWorkerRequest` refuses a call whose invocation scope is missing or
  * unknown only when this returns true. A company-less call (`http.fetch`,

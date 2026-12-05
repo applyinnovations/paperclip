@@ -3015,7 +3015,7 @@ export function createPluginWorkerHandle(
 
     try {
       const context = contextForWorkerMessage(request);
-      // xlab APP-3729: an invalid scope denies only calls that act on company data.
+      // An invalid scope denies only calls that act on company data.
       if (context.invalidInvocationScope && requiresCompanyContext(method, request.params)) throw Object.assign(new Error("Missing or unknown invocation scope"), {
         code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
       });
