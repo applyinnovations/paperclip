@@ -8,6 +8,8 @@ export function shouldWakeAssigneeForIssueComment(input: {
   };
   reopened: boolean;
   currentStatus: string | null | undefined;
+  /** Status before the update that carried this comment, when there was one. */
+  previousStatus?: string | null;
 }) {
   const sourceRunId = input.commentCreatedByRunId;
   const commentIsFromCurrentIssueRun = Boolean(
@@ -18,6 +20,15 @@ export function shouldWakeAssigneeForIssueComment(input: {
   if (
     input.selfComment &&
     (!input.resumeRequested || commentIsFromCurrentIssueRun)
+  ) {
+    return false;
+  }
+  // The note that defers a task explains the deferral; it is not new work.
+  if (
+    input.currentStatus === "backlog" &&
+    input.previousStatus != null &&
+    input.previousStatus !== "backlog" &&
+    !input.resumeRequested
   ) {
     return false;
   }

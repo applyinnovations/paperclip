@@ -1267,6 +1267,91 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       });
     });
 
+    describe("run queued before its issue was deferred or closed", () => {
+      const queuedAt = new Date("2026-12-03T20:11:00.000Z");
+      const movedAt = new Date("2026-12-05T05:44:00.000Z");
+
+      async function seedCommentWake(input: { companyId: string; agentId: string; issueId: string; at: Date }) {
+        return seedRun({
+          companyId: input.companyId,
+          agentId: input.agentId,
+          now: input.at,
+          contextSnapshot: {
+            issueId: input.issueId,
+            wakeReason: "issue_commented",
+            wakeCommentId: randomUUID(),
+          },
+        });
+      }
+
+      async function recordBacklogMove(companyId: string, issueId: string, at: Date) {
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "agent",
+          actorId: "product-owner",
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { status: "backlog", _previous: { status: "todo" } },
+          createdAt: at,
+        });
+      }
+
+      it("cancels a comment wake queued before the issue moved to backlog", async () => {
+        const { companyId, agentId } = await seedCompanyAndAgent();
+        const issueId = randomUUID();
+        await seedIssue({ companyId, issueId, status: "backlog", assigneeAgentId: agentId });
+        await recordBacklogMove(companyId, issueId, movedAt);
+        const runId = await seedCommentWake({ companyId, agentId, issueId, at: queuedAt });
+
+        const outcome = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+          runId, companyId, expectedStatus: "queued", now: new Date(),
+        });
+
+        expect(outcome).toMatchObject({ outcome: "cancelled", errorCode: "issue_deferred" });
+        const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(row).toMatchObject({
+          status: "cancelled",
+          errorCode: "issue_deferred",
+          error: "Cancelled because the issue moved to backlog after this run was queued",
+        });
+      });
+
+      it("keeps a comment wake queued after the issue moved to backlog", async () => {
+        const { companyId, agentId } = await seedCompanyAndAgent();
+        const issueId = randomUUID();
+        await seedIssue({ companyId, issueId, status: "backlog", assigneeAgentId: agentId });
+        // An older move followed by a redundant re-save does not count as a new move.
+        await recordBacklogMove(companyId, issueId, movedAt);
+        await db.insert(activityLog).values({
+          companyId, actorType: "agent", actorId: "product-owner", action: "issue.updated",
+          entityType: "issue", entityId: issueId,
+          details: { status: "backlog", _previous: { status: "backlog" } },
+          createdAt: new Date(movedAt.getTime() + 120_000),
+        });
+        const runId = await seedCommentWake({ companyId, agentId, issueId, at: new Date(movedAt.getTime() + 60_000) });
+
+        expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+          runId, companyId, expectedStatus: "queued", now: new Date(),
+        })).toMatchObject({ outcome: "not_stale" });
+      });
+
+      it.each([
+        { status: "done", column: "completedAt" },
+        { status: "cancelled", column: "cancelledAt" },
+      ] as const)("cancels a comment wake queued before the issue moved to $status", async ({ status, column }) => {
+        const { companyId, agentId } = await seedCompanyAndAgent();
+        const issueId = randomUUID();
+        await seedIssue({ companyId, issueId, status, assigneeAgentId: agentId });
+        await db.update(issues).set({ [column]: movedAt }).where(eq(issues.id, issueId));
+        const runId = await seedCommentWake({ companyId, agentId, issueId, at: queuedAt });
+
+        expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({
+          runId, companyId, expectedStatus: "queued", now: new Date(),
+        })).toMatchObject({ outcome: "cancelled", errorCode: "issue_terminal_status" });
+      });
+    });
+
     it("maps a reassigned issue into a stale queued-run decision", async () => {
       const { companyId, agentId } = await seedCompanyAndAgent();
       const replacementAgentId = randomUUID();

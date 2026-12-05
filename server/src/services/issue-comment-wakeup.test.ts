@@ -61,4 +61,21 @@ describe("shouldWakeAssigneeForIssueComment", () => {
       true,
     );
   });
+
+  it("does not wake the assignee for the note that moves a task to backlog", () => {
+    const base = {
+      selfComment: false,
+      resumeRequested: false,
+      commentCreatedByRunId: null,
+      issueAtCommentStart: {},
+      reopened: false,
+      currentStatus: "backlog",
+    };
+    expect(shouldWakeAssigneeForIssueComment({ ...base, previousStatus: "todo" })).toBe(false);
+    // A later comment on a task already in backlog still reaches its assignee.
+    expect(shouldWakeAssigneeForIssueComment({ ...base, previousStatus: "backlog" })).toBe(true);
+    expect(shouldWakeAssigneeForIssueComment(base)).toBe(true);
+    // An explicit resume request is new direction, not the deferral note.
+    expect(shouldWakeAssigneeForIssueComment({ ...base, previousStatus: "todo", resumeRequested: true })).toBe(true);
+  });
 });

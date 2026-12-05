@@ -286,6 +286,7 @@ import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 import { runTaskSearchStatement, type TaskSearchExecutor } from "./task-search-jit.js";
+import { DEFERRED_OR_CLOSED_ISSUE_STATUSES } from "../modules/run-dispatch/domain/policy.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -11962,6 +11963,13 @@ export function issueService(db: Db) {
         // stranded after a status transition or reassignment: a stale queued run
         // would re-lock `executionRunId` and defer every future wakeup.
         if (statusChangedInUpdate || assigneeChangedInUpdate) {
+          // Deferring or closing a task withdraws every wake queued for it
+          // before this update; wakes this update enqueues are added after it.
+          const deferredOrClosedStatus =
+            statusChangedInUpdate && typeof patch.status === "string" &&
+            DEFERRED_OR_CLOSED_ISSUE_STATUSES.includes(patch.status)
+              ? patch.status
+              : null;
           const resolvedNextAssigneeAgentId =
             issueData.assigneeAgentId !== undefined
               ? issueData.assigneeAgentId
@@ -11995,7 +12003,7 @@ export function issueService(db: Db) {
                 ? ((queuedRun.contextSnapshot as Record<string, unknown>).wakeReason as string)
                 : null;
             const supersededReopenedComment = wakeReason === "issue_reopened_via_comment";
-            if (!differentAssignee && !supersededReopenedComment) continue;
+            if (!differentAssignee && !supersededReopenedComment && !deferredOrClosedStatus) continue;
             await notifyInstructionCollection(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
             await notifyExternalAgentSettlement(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
             await notifyCancelledWorkspacePreservation(tx, { companyId: queuedRun.companyId, runId: queuedRun.id });
@@ -12004,7 +12012,9 @@ export function issueService(db: Db) {
             const cancelNow = new Date();
             const cancelError = differentAssignee
               ? "Execution lock released after issue reassigned to a different agent"
-              : "Queued reopened-via-comment wake superseded by issue transition";
+              : deferredOrClosedStatus
+                ? `Cancelled because the issue moved from ${receiptExisting.status} to ${deferredOrClosedStatus} before the queued run could start`
+                : "Queued reopened-via-comment wake superseded by issue transition";
             const cancelErrorCode = differentAssignee
               ? "lock_released_on_reassignment"
               : "issue_status_changed";
