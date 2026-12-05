@@ -17,6 +17,8 @@ const h = vi.hoisted(() => ({
   // The Sandbox CR (null: deleted) and a pod-read failure that is not a 404.
   sandbox: null as { spec: { shutdownTime: string } } | null,
   podReadError: null as Error | null,
+  // When set, pod reads start failing with this error during the exec.
+  podReadErrorDuringExec: null as Error | null,
 }));
 
 vi.mock("../../src/file-sync.js", async (importOriginal) => {
@@ -66,6 +68,7 @@ vi.mock("../../src/pod-exec.js", async (importOriginal) => {
     execInPod: vi.fn(async () => {
       h.execCalls += 1;
       if (h.podDuringExec !== undefined) h.pod = h.podDuringExec;
+      if (h.podReadErrorDuringExec) h.podReadError = h.podReadErrorDuringExec;
       if (h.execError) throw h.execError;
       return h.execResult;
     }),
@@ -115,6 +118,7 @@ beforeEach(() => {
   h.podDuringExec = undefined;
   h.sandbox = null;
   h.podReadError = null;
+  h.podReadErrorDuringExec = null;
 });
 
 function syncOut(leaseId: string) {
@@ -258,7 +262,7 @@ describe("onEnvironmentExecute when the sandbox pod is lost", () => {
   it("reports the loss, not a timeout, on an exec 404 even when the pod read fails", async () => {
     await execute("pc-lost-404-read-error");
     h.execError = new Error("Unexpected server response: 404");
-    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    h.podReadErrorDuringExec = Object.assign(new Error("etcd unavailable"), { code: 500 });
     const result = await execute("pc-lost-404-read-error");
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).toBeNull();
@@ -269,19 +273,26 @@ describe("onEnvironmentExecute when the sandbox pod is lost", () => {
   it("still reports an unconfirmed non-404 exec failure as a timeout", async () => {
     await execute("pc-lost-unconfirmed");
     h.execError = new Error("WebSocket closed");
-    h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
+    h.podReadErrorDuringExec = Object.assign(new Error("etcd unavailable"), { code: 500 });
     const result = await execute("pc-lost-unconfirmed");
     expect(result.timedOut).toBe(true);
     expect(result.stderr).not.toContain(SANDBOX_LOST_MARKER);
   });
 
-  it("still runs a command on a verified pod when the pre-exec pod read fails", async () => {
-    await execute("pc-lost-read-error-ok");
+  it("never execs into a replaced pod when the pre-exec pod read fails", async () => {
+    await execute("pc-lost-replaced-read-error");
+    expect(h.execCalls).toBe(1);
+    // The pod is replaced under the same name, and the identity read fails.
+    h.pod = { metadata: { uid: "pod-uid-2" }, status: { phase: "Running" } };
     h.podReadError = Object.assign(new Error("etcd unavailable"), { code: 500 });
-    const result = await execute("pc-lost-read-error-ok");
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toBe("ok");
-    expect(h.execCalls).toBe(2);
+    await expect(execute("pc-lost-replaced-read-error")).rejects.toThrow("etcd unavailable");
+    expect(h.execCalls).toBe(1);
+    // Not marked lost: once the API answers, the replacement is reported.
+    h.podReadError = null;
+    const result = await execute("pc-lost-replaced-read-error");
+    expect(result.stderr).toContain(SANDBOX_LOST_MARKER);
+    expect(result.stderr).toContain("was replaced");
+    expect(h.execCalls).toBe(1);
   });
 
   it("fails the first exec on a lease when the pod read fails, rather than run unverified", async () => {
