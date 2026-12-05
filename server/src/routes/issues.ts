@@ -70,6 +70,7 @@ import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
+import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -15959,6 +15960,7 @@ export function issueRoutes(
           previousPolicy: previousExecutionPolicy,
           nextPolicy: nextExecutionPolicy,
           executionState: currentCycleExecutionState,
+          stageWaiver: { actorAgentId: actor.agentId, commentBody },
         });
       }
 
@@ -16743,6 +16745,7 @@ export function issueRoutes(
         transition.decision && decisionId ? transition.decision : null;
       let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
         null;
+      let waivedExecutionPolicyStageIds: string[] = [];
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -16808,7 +16811,7 @@ export function issueRoutes(
                 ? null
                 : parseIssueExecutionState(lockedIssue.executionState);
               if (agentRemovingExecutionPolicyStages) {
-                await assertAgentExecutionPolicyStagesNotRemoved(
+                waivedExecutionPolicyStageIds = await assertAgentExecutionPolicyStagesNotRemoved(
                   tx as unknown as Db,
                   {
                     companyId: lockedIssue.companyId,
@@ -16816,6 +16819,7 @@ export function issueRoutes(
                     previousPolicy: lockedPreviousPolicy,
                     nextPolicy: lockedNextPolicy,
                     executionState: lockedCycleExecutionState,
+                    stageWaiver: { actorAgentId: actor.agentId, commentBody },
                   },
                 );
               }
@@ -16895,6 +16899,28 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
+            if (waivedExecutionPolicyStageIds.length > 0) {
+              await logActivity(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  action: EXECUTION_POLICY_STAGE_WAIVED_ACTION,
+                  entityType: "issue",
+                  entityId: updated.id,
+                  details: {
+                    identifier: updated.identifier,
+                    stageIds: waivedExecutionPolicyStageIds,
+                    commentId: transactionalComment?.id ?? null,
+                  },
+                },
+                postCommitActivityPublications,
+              );
+            }
 
             return updated;
           });
