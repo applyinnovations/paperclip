@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { authAccounts, type Db } from "@paperclipai/db";
 import type { OidcConfig } from "./oidc-config.js";
 
@@ -36,6 +36,17 @@ export function oidcAccountIssuer(config: Pick<OidcConfig, "providerId" | "issue
 }
 
 /**
+ * The issuer, other than `config.issuer`, that an `account` row of
+ * `config.providerId` records, or null when there is none. Placeholder
+ * (`local:`) issuers are ignored.
+ */
+export async function foreignOidcIssuer(db: Pick<Db, "selectDistinct">, config: Pick<OidcConfig, "providerId" | "issuer">): Promise<string | null> {
+  const recorded = await db.selectDistinct({ issuer: authAccounts.issuer }).from(authAccounts)
+    .where(and(eq(authAccounts.providerId, config.providerId), isNotNull(authAccounts.issuer)));
+  return recorded.map((row) => row.issuer!).find((value) => !isPlaceholderIssuer(value) && value !== config.issuer) ?? null;
+}
+
+/**
  * Throws `OidcIssuerBindingError` when an `account` row of `config.providerId`
  * records an issuer other than `config.issuer`.
  *
@@ -44,14 +55,32 @@ export function oidcAccountIssuer(config: Pick<OidcConfig, "providerId" | "issue
  * created since this check (see `oidcAccountIssuer`). Accounts written in
  * between have no issuer; once the check passes they are recorded under the
  * configured issuer, so a later issuer change is refused for them too.
+ *
+ * Instances sharing a database can start concurrently with different
+ * issuers. The check and the binding run in one transaction under a
+ * per-provider-ID advisory lock, so they are serialized: an instance that
+ * waits for the lock reads the issuer the winner committed and refuses. The
+ * binding is read back before the transaction commits.
+ *
+ * `afterCheck` is a test seam: it runs under the lock, between the check and
+ * the binding write.
  */
-export async function assertOidcIssuerBinding(db: Db, config: Pick<OidcConfig, "providerId" | "issuer">): Promise<void> {
+export async function assertOidcIssuerBinding(
+  db: Db,
+  config: Pick<OidcConfig, "providerId" | "issuer">,
+  opts: { afterCheck?: () => Promise<void> } = {},
+): Promise<void> {
   const { providerId, issuer } = config;
-  const recorded = await db.selectDistinct({ issuer: authAccounts.issuer }).from(authAccounts)
-    .where(and(eq(authAccounts.providerId, providerId), isNotNull(authAccounts.issuer)));
-  const foreign = recorded.map((row) => row.issuer!).find((value) => !isPlaceholderIssuer(value) && value !== issuer);
-  if (foreign) throw mismatch(providerId, foreign, issuer);
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`oidc-issuer-binding:${providerId}`}, 0))`);
+    const before = await foreignOidcIssuer(tx, config);
+    if (before) throw mismatch(providerId, before, issuer);
+    await opts.afterCheck?.();
 
-  await db.update(authAccounts).set({ issuer })
-    .where(and(eq(authAccounts.providerId, providerId), isNull(authAccounts.issuer)));
+    await tx.update(authAccounts).set({ issuer })
+      .where(and(eq(authAccounts.providerId, providerId), isNull(authAccounts.issuer)));
+
+    const after = await foreignOidcIssuer(tx, config);
+    if (after) throw mismatch(providerId, after, issuer);
+  });
 }

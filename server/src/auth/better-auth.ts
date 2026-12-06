@@ -13,7 +13,7 @@ import {
 import type { Config } from "../config.js";
 import { readOidcConfig } from "./oidc-config.js";
 import { oidcAccountOptions, oidcPlugin } from "./oidc.js";
-import { assertOidcIssuerBinding, oidcAccountIssuer } from "./oidc-issuer-binding.js";
+import { assertOidcIssuerBinding, foreignOidcIssuer, oidcAccountIssuer } from "./oidc-issuer-binding.js";
 import { assertPasswordLoginPolicy, passwordLoginGuardPlugin } from "./password-login.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
@@ -297,6 +297,18 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       },
     }),
     ...oidcOptions,
+    // Startup binds the provider ID, but another instance with a different issuer may write
+    // accounts later; refuse every OIDC sign-in, sign-up and link once that happens (APP-2737).
+    ...(oidc ? { user: {
+      ...oidcOptions.user,
+      validateUserInfo: async (...args: Parameters<NonNullable<NonNullable<typeof oidcOptions.user>["validateUserInfo"]>>) => {
+        const [{ source }] = args;
+        if (oidc && source.oauth?.providerId === oidc.providerId && await foreignOidcIssuer(db, oidc)) {
+          return { error: "oidc_issuer_binding_mismatch" };
+        }
+        return oidcOptions.user?.validateUserInfo?.(...args);
+      },
+    } } : {}),
     // Merged, not spread last: replacing `account` would drop the `issuer` field (APP-2737).
     account: {
       ...oidcOptions.account,
