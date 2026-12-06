@@ -1875,6 +1875,9 @@ export function routineService(
     let reusedExistingRun = false;
     let keptRefusal: RoutineDispatchRefusal | null = null;
     let dispatchFailureDetails: unknown = null;
+    // APP-3841: issueSvc.create commits on its own connection, so a rollback of this transaction leaves the
+    // issue behind with no run row. Remember it so the catch below can remove it after the rollback.
+    let issueCommittedOutsideDispatch: { id: string; companyId: string } | null = null;
     const run = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
@@ -2053,6 +2056,7 @@ export function routineService(
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
           });
+          issueCommittedOutsideDispatch = { id: createdIssue.id, companyId: createdIssue.companyId };
         } catch (error) {
           const isOpenExecutionConflict =
             !!error &&
@@ -2146,11 +2150,35 @@ export function routineService(
         }, txDb);
         return failed ?? createdRun;
       }
+    }).catch(async (error: unknown) => {
+      // APP-3841: the in-transaction cleanup above rolled back with everything else (or never ran on the
+      // aborted transaction). Remove the committed issue so the caller's retry does not add a second one.
+      const orphan = issueCommittedOutsideDispatch;
+      if (orphan) {
+        try {
+          await db.transaction(async (tx) => {
+            const txDb = tx as unknown as Db;
+            await notifyApprovalWork(txDb, orphan.companyId);
+            await notifyDecisionTargetIssueRemoval(txDb, orphan.id);
+            await notifyStatusCardIssueChange(txDb, orphan.companyId);
+            await txDb.delete(issues).where(eq(issues.id, orphan.id));
+          });
+        } catch (cleanupError) {
+          logger.error({ err: cleanupError, routineId: input.routine.id, issueId: orphan.id },
+            "failed to remove a routine run issue after its dispatch transaction rolled back");
+        }
+      }
+      throw error;
     });
 
     if (!reusedExistingRun) {
-      await reportRoutineDispatchOutcome(db, { routine: input.routine, run, assigneeAgentId, refusal: keptRefusal,
-        failureDetails: dispatchFailureDetails });
+      // The run is committed; a failure to surface its outcome must not fail the trigger that started it.
+      try {
+        await reportRoutineDispatchOutcome(db, { routine: input.routine, run, assigneeAgentId, refusal: keptRefusal,
+          failureDetails: dispatchFailureDetails });
+      } catch (err) {
+        logger.warn({ err, routineId: input.routine.id, runId: run.id }, "failed to report routine dispatch outcome");
+      }
     }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
