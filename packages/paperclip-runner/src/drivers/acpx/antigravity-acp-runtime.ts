@@ -559,7 +559,7 @@ export async function openAntigravityAcpRuntime(
   return {
     async identity(): Promise<AcpxRuntimePortIdentity> {
       return {
-        mode: "persistent",
+        ...(options.mode ? { mode: options.mode } : {}),
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
         backendSessionId: sessionId,
         agentSessionId: sessionId,

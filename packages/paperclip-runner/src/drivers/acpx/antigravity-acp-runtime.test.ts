@@ -7,7 +7,9 @@ import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
+import { createAcpxIdentityRecord, createAcpxRecoveryBinding } from "./recovery-identity.js";
 import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 
@@ -239,6 +241,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     try {
       const identity = await runtime.identity();
       expect(identity.backendSessionId).toBe("sess-ordinary-1");
+      expect(identity.mode).toBeUndefined();
 
       const turn1 = runtime.startTurn({ requestId: "req-1", text: "/swarm do not trigger swarm on ordinary turn" });
       const chunks1: string[] = [];
@@ -526,4 +529,39 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       await runtime.close({ reason: "cleanup" }).catch(() => undefined);
     }
   }, 15_000);
+
+  it("aligns runtime identity().mode with AcpxRuntimeHost ordinary provider mode (undefined) and passes recovery identity admission", async () => {
+    const { cwd, stateDirectory, openOptions } = await makeFixture("ok");
+    const opts = openOptions();
+    const binding = await createAcpxRecoveryBinding({
+      runtimeDirectory: stateDirectory,
+      normalizedSessionId: "norm-session-1",
+      workingDirectory: cwd,
+      profile: opts.profile,
+      requestedModel: opts.profile.qualificationModel,
+      permissionMode: opts.permissionMode,
+      mode: resolveAcpxProviderMode("antigravity", undefined),
+    });
+    expect(binding.mode).toBeUndefined();
+    const runtime = await openAntigravityAcpRuntime(opts, { awaitProviderOwnership: async () => undefined });
+    try {
+      const runtimeIdentity = await runtime.identity();
+      expect(runtimeIdentity.mode).toBe(binding.mode);
+      const record = createAcpxIdentityRecord({
+        kind: "acpx",
+        normalizedSessionId: binding.normalizedSessionId,
+        ...runtimeIdentity,
+        profileDigest: binding.commandDigest,
+        workspaceDigest: binding.workspaceDigest,
+        requestedModel: binding.requestedModel,
+        effectiveModel: binding.effectiveModel,
+        permissionMode: binding.permissionMode,
+        providerLifetimeFenceCandidates: [50001, 50002, 50003],
+      }, binding);
+      expect(record.mode).toBeUndefined();
+      expect(record.backendSessionId).toBe("sess-ordinary-1");
+    } finally {
+      await runtime.close({ reason: "done" });
+    }
+  });
 });
