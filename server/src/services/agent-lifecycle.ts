@@ -15,6 +15,7 @@ import { agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { persistActivity, type ActivityPublication } from "./activity-log.js";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
+import { lifecycleFailureCheckCodes } from "./harness-failure-check-codes.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
 import { recordAgentStatusEvent, recordResourceCreationEvent } from "./resource-lifecycle-events.js";
@@ -83,7 +84,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     reportFailure(context, error) {
       const code = lifecycle.lifecycleFailureCode(error);
-      logger.warn({ ...context, failureCode: code ?? "unclassified", ...lifecycle.lifecycleErrorShape(error) },
+      logger.warn({ ...context, failureCode: code ?? "unclassified", ...lifecycle.lifecycleErrorShape(error), ...lifecycleFailureCheckCodes(error) },
         "Agent lifecycle operation failed");
     },
     reportPending(context) {

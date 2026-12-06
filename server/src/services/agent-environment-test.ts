@@ -576,7 +576,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       await registerPluginTaskCredentialHandoff(db, { companyId: context.companyId, leaseId: target.leaseId }, managed.sessionIdentity, managed.credentialWriteback,
         managed.credentialWriteback.google ? "antigravity" : binding.provider === "xai" ? "grok" : undefined);
     }
-    const result = await probeManagedEnvironment(adapterType, context, binding, managed);
+    const result = await probeManagedEnvironment(adapterType, context, binding, managed, agentId);
     // A provider rejection invalidates the tested credential generation. A
     // missing CLI, unavailable environment, or other runtime error does not.
     if (result.status === "fail" && result.checks.some(check =>
@@ -591,7 +591,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     return result;
   }
 
-  async function probeManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>): Promise<AdapterEnvironmentTestResult> {
+  async function probeManagedEnvironment(adapterType: string, context: Parameters<ReturnType<typeof requireServerAdapter>["testEnvironment"]>[0], binding: AiConnectionBinding, managed: Awaited<ReturnType<typeof prepareManagedAiRuntime>>, agentId?: string): Promise<AdapterEnvironmentTestResult> {
     if (binding.provider === "github") {
       try {
         const token = parseObject(context.config.env).COPILOT_GITHUB_TOKEN;
@@ -619,7 +619,7 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
     }
     const result = adapterType === "paperclip_runner" && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask
       ? await probePluginRunnerEnvironment(context, { identity: managed.identity, accountIdentity: managed.sessionIdentity,
-          home: managed.home ? join(managed.home, "provider") : undefined })
+          home: managed.home ? join(managed.home, "provider") : undefined, agentId })
       : await requireServerAdapter(adapterType).testEnvironment(context);
     if (result.status === "fail") return result;
     // Antigravity's native admission checks the selected managed account and

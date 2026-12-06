@@ -13,11 +13,11 @@ import { resolvePaperclipRunnerProviderProfile } from "./provider-profile.js";
 import { resolveAcpxQualification } from "./acpx-qualification.js";
 import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./antigravity-release.js";
-import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
+import { antigravityAdmissionReceiptMismatch, pluginRunnerProbeFailure, pluginRunnerProbeProgress } from "./plugin-runner-probe-failure.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,
-  managed?: { identity: string; accountIdentity: string; home?: string },
+  managed?: { identity: string; accountIdentity: string; home?: string; agentId?: string },
 ): Promise<AdapterEnvironmentTestResult> {
   const testedAt = new Date().toISOString();
   const target = context.executionTarget;
@@ -30,6 +30,7 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
   const root = realpathSync(mkdtempSync(join(tmpdir(), "paperclip-runner-probe-")));
   let cleanupConfirmed = false;
   let probeStarted = false;
+  const progress = pluginRunnerProbeProgress();
   try {
     const environment = (context.config.env ?? {}) as NodeJS.ProcessEnv;
     const isAntigravityConfig = context.config.provider === "acpx" && context.config.acpxAgent === "antigravity";
@@ -52,8 +53,10 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
         checks: [{ code: "runner_account_selection_required", level: "error",
           message: "Select a saved AI account, or remove local environment overrides to test the installed account." }] };
     }
+    progress.stage = "describe";
     const description = environmentTaskResultSchema.parse(await task({ kind: "describe" }));
     if (description.kind !== "description" || description.launchPreparationVersion !== 1 || description.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner launch preparation v1 unavailable");
+    Object.assign(progress, { stage: "credentials", runner: description.runner });
     const credentials = await preparePluginRunnerCredentials({
       provider: profile.provider === "acpx" ? profile.acpxAgent! : profile.provider,
       identity: managed?.identity, accountIdentity: managed?.accountIdentity,
@@ -64,6 +67,7 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       harness: profile.provider === "acpx" ? profile.acpxAgent! : profile.provider,
       credentialIdentity: managed?.identity });
     probeStarted = true;
+    progress.stage = "probe";
     const effort = context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort;
     const isAntigravity = profile.provider === "acpx" && profile.acpxAgent === "antigravity";
     const result = await probeNativeRunnerEnvironment({ runtimeDirectory: root, provider: profile.provider,
@@ -88,7 +92,7 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
     if (isAntigravity) {
       if (result.provider !== "acpx" || result.providerDriver !== "acpx_runtime" || result.effectiveModel !== profile.model
         || result.sessionAdmissionPassed !== true || result.admissionOnly !== true || result.helloProbePassed !== false) {
-        throw new Error("The selected Google runtime returned no matching account and model admission receipt.");
+        throw antigravityAdmissionReceiptMismatch(result, profile.model);
       }
       return { adapterType: "paperclip_runner", status: "pass", testedAt,
         checks: [{ code: "antigravity_metadata_verified", level: "info",
@@ -98,10 +102,8 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
       checks: [{ code: "runner_hello_probe_passed", level: "info", message: `Runner verified ${result.providerDriver} with model ${result.effectiveModel}.` }] };
   } catch (error) {
     if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
-    if (isRunnerRevisionMismatch(error)) return runnerRevisionMismatchTestResult("paperclip_runner", testedAt);
     // Provider failures may contain credentials or private addressing.
-    return { adapterType: "paperclip_runner", status: "fail", testedAt,
-      checks: [{ code: "runner_hello_probe_failed", level: "error", message: "The selected plugin environment did not complete the Runner hello probe and confirmed cleanup. Check its runtime, account, and model access." }] };
+    return pluginRunnerProbeFailure({ error, progress, agentId: managed?.agentId, testedAt });
   } finally {
     if (!probeStarted || cleanupConfirmed) rmSync(root, { recursive: true, force: true });
   }

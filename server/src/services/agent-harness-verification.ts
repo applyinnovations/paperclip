@@ -38,6 +38,7 @@ import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
 import { serverVersion } from "../version.js";
+import { harnessFailureCheckCodes } from "./harness-failure-check-codes.js";
 
 /**
  * Digest of what a passed harness test proves: the agent's fully resolved
@@ -79,7 +80,7 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    throw Object.assign(new Error("The harness test failed"), { code, ...harnessFailureCheckCodes(result) });
   }
 }
 

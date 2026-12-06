@@ -192,7 +192,7 @@ describe("plugin Runner probe for Google Antigravity", () => {
       identity: "key-id",
       accountIdentity: "key-session",
     });
-    expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_hello_probe_failed", level: "error" }] });
+    expect(result).toMatchObject({ status: "fail", checks: [{ code: "antigravity_admission_receipt_mismatch", level: "error" }] });
   });
 
   it("requires a managed AI connection for Antigravity on a plugin Runner-task environment", async () => {
