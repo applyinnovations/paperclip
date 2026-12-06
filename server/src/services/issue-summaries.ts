@@ -97,6 +97,15 @@ export async function listIssueNavigationState(
         where ${activityLog.details}->>'handledForUserId' = ${userId}
           and ${activityLog.details}->'receipt'->>'outcome' = 'withdrawn'
           and ${activityLog.createdAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))
+      union
+      -- A handoff to this person by someone else, newer than their last read.
+      select c.id from navigation_candidates c
+        join ${issues} on ${issues.id} = c.id and ${issues.companyId} = ${companyId}
+        left join ${issueReadStates} on ${issueReadStates.issueId} = c.id
+          and ${issueReadStates.companyId} = ${companyId} and ${issueReadStates.userId} = ${userId}
+        where ${issues.assigneeUserId} = ${userId}
+          and ${issues.assigneeUserAssignedByUserId} is distinct from ${userId}
+          and ${issues.assigneeUserAssignedAt} > coalesce(${issueReadStates.lastReadAt}, to_timestamp(0))
     ), unread_participants as materialized (
       select possible.id from possible_unread possible join navigation_participants p on p.id = possible.id
     ), navigation_comments as (
@@ -111,7 +120,8 @@ export async function listIssueNavigationState(
     ), navigation_facts as (
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
-        ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind},
+        ${issues.assigneeUserId}, ${issues.assigneeUserAssignedAt}, ${issues.assigneeUserAssignedByUserId},
+        ${issues.completedAt}, ${issues.createdAt}, ${issues.originKind},
         comments.last_comment_at, comments.last_external_comment_at,
         ${issueReadStates.lastReadAt} as last_read_at
       from navigation_candidates c join unread_participants possible on possible.id = c.id

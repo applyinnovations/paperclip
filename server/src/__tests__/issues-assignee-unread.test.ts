@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { activityLog, agents, authUsers, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
+import { listIssueNavigationState } from "../services/issue-summaries.js";
 import { deriveIssueUserContext, issueService } from "../services/issues.js";
 import { describeEmbeddedPostgres, resetCompanyIssueFixtures, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -138,6 +139,9 @@ describeEmbeddedPostgres("human assignee unread comments", () => {
         expect(derived.isUnreadForMe).toBe(row.isUnreadForMe);
         const filtered = await svc.list(seeded.companyId, { unreadForUserId: seeded.userId, issueIds: [issueId] });
         expect(filtered.map((r) => r.id)).toEqual(row.isUnreadForMe ? [issueId] : []);
+        // The batched navigation summaries apply the same rule.
+        const navigation = await listIssueNavigationState(ctx.db, seeded.companyId, [issueId], sql<boolean>`true`, seeded.userId);
+        expect(navigation.get(issueId)?.isUnreadForMe).toBe(row.isUnreadForMe);
         return row.isUnreadForMe;
       };
       const badges = async () => {
@@ -212,11 +216,25 @@ describeEmbeddedPostgres("human assignee unread comments", () => {
       const issue = await svc.create(companyId, {
         title: "Archived handoff", status: "todo", createdByAgentId: agentId, assigneeUserId: userId,
       });
+      expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(1);
       await request(app).post(`/api/issues/${issue.id}/inbox-archive`).send({}).expect(200);
+      // Archiving after the handoff clears it from unread, not only from view.
+      expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(0);
       expect((await badges()).unreadIssueIds).toEqual([]);
+      const [archive] = await ctx.db.execute<{ archived_at: Date }>(sql`
+        select archived_at from issue_inbox_archives where issue_id = ${issue.id} and user_id = ${userId}`);
+      const [row] = await ctx.db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(deriveIssueUserContext(row!, userId, {
+        myLastCommentAt: null, myLastReadAt: null, lastExternalCommentAt: null, inboxArchivedAt: archive!.archived_at,
+      }).isUnreadForMe).toBe(false);
       await svc.update(issue.id, { assigneeUserId: null, assigneeAgentId: agentId, actorAgentId: agentId });
       await svc.update(issue.id, { assigneeAgentId: null, assigneeUserId: userId, actorAgentId: agentId });
+      expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(1);
       expect((await badges()).unreadIssueIds).toEqual([issue.id]);
+      const [reassigned] = await ctx.db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(deriveIssueUserContext(reassigned!, userId, {
+        myLastCommentAt: null, myLastReadAt: null, lastExternalCommentAt: null, inboxArchivedAt: archive!.archived_at,
+      }).isUnreadForMe).toBe(true);
     });
 
     it("backfills existing assignments so never-read agent handoffs are unread and own assignments are read", async () => {

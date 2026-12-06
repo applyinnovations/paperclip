@@ -3084,14 +3084,17 @@ function handoffAssignedByOtherCondition(userId: string) {
 }
 
 /**
- * A handoff to this user on an open issue that they have not read or
- * commented on since (APP-3845). Mirrors `isUnreadHandoffForUser`.
+ * A handoff to this user on an open issue that they have not read, commented
+ * on or archived from their inbox since (APP-3845). The TS twin is in
+ * `deriveIssueUserContext`. A handoff newer than the archive resurfaces the
+ * issue through `inboxVisibleForUserCondition`.
  */
-function unreadHandoffForUserCondition(userId: string, myLastReadOrCommentAt: SQL) {
+function unreadHandoffForUserCondition(companyId: string, userId: string, myLastReadOrCommentAt: SQL) {
   return sql<boolean>`(
     ${handoffAssignedByOtherCondition(userId)}
     AND ${issues.status} NOT IN ('done', 'cancelled')
     AND ${issues.assigneeUserAssignedAt} > ${myLastReadOrCommentAt}
+    AND ${inboxVisibleForUserCondition(companyId, userId)}
   )`;
 }
 
@@ -3167,7 +3170,7 @@ export function unreadForUserCondition(companyId: string, userId: string, facts?
             OR ${issueComments.authorUserId} <> ${userId}
           )
           AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${unreadHandoffForUserCondition(userId, myLastRequestReadAt)}
+      )`} OR ${unreadHandoffForUserCondition(companyId, userId, myLastRequestReadAt)}
       OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
       OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})
     )
@@ -3335,6 +3338,8 @@ export function deriveIssueUserContext(
         myLastCommentAt: Date | string | null;
         myLastReadAt: Date | string | null;
         lastExternalCommentAt: Date | string | null;
+        /** This user's inbox archive time for the issue, when known. */
+        inboxArchivedAt?: Date | string | null;
       }
     | null
     | undefined,
@@ -3370,7 +3375,8 @@ export function deriveIssueUserContext(
       .filter((value): value is Date => value instanceof Date)
       .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
   const lastExternalCommentAt = normalizeDate(stats?.lastExternalCommentAt);
-  // Mirrors `unreadHandoffForUserCondition`.
+  // Mirrors `unreadHandoffForUserCondition`; an archive at or after the
+  // handoff hides it (a later handoff resurfaces the issue).
   const myLastReadOrCommentAt = Math.max(
     myLastReadAt?.getTime() ?? 0,
     myLastCommentAt?.getTime() ?? 0,
@@ -3379,7 +3385,8 @@ export function deriveIssueUserContext(
     handoffAssignedByOther &&
     issue.status !== "done" &&
     issue.status !== "cancelled" &&
-    assignedAt.getTime() > myLastReadOrCommentAt;
+    assignedAt.getTime() > myLastReadOrCommentAt &&
+    assignedAt.getTime() > (normalizeDate(stats?.inboxArchivedAt)?.getTime() ?? 0);
   // A handoff from someone else leaves no touch time, but the issue is still
   // theirs: any later external comment counts, as in the SQL rule.
   const touched = myLastTouchAt !== null || handoffAssignedByOther;
