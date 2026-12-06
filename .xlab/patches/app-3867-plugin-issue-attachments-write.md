@@ -1,0 +1,9 @@
+# Plugin `issue.attachments.write` capability: `ctx.issues.createAttachment` uploads base64 bytes to an issue
+
+- Branch: `APP-3867-build-add-generic-issue-attachments-write-plugin-capability-in-applyinnovations-paperclip` (PR link added on open)
+- Upstream status: Not yet offered; generic, to be offered upstream after merge
+- Disposition: upstream-pr
+
+Placement: additive only. A new capability string next to `issue.attachments.read` in `packages/shared/src/constants.ts`; a new `issues.createAttachment` RPC method in the plugin SDK (protocol, types, host-client gating, worker bridge, test harness); one new method on the `issues` host service in `server/src/services/plugin-host-services.ts`, appended after `getAttachmentContent`; one operation entry in `plugin-capability-validator.ts`. No upstream function body changes. It is not a plugin or config seam because plugins cannot reach the host's attachment storage any other way, and the read side (`issue.attachments.read`) is already an upstream host capability; this is its write counterpart.
+
+The host method reuses the existing attachment path end to end: `isAllowedContentType` / `normalizeUploadAttachmentContentType` (`PAPERCLIP_ALLOWED_ATTACHMENT_TYPES`), the single `MAX_ATTACHMENT_BYTES` ceiling (`PAPERCLIP_ATTACHMENT_MAX_BYTES`), `getStorageService().putFile`, `issueService.createAttachment`, and the same orphan-object cleanup on a 4xx registration rejection as the HTTP upload route. Every validation (issue in company and readable, filename, content type, base64 shape, size, comment on the same issue) runs before storage or the database is written. Unknown, cross-company and private-unreadable issue ids all throw `Issue not found`. The write is logged as `issue.attachment_added` with `actorType: "plugin"`. Nothing in it is xlab-specific.

@@ -53,6 +53,13 @@ import { budgetService } from "./budgets.js";
 import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
+import {
+  formatAttachmentSize,
+  isAllowedContentType,
+  MAX_ATTACHMENT_BYTES,
+  normalizeUploadAttachmentContentType,
+} from "../attachment-types.js";
+import { HttpError } from "../errors.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -3053,6 +3060,106 @@ export function buildHostServices(
           originalFilename: attachment.originalFilename ?? null,
           contentBase64: bytes.toString("base64"),
         };
+      },
+      async createAttachment(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        // Unknown, cross-company and unreadable (private) issue ids are
+        // deliberately indistinguishable to the plugin: all three throw the
+        // same error before anything is decoded or stored.
+        const issue = await issues.getById(params.issueId);
+        if (!inCompany(issue, companyId) || !(await pluginCanReadIssue(issue))) {
+          throw new Error("Issue not found");
+        }
+
+        const filename = typeof params.filename === "string" ? params.filename.trim() : "";
+        if (!filename) throw new Error("Attachment filename is required");
+        const contentType = normalizeUploadAttachmentContentType({
+          contentType: params.contentType,
+          originalFilename: filename,
+          isAllowedContentType,
+        });
+        if (!isAllowedContentType(contentType)) {
+          throw new Error(`Attachment content type "${contentType}" is not allowed`);
+        }
+
+        // Same single ceiling as every other attachment upload path. Check the
+        // encoded length first so an oversized payload is refused without
+        // decoding it into memory.
+        const tooLarge = () =>
+          new Error(`Attachment is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} limit`);
+        const encoded = typeof params.contentBase64 === "string" ? params.contentBase64 : "";
+        if (encoded.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4) throw tooLarge();
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+          throw new Error("Attachment content must be base64-encoded");
+        }
+        const bytes = Buffer.from(encoded, "base64");
+        if (bytes.length <= 0) throw new Error("Attachment is empty");
+        if (bytes.length > MAX_ATTACHMENT_BYTES) throw tooLarge();
+
+        const issueCommentId = params.issueCommentId ?? null;
+        if (issueCommentId) {
+          const comment = await issues.getComment(issueCommentId).catch(() => null);
+          if (!comment || comment.companyId !== companyId || comment.issueId !== issue.id) {
+            throw new Error("Issue comment not found");
+          }
+        }
+
+        const storage = getStorageService();
+        const stored = await storage.putFile({
+          companyId,
+          namespace: `issues/${issue.id}`,
+          originalFilename: filename,
+          contentType,
+          body: bytes,
+        });
+
+        let attachment: Awaited<ReturnType<typeof issues.createAttachment>>;
+        try {
+          attachment = await issues.createAttachment({
+            issueId: issue.id,
+            issueCommentId,
+            provider: stored.provider,
+            objectKey: stored.objectKey,
+            contentType: stored.contentType,
+            byteSize: stored.byteSize,
+            sha256: stored.sha256,
+            originalFilename: stored.originalFilename,
+            createdByAgentId: null,
+            createdByUserId: null,
+            createdByRunId: null,
+          });
+        } catch (err) {
+          // Only a known 4xx rejection definitely rolled back the registration;
+          // an ambiguous database error may have committed, so the stored
+          // object is kept in that case (matches the HTTP upload route).
+          if (err instanceof HttpError && err.status >= 400 && err.status < 500) {
+            await storage.deleteObject(companyId, stored.objectKey).catch((cleanupErr) => {
+              logger.warn(
+                { cleanupErr, companyId, issueId: issue.id, pluginKey },
+                "failed to remove stored object after plugin attachment registration was rejected",
+              );
+            });
+          }
+          throw err;
+        }
+
+        await logPluginActivity({
+          companyId,
+          action: "issue.attachment_added",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            attachmentId: attachment.id,
+            originalFilename: attachment.originalFilename,
+            contentType: attachment.contentType,
+            byteSize: attachment.byteSize,
+          },
+        });
+
+        const { artifactWorkProductId: _artifactWorkProductId, ...created } = attachment;
+        return { ...created, contentPath: `/api/attachments/${created.id}/content` } as any;
       },
     },
 

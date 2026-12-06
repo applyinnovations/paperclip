@@ -105,6 +105,7 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "issue.comments.create_human_attributed": ["issue.comments.create_human_attributed"],
   "issue.interactions.create": ["issue.interactions.create"],
   "issue.interactions.respond": ["issue.interactions.respond"],
+  "issue.attachments.create": ["issue.attachments.write"],
   "approvals.respond": ["approvals.respond"],
   "approvals.decide": ["approvals.respond"],
   "activity.log": ["activity.log.write"],

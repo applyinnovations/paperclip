@@ -83,6 +83,7 @@ import type {
   ToolResult,
   EventFilter,
   AgentSessionEvent,
+  PluginIssueAttachmentCreateInput,
 } from "./types.js";
 import type {
   JsonRpcId,
@@ -1147,6 +1148,17 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
             attachmentId,
             companyId,
             maxBytes: options?.maxBytes ?? null,
+          });
+        },
+
+        async createAttachment(issueId: string, input: PluginIssueAttachmentCreateInput, companyId: string) {
+          return callHost("issues.createAttachment", {
+            issueId,
+            companyId,
+            filename: input.filename,
+            contentType: input.contentType,
+            contentBase64: input.contentBase64,
+            issueCommentId: input.issueCommentId ?? null,
           });
         },
 
