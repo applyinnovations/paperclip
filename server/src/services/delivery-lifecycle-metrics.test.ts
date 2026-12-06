@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
+import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
   ISSUE_THROUGHPUT_QUERY,
   queryDeliveryLifecycleSnapshot,
@@ -10,6 +12,18 @@ import {
 import { startProcessMetricsServer } from "../process-metrics.js";
 import { PluginMetricsBridge } from "./plugin-metrics-bridge.js";
 import { assertValidPrometheusExposition } from "./plugin-metrics-bridge.test.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "../__tests__/helpers/embedded-postgres.js";
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+if (!embeddedPostgresSupport.supported) {
+  console.warn(
+    `Skipping embedded Postgres delivery lifecycle metrics tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
+  );
+}
 
 const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
   issuePhases: [
@@ -68,10 +82,19 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       status: "succeeded",
       cnt: 55,
     },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "general",
+      agent: "Code Reviewer",
+      status: "queued",
+      cnt: 3,
+      oldest_queued_age_seconds: 5400,
+    },
   ],
   agents: [
-    { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running" },
-    { company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "paused" },
+    { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", max_concurrent_runs: 2 },
+    { company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "paused", max_concurrent_runs: 1 },
   ],
 };
 
@@ -120,7 +143,58 @@ describe("delivery lifecycle metrics", () => {
     expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="cto",agent="CTO",status="running"} 0');
     // Real counts still override the zero fill.
     expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 2');
-    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="queued"} 0');
+    expect(body).toContain('paperclip_runs_active{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="queued"} 3');
+  });
+
+  it("exports per-agent oldest queued age (zero-filled) and the effective concurrency cap", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, { loadSnapshot: async () => SAMPLE_SNAPSHOT });
+
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+    expect(body).toContain('paperclip_runs_oldest_queued_age_seconds{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer"} 5400');
+    // Agent with nothing queued: explicit 0, never a missing series.
+    expect(body).toContain('paperclip_runs_oldest_queued_age_seconds{company_id="c1",company="Acme Corp",role="cto",agent="CTO"} 0');
+    expect(body).toContain('paperclip_agent_max_concurrent_runs{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer"} 2');
+    expect(body).toContain('paperclip_agent_max_concurrent_runs{company_id="c1",company="Acme Corp",role="cto",agent="CTO"} 1');
+  });
+
+  it("derives each agent's cap from parseHeartbeatPolicy, including concurrency windows and provider overrides", async () => {
+    const fakeDb = {
+      execute: vi.fn(async (q: unknown) => {
+        const text = JSON.stringify(q);
+        if (!text.includes("runtime_config")) return [];
+        return [
+          {
+            company_id: "c1", company: "Acme Corp", role: "engineer", agent: "Engineer", status: "idle",
+            adapter_type: "claude_local", adapter_config: {},
+            runtime_config: {
+              heartbeat: {
+                maxConcurrentRuns: 4,
+                concurrencySchedule: { timezone: "UTC", windows: [{ start: "18:00", end: "08:00", maxConcurrentRuns: 2 }] },
+              },
+            },
+          },
+          {
+            company_id: "c1", company: "Acme Corp", role: "general", agent: "Reviewer", status: "idle",
+            adapter_type: "paperclip_runner", adapter_config: { provider: "muse" },
+            runtime_config: { heartbeat: { maxConcurrentRuns: 5 } },
+          },
+          {
+            company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "idle",
+            adapter_type: "codex_local", adapter_config: {}, runtime_config: { heartbeat: { maxConcurrentRuns: 3 } },
+          },
+        ];
+      }),
+    };
+    const inWindow = await queryDeliveryLifecycleSnapshot(fakeDb as never, () => new Date("2026-12-04T21:18:00Z"));
+    expect(inWindow.agents?.map((a) => [a.agent, a.max_concurrent_runs])).toEqual([
+      ["Engineer", 2],
+      ["Reviewer", 1],
+      ["CTO", 3],
+    ]);
+    const outsideWindow = await queryDeliveryLifecycleSnapshot(fakeDb as never, () => new Date("2026-12-04T12:00:00Z"));
+    expect(outsideWindow.agents?.find((a) => a.agent === "Engineer")?.max_concurrent_runs).toBe(4);
   });
 
   it("keeps the snapshot timestamp at the last success and counts refresh failures", async () => {
@@ -265,5 +339,70 @@ describe("delivery lifecycle metrics", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-delivery-lifecycle-metrics-");
+    db = createDb(tempDb.connectionString);
+  }, 20_000);
+
+  afterEach(async () => {
+    await db.delete(heartbeatRuns);
+    await db.delete(agents);
+    await db.delete(companies);
+  });
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("ages queued runs from when they became runnable, counting a promoted retry from scheduled_retry_at", async () => {
+    const companyId = randomUUID();
+    const engineerId = randomUUID();
+    const retryAgentId = randomUUID();
+    const idleAgentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: `D${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: engineerId, companyId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+      { id: retryAgentId, companyId, name: "Retrier", role: "general", status: "idle", adapterType: "claude_local" },
+      { id: idleAgentId, companyId, name: "Idle", role: "cto", status: "idle", adapterType: "claude_local" },
+    ]);
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000);
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId: engineerId, status: "queued", createdAt: ago(7200) },
+      { companyId, agentId: engineerId, status: "queued", createdAt: ago(60) },
+      // Older running/succeeded runs never count toward the queued age.
+      { companyId, agentId: engineerId, status: "running", createdAt: ago(90_000) },
+      { companyId, agentId: engineerId, status: "succeeded", createdAt: ago(90_000) },
+      // Retry created a day ago, became queued when its scheduled_retry_at came due 10 minutes ago.
+      { companyId, agentId: retryAgentId, status: "queued", createdAt: ago(86_400), scheduledRetryAt: ago(600) },
+      // Still waiting for its retry time: not queued, so not part of the queue age.
+      { companyId, agentId: retryAgentId, status: "scheduled_retry", createdAt: ago(172_800), scheduledRetryAt: ago(-600) },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db);
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    const age = (agent: string, role: string) => {
+      const match = body.match(new RegExp(
+        `^paperclip_runs_oldest_queued_age_seconds\\{company_id="${companyId}",company="Acme",role="${role}",agent="${agent}"\\} (\\S+)$`, "m"));
+      expect(match, `${agent} series`).not.toBeNull();
+      return Number(match![1]);
+    };
+    expect(age("Engineer", "engineer")).toBeGreaterThanOrEqual(7200);
+    expect(age("Engineer", "engineer")).toBeLessThan(7260);
+    expect(age("Retrier", "general")).toBeGreaterThanOrEqual(600);
+    expect(age("Retrier", "general")).toBeLessThan(660);
+    expect(age("Idle", "cto")).toBe(0);
+    expect(body).toContain(
+      `paperclip_agent_max_concurrent_runs{company_id="${companyId}",company="Acme",role="cto",agent="Idle"} 20`,
+    );
   });
 });
