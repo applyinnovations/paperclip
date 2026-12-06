@@ -708,6 +708,7 @@ const plugin = definePlugin({
       // exposes one. Flag the job backend so the server keeps the base64 fallback
       // rather than routing its sync to a hook that would reject immediately.
       nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
+      shutdownAt: new Date(shutdown.shutdownMs).toISOString(),
     };
 
     // Only the Sandbox shutdown time is an absolute, controller-enforced
@@ -819,6 +820,10 @@ const plugin = definePlugin({
       // See acquireLease: only the sandbox-cr backend has a pod-exec channel for
       // native sync, so a resumed job lease must keep the base64 fallback.
       nativeFileSyncUnsupported: leaseBackend !== "sandbox-cr",
+      // A resumed pod keeps the shutdown time it was created with.
+      ...(typeof params.leaseMetadata?.shutdownAt === "string"
+        ? { shutdownAt: params.leaseMetadata.shutdownAt }
+        : {}),
     };
 
     return {
