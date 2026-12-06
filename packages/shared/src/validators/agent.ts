@@ -14,6 +14,7 @@ import { objectWithoutDefaults } from "./partial.js";
 import { agentInteractionPermissionsSchema } from "../agent-interaction-permissions.js";
 import { githubTokenProfileSchema } from "../github-token-profiles.js";
 import { addConcurrencyScheduleIssues } from "./concurrency-schedule.js";
+import { agentRuntimeCapabilitiesSchema } from "../agent-runtime-capabilities.js";
 
 export const agentPermissionsSchema = z.object({
   // No schema default: the server derives the default (enabled unless the
@@ -78,6 +79,7 @@ export const createAgentInstructionsBundleSchema = z.object({
 export const agentRuntimeConfigSchema = z.object({
   aiConnection: aiConnectionBindingSchema.optional(),
   cloudTrialInference: z.boolean().optional(),
+  runtimeCapabilities: agentRuntimeCapabilitiesSchema.optional(),
   debug: z.object({
     providerTrace: z.literal("raw").optional(),
   }).strict().optional(),

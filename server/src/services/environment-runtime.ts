@@ -55,6 +55,7 @@ import type {
   InstanceExperimentalSettings,
   IssueExecutionWorkspaceSettings,
   PluginEnvironmentConfig,
+  RequestedRuntimeCapabilities,
   SandboxEnvironmentConfig,
   SandboxProviderCapabilities,
 } from "@paperclipai/shared";
@@ -505,6 +506,11 @@ export interface EnvironmentDriverAcquireInput {
    * configured default adapter.
    */
   adapterType: string | null;
+  /**
+   * Runtime capabilities the agent opted into (`runtimeConfig.runtimeCapabilities`),
+   * forwarded to sandbox providers. Null or undefined means none.
+   */
+  runtimeCapabilities?: RequestedRuntimeCapabilities | null;
   /** Resolve an immutable provider snapshot identity for an explicit platform probe. */
   resolveSnapshotIdentity?: boolean;
   /**
@@ -1015,13 +1021,14 @@ async function buildReusableSandboxLeaseFingerprint(input: {
   }).leaseFingerprint;
 }
 
-function buildReusableSandboxLeaseScope(input: {
+export function buildReusableSandboxLeaseScope(input: {
   companyId: string;
   environmentId: string;
   executionWorkspaceId: string | null;
   issueId: string | null;
   agentId: string | null;
   adapterType: string | null;
+  runtimeCapabilities?: RequestedRuntimeCapabilities | null;
   provider: string;
   config: Record<string, unknown>;
   leaseFingerprint?: EffectiveRunConfigFingerprint | null;
@@ -1044,6 +1051,9 @@ function buildReusableSandboxLeaseScope(input: {
     ...(input.executionWorkspaceId ? {} : { projectlessIssueId: input.issueId }),
     agentId: input.agentId,
     adapterType,
+    // Written only when on, so a scope without it (every scope saved before
+    // runtime capabilities existed) reads as "no capabilities".
+    ...(input.runtimeCapabilities?.browser ? { runtimeCapabilities: { browser: true } } : {}),
     provider: input.provider,
     runtimeFingerprint: reusableRuntimeFingerprint({
       provider: input.provider,
@@ -1058,7 +1068,35 @@ function buildReusableSandboxLeaseScope(input: {
   };
 }
 
-function reusableSandboxLeaseScopeMatches(input: {
+/**
+ * Identity of a plugin runner task's placement: a retained task resumes only
+ * under the same fingerprint. Runtime capabilities join it only when on, so a
+ * task without them keeps the fingerprint the previous release saved.
+ */
+export function pluginRunnerTaskFingerprint(input: {
+  config: unknown;
+  agentId: string | null;
+  runnerTaskProjectIds?: readonly string[];
+  purpose?: string;
+  loginCommandKey?: unknown;
+  runtimeCapabilities?: RequestedRuntimeCapabilities | null;
+}): string {
+  return createHash("sha256").update(JSON.stringify([input.config, input.agentId, input.runnerTaskProjectIds ?? [],
+    ...(input.purpose ? [input.purpose, input.loginCommandKey] : []),
+    ...(input.runtimeCapabilities?.browser ? [{ runtimeCapabilities: { browser: true } }] : [])])).digest("hex");
+}
+
+/**
+ * Whether a saved reuse scope was created with the browser sidecar. A sandbox is
+ * only reused by a run that wants the same pod shape: turning the capability on
+ * or off gets a new sandbox. Scopes saved before the field existed have none.
+ */
+function reusableScopeHasBrowser(scope: Record<string, unknown>): boolean {
+  const capabilities = scope.runtimeCapabilities;
+  return isRecord(capabilities) && capabilities.browser === true;
+}
+
+export function reusableSandboxLeaseScopeMatches(input: {
   lease: Pick<EnvironmentLease, "metadata">;
   companyId: string;
   environmentId: string;
@@ -1066,6 +1104,7 @@ function reusableSandboxLeaseScopeMatches(input: {
   issueId: string | null;
   agentId: string | null;
   adapterType: string | null;
+  runtimeCapabilities?: RequestedRuntimeCapabilities | null;
   provider: string;
   config: Record<string, unknown>;
   leaseFingerprint?: EffectiveRunConfigFingerprint | null;
@@ -1082,6 +1121,7 @@ function reusableSandboxLeaseScopeMatches(input: {
     (input.executionWorkspaceId !== null || scope.projectlessIssueId === input.issueId) &&
     scope.agentId === input.agentId &&
     scope.adapterType === adapterType &&
+    reusableScopeHasBrowser(scope) === (input.runtimeCapabilities?.browser === true) &&
     scope.provider === input.provider;
   if (!baseScopeMatches) return false;
 
@@ -1881,6 +1921,7 @@ function createSandboxEnvironmentDriver(
             issueId: input.issueId,
             agentId: input.agentId,
             adapterType: input.adapterType,
+            runtimeCapabilities: input.runtimeCapabilities ?? null,
             provider: parsed.config.provider,
             config: providerConfigForLease,
             leaseFingerprint,
@@ -2095,6 +2136,7 @@ function createSandboxEnvironmentDriver(
                 // environment's default adapter image (a pi agent then runs in the
                 // opencode image and the harness binary is missing at exec time).
                 adapterType: input.adapterType ?? undefined,
+                ...(input.runtimeCapabilities ? { runtimeCapabilities: input.runtimeCapabilities } : {}),
                 ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
                 // Forward a caller deadline so the provider configures a provider-side
                 // expiry at or before it and returns the real provider expiry.
@@ -2134,6 +2176,7 @@ function createSandboxEnvironmentDriver(
               issueId: input.issueId,
               agentId: input.agentId,
               adapterType: input.adapterType,
+              runtimeCapabilities: input.runtimeCapabilities ?? null,
               provider: parsed.config.provider,
               config: providerConfigForLease,
               leaseFingerprint,
@@ -2287,6 +2330,7 @@ function createSandboxEnvironmentDriver(
           issueId: input.issueId,
           agentId: input.agentId,
           adapterType: input.adapterType,
+          runtimeCapabilities: input.runtimeCapabilities ?? null,
           provider: parsed.config.provider,
           config: providerConfigForLease,
           leaseFingerprint,
@@ -2366,6 +2410,7 @@ function createSandboxEnvironmentDriver(
             issueId: input.issueId,
             agentId: input.agentId,
             adapterType: input.adapterType,
+            runtimeCapabilities: input.runtimeCapabilities ?? null,
             provider: parsed.config.provider,
             config: providerConfigForLease,
             leaseFingerprint,
@@ -3647,7 +3692,9 @@ function createPluginEnvironmentDriver(
         driver.warmTaskVersion === 1 && !!input.issueId && !!input.agentId && !!input.heartbeatRunId &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
-      const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
+      const fingerprint = pluginRunnerTaskFingerprint({ config: parsed.config, agentId: input.agentId,
+        runnerTaskProjectIds: input.runnerTaskProjectIds, purpose: input.purpose, loginCommandKey: input.loginCommandKey,
+        runtimeCapabilities: input.runtimeCapabilities });
       if (driver.sessionHandoffVersion === 1 && input.adapterType === "paperclip_runner" && input.heartbeatRunId && input.purpose !== "login") {
         // The run lease already records the placement to replay after a lost preparation reply.
         const active = await db.select().from(environmentLeases).where(and(
@@ -3724,6 +3771,7 @@ function createPluginEnvironmentDriver(
         agentId: input.agentId ?? undefined,
         executionWorkspaceId: input.executionWorkspaceId ?? undefined,
         adapterType: input.adapterType ?? undefined,
+        ...(input.runtimeCapabilities ? { runtimeCapabilities: input.runtimeCapabilities } : {}),
         executionWorkspaceSettings: input.executionWorkspaceSettings,
         ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
         // Forward a caller deadline so the provider configures a provider-side
@@ -4175,6 +4223,8 @@ export function environmentRuntimeService(
       replacementWorkspaceCreation?: string;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
+      /** Runtime capabilities the agent opted into (`runtimeConfig.runtimeCapabilities`). */
+      runtimeCapabilities?: RequestedRuntimeCapabilities | null;
       resolveSnapshotIdentity?: boolean;
       /**
        * Force applying the active custom-image template even for ad-hoc (no
@@ -4223,6 +4273,7 @@ export function environmentRuntimeService(
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
+        runtimeCapabilities: input.runtimeCapabilities ?? null,
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,

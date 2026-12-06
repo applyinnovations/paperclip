@@ -187,6 +187,7 @@ export type {
   PluginEnvironmentLease,
   PluginEnvironmentWorkspaceAllocationFiles,
   PluginEnvironmentAcquireLeaseParams,
+  PluginRuntimeCapabilities,
   PluginEnvironmentResumeLeaseParams,
   PluginEnvironmentReleaseLeaseParams,
   PluginEnvironmentTerminationReceipt,

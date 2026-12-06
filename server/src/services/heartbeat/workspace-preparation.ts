@@ -20,7 +20,7 @@ import { attachPreservedWorkspaceSnapshots } from "../workspace-recovery-snapsho
 import { describeRetainedPriorWorkspace, materializeFreshWorkspaceSeed } from "../fresh-workspace-seed.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
-import { readWorkspaceProviderBinding } from "@paperclipai/shared";
+import { readAgentRuntimeCapabilities, readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
@@ -690,6 +690,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     localEnvironmentId: localEnvironment.id,
     adapterType: agent.adapterType,
     adapterConfig: parseObject(agent.adapterConfig),
+    runtimeCapabilities: readAgentRuntimeCapabilities(agent.runtimeConfig),
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,

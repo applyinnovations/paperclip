@@ -28,9 +28,10 @@ import {
 } from "./types.js";
 import { createKubeConfig, makeKubeClients } from "./kube-client.js";
 import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./adapter-defaults.js";
-import { resolveImage } from "./image-allowlist.js";
+import { globMatch, resolveImage } from "./image-allowlist.js";
 import { buildJobManifest } from "./pod-spec-builder.js";
 import { buildSandboxCrManifest, resolveSandboxShutdownMs } from "./sandbox-cr-builder.js";
+import { resolveBrowserSidecar } from "./browser-sidecar.js";
 import { ensureTenant } from "./tenant-orchestrator.js";
 import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
@@ -428,6 +429,12 @@ const plugin = definePlugin({
         );
       }
     }
+    const browserImage = cfg.browserSidecar?.image;
+    if (browserImage && !cfg.imageAllowList.some((pattern) => globMatch(pattern, browserImage))) {
+      warnings.push(
+        `browserSidecar.image "${browserImage}" does not match imageAllowList; agents with runtimeCapabilities.browser will fail to acquire a sandbox until it does.`,
+      );
+    }
     return { ok: true, normalizedConfig: cfg as Record<string, unknown>, warnings: warnings.length > 0 ? warnings : undefined };
   },
 
@@ -509,6 +516,13 @@ const plugin = definePlugin({
     // it is a registered adapter (throws otherwise), so a curated-out adapter fails
     // the lease as before.
     const effectiveAdapterType = resolveRunAdapterType(params.adapterType, config.adapterType);
+    // Checked before anything is created: an agent that asked for a browser
+    // never gets a sandbox without one.
+    const browserSidecar = resolveBrowserSidecar({
+      requested: params.runtimeCapabilities?.browser === true,
+      config,
+      runId: params.runId,
+    });
 
     // Emit a runtime warning if FQDNs are configured but egressMode=standard
     // cannot enforce them. Mirrors the validateConfig warning so operators see
@@ -585,6 +599,7 @@ const plugin = definePlugin({
           activeDeadlineSec: config.podActivityDeadlineSec,
           shutdownTime: new Date(shutdown.shutdownMs).toISOString(),
           terminationGraceSec: config.podTerminationGraceSec,
+          ...(browserSidecar ? { browserSidecar } : {}),
         })
       : buildJobManifest({
           namespace,

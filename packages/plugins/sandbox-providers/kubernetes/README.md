@@ -75,8 +75,21 @@ Common optional fields:
 | `jobTtlSecondsAfterFinished` | `900` | Seconds after a Job completes before garbage-collection. |
 | `podActivityDeadlineSec` | `3600` | Hard ceiling on a single run's wall-clock time. On `sandbox-cr` this sets the Sandbox `shutdownTime`; a caller's earlier deadline (a sign-in lease) shortens it. |
 | `podTerminationGraceSec` | `300` | `sandbox-cr`: `terminationGracePeriodSeconds` of the Sandbox pod, the longest a pod deleted mid-run keeps its container for the workspace export. Releasing the lease ends it early. Longer values delay a preemptor's scheduling when the export is slow. |
+| `browserSidecar` | (none) | `sandbox-cr`: `{ image, devShm? }`. The browser sidecar for agents with `runtimeCapabilities.browser` (see below). `image` must match `imageAllowList`; `devShm` (default `true`) mounts a 512Mi Memory `/dev/shm`. |
 
 Full JSON Schema in `src/manifest.ts`.
+
+### Browser sidecar
+
+An agent with `runtimeConfig.runtimeCapabilities.browser = true` gets a second container, `browser`, in its Sandbox pod, running `browserSidecar.image`. The agent drives it over loopback; the agent container itself has no browser.
+
+- uid/gid 1001 (the agent is 1000), RuntimeDefault seccomp, `drop: [ALL]`, read-only root, no privilege escalation; the pod sets `shareProcessNamespace: false` and `enableServiceLinks: false`.
+- Mounts only its own `/tmp`, an optional 512Mi Memory `/dev/shm`, and `/run/paperclip-browser`, which the agent container mounts read-only. It never gets `/workspace`, the home or cache dirs, the run Secret or a service-account token.
+- Environment: only `PAPERCLIP_BROWSER_RUN_DIR`, `PAPERCLIP_BROWSER_WS_ENDPOINT_FILE`, `PAPERCLIP_BROWSER_DEV_SHM` and `PAPERCLIP_BROWSER_LOG_RUN_ID` (a log label).
+- Resources: request 100m / 256Mi, limit 2 CPU / 3Gi.
+- The agent container gets `PAPERCLIP_BROWSER_WS_ENDPOINT=/run/paperclip-browser/ws-endpoint`, the file the sidecar writes its `ws://` endpoint to.
+
+When the agent asks for a browser and no allowlisted `browserSidecar.image` is set (or the backend is `job`), the lease fails before anything is created. Agents without the flag get exactly the pod they got before.
 
 ### Task-scoped egress grants
 

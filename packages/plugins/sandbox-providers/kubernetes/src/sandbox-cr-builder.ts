@@ -48,6 +48,87 @@ export interface BuildSandboxCrManifestInput {
    * lease ends it early.
    */
   terminationGraceSec?: number;
+  /**
+   * Adds the `browser` sidecar container (APP-1574, RFC §4.1). Only set for
+   * agents with `runtimeCapabilities.browser`; without it the pod spec is
+   * exactly the one built before the sidecar existed.
+   */
+  browserSidecar?: BrowserSidecarInput;
+}
+
+export interface BrowserSidecarInput {
+  /** The `paperclip-browser-sidecar` image, already checked against the allowlist. */
+  image: string;
+  /** The run id, passed to the sidecar only as a log label. */
+  runId: string;
+  /** Mount a 512Mi Memory emptyDir at `/dev/shm` for Chromium. */
+  devShm: boolean;
+}
+
+/** The sidecar's container name. Commands never exec into it. */
+export const BROWSER_SIDECAR_CONTAINER = "browser";
+/** The sidecar's UID/GID: different from the agent's 1000. */
+export const BROWSER_SIDECAR_UID = 1001;
+/** The shared emptyDir the sidecar writes its endpoint to; read-only in the agent. */
+export const BROWSER_RUN_DIR = "/run/paperclip-browser";
+/** The file inside BROWSER_RUN_DIR that holds the sidecar's `ws://` endpoint. */
+export const BROWSER_WS_ENDPOINT_FILE = `${BROWSER_RUN_DIR}/ws-endpoint`;
+/**
+ * The only environment variables the sidecar receives. Nothing comes from the
+ * agent's environment or the run's secret.
+ */
+export const BROWSER_SIDECAR_ENV_ALLOWLIST = [
+  "PAPERCLIP_BROWSER_RUN_DIR",
+  "PAPERCLIP_BROWSER_WS_ENDPOINT_FILE",
+  "PAPERCLIP_BROWSER_DEV_SHM",
+  "PAPERCLIP_BROWSER_LOG_RUN_ID",
+] as const;
+
+function buildBrowserSidecarContainer(input: BrowserSidecarInput): Record<string, unknown> {
+  const env: Array<{ name: (typeof BROWSER_SIDECAR_ENV_ALLOWLIST)[number]; value: string }> = [
+    { name: "PAPERCLIP_BROWSER_RUN_DIR", value: BROWSER_RUN_DIR },
+    { name: "PAPERCLIP_BROWSER_WS_ENDPOINT_FILE", value: BROWSER_WS_ENDPOINT_FILE },
+    // Without /dev/shm, Chromium must run with --disable-dev-shm-usage.
+    { name: "PAPERCLIP_BROWSER_DEV_SHM", value: input.devShm ? "1" : "0" },
+    // A log label only; the sidecar holds no run credentials.
+    { name: "PAPERCLIP_BROWSER_LOG_RUN_ID", value: input.runId },
+  ];
+  return {
+    name: BROWSER_SIDECAR_CONTAINER,
+    image: input.image,
+    imagePullPolicy: "IfNotPresent",
+    // The image entrypoint (tini + supervisor) runs as is.
+    env,
+    securityContext: {
+      runAsNonRoot: true,
+      runAsUser: BROWSER_SIDECAR_UID,
+      runAsGroup: BROWSER_SIDECAR_UID,
+      readOnlyRootFilesystem: true,
+      allowPrivilegeEscalation: false,
+      capabilities: { drop: ["ALL"] },
+      seccompProfile: { type: "RuntimeDefault" },
+    },
+    resources: {
+      requests: { cpu: "100m", memory: "256Mi" },
+      limits: { cpu: "2", memory: "3Gi" },
+    },
+    // No /workspace, ~/.cache, home, run secret, bridge queue or SA token.
+    volumeMounts: [
+      { name: "browser-tmp", mountPath: "/tmp" },
+      { name: "browser-run", mountPath: BROWSER_RUN_DIR },
+      ...(input.devShm ? [{ name: "browser-shm", mountPath: "/dev/shm" }] : []),
+    ],
+  };
+}
+
+function browserSidecarVolumes(input: BrowserSidecarInput): Array<Record<string, unknown>> {
+  return [
+    // Profiles, downloads (capped at 100 MB by the supervisor) and crash dumps.
+    { name: "browser-tmp", emptyDir: { sizeLimit: "1Gi" } },
+    // Holds only the endpoint file and a status file.
+    { name: "browser-run", emptyDir: { sizeLimit: "1Mi" } },
+    ...(input.devShm ? [{ name: "browser-shm", emptyDir: { medium: "Memory", sizeLimit: "512Mi" } }] : []),
+  ];
 }
 
 /**
@@ -78,6 +159,7 @@ export function buildSandboxCrManifest(
     ...input.labels,
     "paperclip.io/role": "agent",
   };
+  const browser = input.browserSidecar;
   return {
     apiVersion: "agents.x-k8s.io/v1beta1",
     kind: "Sandbox",
@@ -128,6 +210,15 @@ export function buildSandboxCrManifest(
             fsGroupChangePolicy: "OnRootMismatch",
             seccompProfile: { type: "RuntimeDefault" },
           },
+          ...(browser
+            ? {
+                // The sidecar must not see the agent's processes (and their
+                // /proc/<pid>/environ). False is the default; set it explicitly.
+                shareProcessNamespace: false,
+                // Keep Service env vars out of the sidecar's fixed environment.
+                enableServiceLinks: false,
+              }
+            : {}),
           containers: [
             {
               name: "agent",
@@ -150,7 +241,12 @@ export function buildSandboxCrManifest(
                // HOME=/home/node is inside the readOnly root filesystem.
                // Claude (and most agent runtimes) silently exit with code 0
                // and no output when HOME is unwritable, so set this explicitly.
-              env: [{ name: "HOME", value: "/home/paperclip" }],
+              env: [
+                { name: "HOME", value: "/home/paperclip" },
+                ...(browser
+                  ? [{ name: "PAPERCLIP_BROWSER_WS_ENDPOINT", value: BROWSER_WS_ENDPOINT_FILE }]
+                  : []),
+              ],
               envFrom: [{ secretRef: { name: input.envSecretName } }],
               // Preemption, eviction and shutdownTime delete the pod mid-run.
               // Stop the run and keep the container until the host has
@@ -183,8 +279,12 @@ export function buildSandboxCrManifest(
                 { name: "home", mountPath: "/home/paperclip" },
                 { name: "cache", mountPath: "/home/paperclip/.cache" },
                 { name: "tmp", mountPath: "/tmp" },
+                ...(browser
+                  ? [{ name: "browser-run", mountPath: BROWSER_RUN_DIR, readOnly: true }]
+                  : []),
               ],
             },
+            ...(browser ? [buildBrowserSidecarContainer(browser)] : []),
           ],
           volumes: [
             { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
@@ -193,6 +293,7 @@ export function buildSandboxCrManifest(
             // The run points HOME, XDG_* and provider homes under /tmp, so package
             // stores and build caches land here; 2Gi evicted agents mid-run.
             { name: "tmp", emptyDir: { sizeLimit: "8Gi" } },
+            ...(browser ? browserSidecarVolumes(browser) : []),
           ],
         },
       },

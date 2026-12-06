@@ -5187,6 +5187,64 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     });
   });
 
+  it("forwards the agent's runtime capabilities and never reuses a sandbox across a browser opt-in", async () => {
+    const pluginId = randomUUID();
+    const { companyId, agentId, environment: baseEnvironment, runId } = await seedEnvironment();
+    const providerConfig = { provider: "fake-plugin", image: "template-a", timeoutMs: 1234, reuseLease: true };
+    const environment: Environment = { ...baseEnvironment, name: "Browser Sandbox", driver: "sandbox", config: providerConfig };
+    await environmentService(db).update(environment.id, { driver: "sandbox", name: environment.name, config: providerConfig });
+    await insertSandboxProviderPlugin(pluginId, {
+      pluginKey: "acme.fake-sandbox-provider",
+      packageName: "@acme/fake-sandbox-provider",
+      displayName: "Fake Sandbox Provider",
+      description: "Test schema-driven provider",
+      environmentDrivers: [{
+        driverKey: "fake-plugin", kind: "sandbox_provider", displayName: "Fake Plugin", supportsReusableLeases: true,
+        configSchema: { type: "object", properties: { image: { type: "string" }, timeoutMs: { type: "number" }, reuseLease: { type: "boolean" } } },
+      }],
+    });
+    const executionWorkspaceId = randomUUID();
+    const projectId = randomUUID();
+    await insertReusableProject(projectId, companyId);
+    await insertReusableExecutionWorkspace(executionWorkspaceId, companyId, projectId);
+    let acquisitions = 0;
+    const workerManager = {
+      isRunning: vi.fn((id: string) => id === pluginId),
+      call: vi.fn(async (_pluginId: string, method: string) => {
+        if (method === "environmentAcquireLease") {
+          return { providerLeaseId: `lease-${++acquisitions}`,
+            metadata: { provider: "fake-plugin", image: "template-a", timeoutMs: 1234, reuseLease: true, remoteCwd: "/workspace" } };
+        }
+        if (method === "environmentReleaseLease" || method === "environmentDestroyLease") return undefined;
+        throw new Error(`Unexpected plugin method: ${method}`);
+      }),
+      getWorker: vi.fn(() => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] })),
+    } as unknown as PluginWorkerManager;
+    const runtimeWithPlugin = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    const acquireInput = (heartbeatRunId: string) => ({
+      companyId, environment, issueId: null, agentId, heartbeatRunId,
+      persistedExecutionWorkspace: { id: executionWorkspaceId, mode: "shared_workspace" as const },
+    });
+    const acquireParams = () => vi.mocked(workerManager.call).mock.calls
+      .filter(([, method]) => method === "environmentAcquireLease").map(([, , params]) => params as Record<string, unknown>);
+
+    // Without the capability: nothing new is sent and the scope keeps its previous shape.
+    const first = await runtimeWithPlugin.acquireRunLease(acquireInput(runId));
+    expect(acquireParams()[0]).not.toHaveProperty("runtimeCapabilities");
+    expect(first.lease.metadata?.reusableSandboxLease).not.toHaveProperty("runtimeCapabilities");
+    await runtimeWithPlugin.releaseRunLeases(runId);
+
+    // The agent opts in: a new sandbox with the capability, not the one without the sidecar.
+    const nextRunId = randomUUID();
+    await insertRunningManualRun(nextRunId, companyId, agentId);
+    const second = await runtimeWithPlugin.acquireRunLease({ ...acquireInput(nextRunId), runtimeCapabilities: { browser: true } });
+    expect(acquireParams()).toHaveLength(2);
+    expect(acquireParams()[1]).toMatchObject({ runtimeCapabilities: { browser: true } });
+    expect(second.lease.providerLeaseId).toBe("lease-2");
+    expect(second.lease.metadata?.reusableSandboxLease).toMatchObject({ runtimeCapabilities: { browser: true } });
+    expect(workerManager.call).not.toHaveBeenCalledWith(pluginId, "environmentResumeLease", expect.anything(), expect.anything());
+  });
+
   it("does not resume released reusable plugin sandbox leases after secret version drift", async () => {
     const pluginId = randomUUID();
     const { companyId, agentId, environment: baseEnvironment, runId } = await seedEnvironment();

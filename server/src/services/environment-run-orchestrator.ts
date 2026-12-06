@@ -34,6 +34,7 @@ import type {
   ExecutionWorkspace,
   ExecutionWorkspaceConfig,
   IssueExecutionWorkspaceSettings,
+  RequestedRuntimeCapabilities,
 } from "@paperclipai/shared";
 import {
   resolveRunnerEnvironmentForRun,
@@ -237,6 +238,7 @@ export function environmentRunOrchestrator(
     executionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
     runnerTaskProjectIds?: readonly string[];
     adapterType: string | null;
+    runtimeCapabilities?: RequestedRuntimeCapabilities | null;
     warmRunnerIdleTimeoutMs?: number;
     runnerReconnectGraceMs?: number;
   }): Promise<EnvironmentRuntimeLeaseRecord> {
@@ -308,6 +310,8 @@ export function environmentRunOrchestrator(
     localEnvironmentId: string;
     adapterType: string;
     adapterConfig?: Record<string, unknown>;
+    /** Runtime capabilities the agent opted into (`runtimeConfig.runtimeCapabilities`). */
+    runtimeCapabilities?: RequestedRuntimeCapabilities | null;
     admittedLifecycleMode?: "warm" | "per_turn";
     managedAiCredentialIdentity?: string;
     issueId: string | null;
@@ -380,6 +384,7 @@ export function environmentRunOrchestrator(
       runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
       replacementWorkspaceCreation: input.replacementWorkspaceCreation,
       adapterType: input.adapterType ?? null,
+      runtimeCapabilities: input.runtimeCapabilities ?? null,
       warmRunnerIdleTimeoutMs,
       runnerReconnectGraceMs,
     };

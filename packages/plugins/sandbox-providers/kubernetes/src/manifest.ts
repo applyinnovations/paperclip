@@ -79,6 +79,16 @@ const manifest: PaperclipPluginManifestV1 = {
             enum: ["standard", "cilium"],
             description: "Network policy mode. `cilium` enables FQDN-based egress filtering via CiliumNetworkPolicy.",
           },
+          browserSidecar: {
+            type: "object",
+            description:
+              "Browser sidecar for agents with `runtimeCapabilities.browser`. `image` is the pinned paperclip-browser-sidecar reference and must match `imageAllowList`.",
+            properties: {
+              image: { type: "string", description: "Pinned paperclip-browser-sidecar image reference (prefer a digest)." },
+              devShm: { type: "boolean", description: "Mount a 512Mi Memory emptyDir at /dev/shm (default: true)." },
+            },
+            required: ["image"],
+          },
           runtimeClassName: {
             type: "string",
             description:

@@ -80,6 +80,20 @@ export const kubernetesProviderConfigSchema = z
      *   installed, or when you need stable (non-alpha) k8s APIs.
      */
     backend: z.enum(["sandbox-cr", "job"]).default("sandbox-cr"),
+
+    /**
+     * The browser sidecar added to the Sandbox pods of agents with
+     * `runtimeCapabilities.browser` (APP-1574). `image` is the pinned
+     * `paperclip-browser-sidecar` reference and must match `imageAllowList`.
+     * Unset: agents that ask for a browser fail to acquire a sandbox.
+     */
+    browserSidecar: z
+      .object({
+        image: z.string().min(1),
+        /** Mount a 512Mi Memory emptyDir at /dev/shm (default on). */
+        devShm: z.boolean().default(true),
+      })
+      .optional(),
   })
   .refine(
     (cfg) => cfg.inCluster || cfg.kubeconfig,

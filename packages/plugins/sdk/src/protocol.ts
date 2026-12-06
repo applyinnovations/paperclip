@@ -766,6 +766,19 @@ export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDr
    */
   requestedExpiresAt?: string | null;
   runnerLifecyclePolicy?: { mode: "warm"; idleTimeoutMs: number };
+  /**
+   * Optional runtime capabilities the agent opted into
+   * (`agent.runtimeConfig.runtimeCapabilities`). Omitted when the agent opted
+   * into none. Providers that do not support a capability ignore it. A provider
+   * that supports it but is not configured for it fails the acquire.
+   */
+  runtimeCapabilities?: PluginRuntimeCapabilities;
+}
+
+/** Per-agent runtime capabilities a sandbox provider may be asked to supply. */
+export interface PluginRuntimeCapabilities {
+  /** A browser sidecar the agent drives over loopback (APP-1574). */
+  browser?: boolean;
 }
 
 export interface PluginEnvironmentResumeLeaseParams extends PluginEnvironmentDriverBaseParams {
