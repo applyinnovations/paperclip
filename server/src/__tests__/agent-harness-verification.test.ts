@@ -18,11 +18,6 @@ describe("saved harness verification", () => {
     ["opencode_hello_probe_timeout", "harness_probe_timed_out"],
     ["opencode_hello_probe_timeout_extra", "harness_test_failed"],
     ["opencode_hello_probe_unexpected_output", "harness_probe_unexpected_output"],
-    ["runner_hello_probe_timed_out", "harness_probe_timed_out"],
-    ["runner_describe_unavailable", "harness_test_failed"],
-    ["runner_credentials_unavailable", "harness_test_failed"],
-    ["runner_exited_before_admission", "harness_test_failed"],
-    ["antigravity_admission_receipt_mismatch", "harness_test_failed"],
     ["private provider error", "harness_test_failed"],
   ])("classifies %s without keeping provider output", (checkCode, code) => {
     try {

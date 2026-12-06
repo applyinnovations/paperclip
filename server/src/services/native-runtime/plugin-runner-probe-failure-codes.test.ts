@@ -15,6 +15,7 @@ vi.mock("./plugin-runner-task.js", async importOriginal => ({
 }));
 
 import { probePluginRunnerEnvironment } from "./plugin-runner-probe.js";
+import { antigravityAdmissionReceiptMismatch, pluginRunnerProbeFailure, pluginRunnerProbeProgress } from "./plugin-runner-probe-failure.js";
 
 const SECRET = "private-provider-text sk-fixture-token https://internal.example/path";
 // Whitespace-free, identifier-shaped values that a character filter would accept.
@@ -143,5 +144,26 @@ describe("plugin Runner probe failure codes", () => {
     mocks.probe.mockRejectedValueOnce(new Error("hidden"));
     await probe();
     expect(warn.mock.calls[0][0]).toMatchObject({ runnerVersion: "2026.12.1", runnerDigest: digest });
+  });
+
+  it("names only the mismatched Antigravity receipt fields", () => {
+    const receipt = { provider: "acpx", providerDriver: "acpx_runtime", effectiveModel: "fixture-model",
+      sessionAdmissionPassed: true, admissionOnly: true, helloProbePassed: false };
+    expect(antigravityAdmissionReceiptMismatch(receipt, "fixture-model").fields).toEqual([]);
+    expect(antigravityAdmissionReceiptMismatch({ ...receipt, effectiveModel: TOKEN, sessionAdmissionPassed: false }, "fixture-model").fields)
+      .toEqual(["effectiveModel", "sessionAdmissionPassed"]);
+  });
+
+  it("reports a mismatched Antigravity admission receipt by field name only", () => {
+    const error = antigravityAdmissionReceiptMismatch({ provider: "acpx", providerDriver: "acpx_runtime", effectiveModel: TOKEN,
+      sessionAdmissionPassed: true, admissionOnly: true, helloProbePassed: false }, "fixture-model");
+    const progress = { ...pluginRunnerProbeProgress(), stage: "probe" as const, runner: description.runner };
+    const result = pluginRunnerProbeFailure({ error, progress, agentId: "agent-1", testedAt: new Date().toISOString() });
+    expect(result).toMatchObject({ status: "fail", checks: [{ code: "antigravity_admission_receipt_mismatch", level: "error",
+      message: expect.stringContaining("Mismatched receipt fields: effectiveModel.") }] });
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ agentId: "agent-1", checkCode: "antigravity_admission_receipt_mismatch",
+      errorName: "AdmissionReceiptMismatchError", mismatchedReceiptFields: ["effectiveModel"], runnerVersion: "2026.12.1", runnerDigest: digest },
+    "Plugin Runner probe failed");
+    expect(JSON.stringify([result, warn.mock.calls])).not.toContain(TOKEN);
   });
 });
