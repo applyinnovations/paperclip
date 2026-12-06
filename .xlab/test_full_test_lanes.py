@@ -52,14 +52,12 @@ class RepositoryLanesTest(unittest.TestCase):
 
     def test_at_most_three_lanes_at_once(self):
         # sirius has about 40 GiB for CI and a lane pod asks for 12.5 GiB
-        # (APP-4135). A matrix runs all its lanes at once; the pipeline's
-        # tasks run one wave after another (lanes, then finally).
+        # (APP-4135).
         for pipeline in (PIPELINE, PR_PIPELINE):
             with self.subTest(pipeline=pipeline.name):
-                tasks = lane_tasks(pipeline.read_text())
-                self.assertEqual(list(tasks), ["lanes", "lanes-wave-2"])
-                for task, lanes in tasks.items():
-                    self.assertLessEqual(len(lanes), MAX_LANES_AT_ONCE, task)
+                text = pipeline.read_text()
+                self.assertEqual(wave_problems(text), [])
+                self.assertEqual(list(lane_tasks(text)), ["lanes", "lanes-wave-2"])
 
     def test_pr_pipeline_sizes_every_lane_task(self):
         # A lane task without a taskRunSpecs entry runs at nix-v1's 4Gi
@@ -68,22 +66,108 @@ class RepositoryLanesTest(unittest.TestCase):
         sized = re.findall(r"pipelineTaskName: (\S+)", text)
         self.assertEqual(sorted(sized), sorted(lane_tasks(text)))
 
-
-def lane_tasks(text):
-    """{pipeline task name: lanes its matrix starts}, in file order."""
-    tasks, name = {}, None
-    for line in text.splitlines():
-        named = re.match(r"\s*- name: (\S+)\s*$", line)
-        if named and named.group(1) != "SCRIPT":
-            name = named.group(1)
-        lane = re.search(r"CI_TEST_LANE=(\S+)", line)
-        if lane:
-            tasks.setdefault(name, []).append(lane.group(1))
-    return tasks
-
     def test_every_lane_plans(self):
         for lane in self.lanes:
             self.assertTrue(lanes_module.plan(self.lanes, lane))
+
+
+class LaneTask(collections.namedtuple("LaneTask", "section lanes cancel_guard run_after")):
+    """A pipeline task that starts lanes: its section (tasks or finally), the
+    lanes its matrix starts, whether a when skips it after a cancelled first
+    wave, and whether it has a runAfter."""
+
+
+def lane_tasks(text):
+    """{pipeline task name: LaneTask}, in file order, for tasks that start lanes."""
+    tasks, section, name, block = {}, None, None, []
+
+    def close():
+        lanes = [m.group(1) for line in block for m in [re.search(r"CI_TEST_LANE=(\S+)", line)] if m]
+        if name and lanes:
+            joined = "\n".join(block)
+            tasks[name] = LaneTask(
+                section, lanes,
+                bool(re.search(r"\$\(tasks\.lanes\.reason\).*notin.*TaskRunCancelled", joined)),
+                "runAfter" in joined)
+
+    for line in text.splitlines():
+        sectioned = re.match(r"\s*(tasks|finally):\s*$", line)
+        named = re.match(r"\s*- name: (\S+)\s*$", line)
+        if sectioned or (named and named.group(1) != "SCRIPT"):
+            close()
+            block = []
+            if sectioned:
+                section, name = sectioned.group(1), None
+            else:
+                name = named.group(1)
+        block.append(line)
+    close()
+    return tasks
+
+
+def wave_problems(text):
+    """Why the pipeline could run more than MAX_LANES_AT_ONCE lanes at once,
+    or skip a wave it should run. Tekton starts every DAG task without a
+    runAfter together, and every finally task together once all DAG tasks have
+    ended, failed or not. So the lanes run in two waves only with one lane
+    task in tasks and one in finally; finally keeps the second wave running
+    after a failed first one, and its when keeps it from starting after a
+    cancel."""
+    tasks = lane_tasks(text)
+    problems = []
+    for section in ("tasks", "finally"):
+        waves = [name for name, task in tasks.items() if task.section == section]
+        if len(waves) != 1:
+            problems.append(f"{section} has lane tasks {waves}, want exactly one")
+        for name in waves:
+            if len(tasks[name].lanes) > MAX_LANES_AT_ONCE:
+                problems.append(f"{name} starts {len(tasks[name].lanes)} lanes at once")
+    for name, task in tasks.items():
+        if task.section not in ("tasks", "finally"):
+            problems.append(f"{name} is in neither tasks nor finally")
+        if task.section == "finally" and not task.cancel_guard:
+            problems.append(f"{name} would start after a cancelled first wave")
+        if task.run_after:
+            problems.append(f"{name} has a runAfter, which a failed first wave stops")
+    return problems
+
+
+class WaveProblemsTest(unittest.TestCase):
+    """wave_problems rejects pipelines that would run the waves together."""
+
+    TWO_WAVES = PIPELINE.read_text()
+
+    def test_checked_in_pipelines_pass(self):
+        for pipeline in (PIPELINE, PR_PIPELINE):
+            with self.subTest(pipeline=pipeline.name):
+                self.assertEqual(wave_problems(pipeline.read_text()), [])
+
+    def test_second_wave_moved_into_tasks_fails(self):
+        parallel = self.TWO_WAVES.replace("\n  finally:\n", "\n")
+        self.assertNotEqual(parallel, self.TWO_WAVES)
+        self.assertEqual(lane_tasks(parallel)["lanes-wave-2"].section, "tasks")
+        self.assertIn("tasks has lane tasks ['lanes', 'lanes-wave-2'], want exactly one",
+                      wave_problems(parallel))
+
+    def test_second_wave_after_runafter_fails(self):
+        # A failed first-wave lane would stop a runAfter task, so lanes 4-5
+        # would go unreported.
+        chained = self.TWO_WAVES.replace("\n  finally:\n", "\n").replace(
+            "    - name: lanes-wave-2\n", "    - name: lanes-wave-2\n      runAfter: [lanes]\n")
+        self.assertIn("lanes-wave-2 has a runAfter, which a failed first wave stops",
+                      wave_problems(chained))
+
+    def test_second_wave_without_cancel_guard_fails(self):
+        unguarded = re.sub(r"\n\s*- \{ input: \$\(tasks\.lanes\.reason\)[^\n]*", "", self.TWO_WAVES)
+        self.assertNotEqual(unguarded, self.TWO_WAVES)
+        self.assertIn("lanes-wave-2 would start after a cancelled first wave", wave_problems(unguarded))
+
+    def test_four_lanes_in_one_wave_fails(self):
+        crowded = self.TWO_WAVES.replace(
+            "              - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh\n",
+            "              - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh\n"
+            "              - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop path:./.xlab --command .xlab/ci.sh\n", 1)
+        self.assertIn("lanes starts 4 lanes at once", wave_problems(crowded))
 
 
 class UpstreamShardsTest(unittest.TestCase):
