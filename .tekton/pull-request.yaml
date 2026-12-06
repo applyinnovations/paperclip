@@ -1,15 +1,20 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
-# frozen install, typecheck, build and the tests affected by the change, with
-# the .xlab toolchain.
+# change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
+# Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
+# and skip install/typecheck/build/vitest; code PRs run frozen install, then
+# overlap low-memory typecheck + emit-only build with affected vitest suites in
+# the same pod (avoiding a second cold clone/install/pod startup) and print a
+# compact <= 4 KiB failure digest on any failure. `path:./.xlab` evaluates the
+# flake from .xlab alone instead of copying the whole checkout into /nix/store.
 # Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
 # read-only clone token, which only nix-v1's clone step sees.
 #
-# One pod, no claim: nix-v1 clones in clone mode (full history and the base
-# branch as origin/ci-base), so the run binds no volume and the checks pod goes
-# to whichever worker has room. With a scratch-local claim the run followed its
-# affinity assistant's node: on 2026-12-02 runs whose assistant was on rigel
-# waited over an hour for 10.5 GiB rigel did not have, while sirius took
-# others (APP-1990).
+# One pod, no claim (zero PVCs): nix-v1 clones in clone mode (full history and
+# the base branch as origin/ci-base) into pod-local emptyDir, so the run binds
+# no volume and the checks pod goes to whichever worker has room. With a
+# scratch-local claim the run followed its affinity assistant's node: on
+# 2026-12-02 runs whose assistant was on rigel waited over an hour for 10.5 GiB
+# rigel did not have, while sirius took others (APP-1990).
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -79,7 +84,7 @@ spec:
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
           - name: SCRIPT
-            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop ./.xlab --command .xlab/ci.sh
+            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop path:./.xlab --command .xlab/ci.sh
         workspaces:
           - { name: basic-auth, workspace: git-auth }
   workspaces:

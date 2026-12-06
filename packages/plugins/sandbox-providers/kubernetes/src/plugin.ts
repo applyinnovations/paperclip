@@ -40,6 +40,7 @@ import {
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
 import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
+import { kubernetesApiUnavailableResult } from "./kubernetes-api-unavailable.js";
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
@@ -53,8 +54,10 @@ import {
   readPodUid,
   sandboxLostMessage,
   sandboxTerminatingMessage,
+  type PodIdentityCheck,
 } from "./pod-identity.js";
 import { SANDBOX_RELEASE_GRACE_SEC } from "./sandbox-prestop.js";
+import { describeGoneSandboxCause, isExecPodNotFoundError } from "./sandbox-gone.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -231,9 +234,17 @@ async function resolveSyncPodExec(
   if (firstUse && expectedUid) {
     const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
     if (!identity.ok && isFinalPodLoss(identity)) {
-      lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+      const reason = identity.kind === "gone"
+        ? `${identity.reason} ${await describeGoneSandboxCause({
+          clients,
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          leaseMetadata: lease.metadata,
+        })}`
+        : identity.reason;
+      lostSandboxes.mark(lease.providerLeaseId, reason);
       readySandboxesByLease.delete(lease.providerLeaseId);
-      throw new Error(sandboxLostMessage(identity.reason).trim());
+      throw new Error(sandboxLostMessage(reason).trim());
     }
   }
 
@@ -278,7 +289,19 @@ async function createAgentWorkspaceDir(
       ? lease.metadata.podName
       : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
   if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
-  const result = await execInPod(kc, namespace, podName, "agent", ["mkdir", "-p", dir], undefined, 30_000);
+  // Kubelet mounts /workspace (emptyDir) with fsGroup: 1000 (mode 02777), so a
+  // plain `mkdir -p` inherits the setgid bit onto every created directory.
+  // Clear g-s on the workspace root so subdirectories created inside it keep
+  // ordinary 0777 modes and pass preserveSourceEntries syncOut validation.
+  const result = await execInPod(
+    kc,
+    namespace,
+    podName,
+    "agent",
+    ["sh", "-c", 'mkdir -p "$1" && chmod g-s "$1"', "pc-workspace-dir", dir],
+    undefined,
+    30_000,
+  );
   if (result.exitCode !== 0) {
     throw new Error(`Kubernetes workspace setup could not create ${dir}: ${result.stderr.trim().slice(0, 500)}`);
   }
@@ -673,6 +696,9 @@ const plugin = definePlugin({
       jobName,
       podName,
       podUid,
+      // The deadline the Sandbox was created with, so a later "pod gone"
+      // can say the Sandbox expired (sandbox-gone.ts).
+      ...(isSandboxCrBackend ? { shutdownTime: new Date(shutdown.shutdownMs).toISOString() } : {}),
       secretName,
       phase: "Pending",
       backend: config.backend,
@@ -1049,15 +1075,34 @@ const plugin = definePlugin({
       // signal, find out whether the pod itself is going away. Only a confirmed
       // final loss marks the lease; an API error leaves the original result.
       const leaseId = lease.providerLeaseId;
-      const confirmSandboxLost = async (target: string): Promise<SandboxLoss | null> => {
-        const identity = await checkPodIdentity(clients, namespace, target, expectedPodUid).catch(() => null);
+      // A gone pod names its cause: the Sandbox expired (with its
+      // shutdownTime) or was deleted.
+      const lossReason = async (identity: PodIdentityCheck & { ok: false }): Promise<string> =>
+        identity.kind === "gone"
+          ? `${identity.reason} ${await describeGoneSandboxCause({
+            clients,
+            namespace,
+            sandboxName: leaseId,
+            leaseMetadata: lease.metadata,
+          })}`
+          : identity.reason;
+      // `execError` is the exec failure that prompted the check: when the pod
+      // read itself fails, an exec refused with HTTP 404 still proves the pod
+      // is gone.
+      const confirmSandboxLost = async (target: string, execError?: unknown): Promise<SandboxLoss | null> => {
+        let identity: PodIdentityCheck | null = await checkPodIdentity(clients, namespace, target, expectedPodUid)
+          .catch(() => null);
+        if (!identity && isExecPodNotFoundError(execError)) {
+          identity = { ok: false, kind: "gone", reason: `Sandbox pod ${target} no longer exists` };
+        }
         if (!identity || identity.ok) return null;
+        const reason = await lossReason(identity);
         const final = isFinalPodLoss(identity);
         if (final) {
-          lostSandboxes.mark(leaseId, identity.reason);
+          lostSandboxes.mark(leaseId, reason);
           readySandboxesByLease.delete(leaseId);
         }
-        return { reason: identity.reason, final };
+        return { reason, final };
       };
 
       const knownLost = lostSandboxes.reason(lease.providerLeaseId);
@@ -1087,17 +1132,33 @@ const plugin = definePlugin({
               },
             };
           }
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox readiness check could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
           throw err;
         }
       }
 
       // Resolve pod name (may now be populated in Sandbox status).
       if (!podName) {
-        podName = await sandboxCrOrchestrator.findPod(
-          clients,
-          namespace,
-          lease.providerLeaseId,
-        );
+        try {
+          podName = await sandboxCrOrchestrator.findPod(
+            clients,
+            namespace,
+            lease.providerLeaseId,
+          );
+        } catch (err) {
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox pod lookup could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
+          throw err;
+        }
       }
 
       if (!podName) {
@@ -1122,9 +1183,10 @@ const plugin = definePlugin({
       if (!podAlreadyKnownReady && expectedPodUid) {
         const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
         if (!identity.ok && isFinalPodLoss(identity)) {
-          lostSandboxes.mark(lease.providerLeaseId, identity.reason);
+          const reason = await lossReason(identity);
+          lostSandboxes.mark(lease.providerLeaseId, reason);
           readySandboxesByLease.delete(lease.providerLeaseId);
-          return sandboxLostResult({ reason: identity.reason, final: true }, podName);
+          return sandboxLostResult({ reason, final: true }, podName);
         }
       }
 
@@ -1194,21 +1256,23 @@ const plugin = definePlugin({
               flushTimeoutMs,
             );
           } catch (err) {
-            const loss = await confirmSandboxLost(podName);
+            const loss = await confirmSandboxLost(podName, err);
             if (loss) return sandboxLostResult(loss, podName);
-            return {
+            const flushMetadata = {
+              provider: "kubernetes",
+              backend: "sandbox-cr",
+              namespace,
+              sandboxName: lease.providerLeaseId,
+              podName,
+              fastUpload: "flush",
+            };
+            const flushStderr = `fast-upload flush failed: ${describeExecError(err)}`;
+            return kubernetesApiUnavailableResult(err, flushStderr, flushMetadata) ?? {
               exitCode: null,
               timedOut: true,
               stdout: "",
-              stderr: `fast-upload flush failed: ${describeExecError(err)}`,
-              metadata: {
-                provider: "kubernetes",
-                backend: "sandbox-cr",
-                namespace,
-                sandboxName: lease.providerLeaseId,
-                podName,
-                fastUpload: "flush",
-              },
+              stderr: flushStderr,
+              metadata: flushMetadata,
             };
           }
           return {
@@ -1270,22 +1334,26 @@ const plugin = definePlugin({
         );
       } catch (err) {
         // The WebSocket may have dropped because the pod went away.
-        const loss = await confirmSandboxLost(podName);
+        const loss = await confirmSandboxLost(podName, err);
         if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
-        // the caller can retry instead of hanging forever.
-        return {
+        // the caller can retry instead of hanging forever. A connection-level
+        // failure to reach the API server (for example during a control-plane
+        // upgrade) also carries the typed `kubernetes_api_unavailable` code.
+        const execMetadata = {
+          provider: "kubernetes",
+          backend: "sandbox-cr",
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          podName,
+        };
+        const execStderr = appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress);
+        return kubernetesApiUnavailableResult(err, execStderr, execMetadata) ?? {
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress),
-          metadata: {
-            provider: "kubernetes",
-            backend: "sandbox-cr",
-            namespace,
-            sandboxName: lease.providerLeaseId,
-            podName,
-          },
+          stderr: execStderr,
+          metadata: execMetadata,
         };
       }
 

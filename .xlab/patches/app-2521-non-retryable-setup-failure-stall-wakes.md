@@ -8,7 +8,6 @@ On 2026-12-03 `issue_blocker_stalled` woke APP-1037 24 times in 3.5 h. Every run
 
 - An inherited `reuse_existing` workspace that cannot be restored at all (archived, closed or gone) now fails setup with `workspace_validation_failed` (reason `inherited_workspace_reuse_unavailable`, fingerprint per workspace) instead of `setup_failed`. Transient retry skips it, and the issue gets one validation recovery action.
 - When a waiter's latest stall wake that ran (for any stall or recovery action) failed deterministically (`workspace_validation_failed`, configuration incomplete, project access denied, `low_trust_*`), the sweep wakes that waiter for no stall while its setup prerequisites are unchanged. Each stall wake records a digest of them in its payload (`waiterSetupPrerequisites`, from `setupPrerequisitesKey`): the issue's workspace binding and settings, the bound workspace's status, the assignee, the agent's adapter, runtime configuration, environment and permissions, the project's visibility, git authority and repositories, and the agent's project access. Repairing any of them (unarchive, clear the binding, fix the model, grant access, reassign) lets the stall through again.
-- Other refused stall wakes retry after 10, 20, 40… minutes, capped at 6 h, and not every 10 minutes.
 - A waiter with a stall wake still queued, deferred or claimed gets no second one until it settles.
 
 No schema change.
@@ -16,8 +15,13 @@ No schema change.
 ## Where it lives
 
 - Inline in `server/src/services/heartbeat/workspaces.ts` (`provisionExecutionWorkspaceForFreshnessDecision`): the unrestorable-reuse branch throws `WorkspaceValidationFailure` and not `Error`.
-- Inline in `server/src/services/recovery/blocker-stall-wakeups.ts` (`wakeWaitersOfStalledIssues`): the existing-wake lookup reads recent attempts for the stall, then the waiter's latest stall-wake run across stalls, and applies the deterministic-failure, backoff and pending-wake checks. The new helpers `refusedStallWakeRetryDelayMs`, `isDeterministicSetupFailureCode` and `setupPrerequisitesKey` are exported from the same file.
-- Tests: `server/src/__tests__/issue-blocker-stall-wakeups.test.ts` and `server/src/__tests__/heartbeat-workspace-session.test.ts` (both upstream files, with added cases).
+- `server/src/services/recovery/stall-wake-setup-prerequisites.ts` (fork-owned): `isDeterministicSetupFailureCode`, `setupPrerequisitesKey` and `waiterStallWakeSetup`, which reads the waiter's setup inputs itself.
+- `server/src/services/recovery/blocker-stall-wakeups.ts` (`wakeWaitersOfStalledIssues`): three thin calls in upstream's loop: the deterministic-failure check after upstream's delivered check, the pending-wake check after upstream's carried-run check, and `waiterSetupPrerequisites` on the wake payload.
+- Tests: `server/src/__tests__/stall-wake-setup-failure.test.ts` (fork-owned) and `server/src/__tests__/heartbeat-workspace-session.test.ts` (upstream file, with changed cases).
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream's checkpoint rewrote the stall sweep: a stall's failed runs are retried with a doubling wait and given up after `MAX_FAILED_STALL_DELIVERIES` (3), and a held remote workspace defers the wake. That supersedes this patch's own doubling backoff (`refusedStallWakeRetryDelayMs`, capped at 6 h), which is dropped. The per-waiter rules upstream lacks (deterministic setup failures settle every stall until a prerequisite changes; one pending stall wake per waiter) moved into the fork-owned file above. Upstream pruned `issue-blocker-stall-wakeups.test.ts` (#22831); the fork's cases moved to `stall-wake-setup-failure.test.ts`, without the dropped backoff case.
 
 ## Why `keep-minimal`
 

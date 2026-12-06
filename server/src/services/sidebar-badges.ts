@@ -3,7 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, approvals, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { countPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
+import { listPendingExecutionStageApprovalIssueIds } from "./execution-stage-approvals.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
 
 const ACTIONABLE_APPROVAL_STATUSES = ["pending", "revision_requested"];
@@ -34,12 +34,14 @@ export function sidebarBadgeService(db: Db) {
         dismissals?: ReadonlyMap<string, number>;
         joinRequests?: Array<{ id: string; updatedAt: Date | string | null; createdAt: Date | string }>;
         unreadTouchedIssues?: number;
+        /** Unread Mine issues; those already counted in `approvals` are dropped. */
+        unreadIssueIds?: readonly string[];
         approvalReadCondition?: SQL<boolean>;
         issueReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
       },
     ): Promise<SidebarBadges> => {
-      const [storedApprovalsCount, executionStageApprovalsCount] = await Promise.all([
+      const [storedApprovalsCount, executionStageApprovalIssueIds] = await Promise.all([
         db
           .select({ id: approvals.id, updatedAt: approvals.updatedAt })
           .from(approvals)
@@ -53,12 +55,12 @@ export function sidebarBadgeService(db: Db) {
           .then((rows) =>
             rows.filter((row) => !isDismissed(extra?.dismissals ?? new Map(), `approval:${row.id}`, row.updatedAt)).length
           ),
-        countPendingExecutionStageApprovals(db, companyId, {
+        listPendingExecutionStageApprovalIssueIds(db, companyId, {
           readCondition: extra?.issueReadCondition,
           dismissals: extra?.dismissals,
         }),
       ]);
-      const actionableApprovals = storedApprovalsCount + executionStageApprovalsCount;
+      const actionableApprovals = storedApprovalsCount + executionStageApprovalIssueIds.length;
 
       const recentRuns = db
         .select({
@@ -133,12 +135,16 @@ export function sidebarBadgeService(db: Db) {
           row.updatedAt ?? row.createdAt,
         )
       ).length;
-      const unreadTouchedIssues = extra?.unreadTouchedIssues ?? 0;
+      // A pending approval is one inbox item, not also an unread issue.
+      const approvalIssueIds = new Set(executionStageApprovalIssueIds);
+      const unreadIssueIds = extra?.unreadIssueIds?.filter((id) => !approvalIssueIds.has(id));
+      const unreadTouchedIssues = unreadIssueIds?.length ?? extra?.unreadTouchedIssues ?? 0;
       return {
         inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
+        ...(unreadIssueIds ? { unreadIssueIds } : {}),
       };
     },
   };
