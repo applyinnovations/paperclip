@@ -97,6 +97,14 @@ describe("compactAntigravityToolDefinition", () => {
     expect(remainingItems.properties.description).toEqual({ type: "string" });
     expect(remainingItems.properties.blocksCompletion).toEqual({ type: "boolean" });
 
+    // attentionRequests preserves required kind/summary and ownerClass enum for needs_review.
+    const attnItems = props.attentionRequests.items as Record<string, unknown>;
+    expect(attnItems.required).toEqual(["kind", "summary"]);
+    const attnProps = attnItems.properties as Record<string, Record<string, unknown>>;
+    expect(attnProps.kind).toEqual({ type: "string" });
+    expect(attnProps.summary).toEqual({ type: "string" });
+    expect(attnProps.ownerClass).toEqual({ enum: ["human", "agent", "external_system"] });
+
     const block = compactAntigravityToolDefinition({
       name: PRP_BLOCK_TOOL_NAME,
       description: PRP_BLOCK_TOOL_DESCRIPTION,
@@ -108,6 +116,51 @@ describe("compactAntigravityToolDefinition", () => {
       enum: ["blocked"],
     });
     expect(blockProps.blocker).toBeDefined();
+  });
+
+  it("preserves request_human_input payload.version enum and payload.questions item schema", async () => {
+    const rhiRaw = loadGeneratedCatalog().find((t) => t.name === "request_human_input")!;
+    const rhi = compactAntigravityToolDefinition(rhiRaw);
+    const payloadProps = (
+      (rhi.inputSchema.properties as Record<string, Record<string, unknown>>).payload
+        .properties as Record<string, Record<string, unknown>>
+    );
+    expect(payloadProps.version).toEqual({ enum: [1, "1"] });
+    const qItems = payloadProps.questions.items as Record<string, Record<string, unknown>>;
+    expect(qItems.type).toBe("object");
+    expect(qItems.properties.id).toEqual({ type: "string" });
+    expect(qItems.properties.prompt).toEqual({ type: "string" });
+
+    // Verify a payload shaped per the advertised version enum passes the original AJV validator.
+    const bridge = await startRunnerToolBridge({
+      preserveToolNames: true,
+      schemaPatternDialect: "re2",
+      compactToolListSchemas: true,
+      tools: [rhiRaw],
+      handler: async () => ({ ok: true }),
+    });
+    try {
+      const okCall = await rpc(bridge.url, bridge.secret, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "request_human_input",
+          arguments: {
+            interactionKind: "confirmation",
+            title: "Approve rollout",
+            prompt: "Proceed?",
+            idempotencyKey: "req-1",
+            continuationPolicy: "wake_assignee",
+            payload: { version: 1 },
+          },
+        },
+      });
+      const result = okCall.result as { isError?: boolean };
+      expect(result.isError).not.toBe(true);
+    } finally {
+      await bridge.close();
+    }
   });
 
   it("compacts tools/list on runner-tool-bridge while still enforcing the original AJV validator on tools/call", async () => {
@@ -154,12 +207,39 @@ describe("compactAntigravityToolDefinition", () => {
       });
 
       const finish = tools.find((t) => t.name === PRP_COMPLETION_TOOL_NAME)!;
-      expect(JSON.stringify(finish).length).toBeLessThan(2_400);
+      expect(JSON.stringify(finish).length).toBeLessThan(2_500);
+
+      // A valid needs_review paperclip_finish call using the advertised attentionRequests shape succeeds.
+      const needsReviewCall = await rpc(bridge.url, bridge.secret, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: PRP_COMPLETION_TOOL_NAME,
+          arguments: {
+            reportedWorkDisposition: "needs_review",
+            summary: "PR ready for review.",
+            completionClaim: {
+              contractRevision: "1",
+              objectiveSatisfied: false,
+              criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["pr:323"] }],
+              remainingWork: [{ description: "Await Code Reviewer approval", blocksCompletion: true }],
+            },
+            evidence: [{ ref: "pr:323" }],
+            verification: [{ status: "passed", command: "vitest" }],
+            attentionRequests: [
+              { kind: "review", summary: "Code Reviewer review required", ownerClass: "agent" },
+            ],
+          },
+        },
+      });
+      const needsReviewResult = needsReviewCall.result as { isError?: boolean };
+      expect(needsReviewResult.isError).not.toBe(true);
 
       // Original AJV validator still rejects invalid pattern / extra properties on tools/call.
       const badCall = await rpc(bridge.url, bridge.secret, {
         jsonrpc: "2.0",
-        id: 2,
+        id: 3,
         method: "tools/call",
         params: {
           name: "strict_tool",

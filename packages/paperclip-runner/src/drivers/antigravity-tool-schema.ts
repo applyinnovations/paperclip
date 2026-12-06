@@ -43,9 +43,9 @@ const DROPPED_SCHEMA_KEYWORDS = new Set([
 
 const CONCISE_RESERVED_DESCRIPTIONS: Record<string, string> = {
   [PRP_COMPLETION_TOOL_NAME]:
-    "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded). Call once before your final response; fix and retry if rejected.",
+    "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded). Call once before your final response.",
   [PRP_BLOCK_TOOL_NAME]:
-    "Report that work cannot continue (blocked) with concrete blocker details, owner, and unblock action. Call once before your final response; fix and retry if rejected.",
+    "Report blocked work with concrete blocker details, owner, and unblock action. Call once before your final response.",
 };
 
 function truncateDescription(description: string): string {
@@ -153,10 +153,6 @@ function narrowReservedCompletionSchema(
     };
   }
 
-  if (Object.hasOwn(properties, "attentionRequests")) {
-    properties.attentionRequests = { type: "array", items: { type: "object" } };
-  }
-
   if (isRecord(properties.completionClaim) && isRecord(properties.completionClaim.properties)) {
     const claimProps = { ...properties.completionClaim.properties };
     if (
@@ -208,6 +204,76 @@ function narrowReservedCompletionSchema(
   return { ...schema, properties };
 }
 
+function narrowRequestHumanInputPayload(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isRecord(schema.properties) || !isRecord(schema.properties.payload)) {
+    return schema;
+  }
+  const payload = schema.properties.payload;
+  if (!isRecord(payload.properties) || !isRecord(payload.properties.questionSet)) {
+    return schema;
+  }
+  const questionSet = payload.properties.questionSet;
+  if (!isRecord(questionSet.properties) || !isRecord(questionSet.properties.questions)) {
+    return schema;
+  }
+  const qsQuestions = questionSet.properties.questions;
+  const qsItem = isRecord(qsQuestions.items) ? qsQuestions.items : null;
+  const qsItemProps = qsItem && isRecord(qsItem.properties) ? qsItem.properties : null;
+  if (!qsItemProps) return schema;
+
+  // Keep payload.version, payload.questions, payload.target, payload.qualityReview,
+  // and questionSet's required question fields intact; only simplify deeply nested
+  // optional sub-objects inside questionSet.questions[].
+  const compactQsItemProps: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(qsItemProps)) {
+    if (k === "options" && isRecord(v)) {
+      compactQsItemProps[k] = {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["id", "label"],
+          properties: { id: { type: "string" }, label: { type: "string" } },
+        },
+      };
+    } else if (k === "customAnswer" && isRecord(v)) {
+      compactQsItemProps[k] = {
+        type: "object",
+        properties: { enabled: { type: "boolean" } },
+      };
+    } else {
+      compactQsItemProps[k] = v;
+    }
+  }
+
+  return {
+    ...schema,
+    properties: {
+      ...schema.properties,
+      payload: {
+        ...payload,
+        properties: {
+          ...payload.properties,
+          questionSet: {
+            ...questionSet,
+            properties: {
+              ...questionSet.properties,
+              questions: {
+                ...qsQuestions,
+                items: {
+                  ...qsItem,
+                  properties: compactQsItemProps,
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
 export function compactAntigravityInputSchema(
   inputSchema: Record<string, unknown>,
   toolName?: string,
@@ -216,23 +282,8 @@ export function compactAntigravityInputSchema(
   if (toolName === PRP_COMPLETION_TOOL_NAME || toolName === PRP_BLOCK_TOOL_NAME) {
     return narrowReservedCompletionSchema(compacted, toolName);
   }
-  if (toolName === "request_human_input" && isRecord(compacted.properties) && isRecord(compacted.properties.payload)) {
-    const payload = compacted.properties.payload;
-    const payloadProps = isRecord(payload.properties)
-      ? Object.fromEntries(
-          Object.entries(payload.properties).map(([k, v]) => [
-            k,
-            isRecord(v) && typeof v.type === "string" ? { type: v.type } : { type: "object" },
-          ]),
-        )
-      : undefined;
-    return {
-      ...compacted,
-      properties: {
-        ...compacted.properties,
-        payload: payloadProps ? { type: "object", properties: payloadProps } : { type: "object" },
-      },
-    };
+  if (toolName === "request_human_input") {
+    return narrowRequestHumanInputPayload(compacted);
   }
   return compacted;
 }
