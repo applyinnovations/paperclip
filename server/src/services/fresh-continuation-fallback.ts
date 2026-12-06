@@ -30,7 +30,9 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
+import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
@@ -97,6 +99,35 @@ const EXACT_RECOVERY_RECHECK_MS = 60_000;
 const UNFINISHED_STATUSES = ["failed", "timed_out", "interrupted", "cancelled"];
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
 const EXACT_RECOVERY_STATES = ["scheduled", "running", "awaiting_evidence"];
+const STOP_CANCELLATION_ERROR_CODES = new Set([
+  "cancelled",
+  "operator_cancelled",
+  "operator_interrupted",
+]);
+const EXTERNAL_STOP_UNCONFIRMED_PROVIDERS = new Set(["openai_dot", "muse"]);
+
+export { isActiveAgentReviewStage };
+
+function reviewStagePreviousStatus(
+  holds: Array<typeof issueRecoveryActions.$inferSelect>,
+  issue: Pick<typeof issues.$inferSelect, "status" | "statusVersion">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id">,
+): "in_review" | null {
+  if (issue.status !== "blocked") return null;
+  for (const hold of holds) {
+    for (const key of ["legacyCancellationBlock", "nativeBootstrapFailureBlock"] as const) {
+      const block = object(hold.evidence[key]);
+      if (
+        block.runId === run.id &&
+        block.statusVersion === Number(issue.statusVersion) &&
+        block.previousStatus === "in_review"
+      ) {
+        return "in_review";
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * How the continuation is kept apart from the old executor:
@@ -134,6 +165,12 @@ type Input = {
    * task in the same transaction, and that wake is the continuation.
    */
   delivery?: "record" | "caller_owns";
+  /**
+   * True when an explicit new wake signal (comment, assignment, or stage entry)
+   * arrived after the previous run ended, rather than an unsolicited background
+   * sweep.
+   */
+  explicitWake?: boolean;
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -408,8 +445,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.id, input.runId))).for("update");
   if (!issue || !run) return { kind: "not_applicable", reason: "run_missing" };
   if (!UNFINISHED_STATUSES.includes(run.status) || !run.finishedAt) return { kind: "not_applicable", reason: "run_not_unfinished" };
-  if (!issue.assigneeAgentId || issue.assigneeAgentId !== run.agentId || issue.assigneeUserId
-    || ["done", "cancelled"].includes(issue.status)) return { kind: "not_applicable", reason: "task_changed" };
+  const reassignedToActiveAgentReviewStage =
+    Boolean(input.explicitWake) &&
+    run.runtimeMode === "legacy" &&
+    isActiveAgentReviewStage(issue, issue.assigneeAgentId);
+  if (
+    !issue.assigneeAgentId ||
+    (issue.assigneeAgentId !== run.agentId && !reassignedToActiveAgentReviewStage) ||
+    issue.assigneeUserId ||
+    ["done", "cancelled"].includes(issue.status)
+  ) {
+    return { kind: "not_applicable", reason: "task_changed" };
+  }
 
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id),
@@ -438,7 +485,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
-    if (!personAsked && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+    if (!personAsked && decision?.recent !== true && !input.explicitWake) return { kind: "person_owned", reason: "retry_needed" };
   }
 
   // Every wait is bounded in time: about 10 minutes from the first pending
@@ -475,7 +522,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let waitSkipped = false;
   const pastBound = () => markerBounded || waitSkipped;
   const pending = (reason: string, retryAt: Date): FreshContinuationResult | null => waitBounded ? (waitSkipped = true, null)
-    : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS ? { kind: "person_owned", reason: "retry_needed" }
+    : !pendingMarker && sourceAgeMs > BACKLOG_CONTINUATION_MAX_AGE_MS && !input.explicitWake ? { kind: "person_owned", reason: "retry_needed" }
     : { kind: "exact_recovery_pending", reason, progressAt, savedWorkSignature,
       retryAt: new Date(Math.min(retryAt.getTime(), now.getTime() + step)) };
 
@@ -527,25 +574,97 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))) : ownedHolds;
 
   // (b) Causes that are the person's.
-  if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run)))
-    return { kind: "person_owned", reason: run.errorCode! };
-  // A Stop a person (or an agent acting on the task) asked for is never undone.
+  const blockedReviewPreviousStatus = reviewStagePreviousStatus(holds, issue, run);
+  const activeAgentReviewStage =
+    isActiveAgentReviewStage(issue, issue.assigneeAgentId) ||
+    (blockedReviewPreviousStatus === "in_review" &&
+      isActiveAgentReviewStage({ ...issue, status: "in_review" }, issue.assigneeAgentId));
+  const hasWorkspaceRestoreHold =
+    run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" ||
+    hasRequiredWorkspaceRecovery(run.resultJson) ||
+    holds.some(hold => isRestoreHold(hold) && readSystemRecovery(hold.evidence)?.state !== "complete");
+  const isHardPersonOwnedCode =
+    isPersonOwnedFailureCode(run.errorCode) && !STOP_CANCELLATION_ERROR_CODES.has(run.errorCode ?? "");
+  const isPermanentFailureCode =
+    typeof run.errorCode === "string" && (PERMANENT_FAILURE_CODES as readonly string[]).includes(run.errorCode);
+  const externalStopUnconfirmedProvider = EXTERNAL_STOP_UNCONFIRMED_PROVIDERS.has(
+    String(object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind ?? ""),
+  );
   const cancellation = readRunCancellation(run.resultJson);
-  if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))
-    || object(run.resultJson).operatorInterrupted === true
-    || (run.status === "cancelled" && (isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
-    // A cancellation that recorded neither its cause nor a system initiator may
-    // be a person's Stop saved by an older release; it is never undone.
-    || (!cancellation && !run.errorCode))))
-    return { kind: "person_owned", reason: "stopped_on_request" };
-  // A task in review waits for its reviewer.
-  if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
+  const stoppedOnRequest =
+    Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type)) ||
+    object(run.resultJson).operatorInterrupted === true ||
+    (run.status === "cancelled" && (
+      isAcknowledgedNativeStop(run) ||
+      isAcknowledgedNativeReassignmentStop(run) ||
+      // A cancellation that recorded neither its cause nor a system initiator may
+      // be a person's Stop saved by an older release; it is never undone.
+      (!cancellation && !run.errorCode)
+    ));
+  let cachedUnverifiedActions: string[] | null = null;
+  const readUnverifiedActions = async () => (cachedUnverifiedActions ??= await unverifiedActions(tx, run));
+  const readSavedUserInput = async () => {
+    const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
+    for (const wake of savedWakes) {
+      const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
+      if (refused && !commentIds.length && object(wake.payload).taskRetry) continue;
+      if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, issue.assigneeAgentId!, commentIds)).length) {
+        return wake;
+      }
+    }
+    return undefined;
+  };
+  let savedInputLoaded = false;
+  let savedInput: { id: string } | undefined;
+  const getSavedInput = async () => {
+    if (!savedInputLoaded) {
+      savedInput = await readSavedUserInput();
+      savedInputLoaded = true;
+    }
+    return savedInput;
+  };
+
+  if (isHardPersonOwnedCode || isPermanentFailureCode || externalStopUnconfirmedProvider) {
+    return { kind: "person_owned", reason: run.errorCode ?? "person_owned" };
+  }
+  if (!input.explicitWake) {
+    if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run)))
+      return { kind: "person_owned", reason: run.errorCode! };
+    // A Stop a person (or an agent acting on the task) asked for is never undone
+    // by an unsolicited background sweep.
+    if (stoppedOnRequest)
+      return { kind: "person_owned", reason: "stopped_on_request" };
+  } else {
+    const isCancelledOrStopCode =
+      run.status === "cancelled" ||
+      stoppedOnRequest ||
+      STOP_CANCELLATION_ERROR_CODES.has(run.errorCode ?? "");
+    if (isCancelledOrStopCode) {
+      const isStopOnlyErrorCode = !run.errorCode || STOP_CANCELLATION_ERROR_CODES.has(run.errorCode);
+      const hasLegacyReconciliationHold = holds.some(hold => hold.cause === "legacy_execution_requires_reconciliation");
+      const canContinueCancelledOnExplicitWake =
+        !hasWorkspaceRestoreHold &&
+        isStopOnlyErrorCode &&
+        (await readUnverifiedActions()).length === 0 &&
+        (activeAgentReviewStage || (hasLegacyReconciliationHold && !(await getSavedInput())));
+      if (!canContinueCancelledOnExplicitWake) {
+        return { kind: "person_owned", reason: stoppedOnRequest ? "stopped_on_request" : (run.errorCode ?? "stopped_on_request") };
+      }
+    } else if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive") {
+      return { kind: "person_owned", reason: "workspace_restore_failed" };
+    }
+  }
+  // A task in review waits for its reviewer, unless the interrupted run itself
+  // belongs to the active agent review stage participant.
+  if (issue.status === "in_review" && !activeAgentReviewStage) return { kind: "person_owned", reason: "in_review" };
   // A recorded operator reconciliation that already delivered a continuation
   // was handled above (successor_exists); any other human gate stays.
   if (holds.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
     || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
     return { kind: "person_owned", reason: "operator_decision_recorded" };
-  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
+  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run: { ...run, agentId: issue.assigneeAgentId } });
   if (taskWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
@@ -564,23 +683,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
-  const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
-  // Saved input continues the task only while it still holds something the
-  // agent has not received: a message the cut-off run already took into its
-  // turn is settled as delivered when promoted, and then nothing would run.
-  let savedInput: { id: string } | undefined;
-  for (const wake of savedWakes) {
-    const commentIds = queuedCommentIdsFromWakePayload(wake.payload);
-    if (refused && !commentIds.length && object(wake.payload).taskRetry) continue;
-    if (!commentIds.length || (await undeliveredLegacyUserCommentIds(tx, companyId, issue.id, run.agentId, commentIds)).length) {
-      savedInput = wake;
-      break;
-    }
-  }
+  const resolvedSavedInput = await getSavedInput();
   let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
-    : savedInput ? "saved_input" : "recorded";
+    : resolvedSavedInput ? "saved_input" : "recorded";
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
@@ -604,7 +709,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace" && delivery === "saved_input") delivery = "recorded";
   const unconfirmed = object(coordinator?.failureDetail).unconfirmedActions;
-  const unverified = [...new Set([...await unverifiedActions(tx, run),
+  const unverified = [...new Set([...await readUnverifiedActions(),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
@@ -664,7 +769,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
-        returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
+        returnOwnerAgentId: primary ? issue.assigneeAgentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
@@ -675,7 +780,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   } else {
     const [created] = await tx.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue.id,
       kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system",
-      returnOwnerAgentId: run.agentId, cause: FRESH_CONTINUATION_CAUSE, fingerprint: `fresh-continuation:${run.id}`,
+      returnOwnerAgentId: issue.assigneeAgentId, cause: FRESH_CONTINUATION_CAUSE, fingerprint: `fresh-continuation:${run.id}`,
       nextAction: USER_TEXT, resolutionNote: "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
@@ -701,11 +806,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
   if (issue.status === "blocked") {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    const restoredStatus = blockedReviewPreviousStatus ?? "todo";
+    await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
-      entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
-      details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
+      entityType: "issue", entityId: issue.id, agentId: issue.assigneeAgentId, runId: run.id,
+      details: { status: restoredStatus, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
   }
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,

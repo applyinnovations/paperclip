@@ -7735,6 +7735,7 @@ export function issueRoutes(
     recoveryAction: NonNullable<
       Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
     >;
+    sourceIssueStatus?: string | null;
   }) {
     const returnOwnerAgentId = input.recoveryAction.returnOwnerAgentId;
     if (
@@ -7772,7 +7773,8 @@ export function issueRoutes(
       );
     }
     if (
-      parseIssueExecutionState(input.issue.executionState)?.status === "pending"
+      parseIssueExecutionState(input.issue.executionState)?.status === "pending" &&
+      input.sourceIssueStatus !== "in_review"
     ) {
       throw conflict(
         "Safe recovery hand-back cannot bypass a pending execution review or approval stage",
@@ -10765,9 +10767,12 @@ export function issueRoutes(
               // An automatic no-replay disposition is final until new evidence
               // arrives. Keep the supported evidence API usable without a dialog.
               assertBoard(req);
+              const preservesPendingStage =
+                sourceIssueStatus === "in_review" &&
+                parseIssueExecutionState(lockedIssue.executionState)?.status === "pending";
               if (
                 activeRecoveryAction ||
-                sourceIssueStatus !== "todo" ||
+                (sourceIssueStatus !== "todo" && !preservesPendingStage) ||
                 outcome !== "restored"
               ) {
                 throw conflict(
@@ -10809,7 +10814,12 @@ export function issueRoutes(
           && activeRecoveryAction.evidence.reason === "controller_process_space_unverified"
           && (!executionReconciliation?.controllerStopped || !executionReconciliation.controllerAuthorityDigest))
           throw conflict("Confirm the original controller and provider stopped and review their action outcomes before resolving this hold.");
-        const workspaceRetry = outcome === "restored" && sourceIssueStatus === "todo"
+        const hasPendingGovernedStage =
+          parseIssueExecutionState(lockedIssue.executionState)?.status === "pending";
+        const restoresTaskExecution =
+          sourceIssueStatus === "todo" ||
+          (hasPendingGovernedStage && sourceIssueStatus === "in_review");
+        const workspaceRetry = outcome === "restored" && restoresTaskExecution
           ? await prepareRestrictedWorkspaceRetry(tx as unknown as Db, lockedIssue, activeRecoveryAction)
           : null;
         if (workspaceRetry) assertBoard(req);
@@ -10953,7 +10963,7 @@ export function issueRoutes(
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
         } else if (
-          sourceIssueStatus === "todo" &&
+          restoresTaskExecution &&
           requiresExecutionReconciliation(activeRecoveryAction.cause)
         ) {
           assertBoard(req);
@@ -11066,7 +11076,7 @@ export function issueRoutes(
           });
           const safeHandBack =
             outcome === "restored" &&
-            sourceIssueStatus === "todo" &&
+            restoresTaskExecution &&
             activeRecoveryAction.returnOwnerAgentId != null &&
             lockedIssue.assigneeAgentId ===
               activeRecoveryAction.returnOwnerAgentId;
@@ -11075,6 +11085,7 @@ export function issueRoutes(
               req,
               issue: lockedIssue,
               recoveryAction: activeRecoveryAction,
+              sourceIssueStatus,
             });
           } else {
             await requireRecoverySourceMutationAuthority(req, lockedIssue);
@@ -11204,7 +11215,7 @@ export function issueRoutes(
 
         const recordedOutcome = controllerContainment ? "restored" :
           outcome === "restored" &&
-          issue.status === "todo" &&
+          (issue.status === "todo" || (hasPendingGovernedStage && issue.status === "in_review")) &&
           activeRecoveryAction.returnOwnerAgentId != null &&
           issue.assigneeAgentId === activeRecoveryAction.returnOwnerAgentId
             ? "handed_back"
@@ -11301,7 +11312,9 @@ export function issueRoutes(
         }
       } else if (
         !executionReconciliation &&
-        sourceIssueStatus === "todo" &&
+        (sourceIssueStatus === "todo" ||
+          (sourceIssueStatus === "in_review" &&
+            parseIssueExecutionState(result.issue.executionState)?.status === "pending")) &&
         result.issue.assigneeAgentId &&
         (existing.status !== result.issue.status ||
           existing.assigneeAgentId !== result.issue.assigneeAgentId)

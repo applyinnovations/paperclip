@@ -38,3 +38,79 @@ export function withChangesReturnAssignee(
   if (!returnAssignee) return null;
   return { ...state, returnAssignee };
 }
+
+function callerExplicitlyChangedAssignee(input: {
+  currentAssignee: IssueExecutionStagePrincipal | null;
+  requestedAssigneePatch: {
+    assigneeAgentId?: string | null;
+    assigneeUserId?: string | null;
+  };
+}): boolean {
+  const { requestedAssigneePatch, currentAssignee } = input;
+  const agentProvided = requestedAssigneePatch.assigneeAgentId !== undefined;
+  const userProvided = requestedAssigneePatch.assigneeUserId !== undefined;
+  if (!agentProvided && !userProvided) return false;
+  if (requestedAssigneePatch.assigneeAgentId) return true;
+  const currentUserId = currentAssignee?.type === "user" ? currentAssignee.userId : null;
+  if (requestedAssigneePatch.assigneeUserId && requestedAssigneePatch.assigneeUserId !== currentUserId) {
+    return true;
+  }
+  if (
+    (userProvided && requestedAssigneePatch.assigneeUserId === null) ||
+    (agentProvided && requestedAssigneePatch.assigneeAgentId === null && !requestedAssigneePatch.assigneeUserId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * When an issue leaves an approval or review stage (or carries a recorded agent
+ * `returnAssignee`) and moves to `in_progress` or `todo` without the caller
+ * explicitly choosing a new agent, a different user, or an explicit
+ * unassignment, restore `assigneeAgentId` and clear `assigneeUserId` atomically
+ * so the implementing agent wakes immediately.
+ */
+export function restoreAgentReturnAssigneePatch(input: {
+  requestedStatus?: string;
+  currentStatus?: string;
+  currentAssignee: IssueExecutionStagePrincipal | null;
+  requestedAssigneePatch: {
+    assigneeAgentId?: string | null;
+    assigneeUserId?: string | null;
+  };
+  existingState: IssueExecutionState | null;
+  issue: IssueCreatorLike;
+  leavingStage: boolean;
+}): { assigneeAgentId: string; assigneeUserId: null } | null {
+  if (input.requestedStatus !== "in_progress" && input.requestedStatus !== "todo") {
+    return null;
+  }
+  if (callerExplicitlyChangedAssignee(input)) {
+    return null;
+  }
+  const candidate =
+    input.existingState?.returnAssignee ??
+    (input.leavingStage ? issueCreatorPrincipal(input.issue) : null);
+  if (!candidate || candidate.type !== "agent" || !candidate.agentId) {
+    return null;
+  }
+  if (
+    input.currentAssignee?.type === "agent" &&
+    input.currentAssignee.agentId === candidate.agentId
+  ) {
+    return null;
+  }
+  if (!input.leavingStage) {
+    const statusChanging = input.currentStatus !== input.requestedStatus;
+    const heldByUserOrReview =
+      input.currentAssignee?.type === "user" || input.currentStatus === "in_review";
+    if (!statusChanging || !heldByUserOrReview) {
+      return null;
+    }
+  }
+  return {
+    assigneeAgentId: candidate.agentId,
+    assigneeUserId: null,
+  };
+}
