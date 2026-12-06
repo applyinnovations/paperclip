@@ -867,6 +867,13 @@ export interface PluginEnvironmentExecuteResult {
   stdout: string;
   stderr: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Typed transport failure, absent when the command ran (whatever its exit
+   * code). `kubernetes_api_unavailable`: the provider could not reach the
+   * Kubernetes API server at the connection level, so the command may not have
+   * started or its stream was cut. The host records it and retries the run.
+   */
+  errorCode?: string | null;
 }
 
 /**

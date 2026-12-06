@@ -39,12 +39,12 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { currentControllerProcess } from "./controller-process-identity.js";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import type {
@@ -4475,6 +4475,48 @@ export function environmentRuntimeService(
         );
       }
       return await driver.retryPendingSandboxTeardown(input);
+    },
+
+    /**
+     * Re-confirm the termination of a run's plugin sandbox leases that were
+     * released without a provider termination receipt. A provider can accept
+     * the release but not confirm the sandbox gone before its deadline (the
+     * Kubernetes provider returns no receipt while the pod still terminates).
+     * The lease is then settled, so no release or cleanup sweep visits it
+     * again. Tear it down through the recorded provider config, as the cleanup
+     * sweep does, and record the receipt the provider returns. Returns the
+     * number of leases that gained a receipt; a provider failure leaves the
+     * lease without one.
+     */
+    async confirmReleasedRunLeaseTermination(input: { runId: string; companyId: string }): Promise<number> {
+      const rows = await db.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.runId),
+        inArray(environmentLeases.status, ["released", "expired", "failed"]),
+        eq(environmentLeases.cleanupStatus, "success"), isNotNull(environmentLeases.releasedAt),
+      ));
+      let confirmed = 0;
+      for (const row of rows) {
+        if (hasRemoteTerminationReceipt(row) || !row.provider || row.provider === "local" || !row.providerLeaseId
+          || row.metadata?.sandboxProviderPlugin !== true) continue;
+        const lease = toEnvironmentLeaseSnapshot(row);
+        const environment = row.environmentId ? await environmentsSvc.getById(row.environmentId) : null;
+        const driver = getDriver(getLeaseDriverKey(lease, environment));
+        if (!driver?.retryPendingSandboxTeardown) continue;
+        let receipt: unknown;
+        try {
+          receipt = await driver.retryPendingSandboxTeardown({ environment, lease });
+        } catch (err) {
+          logger.warn({ err, leaseId: row.id, runId: input.runId }, "could not re-confirm sandbox lease termination");
+          continue;
+        }
+        const termination = remoteTerminationReceipt(lease, receipt);
+        if (!termination) continue;
+        const settled = await environmentsSvc.releaseLease(row.id, row.status as "released" | "expired" | "failed", {
+          cleanupStatus: "success", remoteExecutionTermination: termination,
+        });
+        if (settled) confirmed += 1;
+      }
+      return confirmed;
     },
 
     // Report whether the provider worker can run an orphan teardown now. The

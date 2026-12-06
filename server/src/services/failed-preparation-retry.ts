@@ -12,6 +12,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { RUN_MCP_UNAVAILABLE_CODE } from "./run-mcp-availability.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { KUBERNETES_API_UNAVAILABLE_CODE } from "./kubernetes-api-unavailable-error.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -22,7 +23,7 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   RUNNER_REVISION_MISMATCH_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   REPOSITORY_CATALOG_UNAVAILABLE_CODE, REVIEWED_CHAT_BINDING_NOT_READY,
   STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE,
-  RUN_MCP_UNAVAILABLE_CODE,
+  RUN_MCP_UNAVAILABLE_CODE, KUBERNETES_API_UNAVAILABLE_CODE,
 ];
 
 export function isTransientWorkspacePreparationCode(code: string | null | undefined): boolean {
@@ -50,6 +51,6 @@ export function failedPreparationOwnsBoundedRetry(run: Pick<HeartbeatRun,
   return !((run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE || run.errorCode === WORKSPACE_STORAGE_PENDING_CODE
     || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
     || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY
-    || run.errorCode === RUN_MCP_UNAVAILABLE_CODE)
+    || run.errorCode === RUN_MCP_UNAVAILABLE_CODE || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE)
     && isResolvedInteractionContinuationWakeContext(run.contextSnapshot));
 }

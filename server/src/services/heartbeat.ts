@@ -147,6 +147,7 @@ export {
   computeWorkspaceBusyRetryDelayMs,
   computeBoundedTransientHeartbeatRetrySchedule,
 } from "./heartbeat/retries.js";
+import { assertKubernetesApiRetryPredecessorsStopped } from "./heartbeat/kubernetes-api-retry-guard.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
   deriveTaskKeyWithHeartbeatFallback,
@@ -3005,6 +3006,15 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      // A retry after a lost Kubernetes API connection must not start while the
+      // interrupted attempt's agent may still run in its sandbox. Workspace
+      // preparation below acquires this run's sandbox, so check before it.
+      if (run.runtimeMode !== "native") {
+        await assertKubernetesApiRetryPredecessorsStopped(db, run, {
+          releaseEnvironmentLeasesForRun,
+          confirmReleasedRunLeaseTermination: (input) => environmentRuntime.confirmReleasedRunLeaseTermination(input),
+        });
+      }
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {

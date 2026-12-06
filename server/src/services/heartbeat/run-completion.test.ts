@@ -31,6 +31,7 @@ import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError, Remo
 import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
+import { kubernetesApiUnavailableErrorFromResult } from "../kubernetes-api-unavailable-error.js";
 import { RunMcpUnavailableError } from "../run-mcp-availability.js";
 import { ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
@@ -869,6 +870,57 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     else await f.completion.failRun(f.failure(error));
     expect(await read(f.run.id)).toMatchObject({ status: "failed", error: "PRP command session.open failed",
       resultJson: { providerFailure } });
+  });
+
+  describe("a sandbox exec that lost the Kubernetes API server (APP-1610)", () => {
+    // The Kubernetes provider's result for an exec rejected while the API
+    // server restarted; the sandbox runner turns it into the typed error.
+    const apiUnavailable = () => kubernetesApiUnavailableErrorFromResult({
+      errorCode: "kubernetes_api_unavailable", stderr: "connect ECONNREFUSED 10.96.0.1:443",
+      metadata: { kubernetesApiUnavailable: { errno: "ECONNREFUSED" } },
+    })!;
+    async function conversationFixture() {
+      const f = await fixture();
+      const [agent] = await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.agent.id)).returning();
+      const failure = (err: unknown) => ({ ...f.failure(err), agent: agent!, requiredWorkspaceRestoreEvidence: {} });
+      return { ...f, agent: agent!, failure };
+    }
+
+    it("records kubernetes_api_unavailable and schedules the bounded retry", async () => {
+      const f = await conversationFixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+      const error = apiUnavailable();
+      expect(error.message).toContain("connect ECONNREFUSED 10.96.0.1:443");
+      await f.completion.failRun(f.failure(error));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "kubernetes_api_unavailable",
+        resultJson: { conversationContinuation: "continue_conversation_v1" } });
+      expect(failed.error).toContain("ECONNREFUSED 10.96.0.1:443");
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      // The scheduled retry owns the next attempt; no second recovery run.
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), { suppressImmediateRecovery: true });
+    });
+
+    it("keeps a command that ran and exited non-zero adapter_failed without a retry", async () => {
+      const f = await conversationFixture();
+      // What requireSuccessfulResult throws for an exec that completed with exit 1,
+      // even when the command itself printed a connection error.
+      const exited = Object.assign(new Error("sh -c 'curl https://10.96.0.1' exited 1: curl: (7) connect ECONNREFUSED 10.96.0.1:443"),
+        { exitCode: 1, timedOut: false });
+      await f.completion.failRun(f.failure(exited));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("retries a setup exec that lost the API before provider work started", async () => {
+      const f = await fixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+      await f.completion.failRunSetup(f.setup(apiUnavailable()));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "kubernetes_api_unavailable",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    });
   });
 
   it.each(["run", "setup", "restore"] as const)("waits a minute and suppresses rapid recovery when %s fails because storage is unavailable (storage chaos ST1)", async phase => {

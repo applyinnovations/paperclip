@@ -40,6 +40,7 @@ import {
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
 import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
+import { kubernetesApiUnavailableResult } from "./kubernetes-api-unavailable.js";
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
@@ -1119,17 +1120,33 @@ const plugin = definePlugin({
               },
             };
           }
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox readiness check could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
           throw err;
         }
       }
 
       // Resolve pod name (may now be populated in Sandbox status).
       if (!podName) {
-        podName = await sandboxCrOrchestrator.findPod(
-          clients,
-          namespace,
-          lease.providerLeaseId,
-        );
+        try {
+          podName = await sandboxCrOrchestrator.findPod(
+            clients,
+            namespace,
+            lease.providerLeaseId,
+          );
+        } catch (err) {
+          const apiUnavailable = kubernetesApiUnavailableResult(
+            err,
+            `Sandbox pod lookup could not reach the Kubernetes API: ${describeExecError(err)}`,
+            { provider: "kubernetes", backend: "sandbox-cr", namespace, sandboxName: lease.providerLeaseId },
+          );
+          if (apiUnavailable) return apiUnavailable;
+          throw err;
+        }
       }
 
       if (!podName) {
@@ -1229,19 +1246,21 @@ const plugin = definePlugin({
           } catch (err) {
             const loss = await confirmSandboxLost(podName, err);
             if (loss) return sandboxLostResult(loss, podName);
-            return {
+            const flushMetadata = {
+              provider: "kubernetes",
+              backend: "sandbox-cr",
+              namespace,
+              sandboxName: lease.providerLeaseId,
+              podName,
+              fastUpload: "flush",
+            };
+            const flushStderr = `fast-upload flush failed: ${describeExecError(err)}`;
+            return kubernetesApiUnavailableResult(err, flushStderr, flushMetadata) ?? {
               exitCode: null,
               timedOut: true,
               stdout: "",
-              stderr: `fast-upload flush failed: ${describeExecError(err)}`,
-              metadata: {
-                provider: "kubernetes",
-                backend: "sandbox-cr",
-                namespace,
-                sandboxName: lease.providerLeaseId,
-                podName,
-                fastUpload: "flush",
-              },
+              stderr: flushStderr,
+              metadata: flushMetadata,
             };
           }
           return {
@@ -1306,19 +1325,23 @@ const plugin = definePlugin({
         const loss = await confirmSandboxLost(podName, err);
         if (loss) return sandboxLostResult(loss, podName);
         // Watchdog-fired or WebSocket-setup error. Surface as a timeout so
-        // the caller can retry instead of hanging forever.
-        return {
+        // the caller can retry instead of hanging forever. A connection-level
+        // failure to reach the API server (for example during a control-plane
+        // upgrade) also carries the typed `kubernetes_api_unavailable` code.
+        const execMetadata = {
+          provider: "kubernetes",
+          backend: "sandbox-cr",
+          namespace,
+          sandboxName: lease.providerLeaseId,
+          podName,
+        };
+        const execStderr = appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress);
+        return kubernetesApiUnavailableResult(err, execStderr, execMetadata) ?? {
           exitCode: null,
           timedOut: true,
           stdout: "",
-          stderr: appendNetworkEgressDenyHint(describeExecError(err), scopedNetworkEgress),
-          metadata: {
-            provider: "kubernetes",
-            backend: "sandbox-cr",
-            namespace,
-            sandboxName: lease.providerLeaseId,
-            podName,
-          },
+          stderr: execStderr,
+          metadata: execMetadata,
         };
       }
 
