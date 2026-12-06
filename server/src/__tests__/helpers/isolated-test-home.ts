@@ -2,9 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export function createIsolatedTestHome() {
+export function createIsolatedTestHome(prefix = "paperclip-vitest-home-", parent = os.tmpdir()) {
   const { mkdtempSync, lstatSync, openSync, fchmodSync, closeSync, readdirSync, rmSync, constants } = fs;
-  const home = mkdtempSync(path.join(os.tmpdir(), "paperclip-vitest-home-"));
+  const home = mkdtempSync(path.join(parent, prefix));
   const identity = lstatSync(home);
   const cleanup = () => {
     let current;

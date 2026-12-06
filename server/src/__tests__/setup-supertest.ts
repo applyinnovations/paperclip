@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
-import { beforeEach } from "vitest";
+import { beforeEach, inject } from "vitest";
 import { createRequire } from "node:module";
 import type { AddressInfo, Server as NetServer } from "node:net";
 import os from "node:os";
@@ -28,7 +28,10 @@ type SupertestTestConstructor = {
 process.env.PAPERCLIP_TEST_HOST_HOME ??= process.env.PAPERCLIP_HOME?.trim() || path.join(os.homedir(), ".paperclip");
 
 // Receipt-spool recovery must never scan a developer's instance during tests.
-const { home: paperclipTestHome, cleanup: cleanupPaperclipTestHome } = createIsolatedTestHome();
+// The per-run parent comes from global-setup-isolated-test-homes.ts, whose
+// main-process teardown removes it even when a forked worker skips "exit".
+const { home: paperclipTestHome, cleanup: cleanupPaperclipTestHome } =
+  createIsolatedTestHome(undefined, inject("paperclipIsolatedTestHomeRoot"));
 process.env.PAPERCLIP_HOME = paperclipTestHome;
 process.env.PAPERCLIP_CONFIG = path.join(paperclipTestHome, "config.json");
 process.env.PAPERCLIP_INSTANCE_ID = `vt-${process.pid}`;

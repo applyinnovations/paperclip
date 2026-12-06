@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { afterEach, expect, it, vi } from "vitest";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import setupIsolatedTestHomes from "./global-setup-isolated-test-homes.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -59,4 +60,23 @@ it("refuses a replaced home instead of deleting its replacement", () => {
     fs.unlinkSync(owned.home);
     fs.rmSync(retained, { recursive: true, force: true });
   }
+});
+
+it("removes worker homes left under the per-run root at global teardown", () => {
+  let root = "";
+  const teardown = setupIsolatedTestHomes({
+    provide: (key: string, value: string) => {
+      expect(key).toBe("paperclipIsolatedTestHomeRoot");
+      root = value;
+    },
+  } as unknown as Parameters<typeof setupIsolatedTestHomes>[0]);
+  // A worker that ended without running its exit cleanup leaves its home here.
+  const worker = createIsolatedTestHome(undefined, root);
+  const cache = path.join(worker.home, "runtime-skills", "immutable");
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, "SKILL.md"), "read-only fixture");
+  fs.chmodSync(cache, 0o555);
+  expect(path.dirname(worker.home)).toBe(root);
+  teardown();
+  expect(fs.existsSync(root)).toBe(false);
 });

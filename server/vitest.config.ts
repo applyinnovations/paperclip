@@ -66,6 +66,7 @@ export default defineConfig({
       concurrent: false,
       hooks: "list",
     },
+    globalSetup: ["./src/__tests__/global-setup-isolated-test-homes.ts"],
     setupFiles: ["./src/__tests__/setup-supertest.ts"],
   },
 });
