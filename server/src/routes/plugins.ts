@@ -106,6 +106,7 @@ import {
 } from "../services/plugin-config-apply.js";
 import type { PluginConfigFileManagedCheck } from "../services/plugin-config-file.js";
 import { recordPluginWebhookFailure } from "../services/plugin-webhook-failures.js";
+import { pluginWebhookResponseStatus } from "./plugin-webhook-response-status.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -494,19 +495,6 @@ interface PluginToolExecuteRequest {
   parameters?: unknown;
   /** Agent run context. projectId may be omitted or null when the run has no project. */
   runContext: Omit<ToolRunContext, "projectId"> & { projectId?: string | null };
-}
-
-/**
- * HTTP status for a webhook delivery the worker handled: the status from the
- * plugin's `onWebhook` result when it is 2xx, 4xx or 5xx, otherwise 200.
- */
-export function pluginWebhookResponseStatus(result: unknown): number {
-  const status = typeof result === "object" && result !== null
-    ? (result as { status?: unknown }).status
-    : undefined;
-  if (typeof status !== "number" || !Number.isInteger(status)) return 200;
-  if ((status >= 200 && status < 300) || (status >= 400 && status < 600)) return status;
-  return 200;
 }
 
 /**
