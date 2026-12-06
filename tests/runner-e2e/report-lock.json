@@ -1,0 +1,6 @@
+{
+  "inputSha256": "866331f153a2318cac797e90d67fdc5d2c42a52bea46ddbb5b28083791b77054",
+  "outputSha256": "866331f153a2318cac797e90d67fdc5d2c42a52bea46ddbb5b28083791b77054",
+  "patchSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "basis": "Admits the committed lockfile, which already resolves, exactly as a trusted refresh does. No correction is needed. Refresh this proof in the same pull request whenever pnpm-lock.yaml changes."
+}
