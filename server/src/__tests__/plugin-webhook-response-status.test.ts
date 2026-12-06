@@ -75,11 +75,12 @@ function deliver(app: express.Express) {
 }
 
 describe("plugin webhook response status", () => {
-  // Importing the route module is slow on a cold transform cache; keep that
-  // cost in a hook (hookTimeout) rather than in the first test's budget.
+  // Importing the route module is slow on a cold transform cache (~20s locally,
+  // >60s on loaded CI nodes); keep that cost in a hook with the same budget as
+  // plugin-webhook-failure-route.test.ts rather than in the first test's budget.
   beforeAll(async () => {
     ({ pluginRoutes } = await import("../routes/plugins.js"));
-  }, 60_000);
+  }, 180_000);
 
   beforeEach(() => {
     vi.clearAllMocks();
