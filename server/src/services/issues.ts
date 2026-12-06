@@ -8737,7 +8737,7 @@ export function issueService(db: Db) {
         visibleIssueCondition(),
         nonChatAndPassiveChannelCondition(companyId, userId),
         nonPluginOperationIssueCondition(),
-        ne(issues.status, "cancelled"),
+        // Done and cancelled issues count only with an open human action.
         inboxVisibleForUserCondition(companyId, userId),
         inboxActiveForUserCondition(companyId, userId),
         readCondition,

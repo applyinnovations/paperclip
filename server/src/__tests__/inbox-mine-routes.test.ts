@@ -3,11 +3,12 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
+import { agents, approvals, authUsers, companyMemberships, heartbeatRuns, issueApprovals, issueComments, issueInboxArchives, issues, issueThreadInteractions } from "@paperclipai/db";
+import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
 import * as heartbeatServices from "../services/heartbeat.js";
@@ -38,6 +39,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     }));
     app.use("/api", issueRoutes(ctx.db, {} as never, options));
     app.use("/api", agentRoutes(ctx.db));
+    app.use("/api", sidebarBadgeRoutes(ctx.db));
     app.use(errorHandler);
     return app;
   }
@@ -82,7 +84,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const snapshotResponse = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
     const snapshot = snapshotResponse.body as InboxMineSnapshot;
     const index = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
-      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
       view: "index", sortField: "updated", sortDir: "desc", limit: 100,
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     }).expect(200);
@@ -120,6 +122,47 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     expect(timingPhases.get("paperclip_inbox")!).toBeGreaterThanOrEqual(timingPhases.get("inbox_issues")! - 0.1);
     expect(snapshot).not.toHaveProperty("failureError");
     expect(snapshot).not.toHaveProperty("contextError");
+  });
+
+  it("keeps done and cancelled tasks in Mine and the badge only while a human action is open", async () => {
+    const f = await seed("Snapshot terminal actions");
+    const app = appFor(f.userId);
+    const agent = await addAgent(f.companyId);
+    const at = (minute: number) => new Date(Date.UTC(2026, 10, 1, 0, minute));
+    const byAgent = { createdByUserId: null, createdByAgentId: agent.id, assigneeAgentId: agent.id, createdAt: at(0), updatedAt: at(0) };
+    // Only link to the viewer is the open request: no creator, assignee, comment or read.
+    const doneRequest = await addTask(f.companyId, f.userId, { ...byAgent, title: "Done with request", status: "done", completedAt: at(1) });
+    const cancelledRequest = await addTask(f.companyId, f.userId, { ...byAgent, title: "Cancelled with request", status: "cancelled", cancelledAt: at(1) });
+    // Touched by the viewer; the open approval is what keeps it.
+    const cancelledApproval = await addTask(f.companyId, f.userId, { title: "Cancelled with approval", status: "cancelled", cancelledAt: at(1), createdAt: at(0), updatedAt: at(0) });
+    const cancelledPlain = await addTask(f.companyId, f.userId, { title: "Cancelled plain", status: "cancelled", cancelledAt: at(1), createdAt: at(0), updatedAt: at(0) });
+    const [request1, request2] = await ctx.db.insert(issueThreadInteractions).values([doneRequest, cancelledRequest].map(task => ({
+      companyId: f.companyId, issueId: task.id, kind: "request_confirmation" as const, status: "pending" as const, addresseeUserId: f.userId,
+      effectiveResolverPolicy: "human_only" as const, effectiveResolverPolicySource: "requested" as const,
+      payload: { version: 1 as const, prompt: "Accept?" }, createdAt: at(2),
+    }))).returning();
+    const [approval] = await ctx.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval", payload: {}, status: "pending" }).returning();
+    await ctx.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: cancelledApproval.id, approvalId: approval!.id });
+    await ctx.db.insert(issueComments).values([cancelledApproval, cancelledPlain].map(task => ({
+      companyId: f.companyId, issueId: task.id, authorAgentId: agent.id, body: "Result", createdAt: at(3),
+    })));
+
+    const mineIds = async () => ((await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200)).body as InboxMineSnapshot).issues.map(row => row.id).sort();
+    const agentApp = appFor(null, {}, { type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key" });
+    const agentMineIds = async () => ((await request(agentApp).get("/api/agents/me/inbox/mine").query({ userId: f.userId }).expect(200)).body as Array<{ id: string }>).map(row => row.id).sort();
+    const unreadIds = async () => ((await request(app).get(`/api/companies/${f.companyId}/sidebar-badges`).expect(200)).body.unreadIssueIds as string[]).sort();
+    const open = [doneRequest.id, cancelledRequest.id, cancelledApproval.id].sort();
+    expect(await mineIds()).toEqual(open);
+    expect(await unreadIds()).toEqual(open);
+    expect(await agentMineIds()).toEqual(open);
+
+    // Resolving each action drops its terminal task from Mine and the badge.
+    await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request1!.id));
+    await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request2!.id));
+    await ctx.db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+    expect(await mineIds()).toEqual([]);
+    expect(await unreadIds()).toEqual([]);
+    expect(await agentMineIds()).toEqual([]);
   });
 
   it("keeps private and missing task runs locked and excludes another company's data", async () => {

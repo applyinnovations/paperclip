@@ -221,6 +221,14 @@ export const INBOX_MINE_ISSUE_STATUSES = [
   "done",
 ] as const;
 export const INBOX_MINE_ISSUE_STATUS_FILTER = INBOX_MINE_ISSUE_STATUSES.join(",");
+/**
+ * Mine and unread candidates. Cancelled issues are admitted only so that one
+ * with an open human action for the viewer stays; the server's
+ * `inboxActiveForUserCondition` drops every other done or cancelled issue.
+ * Use only with `inboxArchivedByUserId`, which applies that condition.
+ */
+export const INBOX_MINE_ACTIVE_ISSUE_STATUSES = [...INBOX_MINE_ISSUE_STATUSES, "cancelled"] as const;
+export const INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER = INBOX_MINE_ACTIVE_ISSUE_STATUSES.join(",");
 
 export const ISSUE_PRIORITIES = ["critical", "high", "medium", "low"] as const;
 export type IssuePriority = (typeof ISSUE_PRIORITIES)[number];

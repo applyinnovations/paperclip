@@ -6,6 +6,7 @@ import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   deriveOriginatingActor,
+  INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
   INBOX_MINE_ISSUE_STATUS_FILTER,
   isHeartbeatRunVisibleInMine,
   isIssueExecutionStageApprovalPayload,
@@ -875,7 +876,7 @@ export function Inbox() {
       issuesApi.listCompact(selectedCompanyId!, {
         touchedByUserId: "me",
         inboxArchivedByUserId: "me",
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
+        status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
         includeRoutineExecutions: true,
         includeLiveDescendantSummary: true,
         limit: INBOX_ISSUE_LIST_LIMIT,

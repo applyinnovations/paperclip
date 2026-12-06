@@ -3,7 +3,7 @@ import { eq, inArray, sql, type SQL } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { activityLog, agents, approvals, issueApprovals, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, issueAccessGrants, projectAccessMembers, projects } from "@paperclipai/db";
-import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
+import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
@@ -63,9 +63,17 @@ describeEmbeddedPostgres("Mine unread badge", () => {
       createdByUserId: name === "selfCreator" ? userId : null, effectiveResolverPolicy: name === "selfCreator" ? "not_creator" as const : "human_only" as const,
       effectiveResolverPolicySource: "requested" as const, dismissedAt: name === "dismissed" ? newer : null, payload: { version: 1 as const, prompt: "Accept?" }, createdAt: commentAt })));
     const svc = issueService(ctx.db);
-    expect(await svc.unreadInboxIssueIds(companyId, userId, readable)).toEqual([ids.addressed]);
+    // An open request is the human action that keeps a done or cancelled task,
+    // even when the request is the viewer's only link to it.
+    const open = [ids.addressed, ids.done, ids.cancelled].sort();
+    expect((await svc.unreadInboxIssueIds(companyId, userId, readable)).sort()).toEqual(open);
+    expect((await svc.list(companyId, { touchedByUserId: userId, inboxArchivedByUserId: userId, status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, includeRoutineExecutions: true })).map(row => row.id).sort()).toEqual(open);
     await ctx.db.insert(issueReadStates).values({ companyId, issueId: ids.addressed!, userId, lastReadAt: newer });
+    expect((await svc.unreadInboxIssueIds(companyId, userId, readable)).sort()).toEqual([ids.done, ids.cancelled].sort());
+    // Resolving the request drops the terminal task from unread and Mine.
+    await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: newer }).where(inArray(issueThreadInteractions.issueId, [ids.done!, ids.cancelled!]));
     expect(await svc.unreadInboxIssueIds(companyId, userId, readable)).toEqual([]);
+    expect((await svc.list(companyId, { touchedByUserId: userId, inboxArchivedByUserId: userId, status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, includeRoutineExecutions: true })).map(row => row.id)).toEqual([ids.addressed]);
   });
 
   it("keeps archive resurfacing and deleted-comment rules", async () => {

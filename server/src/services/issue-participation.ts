@@ -129,9 +129,13 @@ function pendingUserRequestAudienceCondition(companyId: string, userId: string, 
   )`;
 }
 
+/**
+ * An open request addressed to this user. It counts on done and cancelled
+ * issues too: it is the unresolved human action that keeps a terminal issue
+ * in the user's Mine and unread sets (see `inboxActiveForUserCondition`).
+ */
 export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
-  return sql<boolean>`(${pendingUserRequestAudienceCondition(companyId, userId, after)}
-      AND ${issues.status} NOT IN ('done', 'cancelled'))`;
+  return pendingUserRequestAudienceCondition(companyId, userId, after);
 }
 
 export function pendingUserRequestCondition(companyId: string, userId: string, after?: SQL) {
@@ -195,7 +199,7 @@ export function inboxActiveForUserCondition(companyId: string, userId: string) {
     ${issues.status} NOT IN ('done', 'cancelled')
     OR EXISTS (
       SELECT 1 FROM ${issueThreadInteractions}
-      WHERE ${pendingUserRequestAudienceCondition(companyId, userId)}
+      WHERE ${pendingUserRequestRowCondition(companyId, userId)}
     )
     OR EXISTS (
       SELECT 1 FROM ${issueApprovals}

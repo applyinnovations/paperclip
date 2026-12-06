@@ -13,6 +13,7 @@ import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   deriveOriginatingActor,
+  INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
   INBOX_MINE_ISSUE_STATUS_FILTER,
   isHeartbeatRunVisibleInMine,
   isIssueExecutionStageApprovalPayload,
@@ -1115,7 +1116,7 @@ function StreamlinedInbox({
       issuesApi.listCompact(selectedCompanyId!, {
         touchedByUserId: "me",
         inboxArchivedByUserId: isTasksUnread ? "me" : undefined,
-        status: INBOX_MINE_ISSUE_STATUS_FILTER,
+        status: isTasksUnread ? INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER : INBOX_MINE_ISSUE_STATUS_FILTER,
         projection: "index",
         sortField: "updated",
         sortDir: "desc",
