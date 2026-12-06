@@ -111,6 +111,26 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
     expect(res.body.map((project: { id: string }) => project.id).sort()).toEqual([activeProjectId, archivedProjectId].sort());
   });
 
+  it("returns 404, not 500, for a project id that is not a UUID", async () => {
+    const { companyId } = await seed();
+    const app = createApp(db, boardActor(companyId));
+
+    // A short id prefix (APP-3926) used to reach Postgres and fail with
+    // `invalid input syntax for type uuid`.
+    for (const path of [
+      "/api/projects/36d5d7cd",
+      `/api/projects/36d5d7cd?companyId=${companyId}`,
+      "/api/projects/36d5d7cd/workspaces",
+      "/api/projects/36d5d7cd/git-authorization",
+    ]) {
+      const res = await request(app).get(path);
+      expect(res.status, path).toBe(404);
+      expect(res.body, path).toEqual({ error: "Project not found" });
+    }
+    await request(app).patch("/api/projects/36d5d7cd").send({ name: "x" }).expect(404);
+    await request(app).delete("/api/projects/36d5d7cd").expect(404);
+  });
+
   it("omits the database-only legacy environment from the DELETE response", async () => {
     const { activeProjectId, companyId } = await seed();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "user-1",
