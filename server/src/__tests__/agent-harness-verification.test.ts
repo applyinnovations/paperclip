@@ -89,33 +89,40 @@ describe("saved harness verification", () => {
     expect(() => assertHarnessTestPassed(failed)).toThrow("The harness test failed");
   });
 
-  const antigravityRemoteResult = (): AdapterEnvironmentTestResult => ({
+  const antigravityRemoteResult = (withManagedAccount = true): AdapterEnvironmentTestResult => ({
     adapterType: "paperclip_runner",
     status: "warn",
     testedAt: new Date().toISOString(),
     checks: [
-      { code: "sandbox_test_identity", level: "info", message: "Environment test identity." },
+      { code: "sandbox_test_identity", level: "info", message: "Environment test identity for \"Kubernetes Sandbox\"." },
+      ...(withManagedAccount
+        ? [{ code: "ai_connection_tested", level: "info" as const, message: "Tested Company Antigravity — company-shared account." }]
+        : []),
       {
         code: "antigravity_remote_runtime_ready",
         level: "warn",
-        message: "This cloud environment has the verified Google Antigravity runtime. No prompt was sent.",
+        message: "This cloud environment has the verified Google Antigravity runtime. Google checks the selected Google sign-in and model when the agent first runs. No prompt was sent.",
       },
     ],
   });
 
-  it("admits a verified remote Antigravity runtime without requiring a hello prompt", () => {
-    expect(() => assertHarnessTestPassed(antigravityRemoteResult())).not.toThrow();
+  it("admits a verified remote Antigravity runtime with a tested managed Google account", () => {
+    expect(() => assertHarnessTestPassed(antigravityRemoteResult(true))).not.toThrow();
+  });
+
+  it("rejects antigravity_remote_runtime_ready when no managed AI connection was tested", () => {
+    expect(() => assertHarnessTestPassed(antigravityRemoteResult(false))).toThrow("The harness test failed");
   });
 
   it("does not accept antigravity_remote_runtime_ready from an unrelated adapter or error level", () => {
-    expect(() => assertHarnessTestPassed({ ...antigravityRemoteResult(), adapterType: "test" })).toThrow("The harness test failed");
-    const errored = antigravityRemoteResult();
-    errored.checks[1].level = "error";
+    expect(() => assertHarnessTestPassed({ ...antigravityRemoteResult(true), adapterType: "test" })).toThrow("The harness test failed");
+    const errored = antigravityRemoteResult(true);
+    errored.checks[2].level = "error";
     expect(() => assertHarnessTestPassed(errored)).toThrow("The harness test failed");
   });
 
   it.each(["fail", "warn"] as const)("keeps a %s authentication failure blocked despite antigravity_remote_runtime_ready", status => {
-    const failed = antigravityRemoteResult();
+    const failed = antigravityRemoteResult(true);
     failed.status = status;
     failed.checks.push({ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error", message: "Authentication required" });
     expect(() => assertHarnessTestPassed(failed)).toThrow("The harness test failed");
