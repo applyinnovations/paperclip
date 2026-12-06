@@ -7,7 +7,9 @@ import { normalizeAcpxPermission } from "./acp-permission-adapter.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { AntigravityAcpError, openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
 import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
+import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { QUALIFIED_ACPX_PROFILES } from "./qualified-profiles.js";
+import { createAcpxIdentityRecord, createAcpxRecoveryBinding } from "./recovery-identity.js";
 import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 import { withAcpxTurnCancellation } from "./turn-cancellation.js";
 
@@ -282,6 +284,43 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       }]);
     } finally {
       await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("reports no provider mode for ordinary sessions so admission matches the ordinary binding (APP-4152)", async () => {
+    const { root, cwd, openOptions } = await makeFixture("ok");
+    const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const identity = await runtime.identity();
+      // runtime-host compares identity.mode with binding.mode; ordinary
+      // Antigravity binds no provider mode, so a hardcoded value would fail
+      // every admission with ACPX_ADMISSION_IDENTITY.
+      expect(identity).not.toHaveProperty("mode");
+      expect(identity.mode).toBe(resolveAcpxProviderMode("antigravity", undefined));
+      const binding = await createAcpxRecoveryBinding({
+        runtimeDirectory: root,
+        normalizedSessionId: "session-1",
+        workingDirectory: cwd,
+        profile: openOptions().profile,
+        requestedModel: "gemini-4-argon-medium",
+        permissionMode: "approve-all",
+      });
+      expect(binding.mode).toBeUndefined();
+      const record = createAcpxIdentityRecord({
+        kind: "acpx",
+        normalizedSessionId: binding.normalizedSessionId,
+        ...identity,
+        profileDigest: binding.commandDigest,
+        workspaceDigest: binding.workspaceDigest,
+        requestedModel: binding.requestedModel,
+        effectiveModel: binding.effectiveModel,
+        permissionMode: binding.permissionMode,
+        providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+      }, binding);
+      expect(record).not.toHaveProperty("mode");
+      expect(record.backendSessionId).toBe("sess-ordinary-1");
+    } finally {
+      await runtime.close({ reason: "identity test complete" });
     }
   });
 

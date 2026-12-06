@@ -376,6 +376,26 @@ describe("ACPX runtime host", () => {
     expect(openRuntime).not.toHaveBeenCalled();
   });
 
+  it("admits ordinary Antigravity sessions whose runtime identity carries no provider mode (APP-4152)", async () => {
+    const fixture = await hostFixture();
+    const model = "gemini-3.8-flash-low";
+    const options = { ...fixture.options, agent: "antigravity" as const, model, permissionMode: "approve-all" as const,
+      providerPolicy: { readOnly: false }, environment: { GEMINI_API_KEY: "test" } };
+    const identity = { acpxRecordId: "antigravity-cli:record-1", backendSessionId: "backend-1", agentSessionId: "backend-1" };
+    const openRuntime = vi.fn(async (launch: AcpxRuntimePortOpenOptions) => {
+      expect(launch.mode).toBeUndefined();
+      return runtimePort({ getStatus: async () => ({ models: { currentModelId: model } }), identity: async () => identity });
+    });
+    const host = await AcpxRuntimeHost.open(options, fixture.dependencies({ openRuntime }));
+    expect(host.identity().mode).toBeUndefined();
+    await host.close({ reason: "ordinary antigravity admission verified" });
+
+    // The pre-fix runtime hardcoded the session persistence mode here.
+    const stale = runtimePort({ getStatus: async () => ({ models: { currentModelId: model } }), identity: async () => ({ ...identity, mode: "persistent" }) });
+    await expect(AcpxRuntimeHost.open(options, fixture.dependencies({ openRuntime: async () => stale }))).rejects.toThrow(/Provider mode does not match/);
+    expect(stale.close).toHaveBeenCalled();
+  });
+
   it("shares a preconfigured Claude home across sessions without staging or scrubbing credentials", async () => {
     const fixture = await hostFixture();
     const home = join(fixture.root, "user-home");

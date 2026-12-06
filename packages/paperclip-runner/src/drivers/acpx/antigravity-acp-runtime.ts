@@ -558,8 +558,11 @@ export async function openAntigravityAcpRuntime(
 
   return {
     async identity(): Promise<AcpxRuntimePortIdentity> {
+      // `mode` is the ACPX provider mode, not session persistence. Ordinary
+      // Antigravity turns bind no provider mode (only the swarm route does), so
+      // the identity must omit it to match `binding.mode` at admission.
       return {
-        mode: "persistent",
+        ...(options.mode ? { mode: options.mode } : {}),
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
         backendSessionId: sessionId,
         agentSessionId: sessionId,
