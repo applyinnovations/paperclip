@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyIssueExecutionPolicyTransition,
+  REVIEW_LOOP_UNBLOCK_ACTION,
   evaluateExecutionPolicyStageSatisfaction,
   findUnreachableExecutionStageForIssue,
   hasRemovedRequiredExecutionStages,
@@ -2476,7 +2477,7 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("escalates the pending stage to the responsible human at the round cap", () => {
+  it("blocks the issue on the responsible human at the round cap", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({}, { changesRequestedCount: 2 }),
       policy,
@@ -2486,17 +2487,24 @@ describe("review round circuit breaker", () => {
       commentBody: "Round three feedback — still not converging",
     });
 
-    // The decision is still recorded, but the stage stays pending with the
-    // responsible human as participant instead of bouncing to the executor.
+    // The decision is still recorded; the issue blocks on the responsible
+    // human with no pending stage (so nothing can offer an approve action)
+    // instead of bouncing to the executor.
     expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-    expect(result.patch.status).toBe("in_review");
+    expect(result.workflowBlocked).toBe(true);
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeAgentId).toBeNull();
     expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.unblockDescriptor).toEqual({
+      owner: { userId: boardUserId },
+      action: REVIEW_LOOP_UNBLOCK_ACTION,
+    });
     expect(result.patch.executionState).toMatchObject({
-      status: "pending",
+      status: "changes_requested",
       currentStageId: reviewStageId,
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 3,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 0,
     });
   });
 
@@ -2678,11 +2686,11 @@ describe("review round circuit breaker", () => {
       commentBody: "First and only agent round",
     });
 
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeUserId).toBe(boardUserId);
     expect(result.patch.executionState).toMatchObject({
-      status: "pending",
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 1,
+      status: "changes_requested",
+      changesRequestedCount: 0,
       lastDecisionOutcome: "changes_requested",
     });
   });
@@ -2815,16 +2823,68 @@ describe("review loop escalation to the return assignee's manager", () => {
     ["the caller did not resolve a manager", undefined],
     ["the manager is the reviewer", { type: "agent" as const, agentId: qaAgentId, userId: null }],
     ["the manager is the return assignee", { type: "agent" as const, agentId: coderAgentId, userId: null }],
-  ])("falls back to the responsible human when %s", (_label, reviewEscalationManager) => {
+  ])("blocks on the responsible human when %s", (_label, reviewEscalationManager) => {
     const result = requestChangesAtCap(reviewEscalationManager as typeof manager | null | undefined);
 
-    expect(result.patch.status).toBe("in_review");
+    expect(result.decision).toMatchObject({ outcome: "changes_requested" });
+    expect(result.workflowControlledAssignment).toBe(true);
+    expect(result.workflowBlocked).toBe(true);
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeAgentId).toBeNull();
     expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.unblockDescriptor).toEqual({
+      owner: { userId: boardUserId },
+      action: REVIEW_LOOP_UNBLOCK_ACTION,
+    });
+    // Not pending: no human review stage exists to approve.
     expect(result.patch.executionState).toMatchObject({
+      status: "changes_requested",
+      currentStageId: reviewStageId,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      changesRequestedCount: 0,
+    });
+  });
+
+  it("does not block when the manager escalation applies", () => {
+    const result = requestChangesAtCap(manager);
+    expect(result.workflowBlocked).toBeUndefined();
+    expect(result.patch.unblockDescriptor).toBeUndefined();
+  });
+
+  it("lets the blocking human hand the loop back with full rounds", () => {
+    const blocked = requestChangesAtCap(null);
+    const blockedIssue = {
+      status: "blocked",
+      assigneeAgentId: null,
+      assigneeUserId: boardUserId,
+      responsibleUserId: boardUserId,
+      executionPolicy: policy,
+      executionState: blocked.patch.executionState as Record<string, unknown>,
+    };
+    // Reassigning to the implementer: no stage is active, so nothing
+    // re-pends or re-asserts a hold.
+    const handBack = applyIssueExecutionPolicyTransition({
+      issue: blockedIssue,
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: coderAgentId, assigneeUserId: null },
+      actor: { userId: boardUserId },
+    });
+    expect(handBack.patch).toEqual({});
+
+    const resubmitted = applyIssueExecutionPolicyTransition({
+      issue: { ...blockedIssue, status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect(resubmitted.patch.status).toBe("in_review");
+    expect(resubmitted.patch.assigneeAgentId).toBe(qaAgentId);
+    expect(resubmitted.patch.executionState).toMatchObject({
       status: "pending",
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 3,
+      currentParticipant: { type: "agent", agentId: qaAgentId },
+      changesRequestedCount: 0,
     });
   });
 

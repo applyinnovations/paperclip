@@ -2996,6 +2996,8 @@ function buildExecutionStageWakeup(input: {
   requestedByActorId: string;
   /** The issue's agent assignee after the update, when there is one. */
   assigneeAgentId?: string | null;
+  /** The issue's status after the update, when known. */
+  issueStatus?: string;
 }) {
   const { issueId, previousState, nextState, interruptedRunId } = input;
   if (!nextState) return null;
@@ -3070,6 +3072,9 @@ function buildExecutionStageWakeup(input: {
         previousState?.returnAssignee ?? null,
         nextState.returnAssignee ?? null,
       );
+    // An exhausted loop with no agent manager blocks the issue on a human;
+    // the unblock owner acts, not the return assignee.
+    if (input.issueStatus === "blocked") return null;
     if (!agentId || !becameChangesRequested) return null;
 
     const reason = escalatedToManager
@@ -16133,7 +16138,13 @@ export function issueRoutes(
         );
       }
       const descriptor = updateFields.unblockDescriptor ?? null;
-      if (descriptor && typeof descriptor === "object") {
+      // A review loop that exhausts its rounds with no agent manager blocks
+      // the issue on its responsible human; the server built that descriptor,
+      // so the requester-identity checks below do not apply to it.
+      const workflowDescriptor =
+        transition.workflowBlocked === true &&
+        descriptor === transition.patch.unblockDescriptor;
+      if (descriptor && typeof descriptor === "object" && !workflowDescriptor) {
         const owner = descriptor.owner;
         if (
           req.actor.type === "agent" &&
@@ -16189,7 +16200,9 @@ export function issueRoutes(
       }
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      // The workflow-built descriptor is itself the unblock path; only a
+      // caller-requested block needs evidence that it can be unblocked.
+      if (enteringBlocked && !workflowDescriptor) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -17695,6 +17708,7 @@ export function issueRoutes(
         requestedByActorType: actor.actorType,
         requestedByActorId: actor.actorId,
         assigneeAgentId: issue.assigneeAgentId ?? null,
+        issueStatus: issue.status,
       });
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.

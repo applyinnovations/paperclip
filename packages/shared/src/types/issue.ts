@@ -847,8 +847,9 @@ export interface IssueExecutionPolicy {
   /**
    * Maximum consecutive agent-initiated changes-requested rounds before the
    * review loop escalates: to the return assignee's agent manager when one can
-   * be woken, otherwise to the responsible human. Null uses the server
-   * default. Human decisions and manager escalations reset the round counter.
+   * be woken, otherwise the issue is blocked on the responsible human. Null
+   * uses the server default. Human decisions and escalations reset the round
+   * counter.
    */
   maxReviewRounds?: number | null;
 }
