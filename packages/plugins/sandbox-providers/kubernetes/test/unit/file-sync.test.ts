@@ -498,6 +498,43 @@ describe("kubernetes onEnvironmentSyncOut (native single-exec transfer)", () => 
     expect(await fs.readFile(path.join(remoteDir, "result.txt"), "utf8")).toBe("source work");
   });
 
+  it.skipIf(process.platform !== "linux")("syncs in and preserves out cleanly under a setgid fsGroup mount once g-s is cleared on the workspace root", async () => {
+    const volumeRoot = await makeTmp("k8s-fsgroup-vol-");
+    const hostIn = await makeTmp("k8s-fsgroup-host-in-");
+    const hostOut = await makeTmp("k8s-fsgroup-host-out-");
+    // Simulate kubelet fsGroup: 1000 mounting /workspace with 02777 and a host PVC dir with 02755.
+    await fs.chmod(volumeRoot, 0o2777);
+    await fs.mkdir(path.join(hostIn, "synced-dir"));
+    await fs.chmod(path.join(hostIn, "synced-dir"), 0o2755);
+    await fs.writeFile(path.join(hostIn, "synced-dir", "seed.txt"), "from-host");
+
+    const remoteDir = path.join(volumeRoot, "paperclip-workspace");
+    const { exec } = makeRealExec();
+    const createRes = await exec(["sh", "-c", 'mkdir -p "$1" && chmod g-s "$1"', "pc-workspace-dir", remoteDir], { timeoutMs: 10_000 });
+    expect(createRes.exitCode).toBe(0);
+    expect((await fs.stat(remoteDir)).mode & 0o2000).toBe(0);
+
+    await performSyncIn({
+      exec,
+      remoteDir,
+      timeoutMs: 30_000,
+      operations: [{ operationId: "seed", files: [{ kind: "directory", sourcePath: hostIn, targetPath: remoteDir }] }],
+    });
+    await fs.mkdir(path.join(remoteDir, ".paperclip-runtime", "sessions"), { recursive: true });
+    await fs.writeFile(path.join(remoteDir, ".paperclip-runtime", "sessions", "state.json"), '{"ok":true}');
+
+    const out = await performSyncOut({
+      exec,
+      remoteDir,
+      timeoutMs: 30_000,
+      operations: [{ operationId: "preserve", files: [{ kind: "directory", sourcePath: remoteDir, targetPath: hostOut, preserveSourceEntries: true }] }],
+    });
+    expect(out.operations[0]?.filesTransferred).toBe(2);
+    expect(await fs.readFile(path.join(hostOut, "synced-dir", "seed.txt"), "utf8")).toBe("from-host");
+    expect(await fs.readFile(path.join(hostOut, ".paperclip-runtime", "sessions", "state.json"), "utf8")).toBe('{"ok":true}');
+    expect((await fs.stat(path.join(hostOut, "synced-dir"))).mode & 0o7000).toBe(0);
+  });
+
   it("streams all file mappings back over a SINGLE exec and reassembles them at host targets, preserving mode and per-operation counts", async () => {
     const remoteDir = await makeTmp("k8s-sandbox-");
     const hostOut = await makeTmp("k8s-hostout-");
