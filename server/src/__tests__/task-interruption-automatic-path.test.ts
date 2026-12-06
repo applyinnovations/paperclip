@@ -5,7 +5,7 @@ import { agents, agentWakeupRequests, applyPendingMigrations, companies, createD
   heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
@@ -21,7 +21,7 @@ describe.skipIf(!support.supported)("Retry is offered only when no automatic pat
       : await startEmbeddedPostgresTestDatabase("interruption-automatic-");
     db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   async function seedTask(status = "in_progress") {
     const companyId = randomUUID(), agentId = randomUUID();

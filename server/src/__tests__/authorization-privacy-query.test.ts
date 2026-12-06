@@ -4,13 +4,13 @@ import { agents, companies, companyMemberships, createDb, issueAccessGrants, iss
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { recursiveIssueWork, seedPrivacyFixture } from "./helpers/privacy-query-fixture.js";
 
 describe("privacy ancestry query work", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: ReturnType<typeof createDb>;
   beforeAll(async () => { database = await startEmbeddedPostgresTestDatabase("privacy-query-"); db = createDb(database.connectionString); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   it("does not rescan company tasks when resolving absent privacy parents", async () => {
     const f = await seedPrivacyFixture(db, { name: "open roots", count: 1200, participated: 0, history: 0, comments: 0 });

@@ -6,7 +6,7 @@ import { agents, companies, companyMemberships, companySecrets, connectionGrants
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { UNIKRAFT_TOOLS, executeUnikraftTool, unikraftClient } from "../services/connectors/unikraft/client.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -22,7 +22,7 @@ const credential = "unikraft-fixture-token";
       await applyPendingMigrations(url.toString()); db = createDb(url.toString());
     } else { temp = await startEmbeddedPostgresTestDatabase("unikraft-connector-"); db = createDb(temp.connectionString); }
   }, 30000);
-  afterAll(async () => { await db?.$client.end(); await temp?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temp); });
 
   async function fixture(options: { personal?: boolean; metro?: string } = {}) {
     const [company] = await db.insert(companies).values({ name: "Unikraft fixture", issuePrefix: `U${randomUUID().slice(0, 6)}` }).returning();

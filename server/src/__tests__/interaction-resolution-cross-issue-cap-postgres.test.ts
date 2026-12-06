@@ -18,6 +18,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { CROSS_ISSUE_INFLUENCE_LIMIT } from "../services/cross-issue-influence-limit.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -75,8 +76,7 @@ describeEmbeddedPostgres("cross-issue interaction resolution cap (routes + postg
     // even though every test passed. `end()` waits for in-flight queries
     // (including a fire-and-forget wake landing just after a response) and
     // closes the sockets from the client side first.
-    await db.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
   function app(actor: Record<string, unknown>) {

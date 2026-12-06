@@ -7,7 +7,7 @@ import {
   activityLog, agents, agentWakeupRequests, companies, createDb,
   environmentLeases, heartbeatRuns, issueRecoveryActions, issues, chatConversations, chatEndpoints, toolApplications, toolConnections,
 } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -27,7 +27,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       db = createDb(temporary.connectionString);
     }
   }, 30_000);
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temporary); });
 
   async function seed(options: { newerAction?: boolean; conversationReset?: boolean; noCurrentOwner?: boolean } = {}) {
     const companyId = randomUUID(), originalAgentId = randomUUID(), currentAgentId = randomUUID();

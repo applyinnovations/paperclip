@@ -20,7 +20,7 @@ import {
 import { runningProcesses } from "../../adapters/index.js";
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
-import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 
 export type QueuedCommentsDb = ReturnType<typeof createDb>;
 
@@ -46,8 +46,7 @@ export function createIssueQueuedCommentsHarness(prefix = "paperclip-queued-comm
   });
 
   afterAll(async () => {
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
   function app(

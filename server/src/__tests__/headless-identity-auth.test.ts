@@ -4,6 +4,7 @@ import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  closeTestDatabase,
   activityLog,
   agentApiKeys,
   agents,
@@ -52,8 +53,7 @@ databaseSuite("Headless identity, auth & default company (real PostgreSQL)", () 
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await temporary?.cleanup();
+    await closeTestDatabase(db, temporary);
   });
 
   beforeEach(async () => {

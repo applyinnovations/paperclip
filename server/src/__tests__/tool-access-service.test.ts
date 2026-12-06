@@ -2240,7 +2240,7 @@ describeEmbeddedPostgres("tool access service", () => {
         releaseFirstReplacement();
         releaseCleanup();
         await Promise.allSettled([firstReplacement, cleanup, ...(replacementFinished ? [replacementFinished] : [])]);
-        await Promise.all([firstReplacementDb.$client.end(), replacementDb.$client.end(), cleanupDb.$client.end()]);
+        await Promise.all([firstReplacementDb.$client.end({ timeout: 1 }), replacementDb.$client.end({ timeout: 1 }), cleanupDb.$client.end({ timeout: 1 })]);
       }
     },
   );

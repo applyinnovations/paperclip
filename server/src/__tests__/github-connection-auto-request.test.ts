@@ -29,6 +29,7 @@ import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from ".
 import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -378,12 +379,11 @@ describe("classifyRunLiveness with githubConnectionRequested", () => {
 
 describeEmbeddedPostgres("automatic GitHub connection card on unconfigured git auth failure", () => {
   let db!: ReturnType<typeof createDb>;
-  let cleanup: (() => Promise<void>) | undefined;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   const userId = `git-auto-user-${randomUUID()}`;
 
   beforeAll(async () => {
-    const tempDb = await startEmbeddedPostgresTestDatabase("paperclip-git-auto-connect-");
-    cleanup = tempDb.cleanup;
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-git-auto-connect-");
     db = createDb(tempDb.connectionString);
     await db.insert(authUsers).values({
       id: userId,
@@ -395,8 +395,7 @@ describeEmbeddedPostgres("automatic GitHub connection card on unconfigured git a
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await cleanup?.();
+    await closeTestDatabase(db, tempDb);
   });
 
   async function seedTaskAndRun(options: {

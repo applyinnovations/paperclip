@@ -4,7 +4,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, issues, pri
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { AGENT_INTERACTION_PERMISSION_KEYS, type AgentInteractionPermissionKey } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentInteractionDenial, assertAgentInteraction, type AgentInteractionInput } from "../services/agent-interaction-policy.js";
 import { authorizationService, authorizationDeniedDetails } from "../services/authorization.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
@@ -17,7 +17,7 @@ describe("agent interaction authorization", () => {
     db = createDb(database.connectionString);
     await db.insert(authUsers).values({ id: "human", name: "Human", email: "human@example.com", createdAt: new Date(), updatedAt: new Date() });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   async function seed() {
     const companyId = randomUUID(), actorAgentId = randomUUID(), targetAgentId = randomUUID();

@@ -32,6 +32,7 @@ import {
   type PreparedWorkspaceFileDownload,
 } from "../services/workspace-file-resources.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -221,8 +222,7 @@ describeEmbeddedPostgres("workspace file resources", () => {
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
     vi.unstubAllEnvs();
   });
 
@@ -2025,8 +2025,7 @@ describeEmbeddedPostgres("file resource route guards", () => {
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
   it("enforces bounded rate and concurrency limits", async () => {

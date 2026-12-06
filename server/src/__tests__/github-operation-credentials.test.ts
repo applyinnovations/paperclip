@@ -110,7 +110,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           .toEqual({ configured: false });
         const saved = await db.select().from(toolConnections).where(eq(toolConnections.companyId, input.companyId));
         for (const row of irrelevant) expect(saved.find(candidate => candidate.id === row.id)?.config).toEqual(row.config);
-      } finally { capture.flush(); await observed.$client.end(); }
+      } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
     });
 
     it("resolves current GitHub credentials without transferring execution snapshots", async () => {
@@ -140,7 +140,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         expect(full.run.contextSnapshot).toEqual(before.contextSnapshot);
         await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, selected.id));
         expect(await resolveGitHubOperationCredentials(observed, input)).toMatchObject({ status: "unavailable" });
-      } finally { capture.flush(); await observed.$client.end(); }
+      } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
     });
 
     it("resolves A → B → A without retaining tokens, and records only redacted diagnostics", async () => {

@@ -2,7 +2,7 @@ import { agents, applyPendingMigrations, companies, createDb, issues, routines, 
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import type { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -21,7 +21,7 @@ describe.skipIf(!support.supported)("scheduled deadline database queries", () =>
     db = createDb(external ?? database.connectionString);
   }, 30_000);
   afterEach(() => vi.useRealTimers());
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   it("retains eligible overdue routines while excluding inactive and mismatched work", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

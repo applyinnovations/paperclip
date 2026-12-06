@@ -21,7 +21,7 @@ import { activityLog, agents, authUsers, companies, companyMemberships, createDb
 import { AGENT_INTERACTION_PERMISSION_KEYS, resolveAgentInteractionPermissions } from "@paperclipai/shared";
 import { agentInteractionPermissionRoutes } from "../routes/agent-interaction-permissions.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentService } from "../services/agents.js";
 import { preserveAgentInteractionPermissions, assertNoInitialAgentInteractionPermissions } from "../lib/agent-interaction-permissions.js";
 
@@ -37,7 +37,7 @@ describe("individual agent interaction permissions", () => {
     database = await startEmbeddedPostgresTestDatabase("agent-interaction-permissions-");
     db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await closeFileStorageDb(db, 1); await db?.$client.end(); await database?.cleanup(); await rm(storageHome, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+  afterAll(async () => { await closeFileStorageDb(db, 1); await closeTestDatabase(db, database); await rm(storageHome, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 
   async function seed() {
     const companyId = randomUUID(), agentId = randomUUID(), peerId = randomUUID(), userId = randomUUID();

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  closeTestDatabase,
   createDb,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -241,8 +242,7 @@ databaseSuite("Experimental Channels Viewer full-stack E2E (Express + SDK + SSE)
       await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     }
     await appShutdown?.();
-    await db?.$client.end();
-    await temporary?.cleanup();
+    await closeTestDatabase(db, temporary);
     if (tempHomeDir) {
       await rm(tempHomeDir, { recursive: true, force: true }).catch(() => {});
     }

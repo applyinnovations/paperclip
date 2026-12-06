@@ -17,6 +17,7 @@ import {
   projectWorkspaces,
 } from "@paperclipai/db";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -63,7 +64,7 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 describeEmbeddedPostgres("heartbeat plugin environments", () => {
-  let stopDb: (() => Promise<void>) | null = null;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: ReturnType<typeof createDb>;
   const tempRoots: string[] = [];
   const heartbeats: ReturnType<typeof heartbeatService>[] = [];
@@ -79,9 +80,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
   }
 
   beforeAll(async () => {
-    const started = await startEmbeddedPostgresTestDatabase("heartbeat-plugin-environment");
-    stopDb = started.cleanup;
-    db = createDb(started.connectionString);
+    database = await startEmbeddedPostgresTestDatabase("heartbeat-plugin-environment");
+    db = createDb(database.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -94,8 +94,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
   });
 
   afterAll(async () => {
-    await db.$client.end();
-    await stopDb?.();
+    await closeTestDatabase(db, database);
   });
 
   it("refuses a plugin Runner-task run without a managed AI connection before any plugin call", async () => {

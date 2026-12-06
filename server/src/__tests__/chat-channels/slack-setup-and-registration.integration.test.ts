@@ -1390,7 +1390,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
       expect(smallWake).toHaveBeenCalledTimes(1);
       expect(runtime.endpoints.get(endpoint.id)!.posts.map(post => post.text)).toEqual(["**Owner User (via Paperclip)**\n\nSmall pool work"]);
     } finally {
-      await smallDb.$client.end();
+      await smallDb.$client.end({ timeout: 1 });
     }
   }, 15_000);
 

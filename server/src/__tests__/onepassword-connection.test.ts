@@ -5,7 +5,7 @@ import { agents, companies, companyMemberships, companySecrets, connectionGrants
   heartbeatRuns, issues, toolAccessAuditEvents, toolConnections, userSecretDeclarations } from "@paperclipai/db";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const live = process.env.PAPERCLIP_ONEPASSWORD_LIVE === "1";
 const fixtureState = vi.hoisted(() => ({ calls: 0, items: new Map<string, Record<string, unknown>>() }));
@@ -57,7 +57,7 @@ const credential = live ? process.env.OP_SERVICE_ACCOUNT_TOKEN! : "ops_fixture-c
     temp = await startEmbeddedPostgresTestDatabase("onepassword-connector-");
     db = createDb(temp.connectionString);
   }, 60_000);
-  afterAll(async () => { await db?.$client.end(); await temp?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temp); });
 
   async function fixture(personal = false) {
     const [company] = await db.insert(companies).values({ name: "1Password connector test", issuePrefix: `OP${randomUUID().slice(0, 6)}` }).returning();

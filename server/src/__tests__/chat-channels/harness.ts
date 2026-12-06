@@ -25,7 +25,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
 import { issueService } from "../../services/issues.js";
 import type { StorageService } from "../../storage/types.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../../services/chat-run-publications.js";
-import { startEmbeddedPostgresTestDatabase } from "../helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "../helpers/embedded-postgres.js";
 import { type TestDb, slackProtocolCapture, slackProtocolDatabaseUrl, externalTestDatabaseUrl, FakeChatSdkRuntime, uniqueDiscordApplicationId, fakeSlackFetch, fakeDiscordFetch, fakeTelegramFetch, chatSdkProvider, makeThread, makeMessage } from "./providers.js";
 
 export function createChatChannelHarness() {
@@ -71,8 +71,7 @@ export function createChatChannelHarness() {
 
   afterAll(async () => {
     if (slackProtocolCapture && db) { await closeCheckpointDb(db, 1); await closeFileStorageDb(db, 1); await closeLivenessDb(db, 1); }
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
     if (previousKeyFile === undefined)
       delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
     else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = previousKeyFile;

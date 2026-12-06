@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry, retireSupersededTaskRetry } from "../services/task-retry.js";
 import { heldTaskRetryRefusals } from "../services/task-retry-eligibility.js";
@@ -87,7 +87,7 @@ describe.skipIf(!support.supported)("Retry banner while another run owns the tas
     temporary = await startEmbeddedPostgresTestDatabase("retry-banner-execution-owner-");
     db = createDb(temporary.connectionString);
   });
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temporary); });
 
   async function seed(row: Row) {
     const companyId = randomUUID(), agentId = randomUUID();

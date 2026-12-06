@@ -40,6 +40,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -951,8 +952,7 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
 
   afterAll(async () => {
     if (externalTestDatabaseUrl) await closeRegisteredClients(externalTestDatabaseUrl);
-    await db.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   }, 60_000);
 
   async function seedRetainedSourceRun(kind: "deleted" | "explicit_conflict" | "foreign_project" | "foreign_company" | "unproven") {
