@@ -722,6 +722,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     id: string,
     options: { workspaceProvider?: boolean } = {},
   ): Promise<ProjectWithGoals | null> => {
+    // A non-UUID id can never match and would make Postgres throw
+    // `invalid input syntax for type uuid` (a 500 for a client mistake).
+    if (!isUuidLike(id)) return null;
     const row = await db
       .select()
       .from(projects)
