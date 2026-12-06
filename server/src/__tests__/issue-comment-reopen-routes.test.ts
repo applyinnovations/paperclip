@@ -284,6 +284,17 @@ vi.mock("../services/remote-workspace-writer-hold.js", async importOriginal => (
   agentTaskWorkspaceHoldRefusesStart: mockAgentTaskWorkspaceHoldRefusesStart,
 }));
 
+// Resolving the implementer's manager reads the agents table, which the
+// hand-rolled db mock answers with no rows; tests that exercise the manager
+// escalation return one explicitly. review-escalation-manager.test.ts covers
+// the lookup itself.
+const mockLoadReviewEscalationManager = vi.hoisted(() =>
+  vi.fn(async (): Promise<Record<string, unknown>> => ({})),
+);
+vi.mock("../services/review-escalation-manager.js", () => ({
+  loadReviewEscalationManager: mockLoadReviewEscalationManager,
+}));
+
 vi.mock("../services/cross-issue-influence-limit.js", () => ({
   observeCrossIssueInfluence: mockObserveCrossIssueInfluence,
   crossIssueInfluenceLimitError: mockCrossIssueInfluenceLimitError,
@@ -443,6 +454,8 @@ function createScheduledRetry() {
 describe("issue comment reopen routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockLoadReviewEscalationManager.mockReset();
+    mockLoadReviewEscalationManager.mockResolvedValue({});
     mockIssueService.getById.mockReset();
     mockIssueService.getByIdForUpdate.mockReset();
     mockIssueService.assertCheckoutOwner.mockReset();
@@ -4189,6 +4202,88 @@ describe("issue comment reopen routes", () => {
         }),
       ),
     );
+  });
+
+  it("wakes the implementer's manager with execution_review_loop_escalated when agent rounds run out", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const executorAgentId = "22222222-2222-4222-8222-222222222222";
+    const managerAgentId = "44444444-4444-4444-8444-444444444444";
+    const policy = await normalizePolicy({
+      stages: [
+        {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerAgentId }],
+        },
+      ],
+    })!;
+    const issue = {
+      ...makeIssue("todo"),
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: executorAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+      },
+    };
+    mockLoadReviewEscalationManager.mockResolvedValue({
+      reviewEscalationManager: { type: "agent", agentId: managerAgentId, userId: null },
+    });
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }),
+    );
+
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "run-2",
+      }),
+    )
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ status: "in_progress", comment: "P1 still open after three rounds" });
+
+    expect(res.status).toBe(200);
+    expect(mockLoadReviewEscalationManager).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ actorAgentId: reviewerAgentId }),
+    );
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      expect.objectContaining({ status: "in_progress", assigneeAgentId: managerAgentId }),
+      expect.anything(),
+    );
+    await waitForWakeup(() =>
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        managerAgentId,
+        expect.objectContaining({
+          reason: "execution_review_loop_escalated",
+          payload: expect.objectContaining({
+            executionStage: expect.objectContaining({
+              wakeRole: "manager",
+              lastDecisionOutcome: "changes_requested",
+              returnAssignee: expect.objectContaining({ agentId: executorAgentId }),
+            }),
+          }),
+        }),
+      ),
+    );
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
   });
 
   describe("review approval with delivery outstanding (APP-306)", () => {

@@ -83,6 +83,7 @@ import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { loadStageParticipantLoads } from "../services/stage-participant-loads.js";
+import { loadReviewEscalationManager } from "../services/review-escalation-manager.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import {
@@ -581,7 +582,7 @@ type ActivityExecutionParticipant = Pick<
   "type" | "agentId" | "userId"
 >;
 type ExecutionStageWakeContext = {
-  wakeRole: "reviewer" | "approver" | "executor";
+  wakeRole: "reviewer" | "approver" | "executor" | "manager";
   stageId: string | null;
   stageType: ParsedExecutionState["currentStageType"];
   currentParticipant: ParsedExecutionState["currentParticipant"];
@@ -2994,6 +2995,8 @@ function buildExecutionStageWakeup(input: {
   interruptedRunId: string | null;
   requestedByActorType: "user" | "agent";
   requestedByActorId: string;
+  /** The issue's agent assignee after the update, when there is one. */
+  assigneeAgentId?: string | null;
 }) {
   const { issueId, previousState, nextState, interruptedRunId } = input;
   if (!nextState) return null;
@@ -3050,10 +3053,17 @@ function buildExecutionStageWakeup(input: {
   }
 
   if (nextState.status === "changes_requested") {
-    const agentId =
+    const returnAgentId =
       nextState.returnAssignee?.type === "agent"
         ? (nextState.returnAssignee.agentId ?? null)
         : null;
+    // Exhausted agent review rounds hand the issue to the return assignee's
+    // manager instead of the return assignee (see issue-execution-policy).
+    const escalatedToManager =
+      !!input.assigneeAgentId &&
+      !!returnAgentId &&
+      input.assigneeAgentId !== returnAgentId;
+    const agentId = escalatedToManager ? input.assigneeAgentId! : returnAgentId;
     const becameChangesRequested =
       previousState?.status !== "changes_requested" ||
       previousState?.lastDecisionId !== nextState.lastDecisionId ||
@@ -3063,10 +3073,15 @@ function buildExecutionStageWakeup(input: {
       );
     if (!agentId || !becameChangesRequested) return null;
 
+    const reason = escalatedToManager
+      ? "execution_review_loop_escalated"
+      : "execution_changes_requested";
     const executionStage = buildExecutionStageWakeContext({
       state: nextState,
-      wakeRole: "executor",
-      allowedActions: ["address_changes", "resubmit"],
+      wakeRole: escalatedToManager ? "manager" : "executor",
+      allowedActions: escalatedToManager
+        ? ["rescope", "reassign_to_return_assignee", "cancel"]
+        : ["address_changes", "resubmit"],
     });
 
     return {
@@ -3074,7 +3089,7 @@ function buildExecutionStageWakeup(input: {
       wakeup: {
         source: "assignment" as const,
         triggerDetail: "system" as const,
-        reason: "execution_changes_requested",
+        reason,
         payload: {
           issueId,
           mutation: "update",
@@ -3086,7 +3101,7 @@ function buildExecutionStageWakeup(input: {
         contextSnapshot: {
           issueId,
           taskId: issueId,
-          wakeReason: "execution_changes_requested",
+          wakeReason: reason,
           source: "issue.execution_stage",
           executionStage,
           ...(interruptedRunId ? { interruptedRunId } : {}),
@@ -15981,6 +15996,11 @@ export function issueRoutes(
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
         ...(await loadStageParticipantLoads(db, existing.companyId, nextExecutionPolicy)),
+        ...(await loadReviewEscalationManager(db, {
+          companyId: existing.companyId,
+          executionState: existing.executionState,
+          actorAgentId: actor.agentId,
+        })),
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -17713,6 +17733,7 @@ export function issueRoutes(
         interruptedRunId,
         requestedByActorType: actor.actorType,
         requestedByActorId: actor.actorId,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
       });
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.

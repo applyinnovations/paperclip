@@ -376,6 +376,22 @@ export function buildApprovalPullRequests(
   return withLive;
 }
 
+/**
+ * A review stage handed to a human after an agent requested changes — the
+ * exhausted agent review loop with no agent manager to escalate to. The
+ * reviewer did not approve, so this is never a Board approval card; the human
+ * still sees it as an issue assigned to them. A human's own changes request
+ * resets `changesRequestedCount`, so a resubmission they asked for still shows.
+ */
+export function isChangesRequestedReviewHandoff(state: IssueExecutionState | null | undefined): boolean {
+  return (
+    state?.status === "pending" &&
+    state.currentStageType === "review" &&
+    state.lastDecisionOutcome === "changes_requested" &&
+    (state.changesRequestedCount ?? 0) > 0
+  );
+}
+
 export function isPendingHumanExecutionStage(
   issue: { status: string; executionState: unknown },
 ): {
@@ -394,6 +410,7 @@ export function isPendingHumanExecutionStage(
   if (state.currentParticipant?.type !== "user" || !state.currentParticipant.userId) {
     return null;
   }
+  if (isChangesRequestedReviewHandoff(state)) return null;
   return {
     state,
     stageId: state.currentStageId,
