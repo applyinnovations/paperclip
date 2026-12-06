@@ -83,7 +83,6 @@ import type {
   ToolResult,
   EventFilter,
   AgentSessionEvent,
-  PluginIssueAttachmentCreateInput,
 } from "./types.js";
 import type {
   JsonRpcId,
@@ -1151,7 +1150,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           });
         },
 
-        async createAttachment(issueId: string, input: PluginIssueAttachmentCreateInput, companyId: string) {
+        async createAttachment(issueId: string, input: import("./types.js").PluginIssueAttachmentCreateInput, companyId: string) {
           return callHost("issues.createAttachment", {
             issueId,
             companyId,

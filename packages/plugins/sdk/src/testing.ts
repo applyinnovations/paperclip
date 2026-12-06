@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createIssueThreadInteractionSchema, parseReviewedSha, parseReviewedShas, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
   RunStartupStage,
@@ -2015,37 +2015,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       },
       async createAttachment(issueId, input, companyId) {
         requireCapability(manifest, capabilitySet, "issue.attachments.write");
-        if (!isInCompany(issues.get(issueId), companyId)) {
-          throw new Error("Issue not found");
-        }
-        const bytes = Buffer.from(input.contentBase64, "base64");
-        if (bytes.length === 0) throw new Error("Attachment is empty");
-        const now = new Date();
-        const attachmentId = randomUUID();
-        const attachment: IssueAttachment = {
-          id: attachmentId,
-          companyId,
-          issueId,
-          issueCommentId: input.issueCommentId ?? null,
-          originatingRunId: null,
-          assetId: randomUUID(),
-          provider: "test",
-          objectKey: `issues/${issueId}/${attachmentId}`,
-          contentType: input.contentType,
-          byteSize: bytes.length,
-          sha256: createHash("sha256").update(bytes).digest("hex"),
-          originalFilename: input.filename,
-          createdByAgentId: null,
-          createdByUserId: null,
-          createdAt: now,
-          updatedAt: now,
-          contentPath: `/api/attachments/${attachmentId}/content`,
-        };
-        const list = issueAttachments.get(issueId) ?? [];
-        list.push(attachment);
-        issueAttachments.set(issueId, list);
-        attachmentContentById.set(attachmentId, bytes.toString("base64"));
-        return attachment;
+        const { createTestHarnessIssueAttachment } = await import("./testing-issue-attachments.js");
+        return createTestHarnessIssueAttachment({ issues, issueAttachments, attachmentContentById }, issueId, input, companyId);
       },
       documents: {
         async list(issueId, companyId) {
