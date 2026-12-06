@@ -55,9 +55,10 @@ follow-up to offer it.
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
-   `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
-   shards packed into the parallel lanes of
-   [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
+   `.xlab/tekton/test-full.yaml` runs it nightly on `xlab`, as upstream's CI
+   shards packed into the lanes of
+   [full-test-lanes.txt](full-test-lanes.txt) (one pod each, at most 3 at
+   once; run one with
    `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
    shipping. Run the
    PR checks locally with

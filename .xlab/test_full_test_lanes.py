@@ -1,4 +1,4 @@
-"""Tests for full_test_lanes.py and the lanes of .xlab/tekton/test-full.yaml.
+"""Tests for full_test_lanes.py and the lanes of the test-full pipelines.
 
 python3 -m unittest discover -s .xlab -p 'test_*.py'
 """
@@ -18,6 +18,8 @@ from full_test_lanes import Shard  # noqa: E402
 
 WORKFLOW = ROOT / ".github/workflows/pr-trusted.yml"
 PIPELINE = ROOT / ".xlab/tekton/test-full.yaml"
+PR_PIPELINE = ROOT / ".tekton/pr-test-full.yaml"
+MAX_LANES_AT_ONCE = 3
 
 
 class RepositoryLanesTest(unittest.TestCase):
@@ -43,8 +45,41 @@ class RepositoryLanesTest(unittest.TestCase):
         self.assertEqual(len(statics), 1)
 
     def test_pipeline_starts_every_lane_once(self):
-        started = re.findall(r"CI_TEST_LANE=(\S+)", PIPELINE.read_text())
-        self.assertEqual(sorted(started), sorted(self.lanes))
+        for pipeline in (PIPELINE, PR_PIPELINE):
+            with self.subTest(pipeline=pipeline.name):
+                started = re.findall(r"CI_TEST_LANE=(\S+)", pipeline.read_text())
+                self.assertEqual(sorted(started), sorted(self.lanes))
+
+    def test_at_most_three_lanes_at_once(self):
+        # sirius has about 40 GiB for CI and a lane pod asks for 12.5 GiB
+        # (APP-4135). A matrix runs all its lanes at once; the pipeline's
+        # tasks run one wave after another (lanes, then finally).
+        for pipeline in (PIPELINE, PR_PIPELINE):
+            with self.subTest(pipeline=pipeline.name):
+                tasks = lane_tasks(pipeline.read_text())
+                self.assertEqual(list(tasks), ["lanes", "lanes-wave-2"])
+                for task, lanes in tasks.items():
+                    self.assertLessEqual(len(lanes), MAX_LANES_AT_ONCE, task)
+
+    def test_pr_pipeline_sizes_every_lane_task(self):
+        # A lane task without a taskRunSpecs entry runs at nix-v1's 4Gi
+        # request and overcommits its node.
+        text = PR_PIPELINE.read_text()
+        sized = re.findall(r"pipelineTaskName: (\S+)", text)
+        self.assertEqual(sorted(sized), sorted(lane_tasks(text)))
+
+
+def lane_tasks(text):
+    """{pipeline task name: lanes its matrix starts}, in file order."""
+    tasks, name = {}, None
+    for line in text.splitlines():
+        named = re.match(r"\s*- name: (\S+)\s*$", line)
+        if named and named.group(1) != "SCRIPT":
+            name = named.group(1)
+        lane = re.search(r"CI_TEST_LANE=(\S+)", line)
+        if lane:
+            tasks.setdefault(name, []).append(lane.group(1))
+    return tasks
 
     def test_every_lane_plans(self):
         for lane in self.lanes:
