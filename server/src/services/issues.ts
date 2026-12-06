@@ -307,6 +307,7 @@ import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import { issueThreadInteractionAttentionAgentAllowed } from "./issue-thread-interaction-resolution.js";
 import { runTaskSearchStatement, type TaskSearchExecutor } from "./task-search-jit.js";
+import { isInAgentChainOfCommand } from "./agent-chain-of-command.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -9441,12 +9442,9 @@ export function issueService(db: Db) {
      * revisited rows, so a parent graph corrupted into a loop terminates
      * instead of recursing forever.
      *
-     * When `delegatingAgentId` (the agent creating the child) is in
-     * `agentId`'s chain of command, there is no cycle: a manager planning work
-     * down to a report is the normal finding route (report files a finding →
-     * it is shaped → the manager plans the build back to the report). The
-     * reverse bounce, report back up to the manager that delegated, stays
-     * refused, so the chain can only turn back down once.
+     * A manager planning work down to its report (`delegatingAgentId` in
+     * `agentId`'s chain of command) is not a cycle; see
+     * `agent-chain-of-command.ts`.
      */
     findOpenAncestorCreatedByAgent: async (
       parentIssueId: string,
@@ -9459,20 +9457,7 @@ export function issueService(db: Db) {
       createdByAgentId: string | null;
       status: string;
     } | null> => {
-      if (options.delegatingAgentId && options.delegatingAgentId !== agentId) {
-        const managers = await db.execute(sql`
-          WITH RECURSIVE chain(id, company_id, reports_to) AS (
-            SELECT id, company_id, reports_to FROM agents WHERE id = ${agentId}
-            UNION
-            SELECT mgr.id, mgr.company_id, mgr.reports_to
-            FROM agents mgr
-            JOIN chain
-              ON mgr.id = chain.reports_to AND mgr.company_id = chain.company_id
-          )
-          SELECT 1 AS managed FROM chain WHERE id = ${options.delegatingAgentId} LIMIT 1
-        `);
-        if (Array.isArray(managers) && managers.length > 0) return null;
-      }
+      if (await isInAgentChainOfCommand(db, agentId, options.delegatingAgentId)) return null;
       const rows = await db.execute(sql`
         WITH RECURSIVE ancestors(id, parent_id) AS (
           SELECT id, parent_id FROM issues WHERE id = ${parentIssueId}
