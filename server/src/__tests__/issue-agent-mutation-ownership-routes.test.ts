@@ -3222,16 +3222,46 @@ describe("agent issue mutation checkout ownership", () => {
       });
       const finalStage = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", laterStage = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
-      it("refuses a final approval that would hand delivery back to the executor (fork APP-306)", async () => {
+      it("records a final approval that hands delivery back and leaves the hand-back to its finish report (fork APP-306)", async () => {
         const issue = reviewIssue([finalStage]);
         const handBack = { ...issue, executionState: { ...(issue.executionState as unknown as Record<string, unknown>), completionRequested: false } };
         mockIssueService.getById.mockResolvedValue(handBack);
+        mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...handBack, ...patch }));
+        const db = createRunContextDb();
+        const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
+          inserted.push({ table: getTableName(table), values });
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
 
-        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+        const res = await request(createApp(runActor(), db)).patch(`/api/issues/${issueId}`)
           .send({ status: "done", comment: "Approved: verified." });
 
-        // Like upstream's intermediate approval, the hand-back reassigns the task away from this
-        // run, so it keeps the ordinary refusal instead of being deferred to the finish report.
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
+        // Neither the hand-back status nor its assignee is written: either would
+        // release this run's execution lock, and the task stays in review until
+        // paperclip_finish applies the hand-back.
+        expect(patch).not.toHaveProperty("status");
+        expect(patch).not.toHaveProperty("assigneeAgentId");
+        expect(patch).not.toHaveProperty("assigneeUserId");
+        expect(patch.executionState).toMatchObject({ status: "completed", lastDecisionOutcome: "approved", lastDecisionId: expect.any(String),
+          completionRequested: false, returnAssignee: { type: "agent", agentId: peerAgentId } });
+        const decision = inserted.find(row => row.table === "issue_execution_decisions")?.values;
+        expect(decision).toMatchObject({ id: patch.executionState.lastDecisionId, stageId: finalStage, outcome: "approved",
+          actorAgentId: ownerAgentId, createdByRunId: ownerRunId });
+        // The executor is woken when the finish report hands the task back, not now.
+        expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(peerAgentId, expect.anything());
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      });
+
+      it("keeps refusing a changes request sent as a status change", async () => {
+        mockIssueService.getById.mockResolvedValue(reviewIssue([finalStage]));
+
+        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "in_progress", comment: "Changes requested: fix the heading." });
+
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish" });
         expect(mockIssueService.update).not.toHaveBeenCalled();
