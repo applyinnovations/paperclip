@@ -1,4 +1,4 @@
-import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
+import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, EXECUTION_STAGE_HAND_BACK_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
@@ -168,7 +168,8 @@ export function supersedeStaleOwnerCompletion(
   agentId: string,
   runId?: string,
 ): NativeStatusDecision {
-  if (decision.statusAction !== "done" && decision.reasonCode !== COMPLETION_REVIEW_STAGE_REASON) return decision;
+  if (decision.statusAction !== "done" && decision.reasonCode !== COMPLETION_REVIEW_STAGE_REASON &&
+      decision.reasonCode !== EXECUTION_STAGE_HAND_BACK_REASON) return decision;
   const ownerSuperseded = !ownsNativeTaskCompletion(issue, agentId);
   if (!ownerSuperseded && !(runId && heldByAnotherRun(issue, runId))) return decision;
   return {
@@ -277,6 +278,12 @@ export function arbitrateNativeStatus(input: {
    * the completion authority for its done report, as the policy intends.
    */
   executionStageApprovedByRun?: boolean;
+  /**
+   * Set when that approval hands delivery back to the executor instead of
+   * closing the task (fork APP-306, finalStageApprovalOutcome): the status
+   * the hand-back sets. The committer re-derives it under the issue lock.
+   */
+  executionStageHandBackStatus?: "in_progress" | "todo";
   /**
    * Done would start the task's configured review stage. That reviewer, not
    * the worker's evidence references, accepts the work, as on the issue route.
@@ -609,6 +616,18 @@ export function arbitrateNativeStatus(input: {
     input.assessment.attentionRequests.length === 0 &&
     !input.assessment.hasBlockingRemainingWork;
   const complete = evidenceComplete || policyClaimComplete || stageApprovalComplete || reviewStageClaim;
+  // The run's final-stage approval does not close the task: the executor only
+  // asked for review, so the task goes back to them to finish delivery.
+  if (stageApprovalComplete && input.executionStageHandBackStatus) {
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: input.executionStageHandBackStatus,
+      toStatus: input.executionStageHandBackStatus,
+      reasonCode: EXECUTION_STAGE_HAND_BACK_REASON,
+      unblockDescriptor: null,
+      effects: [{ kind: "release_checkout" }],
+    };
+  }
   if (complete && input.hasPendingChildCompletion) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
