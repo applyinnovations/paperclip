@@ -475,6 +475,7 @@ declare -A prebuilt_dist_packages=()
 # Partition selected changed tests into vitest groups and apply optional sharding.
 server_tests=()
 other_workspace_tests=()
+runner_pkg_tests=()
 runner_e2e_tests=()
 runner_e2e_node_tests=()
 declare -A standalone_tests=()
@@ -483,14 +484,19 @@ partition_changed_tests() {
   mapfile -t members < <(pnpm m ls --depth -1 --json | jq -r '.[].path')
   server_tests=()
   other_workspace_tests=()
+  runner_pkg_tests=()
   runner_e2e_tests=()
   runner_e2e_node_tests=()
   standalone_tests=()
   for file in "${tests[@]}"; do
-    # tests/runner-e2e is no root vitest project, and the root run drops its
-    # files without a word (APP-1274). They run under their own config, as
-    # `pnpm test:e2e:runner:unit` does; its node:test files run under node.
+    # tests/runner-e2e and packages/paperclip-runner are not root vitest
+    # projects (vitest.config.ts omits them), so the root run drops their
+    # files (APP-1274 / APP-4152). Run each under its own config.
     case $file in
+      packages/paperclip-runner/*)
+        runner_pkg_tests+=("${file#packages/paperclip-runner/}")
+        continue
+        ;;
       tests/runner-e2e/*)
         if grep -qE "from ['\"]node:test['\"]" "$file"; then
           runner_e2e_node_tests+=("$file")
@@ -514,6 +520,7 @@ partition_changed_tests() {
     shard_array server_tests "$shard_index" "$shard_total"
     shard_array other_workspace_tests "$shard_index" "$shard_total"
     if (( shard_index != 1 )); then
+      runner_pkg_tests=()
       runner_e2e_tests=()
       runner_e2e_node_tests=()
       standalone_tests=()
@@ -553,6 +560,19 @@ run_changed_vitest_suites() {
       env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" pnpm exec vitest run "${vitest_retry[@]}" \
       --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-workspaces.json" \
       "${other_workspace_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#runner_pkg_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-paperclip-runner.log"
+    rc=0
+    run_step_logged "test packages/paperclip-runner" "$log_file" "${as_test_user[@]}" \
+      env VITEST_MAX_WORKERS="${VITEST_MAX_WORKERS:-2}" \
+      pnpm --dir packages/paperclip-runner exec vitest run "${vitest_retry[@]}" \
+      --reporter=default --reporter=json --outputFile.json="$digest_dir/vitest-paperclip-runner.json" \
+      "${runner_pkg_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
