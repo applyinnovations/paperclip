@@ -35,7 +35,7 @@ vi.mock("../../src/pod-exec.js", async (importOriginal) => {
 });
 
 import plugin from "../../src/plugin.js";
-import { kubernetesApiConnectionErrno } from "../../src/pod-exec.js";
+import { kubernetesApiConnectionErrno } from "../../src/kubernetes-api-unavailable.js";
 
 function execute(leaseId: string, podName: string | null = "pc-api-pod") {
   return plugin.definition.onEnvironmentExecute!({

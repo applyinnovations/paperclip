@@ -139,6 +139,18 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "ci")
         self.assertPasses(self.check())
 
+    def test_clean_fork_and_recorded_patch_skip_upstream_fetch(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.commit(self.fork, "clean recorded patch")
+        env = {**ENV, "FORK_GUARD_UPSTREAM_URL": f"file://{self.dir}/does-not-exist"}
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "check", "xlab", "HEAD"],
+            cwd=self.fork, env=env, capture_output=True, text=True,
+        )
+        self.assertPasses(result)
+        self.assertIn("not needed", result.stdout)
+
     def test_patch_without_record_fails(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
         self.commit(self.fork, "patch")

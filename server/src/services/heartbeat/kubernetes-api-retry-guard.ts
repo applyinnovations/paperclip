@@ -2,6 +2,9 @@ import { and, eq } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { KUBERNETES_API_UNAVAILABLE_CODE, KubernetesApiUnavailableError } from "../kubernetes-api-unavailable-error.js";
+import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
+import { isResolvedInteractionContinuationWakeContext } from "../../modules/run-dispatch/index.js";
+import { logger } from "../../middleware/logger.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -83,4 +86,29 @@ export async function assertKubernetesApiRetryPredecessorsStopped(
     }
     predecessorId = predecessor.retryOfRunId;
   }
+}
+
+/**
+ * Run completion's decision for an execution that failed with
+ * `kubernetes_api_unavailable`: retry it like a lost process, on the bounded
+ * transient schedule, resuming the saved session on the same workspace. The
+ * retry's preparation first proves the original sandbox stopped
+ * (assertKubernetesApiRetryPredecessorsStopped). Returns null when the run does
+ * not qualify (another code, native runtime, an accepted interaction that keeps
+ * its own continuation retry, or provider actions that still need
+ * reconciliation) or when scheduling threw; the caller then falls back to its
+ * usual retries.
+ */
+export async function scheduleKubernetesApiUnavailableRetry<T>(
+  db: Db,
+  run: Run,
+  scheduleBoundedRetry: () => Promise<T>,
+): Promise<T | null> {
+  if (run.errorCode !== KUBERNETES_API_UNAVAILABLE_CODE || run.runtimeMode === "native"
+    || isResolvedInteractionContinuationWakeContext(run.contextSnapshot)
+    || await legacyExecutionNeedsReconciliationWithEvidence(db, run)) return null;
+  return await scheduleBoundedRetry().catch((err) => {
+    logger.warn({ err, runId: run.id }, "failed to schedule a retry after the Kubernetes API became unavailable");
+    return null;
+  });
 }

@@ -25,7 +25,8 @@ export type GitRestorePointRetentionResult = {
 
 export type GitRestorePointRetentionOptions = {
   storage: StorageService;
-  retentionDays?: number;
+  /** A function when the value can change while the server runs; read on each use. */
+  retentionDays?: number | (() => number);
   pendingGraceMs?: number;
   batchSize?: number;
   now?: () => Date;
@@ -36,7 +37,10 @@ export type GitRestorePointRetentionOptions = {
 type TreeState = { exists: boolean; open: boolean; closedAt: Date | null };
 
 export function gitRestorePointRetentionService(db: Db, options: GitRestorePointRetentionOptions) {
-  const retentionMs = Math.max(1, options.retentionDays ?? GIT_RESTORE_POINT_DEFAULT_RETENTION_DAYS) * DAY_MS;
+  const retentionMs = () => {
+    const days = typeof options.retentionDays === "function" ? options.retentionDays() : options.retentionDays;
+    return Math.max(1, days ?? GIT_RESTORE_POINT_DEFAULT_RETENTION_DAYS) * DAY_MS;
+  };
   const pendingGraceMs = options.pendingGraceMs ?? DEFAULT_PENDING_GRACE_MS;
   const batchSize = options.batchSize ?? DEFAULT_BATCH;
   const now = options.now ?? (() => new Date());
@@ -79,7 +83,7 @@ export function gitRestorePointRetentionService(db: Db, options: GitRestorePoint
     );
     const retainedFrom = tree.closedAt && row.activatedAt && row.objectKey.includes("/task-directory/")
       ? Math.max(tree.closedAt.getTime(), row.activatedAt.getTime()) : tree.closedAt?.getTime();
-    const deleteAfter = !tree.exists || tree.open || retainedFrom === undefined ? null : new Date(retainedFrom + retentionMs);
+    const deleteAfter = !tree.exists || tree.open || retainedFrom === undefined ? null : new Date(retainedFrom + retentionMs());
     if (!tree.exists || (deleteAfter && deleteAfter.getTime() <= at.getTime())) {
       const claimed = await db.update(executionWorkspaceRestorePoints)
         .set({ status: tree.exists ? "expiring" : "delete_requested", lastError: null, updatedAt: at })

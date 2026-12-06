@@ -14,6 +14,7 @@ import { eq, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
@@ -21,6 +22,7 @@ import * as legacy from "../heartbeat.js";
 import * as extracted from "./run-state.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { decideQueuedCommentQueueSteering } from "../issue-queued-comment-queue.js";
+import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE } from "../../storage/storage-unavailable.js";
 
 // SQL_ASCII needs a separate database cluster. Inspect its selected SQL here;
 // the PostgreSQL tests below exercise the session queries and transactions.
@@ -159,7 +161,7 @@ describePostgres("heartbeat run state database wiring", () => {
   }, 20_000);
 
   afterAll(async () => {
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
   });
 
   async function fixture() {
@@ -219,7 +221,7 @@ describePostgres("heartbeat run state database wiring", () => {
         expect(await state.getRunExecutionWait(companyId, run.id)).toMatchObject({ contextSnapshot: { issueId: value },
           runnerProfileJson: { adapterDispatch: { adapterType: value } } });
       }
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("reads current workspace access without execution snapshots and retains JSON types", async () => {
@@ -247,7 +249,7 @@ describePostgres("heartbeat run state database wiring", () => {
         expect((await state.getRunWorkspaceAccess(run.id))?.executionWorkspaceId).toEqual(value);
       }
       expect(await state.getRunWorkspaceAccess(randomUUID())).toBeNull();
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("reads fresh issue control facts without transferring execution snapshots", async () => {
@@ -281,7 +283,7 @@ describePostgres("heartbeat run state database wiring", () => {
       expect(await state.getActiveRunIssueControlForAgent(agent.id)).toBeNull();
       expect(await state.getActiveRunIssueControlForAgent(randomUUID())).toBeNull();
       expect(await state.getRunIssueControl(randomUUID())).toBeNull();
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it("preserves native preparation, legacy steering, and typed issue context in issue control reads", async () => {
@@ -395,6 +397,19 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.listRuns(companyId, agent.id, -10)).toHaveLength(1);
     expect(await state.listRuns(companyId, agent.id, NaN)).toHaveLength(200);
     expect(await state.listRuns(companyId, foreign.agent.id)).toEqual([]);
+  });
+
+  it("lists a previously saved storage retry promise under native recovery truthfully", async () => {
+    const { companyId, agent, state } = await fixture();
+    const [held] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "failed",
+      errorCode: "native_continuation_requires_reconciliation", error: STORAGE_UNAVAILABLE_MESSAGE }).returning();
+    const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "failed",
+      errorCode: STORAGE_UNAVAILABLE_CODE, error: STORAGE_UNAVAILABLE_MESSAGE }).returning();
+    for (const summary of [false, true]) {
+      const rows = await state.listRuns(companyId, agent.id, 100, { summary });
+      expect(rows.find(row => row.id === held.id)?.error).toBe(STORAGE_UNAVAILABLE_HELD_MESSAGE);
+      expect(rows.find(row => row.id === waiting.id)?.error).toBe(STORAGE_UNAVAILABLE_MESSAGE);
+    }
   });
 
   it("preserves legacy context text, native issue precedence and summary privacy", async () => {

@@ -699,43 +699,39 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
       config: { provisionCommand: `node ${JSON.stringify(probe)}` } } }).where(eq(executionWorkspaces.id, f.workspaceId));
     expect((await f.expire()).expired).toBe(true);
     expect(await f.reopen()).toMatchObject({ ok: true });
+    // Reopen restores files only; the consuming run provisions where it executes.
+    expect(await exists(observed)).toBe(false);
+    await ensurePersistedExecutionWorkspaceAvailable({ db, base: f.base,
+      workspace: (await executionWorkspaceService(db).getStoredById(f.companyId, f.workspaceId))!,
+      issue: { id: f.issueId, identifier: "GC-1", title: "Resumed task" },
+      agent: { id: null, name: "Fixture", companyId: f.companyId } });
     expect(await fs.readFile(observed, "utf8")).toBe("restored before provision");
   });
 
-  it.each(["failed_provision", "transaction_rollback"])("retries %s without discarding its restored workspace edits", async failure => {
+  it("retries an interrupted reopen without discarding its restored workspace edits", async () => {
     const f = await nestedFixture();
-    const probe = path.join(path.dirname(f.source), "provision-retry.cjs");
-    const observed = path.join(path.dirname(f.source), "provision-retry.txt");
-    const changedSettings = "settings updated by provisioning\n";
-    await fs.writeFile(probe, `const fs = require('node:fs');
-      if (!fs.existsSync(${JSON.stringify(observed)})) {
-        fs.writeFileSync(${JSON.stringify(f.settingsPath)}, ${JSON.stringify(changedSettings)});
-        fs.writeFileSync(${JSON.stringify(observed)}, 'first attempt');
-        process.exit(1);
-      }
-      if (fs.readFileSync(${JSON.stringify(f.settingsPath)}, 'utf8') !== ${JSON.stringify(changedSettings)}) throw Error('lost provision edits');
-      fs.writeFileSync(${JSON.stringify(observed)}, 'second attempt succeeded');`);
+    const changedSettings = "settings edited after restoration\n";
     const [primary] = await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.projectId!,
       name: "Primary repository", cwd: f.baseCwd, repoUrl: f.base.repoUrl, isPrimary: true }).returning();
     await db.update(issues).set({ projectId: f.projectId }).where(eq(issues.id, f.issueId));
-    const row = await f.row();
-    await db.update(executionWorkspaces).set({ projectWorkspaceId: primary!.id, metadata: { ...row.metadata,
-      config: { provisionCommand: `node ${JSON.stringify(probe)}` } } }).where(eq(executionWorkspaces.id, f.workspaceId));
+    await db.update(executionWorkspaces).set({ projectWorkspaceId: primary!.id }).where(eq(executionWorkspaces.id, f.workspaceId));
     expect((await f.expire()).expired).toBe(true);
-    if (failure === "transaction_rollback") {
-      const record = activityLog.logActivity;
-      vi.spyOn(activityLog, "logActivity").mockImplementation(async (...args) => {
-        if (args[1].action === "execution_workspace.reopen_failed") throw new Error("interrupted_reopen_transaction");
-        return record(...args);
-      });
-    }
+    // The saved contents are restored and checkpointed; then the reopen
+    // transaction fails before it publishes the row.
+    const record = activityLog.logActivity;
+    vi.spyOn(activityLog, "logActivity").mockImplementation(async (...args) => {
+      if (args[1].action === "execution_workspace.reopened") {
+        await fs.writeFile(f.settingsPath, changedSettings);
+        throw new Error("interrupted_reopen_transaction");
+      }
+      return record(...args);
+    });
     expect(await f.reopen()).toMatchObject({ ok: false, code: "rebuild_failed" });
     expect(await fs.readFile(f.settingsPath, "utf8")).toBe(changedSettings);
     expect((await f.row()).metadata?.gitCacheRestoration).toMatchObject({ contentsRestoredAt: expect.any(String) });
     expect((await f.row()).metadata?.gitCacheRestoration).not.toHaveProperty("restoredAt");
     vi.restoreAllMocks();
     expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
-    expect(await fs.readFile(observed, "utf8")).toBe("second attempt succeeded");
     expect(git(f.nested.cwd, "rev-parse", "HEAD")).toBe(f.nestedA);
     expect(await fs.readFile(f.settingsPath, "utf8")).toBe(changedSettings);
   });

@@ -2,5 +2,6 @@
 
 - Branch: `APP-199-one-agent-run-that-was-oom-killed-revoked-the-company-s-shared-claude-subscription-false-claude_auth_required`
 - Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr — generic auth-state bug fix
 
 An agent run OOM-killed during a typecheck was classified `claude_auth_required` because the login-prompt match scanned the agent's own stream-json tool output, and that one run revoked the company's shared Claude grant (twice on 2026-11-24). The claude_local adapter now matches login prompts only on plain-text CLI lines, never classifies a signal or exit 137/143 as a login failure, and the server probes a shared grant before revoking it, revoking only on a 401
