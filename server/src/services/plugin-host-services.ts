@@ -3054,6 +3054,13 @@ export function buildHostServices(
           contentBase64: bytes.toString("base64"),
         };
       },
+      async createAttachment(params) {
+        const { createPluginIssueAttachment } = await import("./plugin-issue-attachment-write.js");
+        return createPluginIssueAttachment({
+          pluginKey, issues, storage: getStorageService(), ensureCompanyId, ensurePluginAvailableForCompany, logPluginActivity,
+          canWriteToIssue: async (issue, companyId) => inCompany(issue, companyId) && (await pluginCanReadIssue(issue)),
+        }, params);
+      },
     },
 
     approvals: {

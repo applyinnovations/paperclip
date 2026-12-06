@@ -2013,6 +2013,11 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           contentBase64,
         };
       },
+      async createAttachment(issueId, input, companyId) {
+        requireCapability(manifest, capabilitySet, "issue.attachments.write");
+        const { createTestHarnessIssueAttachment } = await import("./testing-issue-attachments.js");
+        return createTestHarnessIssueAttachment({ issues, issueAttachments, attachmentContentById }, issueId, input, companyId);
+      },
       documents: {
         async list(issueId, companyId) {
           requireCapability(manifest, capabilitySet, "issue.documents.read");

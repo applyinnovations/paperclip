@@ -1602,6 +1602,10 @@ export const PLUGIN_CAPABILITIES = [
   "issue.comments.create",
   "issue.comments.create_human_attributed",
   "issue.interactions.create",
+  // Upload attachment bytes (base64) to an issue in the plugin's company. The
+  // host reuses the attachment content-type allowlist and size ceiling, keeps
+  // the write company-scoped, and audit-logs it as the plugin.
+  "issue.attachments.write",
   // Respond to (accept/reject) an issue-thread interaction on behalf of a
   // paired board user. Impersonation surface: the host independently
   // re-verifies the actor is an active human member of the company at apply

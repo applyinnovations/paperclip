@@ -1722,6 +1722,20 @@ export interface PluginIssueSummariesClient {
 }
 
 /**
+ * Input for `ctx.issues.createAttachment`. Bytes are base64-encoded.
+ */
+export interface PluginIssueAttachmentCreateInput {
+  /** Original filename recorded on the attachment. */
+  filename: string;
+  /** MIME type; must be allowed by the host's attachment content-type allowlist. */
+  contentType: string;
+  /** The attachment's raw bytes, standard base64 (padded, no line breaks). */
+  contentBase64: string;
+  /** Optional comment on the same issue to attach the file to. */
+  issueCommentId?: string | null;
+}
+
+/**
  * Attachment content bytes returned by `ctx.issues.getAttachmentContent`.
  * Bytes are base64-encoded; there is no URL surface.
  */
@@ -1827,6 +1841,7 @@ export interface PluginIssueExecutionDecision extends PluginIssueExecutionDecisi
  * - `issue.interactions.read` for `listInteractions`
  * - `issue.interactions.respond` for `respondInteraction`
  * - `issue.attachments.read` for `listAttachments` and `getAttachmentContent`
+ * - `issue.attachments.write` for `createAttachment`
  * - `issue.documents.read` for `documents.list` and `documents.get`
  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
  */
@@ -2032,6 +2047,21 @@ export interface PluginIssuesClient {
     companyId: string,
     options?: { maxBytes?: number | null },
   ): Promise<PluginIssueAttachmentContent | null>;
+  /**
+   * Upload base64-encoded bytes as an attachment on an issue. Requires
+   * `issue.attachments.write`.
+   *
+   * The host applies the same content-type allowlist and size ceiling as
+   * every other attachment upload, stores the bytes through the configured
+   * attachment storage, and audit-logs the write as this plugin. Throws
+   * `Issue not found` for an unknown, cross-company or unreadable issue id
+   * (indistinguishable by design).
+   */
+  createAttachment(
+    issueId: string,
+    input: PluginIssueAttachmentCreateInput,
+    companyId: string,
+  ): Promise<IssueAttachment>;
   /** Read and write issue documents. Requires `issue.documents.read` / `issue.documents.write`. */
   documents: PluginIssueDocumentsClient;
   /** Read and write blocker relationships. */
