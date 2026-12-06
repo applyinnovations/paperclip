@@ -369,9 +369,66 @@ checkout:
 .xlab/dev.sh test                                                 # test files changed on this branch
 .xlab/dev.sh typecheck                                            # packages changed on this branch
 .xlab/dev.sh typecheck @paperclipai/server packages/db            # named packages
+.xlab/dev.sh pr-check                                             # full local PR gate (mirrors Tekton)
+.xlab/dev.sh pr-check --base origin/xlab                          # explicit base ref
+.xlab/dev.sh retry-failed                                         # re-run only files that failed last run
+.xlab/dev.sh retry-failed -- -t "case name"                       # filter within failed files
+.xlab/dev.sh install-hooks                                        # install git pre-push gate
 .xlab/dev.sh runnerd                                              # build paperclip-runnerd when a suite needs the real binary
 .xlab/dev.sh run pnpm exec vitest run --project @paperclipai/ui   # anything else, same environment
 ```
+
+### Mandatory local dev loop (and pre-push gate)
+
+Never run bare `pnpm test` or `pnpm test:run` in an agent sandbox: it runs the
+entire suite in one process, exhausts sandbox CPU/memory, and bypasses
+`dev.sh`'s clean environment (leaving empty provider env vars such as
+`OPENAI_BASE_URL=` that crash imports before tests run).
+
+Use this tight local loop instead of push-and-pray CI cycles:
+
+```text
+Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh retry-failed -> final .xlab/dev.sh pr-check -> push once
+```
+
+1. **Iterate on the target file(s)**: `.xlab/dev.sh test <file>` runs only the
+   file(s) you name in the clean Nix toolchain (preserving `TMPDIR` so warm
+   embedded-Postgres and Node compile caches are reused).
+2. **Run the local PR gate**: `.xlab/dev.sh pr-check [--base <ref>]` (base
+   defaults to `origin/xlab`, falling back to `xlab`) mirrors Tekton's PR checks:
+   - runs `python3 -I .xlab/fork_guard.py check <base> HEAD` (and warns if the
+     working tree is dirty);
+   - runs `.xlab` Python unit tests
+     (`python3 -m unittest discover -s .xlab -p 'test_*.py'`);
+   - selects the exact affected test files via `git diff`,
+     `.xlab/ci_test_map.py`, working-tree `*.test.*` files, and
+     `.xlab/ci_scope.py plan`;
+   - fast-skips install/typecheck/build/vitest when `mode=skip` (docs or
+     fork-meta only);
+   - runs scoped low-memory typecheck on `typecheck_packages` and affected
+     standalone packages;
+   - runs scoped/full emit-only builds (`PAPERCLIP_TSC_EMIT_ONLY=1`, using
+     `ci_scope.py server-fast-build-cmd` when `paperclip-runner` Rust is
+     unchanged) and standalone package builds matching `.xlab/ci.sh`;
+   - runs the exact affected test files split into `server/*`, workspace,
+     `tests/runner-e2e/*`, and standalone buckets, writing merged Vitest JSON
+     to `.xlab/.cache/last-vitest.json` and deduped repo-relative failed test
+     paths to `.xlab/.cache/failed-tests.txt`;
+   - invalidates `.xlab/.cache/pr-check.passed` on any failure, and on 0
+     failures with a clean working tree clears `.xlab/.cache/failed-tests.txt`
+     and stamps `HEAD` + UTC timestamp into `.xlab/.cache/pr-check.passed`.
+3. **Fix only what failed**: if `pr-check` fails, edit and run
+   `.xlab/dev.sh retry-failed [-- <vitest args>]`. It re-runs only the files
+   in `.xlab/.cache/failed-tests.txt`, prunes files that now pass, and exits
+   `0` once every previously failed file passes — then prompts for one final
+   clean `.xlab/dev.sh pr-check` before pushing.
+4. **Install the local pre-push hook** once per clone/worktree:
+   `.xlab/dev.sh install-hooks` installs `.xlab/pre-push-hook.sh` at
+   `git rev-parse --git-path hooks/pre-push` (backing up any existing non-xlab
+   hook). On `git push`, the hook verifies `fork_guard.py` and checks that
+   `.xlab/.cache/pr-check.passed` matches the pushed commit SHA. For
+   work-in-progress saves, bypass the gate by setting `ALLOW_WIP_PUSH=1` or
+   prefixing the top commit subject with `wip(` or `wip:`.
 
 What it does, so nobody has to:
 
@@ -384,7 +441,14 @@ What it does, so nobody has to:
 - Drops the sandbox's `BASH_ENV`, which resets `PATH` in every
   non-interactive bash and would hide the toolchain from the script and from
   the shells tests start.
-- Runs `pnpm install --frozen-lockfile` only when the contents of
+- Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
+  from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
+  never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
+  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
+  cache miss or unreachable `niks3` logs one line and falls back to plain
+  `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
+- Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of
   `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
   `patches/` changed since the last install in this checkout, whether the
   change is committed, staged, unstaged or a new file (stamp in

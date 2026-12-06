@@ -1,0 +1,26 @@
+# Plugin wake refusals are a typed outcome (`WAKE_REFUSED`) logged below `error`, with the `issueId`
+
+- Branch: `APP-2766-build-log-plugin-wake-refusals-blocked-issue-etc-as-typed-non-error-outcomes-with-issueid` ([#269](https://github.com/applyinnovations/paperclip/pull/269))
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: keep-minimal
+
+On xlab at `e9658e4` (3 Dec 2026), a plugin asking to wake a blocked issue logged `host handler error` at level 50 about 5 times a minute, with no `issueId`: about 80% of all Paperclip errors (APP-2720, APP-2766). The host threw a plain `Error` for each expected wake refusal, and the worker manager logged every handler throw as an error.
+
+- `issues.requestWakeup` and `issues.requestWakeups` throw `PluginWakeRefusedError` for the four refusals: `no_assignee`, `not_wakeable_status`, `blocked_by_unresolved_blockers` (with the blocker ids and identifiers) and `budget_blocked`. The messages are unchanged, because deployed plugins match on them.
+- The worker manager logs these at `info` (`host handler refused wake request`) with `method`, `issueId`, `code` and the refusal data. Every other handler throw still logs `host handler error` at `error`.
+- The worker gets JSON-RPC code `WAKE_REFUSED` (`-32007`, new in `PLUGIN_RPC_ERROR_CODES`) and the refusal as `error.data` (`PluginWakeRefusalData`). The SDK exports `isPluginWakeRefusal(err)`. Plugins that only read the message see the same text as before.
+- The SDK test harness throws the same typed refusal.
+
+No schema change.
+
+## Where it lives
+
+- New file `server/src/services/plugin-wake-refusal.ts` (the error class).
+- Inline in `server/src/services/plugin-host-services.ts`: one helper, `assertIssueWakeable`, replaces the duplicated checks in `requestWakeup` and `requestWakeups`.
+- Inline in `server/src/services/plugin-worker-manager.ts` (`dispatchWorkerRequest` catch): one branch on `isPluginWakeRefusedError`.
+- `packages/plugins/sdk/src/protocol.ts` (`WAKE_REFUSED`, `PluginWakeRefusalData`, `isPluginWakeRefusal`), `index.ts` exports, `testing.ts` harness.
+- Tests: `server/src/__tests__/plugin-worker-manager.test.ts`, `plugin-orchestration-apis.test.ts`, `plugin-sdk-orchestration-contract.test.ts` (upstream files, with added or tightened cases).
+
+## Why `keep-minimal`
+
+The change is inside upstream's host-service wake checks and the worker manager's handler catch; neither has a hook a plugin could use. It is generic and a fit for upstream: offer it after it has run in production, then switch to `upstream-pr` with the link. Drop this record (`drop-on-upstream`) if upstream ships its own typed refusal.

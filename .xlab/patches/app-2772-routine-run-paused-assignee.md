@@ -27,7 +27,7 @@ No schema change.
   - One line at the start of `tickScheduledTriggers`.
   - Three lines in `nextScheduledTriggerAt`.
 - Inline in `server/src/services/recovery/service.ts` (`reconcileStrandedAssignedIssues`): one import and a five-line skip branch.
-- Shared: `ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND` in `packages/shared/src/constants.ts` and its export from `packages/shared/src/index.ts`. Docs: `doc/execution-semantics.md`.
+- Shared: `ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND` in `packages/shared/src/constants.ts` and its export from `packages/shared/src/index.ts`. Docs: at checkpoint f91e05406d0c upstream removed `doc/execution-semantics.md` (#21699, code and tests are the source of truth), so #277's paragraph there was dropped; this record and `routine-dispatch-not-invokable.test.ts` describe the behaviour. The recovery guard sits after upstream's new manual-hold pause skip in the stranded-issue sweep; both only skip.
 
 ## Why `keep-minimal`
 

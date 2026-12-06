@@ -283,7 +283,8 @@ describe("GitHub external object provider", () => {
 
     fetch.mockImplementationOnce(async () => response({ state: "open", draft: false, merged: false, title: "Ship it" }));
     const pending = await resolver.resolve({ companyId: "company-1", object: githubObject("pull/42", "pull_request") });
-    expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeable");
+    // Upstream always records `mergeable`, as null while GitHub has not computed it.
+    expect(pending.ok && pending.snapshot.data).toHaveProperty("mergeable", null);
     expect(pending.ok && pending.snapshot.data).not.toHaveProperty("mergeableState");
   });
 

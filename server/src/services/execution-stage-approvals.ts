@@ -376,6 +376,22 @@ export function buildApprovalPullRequests(
   return withLive;
 }
 
+/**
+ * A review stage handed to a human after an agent requested changes — the
+ * exhausted agent review loop with no agent manager to escalate to. The
+ * reviewer did not approve, so this is never a Board approval card; the human
+ * still sees it as an issue assigned to them. A human's own changes request
+ * resets `changesRequestedCount`, so a resubmission they asked for still shows.
+ */
+export function isChangesRequestedReviewHandoff(state: IssueExecutionState | null | undefined): boolean {
+  return (
+    state?.status === "pending" &&
+    state.currentStageType === "review" &&
+    state.lastDecisionOutcome === "changes_requested" &&
+    (state.changesRequestedCount ?? 0) > 0
+  );
+}
+
 export function isPendingHumanExecutionStage(
   issue: { status: string; executionState: unknown },
 ): {
@@ -394,6 +410,7 @@ export function isPendingHumanExecutionStage(
   if (state.currentParticipant?.type !== "user" || !state.currentParticipant.userId) {
     return null;
   }
+  if (isChangesRequestedReviewHandoff(state)) return null;
   return {
     state,
     stageId: state.currentStageId,
@@ -891,6 +908,18 @@ export async function countPendingExecutionStageApprovals(
     dismissals?: ReadonlyMap<string, number>;
   } = {},
 ): Promise<number> {
+  return (await listPendingExecutionStageApprovalIssueIds(db, companyId, options)).length;
+}
+
+/** Issues whose pending human stage the sidebar counts under `approvals`. */
+export async function listPendingExecutionStageApprovalIssueIds(
+  db: Db,
+  companyId: string,
+  options: {
+    readCondition?: SQL<boolean>;
+    dismissals?: ReadonlyMap<string, number>;
+  } = {},
+): Promise<string[]> {
   const rows = await db
     .select({
       id: issues.id,
@@ -908,7 +937,7 @@ export async function countPendingExecutionStageApprovals(
       ),
     );
 
-  let count = 0;
+  const issueIds: string[] = [];
   const dismissals = options.dismissals;
   for (const row of rows) {
     const stage = isPendingHumanExecutionStage(row);
@@ -918,9 +947,9 @@ export async function countPendingExecutionStageApprovals(
       const dismissedAt = dismissals.get(approvalKey);
       if (dismissedAt != null && dismissedAt >= row.updatedAt.getTime()) continue;
     }
-    count += 1;
+    issueIds.push(row.id);
   }
-  return count;
+  return issueIds;
 }
 
 export interface ResolveExecutionStageApprovalInput {

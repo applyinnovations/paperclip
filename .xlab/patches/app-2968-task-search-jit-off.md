@@ -23,3 +23,7 @@ Every free-text issue search from an agent sandbox took 10-17 s and failed at th
 The edit leaves upstream's lines at their original indentation, so an upstream change inside the page query still merges line for line.
 
 Drop this record (`drop-on-upstream`) when upstream runs search without JIT, or when the search statement's estimated cost stays under the JIT thresholds. It is generic: offer it upstream after merge, and switch to `upstream-pr` with the PR link once offered.
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream's `list` now builds its page in two phases: an optional id-only candidate query for the participation path, then the full-row query (`paginate`, `blocker_attention_roots`). Only the full-row query joins `taskSearchCtes`; the candidate path requires `!hasSearch` and the blocker-roots page never searches. So `buildPageQuery` wraps upstream's full-row statement only (from `issueSource` to `pageQuery`), and `await timePhase("query", async () => pageQuery)` becomes `timePhase("query", async () => runTaskSearchStatement(db, hasSearch, buildPageQuery))`. Upstream's `orderBy`, `paginate` and candidate phase stay as upstream wrote them.

@@ -102,11 +102,16 @@ describe("sandbox callback bridge request timing", () => {
       const response = JSON.parse(await readFile(path.posix.join(directories.responsesDir, responseFile), "utf8"));
       expect(response.status).toBe(504);
       expect(response.body).not.toContain("phase ");
-      expect(workerErrors[0]).toMatch(
-        /^Sandbox callback bridge worker failed: Sandbox callback bridge process request req-slow\.json timed out after 100ms\. \(phase forward, \d+ms: stat \d+ms, read \d+ms, authorize \d+ms, forward (\d+)ms\)$/,
-      );
-      const forwardMs = Number(/forward (\d+)ms\)$/.exec(workerErrors[0])![1]);
-      expect(forwardMs).toBeGreaterThanOrEqual(90);
+      const timing = /^Sandbox callback bridge worker failed: Sandbox callback bridge process request req-slow\.json timed out after 100ms\. \(phase forward, (\d+)ms: stat (\d+)ms, read (\d+)ms, authorize (\d+)ms, forward (\d+)ms\)$/
+        .exec(workerErrors[0] ?? "");
+      expect(timing, workerErrors[0]).not.toBeNull();
+      // The open phase is named, the total covers the 100ms budget and the
+      // phases never add up to more than the total. How the budget splits
+      // between phases depends on the host's load, so a fixed floor on
+      // `forward` alone flaked on a busy CI node (84ms of 100ms).
+      const [totalMs, ...phaseMs] = timing!.slice(1).map(Number);
+      expect(totalMs).toBeGreaterThanOrEqual(99);
+      expect(phaseMs.reduce((sum, ms) => sum + ms, 0)).toBeLessThanOrEqual(totalMs);
       await worker.stop({ drainTimeoutMs: 10 });
     } finally {
       warn.mockRestore();

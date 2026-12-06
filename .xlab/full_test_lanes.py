@@ -92,14 +92,19 @@ def plan(lanes, lane):
 
 
 def upstream_shards(workflow_text):
-    """Every shard of upstream's default general and serialized test matrices."""
+    """Every shard of upstream's default general and serialized test matrices.
+
+    Upstream may give a job two defaults on its matrix line,
+    `(runner == 'ubuntu-latest' && '<hosted>' || '<self-hosted>')`; the last
+    one is the self-hosted matrix, which the lanes mirror.
+    """
     shards = []
     for job in UPSTREAM_MATRICES:
         line = next((l for l in workflow_text.splitlines() if f".jobs.{job}.matrix)" in l), None)
-        match = line and re.search(r"'(\{\"include\":.*?\})'\)", line)
-        if not match:
+        defaults = re.findall(r"'(\{\"include\":[^']*\})'", line or "")
+        if not defaults:
             raise ValueError(f"no default matrix for {job} in the workflow")
-        for entry in json.loads(match[1])["include"]:
+        for entry in json.loads(defaults[-1])["include"]:
             group = entry.get("group", SERIALIZED if entry.get("task") == "ci:serialized" else None)
             if group is None:
                 raise ValueError(f"{job}: matrix entry without a group: {entry}")

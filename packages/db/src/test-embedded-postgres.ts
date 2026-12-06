@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { discardTestDirInBackground } from "./test-dir-discard.js";
 import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase, type Db } from "./client.js";
 import {
   createEmbeddedPostgresLogBuffer,
@@ -15,7 +16,14 @@ import {
 import { prepareEmbeddedPostgresNativeRuntime } from "./embedded-postgres-native.js";
 import { loadWithoutEmbeddedPostgresExitHooks } from "./embedded-postgres-lifecycle.js";
 import { ownTestPostgres, TestPostgresShutdownError, type TestPostgresInstance } from "./test-postgres-owner.js";
-import { checkTestPostgresAdmin, startTestPostgresDatabase, testPostgresAdminUrl } from "./test-postgres-admin.js";
+import postgres from "postgres";
+import {
+  checkTestPostgresAdmin,
+  QUIET_TEST_DATABASE_SQL,
+  startTestPostgresDatabase,
+  testPostgresAdminUrl,
+} from "./test-postgres-admin.js";
+import { resolveEmbeddedPostgresTempRoot } from "./test-embedded-postgres-temp-root.js";
 
 // Time budget (ms) for a vitest test in the embedded-Postgres cost class: a
 // test that starts an embedded Postgres cluster and runs migrations. Measured
@@ -34,6 +42,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => TestPostgresInstance;
@@ -119,10 +128,30 @@ async function getAvailablePort(): Promise<number> {
 
 const EMBEDDED_POSTGRES_USER = "paperclip";
 const EMBEDDED_POSTGRES_PASSWORD = "paperclip";
-const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C"];
+const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C", "--no-sync"];
+// Ephemeral test clusters are discarded on teardown and never need crash
+// recovery. Disabling fsync, synchronous_commit, and full_page_writes avoids
+// per-transaction disk flushes during migrations and tests while keeping full
+// transactional visibility and isolation for every connection.
+const EMBEDDED_POSTGRES_POSTGRES_FLAGS = [
+  "-c", "fsync=off",
+  "-c", "synchronous_commit=off",
+  "-c", "full_page_writes=off",
+];
 
-async function createEmbeddedPostgresTestInstance(tempDirPrefix: string) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+let tempRootResolver: () => string = () => resolveEmbeddedPostgresTempRoot();
+
+export function __setEmbeddedPostgresTempRootResolverForTests(
+  resolver: (() => string) | null,
+): void {
+  tempRootResolver = resolver ?? (() => resolveEmbeddedPostgresTempRoot());
+}
+
+async function createEmbeddedPostgresTestInstance(
+  tempDirPrefix: string,
+  tempRoot: string = tempRootResolver(),
+) {
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, tempDirPrefix));
   try {
     return await createEmbeddedPostgresTestInstanceAt(dataDir);
   } catch (error) {
@@ -149,11 +178,18 @@ async function createEmbeddedPostgresTestInstanceAt(dataDir: string) {
     port,
     persistent: true,
     initdbFlags: EMBEDDED_POSTGRES_INITDB_FLAGS,
+    postgresFlags: EMBEDDED_POSTGRES_POSTGRES_FLAGS,
     onLog: (message) => logBuffer.append(message),
     onError: (message) => logBuffer.append(message),
   }), dataDir);
 
   return { dataDir, port, instance, getRecentLogs: () => logBuffer.getRecentLogs() };
+}
+
+async function quietTestDatabase(adminUrl: string, databaseName: string): Promise<void> {
+  const sql = postgres(adminUrl, { max: 1, onnotice() {} });
+  try { await sql.unsafe(QUIET_TEST_DATABASE_SQL(databaseName)); }
+  finally { await sql.end({ timeout: 1 }); }
 }
 
 function adminConnectionStringFor(port: number): string {
@@ -198,11 +234,39 @@ async function stopEmbeddedPostgresBounded(
 // a fresh port and a fresh data directory, so a transient collision clears.
 const EMBEDDED_POSTGRES_START_MAX_ATTEMPTS = 5;
 
+export type EmbeddedPostgresTestDatabaseOptions = {
+  maxConnections?: number;
+  /**
+   * Fork (app-2804): `cleanup()` renames the stopped cluster's directory and
+   * deletes it in the background, so a suite's teardown hook does not wait on a
+   * delete of hundreds of thousands of relation files. Default true. A
+   * process that exits right after cleanup (the `test:postgres` wrapper) sets
+   * false, so the directory is gone before it exits, as upstream does.
+   */
+  removeDataDirInBackground?: boolean;
+};
+
+function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgresTestDatabaseOptions): void {
+  const maxConnections = options?.maxConnections;
+  if (!maxConnections || !Number.isInteger(maxConnections) || maxConnections < 1) {
+    return;
+  }
+  const configPath = path.join(dataDir, "postgresql.conf");
+  if (!fs.existsSync(configPath)) {
+    return;
+  }
+  fs.appendFileSync(configPath, `\nmax_connections = ${maxConnections}\n`, "utf8");
+}
+
 // Start one embedded Postgres cluster with a bounded retry. Each attempt gets a
 // fresh port and a fresh data directory. On a failed attempt we stop the cluster
 // and remove its data directory before the next attempt. After the last attempt
 // we throw with the real Postgres output so the failure is loud and diagnosable.
-async function startEmbeddedPostgresWithRetry(tempDirPrefix: string): Promise<{
+async function startEmbeddedPostgresWithRetry(
+  tempDirPrefix: string,
+  options?: EmbeddedPostgresTestDatabaseOptions,
+  tempRoot?: string,
+): Promise<{
   port: number;
   dataDir: string;
   instance: EmbeddedPostgresInstance;
@@ -210,9 +274,10 @@ async function startEmbeddedPostgresWithRetry(tempDirPrefix: string): Promise<{
   let lastError = new Error("embedded Postgres startup failed");
 
   for (let attempt = 1; attempt <= EMBEDDED_POSTGRES_START_MAX_ATTEMPTS; attempt += 1) {
-    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix);
+    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix, tempRoot);
     try {
       await created.instance.initialise();
+      applyPostgresConfigOverrides(created.dataDir, options);
       await created.instance.start();
       return { port: created.port, dataDir: created.dataDir, instance: created.instance };
     } catch (error) {
@@ -345,7 +410,7 @@ function templateOwnerTag(): string {
 }
 
 function templateRootDir(): string {
-  return path.join(os.tmpdir(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
+  return path.join(tempRootResolver(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
 }
 
 // Why `dir` cannot be trusted as a private directory of the current user, or
@@ -465,8 +530,13 @@ async function stopForTemplatePublish(instance: EmbeddedPostgresInstance): Promi
 // callers then use the fresh path for this process.
 async function buildEmbeddedPostgresTemplate(templateDir: string): Promise<boolean> {
   const rootDir = path.dirname(templateDir);
+  // Build inside the template cache root so atomic `fs.renameSync` into
+  // `templateDir` stays on the same filesystem even if `/dev/shm` free space
+  // changes between destination selection and builder creation.
   const { port, dataDir, instance } = await startEmbeddedPostgresWithRetry(
     "paperclip-embedded-postgres-template-build-",
+    undefined,
+    rootDir,
   );
   let published = false;
   try {
@@ -537,6 +607,7 @@ function resetTemplateDirCache(): void {
 async function startEmbeddedPostgresFromTemplateWithRetry(
   templateDir: string,
   tempDirPrefix: string,
+  options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<{ port: number; dataDir: string; instance: EmbeddedPostgresInstance }> {
   let lastError = new Error("embedded Postgres startup from template failed");
 
@@ -544,13 +615,14 @@ async function startEmbeddedPostgresFromTemplateWithRetry(
     if (!isUsableTemplate(templateDir)) {
       throw new Error(`embedded Postgres template ${templateDir} is no longer usable`);
     }
-    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+    const rootDir = fs.mkdtempSync(path.join(tempRootResolver(), tempDirPrefix));
     const dataDir = path.join(rootDir, "data");
     let created: Awaited<ReturnType<typeof createEmbeddedPostgresTestInstanceAt>> | null = null;
     try {
       fs.cpSync(templateDir, dataDir, { recursive: true });
       // Postgres refuses a data directory that is group or world accessible.
       fs.chmodSync(dataDir, 0o700);
+      applyPostgresConfigOverrides(dataDir, options);
       created = await createEmbeddedPostgresTestInstanceAt(dataDir);
       await created.instance.start();
       return { port: created.port, dataDir: rootDir, instance: created.instance };
@@ -581,6 +653,8 @@ export const __startEmbeddedPostgresWithRetryForTests = startEmbeddedPostgresWit
 export const __embeddedPostgresStartMaxAttemptsForTests = EMBEDDED_POSTGRES_START_MAX_ATTEMPTS;
 export const __embeddedPostgresTemplateRootDirForTests = templateRootDir;
 export const __isUsableEmbeddedPostgresTemplateForTests = isUsableTemplate;
+export const __embeddedPostgresInitdbFlagsForTests = EMBEDDED_POSTGRES_INITDB_FLAGS;
+export const __embeddedPostgresPostgresFlagsForTests = EMBEDDED_POSTGRES_POSTGRES_FLAGS;
 export function __lastEmbeddedPostgresStartModeForTests(): EmbeddedPostgresStartMode | null {
   return lastStartMode;
 }
@@ -635,12 +709,13 @@ export async function getEmbeddedPostgresTestSupport(): Promise<EmbeddedPostgres
 // fresh path so the cache can only make a suite faster, never fail it.
 async function startEmbeddedPostgresClusterForSuite(
   tempDirPrefix: string,
+  options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<{ port: number; dataDir: string; instance: EmbeddedPostgresInstance; mode: EmbeddedPostgresStartMode }> {
   const templateDir = await getEmbeddedPostgresTemplateDir();
 
   if (templateDir !== null) {
     try {
-      const started = await startEmbeddedPostgresFromTemplateWithRetry(templateDir, tempDirPrefix);
+      const started = await startEmbeddedPostgresFromTemplateWithRetry(templateDir, tempDirPrefix, options);
       return { ...started, mode: "template" };
     } catch (error) {
       if (error instanceof TestPostgresShutdownError) throw error;
@@ -658,22 +733,24 @@ async function startEmbeddedPostgresClusterForSuite(
 
   // The bounded retry hardens the cluster start against the port race. It throws
   // with the real Postgres output if every attempt fails.
-  const started = await startEmbeddedPostgresWithRetry(tempDirPrefix);
+  const started = await startEmbeddedPostgresWithRetry(tempDirPrefix, options);
   return { ...started, mode: "fresh" };
 }
 
 export async function startEmbeddedPostgresTestDatabase(
   tempDirPrefix: string,
+  options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<EmbeddedPostgresTestDatabase> {
   const adminUrl = testPostgresAdminUrl();
   if (adminUrl) return startTestPostgresDatabase(adminUrl);
-  const { port, dataDir, instance, mode } = await startEmbeddedPostgresClusterForSuite(tempDirPrefix);
+  const { port, dataDir, instance, mode } = await startEmbeddedPostgresClusterForSuite(tempDirPrefix, options);
   lastStartMode = mode;
 
   try {
     // Both calls are no-ops on a template copy and keep the returned database
     // identical to the fresh path even if the template were ever stale.
     await ensurePostgresDatabase(adminConnectionStringFor(port), "paperclip");
+    await quietTestDatabase(adminConnectionStringFor(port), "paperclip");
     const connectionString = databaseConnectionStringFor(port);
     await applyPendingMigrations(connectionString);
 
@@ -687,7 +764,9 @@ export async function startEmbeddedPostgresTestDatabase(
         // a null socket.
         try { await closeRegisteredClients(connectionString); }
         finally {
-          await stopEmbeddedPostgresBounded(instance, () => cleanupEmbeddedPostgresTestDirs(dataDir));
+          await stopEmbeddedPostgresBounded(instance, () => options?.removeDataDirInBackground === false
+            ? cleanupEmbeddedPostgresTestDirs(dataDir)
+            : discardTestDirInBackground(dataDir, cleanupEmbeddedPostgresTestDirs));
         }
       },
     };
