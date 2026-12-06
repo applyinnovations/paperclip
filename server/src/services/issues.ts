@@ -2106,6 +2106,12 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
    * project's default stages are not added.
    */
   skipProjectDefaultExecutionStages?: boolean;
+  /**
+   * The agent whose interaction policy governs this create when it is not the
+   * recorded creator (routine dispatch, APP-3747). Checked under the parent
+   * lock in the transaction that inserts the task; never persisted.
+   */
+  interactionActor?: { agentId: string; companyId?: string } | null;
   workspaceSelection?: TaskWorkspaceSelection;
   workspaceSelectionSource?: "explicit" | "channel";
   workspaceSelectionActor?: AuthorizationActor;
@@ -10836,8 +10842,11 @@ export function issueService(db: Db) {
         parentDepthPolicy = "flatten",
         expectedParentId,
         skipProjectDefaultExecutionStages,
+        interactionActor,
         ...issueData
       } = data;
+      const policyActorAgentId = interactionActor?.agentId ?? issueData.createdByAgentId;
+      const policyActorCompanyId = interactionActor?.agentId ? interactionActor.companyId : undefined;
       // The parent the caller asked for. It still drives provenance, privacy and
       // workspace inheritance when the depth policy places the task elsewhere.
       const requestedParentId = issueData.parentId ?? null;
@@ -10897,7 +10906,7 @@ export function issueService(db: Db) {
         }
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
         await assertAgentInteraction(tx as unknown as Db, {
-          companyId, actorAgentId: issueData.createdByAgentId,
+          companyId, actorAgentId: policyActorAgentId, actorCompanyId: policyActorCompanyId,
           operation: "assign", targetAgentId: issueData.assigneeAgentId,
           assigneeUserId: issueData.assigneeUserId, parentIssueId: requestedParentId,
           texts: [resolvedTitle, issueData.description ?? "", initialPlan ?? ""], lock: true,
@@ -10914,8 +10923,8 @@ export function issueService(db: Db) {
         parentAdjustment = parentResolution.adjustment;
         issueData.parentId = parentResolution.effectiveParentId;
         if (issueData.parentId && issueData.parentId !== requestedParentId) {
-          await assertAgentInteraction(tx, { companyId, actorAgentId: issueData.createdByAgentId,
-            operation: "edit", issueId: issueData.parentId, lock: true });
+          await assertAgentInteraction(tx, { companyId, actorAgentId: policyActorAgentId,
+            actorCompanyId: policyActorCompanyId, operation: "edit", issueId: issueData.parentId, lock: true });
         }
         await assertParentInCompany(tx, companyId, issueData.parentId);
         await assertExecutionTaskParent(tx as unknown as Db, companyId, issueData.parentId);
