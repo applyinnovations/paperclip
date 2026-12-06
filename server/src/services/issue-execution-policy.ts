@@ -863,7 +863,7 @@ function buildStateWithCompletedStages(input: {
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
+    returnAssignee: input.returnAssignee ?? input.previous?.returnAssignee ?? null,
     reviewRequest: input.previous?.reviewRequest ?? null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -885,7 +885,7 @@ function buildSkippedStageCompletedState(input: {
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
+    returnAssignee: input.returnAssignee ?? input.previous?.returnAssignee ?? null,
     reviewRequest: null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -1603,7 +1603,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
-  const returnAssignee = existingState?.returnAssignee ?? currentAssignee ?? actor; // APP-3503
+  // APP-3503: a missing return assignee falls back to the current assignee, then the actor.
+  // APP-4214: after changes were requested the issue is back with its executor, so if
+  // it has since been reassigned, whoever holds it now is the executor resubmitting the
+  // work. Keeping the previous executor would exclude the wrong principal and can leave
+  // a later stage unreachable (e.g. a Board submitter who is also the only approver).
+  const reassignedAfterChangesRequested =
+    existingState?.status === CHANGES_REQUESTED_STATUS &&
+    currentAssignee !== null &&
+    !principalsEqual(currentAssignee, existingState.returnAssignee);
+  const returnAssignee = reassignedAfterChangesRequested
+    ? currentAssignee
+    : existingState?.returnAssignee ?? currentAssignee ?? actor;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
