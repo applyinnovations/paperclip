@@ -280,12 +280,61 @@ export const PLUGIN_RPC_ERROR_CODES = {
    * `multiCompanyConfig: true` on its definition.
    */
   CROSS_TENANT_CONFIG: -32006,
+  /**
+   * The host declined an issue wake request for an expected reason (blocked
+   * by unresolved blockers, no assignee, status not wakeable, budget block).
+   * This is a refusal, not a fault: retrying the same request without a
+   * state change will be refused again. `error.data` is a
+   * {@link PluginWakeRefusalData}. The message stays human-readable and
+   * matches the text earlier hosts sent with `INTERNAL_ERROR`.
+   */
+  WAKE_REFUSED: -32007,
   /** A catch-all for errors that do not fit other categories. */
   UNKNOWN: -32099,
 } as const;
 
 export type PluginRpcErrorCode =
   (typeof PLUGIN_RPC_ERROR_CODES)[keyof typeof PLUGIN_RPC_ERROR_CODES];
+
+/** Why the host declined an `issues.requestWakeup(s)` call. */
+export type PluginWakeRefusalReason =
+  | "no_assignee"
+  | "not_wakeable_status"
+  | "blocked_by_unresolved_blockers"
+  | "budget_blocked";
+
+/**
+ * Structured `error.data` carried by a `WAKE_REFUSED` JSON-RPC error.
+ */
+export interface PluginWakeRefusalData {
+  kind: "wake_refused";
+  reason: PluginWakeRefusalReason;
+  issueId: string;
+  issueIdentifier?: string | null;
+  /** Set for `not_wakeable_status`. */
+  status?: string;
+  /** Set for `blocked_by_unresolved_blockers`. */
+  blockerIssueIds?: string[];
+  /** Set for `blocked_by_unresolved_blockers`; null where a blocker has no identifier. */
+  blockerIdentifiers?: (string | null)[];
+}
+
+/**
+ * True when `err` is the host's typed refusal of a wake request (code
+ * `WAKE_REFUSED`). A refusal means "don't retry until the issue changes";
+ * any other error from `requestWakeup(s)` is a failure that may be retried.
+ * Hosts older than this SDK send refusals as `INTERNAL_ERROR` and this
+ * returns false for them.
+ */
+export function isPluginWakeRefusal(
+  err: unknown,
+): err is { code: typeof PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED; message: string; data: PluginWakeRefusalData } {
+  if (typeof err !== "object" || err === null) return false;
+  const candidate = err as { code?: unknown; data?: unknown };
+  if (candidate.code !== PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED) return false;
+  const data = candidate.data as { kind?: unknown; issueId?: unknown } | null | undefined;
+  return typeof data === "object" && data !== null && data.kind === "wake_refused" && typeof data.issueId === "string";
+}
 
 // ---------------------------------------------------------------------------
 // Invocation scope metadata

@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from "vitest";
 import type { Company, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   createHostClientHandlers,
+  isPluginWakeRefusal,
   JsonRpcCallError,
+  JSONRPC_ERROR_CODES,
   PLUGIN_RPC_ERROR_CODES,
   type HostServices,
   type HostToWorkerMethods,
@@ -30,6 +32,7 @@ vi.mock("../middleware/logger.js", () => {
 
 import { logger } from "../middleware/logger.js";
 import { PluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../services/plugin-worker-unavailable-error.js";
+import { PluginWakeRefusedError } from "../services/plugin-wake-refusal.js";
 import { withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import {
   appendStderrExcerpt,
@@ -631,6 +634,96 @@ describe("plugin-worker-manager stderr failure context", () => {
   });
 });
 
+
+describe("plugin host handler refusals vs faults (APP-2766)", () => {
+  function startWakeHandle(requestWakeup: (params: unknown) => Promise<unknown>) {
+    return createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT,
+      manifest: TEST_MANIFEST,
+      config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: { "issues.requestWakeup": requestWakeup as never },
+    });
+  }
+  const wakeCall = {
+    key: "probe",
+    companyId: "company-1",
+    params: {
+      mode: "echo",
+      requestedCompanyId: "company-1",
+      hostMethod: "issues.requestWakeup",
+      hostParams: { companyId: "company-1", issueId: "issue-1" },
+    },
+  } as HostToWorkerMethods["getData"][0];
+  const hostHandlerErrorLogs = () =>
+    vi.mocked(logger.error).mock.calls.filter(([, msg]) => msg === "host handler error");
+
+  it("logs a blocked-issue wake refusal below error with issueId and reason, and returns WAKE_REFUSED data", async () => {
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
+        reason: "blocked_by_unresolved_blockers",
+        issueId: "issue-1",
+        issueIdentifier: "APP-1",
+        blockerIssueIds: ["issue-2"],
+        blockerIdentifiers: ["APP-2"],
+      });
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected refusal"); },
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(JsonRpcCallError);
+      expect(err).toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message: "Issue is blocked by unresolved blockers",
+        data: {
+          kind: "wake_refused",
+          reason: "blocked_by_unresolved_blockers",
+          issueId: "issue-1",
+          blockerIdentifiers: ["APP-2"],
+        },
+      });
+      expect(isPluginWakeRefusal(err)).toBe(true);
+      expect(hostHandlerErrorLogs()).toHaveLength(0);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "issues.requestWakeup",
+          issueId: "issue-1",
+          code: "blocked_by_unresolved_blockers",
+        }),
+        "host handler refused wake request",
+      );
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
+  it("still logs a real host handler fault at error with an internal error code", async () => {
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new Error("connection reset");
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected failure"); },
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({ code: JSONRPC_ERROR_CODES.INTERNAL_ERROR, message: "connection reset" });
+      expect(isPluginWakeRefusal(err)).toBe(false);
+      expect(hostHandlerErrorLogs()).toEqual([
+        [{ method: "issues.requestWakeup", err: "connection reset" }, "host handler error"],
+      ]);
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+});
 
 describe("plugin host company context guards", () => {
   it("rejects config and secret calls without host-issued company context before host services run", async () => {
