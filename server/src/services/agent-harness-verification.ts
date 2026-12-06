@@ -61,10 +61,7 @@ export function harnessVerificationDigest(input: {
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
-  const hasAntigravityRemoteReady = result.adapterType === "paperclip_runner"
-    && result.checks.some(check => check.level === "info" && check.code === "ai_connection_tested")
-    && result.checks.some(check => check.level !== "error" && check.code === "antigravity_remote_runtime_ready");
-  const verified = hasAntigravityRemoteReady || result.checks.some(check => check.level === "info" &&
+  const verified = result.checks.some(check => check.level === "info" &&
     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
       || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")));
   const authenticationFailed = result.checks.some(check =>

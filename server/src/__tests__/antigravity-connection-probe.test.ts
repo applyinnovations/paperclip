@@ -34,6 +34,7 @@ vi.mock("../services/native-runtime/plugin-runner-probe.js", () => ({
   probePluginRunnerEnvironment: mocks.pluginProbe,
 }));
 import { antigravityConnectionProbeFailure, testAntigravityConnection } from "../services/antigravity-connection-probe.js";
+import { assertHarnessTestPassed } from "../services/agent-harness-verification.js";
 import { NativeEnvironmentProbeCleanupError, QUALIFIED_ACPX_PROFILES, resolveAcpxRuntimeRoot } from "../vendor/paperclip-runner/index.js";
 
 const model = "exact-google-model";
@@ -285,5 +286,68 @@ describe("Google Antigravity setup admission after the release flip", () => {
     mocks.shell.mockResolvedValue({ exitCode: 127, timedOut: false, stdout: "", stderr: "" });
     expect(await testAntigravityConnection(apiKeyContext, model)).toMatchObject({ status: "fail",
       checks: [{ code: "antigravity_remote_runtime_missing" }] });
+  });
+
+  it("verifies both the remote sandbox pack and the Google sign-in account/model for managed sandboxes without a plugin Runner task", async () => {
+    const sandboxTarget = { kind: "remote", transport: "sandbox", providerKey: "kubernetes", leaseId: "lease-k8s-1", remoteCwd: "/workspace" } as unknown as AdapterEnvironmentTestContext["executionTarget"];
+    mocks.shell.mockResolvedValue({ exitCode: 0, timedOut: false, stdout: manifest(entry()), stderr: "" });
+    const result = await testAntigravityConnection({ ...context, executionTarget: sandboxTarget }, model);
+    expect(result).toMatchObject({
+      status: "pass",
+      checks: [
+        { code: "antigravity_remote_runtime_ready", level: "info" },
+        { code: "antigravity_metadata_verified", level: "info" },
+      ],
+    });
+    expect(() => assertHarnessTestPassed(result)).not.toThrow();
+    const [, , command, options] = mocks.shell.mock.calls[0];
+    expect(options.env).toEqual({});
+    expect(command).not.toContain("/selected/provider");
+    expect(mocks.credentials).toHaveBeenCalledWith(expect.objectContaining({ remote: false, managedHome: "/selected/provider", lifecycleMode: "per_turn" }));
+    expect(mocks.probe).toHaveBeenCalledWith(expect.objectContaining({ provider: "acpx", model, admissionOnly: true }));
+  });
+
+  it("verifies both the remote sandbox pack and Gemini API key admission for managed sandboxes without a plugin Runner task", async () => {
+    const sandboxTarget = { kind: "remote", transport: "sandbox", providerKey: "kubernetes", leaseId: "lease-k8s-2", remoteCwd: "/workspace" } as unknown as AdapterEnvironmentTestContext["executionTarget"];
+    mocks.shell.mockResolvedValue({ exitCode: 0, timedOut: false, stdout: manifest(entry()), stderr: "" });
+    mocks.credentials.mockResolvedValueOnce({ environment: { GEMINI_API_KEY: "fixture-google-key" }, home: null });
+    const result = await testAntigravityConnection({ ...apiKeyContext, executionTarget: sandboxTarget }, model);
+    expect(result).toMatchObject({
+      status: "pass",
+      checks: [
+        { code: "antigravity_remote_runtime_ready", level: "info" },
+        { code: "antigravity_metadata_verified", level: "info" },
+      ],
+    });
+    expect(() => assertHarnessTestPassed(result)).not.toThrow();
+    const [, , command, options] = mocks.shell.mock.calls[0];
+    expect(options.env).toEqual({});
+    expect(command).not.toContain("fixture-google-key");
+    expect(mocks.probe).toHaveBeenCalledWith(expect.objectContaining({ provider: "acpx", model, admissionOnly: true }));
+  });
+
+  it("fails closed on managed sandboxes when either the remote pack check or server-side account/model admission fails", async () => {
+    const sandboxTarget = { kind: "remote", transport: "sandbox", providerKey: "kubernetes", leaseId: "lease-k8s-3", remoteCwd: "/workspace" } as unknown as AdapterEnvironmentTestContext["executionTarget"];
+    mocks.shell.mockResolvedValueOnce({ exitCode: 127, timedOut: false, stdout: "", stderr: "" });
+    expect(await testAntigravityConnection({ ...context, executionTarget: sandboxTarget }, model)).toMatchObject({
+      status: "fail",
+      checks: [{ code: "antigravity_remote_runtime_missing" }],
+    });
+    expect(mocks.credentials).not.toHaveBeenCalled();
+    expect(mocks.probe).not.toHaveBeenCalled();
+
+    mocks.shell.mockResolvedValueOnce({ exitCode: 0, timedOut: false, stdout: manifest(entry()), stderr: "" });
+    mocks.probe.mockResolvedValueOnce({ ...receipt, effectiveModel: "other-model" });
+    await expect(testAntigravityConnection({ ...context, executionTarget: sandboxTarget }, model))
+      .rejects.toThrow("no matching account and model admission receipt");
+  });
+
+  it("returns the remote pack warning on managed sandboxes when no credentials are provided", async () => {
+    const sandboxTarget = { kind: "remote", transport: "sandbox", providerKey: "kubernetes", leaseId: "lease-k8s-4", remoteCwd: "/workspace" } as unknown as AdapterEnvironmentTestContext["executionTarget"];
+    mocks.shell.mockResolvedValue({ exitCode: 0, timedOut: false, stdout: manifest(entry()), stderr: "" });
+    const result = await testAntigravityConnection({ ...context, managedAiCredentialHome: undefined, executionTarget: sandboxTarget }, model);
+    expect(result).toMatchObject({ status: "warn", checks: [{ code: "antigravity_remote_runtime_ready" }] });
+    expect(mocks.credentials).not.toHaveBeenCalled();
+    expect(mocks.probe).not.toHaveBeenCalled();
   });
 });
