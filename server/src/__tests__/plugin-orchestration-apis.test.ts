@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
   activityLog,
@@ -36,6 +36,26 @@ import {
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+// Lets one test make the host's heartbeat.wakeup throw a real fault; every
+// other test gets the real heartbeat service.
+const heartbeatWakeupFault = vi.hoisted(() => ({ error: null as Error | null }));
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return {
+        ...service,
+        wakeup: (...wakeArgs: Parameters<typeof service.wakeup>) => {
+          if (heartbeatWakeupFault.error) return Promise.reject(heartbeatWakeupFault.error);
+          return service.wakeup(...wakeArgs);
+        },
+      };
+    },
+  };
+});
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -772,6 +792,66 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
         blockerIssueIds: [blockerIssueId],
       },
     });
+  });
+
+  it("refuses plugin wakeups for an issue whose assignee is paused as a typed agent_not_invokable refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Assigned to a paused agent",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const expected = {
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Agent is not invokable in its current state",
+      data: {
+        kind: "wake_refused",
+        reason: "agent_not_invokable",
+        issueId,
+        agentId,
+        agentBlockReason: "paused",
+      },
+    };
+    await expect(
+      services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+    await expect(
+      services.issues.requestWakeups({ issueIds: [issueId], companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+  });
+
+  it("rethrows a real fault from heartbeat.wakeup instead of turning it into a wake refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Wake hits a connection fault",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const fault = new Error("Connection terminated unexpectedly");
+    heartbeatWakeupFault.error = fault;
+    try {
+      const err = await services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }).then(
+        () => { throw new Error("expected failure"); },
+        (e: unknown) => e,
+      );
+      expect(err).toBe(fault);
+    } finally {
+      heartbeatWakeupFault.error = null;
+    }
   });
 
   it("narrows orchestration cost summaries by subtree and billing code", async () => {

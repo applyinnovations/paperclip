@@ -282,9 +282,10 @@ export const PLUGIN_RPC_ERROR_CODES = {
   CROSS_TENANT_CONFIG: -32006,
   /**
    * The host declined an issue wake request for an expected reason (blocked
-   * by unresolved blockers, no assignee, status not wakeable, budget block).
-   * This is a refusal, not a fault: retrying the same request without a
-   * state change will be refused again. `error.data` is a
+   * by unresolved blockers, no assignee, status not wakeable, budget block,
+   * assignee not invokable). This is a refusal, not a fault: retrying the
+   * same request without a change to the issue or its assignee will be
+   * refused again. `error.data` is a
    * {@link PluginWakeRefusalData}. The message stays human-readable and
    * matches the text earlier hosts sent with `INTERNAL_ERROR`.
    */
@@ -301,7 +302,8 @@ export type PluginWakeRefusalReason =
   | "no_assignee"
   | "not_wakeable_status"
   | "blocked_by_unresolved_blockers"
-  | "budget_blocked";
+  | "budget_blocked"
+  | "agent_not_invokable";
 
 /**
  * Structured `error.data` carried by a `WAKE_REFUSED` JSON-RPC error.
@@ -317,11 +319,20 @@ export interface PluginWakeRefusalData {
   blockerIssueIds?: string[];
   /** Set for `blocked_by_unresolved_blockers`; null where a blocker has no identifier. */
   blockerIdentifiers?: (string | null)[];
+  /** Set for `agent_not_invokable`: the assignee the host would not wake. */
+  agentId?: string;
+  /**
+   * Set for `agent_not_invokable`: why the assignee is not invokable, for
+   * example `paused`, `terminated` or `pending_approval`. The wake can succeed
+   * once the agent is invokable again, so plugins may retry it later.
+   */
+  agentBlockReason?: string;
 }
 
 /**
  * True when `err` is the host's typed refusal of a wake request (code
- * `WAKE_REFUSED`). A refusal means "don't retry until the issue changes";
+ * `WAKE_REFUSED`). A refusal means "don't retry until the issue or its
+ * assignee changes";
  * any other error from `requestWakeup(s)` is a failure that may be retried.
  * Hosts older than this SDK send refusals as `INTERNAL_ERROR` and this
  * returns false for them.
