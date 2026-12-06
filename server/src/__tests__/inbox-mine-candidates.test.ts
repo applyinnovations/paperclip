@@ -60,12 +60,18 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       companyId, issueId, body: "note", authorUserId: userId, createdAt: at(400), ...values,
     });
 
-    // Included: every participation source, done work, and re-activated archives.
+    // Included: every participation source, done work with a pending request
+    // for me, and re-activated archives.
     await add("created by me", { createdByUserId: userId });
     await add("assigned to me", { assigneeUserId: userId, createdByUserId: null, createdByAgentId: agent!.id });
     await activity(await add("updated by me"), {});
     await comment(await add("commented by me"), {});
     await add("done by me", { createdByUserId: userId, status: "done", completedAt: at(30) });
+    const donePending = await add("done with pending request", { createdByUserId: userId, status: "done", completedAt: at(31) });
+    await ctx.db.insert(issueThreadInteractions).values({
+      companyId, issueId: donePending, kind: "request_confirmation", status: "pending", addresseeUserId: userId,
+      payload: { version: 1, prompt: "Confirm?" } as never, createdAt: at(610),
+    });
     const pending = await add("pending request", { createdByUserId: null, createdByAgentId: agent!.id });
     await ctx.db.insert(issueThreadInteractions).values({
       companyId, issueId: pending, kind: "request_confirmation", status: "pending", addresseeUserId: userId,
@@ -106,8 +112,9 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     });
     await ctx.db.insert(issues).values({ companyId: foreignCompanyId, title: "foreign", createdByUserId: userId });
 
-    // Page pressure: more than 100 touched issues, many with tied activity times.
-    for (let index = 0; index < 130; index++) {
+    // Page pressure: more than 100 active touched issues (done ones leave Mine),
+    // many with tied activity times.
+    for (let index = 0; index < 160; index++) {
       await add(`bulk ${index}`, { createdByUserId: userId, status: index % 3 === 0 ? "done" : "in_progress" }, index % 4);
     }
     for (let index = 0; index < 40; index++) await add(`untouched ${index}`, {}, 1000 + index);
@@ -116,11 +123,11 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     expect(ids).toHaveLength(100);
     const all = await compare(companyId, await mineFilters(userId, { limit: 1000 }));
     for (const name of [
-      "created by me", "assigned to me", "updated by me", "commented by me", "done by me", "pending request",
+      "created by me", "assigned to me", "updated by me", "commented by me", "done with pending request", "pending request",
       "archived then re-activated", "read with later agent comment", "live child of mine",
     ]) expect(all, name).toContain(named.get(name));
     for (const name of [
-      "archived without new activity", "mention only", "read audit only", "uppercase entity id", "channel comment",
+      "done by me", "archived without new activity", "mention only", "read audit only", "uppercase entity id", "channel comment",
       "agent created with my user id", "cancelled by me", "hidden by me", "harness by me", "plugin operation by me",
       "private to someone else", "answered request", "untouched 0",
     ]) expect(all, name).not.toContain(named.get(name));

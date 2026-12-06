@@ -859,7 +859,8 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       { id: randomUUID(), details: { source: "source_revalidation", trigger: "issue_update" }, counts: true },
     ];
     await db.insert(issues).values(variants.map(({ id }) => ({
-      id, companyId, title: "Recovery audit", status: "done", updatedAt: old,
+      // Active: done issues are never unread (APP-1796).
+      id, companyId, title: "Recovery audit", status: "in_progress", updatedAt: old,
     })));
     await db.insert(activityLog).values(variants.map(({ id, details }) => ({
       companyId, actorType: "user", actorId: userId, action: "issue.recovery_action_resolved",

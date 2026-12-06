@@ -1,6 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { activityLog, chatConversations, chatMessageLinks, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
+import { activityLog, approvals, chatConversations, chatMessageLinks, issueApprovals, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { HUMAN_TASK_ORIGIN_KINDS } from "@paperclipai/shared";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
@@ -114,11 +114,10 @@ export function directHumanCommentCondition() {
   )`;
 }
 
-export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+function pendingUserRequestAudienceCondition(companyId: string, userId: string, after?: SQL) {
   return sql<boolean>`(${issueThreadInteractions.companyId} = ${companyId}
       AND ${issueThreadInteractions.issueId} = ${issues.id}
       AND ${issueThreadInteractions.status} = 'pending'
-      AND ${issues.status} NOT IN ('done', 'cancelled')
       AND ${activeIssueInteractionCondition()}
       AND ${issueThreadInteractions.addresseeUserId} = ${userId}
       AND ${issueThreadInteractions.addresseeAgentId} IS NULL
@@ -128,6 +127,15 @@ export function pendingUserRequestRowCondition(companyId: string, userId: string
       )
       ${after ? sql`AND ${issueThreadInteractions.createdAt} > ${after}` : sql``}
   )`;
+}
+
+/**
+ * An open request addressed to this user. It counts on done and cancelled
+ * issues too: it is the unresolved human action that keeps a terminal issue
+ * in the user's Mine and unread sets (see `inboxActiveForUserCondition`).
+ */
+export function pendingUserRequestRowCondition(companyId: string, userId: string, after?: SQL) {
+  return pendingUserRequestAudienceCondition(companyId, userId, after);
 }
 
 export function pendingUserRequestCondition(companyId: string, userId: string, after?: SQL) {
@@ -178,4 +186,65 @@ export function touchedByUserCondition(companyId: string, userId: string, direct
       )`}
     )
   `;
+}
+
+/**
+ * A done or cancelled issue leaves the user's unread and Mine sets unless a
+ * human action is still open on it: an interaction addressed to this user or
+ * an actionable approval linked to the issue. Derived at query time, so it
+ * also clears existing noise and follows the issue if it is reopened.
+ */
+export function inboxActiveForUserCondition(companyId: string, userId: string) {
+  return sql<boolean>`(
+    ${issues.status} NOT IN ('done', 'cancelled')
+    OR EXISTS (
+      SELECT 1 FROM ${issueThreadInteractions}
+      WHERE ${pendingUserRequestRowCondition(companyId, userId)}
+    )
+    OR EXISTS (
+      SELECT 1 FROM ${issueApprovals}
+      INNER JOIN ${approvals} ON ${approvals.id} = ${issueApprovals.approvalId}
+      WHERE ${issueApprovals.issueId} = ${issues.id}
+        AND ${issueApprovals.companyId} = ${companyId}
+        AND ${approvals.companyId} = ${companyId}
+        AND ${approvals.status} IN ('pending', 'revision_requested')
+    )
+  )`;
+}
+
+/** A complete markdown mention link to this exact user, as in task toasts. */
+export function commentMentionsUserCondition(userId: string) {
+  const exactId = userId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const href = `user://(?:[^/\\s?#)]+@)?${exactId}|user:///+${exactId}`;
+  const mentionLink = `\\[[^\\]]*\\]\\((?:${href})(?:[?#][^\\s)]*)?\\)`;
+  return sql<boolean>`${issueComments.body} ~ ${mentionLink}`;
+}
+
+/**
+ * Agent-owned work: an agent holds the issue, no human does, it is not a chat,
+ * and it is not waiting on this user's execution stage. Routine agent
+ * comments on these issues are not unread for humans.
+ */
+export function agentOwnedIssueForUserCondition(userId: string) {
+  return sql<boolean>`(
+    ${issues.assigneeAgentId} IS NOT NULL
+    AND ${issues.assigneeUserId} IS NULL
+    AND ${issues.conversationAgentId} IS NULL
+    AND NOT (
+      ${issues.status} = 'in_review'
+      AND COALESCE(${issues.executionState}->>'status', '') = 'pending'
+      AND COALESCE(${issues.executionState}->>'currentStageType', '') IN ('approval', 'review')
+      AND COALESCE(${issues.executionState}->'currentParticipant'->>'type', '') = 'user'
+      AND COALESCE(${issues.executionState}->'currentParticipant'->>'userId', '') = ${userId}
+    )
+  )`;
+}
+
+/** Written by a person, not by an agent, a run on an agent's behalf, or the system. */
+export function humanAuthoredCommentCondition() {
+  return sql<boolean>`(
+    ${issueComments.authorUserId} IS NOT NULL
+    AND ${issueComments.authorAgentId} IS NULL
+    AND ${issueComments.derivedAuthorAgentId} IS NULL
+  )`;
 }

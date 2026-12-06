@@ -111,7 +111,8 @@ export async function listIssueNavigationState(
     ), navigation_facts as (
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
-        ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind},
+        ${issues.assigneeUserId}, ${issues.assigneeAgentId}, ${issues.executionState},
+        ${issues.createdAt}, ${issues.originKind},
         comments.last_comment_at, comments.last_external_comment_at,
         ${issueReadStates.lastReadAt} as last_read_at
       from navigation_candidates c join unread_participants possible on possible.id = c.id
