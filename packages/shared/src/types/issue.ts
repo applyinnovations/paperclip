@@ -846,8 +846,9 @@ export interface IssueExecutionPolicy {
   authorizationPolicy?: TrustAuthorizationPolicy;
   /**
    * Maximum consecutive agent-initiated changes-requested rounds before the
-   * pending stage escalates to the responsible human. Null uses the server
-   * default. Human decisions reset the round counter.
+   * review loop escalates: to the return assignee's agent manager when one can
+   * be woken, otherwise to the responsible human. Null uses the server
+   * default. Human decisions and manager escalations reset the round counter.
    */
   maxReviewRounds?: number | null;
 }

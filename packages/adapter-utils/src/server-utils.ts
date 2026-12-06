@@ -544,7 +544,7 @@ type PaperclipWakeExecutionPrincipal = {
 };
 
 type PaperclipWakeExecutionStage = {
-  wakeRole: "reviewer" | "approver" | "executor" | null;
+  wakeRole: "reviewer" | "approver" | "executor" | "manager" | null;
   stageId: string | null;
   stageType: string | null;
   currentParticipant: PaperclipWakeExecutionPrincipal | null;
@@ -1662,7 +1662,8 @@ function normalizePaperclipWakeExecutionStage(
   const wakeRole =
     wakeRoleRaw === "reviewer" ||
     wakeRoleRaw === "approver" ||
-    wakeRoleRaw === "executor"
+    wakeRoleRaw === "executor" ||
+    wakeRoleRaw === "manager"
       ? wakeRoleRaw
       : null;
   const allowedActions = Array.isArray(stage.allowedActions)
@@ -3101,6 +3102,12 @@ function renderPaperclipWakePromptBody(
       lines.push(
         "You are waking because changes were requested in the execution workflow.",
         "Address the requested changes on this issue and resubmit when the work is ready.",
+        "",
+      );
+    } else if (executionStage.wakeRole === "manager") {
+      lines.push(
+        "You are waking because the agent review loop on this issue ran out of rounds and was escalated to you as the return assignee's manager.",
+        "Read the latest changes-requested decision, then re-scope the issue, reassign it to the return assignee to resubmit (the round counter has been reset), or cancel it.",
         "",
       );
     }

@@ -84,4 +84,13 @@ describe("ExecutionStageApprovalBanner", () => {
     const container = render(<ExecutionStageApprovalBanner issue={makeIssue(null)} currentUserId="board-user" />);
     expect(container.innerHTML).toBe("");
   });
+
+  it("renders nothing for a review handed to a human after agent rounds ran out", () => {
+    const exhausted = { currentStageType: "review", lastDecisionOutcome: "changes_requested", changesRequestedCount: 3 };
+    expect(getPendingExecutionStageApprovalId(makeIssue(exhausted))).toBeNull();
+    // A human's own changes request resets the counter: their re-review still links.
+    expect(getPendingExecutionStageApprovalId(makeIssue({ ...exhausted, changesRequestedCount: 0 }))).toBe(
+      "issue-stage:issue-1:stage-1",
+    );
+  });
 });
