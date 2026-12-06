@@ -12,7 +12,7 @@ import { taskInterruptionPresentation } from "../services/task-interruption-pres
 import { ProjectAccessDeniedError } from "../services/project-access-denial.js";
 import { issueService } from "../services/issues.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 describe("additive project access", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -22,7 +22,7 @@ describe("additive project access", () => {
     if (external) db = createDb(external);
     else { database = await startEmbeddedPostgresTestDatabase("agent-project-access-"); db = createDb(database.connectionString); }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   async function seed() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();

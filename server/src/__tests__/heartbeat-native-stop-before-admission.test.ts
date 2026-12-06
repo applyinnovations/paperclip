@@ -121,7 +121,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       admission.beforeReserve = undefined;
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
-      await db.$client.end();
+      await db.$client.end({ timeout: 1 });
     }
   }, 90_000);
 
@@ -150,7 +150,7 @@ describe.skipIf(!support.supported)("heartbeat native Stop before budget admissi
       await stop?.catch(() => undefined);
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
-      await db.$client.end();
+      await db.$client.end({ timeout: 1 });
     }
   }, 90_000);
 });

@@ -6,7 +6,7 @@ import {
   chatEndpoints, chatExternalPrincipals, chatGitHubReviews, chatMessageLinks, companies, companyMemberships, createDb,
   heartbeatRuns, heartbeatRunEvents, issueAttachments, issueComments, issues, runIdentityContexts, toolApplications, toolConnections, assets,
 } from "@paperclipai/db";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createInboundWakeups } from "../services/chat-channels/inbound/wakeups.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -39,7 +39,7 @@ describe("GitHub inbound steering", () => {
     vi.clearAllMocks();
     steer.mockReset();
   });
-  afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temporary); });
 
   async function fixture(provider: "github" | "slack" = "github") {
     const companyId = randomUUID(), userId = randomUUID();

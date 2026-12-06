@@ -32,6 +32,7 @@ import { pluginRegistryService } from "../services/plugin-registry.js";
 import { projectService } from "../services/projects.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -40,16 +41,13 @@ const support = await getEmbeddedPostgresTestSupport();
   "plugin workspace ownership",
   () => {
     let db: ReturnType<typeof createDb>,
-      stopDb: (() => Promise<void>) | undefined;
+      database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
     beforeAll(async () => {
-      const started =
-        await startEmbeddedPostgresTestDatabase("plugin-workspaces");
-      db = createDb(started.connectionString, { maxConnections: 1 });
-      stopDb = started.cleanup;
+      database = await startEmbeddedPostgresTestDatabase("plugin-workspaces");
+      db = createDb(database.connectionString, { maxConnections: 1 });
     });
     afterAll(async () => {
-      await db?.$client.end();
-      await stopDb?.();
+      await closeTestDatabase(db, database);
     });
     const fixture = (companyId?: string) =>
       createPluginWorkspaceFixture(db, companyId);

@@ -58,7 +58,7 @@ describe.skipIf(!support.supported)("sandbox provider schema reads", () => {
     db = createDb(temporary.connectionString);
   }, 120_000);
   beforeEach(async () => { vi.useFakeTimers({ toFake: ["Date"] }); await db.delete(plugins); });
-  afterEach(async () => { vi.useRealTimers(); await Promise.all(clients.splice(0).map(client => client.$client.end())); });
+  afterEach(async () => { vi.useRealTimers(); await Promise.all(clients.splice(0).map(client => client.$client.end({ timeout: 1 }))); });
   afterAll(async () => { await temporary?.cleanup(); });
 
   it("keeps runtime secret paths current without retransferring an unchanged schema", async () => {

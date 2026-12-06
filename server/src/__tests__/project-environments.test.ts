@@ -14,7 +14,7 @@ import { preparePluginWorkspace } from "../services/plugin-workspaces.js";
 import { projectRoutes } from "../routes/projects.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -25,7 +25,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     database = await startEmbeddedPostgresTestDatabase("project-environments");
     db = createDb(database.connectionString);
   }, 120_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
   beforeEach(async () => { await db.execute(sql`truncate companies, plugins, environments, instance_settings cascade`); });
 
   async function fixture() {

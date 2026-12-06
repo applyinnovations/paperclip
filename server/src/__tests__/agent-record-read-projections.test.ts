@@ -3,7 +3,7 @@ import { agents, companies, costEvents, createDb } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { agentRecordQueries } from "../lib/agent-records.js";
 import { agentService } from "../services/agents.js";
 
@@ -26,8 +26,7 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
   afterEach(() => { vi.useRealTimers(); });
 
   afterAll(async () => {
-    await db?.$client.end();
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
   });
 
   async function fixture() {
@@ -71,7 +70,7 @@ describe.skipIf(!support.supported)("agent roster read projections", () => {
         bytes: reads.reduce((n, event) => n + Number(event.responseValueBytes), 0), events };
     } finally {
       capture.flush();
-      await observed.$client.end();
+      await observed.$client.end({ timeout: 1 });
     }
   }
 

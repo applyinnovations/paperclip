@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveInstructionActor } from "../services/agent-instruction-authorization.js";
 import { readChatControlRecoveryStop } from "../services/chat-control-recovery-stop.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -16,7 +16,7 @@ describe.skipIf(!support.supported)("run authority read projections", () => {
     database = await startEmbeddedPostgresTestDatabase("run-authority-read-");
     db = createDb(database.connectionString);
   }, 60_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   async function fixture() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = randomUUID();

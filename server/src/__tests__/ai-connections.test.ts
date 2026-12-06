@@ -973,7 +973,7 @@ describe("managed AI connections", () => {
       await expect(aiConnectionService(unavailable).refreshQuotaCredential(row, original, new AbortController().signal)).rejects.toThrow();
       expect(request).not.toHaveBeenCalled();
       await expect(access(quotaCredentialRecoveryPath(companyId, row.grant.id))).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { await unavailable.$client.end(); request.mockRestore(); }
+    } finally { await unavailable.$client.end({ timeout: 1 }); request.mockRestore(); }
   });
 
   it.each(["reconnect", "same_value_new_epoch", "revoked"] as const)("lets %s win after a returned token's save rolls back", async change => {

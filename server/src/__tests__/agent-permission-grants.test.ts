@@ -8,7 +8,7 @@ import { activityLog, agents, authUsers, companies, companyMemberships, createDb
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import * as activityLogging from "../services/activity-log.js";
 
 describe("Board agent permission grants", () => {
@@ -18,7 +18,7 @@ describe("Board agent permission grants", () => {
     database = await startEmbeddedPostgresTestDatabase("agent-permission-grants-");
     db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   async function seed() {
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID();
