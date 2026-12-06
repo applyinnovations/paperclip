@@ -63,6 +63,7 @@ import {
   type SyncOperationTask,
 } from "./sync-operation-schedule.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
+import { repositoryGitHooksPostUploadCommand } from "./sandbox-repository-git-hooks.js";
 import {
   recordWorkspaceRestoreDiagnostic, withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep,
   type WorkspaceRestoreDiagnostic,
@@ -1772,6 +1773,8 @@ export async function prepareSandboxManagedRuntime(input: {
               workspaceFiles.push({ sourcePath: deletedManifest, targetPath: remoteDeletedManifest, kind: "file", access: "rw", writablePath: runtimeRootDir });
               workspacePostUploadCommands.push({ command: buildRemoveDeletedPathsCommand({ remoteDir: workspaceRemoteDir, manifestPath: remoteDeletedManifest }) });
             }
+            const hooksCommand = await repositoryGitHooksPostUploadCommand({ workspaceLocalDir: input.workspaceLocalDir, workspaceRemoteDir, rootIsRepository: Boolean(gitSnapshot), repositories });
+            if (hooksCommand) workspacePostUploadCommands.push(hooksCommand);
             workspaceUploadBytes += (await fs.stat(workspaceTarPath)).size;
           });
 
