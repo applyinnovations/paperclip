@@ -70,6 +70,7 @@ import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
+import { REVIEWED_SHA_RELAXED_ACTIVITY_ACTION } from "../services/reviewed-sha-relax.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -15952,14 +15953,26 @@ export function issueRoutes(
           previousExecutionPolicy,
           nextExecutionPolicy,
         ).length > 0;
+      // APP-3751: a manager may turn requireReviewedSha off on an issue that
+      // owns no PR; the guard decides and returns the relaxed stage ids.
+      let reviewedShaRelaxedStageIds: string[] | null = null;
       if (req.actor.type === "agent" && req.body.executionPolicy !== undefined) {
-        await assertAgentExecutionPolicyStagesNotRemoved(db, {
-          companyId: existing.companyId,
-          issueId: existing.id,
-          previousPolicy: previousExecutionPolicy,
-          nextPolicy: nextExecutionPolicy,
-          executionState: currentCycleExecutionState,
-        });
+        reviewedShaRelaxedStageIds =
+          (await assertAgentExecutionPolicyStagesNotRemoved(db, {
+            companyId: existing.companyId,
+            issueId: existing.id,
+            previousPolicy: previousExecutionPolicy,
+            nextPolicy: nextExecutionPolicy,
+            executionState: currentCycleExecutionState,
+            reviewedShaRelax: actor.agentId
+              ? {
+                  actorAgentId: actor.agentId,
+                  reason: commentBody,
+                  assigneeAgentId: existing.assigneeAgentId ?? null,
+                  returnAssignee: currentCycleExecutionState?.returnAssignee ?? null,
+                }
+              : undefined,
+          }))?.relaxedStageIds ?? null;
       }
 
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
@@ -16808,16 +16821,25 @@ export function issueRoutes(
                 ? null
                 : parseIssueExecutionState(lockedIssue.executionState);
               if (agentRemovingExecutionPolicyStages) {
-                await assertAgentExecutionPolicyStagesNotRemoved(
-                  tx as unknown as Db,
-                  {
-                    companyId: lockedIssue.companyId,
-                    issueId: lockedIssue.id,
-                    previousPolicy: lockedPreviousPolicy,
-                    nextPolicy: lockedNextPolicy,
-                    executionState: lockedCycleExecutionState,
-                  },
-                );
+                reviewedShaRelaxedStageIds =
+                  (await assertAgentExecutionPolicyStagesNotRemoved(
+                    tx as unknown as Db,
+                    {
+                      companyId: lockedIssue.companyId,
+                      issueId: lockedIssue.id,
+                      previousPolicy: lockedPreviousPolicy,
+                      nextPolicy: lockedNextPolicy,
+                      executionState: lockedCycleExecutionState,
+                      reviewedShaRelax: actor.agentId
+                        ? {
+                            actorAgentId: actor.agentId,
+                            reason: commentBody,
+                            assigneeAgentId: lockedIssue.assigneeAgentId ?? null,
+                            returnAssignee: lockedCycleExecutionState?.returnAssignee ?? null,
+                          }
+                        : undefined,
+                    },
+                  ))?.relaxedStageIds ?? null;
               }
               if (agentCompletingGatedIssue) {
                 const lockedRequiredPolicy =
@@ -17134,6 +17156,24 @@ export function issueRoutes(
           ...issueResponse,
           activeRecoveryAction: null,
         };
+      }
+      if (reviewedShaRelaxedStageIds) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: REVIEWED_SHA_RELAXED_ACTIVITY_ACTION,
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            stageIds: reviewedShaRelaxedStageIds,
+            reason: commentBody,
+          },
+        });
       }
       if (skipExecutionPolicy === true) {
         await logActivity(db, {
