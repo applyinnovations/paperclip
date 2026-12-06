@@ -10,6 +10,7 @@ import {
   waitForStartupDependency,
   type StartupWaitOptions,
 } from "../startup-dependency-wait.js";
+import { OidcIssuerBindingError } from "./oidc-issuer-binding.js";
 
 const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token", "/account-info"]);
 
@@ -93,7 +94,11 @@ export async function discoverOidc(config: OidcConfig) {
  */
 export function oidcPlugin(
   config: OidcConfig | null,
-  opts: { required?: boolean; startupWait?: StartupWaitOptions } = {},
+  opts: {
+    required?: boolean;
+    startupWait?: StartupWaitOptions;
+    assertIssuerBinding?: (config: OidcConfig) => Promise<void>;
+  } = {},
 ): BetterAuthPlugin {
   let available = false;
   return {
@@ -109,6 +114,7 @@ export function oidcPlugin(
     init: async (ctx) => {
       if (!config) return {};
       try {
+        await opts.assertIssuerBinding?.(config);
         const discovery = opts.required
           ? await waitForStartupDependency("oidc", () => discoverOidc(config), {
             attemptTimeoutMs: DISCOVERY_TIMEOUT_MS,
@@ -162,6 +168,12 @@ export function oidcPlugin(
         available = true;
         return result;
       } catch (error) {
+        if (error instanceof OidcIssuerBindingError) {
+          if (opts.required) throw new Error(`${error.message} Password sign-in is disabled, so Paperclip will not start.`);
+          // Better Auth's logger is redacted (oidcAccountOptions); the operator needs this message.
+          logger.error({ component: "oidc", providerId: config.providerId }, `${error.message} Local authentication remains available.`);
+          return {};
+        }
         const cause = describeErrorCause(error);
         if (opts.required) {
           throw new Error(
