@@ -9,6 +9,7 @@ import {
   configuredRunMcpServers,
   createRunMcpTokenCache,
   runMcpServerApplies,
+  sharedRunMcpTokenCache,
   type RunMcpServerConfig,
 } from "../services/run-mcp-servers.js";
 
@@ -39,7 +40,7 @@ function deny(res: Response, status: number, error: string) {
 export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
   const router = Router();
   const servers = deps.servers ?? (() => configuredRunMcpServers());
-  const tokens = deps.tokens ?? createRunMcpTokenCache({ fetch: deps.fetch });
+  const tokens = deps.tokens ?? (deps.fetch ? createRunMcpTokenCache({ fetch: deps.fetch }) : sharedRunMcpTokenCache());
   const upstreamFetch = deps.fetch ?? fetch;
   const lookupRun: RunLookup = deps.lookupRun ?? (async ({ runId, agentId, companyId }) => {
     const [row] = await db

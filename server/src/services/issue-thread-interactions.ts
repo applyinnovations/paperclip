@@ -232,6 +232,61 @@ async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; com
   await assertAgentRunWriteAllowed(tx, issue.companyId, actor);
 }
 
+/**
+ * A `connection-provider:<slug>` question asks the board to pick an external
+ * provider for an app. When the agent already reaches that app (a usable tool
+ * connection, the operator GitHub App or an operator-run MCP server), the
+ * question is a bogus prompt: refuse it and tell the agent why.
+ */
+async function refuseAlreadyConnectedProviderChoice(
+  db: Db,
+  issue: { id: string; companyId: string },
+  payload: unknown,
+  actor: InteractionActor,
+) {
+  const {
+    findConnectedProviderForQuestion,
+    providerChoiceQuestionServices,
+  } = await import("./satisfied-connection-intents.js");
+  if (!actor.agentId || providerChoiceQuestionServices(payload).length === 0) return;
+  const [owner] = await db
+    .select({ responsibleUserId: issues.responsibleUserId })
+    .from(issues)
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
+  const found = await findConnectedProviderForQuestion(db, {
+    companyId: issue.companyId,
+    agentId: actor.agentId,
+    responsibleUserId: owner?.responsibleUserId ?? null,
+    runId: actor.runId ?? null,
+    payload,
+  });
+  if (!found) return;
+  await logActivity(db, {
+    companyId: issue.companyId,
+    actorType: "agent",
+    actorId: actor.agentId,
+    agentId: actor.agentId,
+    runId: actor.runId ?? null,
+    action: "connection.request_suppressed",
+    entityType: "issue",
+    entityId: issue.id,
+    details: {
+      serviceSlug: found.serviceSlug,
+      interactionKind: "ask_user_questions",
+      runtimeAccess: found.access.kind,
+      ...(found.access.kind === "tool_connection" ? { connectionId: found.access.connectionId } : {}),
+      ...(found.access.kind === "run_mcp_server" ? { runMcpServer: found.access.serverName } : {}),
+      reason: "provider_already_connected",
+    },
+  });
+  throw conflict(
+    `${found.serviceSlug} is already connected for this agent, so no external provider choice is needed. `
+      + "Do not ask the user to connect it. If a call to it failed, treat that as a runtime, MCP or credential "
+      + "fault and report the exact error on the task.",
+    { code: "interaction_provider_already_connected", serviceSlug: found.serviceSlug },
+  );
+}
+
 type CreateInteractionOptions = {
   /** Keep independently owned pending cards actionable. Internal runtime bridges use this. */
   supersedePendingSiblingInteractions?: boolean;
@@ -5164,6 +5219,9 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      if (data.kind === "ask_user_questions" && actor.agentId) {
+        await refuseAlreadyConnectedProviderChoice(db, issue, data.payload, actor);
+      }
       const qualityItems = data.kind === "request_confirmation" && data.payload.qualityReview
         ? [data.payload] : data.kind === "request_item_verdicts"
           ? data.payload.items.filter(item => item.qualityReview) : [];
@@ -6792,8 +6850,13 @@ export function issueThreadInteractionService(
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.status, "pending"),
             // Completed work retains ordinary historical questions for later
-            // human answers. Cancellation and governed requests still expire.
-            issue.status === "done" ? sql`not ${historicalQuestionCondition()}` : undefined,
+            // human answers. Cancellation and governed requests still expire,
+            // and so does a provider choice: it has no use after the task.
+            issue.status === "done"
+              ? sql`not (${historicalQuestionCondition()} and not exists (
+                  select 1 from jsonb_array_elements(coalesce(${issueThreadInteractions.payload}->'questions', '[]'::jsonb)) as question
+                  where question->>'id' like 'connection-provider:%'))`
+              : undefined,
             // A routine offer is made after the task is done and stays open;
             // cancelling the task still withdraws it.
             issue.status === "done" ? ne(issueThreadInteractions.kind, "suggest_routine") : undefined,
