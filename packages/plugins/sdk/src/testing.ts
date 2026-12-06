@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createIssueThreadInteractionSchema, parseReviewedSha, parseReviewedShas, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
+  RunStartupStage,
   PaperclipPluginManifestV1,
   PluginCapability,
   PluginEventType,
@@ -34,6 +35,10 @@ import type {
   ScopeKey,
   ToolResult,
   ToolRunContext,
+  ToolRunConnection,
+  ConnectorToolRunContext,
+  ConnectorToolListConnection,
+  ConnectorToolDescriptor,
   PluginWorkspace,
   PluginExecutionWorkspaceMetadata,
   AgentSession,
@@ -47,6 +52,7 @@ import type {
   PrincipalType,
 } from "./types.js";
 import { NOOP_PLUGIN_TRACER } from "./types.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, type PluginWakeRefusalData } from "./protocol.js";
 import type {
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
@@ -76,6 +82,7 @@ import type {
   PluginPerformActionActorContext,
   PluginPerformActionContext,
 } from "./protocol.js";
+import { validateProjectSnapshotRequest } from "./protocol.js";
 
 export interface TestHarnessOptions {
   /** Plugin manifest used to seed capability checks and metadata. */
@@ -158,12 +165,24 @@ export interface TestHarness {
   ): Promise<T>;
   /** Execute a registered tool handler via `ctx.tools.execute(...)`. */
   executeTool<T = ToolResult>(name: string, params: unknown, runCtx?: Partial<ToolRunContext>): Promise<T>;
+  /** Execute a `ctx.connectors.register(...)` handler on a test connection. */
+  executeConnectorTool<T = ToolResult>(
+    appSlug: string,
+    toolName: string,
+    params: unknown,
+    connection?: Partial<ToolRunConnection>,
+    runCtx?: Partial<ToolRunContext>,
+  ): Promise<T>;
+  /** Call a `ctx.connectors.listTools(...)` handler for a test connection. */
+  listConnectorTools(appSlug: string, connection?: Partial<ConnectorToolListConnection>): Promise<ConnectorToolDescriptor[]>;
   /** Read raw in-memory state for assertions. */
   getState(input: ScopeKey): unknown;
   /** Simulate a streaming event arriving for an active session. */
   simulateSessionEvent(sessionId: string, event: Omit<AgentSessionEvent, "sessionId">): void;
   logs: TestHarnessLogEntry[];
   activity: Array<{ message: string; entityType?: string; entityId?: string; metadata?: Record<string, unknown> }>;
+  /** Startup stages reported through `ctx.environmentTasks.reportStartupStage`, in order. */
+  startupStageReports: Array<{ taskId: string; stage: RunStartupStage }>;
   metrics: Array<{ name: string; value: number; tags?: Record<string, string> }>;
   telemetry: Array<{ eventName: string; dimensions?: Record<string, string | number | boolean> }>;
   dbQueries: Array<{ sql: string; params?: unknown[] }>;
@@ -512,6 +531,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
 
   const logs: TestHarnessLogEntry[] = [];
   const activity: TestHarness["activity"] = [];
+  const startupStageReports: TestHarness["startupStageReports"] = [];
   const metrics: TestHarness["metrics"] = [];
   const telemetry: TestHarness["telemetry"] = [];
   const dbQueries: TestHarness["dbQueries"] = [];
@@ -613,6 +633,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     (params: Record<string, unknown>, context: PluginPerformActionContext) => Promise<unknown>
   >();
   const toolHandlers = new Map<string, (params: unknown, runCtx: ToolRunContext) => Promise<ToolResult>>();
+  const connectorToolHandlers = new Map<string, (params: unknown, runCtx: ConnectorToolRunContext) => Promise<ToolResult>>();
+  const connectorToolListers = new Map<string, (connection: ConnectorToolListConnection) => Promise<ConnectorToolDescriptor[]>>();
 
   function localFolderKey(companyId: string, folderKey: string): string {
     return `${companyId}:${folderKey}`;
@@ -710,6 +732,32 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       .map(([blockedIssueId]) => summarize(blockedIssueId))
       .filter((value): value is NonNullable<typeof value> => value !== null);
     return { blockedBy, blocks };
+  }
+
+  /**
+   * Mirror the host's wake rules, including how it reports a refusal: a
+   * `JsonRpcCallError` with code `WAKE_REFUSED` and typed `data`.
+   */
+  function assertHarnessIssueWakeable(record: Issue): void {
+    const refuse = (message: string, data: Omit<PluginWakeRefusalData, "kind" | "issueId" | "issueIdentifier">): never => {
+      throw new JsonRpcCallError({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message,
+        data: { kind: "wake_refused", issueId: record.id, issueIdentifier: record.identifier, ...data },
+      });
+    };
+    if (!record.assigneeAgentId) refuse("Issue has no assigned agent to wake", { reason: "no_assignee" });
+    if (["backlog", "done", "cancelled"].includes(record.status)) {
+      refuse(`Issue is not wakeable in status: ${record.status}`, { reason: "not_wakeable_status", status: record.status });
+    }
+    const unresolved = issueRelationSummary(record.id).blockedBy.filter((blocker) => blocker.status !== "done");
+    if (unresolved.length > 0) {
+      refuse("Issue is blocked by unresolved blockers", {
+        reason: "blocked_by_unresolved_blockers",
+        blockerIssueIds: unresolved.map((blocker) => blocker.id),
+        blockerIdentifiers: unresolved.map((blocker) => blocker.identifier ?? null),
+      });
+    }
   }
 
   const defaultPluginOriginKind: PluginIssueOriginKind = `plugin:${manifest.id}`;
@@ -1005,6 +1053,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         activity.push(entry);
       },
     },
+    environmentTasks: {
+      async reportStartupStage(input) {
+        requireCapability(manifest, capabilitySet, "environment.drivers.register");
+        startupStageReports.push({ ...input });
+      },
+    },
     state: {
       async get(input) {
         requireCapability(manifest, capabilitySet, "plugin.state.read");
@@ -1084,6 +1138,21 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const project = projects.get(projectId);
         if (!isInCompany(project, companyId) || project.archivedAt) throw new Error("Project instance secrets unavailable");
         return structuredClone(projectInstanceSecrets.get(JSON.stringify([companyId, projectId])) ?? {});
+      },
+      async readSnapshots(projectIds, companyId, entityType) {
+        requireCapability(manifest, capabilitySet, "projects.read");
+        requireCapability(manifest, capabilitySet, "project.workspaces.read");
+        requireCapability(manifest, capabilitySet, "projects.instance-secrets");
+        requireCompanyId(companyId);
+        validateProjectSnapshotRequest(projectIds, entityType);
+        return Promise.all(projectIds.map(async projectId => {
+          const project = await ctx.projects.get(projectId, companyId);
+          if (!project || project.archivedAt) throw new Error("Project snapshot unavailable");
+          const [entity] = await ctx.entities.list({ entityType, scopeKind: "company", scopeId: companyId, externalId: projectId, limit: 1 });
+          const instanceSecrets = await ctx.projects.getInstanceSecrets(projectId, companyId);
+          const workspaces = await ctx.projects.listWorkspaces(projectId, companyId);
+          return { projectId, workspaces, entity: entity ?? null, instanceSecrets };
+        }));
       },
       async list(input) {
         requireCapability(manifest, capabilitySet, "projects.read");
@@ -1776,12 +1845,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         requireCapability(manifest, capabilitySet, "issues.wakeup");
         const record = issues.get(issueId);
         if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-        if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-        if (["backlog", "done", "cancelled"].includes(record.status)) {
-          throw new Error(`Issue is not wakeable in status: ${record.status}`);
-        }
-        const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+        assertHarnessIssueWakeable(record);
         return { queued: true, runId: randomUUID() };
       },
       async requestWakeups(issueIds, companyId) {
@@ -1790,12 +1854,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         for (const issueId of issueIds) {
           const record = issues.get(issueId);
           if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-          if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-          if (["backlog", "done", "cancelled"].includes(record.status)) {
-            throw new Error(`Issue is not wakeable in status: ${record.status}`);
-          }
-          const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+          assertHarnessIssueWakeable(record);
           results.push({ issueId, queued: true, runId: randomUUID() });
         }
         return results;
@@ -2615,6 +2674,16 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         toolHandlers.set(name, fn);
       },
     },
+    connectors: {
+      register(appSlug, toolName, fn) {
+        requireCapability(manifest, capabilitySet, "connectors.provide");
+        connectorToolHandlers.set(`${appSlug}\u0000${toolName}`, fn);
+      },
+      listTools(appSlug, fn) {
+        requireCapability(manifest, capabilitySet, "connectors.provide");
+        connectorToolListers.set(appSlug, fn);
+      },
+    },
     metrics: {
       async write(name, value, tags) {
         requireCapability(manifest, capabilitySet, "metrics.write");
@@ -2771,6 +2840,41 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       };
       return await handler(params, ctxToPass) as T;
     },
+    async executeConnectorTool<T = ToolResult>(
+      appSlug: string,
+      toolName: string,
+      params: unknown,
+      connection: Partial<ToolRunConnection> = {},
+      runCtx: Partial<ToolRunContext> = {},
+    ) {
+      const handler = connectorToolHandlers.get(`${appSlug}\u0000${toolName}`);
+      if (!handler) throw new Error(`No connector tool handler registered for '${appSlug}/${toolName}'`);
+      return await handler(params, {
+        agentId: runCtx.agentId ?? "agent-test",
+        runId: runCtx.runId ?? randomUUID(),
+        companyId: runCtx.companyId ?? "company-test",
+        projectId: runCtx.projectId ?? "project-test",
+        connection: {
+          id: connection.id ?? "connection-test",
+          appSlug,
+          methodKey: connection.methodKey ?? "default",
+          grantId: connection.grantId ?? "grant-test",
+          settings: connection.settings ?? {},
+          ...(connection.credential ? { credential: connection.credential } : {}),
+        },
+      }) as T;
+    },
+    async listConnectorTools(appSlug: string, connection: Partial<ConnectorToolListConnection> = {}) {
+      const lister = connectorToolListers.get(appSlug);
+      if (!lister) throw new Error(`No connector tool list handler registered for '${appSlug}'`);
+      return lister({
+        id: connection.id ?? "connection-test",
+        appSlug,
+        methodKey: connection.methodKey ?? "default",
+        settings: connection.settings ?? {},
+        ...(connection.credential ? { credential: connection.credential } : {}),
+      });
+    },
     getState(input) {
       return state.get(stateMapKey(input));
     },
@@ -2781,6 +2885,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
     },
     logs,
     activity,
+    startupStageReports,
     metrics,
     telemetry,
     dbQueries,

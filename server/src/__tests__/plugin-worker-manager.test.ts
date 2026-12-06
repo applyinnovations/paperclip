@@ -1,10 +1,14 @@
+import { withPluginWorkspaceReplay } from "../services/plugin-workspace-replay-context.js";
+import { currentPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { Company, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   createHostClientHandlers,
+  isPluginWakeRefusal,
   JsonRpcCallError,
+  JSONRPC_ERROR_CODES,
   PLUGIN_RPC_ERROR_CODES,
   type HostServices,
   type HostToWorkerMethods,
@@ -28,6 +32,7 @@ vi.mock("../middleware/logger.js", () => {
 
 import { logger } from "../middleware/logger.js";
 import { PluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../services/plugin-worker-unavailable-error.js";
+import { PluginWakeRefusedError } from "../services/plugin-wake-refusal.js";
 import { withRunExecutionTiming } from "../services/execution-preparation-timing.js";
 import {
   appendStderrExcerpt,
@@ -335,6 +340,40 @@ describe("plugin-worker-manager stderr failure context", () => {
     } finally { await handle.stop().catch(() => undefined); }
   });
 
+  it("keeps the provider request identity while scoping reservation replay Git access to project consent", async () => {
+    const projectGit = vi.fn(async (_params: unknown, context: { invocationScope?: { projectGit?: { runId?: string } } }) => {
+      if (context.invocationScope?.projectGit?.runId) throw new Error("Active task run is unavailable");
+      return "project-consent";
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "projects.resolveGitCredential": projectGit as never },
+    });
+    const scope = { pluginId: "test.plugin", companyId: "company-a", projectId: "project-a",
+      projectWorkspaceId: "source-a", executionWorkspaceId: "workspace-a" };
+    const params = { companyId: scope.companyId, projectId: scope.projectId, executionWorkspaceId: scope.executionWorkspaceId,
+      params: { mode: "echo", requestedCompanyId: scope.companyId, hostMethod: "projects.resolveGitCredential" },
+      runId: "stopped-run", agentId: "agent-a", operation: { kind: "prepare", source: { id: scope.projectWorkspaceId } } };
+    try {
+      await handle.start();
+      for (const method of ["workspacePrepare", "workspaceOperation"] as const) {
+        const call = () => handle.call(method, params as never);
+        await expect(call()).rejects.toThrow("Active task run is unavailable");
+        await expect(withPluginWorkspaceReplay({ ...scope, projectId: "another-project" }, call))
+          .rejects.toThrow("Active task run is unavailable");
+        await expect(withPluginWorkspaceReplay(scope, call)).resolves.toEqual({
+          identity: { runId: "stopped-run", agentId: "agent-a" }, credential: "project-consent",
+        });
+        expect(projectGit).toHaveBeenLastCalledWith(
+          { companyId: scope.companyId, projectId: scope.projectId, workspaceId: scope.projectWorkspaceId },
+          expect.objectContaining({ invocationScope: { companyId: scope.companyId,
+            projectGit: { projectId: scope.projectId, workspaceId: scope.projectWorkspaceId, operation: "prepare" } } }),
+        );
+      }
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
   it("passes performAction invocation scope to nested worker host calls", async () => {
     const companiesGet = vi.fn(async (
       params: { companyId: string },
@@ -380,11 +419,38 @@ describe("plugin-worker-manager stderr failure context", () => {
       });
       expect(companiesGet).toHaveBeenCalledWith(
         { companyId: "company-a" },
-        { invocationScope: { companyId: "company-a" }, traceparent: undefined, providerSpanBudget: { remaining: 256 } },
+        { invocationScope: { companyId: "company-a", agentOrigin: { agentId: "agent-1", runId: "run-1" } }, traceparent: undefined, providerSpanBudget: { remaining: 256 } },
       );
     } finally {
       await handle.stop().catch(() => undefined);
     }
+  });
+
+  it("binds nested host operations to the initiating agent and refuses proactive fallback during its invocation", async () => {
+    const companiesGet = vi.fn(async () => {
+      await Promise.resolve();
+      return currentPluginInteractionOrigin();
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      proactiveCompanyScopes: ["company-a"], hostHandlers: { "companies.get": companiesGet as never },
+    });
+    try {
+      await handle.start();
+      const input = { toolName: "probe", parameters: { mode: "echo", requestedCompanyId: "company-a" },
+        runContext: { companyId: "company-a", agentId: "agent-a", runId: "run-a" } };
+      await expect(handle.call("executeTool", input as HostToWorkerMethods["executeTool"][0])).resolves.toEqual({
+        companyId: "company-a", agentId: "agent-a", runId: "run-a",
+      });
+      expect(currentPluginInteractionOrigin()).toBeUndefined();
+      const calls = companiesGet.mock.calls.length;
+      await expect(handle.call("executeTool", { ...input, parameters: { ...input.parameters, mode: "missing" } } as HostToWorkerMethods["executeTool"][0]))
+        .rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+      await expect(handle.call("executeTool", { ...input, parameters: { ...input.parameters, mode: "unknown" } } as HostToWorkerMethods["executeTool"][0]))
+        .rejects.toMatchObject({ code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED });
+      expect(companiesGet).toHaveBeenCalledTimes(calls);
+    } finally { await handle.stop().catch(() => undefined); }
   });
 
   it("passes echoed invocation scope to worker-to-host handlers", async () => {
@@ -568,6 +634,96 @@ describe("plugin-worker-manager stderr failure context", () => {
   });
 });
 
+
+describe("plugin host handler refusals vs faults (APP-2766)", () => {
+  function startWakeHandle(requestWakeup: (params: unknown) => Promise<unknown>) {
+    return createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT,
+      manifest: TEST_MANIFEST,
+      config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: { "issues.requestWakeup": requestWakeup as never },
+    });
+  }
+  const wakeCall = {
+    key: "probe",
+    companyId: "company-1",
+    params: {
+      mode: "echo",
+      requestedCompanyId: "company-1",
+      hostMethod: "issues.requestWakeup",
+      hostParams: { companyId: "company-1", issueId: "issue-1" },
+    },
+  } as HostToWorkerMethods["getData"][0];
+  const hostHandlerErrorLogs = () =>
+    vi.mocked(logger.error).mock.calls.filter(([, msg]) => msg === "host handler error");
+
+  it("logs a blocked-issue wake refusal below error with issueId and reason, and returns WAKE_REFUSED data", async () => {
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
+        reason: "blocked_by_unresolved_blockers",
+        issueId: "issue-1",
+        issueIdentifier: "APP-1",
+        blockerIssueIds: ["issue-2"],
+        blockerIdentifiers: ["APP-2"],
+      });
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected refusal"); },
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(JsonRpcCallError);
+      expect(err).toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message: "Issue is blocked by unresolved blockers",
+        data: {
+          kind: "wake_refused",
+          reason: "blocked_by_unresolved_blockers",
+          issueId: "issue-1",
+          blockerIdentifiers: ["APP-2"],
+        },
+      });
+      expect(isPluginWakeRefusal(err)).toBe(true);
+      expect(hostHandlerErrorLogs()).toHaveLength(0);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "issues.requestWakeup",
+          issueId: "issue-1",
+          code: "blocked_by_unresolved_blockers",
+        }),
+        "host handler refused wake request",
+      );
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
+  it("still logs a real host handler fault at error with an internal error code", async () => {
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new Error("connection reset");
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected failure"); },
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({ code: JSONRPC_ERROR_CODES.INTERNAL_ERROR, message: "connection reset" });
+      expect(isPluginWakeRefusal(err)).toBe(false);
+      expect(hostHandlerErrorLogs()).toEqual([
+        [{ method: "issues.requestWakeup", err: "connection reset" }, "host handler error"],
+      ]);
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+});
 
 describe("plugin host company context guards", () => {
   it("rejects config and secret calls without host-issued company context before host services run", async () => {
@@ -1334,6 +1490,64 @@ describe("plugin worker manager setup-token pty route gate", () => {
     } finally {
       await handle.stop().catch(() => undefined);
     }
+  });
+
+  it("retains the opening company for scoped host calls during input, stop, and close", async () => {
+    const stages: string[] = [];
+    const handle = makeLoginPtyHandle({ hostHandlers: { "companies.get": async (
+      params: { companyId: string; stage: string }, context?: { invocationScope?: { companyId?: string } },
+    ) => {
+      if (context?.invocationScope?.companyId !== params.companyId || params.companyId !== "company-1") throw new Error("Host company scope denied");
+      stages.push(params.stage);
+      return { id: params.companyId };
+    } } });
+    try {
+      await handle.start();
+      const session = await handle.openLoginPtySession(ptyOpenInput({ probeLifecycle: true }));
+      session.write("browser-code");
+      await vi.waitFor(() => expect(stages).toEqual(["loginPtyInput"]));
+      session.kill();
+      await vi.waitFor(() => expect(stages).toEqual(["loginPtyInput", "loginPtyStop"]));
+      await session.close();
+      expect(stages).toEqual(["loginPtyInput", "loginPtyStop", "loginPtyClose"]);
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
+  it("fails the login when input delivery is unconfirmed", async () => {
+    const handle = makeLoginPtyHandle();
+    try {
+      await handle.start();
+      const session = await handle.openLoginPtySession(ptyOpenInput({ rejectInput: true }));
+      session.write("browser-code");
+      await expect(session.wait()).resolves.toEqual({ exitCode: null });
+      await session.close();
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
+  it("joins an in-flight close after input failure before releasing the login", async () => {
+    let releaseClose!: () => void;
+    const heldClose = new Promise<void>(resolve => { releaseClose = resolve; });
+    let closeCalls = 0;
+    const handle = makeLoginPtyHandle({ hostHandlers: { "companies.get": async (params: { stage: string }) => {
+      if (params.stage === "loginPtyClose") { closeCalls++; await heldClose; }
+      return { id: "company-1" };
+    } } });
+    try {
+      await handle.start();
+      const session = await handle.openLoginPtySession(ptyOpenInput({ rejectInput: true, probeLifecycle: true }));
+      session.write("browser-code");
+      await expect(session.wait()).resolves.toEqual({ exitCode: null });
+      await vi.waitFor(() => expect(closeCalls).toBe(1));
+      let completed = 0;
+      const first = session.close().then(() => { completed++; });
+      const second = session.close().then(() => { completed++; });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(completed).toBe(0);
+      releaseClose();
+      await Promise.all([first, second]);
+      expect(completed).toBe(2);
+      expect(closeCalls).toBe(1);
+    } finally { releaseClose(); await handle.stop().catch(() => undefined); }
   });
 
   it("terminalizes the route when the cumulative output passes the per-route bound", async () => {

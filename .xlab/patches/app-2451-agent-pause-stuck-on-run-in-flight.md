@@ -50,3 +50,18 @@ to complete.
   and company reconciles keep the existing finish-then-resume behaviour.
 
 No schema change (`pendingSince` lives in the `lifecycleOperation` JSON).
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream's checkpoint already names what a pending Stop waits for:
+`agentExecutionStopBlocker()` returns a reason, the driver returns
+`{ pending: reason }`, and the store records `pendingReason` and
+`pendingPasses` with a growing retry delay. That supersedes this patch's
+`ExecutionStopBlocker` / `onBlocked` / `LifecyclePending` reporting, which is
+dropped; the worker now passes upstream's reason through as `waitingFor`
+(host: the blocker code or `host_step_pending`, plugin: `plugin_step_pending`)
+and logs it once when the wait begins. The rest is carried on top of
+upstream's interface: the 30-minute pending ceiling (`pendingSince`, recorded
+alongside upstream's `pendingReason`), parking in any phase, the cause-chain
+`lifecycleFailureCode` (after upstream's AI-connection classification),
+`lifecycleErrorShape`, and the superseding resume.

@@ -13,4 +13,8 @@ Extends `unified-board-approvals.md`. On APP-1974 the card showed only backgroun
 - `ui/src/components/ExecutionStageApprovalCard.tsx`: the Reviewed-SHA badge and `Open issue` link.
 - Tests: new `server/src/__tests__/execution-stage-approval-pull-requests.test.ts`; one appended Postgres test in `execution-stage-approvals.test.ts` (needs that file's private seeding helpers); additions to `approval-board.test.ts` and `Approvals.test.tsx`.
 
+## Why `keep-minimal`
+
+Every line it changes is in the fork's own Board approval card and projection (`unified-board-approvals.md`), not in upstream code: the PR ordering has to sit in the projection that builds `pullRequests`, and the link in the card that renders it. There is no upstream function to keep a seam away from, and it cannot go upstream without that card.
+
 Drop this record together with `unified-board-approvals.md` if upstream ships an equivalent Board approval card.

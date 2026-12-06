@@ -176,8 +176,8 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
         mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
       recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
     });
-    deps.wakeQueue.createAdmissionTransactionScope.mockImplementation(admission.createAdmissionTransactionScope);
-    deps.wakeQueue.admitWakeBehindIssueExecution.mockImplementation(admission.admitWakeBehindIssueExecution);
+    deps.wakeQueue.preflightIssueWake.mockImplementation(admission.preflightIssueWake);
+    deps.wakeQueue.admitIssueWake.mockImplementation(admission.admitIssueWake);
     return { deps, queue: createHeartbeatQueue(owner, deps) };
   }
   /** Real admission dispatches on behalf of the blocker's responsible user. */

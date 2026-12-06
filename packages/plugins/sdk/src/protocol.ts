@@ -1,7 +1,7 @@
-import type { PluginWorkspaceParams, PluginWorkspaceResult } from "./workspace-provider.js";
+import type { PluginWorkspaceParams, PluginWorkspacePrepareParams, PluginWorkspacePrepareResult, PluginWorkspaceResult } from "./workspace-provider.js";
 import type { PluginEnvironmentTaskParams, PluginEnvironmentTaskResult } from "./environment-tasks.js";
 import type { PluginAgentRuntimeState, PluginAgentRuntimeIdentity } from "./types.js";
-import type { AgentLifecycleRequest, AgentLifecycleResult } from "@paperclipai/shared";
+import type { AgentLifecycleRequest, AgentLifecycleResult, RunStartupStage } from "@paperclipai/shared";
 import type { AiConnectionRouterRequest, AiConnectionRouterResult } from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
@@ -26,6 +26,7 @@ import type {
   PluginLauncherRenderContextSnapshot,
   PluginLauncherRenderEnvironment,
   PluginStateScopeKind,
+  PluginEntityQuery,
   Company,
   Project,
   Issue,
@@ -71,6 +72,7 @@ import type {
   PluginJobContext,
   PluginExecutionWorkspaceMetadata,
   PluginWorkspace,
+  PluginProjectSnapshot,
   ToolRunContext,
   ToolResult,
   PluginLocalFolderListing,
@@ -278,12 +280,61 @@ export const PLUGIN_RPC_ERROR_CODES = {
    * `multiCompanyConfig: true` on its definition.
    */
   CROSS_TENANT_CONFIG: -32006,
+  /**
+   * The host declined an issue wake request for an expected reason (blocked
+   * by unresolved blockers, no assignee, status not wakeable, budget block).
+   * This is a refusal, not a fault: retrying the same request without a
+   * state change will be refused again. `error.data` is a
+   * {@link PluginWakeRefusalData}. The message stays human-readable and
+   * matches the text earlier hosts sent with `INTERNAL_ERROR`.
+   */
+  WAKE_REFUSED: -32007,
   /** A catch-all for errors that do not fit other categories. */
   UNKNOWN: -32099,
 } as const;
 
 export type PluginRpcErrorCode =
   (typeof PLUGIN_RPC_ERROR_CODES)[keyof typeof PLUGIN_RPC_ERROR_CODES];
+
+/** Why the host declined an `issues.requestWakeup(s)` call. */
+export type PluginWakeRefusalReason =
+  | "no_assignee"
+  | "not_wakeable_status"
+  | "blocked_by_unresolved_blockers"
+  | "budget_blocked";
+
+/**
+ * Structured `error.data` carried by a `WAKE_REFUSED` JSON-RPC error.
+ */
+export interface PluginWakeRefusalData {
+  kind: "wake_refused";
+  reason: PluginWakeRefusalReason;
+  issueId: string;
+  issueIdentifier?: string | null;
+  /** Set for `not_wakeable_status`. */
+  status?: string;
+  /** Set for `blocked_by_unresolved_blockers`. */
+  blockerIssueIds?: string[];
+  /** Set for `blocked_by_unresolved_blockers`; null where a blocker has no identifier. */
+  blockerIdentifiers?: (string | null)[];
+}
+
+/**
+ * True when `err` is the host's typed refusal of a wake request (code
+ * `WAKE_REFUSED`). A refusal means "don't retry until the issue changes";
+ * any other error from `requestWakeup(s)` is a failure that may be retried.
+ * Hosts older than this SDK send refusals as `INTERNAL_ERROR` and this
+ * returns false for them.
+ */
+export function isPluginWakeRefusal(
+  err: unknown,
+): err is { code: typeof PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED; message: string; data: PluginWakeRefusalData } {
+  if (typeof err !== "object" || err === null) return false;
+  const candidate = err as { code?: unknown; data?: unknown };
+  if (candidate.code !== PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED) return false;
+  const data = candidate.data as { kind?: unknown; issueId?: unknown } | null | undefined;
+  return typeof data === "object" && data !== null && data.kind === "wake_refused" && typeof data.issueId === "string";
+}
 
 // ---------------------------------------------------------------------------
 // Invocation scope metadata
@@ -295,6 +346,7 @@ export type PluginRpcErrorCode =
  */
 export interface PluginInvocationScope {
   companyId: string;
+  agentOrigin?: { agentId: string; runId?: string | null };
   projectGit?: { projectId: string; workspaceId?: string; runId?: string; agentId?: string; operation?: "prepare" | "inspect" | "remove" };
 }
 
@@ -313,6 +365,15 @@ export interface PluginInvocationContext {
    * forge a parent.
    */
   traceparent?: string;
+}
+
+export function validateProjectSnapshotRequest(projectIds: unknown, entityType: unknown): void {
+  if (!Array.isArray(projectIds) || !projectIds.length || projectIds.length > 64 ||
+      new Set(projectIds).size !== projectIds.length ||
+      projectIds.some(id => typeof id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) ||
+      typeof entityType !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(entityType)) {
+    throw new Error("Invalid project snapshot scope");
+  }
 }
 
 /**
@@ -479,6 +540,23 @@ export interface ExecuteToolParams {
   parameters: unknown;
   /** Agent run context. */
   runContext: ToolRunContext;
+  /** For a plugin connector tool: the app slug as declared in the manifest. */
+  appSlug?: string;
+}
+
+/**
+ * Input for the `listConnectorTools` RPC method: the tools a dynamic plugin
+ * connector offers for one connection.
+ */
+export interface ListConnectorToolsParams {
+  /** The company of the connection; host calls made while listing are scoped to it. */
+  companyId: string;
+  appSlug: string;
+  connection: import("./types.js").ConnectorToolListConnection;
+}
+
+export interface ListConnectorToolsResult {
+  tools: import("./types.js").ConnectorToolDescriptor[];
 }
 
 export interface PluginExternalObjectUrlCandidate {
@@ -652,6 +730,11 @@ export interface PluginEnvironmentRunnerIngressEndpointParams
 }
 
 export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDriverBaseParams {
+  /** Omitted means ordinary execution. A login allocation targets a saved agent,
+   * requires requestedExpiresAt, and releases only that login, never its computer. */
+  purpose?: "run" | "login";
+  /** Host-resolved fixed command identity for a login allocation. */
+  loginCommandKey?: PluginLoginCommandKey;
   runId: string;
   creationOperationId?: string;
   /** Explicit platform probes may request a provider-owned immutable snapshot
@@ -682,6 +765,7 @@ export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDr
    * lifetime.
    */
   requestedExpiresAt?: string | null;
+  runnerLifecyclePolicy?: { mode: "warm"; idleTimeoutMs: number };
 }
 
 export interface PluginEnvironmentResumeLeaseParams extends PluginEnvironmentDriverBaseParams {
@@ -1092,6 +1176,8 @@ export type PluginLoginCommandKey = "claude" | "codex" | "grok";
 
 /** The open request for one live login pseudo-terminal. The worker registers the terminal by `hostRouteId`. */
 export interface PluginLoginPtyOpenParams {
+  /** Independent absolute deadline, required by providers hosting login on an existing computer. */
+  expiresAt?: string;
   /** The host-owned opaque route identifier. The worker registers the terminal by it. */
   hostRouteId: string;
   /** The environment driver key, for the worker sandbox scope. It routes the worker; it confers no command authority. */
@@ -1123,20 +1209,42 @@ export interface PluginLoginPtyOpenResult {
 
 /** The input request. It carries the worker session identifier and the raw input bytes. */
 export interface PluginLoginPtyInputParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
+  /** Stable identity of this input write. Retries retain the identity and bytes. */
+  inputId?: string;
   /** The worker session identifier that the open reply returned. */
   workerSessionId: string;
   /** The raw input bytes to write to the terminal. */
   data: string;
 }
 
+/** Read the fixed result of a bound login allocation; never an arbitrary path. */
+export interface PluginLoginPtyReadCredentialParams {
+  driverKey: string;
+  companyId: string;
+  environmentId: string;
+  providerLeaseId: string;
+  loginCommandKey: PluginLoginCommandKey;
+}
+
+export interface PluginLoginPtyReadCredentialResult {
+  kind: "auth-file";
+  content: string;
+}
+
 /** The stop request. It carries the worker session identifier. */
 export interface PluginLoginPtyStopParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
   /** The worker session identifier that the open reply returned. */
   workerSessionId: string;
 }
 
 /** The close request. The host route identifier is the authoritative key. */
 export interface PluginLoginPtyCloseParams {
+  /** Host-bound company context for provider callbacks during this lifecycle call. */
+  companyId?: string;
   /**
    * The host-owned opaque route identifier. This is the authoritative close key,
    * so the host closes the terminal even when no worker session identifier
@@ -1410,6 +1518,7 @@ export interface HostToWorkerMethods {
   performAction: [params: PerformActionParams, result: unknown];
   /** @see PLUGIN_SPEC.md §13.10 */
   executeTool: [params: ExecuteToolParams, result: ToolResult];
+  listConnectorTools: [params: ListConnectorToolsParams, result: ListConnectorToolsResult];
   detectExternalObjects: [
     params: DetectExternalObjectsParams,
     result: DetectExternalObjectsResult,
@@ -1427,6 +1536,7 @@ export interface HostToWorkerMethods {
     params: PluginEnvironmentValidateConfigParams,
     result: PluginEnvironmentValidationResult,
   ];
+  workspacePrepare: [params: PluginWorkspacePrepareParams, result: PluginWorkspacePrepareResult];
   workspaceOperation: [params: PluginWorkspaceParams, result: PluginWorkspaceResult];
   environmentTask: [params: PluginEnvironmentTaskParams, result: PluginEnvironmentTaskResult];
   environmentProbe: [
@@ -1504,6 +1614,8 @@ export interface HostToWorkerMethods {
   ];
   /** Write delayed input to a live login pseudo-terminal, keyed by the worker session identifier. */
   loginPtyInput: [params: PluginLoginPtyInputParams, result: void];
+  /** Read the fixed credential artifact after the bound login process succeeds. */
+  loginPtyReadCredential: [params: PluginLoginPtyReadCredentialParams, result: PluginLoginPtyReadCredentialResult];
   /** Stop a live login pseudo-terminal child, keyed by the worker session identifier. */
   loginPtyStop: [params: PluginLoginPtyStopParams, result: void];
   /** Close a live login pseudo-terminal by the host route identifier and return a bound acknowledgement. */
@@ -1549,10 +1661,12 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "handleApiRequest",
   "agentLifecycle",
   "resourceLifecycle",
+  "workspacePrepare",
   "workspaceOperation",
   "getData",
   "performAction",
   "executeTool",
+  "listConnectorTools",
   "detectExternalObjects",
   "routeAiConnection",
   "resolveExternalObject",
@@ -1578,6 +1692,7 @@ export const HOST_TO_WORKER_OPTIONAL_METHODS: readonly HostToWorkerMethodName[] 
   "environmentDeleteTemplate",
   "loginPtyOpen",
   "loginPtyInput",
+  "loginPtyReadCredential",
   "loginPtyStop",
   "loginPtyClose",
   "duplexChannelOpen",
@@ -1707,14 +1822,7 @@ export interface WorkerToHostMethods {
     },
   ];
   "entities.list": [
-    params: {
-      entityType?: string;
-      scopeKind?: PluginStateScopeKind;
-      scopeId?: string;
-      externalId?: string;
-      limit?: number;
-      offset?: number;
-    },
+    params: PluginEntityQuery,
     result: Array<{
       id: string;
       entityType: string;
@@ -1794,6 +1902,12 @@ export interface WorkerToHostMethods {
     result: void,
   ];
 
+  // Environment tasks
+  "environmentTasks.reportStartupStage": [
+    params: { taskId: string; stage: RunStartupStage },
+    result: void,
+  ];
+
   // Metrics
   "metrics.write": [
     params: {
@@ -1856,6 +1970,10 @@ export interface WorkerToHostMethods {
   "projects.getInstanceSecrets": [
     params: { projectId: string; companyId: string },
     result: Record<string, string>,
+  ];
+  "projects.readSnapshots": [
+    params: { projectIds: string[]; companyId: string; entityType: string },
+    result: PluginProjectSnapshot[],
   ];
   "projects.get": [
     params: { projectId: string; companyId: string },
