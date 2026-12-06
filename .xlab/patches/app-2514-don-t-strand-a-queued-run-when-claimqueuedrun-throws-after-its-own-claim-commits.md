@@ -14,3 +14,7 @@
 ## Why keep-minimal and not a seam
 
 The fix is a bug fix in upstream code (layer 2), not a feature. The guarded steps are inline in `claimQueuedRun` and use its locals (the claimed row, the wake request id, the agent). Moving them behind a seam would restructure an upstream hot function and add more fork surface than the wrapper itself. The test uses that file's real-database claim harness, so it stays in `queue.test.ts`. Offer it upstream as is; drop this record when upstream carries an equivalent fix.
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+Upstream left the three post-commit steps of `claimQueuedRun` as they were, so the wrapper applies unchanged. Only the `crash-points` import line conflicted, and it now also keeps upstream's added imports. The regression case sits after upstream's new claim-batch and shutdown-admission tests.

@@ -1,0 +1,33 @@
+# Restore agent assignee on stage return and fix review-stage reconciliation deadlocks (APP-4274)
+
+- Branch: `fix/APP-4274-stage-return-and-review-recovery`
+- Upstream status: Not yet offered; generic bug fixes, upstream candidate.
+- Disposition: upstream-pr
+
+Fixes two classes of execution liveness deadlocks in the server:
+
+1. **Atomic assignee restoration when leaving a human approval stage back to `in_progress` / `todo`:**
+   When a board user or board delegate moved an issue out of a pending human `approval` stage (or a completed/replaced stage carrying an agent `executionState.returnAssignee`) back to `in_progress` or `todo` via `PATCH /api/issues/:id`, `applyIssueExecutionPolicyTransition` cleared `executionState` without restoring `assigneeAgentId` or clearing `assigneeUserId`, stranding the issue on the human approver so no agent ever woke. `restoreAgentReturnAssigneePatch` in `issue-execution-return-assignee.ts` now atomically restores `assigneeAgentId` and clears `assigneeUserId` from `returnAssignee` (or the agent creator fallback when leaving a stage) unless the caller explicitly assigns a new agent, reassigns to a different user, or explicitly unassigns the issue.
+
+2. **Review-stage and legacy reconciliation deadlocks:**
+   - Active agent `review` stages (`status === "in_review"` with `executionState.status === "pending"`, `currentStageType === "review"`, and an agent `currentParticipant`) are no longer misclassified as `person_owned: "in_review"` in `fresh-continuation-fallback.ts` or invalidated on delivery in `heartbeat/queue.ts`, and blocked review stages with `previousStatus === "in_review"` restore back to `in_review`.
+   - Explicit wake signals (agent comments, assignments, stage entries, and status changes) arriving on an issue held by `legacy_execution_requires_reconciliation` or a retryable failed run now invoke `continueFreshInTransaction(..., { explicitWake: true })` instead of being silently deferred, while continuing to respect human gates, workspace restore holds, hard person-owned failures (auth/billing/budget/config/permissions), unverified side-effecting writes, and the per-task hourly continuation cap.
+   - Terminal `legacy` conversation-adapter runs without a local OS PID and with an expired controller lease no longer deadlock on `process_identity_missing` in `explicit-native-continuation.ts`, and `confirmUnidentifiedLocalRunnerStopped` accepts finished legacy runs without a recorded PID.
+   - `POST /api/issues/:id/recovery-actions/resolve`, `validateExecutionReconciliation`, and `requestTaskRetry` now allow preserving a pending `in_review` governed stage (including when the blocked legacy run belonged to the prior implementer agent) instead of deadlocking between `sourceIssueStatus !== "todo"` and `recovery_governed_stage_pending`.
+
+## Footprint (`upstream-pr`)
+
+| File | Kind | Why it stays |
+| --- | --- | --- |
+| `server/src/services/issue-execution-return-assignee.ts` | fork seam | Holds `restoreAgentReturnAssigneePatch` so `issue-execution-policy.ts` changes stay minimal |
+| `server/src/services/issue-execution-policy.ts` | upstream | Wires atomic agent `returnAssignee` restoration on stage exit/reopen and exports `isActiveAgentReviewStage` |
+| `server/src/services/fresh-continuation-fallback.ts` | upstream | Allows active agent review stages and explicit wake signals to settle retryable / read-only legacy holds |
+| `server/src/services/heartbeat/queue.ts` | upstream | Preserves delivery for active agent review stages and routes explicit comment/assignment/stage wakes through fresh continuation |
+| `server/src/modules/wake-queue/adapters/postgres.ts` | upstream | Includes `executionState` on `issueAdmissionFields` so wake admission can detect active agent review stages |
+| `server/src/services/explicit-native-continuation.ts` | upstream | Avoids `process_identity_missing` deadlock on terminal legacy runs without local PID and allows cross-agent legacy runs on active review stages |
+| `server/src/services/native-local-process-stop.ts` | upstream | Allows board stop confirmation for terminal legacy runs without local PID |
+| `server/src/services/execution-recovery-resolution.ts` | upstream | Allows `validateExecutionReconciliation` when the current assignee is the active pending stage participant |
+| `server/src/services/task-retry.ts` | upstream | Allows `POST /retry` on active agent review stages blocked by a prior implementer's terminal legacy run |
+| `server/src/routes/issues.ts` | upstream | Allows `POST /recovery-actions/resolve` to preserve `sourceIssueStatus: "in_review"` for pending governed stages |
+| `server/src/__tests__/issue-execution-return-assignee.test.ts` | fork test file | Unit tests for atomic agent `returnAssignee` restoration and caller override preservation |
+| `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, and all five legacy reconciliation deadlocks |

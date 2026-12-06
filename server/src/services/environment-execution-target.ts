@@ -20,6 +20,7 @@ import { getStartupTracer } from "../instrumentation.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "./environment-config.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
+import { kubernetesApiUnavailableErrorFromResult } from "./kubernetes-api-unavailable-error.js";
 
 export const DEFAULT_SANDBOX_REMOTE_CWD = "/tmp";
 
@@ -237,6 +238,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
   leaseMetadata: Record<string, unknown> | null;
   lease?: EnvironmentLease | null;
   environmentRuntime?: EnvironmentRuntimeService | null;
+  signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
   // recording tracer.
@@ -278,6 +280,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
         const result = await runtime.task({ companyId: input.companyId, leaseId: lease.id,
           operation: environmentTaskOperationSchema.parse(operation),
           ...(context?.executionContext ? { executionContext: context.executionContext } : {}),
+          ...(input.signal ? { ownershipSignal: input.signal } : {}),
           ...(context?.expectedTaskId !== undefined ? { expectedTaskId: context.expectedTaskId } : {}) });
         if (result.kind === "description" && result.taskId !== acquisition.providerLeaseId) {
           acquisition.outcome = "replacement";
@@ -416,6 +419,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
           : parsed.config.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }
             : null,
+      ...(typeof parsed.config.runnerIdleTimeoutMs === "number" ? { runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs } : {}),
       reusableLeaseConfigured: parsed.config.reuseLease === true,
       sandboxLeaseAcquisition: sandboxLeaseAcquisitionFromMetadata(
         input.lease?.metadata?.sandboxLeaseAcquisition,
@@ -550,6 +554,37 @@ export async function resolveEnvironmentExecutionTarget(input: {
                     }
                   }
                   throw error;
+                }
+                // The provider could not reach the Kubernetes API server, so the
+                // command may never have started or its stream was cut. Throw the
+                // typed failure rather than return a timed-out result: adapters
+                // would otherwise report it as their own timeout or exit failure,
+                // and the run would fail as `adapter_failed` instead of being
+                // retried from its saved session.
+                const kubernetesApiUnavailable = kubernetesApiUnavailableErrorFromResult(result);
+                if (kubernetesApiUnavailable) {
+                  if (span) {
+                    try {
+                      setSandboxExecSpanFailure(span, {
+                        provider: providerFamily,
+                        command: commandInput.command,
+                        wallMs: Date.now() - startedAtMs,
+                        criticalPath,
+                      });
+                    } catch {
+                      // Observability must not change execution control flow.
+                    }
+                  }
+                  // Keep the transport error in the run log; a log failure must
+                  // not replace the typed failure.
+                  try {
+                    await incrementalLogChain;
+                    const stderrSuffix = undeliveredSuffix(deliveredStderr, result.stderr ?? "");
+                    if (stderrSuffix) await commandInput.onLog?.("stderr", stderrSuffix);
+                  } catch {
+                    // The typed failure below is authoritative.
+                  }
+                  throw kubernetesApiUnavailable;
                 }
                 // The provider execution succeeded. The span timing and outcome
                 // come from the command result, not from the log callbacks below.
@@ -696,6 +731,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
     leaseId: input.leaseId ?? null,
     remoteCwd,
     spec: {
+      useHostAuth: parsed.config.useHostAuth !== false,
       host: parsed.config.host,
       port: parsed.config.port,
       username: parsed.config.username,
@@ -703,6 +739,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       privateKey: parsed.config.privateKey,
       knownHosts: parsed.config.knownHosts,
       strictHostKeyChecking: parsed.config.strictHostKeyChecking,
+      ...(parsed.config.tailscaleSocket ? { tailscaleSocket: parsed.config.tailscaleSocket, tailscaleIdentity: parsed.config.tailscaleIdentity } : {}),
       remoteCwd,
     },
   };

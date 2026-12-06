@@ -4,9 +4,10 @@
 # paperclip-test-full-trigger CronJob (manifests/tekton) creates the
 # PipelineRun in tekton-buildkit each night for xlab's HEAD, resolving this
 # file with the git resolver at that same commit. The PipelineRun, not this
-# file, sets what a Pipeline cannot: the ci-background priority class (pull
-# request checks, at ci-check, and releases, at ci-ship, evict the lanes
-# when they need the room), the lanes' memory requests and the pipeline
+# file, sets what a Pipeline cannot: the ci-nightly priority class (level
+# with pull request checks and preempting nothing, so an admitted lane is
+# not evicted by other CI and runs to the end; a lane waits for room like
+# any PR check, APP-3296), the lanes' memory requests and the pipeline
 # timeout. The run has no PaC identity, so it reads no CI Secret: the clone
 # is anonymous (this repository is public). It reports no GitHub check;
 # PaperclipFullTestsFailed (deployments, Mimir) alerts on a failed run.

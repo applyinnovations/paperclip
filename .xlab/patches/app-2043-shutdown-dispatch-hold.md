@@ -12,7 +12,7 @@ Shutdown closes run admission and the HTTP listener first. A run admitted before
 - `server/src/services/heartbeat/shutdown-dispatch-hold.test.ts`: unit tests (new file).
 - `server/src/services/heartbeat/runtime-execution.ts`: two imports, one awaited call just before `dispatchWithTiming`, and one guard at the top of its dispatch callback.
 - `server/src/services/heartbeat/runtime-execution.test.ts`: two added regression cases (shutdown before dispatch, and shutdown while dispatch admission is pending).
-- `doc/DEVELOPING.md`: one paragraph.
+- `doc/heartbeat-internals.md`: one paragraph. At the `master@f91e05406d0c` checkpoint (APP-1766) it moved there from `doc/DEVELOPING.md`, because upstream moved the surrounding heartbeat notes to that file.
 
 ## Why keep-minimal and not a seam
 

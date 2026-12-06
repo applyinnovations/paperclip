@@ -899,6 +899,11 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       .send({ status: "done", comment: "Cycle 1 delivered." });
     expect(close1Res.status, JSON.stringify(close1Res.body)).toBe(200);
     expect(close1Res.body.status).toBe("done");
+    // Cycle 1's runs have ended by the time the issue is reopened; a seeded
+    // run left "running" would still hold the issue's live-run lock.
+    for (const runId of [reviewerRun1, implRun1]) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    }
 
     // Reopen the closed issue via board PATCH -> clears executionState while retaining policy & Cycle 1 decision row.
     const reopenRes = await request(app(boardActor))

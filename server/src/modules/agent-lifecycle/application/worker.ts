@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { LifecycleDriver, LifecycleStore, LifecycleFailure, LifecyclePending, LifecycleAgent } from "./ports.js";
+import type { LifecycleDriver, LifecycleStore, LifecycleFailure, LifecycleAgent } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
 import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleVerificationNeedsRetry, LifecycleStepTimedOut } from "./failure.js";
 
@@ -20,15 +20,14 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
   }
 
   /** Park a pending step: retry shortly, but end it once it exceeds the ceiling. */
-  function deferPending(agent: LifecycleAgent, owner: string, context: LifecycleFailure, result: "pending" | LifecyclePending,
+  function deferPending(agent: LifecycleAgent, owner: string, context: LifecycleFailure, pendingReason: string,
     started: string | undefined) {
     const now = new Date();
     const pendingSince = started && !Number.isNaN(Date.parse(started)) ? started : now.toISOString();
-    const { status: _status, ...waiting } = typeof result === "object" ? result : { status: "pending", waitingFor: "step_pending" };
-    const pending: LifecycleFailure = { ...context, ...waiting, pendingForMs: now.getTime() - Date.parse(pendingSince) };
+    const pending: LifecycleFailure = { ...context, waitingFor: pendingReason, pendingForMs: now.getTime() - Date.parse(pendingSince) };
     if (pending.pendingForMs! < LIFECYCLE_PENDING_CEILING_MS) {
       if (!started) reportPending(pending);
-      return store.defer(agent, owner, null, now, { pendingSince });
+      return store.defer(agent, owner, null, now, { pendingReason, pendingSince });
     }
     const error = new LifecycleStepTimedOut(pending.waitingFor!);
     reportFailure(pending, error);
@@ -76,7 +75,8 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
             return;
           }
           if (host === "pending" || typeof host === "object") {
-            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "host" }, host, pendingSince))) continue;
+            const pendingReason = typeof host === "object" ? host.pending : "host_step_pending";
+            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "host" }, pendingReason, pendingSince))) continue;
             return;
           }
           if (!await runStep("complete_host", () => store.completeHost(agent, owner))) continue;
@@ -90,7 +90,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           }
           if (!await runStep("renew", () => store.renew(agent, owner, new Date()))) continue phase;
           if (await runStep("plugin", () => driver.runPlugin(agent, pluginId), pluginId) === "pending") {
-            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "plugin", pluginId }, "pending", pendingSince))) continue phase;
+            if (!await runStep("defer", () => deferPending(agent, owner, { ...context, stage: "plugin", pluginId }, "plugin_step_pending", pendingSince))) continue phase;
             return;
           }
           if (!await runStep("complete_plugin", () => store.completePlugin(agent, owner, pluginId), pluginId)) continue phase;

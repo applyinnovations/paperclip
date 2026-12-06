@@ -470,8 +470,14 @@ class RepoPnpmCacheContractTests(unittest.TestCase):
         ci_text = CI_SH.read_text(encoding="utf-8")
         self.assertIn("XLAB_PNPM_CACHE", ci_text)
         self.assertIn(". .xlab/pnpm_install.sh", ci_text)
-        self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$PWD/.xlab/.cache/pnpm-store}"', ci_text)
-        self.assertIn('step pnpm-cache xlab_pnpm_restore "$npm_config_store_dir"', ci_text)
+        # Tekton keeps the store on the 20Gi /tmp scratch volume, off the 10Gi checkout.
+        self.assertIn("default_store_dir=/tmp/ci-pnpm-store", ci_text)
+        self.assertIn("default_store_dir=$PWD/.xlab/.cache/pnpm-store", ci_text)
+        self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"', ci_text)
+        # A restore problem never becomes the CI failure: the step is guarded
+        # and the failure tracking cleared before the plain install.
+        self.assertIn('if ! step pnpm-cache xlab_pnpm_restore "$npm_config_store_dir"; then', ci_text)
+        self.assertIn('ci_failed_step=""', ci_text)
         self.assertIn("step install xlab_pnpm_install", ci_text)
         self.assertNotIn("step install pnpm install", ci_text)
 

@@ -299,7 +299,7 @@ describe.skipIf(!enabled)('configured assembled sleep qualification (explicit ow
         const errors: unknown[] = [];
         try { await writeFile(path.join(server.directory, 'sleep-s3-before-cleanup.json'), JSON.stringify(s3.snapshot(), null, 2)); } catch (error) { errors.push(error); }
         try { await server.stop(); } catch (error) { errors.push(error); }
-        try { await fixture.$client.end(); } catch (error) { errors.push(error); }
+        try { await fixture.$client.end({ timeout: 1 }); } catch (error) { errors.push(error); }
         // Shutdown can flush storage; capture and validate only after child exit.
         try { await writeFile(path.join(server.directory, 'sleep-s3-after-cleanup.json'), JSON.stringify(s3.snapshot(), null, 2)); } catch (error) { errors.push(error); }
         if (s3.snapshot().errors.length) errors.push(new Error(`S3 fixture boundary failed: ${JSON.stringify(s3.snapshot().errors)}`));

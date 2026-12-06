@@ -25,3 +25,13 @@ That test replaces the whole `heartbeatService` with a hand-written object and b
 - Registering the worker inside the upstream `registerRunDispatchWork` wrapper instead would remove the `index.ts` line but would put more fork code into an upstream function and change the return value and `stop()` of a worker that six upstream test files use.
 
 The line is part of the upstream PR: upstream needs the same stub once it takes the feature, so it goes away with this record.
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+- Upstream deleted `doc/SPEC-implementation.md` (#20565), so its `concurrencySchedule` line is gone with it. This record is now the only description of the field.
+- Startup registers the worker as its own isolated `pass("ConcurrencySchedule", …)` in upstream's `runStartupRecoveryPasses`, right after `RunDispatch`. It no longer adds a top-level `if (config.heartbeatSchedulerEnabled)` line.
+- Upstream added a second, SQL-side limit, `maxConcurrentRunsSql()`. It is checked by `assertAgentRunSlotFree` when a run is claimed, and by the undispatched-queued-run liveness listing. It reads only the base `heartbeat.maxConcurrentRuns`, not the schedule. This has two effects:
+  - A window can only **lower** the cap. A window above the base `maxConcurrentRuns` is still refused at claim time with `AgentRunSlotsFull` at the base value. To get a higher daytime cap with a lower evening one, set the base to the daytime cap and add a window for the evening.
+  - While a window holds the cap below the base, the liveness listing still reports the agent's queued runs as dispatchable. Upstream's redrive schedule retries them with backoff up to 15 minutes, and each retry is a no-op claim under the lower cap. Nothing is started early, and nothing loops.
+  
+  Making `maxConcurrentRunsSql()` follow the schedule would add an IANA-time-zone window evaluation to an upstream SQL helper. It isn't needed for the Board's day/evening caps (APP-571), so it is left for the upstream PR.

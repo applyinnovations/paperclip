@@ -2,7 +2,7 @@ import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, subscribeDatabaseWork } from "@paper
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm, stat, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -261,7 +261,7 @@ describeEmbeddedPostgres("reopen archived isolated execution workspace", () => {
   }
 
   describe.each(["configured", "builtin"] as const)("reopen %s host provision containment", kind => {
-    it.each(["task", "agent", "organization", "source", "same-source", "trusted", "explicit", "projectless", "nondefault", "foreign-source-task", "retained-missing", "retained-false", "retained-null"] as const)("honors persisted %s policy before running repository scripts", async restriction => {
+    it.each(["task", "agent", "organization", "source", "same-source", "trusted", "explicit", "projectless", "nondefault", "foreign-source-task", "retained-missing", "retained-false", "retained-null"] as const)("never runs repository scripts on the control plane under persisted %s policy", async restriction => {
       const { companyId, projectId, projectWorkspaceId } = await seedCompanyProject();
       const directory = await makeExistingDir();
       const base = join(directory, "source"), target = join(directory, "target"), marker = join(directory, "host-provision-ran");
@@ -328,8 +328,9 @@ describeEmbeddedPostgres("reopen archived isolated execution workspace", () => {
       });
       expect(result).toMatchObject({ ok: true, reopened: true });
       await expect(readFile(join(target, "README.md"), "utf8")).resolves.toBe("seed\n");
-      if (restriction === "trusted") await expect(readFile(marker, "utf8")).resolves.toBe("host execution\n");
-      else await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+      // Reopen only restores files. The run that consumes it provisions where it
+      // executes, so even a trusted task's provision command does not run here.
+      await expect(readFile(marker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       expect(await readWorkspace(workspaceId)).toMatchObject({ status: "active", projectId, projectWorkspaceId });
       if (["explicit", "projectless", "nondefault", "foreign-source-task"].includes(restriction) || restriction.startsWith("retained-")) expect((await readWorkspace(workspaceId))?.metadata)
         .toMatchObject({ _controllerProvisionCopyOnly: true });
@@ -520,9 +521,7 @@ describeEmbeddedPostgres("reopen archived isolated execution workspace", () => {
     expect((await stat(target)).isDirectory()).toBe(true);
   });
 
-  it.each([false, true, "revoked_during_provision"] as const)("reopens a current task using a private historical local source while preserving provisioning failure=%s", async scenario => {
-    const provisionFails = scenario === true;
-    const revokeDuringProvision = scenario === "revoked_during_provision";
+  it.each([false, true] as const)("reopens a current task using a private historical local source without running its provision command=%s", async provisionConfigured => {
     const previousHome = process.env.PAPERCLIP_HOME;
     const previousPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
     const home = await makeExistingDir();
@@ -546,32 +545,20 @@ describeEmbeddedPostgres("reopen archived isolated execution workspace", () => {
       await db.insert(issues).values({ id: privateIssueId, companyId, title: "Private source", visibility: "private", status: "todo", responsibleUserId: "another-owner" });
       await db.insert(executionWorkspaces).values({ companyId, projectId: null, sourceIssueId: privateIssueId, name: "Private owner", mode: "shared_workspace", strategyType: "project_primary", cwd: source, providerType: "local_fs", status: "active" });
       const workspaceId = await seedClosedGitWorktreeWorkspace({ companyId, projectId, projectWorkspaceId, cwd: target, repoUrl, branchName: "reopen-feature" });
-      if (!provisionFails && !revokeDuringProvision) {
+      if (!provisionConfigured) {
         await db.update(executionWorkspaces).set({ sourceIssueId: privateIssueId }).where(eq(executionWorkspaces.id, workspaceId));
       }
-      const waitingProvision = `node -e 'const fs = require("node:fs"); fs.writeFileSync("dirty.txt", "DIRTY_REOPEN_BYTES"); fs.writeFileSync("provision-started", "ready"); const deadline = Date.now() + 15000; const timer = setInterval(() => { if (fs.existsSync("provision-continue")) { clearInterval(timer); process.exit(0); } if (Date.now() > deadline) process.exit(2); }, 20);'`;
-      if (provisionFails || revokeDuringProvision) await db.update(executionWorkspaces).set({ metadata: { [EXECUTION_WORKSPACE_LIFECYCLE_GENERATION_METADATA_KEY]: 1, config: { provisionCommand: provisionFails ? "exit 42" : waitingProvision } } }).where(eq(executionWorkspaces.id, workspaceId));
+      // A provision command that would fail the rebuild if it ran. Reopen leaves
+      // provisioning to the consuming run, so the rebuild still succeeds.
+      const provisionMarker = join(home, "provision-ran");
+      if (provisionConfigured) await db.update(executionWorkspaces).set({ metadata: { [EXECUTION_WORKSPACE_LIFECYCLE_GENERATION_METADATA_KEY]: 1, config: { provisionCommand: `printf ran > '${provisionMarker}'; exit 42` } } }).where(eq(executionWorkspaces.id, workspaceId));
       const issueId = await seedIssue({ companyId, projectId, workspaceId, issueNumber: 4901 });
-      if (revokeDuringProvision) await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
       const reopen = () => executionWorkspaceService(db).reopenClosedIsolatedExecutionWorkspaceForIssue({ workspaceId, issue: { id: issueId, companyId, projectId }, actor: { actorType: "user", agentId: null }, authorizationActor });
-      const attempt = revokeDuringProvision ? reopen() : null;
-      if (attempt) {
-        try {
-          await vi.waitFor(async () => expect(await readFile(join(target, "provision-started"), "utf8")).toBe("ready"), { timeout: 10_000 });
-          await db.delete(issueAccessGrants).where(eq(issueAccessGrants.issueId, privateIssueId));
-        } finally {
-          await writeFile(join(target, "provision-continue"), "resume");
-        }
-      }
-      const results = attempt ? [await attempt] : provisionFails ? [await reopen()] : await Promise.all([reopen(), reopen()]);
-      if (!provisionFails) expect(results).toEqual(results.map(() => expect.objectContaining({ ok: true })));
-      else expect(results.every(result => !result.ok)).toBe(true);
-      if (!provisionFails && !revokeDuringProvision) expect(results.map(result => result.ok && result.reopened).sort()).toEqual([false, true]);
+      const results = await Promise.all([reopen(), reopen()]);
+      expect(results).toEqual(results.map(() => expect.objectContaining({ ok: true })));
+      expect(results.map(result => result.ok && result.reopened).sort()).toEqual([false, true]);
+      await expect(readFile(provisionMarker, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       expect(await readFile(join(target, "private.txt"), "utf8")).toBe("PRIVATE_REOPEN_BYTES");
-      if (revokeDuringProvision) {
-        expect(results[0]).toMatchObject({ ok: true });
-        expect(await readFile(join(target, "dirty.txt"), "utf8")).toBe("DIRTY_REOPEN_BYTES");
-      }
       await db.delete(projectWorkspaces).where(eq(projectWorkspaces.id, projectWorkspaceId));
       await db.delete(issueAccessGrants).where(eq(issueAccessGrants.issueId, privateIssueId));
       await rm(source, { recursive: true, force: true });

@@ -10,11 +10,18 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from xlab_test_git import real_git  # noqa: E402
+
+REAL_GIT = real_git()
 DEV_SH = HERE / "dev.sh"
 PNPM_INSTALL_SH = HERE / "pnpm_install.sh"
 DEV_LOOP_PY = HERE / "dev_loop.py"
@@ -38,7 +45,7 @@ def _git(repo, *args, check=True, env=None):
     if env:
         merged_env.update(env)
     return subprocess.run(
-        ["git", *args],
+        [REAL_GIT, *args],
         cwd=repo,
         check=check,
         capture_output=True,
@@ -134,6 +141,11 @@ def _install_mock_toolchain(bin_dir, log_file, state_file):
     # Stub cargo & lsof so has_toolchain() succeeds without invoking nix develop.
     for tool in ("cargo", "lsof"):
         _write(bin_dir / tool, "#!/usr/bin/env bash\nexit 0\n", executable=True)
+
+    # The mock node below would also run a node-script git launcher (agent
+    # sandboxes), so scripts under test get the real git binary first.
+    if REAL_GIT and not os.path.exists(bin_dir / "git"):
+        os.symlink(REAL_GIT, bin_dir / "git")
 
     # Mock pnpm: logs every invocation, handles install, typecheck, and vitest JSON output.
     _write(

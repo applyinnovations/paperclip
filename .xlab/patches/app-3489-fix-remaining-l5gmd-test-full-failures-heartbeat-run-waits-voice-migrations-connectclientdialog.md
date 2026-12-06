@@ -37,3 +37,9 @@ Every retained edit is checked against upstream `paperclipai/paperclip` `master`
 ## Upstream contribution
 
 The read-back fix and the scoped `reconcile` are generic. After merge, offer them upstream as one PR with the three upstream test edits above. Drop this record's upstream rows when upstream ships an equivalent fix (for the read-back, any change that stops passing the caller's signal to a raw-fd `createReadStream`), and take upstream's version of the tests on that intake.
+
+## Checkpoint f91e05406d0c (APP-1766, #255)
+
+- Three files this record calls fork-only were upstream files that upstream pruned before the checkpoint: `nested-clone-migration.test.ts` and `remote-workspace-snapshot-storage.test.ts` (#22831), and `ConnectClientDialog.test.tsx` (#22679). Upstream's deletion is kept, and their edits here go with them.
+- The read-back fix in `remote-workspace-snapshot-storage.ts` is dropped (`drop-on-upstream` for that row). Upstream now digests the read-back through `digestFileOffThread` on the open descriptor, with no raw-fd `createReadStream`, which is the drop condition above. Its regression test was in the pruned suite.
+- The scoped voice `reconcile`, the `native-case-tools` and `workspace-recovery-warm-handoff` test edits carry over unchanged. In `voice-session-store.integration.test.ts`, the import line keeps both sides (`and`, `eq`, `inArray`, `sql`).

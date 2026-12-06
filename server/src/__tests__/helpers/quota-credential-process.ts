@@ -3,9 +3,6 @@
 import { createDb } from "@paperclipai/db";
 import { aiConnectionService } from "../../services/ai-connections.js";
 
-// Static imports have loaded by now, so the test can start its deadline here
-// instead of racing tsx's cold start. The message is a fixed string only.
-process.send?.("ready");
 const db = createDb(process.env.CREDENTIAL_TEST_DATABASE_URL!);
 const provider = process.env.CREDENTIAL_TEST_PROVIDER_URL!;
 const request = globalThis.fetch;
@@ -13,6 +10,7 @@ globalThis.fetch = (url, init) => {
   if (String(url) !== "https://auth.openai.com/oauth/token") throw new Error("Unexpected fixture network request");
   return request(provider, init);
 };
+process.stdout.write("ready\n");
 try {
   const service = aiConnectionService(db);
   const [row] = await service.quotaAccounts(process.env.CREDENTIAL_TEST_COMPANY_ID!, process.env.CREDENTIAL_TEST_OWNER!);

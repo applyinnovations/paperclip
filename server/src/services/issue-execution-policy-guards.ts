@@ -14,6 +14,10 @@ import {
   hydrateLegacyCycleDecisionIds,
   type ExecutionPolicyDecisionLike,
 } from "./issue-execution-policy.js";
+import {
+  evaluateExecutionPolicyStageWaiver,
+  type ExecutionPolicyStageWaiverRequest,
+} from "./execution-policy-stage-waiver.js";
 
 const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Cannot transition this issue to done or complete its execution policy while required review or approval stages " +
@@ -137,6 +141,11 @@ export async function assertAgentExecutionPolicyStagesSatisfied(
 /**
  * Enforce that an agent cannot bypass required review/approval stages by stripping
  * or replacing unsatisfied stages from `executionPolicy`.
+ *
+ * With `stageWaiver`, the company's CTO may drop unsatisfied SHA-flagged review
+ * stages on an issue with no pull request, with a recorded reason (APP-3779,
+ * `execution-policy-stage-waiver.ts`). Returns the waived stage ids (empty when
+ * nothing unsatisfied was removed); a refusal adds `reason` to the 422.
  */
 export async function assertAgentExecutionPolicyStagesNotRemoved(
   db: Db,
@@ -146,13 +155,14 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     previousPolicy: IssueExecutionPolicy | null;
     nextPolicy: IssueExecutionPolicy | null;
     executionState: IssueExecutionState | null;
+    stageWaiver?: ExecutionPolicyStageWaiverRequest;
   },
-): Promise<void> {
+): Promise<string[]> {
   const removedStages = hasRemovedRequiredExecutionStages(
     input.previousPolicy,
     input.nextPolicy,
   );
-  if (removedStages.length === 0 || !input.previousPolicy) return;
+  if (removedStages.length === 0 || !input.previousPolicy) return [];
 
   const recorded = await loadRecordedStageDecisions(db, {
     companyId: input.companyId,
@@ -165,10 +175,20 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     executionState: input.executionState,
   });
 
-  if (!evaluation.satisfied) {
-    throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
-      code: "execution_policy_stages_protected",
-      unsatisfiedStages: evaluation.unsatisfiedStages,
-    });
-  }
+  if (evaluation.satisfied) return [];
+  const unsatisfiedIds = new Set(evaluation.unsatisfiedStages.map((stage) => stage.stageId));
+  const waiver = input.stageWaiver
+    ? await evaluateExecutionPolicyStageWaiver(db, {
+        ...input.stageWaiver,
+        companyId: input.companyId,
+        issueId: input.issueId,
+        stages: removedStages.filter((stage) => unsatisfiedIds.has(stage.id)),
+      })
+    : null;
+  if (waiver?.allowed) return [...unsatisfiedIds];
+  throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
+    code: "execution_policy_stages_protected",
+    unsatisfiedStages: evaluation.unsatisfiedStages,
+    ...(waiver ? { reason: waiver.reason } : {}),
+  });
 }

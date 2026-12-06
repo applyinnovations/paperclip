@@ -93,13 +93,13 @@ export function sidebarBadgeRoutes(db: Db) {
         : req.actor.onBehalfOfUserId ?? null,
       dismissals: dismissedAtByKey,
       joinRequests: visibleJoinRequests,
-      unreadTouchedIssues: unreadIssueIds.length,
+      unreadIssueIds,
       approvalReadCondition: await approvalReadSqlCondition(db, req.actor),
       issueReadCondition,
       actor: req.actor,
     });
 
-    res.json({ ...badges, unreadIssueIds });
+    res.json({ ...badges, unreadIssueIds: badges.unreadIssueIds ?? [] });
   });
 
   return router;

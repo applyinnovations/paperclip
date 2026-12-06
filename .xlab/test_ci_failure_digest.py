@@ -19,6 +19,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import ci_failure_digest as digest
+from xlab_test_git import real_git as real_git_binary
 
 
 class CiFailureDigestTest(unittest.TestCase):
@@ -582,7 +583,7 @@ esac
         )
 
     def test_changed_scope_preserves_test_failure_exit_code_in_parallel_and_sequential_modes(self):
-        real_git = shutil.which("git")
+        real_git = real_git_binary()
         self.assertIsNotNone(real_git)
 
         for parallel_flag in ("1", "0"):

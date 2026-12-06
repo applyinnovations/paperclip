@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { Issue, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createTestHarness } from "../../../packages/plugins/sdk/src/testing.js";
+import { PLUGIN_RPC_ERROR_CODES } from "../../../packages/plugins/sdk/src/protocol.js";
 
 function manifest(capabilities: PaperclipPluginManifestV1["capabilities"]): PaperclipPluginManifestV1 {
   return {
@@ -252,6 +253,10 @@ describe("plugin SDK orchestration contract", () => {
 
     await expect(
       harness.ctx.issues.requestWakeup(blockedIssueId, companyId),
-    ).rejects.toThrow("Issue is blocked by unresolved blockers");
+    ).rejects.toMatchObject({
+      message: "Issue is blocked by unresolved blockers",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      data: { kind: "wake_refused", reason: "blocked_by_unresolved_blockers", issueId: blockedIssueId },
+    });
   });
 });
