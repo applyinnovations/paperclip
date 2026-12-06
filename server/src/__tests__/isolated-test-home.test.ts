@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { afterEach, expect, it, vi } from "vitest";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import setupIsolatedTestHomes from "./global-setup-isolated-test-homes.js";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -57,6 +58,56 @@ it("refuses a replaced home instead of deleting its replacement", () => {
     expect(fs.statSync(retained).isDirectory()).toBe(true);
   } finally {
     fs.unlinkSync(owned.home);
+    fs.rmSync(retained, { recursive: true, force: true });
+  }
+});
+
+it("places this worker's PAPERCLIP_HOME inside the per-run globalSetup root", () => {
+  const home = process.env.PAPERCLIP_HOME;
+  expect(home).toBeTruthy();
+  expect(path.basename(home!)).toMatch(/^paperclip-vitest-home-/);
+  expect(path.basename(path.dirname(home!))).toMatch(/^paperclip-vitest-homes-/);
+});
+
+it("removes worker homes left under the per-run root at global teardown", () => {
+  let root = "";
+  const teardown = setupIsolatedTestHomes({
+    provide: (key: string, value: string) => {
+      expect(key).toBe("paperclipIsolatedTestHomeRoot");
+      root = value;
+    },
+  } as unknown as Parameters<typeof setupIsolatedTestHomes>[0]);
+  try {
+    // A worker that ended without running its exit cleanup leaves its home here.
+    const worker = createIsolatedTestHome(undefined, root);
+    const cache = path.join(worker.home, "runtime-skills", "immutable");
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, "SKILL.md"), "read-only fixture");
+    fs.chmodSync(cache, 0o555);
+    expect(path.dirname(worker.home)).toBe(root);
+    teardown();
+    expect(fs.existsSync(root)).toBe(false);
+  } finally {
+    teardown();
+  }
+});
+
+it("refuses to delete a replaced per-run root at global teardown", () => {
+  let root = "";
+  const teardown = setupIsolatedTestHomes({
+    provide: (key: string, value: string) => {
+      expect(key).toBe("paperclipIsolatedTestHomeRoot");
+      root = value;
+    },
+  } as unknown as Parameters<typeof setupIsolatedTestHomes>[0]);
+  const retained = `${root}-retained`;
+  fs.renameSync(root, retained);
+  fs.symlinkSync(retained, root);
+  try {
+    expect(teardown).toThrow("Refusing to clean a replaced isolated test home");
+    expect(fs.statSync(retained).isDirectory()).toBe(true);
+  } finally {
+    fs.unlinkSync(root);
     fs.rmSync(retained, { recursive: true, force: true });
   }
 });
