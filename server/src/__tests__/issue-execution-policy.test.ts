@@ -3448,6 +3448,83 @@ describe("executor is the only participant of a later stage", () => {
     expect(result.patch.status).toBe("in_review");
   });
 
+  function changesRequestedState(policy: IssueExecutionPolicy, returnAssignee: IssueExecutionState["returnAssignee"]) {
+    return {
+      ...pendingReviewState(policy, returnAssignee),
+      status: "changes_requested",
+      lastDecisionOutcome: "changes_requested",
+    } satisfies IssueExecutionState;
+  }
+
+  // APP-4214: board submits → changes requested → reassigned to an agent → agent resubmits.
+  it("makes the reassigned assignee the executor when resubmitting after changes requested", () => {
+    const policy = boardApprovalPolicy();
+    const resubmit = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: changesRequestedState(policy, boardExecutor),
+      },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      commentBody: "Addressed the review",
+    });
+    expect(resubmit.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+    const pending = resubmit.patch.executionState as IssueExecutionState;
+    expect(pending).toMatchObject({
+      status: "pending",
+      currentStageId: policy.stages[0].id,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+    });
+
+    const approve = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: pending,
+      },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Looks good",
+    });
+    expect(approve.patch).toMatchObject({ status: "in_review", assigneeAgentId: null, assigneeUserId: boardUserId });
+    expect(approve.patch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: policy.stages[1].id,
+      currentParticipant: { type: "user", userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+    });
+  });
+
+  it("still rejects the resubmit when the board executor was not reassigned after changes requested", () => {
+    const policy = boardApprovalPolicy();
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: null,
+          assigneeUserId: boardUserId,
+          executionPolicy: policy,
+          executionState: changesRequestedState(policy, boardExecutor),
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        commentBody: "Addressed the review",
+      }),
+    );
+    expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
+  });
+
   it("names the cause when the reviewer approves an issue already in the deadlock", () => {
     const policy = boardApprovalPolicy();
     const error = captureError(() =>
