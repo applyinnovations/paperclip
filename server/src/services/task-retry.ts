@@ -30,6 +30,7 @@ import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-fin
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
+import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
 
 export async function taskRetryMutationAllowed(db: Db, input: {
   companyId: string; issueId: string; actorId: string; actorSource: TaskRetryIntent["actorSource"];
@@ -316,8 +317,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    const retryableCrossAgentReviewBlocker =
+      latest !== undefined &&
+      latest.runtimeMode === "legacy" &&
+      ["failed", "timed_out", "interrupted", "cancelled"].includes(latest.status) &&
+      Boolean(latest.finishedAt) &&
+      isActiveAgentReviewStage(issue, issue.assigneeAgentId);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest ||
-        latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
+        (latest.agentId !== issue.assigneeAgentId && !retryableCrossAgentReviewBlocker) ||
+        input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&

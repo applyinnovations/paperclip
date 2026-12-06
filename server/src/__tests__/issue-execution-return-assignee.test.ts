@@ -9,12 +9,15 @@ import {
 } from "../services/issue-execution-policy.ts";
 import {
   issueCreatorPrincipal,
+  restoreAgentReturnAssigneePatch,
   withChangesReturnAssignee,
 } from "../services/issue-execution-return-assignee.ts";
 
 const coderAgentId = "11111111-1111-4111-8111-111111111111";
 const qaAgentId = "22222222-2222-4222-8222-222222222222";
+const otherAgentId = "33333333-3333-4333-8333-333333333333";
 const boardUserId = "board-user";
+const otherBoardUserId = "board-delegate";
 
 function reviewOnlyPolicy() {
   return normalizeIssueExecutionPolicy({
@@ -166,5 +169,244 @@ describe("issueCreatorPrincipal / withChangesReturnAssignee", () => {
     const state = { ...stuckState(policy), returnAssignee: recorded };
     expect(withChangesReturnAssignee(state, { createdByUserId: boardUserId })?.returnAssignee).toEqual(recorded);
     expect(withChangesReturnAssignee(null, { createdByUserId: boardUserId })).toBeNull();
+  });
+});
+
+describe("atomic assignee restoration when leaving a human approval stage back to in_progress / todo", () => {
+  function approvalPolicy() {
+    return normalizeIssueExecutionPolicy({
+      stages: [
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }] },
+        { type: "approval", participants: [{ type: "user", userId: boardUserId }] },
+      ],
+    })!;
+  }
+
+  function pendingApprovalState(policy: IssueExecutionPolicy): IssueExecutionState {
+    return {
+      status: "pending",
+      currentStageId: policy.stages[1].id,
+      currentStageIndex: 1,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [policy.stages[0].id],
+      lastDecisionId: null,
+      lastDecisionOutcome: "approved",
+    };
+  }
+
+  it.each(["in_progress", "todo"] as const)(
+    "restores assigneeAgentId and clears assigneeUserId when a board delegate moves from approval stage to %s",
+    (requestedStatus) => {
+      const policy = approvalPolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: null,
+          assigneeUserId: boardUserId,
+          executionPolicy: policy,
+          executionState: pendingApprovalState(policy),
+        },
+        policy,
+        requestedStatus,
+        requestedAssigneePatch: {},
+        actor: { userId: otherBoardUserId },
+        allowBoardOverride: true,
+      });
+
+      expect(result.patch).toMatchObject({
+        executionState: null,
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+      });
+      expect(result.workflowControlledAssignment).toBe(true);
+    },
+  );
+
+  it("restores assigneeAgentId when the active board approver moves from approval stage to todo", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "todo",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toMatchObject({
+      executionState: null,
+      assigneeAgentId: coderAgentId,
+      assigneeUserId: null,
+    });
+    expect(result.workflowControlledAssignment).toBe(true);
+  });
+
+  it("restores assigneeAgentId when the caller echoes the existing board assigneeUserId unchanged", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: null, assigneeUserId: boardUserId },
+      actor: { userId: otherBoardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toMatchObject({
+      executionState: null,
+      assigneeAgentId: coderAgentId,
+      assigneeUserId: null,
+    });
+    expect(result.workflowControlledAssignment).toBe(true);
+  });
+
+  it("preserves an explicit caller assigneeAgentId override", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: otherAgentId, assigneeUserId: null },
+      actor: { userId: otherBoardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toEqual({ executionState: null });
+    expect(result.workflowControlledAssignment).toBeUndefined();
+  });
+
+  it("preserves an explicit caller reassignment to a different user", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: null, assigneeUserId: otherBoardUserId },
+      actor: { userId: otherBoardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toEqual({ executionState: null });
+    expect(result.workflowControlledAssignment).toBeUndefined();
+  });
+
+  it("preserves an explicit caller unassignment", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: null, assigneeUserId: null },
+      actor: { userId: otherBoardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toEqual({ executionState: null });
+    expect(result.workflowControlledAssignment).toBeUndefined();
+  });
+
+  it("does not change assignee when cancelling from an approval stage", () => {
+    const policy = approvalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: pendingApprovalState(policy),
+      },
+      policy,
+      requestedStatus: "cancelled",
+      requestedAssigneePatch: {},
+      actor: { userId: otherBoardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toEqual({ executionState: null });
+    expect(result.workflowControlledAssignment).toBeUndefined();
+  });
+
+  it("restores the agent returnAssignee when reopening a completed approval stage back to in_progress", () => {
+    const policy = approvalPolicy();
+    const completedState: IssueExecutionState = {
+      ...pendingApprovalState(policy),
+      status: "completed",
+      currentStageId: null,
+      currentStageIndex: null,
+      currentStageType: null,
+      currentParticipant: null,
+      completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+    };
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "done",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: completedState,
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      allowBoardOverride: true,
+    });
+
+    expect(result.patch).toMatchObject({
+      executionState: null,
+      assigneeAgentId: coderAgentId,
+      assigneeUserId: null,
+    });
+    expect(result.workflowControlledAssignment).toBe(true);
+  });
+
+  it("does not steal an issue already in in_progress assigned to a human user", () => {
+    const policy = approvalPolicy();
+    const patch = restoreAgentReturnAssigneePatch({
+      requestedStatus: "in_progress",
+      currentStatus: "in_progress",
+      currentAssignee: { type: "user", agentId: null, userId: boardUserId },
+      requestedAssigneePatch: {},
+      existingState: {
+        ...pendingApprovalState(policy),
+        status: "changes_requested",
+      },
+      issue: {},
+      leavingStage: false,
+    });
+    expect(patch).toBeNull();
   });
 });

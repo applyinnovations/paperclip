@@ -19,7 +19,10 @@ import {
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
-import { withChangesReturnAssignee } from "./issue-execution-return-assignee.js";
+import {
+  restoreAgentReturnAssigneePatch,
+  withChangesReturnAssignee,
+} from "./issue-execution-return-assignee.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -1180,6 +1183,16 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
+  const maybeRestoreAgentReturnAssignee = (leavingStage: boolean) =>
+    restoreAgentReturnAssigneePatch({
+      requestedStatus,
+      currentStatus: input.issue.status,
+      currentAssignee,
+      requestedAssigneePatch: input.requestedAssigneePatch,
+      existingState,
+      issue: input.issue,
+      leavingStage,
+    });
 
   if (requestedDecision !== undefined) {
     if (!activeStage) {
@@ -1205,6 +1218,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   if (!input.policy) {
     if (existingState) {
       patch.executionState = null;
+      const restored = maybeRestoreAgentReturnAssignee(true);
+      if (restored) {
+        Object.assign(patch, restored);
+        return { patch, workflowControlledAssignment: true };
+      }
       if (input.issue.status === "in_review" && existingState.returnAssignee) {
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
@@ -1220,6 +1238,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus !== "cancelled"
   ) {
     patch.executionState = null;
+    const restored = maybeRestoreAgentReturnAssignee(false);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1248,6 +1271,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       requestedStatus,
       returnAssignee: existingState.returnAssignee,
     });
+    const restored = maybeRestoreAgentReturnAssignee(true);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1436,6 +1464,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         requestedStatus !== "in_progress"
       ) {
         patch.executionState = null;
+        const restored = maybeRestoreAgentReturnAssignee(true);
+        if (restored) {
+          Object.assign(patch, restored);
+          return { patch, workflowControlledAssignment: true };
+        }
         return { patch };
       }
 
@@ -1525,6 +1558,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     if (input.allowBoardOverride && attemptedStageAdvance) {
       if (requestedStatus !== undefined && requestedStatus !== "in_review") {
         patch.executionState = null;
+        const restored = maybeRestoreAgentReturnAssignee(true);
+        if (restored) {
+          Object.assign(patch, restored);
+          return { patch, workflowControlledAssignment: true };
+        }
         return { patch };
       }
       // Assignee-only override: the issue stays in_review, so clearing the
@@ -1588,6 +1626,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus === "in_review";
 
   if (!shouldStartWorkflow) {
+    const restored = maybeRestoreAgentReturnAssignee(false);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1933,4 +1976,26 @@ export function completionReviewStageEntry(issue: IssueLike, actorAgentId: strin
 
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {
   return { patch: applyMonitorTransition(input, {}) };
+}
+
+/**
+ * True when an issue is in `in_review` and its active pending execution stage
+ * is a read-only `review` stage owned by `agentId`. Unlike an implementation
+ * task parked in `in_review` waiting on a human reviewer, an interrupted or
+ * blocked run here belongs to the active agent reviewer.
+ */
+export function isActiveAgentReviewStage(
+  issue: Pick<IssueLike, "status" | "assigneeAgentId" | "assigneeUserId" | "executionState">,
+  agentId: string | null | undefined,
+): boolean {
+  if (issue.status !== "in_review" || !agentId || issue.assigneeUserId || issue.assigneeAgentId !== agentId) {
+    return false;
+  }
+  const state = parseIssueExecutionState(issue.executionState);
+  return (
+    state?.status === "pending" &&
+    state.currentStageType === "review" &&
+    state.currentParticipant?.type === "agent" &&
+    state.currentParticipant.agentId === agentId
+  );
 }

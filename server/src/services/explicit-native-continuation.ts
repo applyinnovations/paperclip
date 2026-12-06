@@ -42,6 +42,7 @@ import { canResumePreservedResultFinalization } from "./preserved-result-finaliz
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
+import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -382,7 +383,11 @@ export async function admitExplicitNativeContinuation(input: {
     let [run] = await db.select({ ...continuationRunFields, runnerProfileJson: preflightProfile }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${runId}`,
     ));
-    if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
+    const crossAgentReviewStageLegacyRun =
+      run !== undefined &&
+      run.runtimeMode === "legacy" &&
+      isActiveAgentReviewStage(task, agentId);
+    if (!run || (run.agentId !== agentId && !crossAgentReviewStageLegacyRun) || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
@@ -590,8 +595,14 @@ export async function admitExplicitNativeContinuation(input: {
         const remoteGatewayStopped = legacyUserTurn
           && historicalAdapter === "hermes_gateway"
           && hasHermesGatewayTerminalStopProof(run.resultJson);
+        const legacyTerminalWithoutLocalPid = legacyUserTurn
+          && run.runtimeMode === "legacy"
+          && historicalAdapter !== "hermes_gateway"
+          && historicalAdapter !== "paperclip_runner"
+          && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt <= new Date());
         if (!run.processPid && !run.processGroupId &&
             !remoteGatewayStopped &&
+            !legacyTerminalWithoutLocalPid &&
             !await hasNativeLocalProcessStop(db, companyId, run.id) &&
             !await hasHistoricalSuspendedNativeSession(db, run) &&
             !await nativeRunNeverLaunched(db, run) &&

@@ -134,13 +134,14 @@ async function validateExecutionReconciliationInScope(input: ExecutionReconcilia
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   const review =
-    task?.status === "in_review"
+    task && (task.status === "in_review" || task.status === "blocked")
       ? parseIssueExecutionState(task.executionState)
       : null;
   const isCurrentReviewer =
     review?.status === "pending" &&
     review.currentParticipant?.type === "agent" &&
-    review.currentParticipant.agentId === run?.agentId;
+    (review.currentParticipant.agentId === run?.agentId ||
+      review.currentParticipant.agentId === agentId);
   const retainedWorkspace = hasRequiredWorkspaceRecovery(run?.resultJson);
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||

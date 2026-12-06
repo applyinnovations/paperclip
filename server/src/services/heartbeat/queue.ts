@@ -4,7 +4,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
-import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, hasPendingFreshContinuation, isActiveAgentReviewStage, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4134,7 +4134,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
                   sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text`),
                 sql`${heartbeatRuns.createdAt} >= ${freshRecordedAt}::timestamptz`)).limit(1);
-              if (intervening || issue.status === "in_review") {
+              if (intervening || (issue.status === "in_review" && !isActiveAgentReviewStage(issue, agentId))) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
                   intervening ? { continuationDelivery: "delivered", continuationRunId: intervening.id, continuationSupersededByRun: true }
                     : { continuationDelivery: "invalidated", continuationInvalidatedReason: "in_review" })}::jsonb` })
@@ -4236,14 +4236,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // settles it in this transaction and this wake becomes the fresh
             // continuation from the task's saved work.
             // Agent Chat conversations keep their own owner-bound continuation.
-            const freshSourceRunId = systemWake && executionBlocker?.recoveryActionId && executionBlocker.runId
+            const explicitWakeSignal =
+              !taskRetryActorId &&
+              !durableRequest &&
+              !opts.queuedCommentInterruptId &&
+              !opts.queuedCommentRequestId &&
+              !opts.failedRunId &&
+              !executionReconciliationWake &&
+              !issue.conversationAgentId &&
+              (
+                (opts.requestedByActorType === "agent" &&
+                  Boolean(wakeCommentId) &&
+                  (reason === "issue_commented" || reason === "issue_reopened_via_comment")) ||
+                (!wakeCommentId &&
+                  !busyRecovery.wait &&
+                  Boolean(
+                    reason &&
+                      (reason === "issue_assigned" ||
+                        reason === "execution_review_requested" ||
+                        reason === "execution_approval_requested" ||
+                        reason === "issue_status_changed"),
+                  ))
+              );
+            const freshSourceRunId = (systemWake || explicitWakeSignal) && executionBlocker?.recoveryActionId && executionBlocker.runId
               && !issue.conversationAgentId ? executionBlocker.runId : null;
             // The continuation is recorded as pending and owned by the
             // execution-continuation worker until a run for it exists: a later
             // gate (daily limit, slots, pause, budget), a skip or a crash can
-            // never consume it. This system wake is coalesced into it.
+            // never consume it. This wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
-              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
+              ...(explicitWakeSignal ? { explicitWake: true } : {}),
+            }) : null;
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") return deferBlockedExecution(continuationHold());
             return { kind: "skipped" as const };
           }
