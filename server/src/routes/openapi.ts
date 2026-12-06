@@ -4431,6 +4431,17 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/lifecycle",
+  tags: ["agents"],
+  summary: "Read an agent's lifecycle state and last harness test",
+  description:
+    "Read-only lifecycle evidence for actors who can read the agent: `lifecycleState`, `lifecycleVersion`, `lifecycleError`, a projection of the current lifecycle `operation`, and `lastHarnessTest`, the secret-free summary of the last harness test lifecycle verification ran (check codes, levels and messages, the mapped failure code, the runner image ref and digest, the operation id and attempts). It never runs a test.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "post",
   path: "/api/agents/{id}/lifecycle/retry",
   tags: ["agents"],

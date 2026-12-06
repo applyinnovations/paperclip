@@ -23,6 +23,7 @@ import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { presentAgentLifecycle } from "../services/agent-lifecycle-view.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -4378,6 +4379,25 @@ export function agentRoutes(
       return;
     }
     res.json(await buildAgentDetail(agent));
+  });
+
+  // Read-only lifecycle evidence, including the last harness test lifecycle
+  // verification ran. Same authority as GET /agents/:id; it never runs a test.
+  router.get("/agents/:id/lifecycle", async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!agent) return;
+    if (!(await assertAgentReadAllowed(req, res, agent))) return;
+    if (req.actor.type === "agent" && req.actor.agentId === id) {
+      const trustPreset = await resolveAgentSelfTrustPreset(req, agent);
+      if (trustPreset.kind === "denied") { res.status(403).json({ error: trustPreset.detail }); return; }
+    }
+    const [row] = await db.select({ id: agentsTable.id, companyId: agentsTable.companyId,
+      lifecycleState: agentsTable.lifecycleState, lifecycleVersion: agentsTable.lifecycleVersion,
+      lifecycleError: agentsTable.lifecycleError, lifecycleOperation: agentsTable.lifecycleOperation })
+      .from(agentsTable).where(and(eq(agentsTable.id, agent.id), eq(agentsTable.companyId, agent.companyId)));
+    if (!row) { res.status(404).json({ error: "Agent not found" }); return; }
+    res.json(presentAgentLifecycle(row));
   });
 
   router.get("/agents/:id/configuration", async (req, res) => {

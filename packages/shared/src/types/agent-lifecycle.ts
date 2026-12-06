@@ -30,6 +30,53 @@ export interface AgentLifecycleOperation {
   /** Why a pause started: its holds and the company's pause reason at that moment. Runs the
    * pause stops record it, so a budget resume continues only work its own budget stopped. */
   pauseCause?: { holds: string[]; companyPauseReason: string | null };
+  /** The last harness test lifecycle verification ran. Carried across operations. */
+  lastHarnessTest?: AgentHarnessTestSummary;
+}
+
+/** One harness test check: its code, level and fixed message. Detail and hint are never kept. */
+export interface AgentHarnessTestCheckSummary {
+  code: string;
+  level: "info" | "warn" | "error";
+  message: string;
+}
+
+/** What the harness test ran in. An image ref and digest only for an immutable sandbox image. */
+export interface AgentHarnessTestRunner {
+  kind: "sandbox" | "managed_sandbox" | "local" | "provider_api";
+  environmentId: string | null;
+  image: string | null;
+  imageDigest: string | null;
+}
+
+/** Secret-free summary of the last harness test lifecycle verification ran. */
+export interface AgentHarnessTestSummary {
+  testedAt: string;
+  status: "pass" | "warn" | "fail";
+  passed: boolean;
+  /** The lifecycle failure code the result mapped to; null when it passed. */
+  failureCode: string | null;
+  checks: AgentHarnessTestCheckSummary[];
+  runner: AgentHarnessTestRunner | null;
+  lifecycleOperationId: string | null;
+  lifecycleVersion: number;
+  attempts: number | null;
+}
+
+/** The lifecycle operation fields an agent-readable view exposes: no lease holder or responsible user. */
+export type AgentLifecycleOperationView = Pick<AgentLifecycleOperation,
+  "id" | "resumeState" | "hostComplete" | "completedPluginIds" | "retryAt" | "waitingForSignal"
+  | "retryRequired" | "pendingSince" | "verificationFailures" | "attempts">;
+
+/** GET /api/agents/:id/lifecycle */
+export interface AgentLifecycleView {
+  agentId: string;
+  companyId: string;
+  lifecycleState: AgentLifecycleState;
+  lifecycleVersion: number;
+  lifecycleError: string | null;
+  operation: AgentLifecycleOperationView | null;
+  lastHarnessTest: AgentHarnessTestSummary | null;
 }
 
 export interface AgentLifecycleRequest {
