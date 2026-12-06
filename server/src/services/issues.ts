@@ -3209,8 +3209,7 @@ function withdrawnForUserCondition(companyId: string, userId: string, readAt: SQ
 
 export function inboxVisibleForUserCondition(companyId: string, userId: string) {
   return sql<boolean>`(
-    ${inboxActiveForUserCondition(companyId, userId)}
-    AND NOT EXISTS (
+    NOT EXISTS (
       SELECT 1
       FROM ${issueInboxArchives}
       WHERE ${issueInboxArchives.issueId} = ${issues.id}
@@ -6876,6 +6875,7 @@ async function blockedInboxIssueConditions(
   if (inboxArchivedByUserId)
     conditions.push(
       inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
+      inboxActiveForUserCondition(companyId, inboxArchivedByUserId),
     );
   if (unreadForUserId)
     conditions.push(unreadForUserCondition(companyId, unreadForUserId));
@@ -8739,6 +8739,7 @@ export function issueService(db: Db) {
         nonPluginOperationIssueCondition(),
         ne(issues.status, "cancelled"),
         inboxVisibleForUserCondition(companyId, userId),
+        inboxActiveForUserCondition(companyId, userId),
         readCondition,
       )).orderBy(asc(issues.id)).as("issues");
       const rows = await db.select({ id: eligible.id }).from(eligible)
@@ -8902,6 +8903,7 @@ export function issueService(db: Db) {
       if (inboxArchivedByUserId) {
         conditions.push(
           inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
+          inboxActiveForUserCondition(companyId, inboxArchivedByUserId),
         );
       }
       if (unreadForUserId) {

@@ -15,10 +15,11 @@ Everything is derived at query time, so existing noise clears without a migratio
 ## Where it lives
 
 - New helpers in `server/src/services/issue-participation.ts` (an upstream file; added functions only, and `pendingUserRequestRowCondition` split so its audience part is reusable).
-- Two lines in `server/src/services/issues.ts`: `unreadForUserCondition` and `inboxVisibleForUserCondition` call the helpers. That one condition drives `isUnreadForMe`, `unreadForUserId`, `countUnreadTouchedByUser` and `unreadInboxIssueIds`.
+- `server/src/services/issues.ts`: `unreadForUserCondition` calls the helpers, including on its batch "facts" path, where the agent-owned rule rechecks the comment rows. That one condition drives `isUnreadForMe`, `unreadForUserId`, `countUnreadTouchedByUser`, `unreadInboxIssueIds` and navigation `isUnreadForMe`. The Mine filters (`inboxArchivedByUserId`, `unreadInboxIssueIds`) add `inboxActiveForUserCondition` beside `inboxVisibleForUserCondition`. That condition stays archive-only, so a closed issue is not reported as archived.
+- `server/src/services/issue-summaries.ts`: `navigation_facts` also carries `assignee_agent_id` and `execution_state` for the agent-owned rule.
 - `server/src/services/execution-stage-approvals.ts`: `listPendingExecutionStageApprovalIssueIds` returns the ids that `countPendingExecutionStageApprovals` counts.
 - `server/src/services/sidebar-badges.ts` and `server/src/routes/sidebar-badges.ts`: the service takes `unreadIssueIds`, removes the approval ids and returns the result.
-- Tests: `server/src/__tests__/issues-unread-inbox.test.ts` and `server/src/__tests__/issues-assignee-unread.test.ts`.
+- Tests: `server/src/__tests__/issues-unread-inbox.test.ts` and `server/src/__tests__/issues-assignee-unread.test.ts`. Fixtures that assumed a done issue stays in Mine or unread were updated: `inbox-mine-candidates.test.ts` ("done by me" now excluded; "done with pending request" included) and `issues-service.test.ts` (recovery-audit issues made active).
 
 ## Why `keep-minimal`
 
