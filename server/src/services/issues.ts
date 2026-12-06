@@ -9440,10 +9440,18 @@ export function issueService(db: Db) {
      * chain regardless of depth; `UNION` (not `UNION ALL`) deduplicates
      * revisited rows, so a parent graph corrupted into a loop terminates
      * instead of recursing forever.
+     *
+     * When `delegatingAgentId` (the agent creating the child) is in
+     * `agentId`'s chain of command, there is no cycle: a manager planning work
+     * down to a report is the normal finding route (report files a finding →
+     * it is shaped → the manager plans the build back to the report). The
+     * reverse bounce, report back up to the manager that delegated, stays
+     * refused, so the chain can only turn back down once.
      */
     findOpenAncestorCreatedByAgent: async (
       parentIssueId: string,
       agentId: string,
+      options: { delegatingAgentId?: string | null } = {},
     ): Promise<{
       id: string;
       identifier: string | null;
@@ -9451,6 +9459,20 @@ export function issueService(db: Db) {
       createdByAgentId: string | null;
       status: string;
     } | null> => {
+      if (options.delegatingAgentId && options.delegatingAgentId !== agentId) {
+        const managers = await db.execute(sql`
+          WITH RECURSIVE chain(id, company_id, reports_to) AS (
+            SELECT id, company_id, reports_to FROM agents WHERE id = ${agentId}
+            UNION
+            SELECT mgr.id, mgr.company_id, mgr.reports_to
+            FROM agents mgr
+            JOIN chain
+              ON mgr.id = chain.reports_to AND mgr.company_id = chain.company_id
+          )
+          SELECT 1 AS managed FROM chain WHERE id = ${options.delegatingAgentId} LIMIT 1
+        `);
+        if (Array.isArray(managers) && managers.length > 0) return null;
+      }
       const rows = await db.execute(sql`
         WITH RECURSIVE ancestors(id, parent_id) AS (
           SELECT id, parent_id FROM issues WHERE id = ${parentIssueId}

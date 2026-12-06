@@ -169,7 +169,7 @@ async function resolveHandoffTaskParent(tx: Db, actor: AuthorizationActor, compa
     }
   }
   if (allowed && actor.type === "agent" && toAgentId !== actor.agentId &&
-    await issueService(tx).findOpenAncestorCreatedByAgent(candidate.id, toAgentId)) allowed = false;
+    await issueService(tx).findOpenAncestorCreatedByAgent(candidate.id, toAgentId, { delegatingAgentId: actor.agentId })) allowed = false;
   if (allowed) {
     const scope = { projectId, parentIssueId: candidate.id, assigneeAgentId: toAgentId, assigneeUserId: null };
     allowed = (await access.decide({ actor, action: "tasks:assign", resource: { type: "issue", companyId, issueId: null, ...scope }, scope })).allowed;

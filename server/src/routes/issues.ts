@@ -4279,6 +4279,7 @@ export function issueRoutes(
       const ancestor = await svc.findOpenAncestorCreatedByAgent(
         source.id,
         assigneeAgentId,
+        { delegatingAgentId: req.actor.agentId },
       );
       if (ancestor) return null;
     }
@@ -7948,7 +7949,9 @@ export function issueRoutes(
    * something the other assumed it had, the chain of blocked issues grows,
    * and no one tells the human. Humans are unaffected, and closed ancestors
    * do not count — re-engaging the creator of finished work is normal.
-   * Self-assigned decomposition is not delegation back to another agent.
+   * Self-assigned decomposition is not delegation back to another agent, and
+   * a manager planning work down to its own report (e.g. a report's filed
+   * finding planned back to that report) is not a cycle either.
    */
   async function assertNoAgentDelegationCycle(input: {
     actorType: string;
@@ -7962,6 +7965,7 @@ export function issueRoutes(
     const ancestor = await svc.findOpenAncestorCreatedByAgent(
       input.parentIssueId,
       input.assigneeAgentId,
+      { delegatingAgentId: input.actorAgentId },
     );
     if (!ancestor) return;
     throw conflict(
