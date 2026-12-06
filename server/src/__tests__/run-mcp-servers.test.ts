@@ -2,12 +2,15 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { runMcpRoutes } from "../routes/run-mcp.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import {
   checkRunMcpServersConfigAtStartup,
   createRunMcpTokenCache,
   parseRunMcpServersFile,
   readRunMcpServersConfig,
   requestRunMcpToken,
+  RUN_MCP_COLD_TOKEN_WAIT_MS,
+  RUN_MCP_STARTUP_TIMEOUT_SEC,
   runMcpServersForRun,
   type RunMcpServerConfig,
 } from "../services/run-mcp-servers.js";
@@ -89,7 +92,7 @@ describe("run MCP server configuration", () => {
 describe("run MCP servers for a run", () => {
   it("points allowed agents at the proxy with the run token, never an upstream token", () => {
     const result = runMcpServersForRun(servers(), { companyId: APPLY, agentUrlKey: "cycle-time-engineer", runToken: "run-jwt", apiBaseUrl: "http://paperclip:3100/" });
-    expect(result).toEqual([{ name: "grafana", url: "http://paperclip:3100/api/run-mcp/grafana", token: "run-jwt", connectionId: "run-mcp:grafana" }]);
+    expect(result).toEqual([{ name: "grafana", url: "http://paperclip:3100/api/run-mcp/grafana", token: "run-jwt", connectionId: "run-mcp:grafana", startupTimeoutSec: RUN_MCP_STARTUP_TIMEOUT_SEC }]);
   });
 
   it.each([
@@ -129,21 +132,298 @@ describe("upstream token", () => {
     expect(result).toEqual({ reason });
   });
 
-  it("is cached, refreshed before expiry, requested once at a time, and dropped when rejected", async () => {
+  /** The work scheduler, fired by hand: deadlines are absolute times on the fake clock. */
+  function manualScheduler() {
+    const tasks = new Map<string, { at: number; run: () => void }>();
+    let stopped = false;
+    return {
+      schedule: (key: string, at: number, run: () => void) => { if (!stopped) tasks.set(key, { at, run }); },
+      cancel: (key: string) => { tasks.delete(key); },
+      stop: () => { stopped = true; tasks.clear(); },
+      /** Deadlines still registered. */
+      armed: () => [...tasks.values()].map((t) => t.at),
+      /** Fire every registered deadline once, early or not. */
+      fire: () => { const due = [...tasks.values()]; tasks.clear(); for (const t of due) t.run(); },
+    };
+  }
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  it("is cached, renewed at half-life in the background, requested once at a time, and dropped when rejected", async () => {
     let now = 0;
     let n = 0;
     const fetch = vi.fn(async () => tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 }));
-    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now });
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, scheduler: timers });
     const [server] = servers();
-    const both = await Promise.all([cache.get(server), cache.get(server)]);
+    const both = await Promise.all([cache.get(server, RUN), cache.get(server, RUN)]);
     expect(both.map((r) => "token" in r && r.token)).toEqual(["up-1", "up-1"]);
-    now = 839_000; // 900 s lifetime, refreshed 60 s early
-    expect(await cache.get(server)).toMatchObject({ token: "up-1" });
-    now = 841_000;
-    expect(await cache.get(server)).toMatchObject({ token: "up-2" });
+    expect(timers.armed()).toEqual([450_000]);
+    now = 449_000;
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-1" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    now = 451_000; // past half-life: this request keeps up-1, renewal runs behind it
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-1" });
+    await settle();
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-2" });
     cache.invalidate(server, "up-2");
-    expect(await cache.get(server)).toMatchObject({ token: "up-3" });
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-3" });
     expect(fetch).toHaveBeenCalledTimes(3);
+    cache.stop();
+  });
+
+  it("rides through an identity provider restart: serves the cached token while renewal fails, then renews", async () => {
+    let now = 0;
+    let keycloakUp = true;
+    let n = 0;
+    const attempts: number[] = [];
+    const fetch = vi.fn(async () => {
+      attempts.push(now);
+      return keycloakUp
+        ? tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 })
+        : new Response("", { status: 503 });
+    });
+    const failures: Array<[string, boolean]> = [];
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({
+      fetch, readSecretFile, now: () => now, scheduler: timers,
+      onRefreshFailed: (_server, reason, serving) => failures.push([reason, serving]),
+    });
+    const [server] = servers();
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-1" });
+
+    // No traffic for 7.5 min: the timer renews on its own.
+    now = 450_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // Keycloak goes down at the next renewal and stays down for the whole
+    // guaranteed budget: token up-2 (issued at 450 s) is usable until 1290 s,
+    // 390 s after renewal was due at 900 s.
+    keycloakUp = false;
+    now = 900_000;
+    timers.fire();
+    await settle();
+    expect(failures).toEqual([["token_endpoint_status_503", true]]);
+    expect(timers.armed()).toEqual([901_000]);
+    for (now = 905_000; now < 1_290_000; now += 5_000) {
+      expect(await cache.get(server, RUN)).toMatchObject({ token: "up-2" });
+      await settle();
+    }
+    // Requests every 5 s retried no faster than the backoff: 1, 2, 4, 8, then 10 s apart.
+    const gaps = attempts.slice(2).map((at, i, outage) => (i === 0 ? null : at - outage[i - 1])).slice(1);
+    gaps.forEach((gap, i) => expect(gap).toBeGreaterThanOrEqual(Math.min(1_000 * 2 ** i, 10_000)));
+    expect(failures.every(([, serving]) => serving)).toBe(true);
+
+    keycloakUp = true;
+    now += 10_000;
+    timers.fire();
+    await settle();
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-3" });
+    expect(timers.armed()).toEqual([1_750_000]);
+    cache.stop();
+  });
+
+  it("does not request tokens faster than the backoff, however busy the client", async () => {
+    let now = 0;
+    let keycloakUp = true;
+    let n = 0;
+    const fetch = vi.fn(async () => (keycloakUp
+      ? tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 })
+      : new Response("", { status: 503 })));
+    const failures: string[] = [];
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({
+      fetch, readSecretFile, now: () => now, scheduler: timers,
+      onRefreshFailed: (_server, reason) => failures.push(reason),
+    });
+    const [server] = servers();
+    await cache.get(server, RUN);
+    keycloakUp = false;
+    now = 450_000; // renewal due; the first request triggers it and fails
+    await cache.get(server, RUN);
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // 100 sequential requests before the 1 s retry deadline add no token requests.
+    for (let i = 0; i < 100; i += 1) {
+      now += 9;
+      expect(await cache.get(server, RUN)).toMatchObject({ token: "up-1" });
+      await settle();
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // Past the deadline the next request retries once, then waits 2 s.
+    now = 451_000;
+    await cache.get(server, RUN);
+    await settle();
+    await cache.get(server, RUN);
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(failures).toHaveLength(2);
+    // The timer also honours the deadline: firing early re-arms for the remainder.
+    now = 452_500;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(timers.armed()).toEqual([453_000]);
+    cache.stop();
+  });
+
+  it("renews only while a run that used it is live; the run's end settles it and the next request reactivates it", async () => {
+    let now = 0;
+    let n = 0;
+    const fetch = vi.fn(async () => tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 }));
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, scheduler: timers });
+    const [server] = servers();
+    // Configured, never used: no token request and no deadline.
+    expect(fetch).not.toHaveBeenCalled();
+    expect(timers.armed()).toEqual([]);
+
+    await cache.get(server, "run-a");
+    await cache.get(server, "run-b");
+    expect(timers.armed()).toEqual([450_000]);
+    cache.release("run-a");
+    expect(timers.armed()).toEqual([450_000]); // run-b is still live
+    cache.release("run-b");
+    expect(timers.armed()).toEqual([]);
+
+    // Idle for a day: nothing is scheduled, so no token request is made.
+    now = 86_400_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // The next run's first request reactivates it (the old token has expired).
+    expect(await cache.get(server, "run-c")).toMatchObject({ token: "up-2" });
+    expect(timers.armed()).toEqual([86_400_000 + 450_000]);
+    now = 86_400_000 + 450_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(timers.armed()).toEqual([86_400_000 + 900_000]);
+    cache.stop();
+  });
+
+  it("a deadline that finds no live run (its end was missed) makes no token request and stays quiet", async () => {
+    let now = 0;
+    const fetch = vi.fn(async () => tokenResponse({ access_token: "up-1", token_type: "Bearer", expires_in: 900 }));
+    const timers = manualScheduler();
+    const isRunLive = vi.fn(async () => false);
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, scheduler: timers, isRunLive });
+    const [server] = servers();
+    await cache.get(server, RUN);
+    now = 450_000;
+    timers.fire();
+    await settle();
+    expect(isRunLive).toHaveBeenCalledWith(RUN);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(timers.armed()).toEqual([]);
+    // Settled: later deadlines do not exist, so no further reads either.
+    now = 900_000;
+    timers.fire();
+    await settle();
+    expect(isRunLive).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    cache.stop();
+  });
+
+  it("a run's end during an outage cancels the pending retry", async () => {
+    let now = 0;
+    let keycloakUp = true;
+    const fetch = vi.fn(async () => (keycloakUp
+      ? tokenResponse({ access_token: "up-1", token_type: "Bearer", expires_in: 900 })
+      : new Response("", { status: 503 })));
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, scheduler: timers });
+    const [server] = servers();
+    await cache.get(server, RUN);
+    keycloakUp = false;
+    now = 450_000;
+    timers.fire();
+    await settle();
+    expect(timers.armed()).toEqual([451_000]);
+    cache.release(RUN);
+    expect(timers.armed()).toEqual([]);
+    now = 600_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    cache.stop();
+  });
+
+  it("shutdown with a retry pending cancels it, and later requests do not schedule renewal", async () => {
+    let now = 0;
+    let keycloakUp = true;
+    const fetch = vi.fn(async () => (keycloakUp
+      ? tokenResponse({ access_token: "up-1", token_type: "Bearer", expires_in: 900 })
+      : new Response("", { status: 503 })));
+    const timers = manualScheduler();
+    const stopScheduler = vi.spyOn(timers, "stop");
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => now, scheduler: timers });
+    const [server] = servers();
+    await cache.get(server, RUN);
+    keycloakUp = false;
+    now = 450_000;
+    timers.fire();
+    await settle();
+    expect(timers.armed()).toEqual([451_000]);
+
+    cache.stop();
+    expect(stopScheduler).toHaveBeenCalledTimes(1);
+    expect(timers.armed()).toEqual([]);
+    now = 451_000;
+    timers.fire();
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    // A request still in flight during teardown is served, without new deadlines.
+    expect(await cache.get(server, RUN)).toMatchObject({ token: "up-1" });
+    await settle();
+    expect(timers.armed()).toEqual([]);
+  });
+
+  /** sleep() that advances the fake clock, so a waiting request runs instantly. */
+  function fakeClock() {
+    const clock = { now: 0, sleep: async (ms: number) => { clock.now += ms; } };
+    return clock;
+  }
+
+  it("a first-ever request during an outage waits for the token endpoint to recover", async () => {
+    const clock = fakeClock();
+    const recoversAt = 62_000; // the 2026-12-04 restart: 62 s of 503s
+    let n = 0;
+    const fetch = vi.fn(async () => (clock.now >= recoversAt
+      ? tokenResponse({ access_token: `up-${++n}`, token_type: "Bearer", expires_in: 900 })
+      : new Response("", { status: 503 })));
+    const failures: Array<[string, boolean]> = [];
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({
+      fetch, readSecretFile, now: () => clock.now, scheduler: timers, sleep: clock.sleep,
+      onRefreshFailed: (_server, reason, serving) => failures.push([reason, serving]),
+    });
+    const [server] = servers();
+    // Two runs' MCP clients start at once on a new process, with Keycloak down.
+    const results = await Promise.all([cache.get(server), cache.get(server)]);
+    expect(results.map((r) => "token" in r && r.token)).toEqual(["up-1", "up-1"]);
+    // Attempts at 0, 1, 3, 7, 15, 25, 35, 45, 55 and 65 s: shared, not per request.
+    expect(fetch).toHaveBeenCalledTimes(10);
+    expect(failures).toHaveLength(9);
+    expect(failures.every(([reason, serving]) => reason === "token_endpoint_status_503" && !serving)).toBe(true);
+    expect(clock.now).toBe(65_000);
+    expect(clock.now).toBeLessThan(RUN_MCP_COLD_TOKEN_WAIT_MS);
+    expect(RUN_MCP_COLD_TOKEN_WAIT_MS / 1000 + 10).toBeLessThan(RUN_MCP_STARTUP_TIMEOUT_SEC);
+    cache.stop();
+  });
+
+  it("answers with the reason once the wait is used up", async () => {
+    const clock = fakeClock();
+    const fetch = vi.fn(async () => new Response("", { status: 503 }));
+    const timers = manualScheduler();
+    const cache = createRunMcpTokenCache({ fetch, readSecretFile, now: () => clock.now, scheduler: timers, sleep: clock.sleep });
+    expect(await cache.get(servers()[0])).toEqual({ reason: "token_endpoint_status_503" });
+    expect(clock.now).toBeLessThanOrEqual(RUN_MCP_COLD_TOKEN_WAIT_MS);
+    // 0, 1, 3, 7, 15, 25, ... 85 s
+    expect(fetch).toHaveBeenCalledTimes(12);
+    cache.stop();
   });
 });
 
@@ -156,7 +436,7 @@ describe("run MCP proxy route", () => {
   } = {}) {
     const upstream = vi.fn(options.upstream ?? (async () => new Response('{"jsonrpc":"2.0","id":1,"result":{}}', { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "s1" } })));
     const invalidate = vi.fn();
-    const tokens = { get: vi.fn(async () => options.token ?? { token: "up-token", expiresInSeconds: 600 }), invalidate };
+    const tokens = { get: vi.fn(async () => options.token ?? { token: "up-token", expiresInSeconds: 600 }), invalidate, release: vi.fn(), stop: vi.fn() };
     const lookupRun = vi.fn(async () => (options.run === undefined ? { status: "running", agentName: "Cycle Time Engineer" } : options.run));
     const server = express();
     server.use(express.json({ verify: (req, _res, buf) => { (req as unknown as { rawBody: Buffer }).rawBody = buf; } }));
@@ -164,8 +444,9 @@ describe("run MCP proxy route", () => {
       (req as unknown as { actor: unknown }).actor = options.actor ?? { type: "agent", source: "agent_jwt", agentId: AGENT, companyId: APPLY, runId: RUN };
       next();
     });
-    server.use("/api", runMcpRoutes({} as never, { servers: () => servers(), tokens, lookupRun, fetch: upstream as unknown as typeof fetch }));
-    return { server, upstream, tokens, lookupRun };
+    const routes = runMcpRoutes({} as never, { servers: () => servers(), tokens, lookupRun, fetch: upstream as unknown as typeof fetch });
+    server.use("/api", routes);
+    return { server, upstream, tokens, lookupRun, routes };
   }
   const body = { jsonrpc: "2.0", id: 1, method: "tools/list" };
 
@@ -242,6 +523,20 @@ describe("run MCP proxy route", () => {
     expect((await request(server).get("/api/run-mcp/grafana/probe")).status).toBe(status);
     expect((await request(server).get("/api/run-mcp/other/probe")).status).toBe(status === 401 ? 401 : 404);
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("names the run when asking for a token, releases it on the run's terminal event, and stops on shutdown", async () => {
+    const { server, tokens, routes } = app();
+    await request(server).post("/api/run-mcp/grafana").send(body).expect(200);
+    expect(tokens.get).toHaveBeenCalledWith(expect.objectContaining({ name: "grafana" }), RUN);
+    publishLiveEvent({ companyId: APPLY, type: "heartbeat.run.status", payload: { runId: RUN, status: "running" } });
+    expect(tokens.release).not.toHaveBeenCalled();
+    publishLiveEvent({ companyId: APPLY, type: "heartbeat.run.status", payload: { runId: RUN, status: "succeeded" } });
+    expect(tokens.release).toHaveBeenCalledWith(RUN);
+    routes.stop();
+    expect(tokens.stop).toHaveBeenCalledTimes(1);
+    publishLiveEvent({ companyId: APPLY, type: "heartbeat.run.status", payload: { runId: RUN, status: "failed" } });
+    expect(tokens.release).toHaveBeenCalledTimes(1);
   });
 
   it("drops a token the upstream rejects", async () => {

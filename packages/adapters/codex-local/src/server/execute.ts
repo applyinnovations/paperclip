@@ -837,6 +837,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       name: server.name,
       endpointPath: server.url,
       bearerToken: server.token,
+      ...(server.startupTimeoutSec !== undefined ? { startupTimeoutSec: server.startupTimeoutSec } : {}),
     }));
     const managedMcpGateways = mergeManagedCodexMcpGateways(
       runtimeMcpGateways,

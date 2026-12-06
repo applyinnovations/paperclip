@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { normalizeAgentUrlKey } from "@paperclipai/shared";
 import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
+import { createWorkScheduler } from "./work-scheduler.js";
 
 /**
  * Operator-run MCP servers that agent runs reach through this server.
@@ -25,6 +26,12 @@ import type { AdapterRuntimeMcpServer } from "../adapters/index.js";
  */
 export const RUN_MCP_SERVERS_FILE_ENV = "PAPERCLIP_RUN_MCP_SERVERS_FILE";
 export const RUN_MCP_ROUTE_PREFIX = "/api/run-mcp/";
+/**
+ * MCP startup time clients allow these servers (Codex defaults to 10 s). Covers
+ * the proxy's wait for a token (RUN_MCP_COLD_TOKEN_WAIT_MS), the last token
+ * request (10 s timeout) and the upstream's own answer.
+ */
+export const RUN_MCP_STARTUP_TIMEOUT_SEC = 120;
 
 export type RunMcpServerConfig = {
   name: string;
@@ -201,6 +208,7 @@ export function runMcpServersForRun(
       url: `${base}${RUN_MCP_ROUTE_PREFIX}${server.name}`,
       token: input.runToken!,
       connectionId: `run-mcp:${server.name}`,
+      startupTimeoutSec: RUN_MCP_STARTUP_TIMEOUT_SEC,
     }));
 }
 
@@ -274,37 +282,209 @@ export async function requestRunMcpToken(server: RunMcpServerConfig, deps: RunMc
   return { token: body.access_token, expiresInSeconds: expiresIn };
 }
 
+/** Retry delays after consecutive failed token requests: 1 s, 2 s, 4 s, 8 s, then every 10 s. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 10_000;
 /**
- * The server's upstream access token per configured server: obtained on first
- * use, refreshed before expiry, one request in flight at a time. It is the
- * server's credential and never leaves this process.
+ * How long a request with no usable token waits for the token endpoint to
+ * recover before answering 503. Covers a single-replica Keycloak restart (the
+ * 2026-12-04 one returned 503 for 62 s). Clients must allow MCP startup to
+ * take this long: see RUN_MCP_STARTUP_TIMEOUT_SEC.
  */
-export function createRunMcpTokenCache(deps: RunMcpTokenDeps = {}) {
+export const RUN_MCP_COLD_TOKEN_WAIT_MS = 90_000;
+
+export type RunMcpTokenCacheDeps = RunMcpTokenDeps & {
+  /** Called when obtaining a token fails, including background refreshes that a cached token covers. */
+  onRefreshFailed?: (server: RunMcpServerConfig, reason: string, servingCachedToken: boolean) => void;
+  /** Named deadlines for renewals and retries; defaults to a shared-lifecycle work scheduler stopped by stop(). */
+  scheduler?: Pick<ReturnType<typeof createWorkScheduler>, "schedule" | "cancel" | "stop">;
+  /**
+   * Whether a run that used a server is still live. Checked at a renewal or
+   * retry deadline, before contacting the token endpoint, so a run whose end
+   * was missed cannot keep renewal going. Without it, only release() ends demand.
+   */
+  isRunLive?: (runId: string) => Promise<boolean>;
+  /** Wait used by a request with no usable token; defaults to setTimeout. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Overrides RUN_MCP_COLD_TOKEN_WAIT_MS. */
+  coldWaitMs?: number;
+};
+
+type TokenState = {
+  token: { value: string; refreshAt: number; usableUntil: number } | null;
+  /** No token request starts before this time (backoff after a failure). */
+  nextAttemptAt: number;
+  failures: number;
+  lastFailure: string | null;
+  pending: Promise<RunMcpTokenResult> | null;
+  /** Live runs that used this server: the only reason to renew or retry without a request. */
+  runs: Set<string>;
+  /** The registered renewal/retry deadline, if any. */
+  deadline: number | null;
+};
+
+/**
+ * The server's upstream access token per configured server. It is the
+ * server's credential and never leaves this process.
+ *
+ * The token is renewed at half its lifetime and used until shortly before it
+ * expires (60 s margin), so with a 15 min token an identity provider outage
+ * of up to 390 s that starts after a renewal never reaches a run: a failed
+ * renewal keeps serving the cached token.
+ *
+ * Renewal and retries without traffic are owed only to live runs. Each
+ * request names its run; while a run that used a server is live, the next
+ * renewal (or, after a failure, the next retry) is a named deadline on the
+ * work scheduler, so a run's quiet stretch does not leave the cache cold.
+ * release(runId) at the run's end, or a deadline that finds none of the
+ * server's runs live, cancels it: with no live run the cache makes no token
+ * requests and holds no deadline, and the next request reactivates it.
+ *
+ * Failed requests back off (1 s doubling to 10 s); deadlines and incoming
+ * requests both honour the next-attempt time, so traffic during an outage does
+ * not add token requests. A request with no usable token (a new process, an
+ * upstream not yet used, a quiet period longer than the token, or an outage
+ * longer than the above) waits on those retries for up to
+ * RUN_MCP_COLD_TOKEN_WAIT_MS before answering. One token request per server
+ * is in flight at a time. stop() cancels every deadline; afterwards only
+ * requests obtain tokens.
+ */
+export function createRunMcpTokenCache(deps: RunMcpTokenCacheDeps = {}) {
   const now = deps.now ?? (() => Date.now());
-  const cached = new Map<string, { token: string; refreshAt: number }>();
-  const pending = new Map<string, Promise<RunMcpTokenResult>>();
-  return {
-    async get(server: RunMcpServerConfig): Promise<RunMcpTokenResult> {
-      const hit = cached.get(server.name);
-      if (hit && now() < hit.refreshAt) return { token: hit.token, expiresInSeconds: (hit.refreshAt - now()) / 1000 };
-      let flight = pending.get(server.name);
-      if (!flight) {
-        flight = requestRunMcpToken(server, deps).then((result) => {
-          if ("token" in result) {
-            const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
-            cached.set(server.name, { token: result.token, refreshAt: now() + (result.expiresInSeconds - margin) * 1000 });
-          } else {
-            cached.delete(server.name);
-          }
-          return result;
-        }).finally(() => pending.delete(server.name));
-        pending.set(server.name, flight);
+  const scheduler = deps.scheduler ?? createWorkScheduler();
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const coldWaitMs = deps.coldWaitMs ?? RUN_MCP_COLD_TOKEN_WAIT_MS;
+  const states = new Map<string, TokenState>();
+  const servers = new Map<string, RunMcpServerConfig>();
+  let stopped = false;
+
+  const stateOf = (server: RunMcpServerConfig) => {
+    servers.set(server.name, server);
+    let state = states.get(server.name);
+    if (!state) {
+      state = { token: null, nextAttemptAt: 0, failures: 0, lastFailure: null, pending: null, runs: new Set(), deadline: null };
+      states.set(server.name, state);
+    }
+    return state;
+  };
+  const deadlineKey = (name: string) => `run-mcp-token:${name}`;
+  const usable = (state: TokenState) => (state.token && now() < state.token.usableUntil ? state.token : null);
+  const served = (token: NonNullable<TokenState["token"]>): RunMcpTokenResult =>
+    ({ token: token.value, expiresInSeconds: (token.usableUntil - now()) / 1000 });
+  const disarm = (server: RunMcpServerConfig, state: TokenState) => {
+    if (state.deadline === null) return;
+    state.deadline = null;
+    scheduler.cancel(deadlineKey(server.name));
+  };
+  /** Register the next renewal or retry, but only while a live run is owed one. */
+  const arm = (server: RunMcpServerConfig, state: TokenState) => {
+    if (stopped || state.runs.size === 0) return disarm(server, state);
+    if (state.pending) return; // its settlement arms the next deadline
+    const at = Math.max(state.token ? state.token.refreshAt : now(), state.nextAttemptAt);
+    if (state.deadline === at) return;
+    state.deadline = at;
+    scheduler.schedule(deadlineKey(server.name), at, () => {
+      if (state.deadline !== at) return;
+      state.deadline = null;
+      void due(server, state);
+    });
+  };
+  /** A deadline: drop runs that have ended, then renew or retry for the rest. */
+  const due = async (server: RunMcpServerConfig, state: TokenState) => {
+    if (deps.isRunLive && state.runs.size > 0) {
+      const runIds = [...state.runs];
+      const live = await Promise.all(runIds.map((runId) => deps.isRunLive!(runId).catch(() => true)));
+      runIds.forEach((runId, i) => { if (!live[i]) state.runs.delete(runId); });
+    }
+    if (stopped || state.runs.size === 0 || state.deadline !== null) return;
+    // Fired before the backoff elapsed: arm() registers the remainder.
+    const flight = refresh(server);
+    if (flight) flight.catch(() => undefined);
+    else arm(server, state);
+  };
+  /** Starts a token request unless one is in flight or the backoff has not elapsed. */
+  const refresh = (server: RunMcpServerConfig): Promise<RunMcpTokenResult> | null => {
+    const state = stateOf(server);
+    if (state.pending) return state.pending;
+    if (now() < state.nextAttemptAt) return null;
+    disarm(server, state);
+    const flight = requestRunMcpToken(server, deps).then((result): RunMcpTokenResult => {
+      if ("token" in result) {
+        const margin = Math.min(REFRESH_MARGIN_SECONDS, result.expiresInSeconds / 2);
+        const issuedAt = now();
+        state.token = {
+          value: result.token,
+          refreshAt: issuedAt + (result.expiresInSeconds / 2) * 1000,
+          usableUntil: issuedAt + (result.expiresInSeconds - margin) * 1000,
+        };
+        state.failures = 0;
+        state.nextAttemptAt = 0;
+        state.lastFailure = null;
+        return result;
       }
-      return flight;
+      const hit = usable(state);
+      if (!hit) state.token = null;
+      state.failures += 1;
+      state.lastFailure = result.reason;
+      const delay = Math.min(RETRY_BASE_MS * 2 ** (state.failures - 1), RETRY_MAX_MS);
+      state.nextAttemptAt = now() + delay;
+      deps.onRefreshFailed?.(server, result.reason, hit !== null);
+      return hit ? served(hit) : result;
+    }).finally(() => {
+      state.pending = null;
+      arm(server, state);
+    });
+    state.pending = flight;
+    return flight;
+  };
+
+  return {
+    /** The upstream token for a request of run `runId` (omitted only by callers outside a run). */
+    async get(server: RunMcpServerConfig, runId?: string): Promise<RunMcpTokenResult> {
+      const state = stateOf(server);
+      if (runId && !stopped) state.runs.add(runId);
+      const hit = usable(state);
+      if (hit) {
+        // Renew in the background; this request keeps the still-valid token.
+        if (now() >= hit.refreshAt) refresh(server)?.catch(() => undefined);
+        arm(server, state);
+        return served(hit);
+      }
+      // No usable token: wait on the shared retries, bounded.
+      const deadline = now() + coldWaitMs;
+      for (;;) {
+        const flight = refresh(server);
+        if (flight) {
+          const result = await flight;
+          if ("token" in result) return result;
+        }
+        const current = usable(state);
+        if (current) return served(current);
+        if (now() >= deadline || state.nextAttemptAt >= deadline) {
+          return { reason: state.lastFailure ?? "token_endpoint_unreachable" };
+        }
+        await sleep(Math.max(0, state.nextAttemptAt - now()));
+      }
     },
     /** Drop a token the upstream rejected; the next request obtains a new one. */
     invalidate(server: RunMcpServerConfig, token: string) {
-      if (cached.get(server.name)?.token === token) cached.delete(server.name);
+      const state = states.get(server.name);
+      if (state?.token?.value === token) state.token = null;
+    },
+    /** A run ended: servers no live run uses stop renewing and retrying. */
+    release(runId: string) {
+      for (const [name, state] of states) {
+        if (state.runs.delete(runId) && state.runs.size === 0) disarm(servers.get(name)!, state);
+      }
+    },
+    /** Shutdown: cancel every renewal and retry deadline. */
+    stop() {
+      stopped = true;
+      for (const [name, state] of states) {
+        state.runs.clear();
+        disarm(servers.get(name)!, state);
+      }
+      scheduler.stop();
     },
   };
 }
