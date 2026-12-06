@@ -58,6 +58,7 @@ import type {
   PluginSyncFileMapping,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
+import { extractOverReadOnlyDirsScript } from "./file-sync-readonly-dirs.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -576,8 +577,7 @@ async function syncInFileMappings(input: {
  * bytes over stdin, and the pod reads exactly that byte count and extracts into
  * the target through a `/proc/self/fd`-pinned directory inode. Directory
  * extraction is destroy-into (non-atomic), matching the base64 fallback's tar;
- * only single files are atomic. Re-extracting onto a tree a previous syncIn
- * created (native-session recovery) is idempotent, including read-only dirs.
+ * only single files are atomic.
  */
 async function syncInDirectoryMapping(input: {
   exec: PodStreamExec;
@@ -614,17 +614,7 @@ async function syncInDirectoryMapping(input: {
       `exec 9<"$_pc_real" || { echo "open failed" >&2; exit 46; };`,
       `_pc_fd_real=$(_pc_resolve /proc/self/fd/9) || { echo "ESCAPE" >&2; exit 42; };`,
       `case "$_pc_fd_real/" in "$_pc_root"/*) : ;; *) echo "ESCAPE" >&2; exit 42 ;; esac;`,
-      // Re-syncing into a tree a previous syncIn already extracted: tar restores
-      // each directory's archived mode, so a read-only source dir (e.g. a skill's
-      // `scripts/` at 0555) lands read-only. GNU tar's default extract opens with
-      // O_EXCL and recovers from EEXIST by unlinking the old file, which a non-root
-      // pod user cannot do inside a 0555 dir — the extract then fails with
-      // "Cannot open: File exists" on every retry. Restore owner-write on the
-      // existing directories first (walked through the pinned fd; `find` does not
-      // follow symlinks) so the re-extract replaces files idempotently. Best
-      // effort: a dir this user cannot chmod still surfaces tar's own error.
-      `find /proc/self/fd/9/ -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null || :;`,
-      `head -c ${archiveBytes} | tar -xf - -C /proc/self/fd/9 || { echo "extract failed" >&2; exit 43; };`,
+      ...extractOverReadOnlyDirsScript(archiveBytes),
       `exec 9>&-;`,
     ].join("\n");
 

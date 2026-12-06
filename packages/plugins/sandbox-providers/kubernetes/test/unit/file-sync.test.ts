@@ -287,59 +287,6 @@ describe("kubernetes onEnvironmentSyncIn (native single-exec transfer)", () => {
     }
   });
 
-  it("re-syncs a directory whose read-only subdir already holds the same file (recovery re-extract is idempotent)", async () => {
-    // APP-4283: a skill dir with `scripts/` at 0555 lands read-only on the first
-    // syncIn; native-session recovery syncs it again into the same sandbox and GNU
-    // tar failed with "scripts/new-secret.sh: Cannot open: File exists" (exit 43)
-    // because a non-root user cannot unlink inside a 0555 dir.
-    const remoteDir = await makeTmp("k8s-sandbox-");
-    const host = await makeTmp("k8s-host-");
-    const skill = path.join(host, "new-secret");
-    await fs.mkdir(path.join(skill, "scripts"), { recursive: true });
-    await fs.writeFile(path.join(skill, "SKILL.md"), "v1");
-    await fs.writeFile(path.join(skill, "scripts", "new-secret.sh"), "#!/bin/sh\necho v1\n");
-    await fs.chmod(path.join(skill, "scripts", "new-secret.sh"), 0o555);
-    await fs.chmod(path.join(skill, "scripts"), 0o555);
-    await fs.chmod(skill, 0o555);
-    const target = path.join(remoteDir, "skills", "new-secret");
-    const sync = async () => {
-      const { exec } = makeRealExec();
-      return await performSyncIn({
-        exec,
-        remoteDir,
-        timeoutMs: 30_000,
-        operations: [
-          { operationId: "op-skill", files: [{ sourcePath: skill, targetPath: target, kind: "directory" }] },
-        ],
-      });
-    };
-    try {
-      await sync();
-      // The first extract restored the read-only modes in the sandbox.
-      expect((await fs.stat(path.join(target, "scripts"))).mode & 0o777).toBe(0o555);
-
-      // Source changes between syncs; the second sync must replace, not fail.
-      await fs.chmod(skill, 0o755);
-      await fs.chmod(path.join(skill, "scripts"), 0o755);
-      await fs.chmod(path.join(skill, "scripts", "new-secret.sh"), 0o755);
-      await fs.writeFile(path.join(skill, "scripts", "new-secret.sh"), "#!/bin/sh\necho v2\n");
-      await fs.chmod(path.join(skill, "scripts", "new-secret.sh"), 0o555);
-      await fs.chmod(path.join(skill, "scripts"), 0o555);
-      await fs.chmod(skill, 0o555);
-
-      await expect(sync()).resolves.toBeDefined();
-      expect(await fs.readFile(path.join(target, "scripts", "new-secret.sh"), "utf-8")).toBe("#!/bin/sh\necho v2\n");
-      expect((await fs.stat(path.join(target, "scripts"))).mode & 0o777).toBe(0o555);
-      // A third identical sync is still idempotent.
-      await expect(sync()).resolves.toBeDefined();
-    } finally {
-      // Let afterEach's rm -rf delete the read-only trees.
-      for (const dir of [skill, path.join(skill, "scripts"), target, path.join(target, "scripts")]) {
-        await fs.chmod(dir, 0o755).catch(() => undefined);
-      }
-    }
-  });
-
   it("preserves a symlink as a link when followSymlinks is falsy", async () => {
     const remoteDir = await makeTmp("k8s-sandbox-");
     const host = await makeTmp("k8s-host-");
