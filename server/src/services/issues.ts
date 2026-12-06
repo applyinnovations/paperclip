@@ -2066,6 +2066,9 @@ type IssueUserContextInput = {
   originKind?: string | null;
   createdByUserId: string | null;
   assigneeUserId: string | null;
+  assigneeUserAssignedAt: Date | string | null;
+  assigneeUserAssignedByUserId: string | null;
+  status: string;
   createdAt: Date | string;
   updatedAt: Date | string;
 };
@@ -3063,9 +3066,33 @@ function myLastTouchAtExpr(companyId: string, userId: string, facts?: UnreadComm
       COALESCE(${myLastCommentAt}, to_timestamp(0)),
       COALESCE(${myLastReadAt}, to_timestamp(0)),
       COALESCE(CASE WHEN ${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
+      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} AND NOT ${handoffAssignedByOtherCondition(userId)} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
     )
   `;
+}
+
+/**
+ * Someone other than this user (another person, an agent or the system) made
+ * them the human assignee. Such an assignment is a handoff, not their touch.
+ */
+function handoffAssignedByOtherCondition(userId: string) {
+  return sql<boolean>`(
+    ${issues.assigneeUserId} = ${userId}
+    AND ${issues.assigneeUserAssignedAt} IS NOT NULL
+    AND ${issues.assigneeUserAssignedByUserId} IS DISTINCT FROM ${userId}
+  )`;
+}
+
+/**
+ * A handoff to this user on an open issue that they have not read or
+ * commented on since (APP-3845). Mirrors `isUnreadHandoffForUser`.
+ */
+function unreadHandoffForUserCondition(userId: string, myLastReadOrCommentAt: SQL) {
+  return sql<boolean>`(
+    ${handoffAssignedByOtherCondition(userId)}
+    AND ${issues.status} NOT IN ('done', 'cancelled')
+    AND ${issues.assigneeUserAssignedAt} > ${myLastReadOrCommentAt}
+  )`;
 }
 
 const ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS = [
@@ -3140,7 +3167,8 @@ export function unreadForUserCondition(companyId: string, userId: string, facts?
             OR ${issueComments.authorUserId} <> ${userId}
           )
           AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
+      )`} OR ${unreadHandoffForUserCondition(userId, myLastRequestReadAt)}
+      OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
       OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})
     )
   `;
@@ -3202,7 +3230,11 @@ export function inboxVisibleForUserCondition(companyId: string, userId: string) 
         AND ${issueInboxArchives.companyId} = ${companyId}
         AND ${issueInboxArchives.userId} = ${userId}
         AND NOT (
-          EXISTS (
+          (
+            ${handoffAssignedByOtherCondition(userId)}
+            AND ${issues.assigneeUserAssignedAt} > ${issueInboxArchives.archivedAt}
+          )
+          OR EXISTS (
             SELECT 1
             FROM ${issueThreadInteractions}
             WHERE ${issueThreadInteractions.issueId} = ${issues.id}
@@ -3278,6 +3310,22 @@ function shouldIncludePluginOperationIssues(filters: IssueFilters | undefined) {
   );
 }
 
+/**
+ * The handoff stamp for a human assignment (APP-3845). A new, different human
+ * assignee records when and by whom (NULL for an agent or the system);
+ * clearing the human assignee clears both. Returns nothing when the human
+ * assignee is unchanged, so reassigning the same person is not a new handoff.
+ */
+function humanAssignmentStamp(
+  nextAssigneeUserId: string | null | undefined,
+  previousAssigneeUserId: string | null,
+  actorUserId: string | null | undefined,
+): Pick<typeof issues.$inferInsert, "assigneeUserAssignedAt" | "assigneeUserAssignedByUserId"> {
+  if (nextAssigneeUserId === undefined || nextAssigneeUserId === previousAssigneeUserId) return {};
+  if (!nextAssigneeUserId) return { assigneeUserAssignedAt: null, assigneeUserAssignedByUserId: null };
+  return { assigneeUserAssignedAt: new Date(), assigneeUserAssignedByUserId: actorUserId ?? null };
+}
+
 export function deriveIssueUserContext(
   issue: IssueUserContextInput,
   userId: string,
@@ -3307,18 +3355,39 @@ export function deriveIssueUserContext(
       : null;
   // Assignment establishes inbox participation, not a read. Other people's
   // comments also advance updatedAt, so only creation is a stable fallback.
+  // A handoff from someone else is not this user's touch at all.
+  const assignedAt = normalizeDate(issue.assigneeUserAssignedAt);
+  const handoffAssignedByOther =
+    issue.assigneeUserId === userId &&
+    assignedAt !== null &&
+    issue.assigneeUserAssignedByUserId !== userId;
   const assignedTouchAt =
-    issue.assigneeUserId === userId ? normalizeDate(issue.createdAt) : null;
+    issue.assigneeUserId === userId && !handoffAssignedByOther
+      ? normalizeDate(issue.createdAt)
+      : null;
   const myLastTouchAt =
     [myLastCommentAt, myLastReadAt, createdTouchAt, assignedTouchAt]
       .filter((value): value is Date => value instanceof Date)
       .sort((a, b) => b.getTime() - a.getTime())[0] ?? null;
   const lastExternalCommentAt = normalizeDate(stats?.lastExternalCommentAt);
-  const isUnreadForMe = stats?.isUnreadForMe ?? Boolean(
-    myLastTouchAt &&
-    lastExternalCommentAt &&
-    lastExternalCommentAt.getTime() > myLastTouchAt.getTime(),
+  // Mirrors `unreadHandoffForUserCondition`.
+  const myLastReadOrCommentAt = Math.max(
+    myLastReadAt?.getTime() ?? 0,
+    myLastCommentAt?.getTime() ?? 0,
   );
+  const isUnreadHandoff =
+    handoffAssignedByOther &&
+    issue.status !== "done" &&
+    issue.status !== "cancelled" &&
+    assignedAt.getTime() > myLastReadOrCommentAt;
+  // A handoff from someone else leaves no touch time, but the issue is still
+  // theirs: any later external comment counts, as in the SQL rule.
+  const touched = myLastTouchAt !== null || handoffAssignedByOther;
+  const isUnreadForMe = stats?.isUnreadForMe ?? (isUnreadHandoff || Boolean(
+    touched &&
+    lastExternalCommentAt &&
+    lastExternalCommentAt.getTime() > (myLastTouchAt?.getTime() ?? 0),
+  ));
 
   return {
     myLastTouchAt,
@@ -5403,6 +5472,8 @@ const issueListSelect = {
   reviewPolicy: issues.reviewPolicy,
   assigneeAgentId: issues.assigneeAgentId,
   assigneeUserId: issues.assigneeUserId,
+  assigneeUserAssignedAt: issues.assigneeUserAssignedAt,
+  assigneeUserAssignedByUserId: issues.assigneeUserAssignedByUserId,
   checkoutRunId: issues.checkoutRunId,
   executionRunId: issues.executionRunId,
   executionAgentNameKey: issues.executionAgentNameKey,
@@ -11567,6 +11638,8 @@ export function issueService(db: Db) {
         await notifyStatusCardIssueChange(tx, companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
+        Object.assign(values, humanAssignmentStamp(values.assigneeUserId ?? null, null,
+          values.createdByAgentId ? null : values.createdByUserId));
         const [issue] = await tx.insert(issues).values(values).returning();
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
@@ -12878,6 +12951,10 @@ export function issueService(db: Db) {
         if (patch.originKind !== undefined || patch.originRunId !== undefined || patch.originId !== undefined) {
           await notifyRoutineExecutionStatus(tx, id);
         }
+        delete patch.assigneeUserAssignedAt;
+        delete patch.assigneeUserAssignedByUserId;
+        Object.assign(patch, humanAssignmentStamp(patch.assigneeUserId, receiptExisting.assigneeUserId,
+          actorAgentId ? null : actorUserId));
         const updated = await tx
           .update(issues)
           .set(patch)

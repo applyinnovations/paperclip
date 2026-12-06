@@ -1018,6 +1018,10 @@ export interface Issue {
   reviewPolicy: IssueReviewPolicy | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  /** When the current human assignee was set; null when no human is assigned or it predates tracking. */
+  assigneeUserAssignedAt?: Date | null;
+  /** The person who set the current human assignee; null when an agent or the system did. */
+  assigneeUserAssignedByUserId?: string | null;
   checkoutRunId: string | null;
   executionRunId: string | null;
   executionAgentNameKey: string | null;

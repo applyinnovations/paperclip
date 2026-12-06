@@ -56,6 +56,10 @@ export const issues = pgTable(
     reviewPolicy: text("review_policy").$type<IssueReviewPolicy>(),
     assigneeAgentId: uuid("assignee_agent_id").references(() => agents.id),
     assigneeUserId: text("assignee_user_id"),
+    /** When the current human assignee was set; NULL when no human is assigned. */
+    assigneeUserAssignedAt: timestamp("assignee_user_assigned_at", { withTimezone: true }),
+    /** The human who set the current human assignee; NULL when an agent or the system did. */
+    assigneeUserAssignedByUserId: text("assignee_user_assigned_by_user_id"),
     checkoutRunId: uuid("checkout_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     executionRunId: uuid("execution_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     executionAgentNameKey: text("execution_agent_name_key"),
