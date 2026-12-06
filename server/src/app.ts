@@ -907,7 +907,8 @@ export async function createApp(
   api.use(assetRoutes(db, opts.storageService));
   api.use(agentProfileAvatarRoutes(db, opts.storageService));
   api.use(projectToolRoutes(db));
-  api.use(runMcpRoutes(db));
+  const runMcp = runMcpRoutes(db);
+  api.use(runMcp);
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
   api.use(caseRoutes(db, opts.storageService));
@@ -1575,6 +1576,7 @@ export async function createApp(
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();
+      runMcp.stop();
       unregisterMcpOwners();
       await publicMcpEvents?.stop();
       await dotMcpEvents?.stop();

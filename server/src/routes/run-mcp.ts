@@ -5,6 +5,7 @@ import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { deriveAgentUrlKey } from "@paperclipai/shared";
 import { isHeartbeatRunTerminalStatus } from "../services/heartbeat/run-lifecycle.js";
 import { logger } from "../middleware/logger.js";
+import { subscribeAllCompanyLiveEvents } from "../services/live-events.js";
 import {
   configuredRunMcpServers,
   createRunMcpTokenCache,
@@ -22,7 +23,7 @@ type RunLookup = (input: { runId: string; agentId: string; companyId: string }) 
 export type RunMcpRouteDeps = {
   servers?: () => readonly RunMcpServerConfig[];
   lookupRun?: RunLookup;
-  tokens?: Pick<ReturnType<typeof createRunMcpTokenCache>, "get" | "invalidate">;
+  tokens?: Pick<ReturnType<typeof createRunMcpTokenCache>, "get" | "invalidate" | "release" | "stop">;
   fetch?: typeof fetch;
 };
 
@@ -44,6 +45,19 @@ export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
     onRefreshFailed: (server, reason, servingCachedToken) => {
       logger.warn({ server: server.name, reason, servingCachedToken }, "run MCP upstream token refresh failed");
     },
+    // At a renewal deadline only: one primary-key read per run still holding it.
+    isRunLive: async (runId) => {
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId)).limit(1);
+      return Boolean(row) && !isHeartbeatRunTerminalStatus(row.status);
+    },
+  });
+  // A run's terminal status event (published after its persisted transition)
+  // ends that run's claim on token renewal.
+  const unsubscribeRunEvents = subscribeAllCompanyLiveEvents((event) => {
+    if (event.type !== "heartbeat.run.status") return;
+    const { runId, status } = event.payload;
+    if (typeof runId === "string" && typeof status === "string" && isHeartbeatRunTerminalStatus(status)) tokens.release(runId);
   });
   const upstreamFetch = deps.fetch ?? fetch;
   const lookupRun: RunLookup = deps.lookupRun ?? (async ({ runId, agentId, companyId }) => {
@@ -86,7 +100,7 @@ export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
       deny(res, 403, "This agent may not use this MCP server");
       return null;
     }
-    const token = await tokens.get(server);
+    const token = await tokens.get(server, actor.runId);
     if (!("token" in token)) {
       logger.warn({ companyId: actor.companyId, agentId: actor.agentId, runId: actor.runId, server: server.name, reason: token.reason }, "run MCP upstream token unavailable");
       deny(res, 503, `Upstream credential unavailable (${token.reason})`);
@@ -151,5 +165,10 @@ export function runMcpRoutes(db: Db, deps: RunMcpRouteDeps = {}) {
   router.post("/run-mcp/:name", guarded);
   router.get("/run-mcp/:name", guarded);
   router.delete("/run-mcp/:name", guarded);
-  return router;
+  /** Shutdown: no renewal, retry or run-event subscription outlives the app. */
+  const stop = () => {
+    unsubscribeRunEvents();
+    tokens.stop();
+  };
+  return Object.assign(router, { stop });
 }
