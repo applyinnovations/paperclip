@@ -7,6 +7,7 @@ import type { LifecycleAgent, LifecycleStore, LifecycleDriver } from "../applica
 import { startAgentLifecycle } from "../index.js";
 import { createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
 import { logger } from "../../../middleware/logger.js";
+import { assertHarnessTestPassed } from "../../../services/agent-harness-verification.js";
 import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleVerificationNeedsRetry } from "../application/failure.js";
 import { LIFECYCLE_PENDING_CEILING_MS } from "../application/worker.js";
 
@@ -198,6 +199,23 @@ describe("lifecycle failure diagnostics", () => {
     createAgentLifecycleEffects().reportFailure(context, Object.assign(new Error("private provider detail"), details));
     expect(log).toHaveBeenCalledExactlyOnceWith({ ...context, failureCode, errorNames: ["Error"],
       ...(failureCode === "40P01" ? { errorCodes: ["40P01"] } : {}) }, "Agent lifecycle operation failed");
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private");
+  });
+
+  it("logs failed harness check codes without check messages", () => {
+    const log = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const context = { stage: "host" as const, agentId: "agent", phase: "verifying" as const, operationId: "operation", version: 3 };
+    let failure: unknown;
+    try {
+      assertHarnessTestPassed({ adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [
+        { code: "runner_exited_before_admission", level: "error", message: "private provider detail" },
+        { code: "private provider detail", level: "error", message: "private" },
+        { code: "runner_environment_ready", level: "info", message: "ready" },
+      ] });
+    } catch (error) { failure = error; }
+    createAgentLifecycleEffects().reportFailure(context, failure);
+    expect(log).toHaveBeenCalledExactlyOnceWith({ ...context, failureCode: "harness_test_failed", errorNames: ["Error"],
+      checkCodes: ["runner_exited_before_admission"] }, "Agent lifecycle operation failed");
     expect(JSON.stringify(log.mock.calls)).not.toContain("private");
   });
 

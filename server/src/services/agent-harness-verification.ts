@@ -79,7 +79,11 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : has("_hello_probe_timed_out") || has("_hello_probe_timeout") ? "harness_probe_timed_out"
       : has("_hello_probe_unexpected_output") ? "harness_probe_unexpected_output"
       : "harness_test_failed";
-    throw Object.assign(new Error("The harness test failed"), { code });
+    // Adapter check codes are fixed identifiers; anything else is dropped so
+    // only codes, never check messages or provider text, reach the logs.
+    const checkCodes = [...new Set(result.checks.filter(check => check.level !== "info").map(check => check.code)
+      .filter(checkCode => /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(checkCode)))].slice(0, 16);
+    throw Object.assign(new Error("The harness test failed"), { code, checkCodes });
   }
 }
 

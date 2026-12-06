@@ -235,4 +235,4 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
   };
 }
 
-export { lifecycleFailureCode, lifecycleErrorShape } from "./application/failure.js";
+export { lifecycleFailureCode, lifecycleErrorShape, lifecycleFailureCheckCodes } from "./application/failure.js";

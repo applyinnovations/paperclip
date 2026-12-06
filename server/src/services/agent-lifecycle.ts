@@ -83,7 +83,8 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     reportFailure(context, error) {
       const code = lifecycle.lifecycleFailureCode(error);
-      logger.warn({ ...context, failureCode: code ?? "unclassified", ...lifecycle.lifecycleErrorShape(error) },
+      logger.warn({ ...context, failureCode: code ?? "unclassified", ...lifecycle.lifecycleErrorShape(error),
+        ...lifecycle.lifecycleFailureCheckCodes(error) },
         "Agent lifecycle operation failed");
     },
     reportPending(context) {

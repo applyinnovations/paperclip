@@ -86,6 +86,23 @@ export function lifecycleErrorShape(error: unknown): { errorNames?: string[]; er
   return { ...(names.length ? { errorNames: names } : {}), ...(codes.length ? { errorCodes: codes } : {}) };
 }
 
+const safeCheckCode = /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/;
+
+/** The failed adapter check codes a harness test attached to its error, for
+ * logs: identifier-shaped codes only, never check messages. */
+export function lifecycleFailureCheckCodes(error: unknown): { checkCodes?: string[] } {
+  let candidate = error;
+  for (let depth = 0; depth < 5 && candidate && typeof candidate === "object"; depth++) {
+    const { checkCodes, cause } = candidate as { checkCodes?: unknown; cause?: unknown };
+    if (Array.isArray(checkCodes)) {
+      const codes = checkCodes.filter((code): code is string => typeof code === "string" && safeCheckCode.test(code)).slice(0, 16);
+      return codes.length ? { checkCodes: codes } : {};
+    }
+    candidate = cause;
+  }
+  return {};
+}
+
 export function lifecycleFailureMessage(context: LifecycleFailure, error: unknown): string {
   const phases = {
     preparing: "Agent preparation", verifying: "Execution configuration check", pausing: "Stopping agent execution",
