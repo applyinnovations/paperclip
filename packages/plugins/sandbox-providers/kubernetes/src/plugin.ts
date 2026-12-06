@@ -289,7 +289,19 @@ async function createAgentWorkspaceDir(
       ? lease.metadata.podName
       : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
   if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
-  const result = await execInPod(kc, namespace, podName, "agent", ["mkdir", "-p", dir], undefined, 30_000);
+  // Kubelet mounts /workspace (emptyDir) with fsGroup: 1000 (mode 02777), so a
+  // plain `mkdir -p` inherits the setgid bit onto every created directory.
+  // Clear g-s on the workspace root so subdirectories created inside it keep
+  // ordinary 0777 modes and pass preserveSourceEntries syncOut validation.
+  const result = await execInPod(
+    kc,
+    namespace,
+    podName,
+    "agent",
+    ["sh", "-c", 'mkdir -p "$1" && chmod g-s "$1"', "pc-workspace-dir", dir],
+    undefined,
+    30_000,
+  );
   if (result.exitCode !== 0) {
     throw new Error(`Kubernetes workspace setup could not create ${dir}: ${result.stderr.trim().slice(0, 500)}`);
   }
