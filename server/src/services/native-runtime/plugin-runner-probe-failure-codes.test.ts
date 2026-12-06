@@ -17,6 +17,8 @@ vi.mock("./plugin-runner-task.js", async importOriginal => ({
 import { probePluginRunnerEnvironment } from "./plugin-runner-probe.js";
 
 const SECRET = "private-provider-text sk-fixture-token https://internal.example/path";
+// Whitespace-free, identifier-shaped values that a character filter would accept.
+const TOKEN = "sk_fixtureCredential123";
 const digest = `sha256:${"b".repeat(64)}`;
 const description = { kind: "description", launchPreparationVersion: 1, projectAuthCheckVersion: 1, taskId: "probe-task",
   runner: { version: "2026.12.1", digest } };
@@ -102,5 +104,44 @@ describe("plugin Runner probe failure codes", () => {
     await probe();
     expect(warn.mock.calls[0][0]).toMatchObject({ runnerVersion: "unrecognized", runnerDigest: digest });
     expect(JSON.stringify(warn.mock.calls)).not.toContain("private-provider-text");
+  });
+
+  it("labels an error by class, not by a token-shaped name", async () => {
+    mocks.probe.mockRejectedValueOnce(Object.assign(new Error("hidden"), { name: TOKEN }));
+    await expectFailure("runner_hello_probe_failed");
+    expect(warn.mock.calls[0][0]).toMatchObject({ errorName: "Error" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(TOKEN);
+  });
+
+  it("does not log a token-shaped error class name", async () => {
+    const Named = { [TOKEN]: class extends Error {} }[TOKEN]!;
+    mocks.credentials.mockRejectedValueOnce(new Named("hidden"));
+    await expectFailure("runner_credentials_unavailable");
+    expect(warn.mock.calls[0][0]).toMatchObject({ errorName: "Error" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(TOKEN);
+  });
+
+  it("labels a non-error rejection with a fixed value", async () => {
+    mocks.probe.mockRejectedValueOnce({ name: TOKEN, constructor: { name: TOKEN } });
+    await expectFailure("runner_hello_probe_failed");
+    expect(warn.mock.calls[0][0]).toMatchObject({ errorName: "non_error" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(TOKEN);
+  });
+
+  it.each([TOKEN, `1.2.3-${TOKEN.replace(/_/g, "")}`, `1.2.3+${TOKEN.replace(/_/g, "")}`, "12345678.0.0"])(
+    "does not log Runner version %s beyond its numeric core", async version => {
+      runnerTask.mockResolvedValueOnce({ ...description, runner: { version, digest } });
+      mocks.probe.mockRejectedValueOnce(new Error("hidden"));
+      await probe();
+      const fields = warn.mock.calls[0][0] as { runnerVersion: string };
+      expect(fields.runnerVersion).toMatch(/^(\d+\.\d+\.\d+|unrecognized)$/);
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/fixtureCredential|12345678/);
+    });
+
+  it("logs the numeric core of a prerelease Runner version", async () => {
+    runnerTask.mockResolvedValueOnce({ ...description, runner: { version: "2026.12.1-rc.2", digest } });
+    mocks.probe.mockRejectedValueOnce(new Error("hidden"));
+    await probe();
+    expect(warn.mock.calls[0][0]).toMatchObject({ runnerVersion: "2026.12.1", runnerDigest: digest });
   });
 });

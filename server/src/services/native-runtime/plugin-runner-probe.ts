@@ -15,6 +15,7 @@ import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult, RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { logger } from "../../middleware/logger.js";
+import { ZodError } from "zod";
 
 // Provider and Runner failures may contain credentials or private addressing,
 // so a failed probe reports only one of these fixed codes and messages.
@@ -60,14 +61,33 @@ function classifyProbeFailure(stage: ProbeStage, error: unknown): ProbeFailureCo
   return "runner_hello_probe_failed";
 }
 
-const safeName = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const safeRunnerVersion = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+// Error classes are labelled by `instanceof`, never by `name` or `constructor.name`,
+// because those are arbitrary strings that can carry provider text.
+const errorClassLabels: ReadonlyArray<readonly [abstract new (...args: never[]) => unknown, string]> = [
+  [AdmissionReceiptMismatchError, "AdmissionReceiptMismatchError"],
+  [ZodError, "ZodError"],
+  [TypeError, "TypeError"],
+  [RangeError, "RangeError"],
+  [SyntaxError, "SyntaxError"],
+  [ReferenceError, "ReferenceError"],
+  [AggregateError, "AggregateError"],
+  [Error, "Error"],
+];
 
 function errorClassName(error: unknown): string {
-  if (!error || typeof error !== "object") return typeof error;
-  const { name } = error as { name?: unknown };
-  const label = typeof name === "string" && safeName.test(name) ? name : (error as object).constructor?.name;
-  return typeof label === "string" && safeName.test(label) ? label : "unknown";
+  for (const [type, label] of errorClassLabels) if (error instanceof type) return label;
+  return "non_error";
+}
+
+// Runner versions follow the semantic version contract in
+// paperclip-runner/src/contracts/runner-version.ts. Only the numeric
+// MAJOR.MINOR.PATCH core is logged: prerelease and build parts are free text.
+// The schema-validated digest identifies the exact artifact.
+const runnerVersionCore = /^((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function loggedRunnerVersion(version: string): string {
+  const match = version.length <= 96 ? runnerVersionCore.exec(version) : null;
+  return match ? match[1]! : "unrecognized";
 }
 
 /** One warning per failed probe: identifiers only, never messages, URLs, env or tokens. */
@@ -77,7 +97,7 @@ function logProbeFailure(input: { agentId?: string; checkCode: string; error: un
     checkCode: input.checkCode,
     errorName: errorClassName(input.error),
     ...(input.error instanceof AdmissionReceiptMismatchError ? { mismatchedReceiptFields: [...input.error.fields] } : {}),
-    ...(input.runner ? { runnerVersion: safeRunnerVersion.test(input.runner.version) ? input.runner.version : "unrecognized",
+    ...(input.runner ? { runnerVersion: loggedRunnerVersion(input.runner.version),
       runnerDigest: input.runner.digest } : {}),
   }, "Plugin Runner probe failed");
 }
