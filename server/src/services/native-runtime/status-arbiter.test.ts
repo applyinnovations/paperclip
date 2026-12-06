@@ -63,6 +63,20 @@ describe("native status authority", () => {
     expect(arbitrate({ assessment: freeText, priorIssueStatus: "in_review", executionStageApprovedByRun: true, governanceGate: { kind: "execution_stage", id: "run" } }))
       .toMatchObject({ toStatus: "in_review", reasonCode: "governed_gate_pending" });
   });
+  it("hands delivery back instead of completing when the run's approval does not close the task (fork APP-306)", () => {
+    const freeText = assessment({ objectiveSatisfied: false, allCriteriaSatisfied: false, verificationPassed: false });
+    expect(arbitrate({ assessment: freeText, priorIssueStatus: "in_review", executionStageApprovedByRun: true, executionStageHandBackStatus: "in_progress" }))
+      .toMatchObject({ statusAction: "in_progress", toStatus: "in_progress", reasonCode: "execution_stage_approved_hand_back", effects: [{ kind: "release_checkout" }] });
+    expect(arbitrate({ assessment: freeText, priorIssueStatus: "in_review", executionStageApprovedByRun: true, executionStageHandBackStatus: "todo" }))
+      .toMatchObject({ toStatus: "todo", reasonCode: "execution_stage_approved_hand_back" });
+    // Without the run's own approval, the hand-back status grants nothing.
+    expect(arbitrate({ assessment: freeText, priorIssueStatus: "in_review", executionStageHandBackStatus: "in_progress" }))
+      .not.toMatchObject({ reasonCode: "execution_stage_approved_hand_back" });
+    // An unclean report keeps its ordinary outcome.
+    expect(arbitrate({ assessment: { ...freeText, hasBlockingRemainingWork: true }, priorIssueStatus: "in_review",
+      executionStageApprovedByRun: true, executionStageHandBackStatus: "in_progress" }))
+      .not.toMatchObject({ reasonCode: "execution_stage_approved_hand_back" });
+  });
   it("cannot complete an explicitly required quality review from claims or file evidence", () => {
     expect(arbitrate({ completionClaimPolicyAccepted: true, requiredQualityReviewSatisfied: false }))
       .toMatchObject({ toStatus: "in_progress", reasonCode: "required_quality_review_incomplete" });
