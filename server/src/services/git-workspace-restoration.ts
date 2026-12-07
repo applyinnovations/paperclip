@@ -551,17 +551,89 @@ async function assertReproducibleFetchHead(cwd: string, gitDir: string, signal?:
   }
 }
 
+async function inspectGitSubmoduleState(
+  cwd: string,
+  signal: AbortSignal | undefined,
+  options: { allowCleanInitialized?: boolean; depth?: number } = {},
+): Promise<{ hasSubmodules: boolean; hasInitializedCleanSubmodules: boolean }> {
+  const depth = options.depth ?? 0;
+  if (depth > 4) throw new Error("unsupported_submodules");
+  const raw = await gitCacheCommand(cwd, ["ls-tree", "-r", "-z", "HEAD"], signal);
+  const gitlinks: Array<{ sha: string; relativePath: string }> = [];
+  for (const entry of raw.split("\0")) {
+    if (!entry.startsWith("160000 ")) continue;
+    const match = /^160000 commit ([0-9a-f]{40})\t(.+)$/s.exec(entry);
+    if (!match) throw new Error("unsupported_submodules");
+    gitlinks.push({ sha: match[1]!, relativePath: match[2]! });
+  }
+  if (gitlinks.length === 0) {
+    return { hasSubmodules: false, hasInitializedCleanSubmodules: false };
+  }
+  const staged = new Set(
+    (await gitCacheCommand(cwd, ["diff", "--cached", "--name-only", "-z", "HEAD"], signal))
+      .split("\0")
+      .filter(Boolean),
+  );
+  const cwdReal = await fs.realpath(cwd);
+  let hasInitializedCleanSubmodules = false;
+  for (const { sha, relativePath } of gitlinks) {
+    signal?.throwIfAborted();
+    if (staged.has(relativePath) || !relativePath || path.isAbsolute(relativePath) || relativePath.split("/").includes("..")) {
+      throw new Error("unsupported_submodules");
+    }
+    const target = path.join(cwd, relativePath);
+    const stat = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!stat) continue;
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("unsupported_submodules");
+    const targetReal = await fs.realpath(target);
+    if (!targetReal.startsWith(`${cwdReal}${path.sep}`)) throw new Error("unsupported_submodules");
+    const children = await fs.readdir(target);
+    if (children.length === 0) {
+      // Uninitialized gitlink directory: `git worktree add` reproduces this empty directory identically.
+      continue;
+    }
+    if (!options.allowCleanInitialized) throw new Error("unsupported_submodules");
+    const subGit = await fs.lstat(path.join(target, ".git")).catch(() => null);
+    if (!subGit || (!subGit.isFile() && !subGit.isDirectory())) throw new Error("unsupported_submodules");
+    const subHead = await gitCacheCommand(target, ["rev-parse", "--verify", "HEAD^{commit}"], signal)
+      .then((out) => out.trim(), () => "");
+    if (subHead !== sha) throw new Error("unsupported_submodules");
+    const subStatus = await gitCacheCommand(target, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], signal)
+      .catch(() => "dirty");
+    if (subStatus.length > 0) throw new Error("unsupported_submodules");
+    const subExtraRefs = await gitCacheCommand(target, ["for-each-ref", "--format=%(refname)", "refs/stash", "refs/replace"], signal)
+      .catch(() => "refs/stash");
+    if (subExtraRefs.trim().length > 0) throw new Error("unsupported_submodules");
+    await inspectGitSubmoduleState(target, signal, { allowCleanInitialized: options.allowCleanInitialized, depth: depth + 1 });
+    hasInitializedCleanSubmodules = true;
+  }
+  return { hasSubmodules: true, hasInitializedCleanSubmodules };
+}
+
 export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSignal, options: {
   proveManagedCheckout?: ManagedCheckoutProver;
   preserveSettings?: boolean;
   verifyFetchedCommit?: (commit: string, signal?: AbortSignal) => Promise<void>;
   restorePoint?: boolean;
   dropIgnored?: boolean;
+  allowCleanSubmodules?: boolean;
 } = {}) {
   if (!options.restorePoint && (await gitCacheCommand(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], signal)).length) throw new Error("dirty_or_untracked_files");
   if ((await gitCacheCommand(cwd, ["ls-files", "-v"], signal)).split("\n").some(line => /^[a-zS] /.test(line))) throw new Error("unsupported_index_flags");
+  const gitDir = (await gitCacheCommand(cwd, ["rev-parse", "--absolute-git-dir"], signal)).trim();
+  const common = (await gitCacheCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
+  const isLinkedWorktree = gitDir !== common;
+  const submodules = await inspectGitSubmoduleState(cwd, signal, {
+    allowCleanInitialized: Boolean(options.allowCleanSubmodules && isLinkedWorktree),
+  });
   const localConfig = await gitCacheCommand(cwd, ["config", "--local", "--name-only", "--list"], signal);
-  if (localConfig.split("\n").filter(Boolean).some(key => !/^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge))$/.test(key))) throw new Error("unsupported_local_git_config");
+  const allowedLocalConfig = isLinkedWorktree && submodules.hasSubmodules
+    ? /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge)|submodule\..+\.(active|url))$/
+    : /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge))$/;
+  if (localConfig.split("\n").filter(Boolean).some(key => !allowedLocalConfig.test(key))) throw new Error("unsupported_local_git_config");
   const regenerable = await findRegenerableWorkspaceDirs(cwd, { signal });
   const ignored = (await gitCacheCommand(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], signal)).split("\0").filter(Boolean);
   const unexplained = ignored.filter(file => !(options.preserveSettings && file === PAPERCLIP_CLAUDE_SETTINGS_FILE) && !regenerable.some(dir => file.startsWith(`${dir}/`))
@@ -579,20 +651,23 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
     if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("unique_ignored_files");
     await options.proveManagedCheckout!(checkout, name, signal);
   }
-  const entries = await gitCacheCommand(cwd, ["ls-tree", "-r", "HEAD"], signal);
-  if (/^160000 /m.test(entries)) throw new Error("unsupported_submodules");
-  const gitDir = (await gitCacheCommand(cwd, ["rev-parse", "--absolute-git-dir"], signal)).trim();
-  const common = (await gitCacheCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
   for (const root of new Set([gitDir, common])) {
     for (const name of ["shallow", "shallow.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "info/sparse-checkout", "objects/info/alternates", "refs/replace", "refs/stash", "modules", "lfs"]) {
+      if (name === "modules" && isLinkedWorktree) {
+        if (root === common && submodules.hasSubmodules) continue;
+        if (root === gitDir && options.allowCleanSubmodules && submodules.hasInitializedCleanSubmodules) continue;
+      }
       if (await fs.lstat(path.join(root, name)).then(() => true, (e: NodeJS.ErrnoException) => { if(e.code === "ENOENT") return false; throw e; })) throw new Error("unsupported_local_git_state");
     }
   }
   const original = options.restorePoint ? null : await gitCacheCommand(cwd, ["rev-parse", "--verify", "ORIG_HEAD"], signal).catch(() => null);
   if (original) await gitCacheCommand(cwd, ["merge-base", "--is-ancestor", original.trim(), "HEAD"], signal)
     .catch(() => { throw new Error("unique_original_head"); });
-  if (gitDir !== common) {
-    const allowed = new Set(["HEAD", "ORIG_HEAD", "FETCH_HEAD", "index", "commondir", "gitdir", "logs", "refs", "COMMIT_EDITMSG", "index.lock", "HEAD.lock"]);
+  if (isLinkedWorktree) {
+    const allowed = new Set([
+      "HEAD", "ORIG_HEAD", "FETCH_HEAD", "index", "commondir", "gitdir", "logs", "refs", "COMMIT_EDITMSG", "index.lock", "HEAD.lock",
+      ...(options.allowCleanSubmodules && submodules.hasInitializedCleanSubmodules ? ["modules"] : []),
+    ]);
     if ((await fs.readdir(gitDir)).some(name => !allowed.has(name))) throw new Error("unknown_worktree_git_files");
     await assertReproducibleFetchHead(cwd, gitDir, signal, options.verifyFetchedCommit);
     async function assertEmptyRefs(root: string): Promise<void> {
@@ -627,17 +702,17 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
 }
 
 export async function inspectGitCacheRecipe(workspace: Workspace, resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal,
-  options: { proveManagedCheckout?: ManagedCheckoutProver } = {}): Promise<GitCacheRestoration> {
+  options: { proveManagedCheckout?: ManagedCheckoutProver; allowCleanSubmodules?: boolean } = {}): Promise<GitCacheRestoration> {
   return (await inspectRecipe(workspace, resolveGitAuth, signal, options, false)).recipe;
 }
 
 export async function inspectGitCacheRecipeForRestorePoint(workspace: Workspace, resolveGitAuth: GitRemoteAuthProvider, signal?: AbortSignal,
-  options: { proveManagedCheckout?: ManagedCheckoutProver } = {}) {
+  options: { proveManagedCheckout?: ManagedCheckoutProver; allowCleanSubmodules?: boolean } = {}) {
   return inspectRecipe(workspace, resolveGitAuth, signal, options, true);
 }
 
 async function inspectRecipe(workspace: Workspace, resolveGitAuth: GitRemoteAuthProvider, signal: AbortSignal | undefined,
-  options: { proveManagedCheckout?: ManagedCheckoutProver }, restorePoint: boolean): Promise<{ recipe: GitCacheRestoration; headOnRemote: boolean }> {
+  options: { proveManagedCheckout?: ManagedCheckoutProver; allowCleanSubmodules?: boolean }, restorePoint: boolean): Promise<{ recipe: GitCacheRestoration; headOnRemote: boolean }> {
   if (workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree"
     || !isRuntimeOwnedGitBranch(workspace.metadata) || !workspace.sourceIssueId || !workspace.repoUrl
     || !workspace.cwd || !workspace.branchName || (workspace.providerRef && workspace.providerRef !== workspace.cwd)) throw new Error("unproven_workspace_ownership");

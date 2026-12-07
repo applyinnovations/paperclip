@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WORKSPACE_COMPACTION_TRASH_DIR,
   deleteWorkspaceCompactionTrash,
@@ -11,6 +11,7 @@ import {
   isLinkedGitWorktree,
   moveWorkspaceDirsToTrash,
   purgeStaleWorkspaceCompactionTrash,
+  removeWorkspaceDirsUnderPressure,
   restoreWorkspaceDirsFromTrash,
 } from "../services/workspace-compaction.ts";
 
@@ -255,5 +256,52 @@ describe("compaction trash", () => {
     await purgeStaleWorkspaceCompactionTrash(parent, 60 * 60 * 1000);
     await expect(fs.access(stale)).rejects.toThrow();
     await expect(fs.access(fresh)).resolves.toBeUndefined();
+  });
+});
+
+describe("removeWorkspaceDirsUnderPressure", () => {
+  it("removes gitignored provider-assets and reports reclaimed bytes while preserving source files", async () => {
+    const { worktreePath } = await createRepoWithWorktree([
+      "packages/paperclip-runner/provider-assets/",
+      "**/__pycache__/",
+    ]);
+    await write(path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/bin"), "x".repeat(8192));
+    await write(path.join(worktreePath, "scripts/__pycache__/mod.pyc"), "y".repeat(4096));
+    await write(path.join(worktreePath, "untracked-note.txt"), "keep me\n");
+
+    const dirs = (await findRegenerableWorkspaceDirs(worktreePath)).sort();
+    expect(dirs).toEqual(["packages/paperclip-runner/provider-assets", "scripts/__pycache__"]);
+
+    const dry = await removeWorkspaceDirsUnderPressure(worktreePath, dirs, { dryRun: true });
+    expect(dry.removedPaths).toEqual(dirs);
+    expect(dry.reclaimedBytes).toBeGreaterThan(0);
+    await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).resolves.toBeUndefined();
+
+    const actual = await removeWorkspaceDirsUnderPressure(worktreePath, dirs);
+    expect(actual.removedPaths).toEqual(dirs);
+    expect(actual.reclaimedBytes).toBeGreaterThan(0);
+    await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "scripts/__pycache__"))).rejects.toThrow();
+    expect(await fs.readFile(path.join(worktreePath, "untracked-note.txt"), "utf8")).toBe("keep me\n");
+  });
+
+  it("falls back to direct removal on ENOSPC when creating compaction trash fails", async () => {
+    const { worktreePath } = await createRepoWithWorktree(["packages/paperclip-runner/provider-assets/"]);
+    const assetPath = path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/bin");
+    await write(assetPath, "z".repeat(8192));
+
+    const mkdirSpy = vi.spyOn(fs, "mkdir").mockRejectedValueOnce(
+      Object.assign(new Error("no space left on device"), { code: "ENOSPC" }),
+    );
+    try {
+      const removed = await removeWorkspaceDirsUnderPressure(worktreePath, [
+        "packages/paperclip-runner/provider-assets",
+      ]);
+      expect(removed.removedPaths).toEqual(["packages/paperclip-runner/provider-assets"]);
+      expect(removed.reclaimedBytes).toBeGreaterThan(0);
+      await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
+    } finally {
+      mkdirSpy.mockRestore();
+    }
   });
 });

@@ -17,6 +17,7 @@ import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { nestedRepositoryBaseCandidates } from "./nested-repository-worktrees.js";
 import type { GitRemoteAuthProvider } from "./git-credentials.js";
+import { workspaceExportCauses } from "./workspace-recovery-source.js";
 import { assertReproducibleGitFiles, assertReproducibleBaseGitStorage, assertReproducibleManagedCheckout, provenManagedCheckoutHistory, inspectGitCacheRecipe, inspectGitCacheRecipeForRestorePoint, readGitCacheRestoration, GIT_CACHE_RESTORATION_SCHEMA_V2,
   verifyRemoteGitCommit, gitCacheExpirationLockLocations, recoverGitCacheExpirationLocks, GitCacheRestorationFailure, type ManagedCheckoutProver, gitCacheCommand, readGitCacheExpiration, finishGitCacheTrash, type GitCacheExpiration, type GitCacheRestoration, GIT_CACHE_RESTORATION_KEY, GIT_CACHE_EXPIRATION_REASON } from "./git-workspace-restoration.js";
 
@@ -51,7 +52,7 @@ export type GitExpirationFailure = { name: string; code: string | null; at: stri
 
 export type GitExpirationResult = { candidate: boolean; expired: boolean; reclaimedBytes: number;
   candidateBytes: number; baseExpired: boolean; skipReason: string | null; restorePoint: boolean;
-  restorePointReduced?: boolean; droppedIgnoredBytes?: number; failure?: GitExpirationFailure };
+  restorePointReduced?: boolean; droppedIgnoredBytes?: number; consumerBlocker?: string; failure?: GitExpirationFailure };
 
 function redactGitOutput(text: string) {
   return text.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
@@ -129,7 +130,7 @@ export function expirationScope(workspace: Workspace) {
       SELECT c.id, c.status, c.completed_at, c.cancelled_at, c.updated_at FROM ${issues} c
       JOIN tree p ON c.parent_id = p.id WHERE c.company_id = ${workspace.companyId}
     ), bound AS (
-      SELECT id, updated_at, checkout_run_id, execution_run_id FROM ${issues}
+      SELECT id, status, updated_at, checkout_run_id, execution_run_id FROM ${issues}
       WHERE company_id = ${workspace.companyId} AND execution_workspace_id = ${workspace.id}
     ), relevant_runs AS (
       SELECT r.id, r.status, r.created_at, r.started_at, r.finished_at, r.controller_lease_expires_at
@@ -172,14 +173,24 @@ export async function gitWorkspaceLastActivityAt(db: Db | Tx, workspace: Workspa
   return at ? new Date(at) : null;
 }
 
-export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Workspace, now: Date, idleCutoff?: Date,
-  options: { closedSiblingsAllowed?: boolean; terminalGraceMs?: number } = {}) {
-  if (workspace.metadata?.reopenPendingConsumption === true || workspace.metadata?.remoteWorkspaceMigration != null) return false;
+export async function gitWorkspaceExpirationBlocker(
+  tx: Tx,
+  workspace: Workspace,
+  now: Date,
+  idleCutoff?: Date,
+  options: { closedSiblingsAllowed?: boolean; terminalGraceMs?: number } = {},
+): Promise<string | null> {
+  if (workspace.metadata?.reopenPendingConsumption === true || workspace.metadata?.remoteWorkspaceMigration != null) {
+    return "workspace_metadata";
+  }
   const siblingBlocks = options.closedSiblingsAllowed
     ? sql`AND (other.status NOT IN ('archived', 'cleanup_failed') OR other.closed_at IS NULL
         OR other.metadata->${TASK_DIRECTORY_RETENTION_KEY}->>'removed' = 'false')`
     : sql``;
   const terminalGraceMs = options.terminalGraceMs ?? DAY_MS;
+  const terminalTree = sql`(NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done', 'cancelled'))
+    AND NOT EXISTS (SELECT 1 FROM bound WHERE status NOT IN ('done', 'cancelled')))`;
+  const exportCausesList = sql.join(workspaceExportCauses.map(cause => sql`${cause}`), sql`, `);
   const closedTree = idleCutoff ? sql`
       NOT EXISTS (SELECT 1 FROM tree WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
       AND NOT EXISTS (SELECT 1 FROM bound WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
@@ -190,42 +201,110 @@ export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Worksp
           ${terminalGraceMs > 0 ? sql`OR coalesce(CASE WHEN ${issues.status} = 'done' THEN ${issues.completedAt} ELSE ${issues.cancelledAt} END, ${issues.updatedAt}) > ${new Date(now.getTime() - terminalGraceMs).toISOString()}::timestamptz` : sql``}))
       AND NOT EXISTS (SELECT 1 FROM ${issues} WHERE company_id = ${workspace.companyId}
         AND execution_workspace_id = ${workspace.id} AND status NOT IN ('done', 'cancelled'))`;
-  const recoveryActionBlocks = idleCutoff ? sql`true` : sql`(cause = 'native_workspace_finalization_owner_unverified'
-          OR evidence->'systemRecovery'->>'state' IN ('scheduled', 'running', 'awaiting_evidence'))`;
+  const recoveryActionBlocks = idleCutoff
+    ? sql`(cause = 'native_workspace_finalization_owner_unverified'
+        OR evidence->'systemRecovery'->>'state' IN ('scheduled', 'running', 'awaiting_evidence')
+        OR evidence->'workspaceRecovery'->>'status' IN ('queued', 'recovering')
+        OR (NOT ${terminalTree} AND cause IN (${exportCausesList})))`
+    : sql`(cause = 'native_workspace_finalization_owner_unverified'
+        OR evidence->'systemRecovery'->>'state' IN ('scheduled', 'running', 'awaiting_evidence'))`;
   const finalizationBlocks = idleCutoff
-    ? sql`(f.phase <> 'committed' OR f.lease_owner IS NOT NULL OR f.recovery_state IS NOT NULL)`
+    ? sql`(f.lease_owner IS NOT NULL
+        OR f.phase NOT IN ('committed', 'terminal_failure')
+        OR (NOT ${terminalTree} AND (
+          f.next_attempt_at IS NOT NULL
+          OR (f.phase = 'terminal_failure' AND f.recovery_state IS NOT NULL AND f.recovery_state <> 'blocked')
+        )))`
     : sql`(f.lease_owner IS NOT NULL OR f.phase NOT IN ('committed', 'terminal_failure'))`;
-  const rows = await tx.execute<{ allowed: boolean }>(sql`${expirationScope(workspace)}
-    SELECT CASE WHEN
-      EXISTS (SELECT 1 FROM ${executionWorkspaces} other WHERE other.id <> ${workspace.id}
+  const rows = await tx.execute<{ blocker: string | null }>(sql`${expirationScope(workspace)}
+    SELECT CASE
+      WHEN EXISTS (SELECT 1 FROM ${executionWorkspaces} other WHERE other.id <> ${workspace.id}
         AND (other.cwd = ${workspace.cwd} OR other.provider_ref = ${workspace.cwd}
           OR left(other.cwd, length(${workspace.cwd}) + 1) = ${workspace.cwd} || '/') ${siblingBlocks})
-      OR EXISTS (SELECT 1 FROM ${projectWorkspaces} WHERE cwd = ${workspace.cwd}
+      THEN 'sibling_workspace'
+      WHEN EXISTS (SELECT 1 FROM ${projectWorkspaces} WHERE cwd = ${workspace.cwd}
         OR left(cwd, length(${workspace.cwd}) + 1) = ${workspace.cwd} || '/')
-    THEN false ELSE (
-      EXISTS (SELECT 1 FROM tree)
-      AND ${closedTree}
-      AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+      THEN 'project_workspace'
+      WHEN NOT EXISTS (SELECT 1 FROM tree)
+      THEN 'missing_issue_tree'
+      WHEN NOT (${closedTree})
+      THEN 'recent_or_open_tree'
+      WHEN EXISTS (SELECT 1 FROM relevant_runs WHERE status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
         OR finished_at IS NULL OR controller_lease_expires_at > now())
-      AND NOT EXISTS (SELECT 1 FROM ${issueRecoveryActions} WHERE company_id = ${workspace.companyId}
+      THEN 'live_run'
+      WHEN EXISTS (SELECT 1 FROM ${issueRecoveryActions} WHERE company_id = ${workspace.companyId}
         AND source_issue_id IN (SELECT id FROM tree) AND status IN ('active', 'escalated')
         AND ${recoveryActionBlocks})
-      AND NOT EXISTS (SELECT 1 FROM ${nativeRunFinalizations} f WHERE f.company_id = ${workspace.companyId}
+      THEN 'recovery_action'
+      WHEN EXISTS (SELECT 1 FROM ${nativeRunFinalizations} f WHERE f.company_id = ${workspace.companyId}
         AND (f.issue_id IN (SELECT id FROM tree) OR f.run_id IN (SELECT id FROM relevant_runs))
         AND ${finalizationBlocks})
-      AND NOT EXISTS (SELECT 1 FROM ${environmentLeases} l WHERE l.company_id = ${workspace.companyId}
+      THEN 'unsettled_finalization'
+      WHEN EXISTS (SELECT 1 FROM ${environmentLeases} l WHERE l.company_id = ${workspace.companyId}
         AND (l.execution_workspace_id = ${workspace.id} OR l.heartbeat_run_id IN (SELECT id FROM relevant_runs))
         AND (l.status = 'pending_cleanup' OR l.cleanup_status = 'failed' OR l.metadata ? 'nativeWorkspaceExportResume'
           OR (l.released_at IS NULL AND NOT coalesce(l.status = 'retained' AND l.lease_policy = 'reuse_by_environment' AND l.cleanup_status = 'success', false))))
-      AND NOT EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${workspace.companyId}
+      THEN 'environment_lease'
+      WHEN EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${workspace.companyId}
         AND o.execution_workspace_id = ${workspace.id} AND o.phase = 'remote_workspace_migration'
         AND (o.status IN ('running', 'pending') OR o.metadata->>'uncertain' = 'true'
           OR (o.status = 'failed' AND o.metadata ? 'lastFailure' AND o.metadata->'retiredSave' IS NULL)))
+      THEN 'workspace_migration'
+      WHEN EXISTS (SELECT 1 FROM ${workspaceRuntimeServices} WHERE company_id = ${workspace.companyId}
+        AND (execution_workspace_id = ${workspace.id} OR cwd = ${workspace.cwd}
+          OR left(cwd, length(${workspace.cwd}) + 1) = ${workspace.cwd} || '/') AND status <> 'stopped')
+      THEN 'runtime_service'
+      ELSE NULL
+    END AS blocker`);
+  return rows[0]?.blocker ?? null;
+}
+
+export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Workspace, now: Date, idleCutoff?: Date,
+  options: { closedSiblingsAllowed?: boolean; terminalGraceMs?: number } = {}) {
+  return (await gitWorkspaceExpirationBlocker(tx, workspace, now, idleCutoff, options)) === null;
+}
+
+/**
+ * Stricter-than-active guard for removing regenerable gitignored directories
+ * (such as `provider-assets`, `node_modules`, build caches) from an idle
+ * linked git worktree under disk pressure. The worktree, branch, commits, and
+ * every tracked or untracked source file remain untouched; only live runs,
+ * active leases, active finalizers, in-flight cleanup/migrations, recent
+ * activity, or running services block compaction.
+ */
+export async function isGitWorktreeCompactionSafe(
+  tx: Tx,
+  workspace: Workspace,
+  idleCutoff: Date,
+): Promise<boolean> {
+  if (!workspace.sourceIssueId || !workspace.cwd) return false;
+  if (workspace.metadata?.reopenPendingConsumption === true || workspace.metadata?.remoteWorkspaceMigration != null) {
+    return false;
+  }
+  const rows = await tx.execute<{ allowed: boolean }>(sql`${expirationScope(workspace)}
+    SELECT (
+      EXISTS (SELECT 1 FROM tree)
+      AND NOT EXISTS (SELECT 1 FROM ${projectWorkspaces} WHERE cwd = ${workspace.cwd}
+        OR left(cwd, length(${workspace.cwd}) + 1) = ${workspace.cwd} || '/')
+      AND NOT EXISTS (SELECT 1 FROM tree WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM bound WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE greatest(created_at, started_at, finished_at) > ${idleCutoff.toISOString()}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+        OR finished_at IS NULL OR controller_lease_expires_at > now())
+      AND NOT EXISTS (SELECT 1 FROM ${nativeRunFinalizations} f WHERE f.company_id = ${workspace.companyId}
+        AND (f.issue_id IN (SELECT id FROM tree) OR f.run_id IN (SELECT id FROM relevant_runs))
+        AND f.lease_owner IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM ${environmentLeases} l WHERE l.company_id = ${workspace.companyId}
+        AND (l.execution_workspace_id = ${workspace.id} OR l.heartbeat_run_id IN (SELECT id FROM relevant_runs))
+        AND (l.metadata->>'pendingCleanupInFlight' = 'true'
+          OR (l.released_at IS NULL AND NOT coalesce(l.status = 'retained' AND l.lease_policy = 'reuse_by_environment' AND l.cleanup_status = 'success', false))))
+      AND NOT EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${workspace.companyId}
+        AND o.execution_workspace_id = ${workspace.id} AND o.phase = 'remote_workspace_migration'
+        AND o.status IN ('running', 'pending'))
       AND NOT EXISTS (SELECT 1 FROM ${workspaceRuntimeServices} WHERE company_id = ${workspace.companyId}
         AND (execution_workspace_id = ${workspace.id} OR cwd = ${workspace.cwd}
           OR left(cwd, length(${workspace.cwd}) + 1) = ${workspace.cwd} || '/') AND status <> 'stopped')
-
-    ) END AS allowed`);
+    ) AS allowed`);
   return rows[0]?.allowed === true;
 }
 
@@ -313,6 +392,12 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
   beforeDelete?: (workspace: Workspace) => Promise<void>;
   restorePoint?: GitRestorePointExpirationOptions;
   idleCutoff?: Date;
+  /**
+   * For terminal (`done`/`cancelled`) issue trees, allow evicting linked
+   * worktrees whose initialized submodules are clean at the exact gitlink SHA
+   * recorded in `HEAD` (zero dirty/untracked/stashed changes).
+   */
+  allowCleanSubmodules?: boolean;
 }): Promise<GitExpirationResult> {
   const result: GitExpirationResult = { candidate: false, expired: false, reclaimedBytes: 0,
     candidateBytes: 0, baseExpired: false, skipReason: null, restorePoint: false };
@@ -328,11 +413,17 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
         let workspace = (await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, snapshot.id), eq(executionWorkspaces.companyId, snapshot.companyId))))[0];
         if (!workspace || workspace.updatedAt.getTime() !== snapshot.updatedAt.getTime()) throw new Error("workspace_changed");
-        if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, options.idleCutoff)) throw new Error("live_or_unresolved_consumer");
+        const initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff);
+        if (initialBlocker) {
+          result.consumerBlocker = initialBlocker;
+          throw new Error("live_or_unresolved_consumer");
+        }
         let state = ["active", "idle", "in_review"].includes(workspace.status) ? null : readGitCacheExpiration(workspace);
         // A restored active workspace starts a new expiration cycle and records its new HEAD.
         if (!hasPendingGitExpiration(workspace) && !["active", "idle", "in_review"].includes(workspace.status)) throw new Error("not_expirable");
         if (["active", "idle", "in_review"].includes(workspace.status)) state = null;
+        const allowCleanSubmodules = Boolean(options.allowCleanSubmodules)
+          && await isTerminalGitWorkspaceTree(tx, workspace);
         const auth = expirationGitAuth(db, workspace);
         const checkouts = new Map<string, ManagedCheckoutContents>();
         const identity = { companyId: workspace.companyId, workspaceId: workspace.id };
@@ -343,7 +434,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         let recipe: GitCacheRestoration;
         if (state) recipe = readGitCacheRestoration(workspace)!;
         else {
-          try { recipe = await inspectGitCacheRecipe(workspace, auth, options.signal, { proveManagedCheckout }); }
+          try { recipe = await inspectGitCacheRecipe(workspace, auth, options.signal, { proveManagedCheckout, allowCleanSubmodules }); }
           catch (error) {
             if (!options.restorePoint || !RESTORE_POINT_RELAXABLE.has(skipReason(error))) throw error;
             if (options.now.getTime() < options.restorePoint.notBefore.getTime()) throw new Error("restore_point_not_due");
@@ -351,7 +442,9 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
             checkouts.clear();
             checkoutRestorePoints.clear();
             const inspected = await inspectGitCacheRecipeForRestorePoint(workspace, auth, options.signal, {
-              proveManagedCheckout: managedCheckoutProver(db, workspace, auth, checkouts, checkoutRestorePoints) });
+              proveManagedCheckout: managedCheckoutProver(db, workspace, auth, checkouts, checkoutRestorePoints),
+              allowCleanSubmodules,
+            });
             recipe = inspected.recipe;
             headOnRemote = inspected.headOnRemote;
             needsRestorePoint = true;
@@ -463,7 +556,11 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         await recoverGitCacheExpirationLocks(workspace!);
         const lockLocations = await gitCacheExpirationLockLocations(workspace!);
         await options.beforeDelete?.(workspace!);
-        if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, options.idleCutoff)) throw new Error("live_or_unresolved_consumer");
+        const preDeleteBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff);
+        if (preDeleteBlocker) {
+          result.consumerBlocker = preDeleteBlocker;
+          throw new Error("live_or_unresolved_consumer");
+        }
         if (!state.workspaceRemoved && present) {
           const locks = [await acquireGitExpirationLocks(lockLocations.filter(location => location.checkout === null), state.lockToken)];
           try {
@@ -487,6 +584,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
                 },
                 restorePoint: Boolean(recipe.restorePoint),
                 dropIgnored: Boolean(state.droppedIgnored),
+                allowCleanSubmodules,
                 verifyFetchedCommit: (commit, signal) => verifyRemoteGitCommit(recipe.repoUrl, commit, auth, signal) });
               if (recipe.restorePoint && (!restorePointSnapshotMatches(recipe.restorePoint,
                 await currentRestorePointSnapshot(recipe.worktreePath, options.signal, { includeIgnored: !state.droppedIgnored }))

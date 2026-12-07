@@ -6,16 +6,16 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, applyPendingMigrations, companies, createDb, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
+import { compactIdleWorktreesUnderPressure, DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
   worktreeDiskWatermarkService, type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
 import { purgeNativeWorkspaceSeedCache } from "../services/native-runtime/native-workspace-sync-retention.js";
 import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
-import { sweepIsolatedTaskDirectoriesUnderPressure } from "../services/isolated-task-directory-retention.js";
+import { reclaimVolumeUnderPressure, sweepIsolatedTaskDirectoriesUnderPressure } from "../services/isolated-task-directory-retention.js";
 
 const execFile = promisify(execFileCallback);
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKTREE_DISK_WATERMARK_TEST_DATABASE_URL");
@@ -548,5 +548,120 @@ describeDb("worktree disk watermark", () => {
     expect(swept.pressureReclaimed?.reclaimedBytes).toBeGreaterThan(0);
     await expect(stat(doneDir)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(stat(openDir)).resolves.toBeTruthy();
+  });
+
+  it("compacts gitignored provider-assets from idle retained worktrees under pressure while skipping active runs", async () => {
+    const c = await company();
+    const [agent] = await db.insert(agents).values({
+      companyId: c.id,
+      name: "Builder",
+      role: "engineer",
+      adapterType: "process",
+    }).returning();
+    const root = await mkdtemp(path.join(tmpdir(), "watermark-compact-"));
+    dirs.push(root);
+    const baseRepo = path.join(root, "base");
+    await execFile("git", ["init", "-b", "master", baseRepo], { env: gitEnv });
+    await writeFile(path.join(baseRepo, ".gitignore"), "packages/paperclip-runner/provider-assets/\n**/__pycache__/\n");
+    await writeFile(path.join(baseRepo, "README.md"), "base\n");
+    await git(baseRepo, "add", "-A");
+    await git(baseRepo, "commit", "-q", "-m", "init");
+
+    const makeWorktree = async (branch: string) => {
+      const wt = path.join(root, branch);
+      await git(baseRepo, "worktree", "add", "-q", "-b", branch, wt);
+      await mkdir(path.join(wt, "packages/paperclip-runner/provider-assets/pi"), { recursive: true });
+      await writeFile(path.join(wt, "packages/paperclip-runner/provider-assets/pi/bin"), "x".repeat(8192));
+      await writeFile(path.join(wt, "local-wip.txt"), "preserve me\n");
+      return wt;
+    };
+
+    const blockedWt = await makeWorktree("wt-blocked");
+    const doneWt = await makeWorktree("wt-done");
+    const busyWt = await makeWorktree("wt-busy");
+
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 2, cwd: blockedWt });
+    const done = await workspace(c.id, { status: "done", idleHours: 2, cwd: doneWt });
+    const busy = await workspace(c.id, { status: "blocked", idleHours: 2, agentId: agent!.id, runStatus: "running", cwd: busyWt });
+
+    // Even when a pending_cleanup / nativeWorkspaceExportResume lease prevents full eviction,
+    // pressure compaction still safely removes regenerable gitignored provider-assets.
+    const [env] = await db.insert(environments).values({
+      name: `K8s-${randomUUID().slice(0, 8)}`,
+      driver: "sandbox",
+      config: {},
+    }).returning();
+    await db.insert(environmentLeases).values({
+      companyId: c.id,
+      environmentId: env!.id,
+      executionWorkspaceId: blocked.workspace.id,
+      provider: "kubernetes",
+      providerLeaseId: "lease-1",
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      releasedAt: new Date(Date.now() - 2 * HOUR),
+      metadata: { nativeWorkspaceExportResume: { requestId: "req-1" } },
+    });
+
+    const idleCutoff = new Date(Date.now() - 10 * 60 * 1000);
+    const page1 = await compactIdleWorktreesUnderPressure(db, { dryRun: false, idleCutoff, limit: 1 });
+    expect(page1.inspected).toBe(1);
+    expect(page1.compacted).toBe(1);
+    expect(page1.removedDirs).toBe(1);
+    expect(page1.reclaimedBytes).toBeGreaterThan(0);
+    expect(page1.next).toBeTruthy();
+
+    const page2 = await compactIdleWorktreesUnderPressure(db, { dryRun: false, idleCutoff, after: page1.next, limit: 10 });
+    expect(page2.compacted).toBe(1);
+    expect(page2.next).toBeNull();
+
+    // Both idle worktrees lost their gitignored provider-assets but kept local-wip.txt.
+    await expect(stat(path.join(blockedWt, "packages/paperclip-runner/provider-assets"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.join(blockedWt, "local-wip.txt"))).resolves.toBeTruthy();
+    await expect(stat(path.join(doneWt, "packages/paperclip-runner/provider-assets"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.join(doneWt, "local-wip.txt"))).resolves.toBeTruthy();
+    // Active running worktree was untouched.
+    await expect(stat(path.join(busyWt, "packages/paperclip-runner/provider-assets/pi/bin"))).resolves.toBeTruthy();
+    expect(busy.workspace.id).toBeTruthy();
+  });
+
+  it("runs compactIdleWorktrees inside reclaimVolumeUnderPressure before critical task-directory deletion", async () => {
+    const order: string[] = [];
+    let currentPercent = 95;
+    const summary = await reclaimVolumeUnderPressure({
+      initialUsage: { usedPercent: 95, availableBytes: 100 },
+      readUsage: async () => ({ usedPercent: currentPercent, availableBytes: currentPercent >= 90 ? 100 : 10 * 1024 * 1024 * 1024 }),
+      sweepAttempts: async () => { order.push("attempts"); return { removedEntries: 0, reclaimedBytes: 0 }; },
+      sweepSync: async () => { order.push("sync"); return { removedEntries: 0, reclaimedBytes: 0 }; },
+      compactIdleWorktrees: async () => {
+        order.push("compact");
+        currentPercent = 75;
+        return { removedEntries: 3, reclaimedBytes: 900_000_000 };
+      },
+      purgeSeedCache: async () => { order.push("seed"); return { removedEntries: 1, reclaimedBytes: 100 }; },
+      sweepTaskDirectories: async (isCriticalNow) => {
+        order.push(`tasks:${await isCriticalNow()}`);
+        return { removedEntries: 0, reclaimedBytes: 0 };
+      },
+    });
+    expect(order).toEqual(["attempts", "sync", "compact", "tasks:false"]);
+    expect(summary).toEqual({ removedEntries: 3, reclaimedBytes: 900_000_000 });
+  });
+
+  it("enables allowCleanSubmodules only for terminal issues during watermark eviction", async () => {
+    const c = await company();
+    const done = await workspace(c.id, { status: "done", idleHours: 2 });
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 2 });
+    const calls: Array<{ workspaceId: string; allowCleanSubmodules?: boolean }> = [];
+    const expire = vi.fn(async (_db: unknown, ws: { id: string }, opts: { allowCleanSubmodules?: boolean }) => {
+      calls.push({ workspaceId: ws.id, allowCleanSubmodules: opts.allowCleanSubmodules });
+      return expired();
+    });
+    const { svc } = service({ idleEvictionMs: 0 }, { usage: [80, 80, 40], expire });
+    await svc.sweep();
+    expect(calls).toEqual([
+      { workspaceId: done.workspace.id, allowCleanSubmodules: true },
+      { workspaceId: blocked.workspace.id, allowCleanSubmodules: false },
+    ]);
   });
 });

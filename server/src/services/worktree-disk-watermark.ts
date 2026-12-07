@@ -5,8 +5,9 @@ import type { GitHubTokenProfile } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { StorageService } from "../storage/types.js";
 import { agentGitHubTokenProfile, createIssueGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
-import { expireReconstructableGitWorkspace, isGitWorkspaceExpirationEligible, type GitExpirationResult } from "./git-workspace-expiration.js";
+import { expireReconstructableGitWorkspace, isGitWorkspaceExpirationEligible, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
+import { findRegenerableWorkspaceDirs, isLinkedGitWorktree, removeWorkspaceDirsUnderPressure } from "./workspace-compaction.js";
 import { persistWorkspaceWip, type WorkspaceWipReason, type WorkspaceWipResult } from "./workspace-wip-persistence.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -314,9 +315,10 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     const dropIgnoredOnTooLarge = reason === "watermark_eviction"
       && config.dropIgnoredOnTerminalTooLarge
       && TERMINAL_ISSUE_STATUSES.has(candidate.issueStatus);
+    const allowCleanSubmodules = TERMINAL_ISSUE_STATUSES.has(candidate.issueStatus);
     try {
       expiration = await expire(db, workspace, {
-        dryRun: config.dryRun, expireBase: false, now: now(), signal, idleCutoff,
+        dryRun: config.dryRun, expireBase: false, now: now(), signal, idleCutoff, allowCleanSubmodules,
         restorePoint: deps.restorePoints ? { storage: deps.restorePoints.storage, notBefore: new Date(0),
           keyDurable: deps.restorePoints.keyDurable, ...(dropIgnoredOnTooLarge ? { dropIgnoredOnTooLarge: true } : {}) } : undefined,
       });
@@ -549,6 +551,114 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     },
     databaseWorkDue: () => databaseWorkDue(now().getTime()),
   };
+}
+
+export type IdleWorktreePressureCompactionResult = {
+  inspected: number;
+  compacted: number;
+  removedDirs: number;
+  reclaimedBytes: number;
+  next: string | null;
+};
+
+/**
+ * Under volume pressure, strip regenerable gitignored directories (such as
+ * `packages/paperclip-runner/provider-assets`, `node_modules`, and Python/build
+ * caches) from idle linked git worktrees while leaving every worktree, branch,
+ * commit, and tracked or untracked source file intact. Uses keyset pagination
+ * so successive pressure sweeps cover every retained worktree, and falls back
+ * to direct removal on ENOSPC.
+ */
+export async function compactIdleWorktreesUnderPressure(
+  db: Db,
+  options: {
+    dryRun: boolean;
+    idleCutoff: Date;
+    after?: string | null;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<IdleWorktreePressureCompactionResult> {
+  const limit = Math.max(1, options.limit ?? 50);
+  const statuses = Object.keys(WATERMARK_EVICTION_STATUS_RANK);
+  const statusList = sql.join(statuses.map(status => sql`${status}`), sql`, `);
+  const rows = await db.execute<{ id: string; company_id: string; cwd: string }>(sql`
+    SELECT ew.id, ew.company_id, ew.cwd
+    FROM execution_workspaces ew
+    JOIN issues i ON i.id = ew.source_issue_id AND i.company_id = ew.company_id
+    WHERE ew.status IN ('active', 'idle', 'in_review')
+      AND ew.closed_at IS NULL
+      AND ew.mode = 'isolated_workspace'
+      AND ew.strategy_type = 'git_worktree'
+      AND ew.provider_type = 'git_worktree'
+      AND ew.cwd IS NOT NULL
+      AND (ew.metadata->'remoteWorkspace') IS NULL
+      AND (ew.metadata->>'reopenPendingConsumption') IS DISTINCT FROM 'true'
+      AND i.status IN (${statusList})
+      AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = ew.company_id
+        AND r.id IN (i.checkout_run_id, i.execution_run_id) AND r.status IN ('queued', 'running'))
+      AND greatest(ew.updated_at, ew.last_used_at, i.updated_at) <= ${options.idleCutoff.toISOString()}::timestamptz
+      ${options.after ? sql`AND ew.id > ${options.after}::uuid` : sql``}
+    ORDER BY ew.id ASC
+    LIMIT ${limit + 1}`);
+
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const result: IdleWorktreePressureCompactionResult = {
+    inspected: 0,
+    compacted: 0,
+    removedDirs: 0,
+    reclaimedBytes: 0,
+    next: hasMore ? (page.at(-1)?.id ?? null) : null,
+  };
+
+  for (const row of page) {
+    options.signal?.throwIfAborted();
+    result.inspected += 1;
+    if (!await isLinkedGitWorktree(row.cwd)) continue;
+    const relativePaths = await findRegenerableWorkspaceDirs(row.cwd, { signal: options.signal }).catch(() => []);
+    if (relativePaths.length === 0) continue;
+
+    try {
+      const outcome = await db.transaction(async tx => {
+        const acquired = await tx.execute<{ locked: boolean }>(sql`
+          select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${row.id}`}, 0)) as locked`);
+        if (!acquired[0]?.locked) return null;
+        const [fresh] = await tx.select().from(executionWorkspaces)
+          .where(and(eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, row.company_id)));
+        if (
+          !fresh
+          || !fresh.cwd
+          || fresh.closedAt !== null
+          || !["active", "idle", "in_review"].includes(fresh.status)
+          || !await isGitWorktreeCompactionSafe(tx, fresh, options.idleCutoff)
+        ) {
+          return null;
+        }
+        return removeWorkspaceDirsUnderPressure(fresh.cwd, relativePaths, {
+          dryRun: options.dryRun,
+          signal: options.signal,
+        });
+      });
+      if (outcome && outcome.removedPaths.length > 0) {
+        result.compacted += 1;
+        result.removedDirs += outcome.removedPaths.length;
+        result.reclaimedBytes += outcome.reclaimedBytes;
+        logger.info({
+          event: "execution_workspace.pressure_compaction",
+          executionWorkspaceId: row.id,
+          companyId: row.company_id,
+          dryRun: options.dryRun,
+          removedPaths: outcome.removedPaths,
+          reclaimedBytes: outcome.reclaimedBytes,
+        }, "Compacted regenerable directories in idle worktree under disk pressure");
+      }
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      logger.warn({ err: error, executionWorkspaceId: row.id }, "idle worktree pressure compaction skipped");
+    }
+  }
+  return result;
 }
 
 /** Read the disk watermark settings from the environment. */

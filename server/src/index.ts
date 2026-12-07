@@ -258,7 +258,7 @@ import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-confi
 import { systemdNotify } from "./services/systemd-notify.js";
 import { enforceRunLogByteBudget, flushInFlightRunLogMirrors } from "./services/run-log-store.js";
 import { enforceWorkspaceOperationLogByteBudget } from "./services/workspace-operation-log-store.js";
-import { readVolumeUsage, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
+import { compactIdleWorktreesUnderPressure, readVolumeUsage, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
 import { runningProcesses } from "./adapters/utils.js";
 import {
   createEmbeddedPostgresSupervisor,
@@ -1849,6 +1849,7 @@ async function startServerWithDatabaseTeardown(
           dryRun: watermarkConfig.dryRun,
         });
         let taskDirPressureCursor: string | null = null;
+        let worktreeCompactionPressureCursor: string | null = null;
         const watermarkService = worktreeDiskWatermarkService(db as any, {
           config: watermarkConfig,
           get restorePoints() { return currentWatermarkRestorePoints({ storage: storageService, storageProvider: config.storageProvider }); },
@@ -1891,6 +1892,22 @@ async function startServerWithDatabaseTeardown(
                 return syncRetention
                   ? { removedEntries: syncRetention.expired + syncRetention.leftoversRemoved, reclaimedBytes: syncRetention.reclaimedBytes }
                   : null;
+              },
+              compactIdleWorktrees: async () => {
+                const compacted = await compactIdleWorktreesUnderPressure(db as any, {
+                  dryRun: watermarkConfig.dryRun,
+                  idleCutoff: new Date(Date.now() - watermarkConfig.pressureMinIdleMs),
+                  after: worktreeCompactionPressureCursor,
+                  limit: 50,
+                  signal,
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "idle worktree pressure compaction failed");
+                  return null;
+                });
+                if (!compacted) return null;
+                worktreeCompactionPressureCursor = compacted.next;
+                return { removedEntries: compacted.removedDirs, reclaimedBytes: compacted.reclaimedBytes };
               },
               purgeSeedCache: async () => {
                 const seedCache = await purgeNativeWorkspaceSeedCache({
