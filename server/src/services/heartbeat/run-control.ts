@@ -380,6 +380,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     failureReason?: string | null;
     providerResourceDisposition?: ProviderResourceDisposition;
     respectCleanupDeadlines?: boolean;
+    /** Ask the provider to end in-flight work (an explicit Stop of a stranded run). */
+    cancelActiveWork?: boolean;
     nativeLifecycleTelemetry?: {
       provider: string;
       harness: string;
@@ -486,6 +488,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         failureReason: input.failureReason ?? undefined,
         providerResourceDisposition,
         ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}),
+        ...(input.cancelActiveWork ? { cancelActiveWork: true } : {}),
         nativeLifecycleTelemetry: input.nativeLifecycleTelemetry,
       })
       .catch((err) => {
@@ -506,6 +509,36 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       );
     }
     await acknowledgeRemoteStop(input.runId, input.companyId);
+  }
+
+  /**
+   * Release the remote environment leases of a terminal legacy run that no
+   * in-process stop owner can end.
+   *
+   * An adapter that never registered its cancellation control (for example the
+   * Claude CLI engine on a plugin sandbox) cannot be aborted by Stop: the run is
+   * marked terminal while its executor stays blocked in the provider's
+   * `environmentExecute` call, so its own `finally` never releases the lease. A
+   * provider lease that stays RUNNING then blocks every later lease on the same
+   * host (for example a mac-lanes `cold_start_limit`) and the task in
+   * `execution_reconciliation_required`. Releasing the lease with
+   * `cancelActiveWork` makes the provider end that work; the blocked call then
+   * fails, and the executor's own release finds nothing left to release.
+   */
+  async function releaseUnownedRemoteRunLeases(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "runtimeMode">,
+    reason: "cancelled" | "stranded_execution") {
+    if (run.runtimeMode !== "legacy" || !isHeartbeatRunTerminalStatus(run.status)) return false;
+    if (adapterExecutionControls.has(run.id) || runningProcesses.has(run.id)) return false;
+    const [remote] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+      eq(environmentLeases.status, "active"), isNotNull(environmentLeases.provider),
+      ne(environmentLeases.provider, "local"))).limit(1);
+    if (!remote) return false;
+    logger.warn({ runId: run.id, reason }, "releasing remote environment leases of a stopped run without a stop owner");
+    await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
+      status: run.status, failureReason: reason === "cancelled" ? "run_cancelled_without_stop_owner" : "stranded_run_execution",
+      cancelActiveWork: true });
+    return true;
   }
 
   async function acknowledgeRemoteStop(runId: string, companyId: string) {
@@ -1657,6 +1690,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
 
       if (cancellation.updated && cancelled) {
         if (readNativeStartupCleanup(cancelled)) await acknowledgeNativeStartupCleanup(db, { companyId: cancelled.companyId, runId: cancelled.id });
+        // No adapter control and no local process: nothing here can end the
+        // provider work, so end it through the provider lease before the task
+        // and agent admit their next run. A failed release stays visible to the
+        // orphaned lease sweep, so this never fails the committed Stop.
+        if (!control && !running) {
+          await releaseUnownedRemoteRunLeases(cancelled, "cancelled").catch(err => {
+            logger.warn({ err, runId: cancelled.id }, "failed to release environment leases of a cancelled run");
+          });
+        }
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
@@ -1855,6 +1897,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     cancelBudgetScopeWork,
     releaseIssueExecutionAndPromote,
     releaseEnvironmentLeasesForRun,
+    releaseUnownedRemoteRunLeases,
     acknowledgeRemoteStop,
     resumeRemoteStopComments,
     cancelRunInternal,

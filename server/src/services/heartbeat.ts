@@ -1089,6 +1089,7 @@ export function heartbeatService(
     setWakeupStatus,
     classifyAndPersistRunLiveness,
     releaseEnvironmentLeasesForRun,
+    releaseUnownedRemoteRunLeases,
     releaseIssueExecutionAndPromote,
     finalizeAgentStatus,
     timerClaimWasFirstHeartbeat,
@@ -1532,6 +1533,10 @@ export function heartbeatService(
 
   function releaseEnvironmentLeasesForRun(...args: Parameters<typeof runControl.releaseEnvironmentLeasesForRun>) {
     return runControl.releaseEnvironmentLeasesForRun(...args);
+  }
+
+  function releaseUnownedRemoteRunLeases(...args: Parameters<typeof runControl.releaseUnownedRemoteRunLeases>) {
+    return runControl.releaseUnownedRemoteRunLeases(...args);
   }
 
   function acknowledgeRemoteStop(...args: Parameters<typeof runControl.acknowledgeRemoteStop>) {

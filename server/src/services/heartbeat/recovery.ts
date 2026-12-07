@@ -188,6 +188,9 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
     providerResourceDisposition?: ProviderResourceDisposition;
     respectCleanupDeadlines?: boolean;
   }) => Promise<void>;
+  /** Releases the remote leases of a terminal legacy run that no local stop owner can end. */
+  releaseUnownedRemoteRunLeases?: (run: Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "runtimeMode">,
+    reason: "cancelled" | "stranded_execution") => Promise<boolean>;
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
@@ -258,6 +261,10 @@ export const CANCELLABLE_HEARTBEAT_RUN_STATUSES = [
 ] as const;
 
 const NATIVE_QUESTION_CANCELLATION_CONTEXT_KEY = "nativeQuestionCancellation";
+
+/** Time a terminal run's executor may keep its remote lease before the
+ * orphaned lease sweep treats the execution as stranded. */
+export const STRANDED_RUN_LEASE_GRACE_MS = 2 * 60_000;
 
 export const HEARTBEAT_RUN_TERMINAL_STATUSES = [
   "succeeded",
@@ -381,6 +388,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     setWakeupStatus,
     classifyAndPersistRunLiveness,
     releaseEnvironmentLeasesForRun,
+    releaseUnownedRemoteRunLeases,
     releaseIssueExecutionAndPromote,
     finalizeAgentStatus,
     timerClaimWasFirstHeartbeat,
@@ -1638,7 +1646,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const cursorKey = opts.leaseId ? null : opts.companyId ?? "*";
     const after = cursorKey === null ? undefined : orphanRunLeaseCursors.get(cursorKey);
     const scoped = await db
-      .select({ lease: environmentLeases })
+      .select({ lease: environmentLeases, run: heartbeatRuns })
       .from(environmentLeases)
       .leftJoin(heartbeatRuns, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
       .where(and(
@@ -1659,6 +1667,26 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId)
         && await nativeWorkspaceExportPendingForLease(db, lease)
         && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
+    }
+
+    // A terminal legacy run whose executor is still here but holds no stop
+    // owner (no adapter control, no local process) is stuck in a provider call
+    // that Stop cannot interrupt. The ownership path skips it as a local
+    // execution, so its RUNNING provider lease would block that host forever.
+    // After a grace that lets an ordinary executor finish its own release,
+    // end the provider work through the lease.
+    const strandedBefore = Date.now() - STRANDED_RUN_LEASE_GRACE_MS;
+    for (const { lease, run } of scoped) {
+      if (!run || !releaseUnownedRemoteRunLeases || !activeRunExecutions.has(run.id)) continue;
+      if (!lease.provider || lease.provider === "local") continue;
+      if (adapterExecutionControls.has(run.id) || runningProcesses.has(run.id)) continue;
+      const endedAt = (run.finishedAt ?? run.updatedAt)?.getTime() ?? Date.now();
+      if (endedAt > strandedBefore) continue;
+      try {
+        if (await releaseUnownedRemoteRunLeases(run, "stranded_execution")) recovered += 1;
+      } catch (err) {
+        logger.warn({ err, runId: run.id, leaseId: lease.id }, "failed to release leases of a stranded run execution");
+      }
     }
 
     const runIds = [...new Set(scoped.flatMap(({ lease }) => lease.heartbeatRunId ? [lease.heartbeatRunId] : []))];
