@@ -36,11 +36,44 @@ export type SandboxEndpointWaitResult =
   | { readonly status: "probe_failed"; readonly reason: string; readonly detail: string; readonly attempts: number };
 
 /**
+ * True for Kubernetes cluster-internal Service DNS names (`*.svc.cluster.local`,
+ * `*.cluster.local`, `*.svc`) that only resolve inside Kubernetes pods.
+ */
+export function isClusterLocalHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, "");
+  return (
+    normalized === "cluster.local" ||
+    normalized.endsWith(".cluster.local") ||
+    normalized.endsWith(".svc")
+  );
+}
+
+/**
+ * Only sandboxes running inside the Kubernetes cluster can resolve and reach
+ * cluster-internal Service DNS names (`*.svc.cluster.local`). Off-cluster
+ * sandbox providers (e.g. `mac-lanes`, `daytona`, `e2b`) run outside the
+ * cluster network and reach Paperclip through the `127.0.0.1` callback bridge.
+ */
+export function sandboxTargetCanReachClusterLocal(
+  target: AdapterExecutionTarget | null | undefined,
+): boolean {
+  return (
+    target?.kind === "remote" &&
+    target.transport === "sandbox" &&
+    target.providerKey?.trim().toLowerCase() === "kubernetes"
+  );
+}
+
+/**
  * Distinct `host:port` pairs the sandbox must reach. Loopback hosts are local
  * bridges served inside the sandbox itself, and hosts that are not plain DNS
  * names or IPv4 addresses are not probed.
  */
-export function sandboxEndpointsFromUrls(urls: ReadonlyArray<string | null | undefined>): SandboxEndpoint[] {
+export function sandboxEndpointsFromUrls(
+  urls: ReadonlyArray<string | null | undefined>,
+  options: { includeClusterLocal?: boolean } = {},
+): SandboxEndpoint[] {
+  const includeClusterLocal = options.includeClusterLocal ?? true;
   const seen = new Map<string, SandboxEndpoint>();
   for (const raw of urls) {
     if (typeof raw !== "string" || raw.trim() === "") continue;
@@ -55,6 +88,7 @@ export function sandboxEndpointsFromUrls(urls: ReadonlyArray<string | null | und
     if (defaultPort === null) continue;
     const host = url.hostname.toLowerCase();
     if (!SAFE_HOST.test(host) || LOOPBACK_HOSTS.has(host) || host.startsWith("127.")) continue;
+    if (!includeClusterLocal && isClusterLocalHost(host)) continue;
     const port = url.port ? Number(url.port) : defaultPort;
     const key = `${host}:${port}`;
     if (!seen.has(key)) seen.set(key, { host, port });
@@ -163,8 +197,14 @@ export async function waitForSandboxEndpoints(input: {
   if (target?.kind !== "remote" || target.transport !== "sandbox") {
     return { status: "skipped", reason: "not_sandbox" };
   }
-  const endpoints = sandboxEndpointsFromUrls(input.urls);
-  if (endpoints.length === 0) return { status: "skipped", reason: "no_endpoints" };
+  const allEndpoints = sandboxEndpointsFromUrls(input.urls);
+  if (allEndpoints.length === 0) return { status: "skipped", reason: "no_endpoints" };
+  const endpoints = sandboxTargetCanReachClusterLocal(target)
+    ? allEndpoints
+    : allEndpoints.filter((endpoint) => !isClusterLocalHost(endpoint.host));
+  if (endpoints.length === 0) {
+    return { status: "skipped", reason: "cluster_local_only_off_cluster_sandbox" };
+  }
   const waitSec = Math.max(0, Math.floor(input.waitSec ?? DEFAULT_SANDBOX_ENDPOINT_WAIT_SEC));
   const intervalSec = Math.max(1, Math.floor(input.intervalSec ?? DEFAULT_SANDBOX_ENDPOINT_PROBE_INTERVAL_SEC));
   const runShell = input.runShell ?? runAdapterExecutionTargetShellCommand;

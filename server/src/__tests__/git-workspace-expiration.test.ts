@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { companies, projects, projectWorkspaces, issues, executionWorkspaces, agents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceRuntimeServices, executionWorkspaceRestorePoints, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { companies, projects, projectWorkspaces, issues, executionWorkspaces, agents, environments, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceRuntimeServices, executionWorkspaceRestorePoints, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { markGitRestorePointExpired } from "../services/git-restore-point-storage.js";
 import { GIT_RESTORE_POINT_EXPIRED_WARNING } from "../services/execution-workspaces.js";
 import { getStorageService } from "../storage/index.js";
@@ -1212,6 +1212,113 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", ownerAgentId: agentId,
       cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Resume the native run.", wakePolicy: { kind: "resume_native_run", runId: runIds[0] } });
     expect(await f.expire()).toMatchObject({ expired: true }); expect(await exists(f.cwd)).toBe(false);
+  });
+
+  it("under watermark idleCutoff expires terminal and idle blocked worktrees with settled native recovery state while keeping live export/lease blockers", async () => {
+    const past = new Date(Date.now() - 48 * 3_600_000);
+    const idleCutoff = new Date(Date.now() - 600_000);
+
+    // 1. Terminal (done) issue with stale committed+resuming_session, terminal_failure+blocked, and stale active recovery action expires under idleCutoff.
+    const doneFix = await fixture();
+    const doneAgent = randomUUID(), doneRuns = [randomUUID(), randomUUID()];
+    await db.update(issues).set({ updatedAt: past, completedAt: past }).where(eq(issues.id, doneFix.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, doneFix.workspaceId));
+    await db.insert(agents).values({ id: doneAgent, companyId: doneFix.companyId, name: "DoneAgent", role: "engineer", adapterType: "process" });
+    await db.insert(heartbeatRuns).values(doneRuns.map(id => ({ id, companyId: doneFix.companyId, agentId: doneAgent, nativeIssueId: doneFix.issueId, status: "succeeded", createdAt: past, startedAt: past, finishedAt: past })));
+    await db.insert(nativeRunFinalizations).values([["committed", "resuming_session"], ["terminal_failure", "blocked"]].map(([phase, recoveryState], i) => ({ runId: doneRuns[i]!, companyId: doneFix.companyId, issueId: doneFix.issueId, phase, recoveryState })));
+    await db.insert(issueRecoveryActions).values({ companyId: doneFix.companyId, sourceIssueId: doneFix.issueId, kind: "active_run_watchdog", ownerAgentId: doneAgent,
+      cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Resume.", wakePolicy: { kind: "resume_native_run", runId: doneRuns[0] } });
+    expect(await doneFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(doneFix.cwd)).toBe(false);
+
+    // 2. Non-terminal (blocked) issue: historical terminal_failure+blocked and non-export escalated action do NOT block,
+    //    but workspace export recovery action, scheduled systemRecovery, live finalizer lease, and pending_cleanup lease DO block and report consumerBlocker.
+    const blockedFix = await fixture();
+    const blockedAgent = randomUUID(), blockedRun = randomUUID(), envId = randomUUID();
+    await db.update(issues).set({ status: "blocked", completedAt: null, updatedAt: past }).where(eq(issues.id, blockedFix.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, blockedFix.workspaceId));
+    await db.insert(agents).values({ id: blockedAgent, companyId: blockedFix.companyId, name: "BlockedAgent", role: "engineer", adapterType: "process" });
+    await db.insert(heartbeatRuns).values({ id: blockedRun, companyId: blockedFix.companyId, agentId: blockedAgent, nativeIssueId: blockedFix.issueId, status: "failed", createdAt: past, startedAt: past, finishedAt: past });
+    await db.insert(nativeRunFinalizations).values({ runId: blockedRun, companyId: blockedFix.companyId, issueId: blockedFix.issueId, phase: "terminal_failure", recoveryState: "blocked" });
+    const [escalatedAction] = await db.insert(issueRecoveryActions).values({ companyId: blockedFix.companyId, sourceIssueId: blockedFix.issueId, kind: "active_run_watchdog", ownerAgentId: blockedAgent,
+      status: "escalated", cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Human review.", wakePolicy: { kind: "human" } }).returning();
+
+    // Workspace export recovery action blocks non-terminal eviction.
+    await db.update(issueRecoveryActions).set({ status: "active", cause: "native_workspace_sync_out_unrecoverable" })
+      .where(eq(issueRecoveryActions.id, escalatedAction!.id));
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: false, skipReason: "live_or_unresolved_consumer", consumerBlocker: "recovery_action" });
+    await db.update(issueRecoveryActions).set({ status: "escalated", cause: "native_finalization_error" })
+      .where(eq(issueRecoveryActions.id, escalatedAction!.id));
+
+    // Pending cleanup / nativeWorkspaceExportResume lease blocks eviction.
+    await db.insert(environments).values({ id: envId, name: `Sandbox-${envId.slice(0, 8)}`, driver: "sandbox", config: {} });
+    const [pendingLease] = await db.insert(environmentLeases).values({
+      companyId: blockedFix.companyId, environmentId: envId, executionWorkspaceId: blockedFix.workspaceId, heartbeatRunId: blockedRun,
+      provider: "kubernetes", providerLeaseId: "lease-1", status: "pending_cleanup", cleanupStatus: "failed",
+      metadata: { nativeWorkspaceExportResume: { requestId: "req-1" } },
+    }).returning();
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: false, skipReason: "live_or_unresolved_consumer", consumerBlocker: "environment_lease" });
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, pendingLease!.id));
+
+    // Once export recovery and pending lease clear, the idle blocked worktree with only settled terminal_failure+blocked and escalated human action expires cleanly.
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(blockedFix.cwd)).toBe(false);
+  });
+
+  it("evicts worktrees with uninitialized gitlinks and clean terminal submodules while refusing dirty or modified submodules", async () => {
+    const setupSubmoduleFixture = async (status: "done" | "blocked") => {
+      const f = await fixture();
+      const subOrigin = path.join(path.dirname(f.remote), "sub-origin");
+      const subRemote = path.join(path.dirname(f.remote), "sub-remote.git");
+      await fs.mkdir(subOrigin, { recursive: true });
+      git(subOrigin, "init", "--initial-branch=main");
+      await fs.writeFile(path.join(subOrigin, "lib.txt"), "v1\n");
+      git(subOrigin, "add", ".");
+      git(subOrigin, "commit", "-m", "Sub v1");
+      git(path.dirname(f.remote), "clone", "--bare", subOrigin, subRemote);
+      git(f.source, "-c", "protocol.file.allow=always", "submodule", "add", pathToFileURL(subRemote).href, "vendor/sub");
+      git(f.source, "commit", "-m", "Add submodule");
+      git(f.source, "push", "origin", "main");
+      const subCommit = git(f.source, "rev-parse", "HEAD");
+      git(f.cwd, "fetch", "origin", "main");
+      git(f.cwd, "reset", "--hard", subCommit);
+      const past = new Date(Date.now() - 48 * 3_600_000);
+      await db.update(issues).set({ status, completedAt: status === "done" ? past : null, updatedAt: past }).where(eq(issues.id, f.issueId));
+      await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, f.workspaceId));
+      return { ...f, subOrigin, subRemote, subCommit };
+    };
+
+    const idleCutoff = new Date(Date.now() - 600_000);
+
+    // 1. Uninitialized submodule (empty gitlink directory) on a blocked issue expires cleanly and reopens identically.
+    const uninit = await setupSubmoduleFixture("blocked");
+    expect(await uninit.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(uninit.cwd)).toBe(false);
+    expect(await uninit.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(uninit.cwd, "rev-parse", "HEAD")).toBe(uninit.subCommit);
+
+    // 2. Clean initialized submodule: refused on blocked (allowCleanSubmodules=false), refused when dirty on done, allowed when clean on done with allowCleanSubmodules=true.
+    const initDone = await setupSubmoduleFixture("done");
+    git(initDone.cwd, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: false })).toMatchObject({
+      expired: false,
+      skipReason: "unsupported_submodules",
+    });
+    // Dirty file inside initialized submodule must still be refused even with allowCleanSubmodules=true.
+    await fs.writeFile(path.join(initDone.cwd, "vendor/sub/untracked.txt"), "wip\n");
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: true })).toMatchObject({
+      expired: false,
+    });
+    expect(await exists(initDone.cwd)).toBe(true);
+    await fs.rm(path.join(initDone.cwd, "vendor/sub/untracked.txt"));
+
+    // Clean initialized submodule on terminal done issue expires cleanly with allowCleanSubmodules=true.
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: true })).toMatchObject({
+      expired: true,
+    });
+    expect(await exists(initDone.cwd)).toBe(false);
+    expect(await initDone.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(initDone.cwd, "rev-parse", "HEAD")).toBe(initDone.subCommit);
   });
 
   it("skips deletion when authenticated upstream verification fails", async () => {

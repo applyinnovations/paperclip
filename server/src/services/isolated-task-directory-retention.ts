@@ -1341,6 +1341,7 @@ export async function reclaimVolumeUnderPressure(input: {
   readUsage: () => Promise<PressureVolumeUsage>;
   sweepAttempts: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   sweepSync: (criticalPressure: boolean) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+  compactIdleWorktrees?: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   purgeSeedCache: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   sweepTaskDirectories: (isCriticalNow: () => Promise<boolean>) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
 }): Promise<{ removedEntries: number; reclaimedBytes: number }> {
@@ -1358,6 +1359,14 @@ export async function reclaimVolumeUnderPressure(input: {
   if (sync) {
     removedEntries += sync.removedEntries;
     reclaimedBytes += sync.reclaimedBytes;
+  }
+
+  if (input.compactIdleWorktrees) {
+    const compacted = await input.compactIdleWorktrees();
+    if (compacted) {
+      removedEntries += compacted.removedEntries;
+      reclaimedBytes += compacted.reclaimedBytes;
+    }
   }
 
   const postDisposableUsage = await input.readUsage().catch(() => input.initialUsage);
