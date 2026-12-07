@@ -54,6 +54,8 @@ export type WorktreeDiskWatermarkConfig = {
   maxEvictionsPerSweep: number;
   maxIdleEvictionsPerSweep: number;
   maxWipPerSweep: number;
+  /** Under volume pressure on terminal (`done`/`cancelled`) issues, retry `restore_point_too_large` without ignored files. */
+  dropIgnoredOnTerminalTooLarge: boolean;
 };
 
 export const DEFAULT_WORKTREE_DISK_WATERMARK: Omit<WorktreeDiskWatermarkConfig, "path"> = {
@@ -67,12 +69,14 @@ export const DEFAULT_WORKTREE_DISK_WATERMARK: Omit<WorktreeDiskWatermarkConfig, 
   maxEvictionsPerSweep: 50,
   maxIdleEvictionsPerSweep: 10,
   maxWipPerSweep: 10,
+  dropIgnoredOnTerminalTooLarge: true,
 };
 
 /** Eviction order: lower rank goes first. Statuses not listed are never evicted. */
 export const WATERMARK_EVICTION_STATUS_RANK: Record<string, number> = {
   done: 0, cancelled: 0, backlog: 1, blocked: 2, in_review: 3,
 };
+const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const WIP_STATUSES = ["blocked", "backlog", "in_review", "todo", "in_progress", "done", "cancelled"];
 
 export type VolumeUsage = { totalBytes: number; usedBytes: number; availableBytes: number; usedPercent: number };
@@ -307,11 +311,14 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     const workspace = await loadWorkspace(candidate.id);
     if (!workspace || !["active", "idle", "in_review"].includes(workspace.status)) return { expired: true, wip };
     let expiration: GitExpirationResult;
+    const dropIgnoredOnTooLarge = reason === "watermark_eviction"
+      && config.dropIgnoredOnTerminalTooLarge
+      && TERMINAL_ISSUE_STATUSES.has(candidate.issueStatus);
     try {
       expiration = await expire(db, workspace, {
         dryRun: config.dryRun, expireBase: false, now: now(), signal, idleCutoff,
         restorePoint: deps.restorePoints ? { storage: deps.restorePoints.storage, notBefore: new Date(0),
-          keyDurable: deps.restorePoints.keyDurable } : undefined,
+          keyDurable: deps.restorePoints.keyDurable, ...(dropIgnoredOnTooLarge ? { dropIgnoredOnTooLarge: true } : {}) } : undefined,
       });
     } catch (error) {
       signal?.throwIfAborted();
@@ -567,6 +574,7 @@ export function readWorktreeDiskWatermarkConfig(defaultPath: string, env: NodeJS
     maxEvictionsPerSweep: Math.floor(number("PAPERCLIP_DISK_WATERMARK_MAX_EVICTIONS", defaults.maxEvictionsPerSweep, 1)),
     maxIdleEvictionsPerSweep: defaults.maxIdleEvictionsPerSweep,
     maxWipPerSweep: defaults.maxWipPerSweep,
+    dropIgnoredOnTerminalTooLarge: env.PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE?.trim() !== "false",
   };
 }
 

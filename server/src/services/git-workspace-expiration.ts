@@ -9,7 +9,7 @@ import { executionWorkspaces, issues, heartbeatRuns, nativeRunFinalizations, env
 import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
 import type { StorageService } from "../storage/types.js";
 import { TASK_DIRECTORY_RETENTION_KEY } from "./isolated-task-directory-snapshot.js";
-import { currentRestorePointSnapshot, RestorePointSkip, type RestorePointLimits } from "./git-restore-point.js";
+import { currentRestorePointSnapshot, measureRestorePointIgnoredBytes, RestorePointSkip, type RestorePointLimits } from "./git-restore-point.js";
 import { abandonGitRestorePoint, abandonGitRestorePointsByKey, activateGitRestorePoints, restorePointHistoryUnchanged, restorePointSnapshotMatches, storeGitRestorePoint } from "./git-restore-point-storage.js";
 import { withIsolatedRepositorySourceLock, verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
 import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
@@ -50,7 +50,8 @@ type Expiration = GitCacheExpiration;
 export type GitExpirationFailure = { name: string; code: string | null; at: string | null; stderr: string | null };
 
 export type GitExpirationResult = { candidate: boolean; expired: boolean; reclaimedBytes: number;
-  candidateBytes: number; baseExpired: boolean; skipReason: string | null; restorePoint: boolean; failure?: GitExpirationFailure };
+  candidateBytes: number; baseExpired: boolean; skipReason: string | null; restorePoint: boolean;
+  restorePointReduced?: boolean; droppedIgnoredBytes?: number; failure?: GitExpirationFailure };
 
 function redactGitOutput(text: string) {
   return text.replace(/:\/\/[^@\s/]+@/g, "://<redacted>@")
@@ -80,6 +81,12 @@ export type GitRestorePointExpirationOptions = {
   notBefore: Date;
   keyDurable: boolean;
   limits?: Partial<RestorePointLimits>;
+  /**
+   * Under volume pressure on a terminal (`done`/`cancelled`) issue tree, retry
+   * `restore_point_too_large` without ignored files while preserving all
+   * tracked, dirty, and untracked changes.
+   */
+  dropIgnoredOnTooLarge?: boolean;
 };
 
 const RESTORE_POINT_RELAXABLE = new Set(["dirty_or_untracked_files", "unique_ignored_files", "unique_original_head",
@@ -222,6 +229,17 @@ export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Worksp
   return rows[0]?.allowed === true;
 }
 
+async function isTerminalGitWorkspaceTree(tx: Tx, workspace: Workspace) {
+  const rows = await tx.execute<{ terminal: boolean }>(sql`${expirationScope(workspace)}
+    SELECT (
+      EXISTS (SELECT 1 FROM tree)
+      AND NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done', 'cancelled'))
+      AND NOT EXISTS (SELECT 1 FROM ${issues} WHERE company_id = ${workspace.companyId}
+        AND execution_workspace_id = ${workspace.id} AND status NOT IN ('done', 'cancelled'))
+    ) AS terminal`);
+  return rows[0]?.terminal === true;
+}
+
 export function hasPendingGitExpiration(workspace: Workspace) {
   const state = workspace.metadata?.[EXPIRATION_KEY] as Expiration | undefined;
   return state?.schema === "paperclip.git-cache-expiration.v1" && !state.completed;
@@ -268,7 +286,7 @@ async function inspectBase(db: Db, workspace: Workspace, signal?: AbortSignal, a
 }
 
 function managedCheckoutProver(db: Db, workspace: Workspace, auth: GitRemoteAuthProvider, checkouts: Map<string, ManagedCheckoutContents>,
-  restorePoints?: Map<string, CheckoutRestorePointNeed>): ManagedCheckoutProver {
+  restorePoints?: Map<string, CheckoutRestorePointNeed>, droppedIgnoredCheckouts?: ReadonlySet<string>): ManagedCheckoutProver {
   let rows: Promise<Array<{ id: string; repoUrl: string | null; repoRef: string | null; cwd: string | null }>> | undefined;
   return async (checkoutPath, name, signal) => {
     if (!workspace.projectId) throw new Error("unknown_managed_checkout");
@@ -279,10 +297,11 @@ function managedCheckoutProver(db: Db, workspace: Workspace, auth: GitRemoteAuth
       && managedProjectCheckoutName({ id: row.id, repoUrl: row.repoUrl, repoRef: row.repoRef, cwd: row.cwd }) === name);
     if (!source?.repoUrl) throw new Error("unknown_managed_checkout");
     const baseCandidates = nestedRepositoryBaseCandidates({ companyId: workspace.companyId, projectId: workspace.projectId, repoUrl: source.repoUrl });
-    try { await assertReproducibleManagedCheckout(checkoutPath, { repoUrl: source.repoUrl, resolveGitAuth: auth, signal, baseCandidates }); }
+    const dropIgnored = droppedIgnoredCheckouts?.has(name) ?? false;
+    try { await assertReproducibleManagedCheckout(checkoutPath, { repoUrl: source.repoUrl, resolveGitAuth: auth, signal, dropIgnored, baseCandidates }); }
     catch (error) {
       if (!restorePoints || !CHECKOUT_RESTORE_POINT_RELAXABLE.has(skipReason(error))) throw error;
-      const { headOnRemote } = await assertReproducibleManagedCheckout(checkoutPath, { repoUrl: source.repoUrl, resolveGitAuth: auth, signal, restorePoint: true, baseCandidates });
+      const { headOnRemote } = await assertReproducibleManagedCheckout(checkoutPath, { repoUrl: source.repoUrl, resolveGitAuth: auth, signal, restorePoint: true, dropIgnored, baseCandidates });
       restorePoints.set(name, { headOnRemote, path: checkoutPath, repoUrl: source.repoUrl });
     }
     checkouts.set(name, await readManagedCheckoutContents(checkoutPath, name, { ...source, repoUrl: source.repoUrl }, signal));
@@ -352,6 +371,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
           }
           return result;
         }
+        let droppedIgnoredBytes: number | undefined;
         if (!state) {
           const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
           const rawAdmin = (await gitCacheCommand(recipe.worktreePath, ["rev-parse", "--absolute-git-dir"], options.signal)).trim();
@@ -360,34 +380,63 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
           if (await fs.realpath(worktreeAdmin) !== canonicalAdmin || await fs.realpath(rawAdmin) !== canonicalAdmin) {
             throw new Error("unproven_worktree_admin");
           }
+          let droppedIgnored = false;
+          const droppedIgnoredCheckouts: string[] = [];
           if (needsRestorePoint) {
             const owner = { companyId: workspace.companyId, id: workspace.id, sourceIssueId: workspace.sourceIssueId };
-            const stored = await storeGitRestorePoint({ db, storage: options.restorePoint!.storage, workspace: owner,
+            const allowDropIgnored = Boolean(options.restorePoint!.dropIgnoredOnTooLarge)
+              && await isTerminalGitWorkspaceTree(tx, workspace);
+            const storeWithIgnoredFallback = async (
+              input: Parameters<typeof storeGitRestorePoint>[0],
+            ): Promise<{ stored: Awaited<ReturnType<typeof storeGitRestorePoint>>; reduced: boolean; droppedBytes: number }> => {
+              try {
+                return { stored: await storeGitRestorePoint(input), reduced: false, droppedBytes: 0 };
+              } catch (error) {
+                if (!allowDropIgnored || !(error instanceof RestorePointSkip) || error.reason !== "restore_point_too_large") {
+                  throw error;
+                }
+                const ignoredInfo = await measureRestorePointIgnoredBytes(input.cwd, options.signal);
+                if (ignoredInfo.fileCount === 0 || ignoredInfo.hasNestedRepository) throw error;
+                const reducedStored = await storeGitRestorePoint({ ...input, includeIgnored: false });
+                return { stored: reducedStored, reduced: true, droppedBytes: ignoredInfo.totalBytes };
+              }
+            };
+            const mainResult = await storeWithIgnoredFallback({ db, storage: options.restorePoint!.storage, workspace: owner,
               cwd: recipe.worktreePath, generation, headOnRemote, limits: options.restorePoint!.limits, signal: options.signal,
               upstreamCommits: await restorePointBoundary(recipe.worktreePath, recipe.repoUrl, headOnRemote, auth, options.signal) });
-            if (stored) {
-              pendingRestorePoints.push(stored.ledgerId);
-              recipe = { ...recipe, restorePoint: stored.ref };
+            if (mainResult.reduced) {
+              droppedIgnored = true;
+              droppedIgnoredBytes = (droppedIgnoredBytes ?? 0) + mainResult.droppedBytes;
+            }
+            if (mainResult.stored) {
+              pendingRestorePoints.push(mainResult.stored.ledgerId);
+              recipe = { ...recipe, restorePoint: mainResult.stored.ref };
             } else if (!headOnRemote) throw new Error("upstream_commit_unverified");
             for (const [name, need] of [...checkoutRestorePoints.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-              const storedCheckout = await storeGitRestorePoint({ db, storage: options.restorePoint!.storage, workspace: owner,
+              const checkoutResult = await storeWithIgnoredFallback({ db, storage: options.restorePoint!.storage, workspace: owner,
                 cwd: need.path, checkout: name, generation, headOnRemote: need.headOnRemote,
                 resolvePreserveCommits: async () => (await provenManagedCheckoutHistory(need.path, need.repoUrl, auth, options.signal)).preserve,
                 limits: options.restorePoint!.limits,
                 signal: options.signal, upstreamCommits: await restorePointBoundary(need.path, need.repoUrl, need.headOnRemote, auth, options.signal) });
-              if (!storedCheckout) {
+              if (checkoutResult.reduced) {
+                droppedIgnoredCheckouts.push(name);
+                droppedIgnoredBytes = (droppedIgnoredBytes ?? 0) + checkoutResult.droppedBytes;
+              }
+              if (!checkoutResult.stored) {
                 if (!need.headOnRemote) throw new Error("unpushed_managed_checkout");
                 continue;
               }
-              pendingRestorePoints.push(storedCheckout.ledgerId);
+              pendingRestorePoints.push(checkoutResult.stored.ledgerId);
               recipe = { ...recipe, contents: { ...recipe.contents!, checkouts: recipe.contents!.checkouts.map(checkout =>
-                checkout.name === name ? { ...checkout, restorePoint: storedCheckout.ref } : checkout) } };
+                checkout.name === name ? { ...checkout, restorePoint: checkoutResult.stored!.ref } : checkout) } };
             }
             if (pendingRestorePoints.length > 0) recipe = { ...recipe, schema: GIT_CACHE_RESTORATION_SCHEMA_V2 };
           }
           state = { schema: "paperclip.git-cache-expiration.v1", generation, workspaceRemoved: false,
             worktreeTrash: path.join(path.dirname(recipe.worktreePath), `.expired-git-worktree-${workspace.id}-${generation}`),
-            worktreeAdmin, baseTrash: null, completed: false, lockToken: randomBytes(32).toString("hex") };
+            worktreeAdmin, baseTrash: null, completed: false, lockToken: randomBytes(32).toString("hex"),
+            ...(droppedIgnored ? { droppedIgnored: true } : {}),
+            ...(droppedIgnoredCheckouts.length > 0 ? { droppedIgnoredCheckouts } : {}) };
           if (await exists(state.worktreeTrash)) throw new Error("unknown_worktree_trash");
           // Commit the immutable restoration recipe BEFORE touching disk. The separate
           // lifecycle-lock connection remains held through deletion and final state.
@@ -422,27 +471,33 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
               checkouts.clear();
               const savedCheckoutRestorePoints = new Map((recipe.contents?.checkouts ?? []).filter(checkout => checkout.restorePoint)
                 .map(checkout => [checkout.name, checkout.restorePoint!]));
+              const droppedIgnoredCheckoutSet = new Set(state.droppedIgnoredCheckouts ?? []);
+              const strictProver = droppedIgnoredCheckoutSet.size > 0
+                ? managedCheckoutProver(db, workspace, auth, checkouts, undefined, droppedIgnoredCheckoutSet)
+                : proveManagedCheckout;
               const relaxedChecks = new Map<string, CheckoutRestorePointNeed>();
-              const relaxedProver = managedCheckoutProver(db, workspace, auth, checkouts, relaxedChecks);
+              const relaxedProver = managedCheckoutProver(db, workspace, auth, checkouts, relaxedChecks, droppedIgnoredCheckoutSet);
               await assertReproducibleGitFiles(recipe.worktreePath, options.signal, { preserveSettings: true,
                 proveManagedCheckout: async (checkoutPath, name, signal) => {
-                  if (!savedCheckoutRestorePoints.has(name)) return proveManagedCheckout(checkoutPath, name, signal);
+                  if (!savedCheckoutRestorePoints.has(name)) return strictProver(checkoutPath, name, signal);
                   await relaxedProver(checkoutPath, name, signal);
                   if (!await restorePointHistoryUnchanged(savedCheckoutRestorePoints.get(name)!, checkoutPath, signal)) {
                     throw new Error("restore_point_contents_changed");
                   }
                 },
                 restorePoint: Boolean(recipe.restorePoint),
+                dropIgnored: Boolean(state.droppedIgnored),
                 verifyFetchedCommit: (commit, signal) => verifyRemoteGitCommit(recipe.repoUrl, commit, auth, signal) });
               if (recipe.restorePoint && (!restorePointSnapshotMatches(recipe.restorePoint,
-                await currentRestorePointSnapshot(recipe.worktreePath, options.signal))
+                await currentRestorePointSnapshot(recipe.worktreePath, options.signal, { includeIgnored: !state.droppedIgnored }))
                 || !await restorePointHistoryUnchanged(recipe.restorePoint, recipe.worktreePath, options.signal))) throw new Error("restore_point_contents_changed");
               for (const checkout of checkouts.values()) {
                 const cwd = path.join(recipe.worktreePath, ".paperclip-repositories", checkout.name);
                 locks.push(await acquireGitExpirationLocks(lockLocations.filter(location => location.checkout === checkout.name), state.lockToken));
                 const savedCheckout = savedCheckoutRestorePoints.get(checkout.name);
                 if (savedCheckout) {
-                  if (!restorePointSnapshotMatches(savedCheckout, await currentRestorePointSnapshot(cwd, options.signal))) throw new Error("restore_point_contents_changed");
+                  if (!restorePointSnapshotMatches(savedCheckout, await currentRestorePointSnapshot(cwd, options.signal,
+                    { includeIgnored: !droppedIgnoredCheckoutSet.has(checkout.name) }))) throw new Error("restore_point_contents_changed");
                 } else if ((await gitCacheCommand(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], options.signal)).length) throw new Error("managed_checkouts_changed");
                 checkouts.set(checkout.name, await readManagedCheckoutContents(cwd, checkout.name, checkout.source, options.signal));
               }
@@ -473,6 +528,10 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         state.workspaceRemoved = true;
         await persist();
         result.expired = true;
+        if (state.droppedIgnored || (state.droppedIgnoredCheckouts?.length ?? 0) > 0) {
+          result.restorePointReduced = true;
+          if (droppedIgnoredBytes !== undefined) result.droppedIgnoredBytes = droppedIgnoredBytes;
+        }
         if (options.expireBase) {
           try {
             if ((!state.baseTrash || !await exists(state.baseTrash)) && await exists(recipe.sourcePath)) {
