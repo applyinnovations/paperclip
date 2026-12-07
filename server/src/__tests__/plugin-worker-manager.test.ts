@@ -703,6 +703,45 @@ describe("plugin host handler refusals vs faults (APP-2766)", () => {
     }
   });
 
+  it("logs a paused-assignee wake refusal below error with issueId and reason, and returns WAKE_REFUSED data (APP-3254)", async () => {
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new PluginWakeRefusedError("Agent is not invokable in its current state", {
+        reason: "agent_not_invokable",
+        issueId: "issue-1",
+        issueIdentifier: "APP-1",
+        agentId: "agent-1",
+        agentBlockReason: "paused",
+      });
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected refusal"); },
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message: "Agent is not invokable in its current state",
+        data: { kind: "wake_refused", reason: "agent_not_invokable", issueId: "issue-1", agentId: "agent-1" },
+      });
+      expect(isPluginWakeRefusal(err)).toBe(true);
+      expect(hostHandlerErrorLogs()).toHaveLength(0);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "issues.requestWakeup",
+          issueId: "issue-1",
+          code: "agent_not_invokable",
+          refusal: expect.objectContaining({ agentId: "agent-1", agentBlockReason: "paused" }),
+        }),
+        "host handler refused wake request",
+      );
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
   it("still logs a real host handler fault at error with an internal error code", async () => {
     vi.mocked(logger.error).mockClear();
     const handle = startWakeHandle(async () => {
