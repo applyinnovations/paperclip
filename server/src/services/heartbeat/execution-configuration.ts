@@ -31,6 +31,7 @@ import {
 import { prepareConnectionInstructionDelivery } from "../connection-instructions.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../connector-runtime.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
+import { withOperatorGitHubApp } from "../heartbeat-github-launchers.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
 import { applyMcpConnectionSkills } from "../mcp-skill-runtime.js";
 import { recordFailedSkillPreparation, type NativeRunHistoricalSpan } from "../native-runtime/native-run-trace.js";
@@ -207,13 +208,16 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     !acceptedPlanWakeRoutingDecision?.suppressAcceptedContinuation
       ? [...runScopedMentionedSkillKeys, ACCEPTED_PLAN_CONVERSION_SKILL_KEY]
       : runScopedMentionedSkillKeys;
-  const githubSelection = githubIdentity.value;
+  const connectionGitHubSelection = githubIdentity.value;
+  // Host credentials remain an unconfigured-connection fallback for local/ssh;
+  // the operator GitHub App only changes whether the run is brokered (APP-4606).
   const useHostGitHub =
-    !githubSelection.configured &&
+    !connectionGitHubSelection.configured &&
     trustPreset.kind === "standard" &&
     ["local", "ssh"].includes(
       selectedEnvironmentForConfig?.driver ?? "local",
     );
+  const githubSelection = withOperatorGitHubApp(connectionGitHubSelection, agent.companyId);
 
   const isCloudTrial = !aiBinding && isAgentUsingCloudTrialInference(agent.runtimeConfig);
   const stripAiEnv = Boolean(aiBinding) || isCloudTrial;
