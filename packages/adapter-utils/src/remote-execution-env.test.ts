@@ -75,6 +75,31 @@ describe("sanitizeRemoteExecutionEnv", () => {
     expect(sanitizeRemoteExecutionEnv({ ...serverEnv }, {}, { serverEnv })).toEqual({ PATH: "/server/bin" });
   });
 
+  it("keeps explicit tool cache identity keys and COREPACK_ENABLE_DOWNLOAD_PROMPT when the baseline is empty", () => {
+    const cacheEnv = {
+      npm_config_cache: "/cache/npm",
+      npm_config_store_dir: "/cache/pnpm-store",
+      npm_config_package_import_method: "hardlink",
+      COREPACK_HOME: "/cache/corepack",
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0",
+      CARGO_HOME: "/cache/cargo",
+      GOMODCACHE: "/workspace/.paperclip-runtime/cache/go-mod",
+      GOCACHE: "/cache/xdg/go-build",
+      XDG_CACHE_HOME: "/cache/xdg",
+    };
+    expect(
+      sanitizeRemoteExecutionEnv({ ...cacheEnv, SECRET: "s" }, {}, { serverEnv: { ...cacheEnv, SECRET: "s" } }),
+    ).toEqual(cacheEnv);
+    // When merged with process.env, server-identical cache paths are dropped while COREPACK_ENABLE_DOWNLOAD_PROMPT stays.
+    expect(
+      sanitizeRemoteExecutionEnv(
+        { npm_config_cache: "/server/npm", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", XDG_CACHE_HOME: "/cache/xdg" },
+        { npm_config_cache: "/server/npm", XDG_CACHE_HOME: "/server/.cache" },
+        { serverEnv: { npm_config_cache: "/server/npm", COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", XDG_CACHE_HOME: "/server/.cache" } },
+      ),
+    ).toEqual({ COREPACK_ENABLE_DOWNLOAD_PROMPT: "0", XDG_CACHE_HOME: "/cache/xdg" });
+  });
+
   it("reports the dropped key names without values", () => {
     expect(serverProcessEnvKeysIn({ A: "1", B: "2", PATH: "/bin" }, { A: "1", B: "other", PATH: "/bin" })).toEqual(["A"]);
   });
