@@ -291,10 +291,72 @@ describeDb("worktree disk watermark", () => {
   });
 
   it("reads watermark settings from the environment", () => {
-    expect(readWorktreeDiskWatermarkConfig("/data", {})).toMatchObject({ enabled: true, highWaterPercent: 70, lowWaterPercent: 50, path: "/data" });
-    expect(readWorktreeDiskWatermarkConfig("/data", { PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "60",
-      PAPERCLIP_DISK_WATERMARK_LOW_PERCENT: "80", PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED: "false" }))
-      .toMatchObject({ enabled: false, highWaterPercent: 60, lowWaterPercent: 50 });
+    expect(readWorktreeDiskWatermarkConfig("/data", {})).toMatchObject({
+      enabled: true, highWaterPercent: 70, lowWaterPercent: 50, path: "/data", dropIgnoredOnTerminalTooLarge: true,
+    });
+    expect(readWorktreeDiskWatermarkConfig("/data", {
+      PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "60",
+      PAPERCLIP_DISK_WATERMARK_LOW_PERCENT: "80",
+      PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED: "false",
+      PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE: "false",
+    })).toMatchObject({ enabled: false, highWaterPercent: 60, lowWaterPercent: 50, dropIgnoredOnTerminalTooLarge: false });
+  });
+
+  it("enables dropIgnoredOnTooLarge only under pressure for terminal issues when configured", async () => {
+    const c = await company();
+    const done = await workspace(c.id, { status: "done", idleHours: 10 });
+    const cancelled = await workspace(c.id, { status: "cancelled", idleHours: 9 });
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 8 });
+    const inReview = await workspace(c.id, { status: "in_review", idleHours: 7 });
+
+    const expire = vi.fn(async () => ({ ...expired(), restorePoint: true, restorePointReduced: true, droppedIgnoredBytes: 12_345 }));
+    const storage = {} as never;
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await svc.sweep();
+
+    const byId = new Map(expire.mock.calls.map(call => [
+      (call[1] as { id: string }).id,
+      (call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge,
+    ]));
+    expect(byId.get(done.workspace.id)).toBe(true);
+    expect(byId.get(cancelled.workspace.id)).toBe(true);
+    expect(byId.get(blocked.workspace.id)).toBeUndefined();
+    expect(byId.get(inReview.workspace.id)).toBeUndefined();
+
+    // Idle eviction (not under volume pressure) must NOT drop ignored files even on terminal issues.
+    const idleExpire = vi.fn(async () => expired());
+    const idleSvc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 4 * HOUR },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(30),
+      expire: idleExpire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await idleSvc.sweep();
+    for (const call of idleExpire.mock.calls) {
+      expect((call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+    }
+
+    // Disabling the env flag turns off dropIgnoredOnTooLarge under pressure too.
+    const disabledExpire = vi.fn(async () => expired());
+    const disabledSvc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0, dropIgnoredOnTerminalTooLarge: false },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(85),
+      expire: disabledExpire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await disabledSvc.sweep();
+    expect(disabledExpire).toHaveBeenCalled();
+    for (const call of disabledExpire.mock.calls) {
+      expect((call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+    }
   });
 
   describe("cleanup_failed recovery", () => {

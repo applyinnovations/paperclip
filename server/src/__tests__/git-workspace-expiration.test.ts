@@ -548,6 +548,103 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
       expect(await ledger(f.workspaceId)).toMatchObject([{ status: "superseded" }]);
       vi.unstubAllEnvs();
     });
+
+    it("falls back to a reduced restore point without ignored files for terminal issues under pressure", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const f = await fixture();
+      await fs.writeFile(path.join(f.cwd, "marker.txt"), "dirty tracked edit\n");
+      await fs.writeFile(path.join(f.cwd, "untracked-note.txt"), "keep untracked\n");
+      await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(f.cwd, "private-notes", "huge.bin"), "x".repeat(4096));
+
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      // Without dropIgnoredOnTooLarge, expiration skips with restore_point_too_large.
+      expect(await f.expire({ expireBase: false, restorePoint: { ...restorePoint(), limits } }))
+        .toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(await exists(f.cwd)).toBe(true);
+
+      // With dropIgnoredOnTooLarge on a terminal (done) issue, ignored files are dropped and tracked/untracked work is preserved.
+      const reduced = await f.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(reduced).toMatchObject({
+        expired: true,
+        restorePoint: true,
+        restorePointReduced: true,
+        droppedIgnoredBytes: 4096,
+        skipReason: null,
+      });
+      expect(await exists(f.cwd)).toBe(false);
+
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      expect(await fs.readFile(path.join(f.cwd, "marker.txt"), "utf8")).toBe("dirty tracked edit\n");
+      expect(await fs.readFile(path.join(f.cwd, "untracked-note.txt"), "utf8")).toBe("keep untracked\n");
+      expect(await exists(path.join(f.cwd, "private-notes", "huge.bin"))).toBe(false);
+      vi.unstubAllEnvs();
+    });
+
+    it("evicts a clean terminal workspace with only oversized ignored files when dropIgnoredOnTooLarge is set", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const f = await fixture();
+      await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(f.cwd, "private-notes", "huge.bin"), "y".repeat(4096));
+
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      const reduced = await f.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(reduced).toMatchObject({
+        expired: true,
+        restorePoint: true,
+        restorePointReduced: true,
+        droppedIgnoredBytes: 4096,
+        skipReason: null,
+      });
+      expect(await exists(f.cwd)).toBe(false);
+      expect(await ledger(f.workspaceId)).toEqual([]);
+
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      expect(await fs.readFile(path.join(f.cwd, "marker.txt"), "utf8")).toBe("commit A\n");
+      expect(await exists(path.join(f.cwd, "private-notes", "huge.bin"))).toBe(false);
+      vi.unstubAllEnvs();
+    });
+
+    it("never drops ignored files for non-terminal issues or oversized tracked/untracked files", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+
+      // Non-terminal (blocked) issue with oversized ignored file must keep skipping even if dropIgnoredOnTooLarge is passed.
+      const blocked = await fixture();
+      const staleAt = new Date(Date.now() - 48 * 3_600_000);
+      await db.update(issues).set({ status: "blocked", updatedAt: staleAt }).where(eq(issues.id, blocked.issueId));
+      await db.update(executionWorkspaces).set({ updatedAt: staleAt, lastUsedAt: staleAt }).where(eq(executionWorkspaces.id, blocked.workspaceId));
+      await fs.mkdir(path.join(blocked.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(blocked.cwd, "private-notes", "huge.bin"), "z".repeat(4096));
+      const blockedResult = await blocked.expire({
+        expireBase: false,
+        idleCutoff: new Date(Date.now() - 60_000),
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(blockedResult).toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(blockedResult.restorePointReduced).toBeUndefined();
+      expect(await exists(blocked.cwd)).toBe(true);
+
+      // Terminal (done) issue with oversized untracked file must keep skipping even when ignored files also exist.
+      const terminal = await fixture();
+      await fs.writeFile(path.join(terminal.cwd, "huge-untracked.bin"), "u".repeat(4096));
+      await fs.mkdir(path.join(terminal.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(terminal.cwd, "private-notes", "note.txt"), "small ignored\n");
+      const terminalResult = await terminal.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(terminalResult).toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(terminalResult.restorePointReduced).toBeUndefined();
+      expect(await exists(terminal.cwd)).toBe(true);
+      vi.unstubAllEnvs();
+    });
   });
 
   it("retains custom base ignore patterns after expiring the nested workspace", async () => {

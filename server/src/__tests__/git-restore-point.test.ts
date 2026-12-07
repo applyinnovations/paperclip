@@ -9,9 +9,11 @@ import {
   currentRestorePointSnapshot,
   decodeRestorePointPayload,
   importRestorePoint,
+  measureRestorePointIgnoredBytes,
   openRestorePoint,
   RestorePointRestoreFailure,
   RestorePointSkip,
+  restorePointSavesIgnoredFile,
   sealRestorePoint,
 } from "../services/git-restore-point.ts";
 
@@ -351,6 +353,92 @@ describe("git restore points", () => {
       git(work, "init", "-q", path.join(work, "evidence/nested"));
       await write(work, "evidence/nested/file.txt", "inside a nested repository\n");
       await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream() })).rejects.toBeInstanceOf(RestorePointSkip);
+    });
+
+    it("excludes gitignored provider-assets and Python cache directories so restore points stay within size limits", async () => {
+      expect(restorePointSavesIgnoredFile("server/provider-assets/copilot/linux-x64/bin")).toBe(false);
+      expect(restorePointSavesIgnoredFile("packages/paperclip-runner/provider-assets/pi/linux-x64/bin")).toBe(false);
+      expect(restorePointSavesIgnoredFile(".xlab/__pycache__/runner.cpython-312.pyc")).toBe(false);
+      expect(restorePointSavesIgnoredFile(".pytest_cache/v/cache/nodeids")).toBe(false);
+      expect(restorePointSavesIgnoredFile(".mypy_cache/3.12/app.meta.json")).toBe(false);
+      expect(restorePointSavesIgnoredFile(".ruff_cache/0.8.0/index")).toBe(false);
+      expect(restorePointSavesIgnoredFile("evidence/run.log")).toBe(true);
+      expect(restorePointSavesIgnoredFile("server/provider-assets-notes.txt")).toBe(true);
+
+      await write(
+        work,
+        ".gitignore",
+        "node_modules/\n.env\nevidence/\n/server/provider-assets/\n/packages/paperclip-runner/provider-assets/\n__pycache__/\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n",
+      );
+      git(work, "commit", "-q", "-am", "ignore provider assets and python caches");
+      git(work, "push", "-q", "origin", "HEAD:master");
+
+      // Large ignored artifacts that exceed the restore point byte limits must be skipped cleanly.
+      await write(work, "server/provider-assets/copilot/linux-x64/blob.bin", "a".repeat(4096));
+      await write(work, "packages/paperclip-runner/provider-assets/pi/linux-x64/blob.bin", "b".repeat(4096));
+      await write(work, ".xlab/__pycache__/runner.cpython-312.pyc", "c".repeat(4096));
+      await write(work, ".pytest_cache/v/cache/nodeids", "d".repeat(2048));
+      await write(work, ".mypy_cache/3.12/app.meta.json", "e".repeat(2048));
+      await write(work, ".ruff_cache/0.8.0/index", "f".repeat(2048));
+
+      const tightLimits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      expect(await captureRestorePoint({ cwd: work, upstreamCommits: upstream(), limits: tightLimits })).toBeNull();
+
+      await write(work, "evidence/run.log", "keep me\n");
+      const captured = await captureRestorePoint({ cwd: work, upstreamCommits: upstream(), limits: tightLimits });
+      expect(captured).not.toBeNull();
+      const restored = await freshClone("restored-provider-assets");
+      const imported = await importRestorePoint({ repositoryCwd: restored, payload: captured!.payload });
+      expect(git(restored, "ls-tree", "-r", "--name-only", imported.ignored!).split("\n")).toEqual(["evidence/run.log"]);
+      await applyRestorePoint({ cwd: restored, manifest: imported });
+      expect(await read(restored, "evidence/run.log")).toBe("keep me\n");
+      for (const missing of [
+        "server/provider-assets/copilot/linux-x64/blob.bin",
+        "packages/paperclip-runner/provider-assets/pi/linux-x64/blob.bin",
+        ".xlab/__pycache__/runner.cpython-312.pyc",
+      ]) {
+        await expect(fs.access(path.join(restored, missing))).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    });
+
+    it("can omit ignored files via includeIgnored: false while still enforcing limits on tracked and untracked files", async () => {
+      await ignoredWork();
+      await write(work, "src/app.ts", "export const value = 99;\n");
+      await write(work, "notes/untracked.md", "keep untracked\n");
+      await write(work, "evidence/huge.bin", "z".repeat(4096));
+
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream(), limits }))
+        .rejects.toMatchObject({ reason: "restore_point_too_large" });
+
+      const measured = await measureRestorePointIgnoredBytes(work);
+      expect(measured.hasNestedRepository).toBe(false);
+      expect(measured.fileCount).toBe(3); // evidence/huge.bin, evidence/run.log, ui/tsconfig.tsbuildinfo
+      expect(measured.totalBytes).toBeGreaterThanOrEqual(4096);
+
+      const reduced = await captureRestorePoint({ cwd: work, upstreamCommits: upstream(), limits, includeIgnored: false });
+      expect(reduced).not.toBeNull();
+      expect(reduced!.manifest.schema).toBe("paperclip.git-restore-point-payload.v1");
+      expect(reduced!.manifest.ignored).toBeUndefined();
+      expect(await currentRestorePointSnapshot(work, undefined, { includeIgnored: false })).toEqual({
+        head: reduced!.manifest.head,
+        index: reduced!.manifest.index,
+        worktree: reduced!.manifest.worktree,
+        ignored: null,
+        modes: reduced!.manifest.modes,
+      });
+
+      const restored = await freshClone("restored-reduced");
+      const imported = await importRestorePoint({ repositoryCwd: restored, payload: reduced!.payload });
+      await applyRestorePoint({ cwd: restored, manifest: imported });
+      expect(await read(restored, "src/app.ts")).toBe("export const value = 99;\n");
+      expect(await read(restored, "notes/untracked.md")).toBe("keep untracked\n");
+      await expect(fs.access(path.join(restored, "evidence/huge.bin"))).rejects.toMatchObject({ code: "ENOENT" });
+
+      // Oversized untracked files must STILL fail with restore_point_too_large even when includeIgnored is false.
+      await write(work, "notes/huge-untracked.bin", "u".repeat(4096));
+      await expect(captureRestorePoint({ cwd: work, upstreamCommits: upstream(), limits, includeIgnored: false }))
+        .rejects.toMatchObject({ reason: "restore_point_too_large" });
     });
 
     it("rejects a v1 payload that claims an ignored tree", async () => {
