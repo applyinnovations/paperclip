@@ -42,6 +42,24 @@ fi
 
 log() { printf '::: %s\n' "$*" >&2; }
 
+# PATH without directories whose `git` is a wrapper script (#!) rather than a
+# binary. Agent sandboxes put a node `git` launcher first on PATH that costs
+# ~60 ms per call and asks the credential broker for commands outside its
+# local list (commit, tag, merge...). The .xlab unit tests make thousands of
+# git calls in throwaway repositories that never talk to a remote: with the
+# launcher the suite took 254-727 s in sandboxes against 55 s in CI, and 63 s
+# without it (APP-4880). Same rule as xlab_test_git.real_git(); unchanged when
+# no binary git would be left.
+path_without_git_wrappers() {
+  local out="" dir
+  local IFS=:
+  for dir in $PATH; do
+    if [ -f "$dir/git" ] && [ "$(head -c2 "$dir/git" 2>/dev/null)" = '#!' ]; then continue; fi
+    out=${out:+$out:}$dir
+  done
+  if PATH=$out command -v git >/dev/null 2>&1; then printf '%s\n' "$out"; else printf '%s\n' "$PATH"; fi
+}
+
 has_toolchain() {
   local need_rust=${1:-false}
   # XLAB_GLIBC alone is not enough: an interactive `nix develop` shell keeps
@@ -312,7 +330,14 @@ cmd_pr_check() {
     esac
   done
 
-  local start=$SECONDS base merge_base
+  # Re-entering through `nix develop` execs a new bash and resets $SECONDS, so
+  # "done in" used to leave out fork-guard and the .xlab unit tests (up to
+  # 10 min). Carry the first start time across the exec.
+  local start start_epoch
+  start_epoch=${XLAB_PR_CHECK_START_EPOCH:-$(date +%s)}
+  unset XLAB_PR_CHECK_START_EPOCH
+  start=$(( SECONDS - ($(date +%s) - start_epoch) ))
+  local base merge_base
   base=$(resolve_base_ref "$requested_base")
   merge_base=$(git merge-base "$base" HEAD 2>/dev/null || printf '%s\n' "$base")
 
@@ -334,7 +359,7 @@ cmd_pr_check() {
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at fork-guard"; return 1
     fi
     log "pr-check [2/5]: .xlab Python unit tests"
-    if ! env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
+    if ! env PATH="$(path_without_git_wrappers)" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
     fi
   fi
@@ -367,7 +392,7 @@ cmd_pr_check() {
   if [ "$needs_runner_rust" = true ]; then need_rust=true; fi
   if ! has_toolchain "$need_rust"; then
     rm -f "$plan_tmp"
-    export XLAB_PR_CHECK_STATIC_DONE=1
+    export XLAB_PR_CHECK_STATIC_DONE=1 XLAB_PR_CHECK_START_EPOCH=$start_epoch
     if [ "$need_rust" = true ]; then export XLAB_DEV_NEED_RUST=1; fi
     if [ ${#orig_args[@]} -gt 0 ]; then enter_toolchain pr-check "${orig_args[@]}"; else enter_toolchain pr-check; fi
   fi

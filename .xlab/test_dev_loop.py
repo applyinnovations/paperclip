@@ -356,6 +356,49 @@ class PrCheckFastSkipTest(unittest.TestCase):
         self.assertEqual(stamp[0], head)
         self.assertTrue(stamp[1].endswith("Z"))
 
+    def test_xlab_unit_tests_run_without_git_wrapper_scripts_on_path(self):
+        # Agent sandboxes put a node `git` launcher first on PATH; through it
+        # the .xlab suite took 254-727 s instead of ~60 s (APP-4880). The unit
+        # test stage must resolve the binary git; fork-guard keeps the caller's.
+        wrapper_dir = pathlib.Path(self.tmp.name) / "launcher"
+        marker = pathlib.Path(self.tmp.name) / "wrapper-called"
+        which_out = pathlib.Path(self.tmp.name) / "which-git.txt"
+        _write(
+            wrapper_dir / "git",
+            f'#!/usr/bin/env bash\necho called >>{str(marker)!r}\nexec {REAL_GIT!r} "$@"\n',
+            executable=True,
+        )
+        _write(
+            self.repo / ".xlab/test_which_git.py",
+            textwrap.dedent(f"""\
+                import pathlib, shutil, unittest
+                class WhichGitTest(unittest.TestCase):
+                    def test_record(self):
+                        pathlib.Path({str(which_out)!r}).write_text(shutil.which("git") or "", encoding="utf-8")
+            """),
+        )
+        _write(self.repo / ".xlab/notes.md", "# docs only\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "docs: note")
+
+        env = dict(self.env)
+        # A sandbox BASH_ENV re-exports its own PATH in every bash it starts.
+        env.pop("BASH_ENV", None)
+        env["PATH"] = f"{wrapper_dir}:{env['PATH']}"
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("pr-check fast-skip", res.stderr)
+        resolved = which_out.read_text(encoding="utf-8")
+        self.assertTrue(resolved, "unit test stage found no git")
+        self.assertFalse(resolved.startswith(str(wrapper_dir)), resolved)
+        self.assertTrue(marker.exists(), "fork-guard should still use the caller's git")
+
     def test_fast_skip_dirty_tree_warns_and_does_not_stamp(self):
         _write(self.repo / ".xlab/notes.md", "# committed\n")
         _git(self.repo, "add", ".xlab/notes.md")
