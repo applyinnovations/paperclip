@@ -113,6 +113,7 @@ export type WorktreeDiskWatermarkSweepResult = {
   cleanupFailedRetried: number;
   cleanupFailedRecovered: number;
   logBudget: { removedFiles: number; removedBytes: number } | null;
+  pressureReclaimed: { removedEntries: number; reclaimedBytes: number } | null;
   /** Workspaces the fair WIP/idle pass acted on in this run. */
   passProcessed: number;
   /** The pass reached the end of the table in this run. */
@@ -133,6 +134,12 @@ export type WorktreeDiskWatermarkDeps = {
   retryCleanupFailed?: (limit: number, signal?: AbortSignal) => Promise<{ retried: number; recovered: number; nextDueAt?: number | null }>;
   /** Enforces the log directory byte budgets. */
   enforceLogBudgets?: () => Promise<{ removedFiles: number; removedBytes: number }>;
+  /**
+   * Reclaims disposable/settled non-worktree artifacts (e.g. terminal isolated-workspace-attempts,
+   * settled native-workspace-sync folders, and pure-cache seed generations) without requiring new
+   * disk allocations, breaking ENOSPC eviction deadlocks before git worktree eviction runs.
+   */
+  reclaimUnderPressure?: (input: { usage: VolumeUsage; signal?: AbortSignal }) => Promise<{ removedEntries: number; reclaimedBytes: number }>;
   now?: () => Date;
 };
 
@@ -316,8 +323,12 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
       result.reclaimedBytes += expiration.reclaimedBytes;
       wipSettled.delete(candidate.id);
     } else {
-      if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
-      evictionBackoff.set(candidate.id, now().getTime() + EVICTION_RETRY_MS);
+      // Never 1-hour-backoff an ENOSPC failure: once disposable space is freed,
+      // the candidate must be immediately eligible for eviction on the next sweep.
+      if (expiration.failure?.code !== "ENOSPC") {
+        if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
+        evictionBackoff.set(candidate.id, now().getTime() + EVICTION_RETRY_MS);
+      }
       const key = expiration.skipReason ?? (config.dryRun ? "dry_run" : "not_expired");
       result.skipped[key] = (result.skipped[key] ?? 0) + 1;
     }
@@ -416,7 +427,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   async function sweep(signal?: AbortSignal): Promise<WorktreeDiskWatermarkSweepResult> {
     const result: WorktreeDiskWatermarkSweepResult = { usageBefore: null, usageAfter: null, pressure: false, inspected: 0,
       evicted: 0, reclaimedBytes: 0, wipPersisted: 0, wipSkipped: 0, skipped: {}, cleanupFailedRetried: 0,
-      cleanupFailedRecovered: 0, logBudget: null, passProcessed: 0, passComplete: false };
+      cleanupFailedRecovered: 0, logBudget: null, pressureReclaimed: null, passProcessed: 0, passComplete: false };
     if (!config.enabled || running) return result;
     running = true;
     try {
@@ -434,6 +445,15 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         if (deps.enforceLogBudgets) {
           result.logBudget = await deps.enforceLogBudgets().catch((error: unknown) => {
             logger.warn({ err: error }, "log byte budget enforcement failed");
+            return null;
+          });
+        }
+        // Reclaim disposable/settled non-worktree artifacts before git worktree eviction,
+        // freeing space/inodes without creating lockfiles so ENOSPC cannot deadlock eviction.
+        if (deps.reclaimUnderPressure && result.usageBefore) {
+          result.pressureReclaimed = await deps.reclaimUnderPressure({ usage: result.usageBefore, signal }).catch((error: unknown) => {
+            signal?.throwIfAborted();
+            logger.warn({ err: error }, "disk pressure disposable artifact reclamation failed");
             return null;
           });
         }
@@ -457,8 +477,12 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
 
       if (result.pressure) {
         const idleCutoff = new Date(startMs - config.pressureMinIdleMs);
-        let usage = result.usageBefore;
-        const candidates = await listEvictionCandidates({ idleBefore: idleCutoff, limit: config.maxEvictionsPerSweep });
+        let usage = (result.pressureReclaimed?.reclaimedBytes ?? 0) > 0
+          ? ((await measure()) ?? result.usageBefore)
+          : result.usageBefore;
+        const candidates = usage && usage.usedPercent < config.lowWaterPercent
+          ? []
+          : await listEvictionCandidates({ idleBefore: idleCutoff, limit: config.maxEvictionsPerSweep });
         for (const candidate of candidates) {
           signal?.throwIfAborted();
           if (usage && usage.usedPercent < config.lowWaterPercent) break;

@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -13,6 +13,7 @@ import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, regis
   worktreeDiskWatermarkService, type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
+import { purgeNativeWorkspaceSeedCache } from "../services/native-runtime/native-workspace-sync-retention.js";
 
 const execFile = promisify(execFileCallback);
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKTREE_DISK_WATERMARK_TEST_DATABASE_URL");
@@ -345,5 +346,63 @@ describeDb("worktree disk watermark", () => {
     const second = await svc.sweepTerminalWorkspaces(50);
     expect(second).toMatchObject({ checked: 10, skippedNonTerminalTree: 10 });
     expect(svc.hasTerminalWorkspaceSweepContinuation()).toBe(false);
+  });
+
+  it("reclaims disposable pressure artifacts first and skips 1-hour backoff on ENOSPC", async () => {
+    const c = await company();
+    await workspace(c.id, { status: "done", idleHours: 10 });
+    const callOrder: string[] = [];
+    let attempt = 0;
+    const expire = vi.fn(async (): Promise<GitExpirationResult> => {
+      callOrder.push(`expire:${++attempt}`);
+      if (attempt === 1) {
+        return {
+          candidate: true, expired: false, reclaimedBytes: 0, candidateBytes: 100, baseExpired: false,
+          skipReason: "inspection_failed", restorePoint: false,
+          failure: { name: "Error", code: "ENOSPC", at: "at async Object.open", stderr: null },
+        };
+      }
+      return expired();
+    });
+    const reclaimUnderPressure = vi.fn(async () => {
+      callOrder.push("reclaim");
+      return { removedEntries: 2, reclaimedBytes: 2048 };
+    });
+    const readings = [100, 95, 95, 95, 95, 80, 45, 45];
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(readings.length > 1 ? readings.shift()! : readings[0]!),
+      expire: expire as never,
+      reclaimUnderPressure,
+      resolveGitAuth: () => async () => null,
+    });
+
+    const first = await svc.sweep();
+    expect(first.pressureReclaimed).toEqual({ removedEntries: 2, reclaimedBytes: 2048 });
+    expect(first.evicted).toBe(0);
+    expect(first.skipped.inspection_failed).toBe(1);
+    expect(callOrder.slice(0, 2)).toEqual(["reclaim", "expire:1"]);
+
+    // Because ENOSPC is not backed off for an hour, the very next sweep retries immediately.
+    const second = await svc.sweep();
+    expect(second.evicted).toBe(1);
+    expect(expire).toHaveBeenCalledTimes(2);
+  });
+
+  it("purgeNativeWorkspaceSeedCache removes only 64-hex seed generation directories", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "seed-purge-"));
+    dirs.push(root);
+    const scopeDir = path.join(root, "generations", randomUUID(), "shared-v1");
+    const genDir = path.join(scopeDir, "a".repeat(64));
+    const pendingDir = path.join(scopeDir, ".pending-keep");
+    await mkdir(genDir, { recursive: true });
+    await mkdir(pendingDir, { recursive: true });
+    await writeFile(path.join(genDir, "workspace.tar"), "x".repeat(4096));
+    await writeFile(path.join(pendingDir, "workspace.tar"), "keep");
+
+    const purged = await purgeNativeWorkspaceSeedCache({ stateRoot: root });
+    expect(purged.removedDirectories).toBe(1);
+    await expect(stat(genDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(pendingDir)).resolves.toBeTruthy();
   });
 });

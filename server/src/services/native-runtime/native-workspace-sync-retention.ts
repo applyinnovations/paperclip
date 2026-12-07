@@ -32,6 +32,7 @@ const RESTORE_RECOVERY_SCHEMA = "paperclip.workspace-restore-recovery.v1";
 
 export type NativeWorkspaceSyncRetentionOptions = {
   retentionDays?: number;
+  retentionMs?: number;
   dryRun?: boolean;
   maxEntries?: number;
   maxRemovals?: number;
@@ -40,6 +41,53 @@ export type NativeWorkspaceSyncRetentionOptions = {
   shouldContinue?: () => boolean;
   processProbe?: ProcessProbe;
 };
+
+const SEED_GENERATION_PATTERN = /^[a-f0-9]{64}$/;
+const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+/**
+ * Drop pure-cache shared workspace seed generations under emergency disk pressure.
+ * Readers treat missing seed folders as a cache miss and rebuild from workspace state;
+ * deleting them requires no new disk blocks or inodes and breaks ENOSPC deadlocks.
+ */
+export async function purgeNativeWorkspaceSeedCache(options: {
+  stateRoot?: string;
+  dryRun?: boolean;
+  signal?: AbortSignal;
+} = {}): Promise<{ removedDirectories: number; reclaimedBytes: number }> {
+  const root = path.join(path.resolve(options.stateRoot ?? nativeWorkspaceSyncStateRoot()), "generations");
+  if (!(await isRealDirectory(root))) return { removedDirectories: 0, reclaimedBytes: 0 };
+  let removedDirectories = 0;
+  let reclaimedBytes = 0;
+  const companies = (await fs.readdir(root).catch(() => [] as string[])).sort();
+  for (const companyId of companies) {
+    options.signal?.throwIfAborted();
+    if (!SAFE_SEGMENT_PATTERN.test(companyId)) continue;
+    const companyDir = path.join(root, companyId);
+    if (!(await isRealDirectory(companyDir))) continue;
+    const scopes = (await fs.readdir(companyDir).catch(() => [] as string[])).sort();
+    for (const scope of scopes) {
+      options.signal?.throwIfAborted();
+      if (!SAFE_SEGMENT_PATTERN.test(scope)) continue;
+      const scopeDir = path.join(companyDir, scope);
+      if (!(await isRealDirectory(scopeDir))) continue;
+      const generations = (await fs.readdir(scopeDir).catch(() => [] as string[])).sort();
+      for (const generation of generations) {
+        options.signal?.throwIfAborted();
+        if (!SEED_GENERATION_PATTERN.test(generation)) continue;
+        const target = path.join(scopeDir, generation);
+        if (!(await isRealDirectory(target))) continue;
+        const stats = await treeStats(target).catch(() => ({ newestMtimeMs: 0, bytes: 0 }));
+        if (!options.dryRun) {
+          await removeTree(target);
+        }
+        removedDirectories += 1;
+        reclaimedBytes += stats.bytes;
+      }
+    }
+  }
+  return { removedDirectories, reclaimedBytes };
+}
 
 export type ProcessProbe = {
   mayBeAlive: (pid: number) => boolean;
@@ -279,8 +327,12 @@ export function nativeWorkspaceSyncRetentionService(
       1,
       options.retentionDays ?? defaults.retentionDays ?? NATIVE_WORKSPACE_SYNC_RETENTION_DEFAULT_DAYS,
     );
+    const explicitRetentionMs = options.retentionMs ?? defaults.retentionMs;
+    const retentionMs = explicitRetentionMs !== undefined && Number.isFinite(explicitRetentionMs)
+      ? Math.max(0, explicitRetentionMs)
+      : retentionDays * DAY_MS;
     return {
-      retentionMs: retentionDays * DAY_MS,
+      retentionMs,
       dryRun: options.dryRun ?? defaults.dryRun ?? false,
       maxEntries: Math.max(1, options.maxEntries ?? defaults.maxEntries ?? 200),
       maxRemovals: Math.max(1, options.maxRemovals ?? defaults.maxRemovals ?? 50),
@@ -309,7 +361,7 @@ export function nativeWorkspaceSyncRetentionService(
     const stats = await treeStats(target);
     if (stats.newestMtimeMs >= input.settledBefore.getTime()) return skip("recent_files");
 
-    const decision = await db.transaction(async (tx): Promise<{ reason: string } | { trash: string | null }> => {
+    const decision = await db.transaction(async (tx): Promise<{ reason: string } | { trash: string | null; removedDirectly?: boolean }> => {
       const initial = await readRun(tx, name);
       if (initial) {
         const [lock] = (await tx.execute(sql`
@@ -332,12 +384,23 @@ export function nativeWorkspaceSyncRetentionService(
       if (!(await isRealDirectory(target))) return { reason: "unsafe_path" };
       if ((await newestMtimeMs(target)) >= input.settledBefore.getTime()) return { reason: "recent_files" };
       const trash = path.join(root, `${EXPIRED_PREFIX}${randomUUID()}`);
-      await fs.rename(target, trash);
-      return { trash };
+      try {
+        await fs.rename(target, trash);
+        return { trash };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOSPC") throw error;
+        await removeTree(target);
+        return { trash: null, removedDirectly: true };
+      }
     });
     if ("reason" in decision) return skip(decision.reason);
     result.candidates++;
     result.candidateBytes += stats.bytes;
+    if (decision.removedDirectly) {
+      result.expired++;
+      result.reclaimedBytes += stats.bytes;
+      return;
+    }
     if (!decision.trash) return;
     await removeTree(decision.trash);
     result.expired++;
