@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import {
+  ISSUE_BLOCKED_ATTENTION_QUERY,
+  ISSUE_OPEN_AGE_QUANTILES_QUERY,
   ISSUE_THROUGHPUT_QUERY,
   queryDeliveryLifecycleSnapshot,
   registerDeliveryLifecycleMetrics,
@@ -91,10 +93,27 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       cnt: 3,
       oldest_queued_age_seconds: 5400,
     },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      role: "general",
+      agent: "Code Reviewer",
+      status: "scheduled_retry",
+      cnt: 4,
+    },
   ],
   agents: [
     { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", max_concurrent_runs: 2 },
     { company_id: "c1", company: "Acme Corp", role: "cto", agent: "CTO", status: "paused", max_concurrent_runs: 1 },
+  ],
+  blockedAttention: [
+    { company_id: "c1", company: "Acme Corp", state: "zombie", tree_live: "false", has_closed_blocker: "true", cnt: 2 },
+    { company_id: "c1", company: "Acme Corp", state: "covered", tree_live: "true", has_closed_blocker: "false", cnt: 3 },
+    { company_id: "c1", company: "Acme Corp", state: "dead_tree", tree_live: "false", has_closed_blocker: "false", cnt: 1 },
+    { company_id: "c1", company: "Acme Corp", state: "self_blocked", tree_live: "false", has_closed_blocker: "false", cnt: 4 },
+  ],
+  openIssueAgeQuantiles: [
+    { company_id: "c1", company: "Acme Corp", p50_age_seconds: 1800, p90_age_seconds: 14400 },
   ],
 };
 
@@ -157,6 +176,23 @@ describe("delivery lifecycle metrics", () => {
     expect(body).toContain('paperclip_runs_oldest_queued_age_seconds{company_id="c1",company="Acme Corp",role="cto",agent="CTO"} 0');
     expect(body).toContain('paperclip_agent_max_concurrent_runs{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer"} 2');
     expect(body).toContain('paperclip_agent_max_concurrent_runs{company_id="c1",company="Acme Corp",role="cto",agent="CTO"} 1');
+    // Queued + scheduled_retry summed per agent; idle/paused agents zero-filled.
+    expect(body).toContain('paperclip_agent_runs_queued{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer"} 7');
+    expect(body).toContain('paperclip_agent_runs_queued{company_id="c1",company="Acme Corp",role="cto",agent="CTO"} 0');
+  });
+
+  it("exports blocked attention breakdown and open backlog age quantiles", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, { loadSnapshot: async () => SAMPLE_SNAPSHOT });
+
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+    expect(body).toContain('paperclip_issues_blocked_by_attention{company_id="c1",company="Acme Corp",state="zombie",tree_live="false",has_closed_blocker="true"} 2');
+    expect(body).toContain('paperclip_issues_blocked_by_attention{company_id="c1",company="Acme Corp",state="covered",tree_live="true",has_closed_blocker="false"} 3');
+    expect(body).toContain('paperclip_issues_blocked_by_attention{company_id="c1",company="Acme Corp",state="dead_tree",tree_live="false",has_closed_blocker="false"} 1');
+    expect(body).toContain('paperclip_issues_blocked_by_attention{company_id="c1",company="Acme Corp",state="self_blocked",tree_live="false",has_closed_blocker="false"} 4');
+    expect(body).toContain('paperclip_issues_open_age_seconds_quantile{company_id="c1",company="Acme Corp",quantile="0.5"} 1800');
+    expect(body).toContain('paperclip_issues_open_age_seconds_quantile{company_id="c1",company="Acme Corp",quantile="0.9"} 14400');
   });
 
   it("derives each agent's cap from parseHeartbeatPolicy, including concurrency windows and provider overrides", async () => {
@@ -306,11 +342,15 @@ describe("delivery lifecycle metrics", () => {
     };
     const snap = await queryDeliveryLifecycleSnapshot(fakeDb as never);
     expect(executed).toContain(ISSUE_THROUGHPUT_QUERY);
+    expect(executed).toContain(ISSUE_BLOCKED_ATTENTION_QUERY);
+    expect(executed).toContain(ISSUE_OPEN_AGE_QUANTILES_QUERY);
     expect(snap.issueThroughput).toEqual([
       { company_id: "c1", company: "Acme Corp", created_events: 2, completed_events: 1 },
     ]);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(5);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(7);
     expect(snap.agents).toEqual([]);
+    expect(snap.blockedAttention).toEqual([]);
+    expect(snap.openIssueAgeQuantiles).toEqual([]);
   });
 
   it("serves valid combined /metrics and blocks plugin collisions with server-owned families", async () => {
@@ -352,6 +392,8 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueRelations);
+    await db.delete(issues);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -404,5 +446,115 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     expect(body).toContain(
       `paperclip_agent_max_concurrent_runs{company_id="${companyId}",company="Acme",role="cto",agent="Idle"} 20`,
     );
+    expect(body).toContain(
+      `paperclip_agent_runs_queued{company_id="${companyId}",company="Acme",role="engineer",agent="Engineer"} 2`,
+    );
+    expect(body).toContain(
+      `paperclip_agent_runs_queued{company_id="${companyId}",company="Acme",role="general",agent="Retrier"} 2`,
+    );
+    expect(body).toContain(
+      `paperclip_agent_runs_queued{company_id="${companyId}",company="Acme",role="cto",agent="Idle"} 0`,
+    );
+  });
+
+  it("classifies blocked issues by attention state and computes open backlog age quantiles", async () => {
+    const companyId = randomUUID();
+    const emptyCompanyId = randomUUID();
+    const engineerId = randomUUID();
+    await db.insert(companies).values([
+      { id: companyId, name: "Acme", issuePrefix: `B${companyId.slice(0, 6)}` },
+      { id: emptyCompanyId, name: "QuietCo", issuePrefix: `Q${emptyCompanyId.slice(0, 6)}` },
+    ]);
+    await db.insert(agents).values([
+      { id: engineerId, companyId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+    ]);
+
+    const ago = (seconds: number) => new Date(Date.now() - seconds * 1000);
+    const doneBlockerId = randomUUID();
+    const cancelledBlockerId = randomUUID();
+    const inProgressBlockerId = randomUUID();
+    const queuedBlockerId = randomUUID();
+    const idleTodoBlockerId = randomUUID();
+
+    const zombieIssueId = randomUUID();
+    const coveredByStatusIssueId = randomUUID();
+    const coveredByRunIssueId = randomUUID();
+    const deadTreeIssueId = randomUUID();
+    const selfBlockedIdleIssueId = randomUUID();
+    const selfBlockedLiveIssueId = randomUUID();
+    const hiddenBlockedIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      // Blockers (various states and ages)
+      { id: doneBlockerId, companyId, title: "Done blocker", status: "done", createdAt: ago(500_000) },
+      { id: cancelledBlockerId, companyId, title: "Cancelled blocker", status: "cancelled", createdAt: ago(400_000) },
+      { id: inProgressBlockerId, companyId, title: "Active blocker", status: "in_progress", createdAt: ago(100) },
+      { id: queuedBlockerId, companyId, title: "Queued blocker", status: "todo", createdAt: ago(200) },
+      { id: idleTodoBlockerId, companyId, title: "Idle blocker", status: "todo", createdAt: ago(300) },
+      // Blocked issues
+      { id: zombieIssueId, companyId, title: "Zombie blocked", status: "blocked", createdAt: ago(400) },
+      { id: coveredByStatusIssueId, companyId, title: "Covered by status", status: "blocked", createdAt: ago(500) },
+      { id: coveredByRunIssueId, companyId, title: "Covered by blocker run", status: "blocked", createdAt: ago(600) },
+      { id: deadTreeIssueId, companyId, title: "Dead tree", status: "blocked", createdAt: ago(700) },
+      { id: selfBlockedIdleIssueId, companyId, title: "Self blocked idle", status: "blocked", createdAt: ago(800) },
+      { id: selfBlockedLiveIssueId, companyId, title: "Self blocked live", status: "blocked", createdAt: ago(900) },
+      // Hidden blocked issue must be excluded from both attention and age quantiles
+      { id: hiddenBlockedIssueId, companyId, title: "Hidden blocked", status: "blocked", hiddenAt: ago(10), createdAt: ago(999_999) },
+    ]);
+
+    await db.insert(issueRelations).values([
+      // Zombie: all blockers closed (done + cancelled)
+      { companyId, issueId: doneBlockerId, relatedIssueId: zombieIssueId, type: "blocks" },
+      { companyId, issueId: cancelledBlockerId, relatedIssueId: zombieIssueId, type: "blocks" },
+      // Covered by in_progress blocker
+      { companyId, issueId: inProgressBlockerId, relatedIssueId: coveredByStatusIssueId, type: "blocks" },
+      // Covered by todo blocker that has a queued run
+      { companyId, issueId: queuedBlockerId, relatedIssueId: coveredByRunIssueId, type: "blocks" },
+      // Dead tree: one done blocker + one idle todo blocker (not all closed, not live)
+      { companyId, issueId: doneBlockerId, relatedIssueId: deadTreeIssueId, type: "blocks" },
+      { companyId, issueId: idleTodoBlockerId, relatedIssueId: deadTreeIssueId, type: "blocks" },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      { companyId, agentId: engineerId, scopeKind: "issue", issueId: queuedBlockerId, status: "queued" },
+      { companyId, agentId: engineerId, scopeKind: "issue", issueId: selfBlockedLiveIssueId, status: "running" },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db);
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    expect(body).toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="zombie",tree_live="false",has_closed_blocker="true"} 1`,
+    );
+    expect(body).toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="covered",tree_live="true",has_closed_blocker="false"} 2`,
+    );
+    expect(body).toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="dead_tree",tree_live="false",has_closed_blocker="false"} 1`,
+    );
+    expect(body).toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="self_blocked",tree_live="false",has_closed_blocker="false"} 1`,
+    );
+    expect(body).toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="self_blocked",tree_live="true",has_closed_blocker="false"} 1`,
+    );
+
+    // 9 non-hidden open issues with ages 100..900s => p50 ~ 500s, p90 ~ 820s.
+    const readQuantile = (cid: string, company: string, q: "0.5" | "0.9") => {
+      const match = body.match(
+        new RegExp(`^paperclip_issues_open_age_seconds_quantile\\{company_id="${cid}",company="${company}",quantile="${q}"\\} (\\S+)$`, "m"),
+      );
+      expect(match, `${company} q=${q}`).not.toBeNull();
+      return Number(match![1]);
+    };
+    expect(readQuantile(companyId, "Acme", "0.5")).toBeGreaterThanOrEqual(495);
+    expect(readQuantile(companyId, "Acme", "0.5")).toBeLessThan(560);
+    expect(readQuantile(companyId, "Acme", "0.9")).toBeGreaterThanOrEqual(815);
+    expect(readQuantile(companyId, "Acme", "0.9")).toBeLessThan(880);
+    // Company with zero open issues reports explicit 0 for both quantiles.
+    expect(readQuantile(emptyCompanyId, "QuietCo", "0.5")).toBe(0);
+    expect(readQuantile(emptyCompanyId, "QuietCo", "0.9")).toBe(0);
   });
 });

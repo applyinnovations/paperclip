@@ -22,10 +22,18 @@
  *
  * Per-agent queue pressure: `paperclip_runs_oldest_queued_age_seconds` is how
  * long the oldest `queued` run has been runnable (a promoted scheduled retry
- * counts from `scheduled_retry_at`, not from when the retry was created), and
- * `paperclip_agent_max_concurrent_runs` is the effective cap the heartbeat
- * queue enforces right now (concurrency windows and provider overrides
- * included). Both are zero-filled / exported for every non-terminated agent.
+ * counts from `scheduled_retry_at`, not from when the retry was created),
+ * `paperclip_agent_runs_queued` counts currently `queued` and `scheduled_retry`
+ * runs per agent, and `paperclip_agent_max_concurrent_runs` is the effective
+ * cap the heartbeat queue enforces right now (concurrency windows and provider
+ * overrides included). All three are zero-filled / exported for every
+ * non-terminated agent.
+ *
+ * Backlog health: `paperclip_issues_blocked_by_attention` classifies open
+ * `blocked` issues by blocker attention state (`zombie`, `covered`,
+ * `dead_tree`, `self_blocked`), blocker tree liveness, and whether all blocking
+ * relations point to closed issues; `paperclip_issues_open_age_seconds_quantile`
+ * tracks per-company open backlog p50 and p90 age.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -80,6 +88,24 @@ export interface AgentStatusRow {
   max_concurrent_runs?: number;
 }
 
+export type BlockedAttentionState = "zombie" | "covered" | "dead_tree" | "self_blocked";
+
+export interface IssueBlockedAttentionRow {
+  company_id: string;
+  company: string;
+  state: BlockedAttentionState;
+  tree_live: "true" | "false";
+  has_closed_blocker: "true" | "false";
+  cnt: number;
+}
+
+export interface OpenIssueAgeQuantileRow {
+  company_id: string;
+  company: string;
+  p50_age_seconds: number;
+  p90_age_seconds: number;
+}
+
 export interface DeliveryLifecycleSnapshot {
   issuePhases: IssuePhaseRow[];
   issueThroughput: IssueThroughputRow[];
@@ -87,6 +113,10 @@ export interface DeliveryLifecycleSnapshot {
   runStatuses: RunStatusRow[];
   /** Non-terminated agents with their current status. Optional for older snapshot sources. */
   agents?: AgentStatusRow[];
+  /** Open blocked issues grouped by blocker attention state. Optional for older snapshot sources. */
+  blockedAttention?: IssueBlockedAttentionRow[];
+  /** Per-company open issue age quantiles (p50/p90). Optional for older snapshot sources. */
+  openIssueAgeQuantiles?: OpenIssueAgeQuantileRow[];
 }
 
 export interface DeliveryLifecycleMetricsOptions {
@@ -98,8 +128,10 @@ export interface DeliveryLifecycleMetricsOptions {
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "scheduled_retry"]);
+const QUEUED_RUN_STATUSES = new Set(["queued", "scheduled_retry"]);
 const ZERO_FILLED_RUN_STATUSES = ["queued", "running"] as const;
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
+const BLOCKED_ATTENTION_STATES: ReadonlySet<string> = new Set(["zombie", "covered", "dead_tree", "self_blocked"]);
 
 function extractRows<T>(result: unknown): T[] {
   if (Array.isArray(result)) return result as T[];
@@ -141,6 +173,101 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
  */
 export const RUN_QUEUED_SINCE_SQL = sql.raw("greatest(r.created_at, r.scheduled_retry_at)");
 
+/**
+ * Classifies open `blocked` issues by whether their blocking relations are all
+ * closed (`zombie`), actively worked on (`covered`), stalled (`dead_tree`), or
+ * absent (`self_blocked`). Scans only currently active/queued/scheduled_retry
+ * runs in a small CTE so scrapes stay lightweight.
+ */
+export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
+  WITH active_runs AS (
+    SELECT id, company_id, issue_id, native_issue_id
+    FROM heartbeat_runs
+    WHERE status IN ('running', 'queued', 'scheduled_retry')
+  ),
+  blocked_issues AS (
+    SELECT
+      i.id,
+      i.company_id,
+      c.name AS company,
+      EXISTS (
+        SELECT 1
+        FROM active_runs ar
+        WHERE ar.company_id = i.company_id
+          AND (ar.issue_id = i.id OR ar.native_issue_id = i.id OR ar.id = i.execution_run_id)
+      ) AS self_live,
+      coalesce(b_agg.blocker_count, 0) AS blocker_count,
+      coalesce(b_agg.open_blocker_count, 0) AS open_blocker_count,
+      coalesce(b_agg.blocker_live, false) AS blocker_live
+    FROM issues i
+    JOIN companies c ON c.id = i.company_id
+    LEFT JOIN LATERAL (
+      SELECT
+        count(*)::int AS blocker_count,
+        count(*) FILTER (WHERE b.status NOT IN ('done', 'cancelled'))::int AS open_blocker_count,
+        bool_or(
+          b.status IN ('in_progress', 'in_review')
+          OR EXISTS (
+            SELECT 1
+            FROM active_runs ar
+            WHERE ar.company_id = b.company_id
+              AND (ar.issue_id = b.id OR ar.native_issue_id = b.id OR ar.id = b.execution_run_id)
+          )
+        ) AS blocker_live
+      FROM issue_relations r
+      JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id
+      WHERE r.company_id = i.company_id
+        AND r.related_issue_id = i.id
+        AND r.type = 'blocks'
+    ) b_agg ON true
+    WHERE i.hidden_at IS NULL
+      AND i.status = 'blocked'
+  ),
+  classified AS (
+    SELECT
+      company_id::text AS company_id,
+      company,
+      CASE
+        WHEN blocker_count = 0 THEN 'self_blocked'
+        WHEN open_blocker_count = 0 THEN 'zombie'
+        WHEN (self_live OR blocker_live) THEN 'covered'
+        ELSE 'dead_tree'
+      END AS state,
+      CASE WHEN (self_live OR blocker_live) THEN 'true' ELSE 'false' END AS tree_live,
+      CASE WHEN (blocker_count > 0 AND open_blocker_count = 0) THEN 'true' ELSE 'false' END AS has_closed_blocker
+    FROM blocked_issues
+  )
+  SELECT
+    company_id,
+    company,
+    state,
+    tree_live,
+    has_closed_blocker,
+    count(*)::int AS cnt
+  FROM classified
+  GROUP BY 1, 2, 3, 4, 5
+`;
+
+export const ISSUE_OPEN_AGE_QUANTILES_QUERY = sql`
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    coalesce(
+      percentile_cont(0.5) WITHIN GROUP (ORDER BY greatest(extract(epoch FROM now() - i.created_at), 0)),
+      0
+    )::float8 AS p50_age_seconds,
+    coalesce(
+      percentile_cont(0.9) WITHIN GROUP (ORDER BY greatest(extract(epoch FROM now() - i.created_at), 0)),
+      0
+    )::float8 AS p90_age_seconds
+  FROM companies c
+  LEFT JOIN issues i
+    ON i.company_id = c.id
+    AND i.hidden_at IS NULL
+    AND i.status NOT IN ('done', 'cancelled')
+  GROUP BY 1, 2
+`;
+
 type AgentPolicyRow = AgentStatusRow & {
   adapter_type?: unknown;
   adapter_config?: unknown;
@@ -162,78 +289,81 @@ export async function queryDeliveryLifecycleSnapshot(
   db: Db,
   now: () => Date = () => new Date(),
 ): Promise<DeliveryLifecycleSnapshot> {
-  const [phaseRes, throughputRes, assigneeRes, runRes, agentRes] = await Promise.all([
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        coalesce(p.name, 'unassigned') AS project,
-        i.status AS status,
-        coalesce(i.execution_state->>'currentStageType', 'none') AS stage_type,
-        count(*)::int AS cnt,
-        coalesce(max(CASE WHEN i.status NOT IN ('done', 'cancelled')
-          THEN greatest(extract(epoch FROM now() - i.created_at), 0) END), 0)::float8 AS oldest_age_seconds
-      FROM issues i
-      JOIN companies c ON c.id = i.company_id
-      LEFT JOIN projects p ON p.id = i.project_id
-      WHERE i.hidden_at IS NULL
-      GROUP BY 1, 2, 3, 4, 5
-    `),
-    db.execute(ISSUE_THROUGHPUT_QUERY),
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        CASE
-          WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.role, 'agent')
-          WHEN i.assignee_user_id IS NOT NULL THEN 'board'
-          ELSE 'unassigned'
-        END AS role,
-        CASE
-          WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.name, 'unknown')
-          WHEN i.assignee_user_id IS NOT NULL THEN 'Board'
-          ELSE 'Unassigned'
-        END AS assignee,
-        i.status AS status,
-        count(*)::int AS cnt,
-        coalesce(max(greatest(extract(epoch FROM now() - i.updated_at), 0)), 0)::float8 AS oldest_stale_seconds
-      FROM issues i
-      JOIN companies c ON c.id = i.company_id
-      LEFT JOIN agents a ON a.id = i.assignee_agent_id
-      WHERE i.hidden_at IS NULL
-        AND i.status NOT IN ('done', 'cancelled')
-      GROUP BY 1, 2, 3, 4, 5
-    `),
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        coalesce(a.role, 'agent') AS role,
-        coalesce(a.name, 'unknown') AS agent,
-        r.status AS status,
-        count(*)::int AS cnt,
-        coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
-          FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
-      FROM heartbeat_runs r
-      JOIN companies c ON c.id = r.company_id
-      LEFT JOIN agents a ON a.id = r.agent_id
-      GROUP BY 1, 2, 3, 4, 5
-    `),
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        a.role AS role,
-        a.name AS agent,
-        a.status AS status,
-        a.adapter_type AS adapter_type,
-        a.adapter_config AS adapter_config,
-        a.runtime_config AS runtime_config
-      FROM agents a
-      JOIN companies c ON c.id = a.company_id
-      WHERE a.status <> 'terminated'
-    `),
-  ]);
+  const [phaseRes, throughputRes, assigneeRes, runRes, agentRes, blockedAttentionRes, openAgeQuantilesRes] =
+    await Promise.all([
+      db.execute(sql`
+        SELECT
+          c.id::text AS company_id,
+          c.name AS company,
+          coalesce(p.name, 'unassigned') AS project,
+          i.status AS status,
+          coalesce(i.execution_state->>'currentStageType', 'none') AS stage_type,
+          count(*)::int AS cnt,
+          coalesce(max(CASE WHEN i.status NOT IN ('done', 'cancelled')
+            THEN greatest(extract(epoch FROM now() - i.created_at), 0) END), 0)::float8 AS oldest_age_seconds
+        FROM issues i
+        JOIN companies c ON c.id = i.company_id
+        LEFT JOIN projects p ON p.id = i.project_id
+        WHERE i.hidden_at IS NULL
+        GROUP BY 1, 2, 3, 4, 5
+      `),
+      db.execute(ISSUE_THROUGHPUT_QUERY),
+      db.execute(sql`
+        SELECT
+          c.id::text AS company_id,
+          c.name AS company,
+          CASE
+            WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.role, 'agent')
+            WHEN i.assignee_user_id IS NOT NULL THEN 'board'
+            ELSE 'unassigned'
+          END AS role,
+          CASE
+            WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.name, 'unknown')
+            WHEN i.assignee_user_id IS NOT NULL THEN 'Board'
+            ELSE 'Unassigned'
+          END AS assignee,
+          i.status AS status,
+          count(*)::int AS cnt,
+          coalesce(max(greatest(extract(epoch FROM now() - i.updated_at), 0)), 0)::float8 AS oldest_stale_seconds
+        FROM issues i
+        JOIN companies c ON c.id = i.company_id
+        LEFT JOIN agents a ON a.id = i.assignee_agent_id
+        WHERE i.hidden_at IS NULL
+          AND i.status NOT IN ('done', 'cancelled')
+        GROUP BY 1, 2, 3, 4, 5
+      `),
+      db.execute(sql`
+        SELECT
+          c.id::text AS company_id,
+          c.name AS company,
+          coalesce(a.role, 'agent') AS role,
+          coalesce(a.name, 'unknown') AS agent,
+          r.status AS status,
+          count(*)::int AS cnt,
+          coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
+            FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
+        FROM heartbeat_runs r
+        JOIN companies c ON c.id = r.company_id
+        LEFT JOIN agents a ON a.id = r.agent_id
+        GROUP BY 1, 2, 3, 4, 5
+      `),
+      db.execute(sql`
+        SELECT
+          c.id::text AS company_id,
+          c.name AS company,
+          a.role AS role,
+          a.name AS agent,
+          a.status AS status,
+          a.adapter_type AS adapter_type,
+          a.adapter_config AS adapter_config,
+          a.runtime_config AS runtime_config
+        FROM agents a
+        JOIN companies c ON c.id = a.company_id
+        WHERE a.status <> 'terminated'
+      `),
+      db.execute(ISSUE_BLOCKED_ATTENTION_QUERY),
+      db.execute(ISSUE_OPEN_AGE_QUANTILES_QUERY),
+    ]);
   const policyNow = now();
 
   return {
@@ -277,6 +407,26 @@ export async function queryDeliveryLifecycleSnapshot(
       agent: String(r.agent),
       status: String(r.status),
       max_concurrent_runs: effectiveMaxConcurrentRunsFor(r, policyNow),
+    })),
+    blockedAttention: extractRows<IssueBlockedAttentionRow>(blockedAttentionRes).map((r) => {
+      const rawState = String(r.state);
+      const state: BlockedAttentionState = BLOCKED_ATTENTION_STATES.has(rawState)
+        ? (rawState as BlockedAttentionState)
+        : "self_blocked";
+      return {
+        company_id: String(r.company_id),
+        company: String(r.company),
+        state,
+        tree_live: String(r.tree_live) === "true" ? "true" : "false",
+        has_closed_blocker: String(r.has_closed_blocker) === "true" ? "true" : "false",
+        cnt: Number(r.cnt) || 0,
+      };
+    }),
+    openIssueAgeQuantiles: extractRows<OpenIssueAgeQuantileRow>(openAgeQuantilesRes).map((r) => ({
+      company_id: String(r.company_id),
+      company: String(r.company),
+      p50_age_seconds: Number(r.p50_age_seconds) || 0,
+      p90_age_seconds: Number(r.p90_age_seconds) || 0,
     })),
   };
 }
@@ -594,6 +744,95 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  const agentRunsQueued = new Gauge({
+    name: "paperclip_agent_runs_queued",
+    help: "Current count of queued and scheduled_retry heartbeat runs per non-terminated agent (0 when nothing is queued).",
+    labelNames: ["company_id", "company", "role", "agent"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      const counts = new Map<
+        string,
+        { company_id: string; company: string; role: string; agent: string; cnt: number }
+      >();
+      const keyOf = (r: { company_id: string; company: string; role: string; agent: string }) =>
+        `${r.company_id}\0${r.company}\0${r.role}\0${r.agent}`;
+      for (const row of snap.agents ?? []) {
+        counts.set(keyOf(row), {
+          company_id: row.company_id,
+          company: row.company,
+          role: row.role,
+          agent: row.agent,
+          cnt: 0,
+        });
+      }
+      for (const row of snap.runStatuses) {
+        if (!QUEUED_RUN_STATUSES.has(row.status)) continue;
+        const key = keyOf(row);
+        const entry = counts.get(key);
+        if (entry) {
+          entry.cnt += row.cnt;
+        } else {
+          counts.set(key, {
+            company_id: row.company_id,
+            company: row.company,
+            role: row.role,
+            agent: row.agent,
+            cnt: row.cnt,
+          });
+        }
+      }
+      for (const entry of counts.values()) {
+        this.set(
+          { company_id: entry.company_id, company: entry.company, role: entry.role, agent: entry.agent },
+          entry.cnt,
+        );
+      }
+    },
+  });
+
+  const issuesBlockedByAttention = new Gauge({
+    name: "paperclip_issues_blocked_by_attention",
+    help: "Current count of open blocked Paperclip issues grouped by blocker attention state, blocker tree liveness, and closed-blocker status.",
+    labelNames: ["company_id", "company", "state", "tree_live", "has_closed_blocker"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.blockedAttention) return;
+      for (const row of snap.blockedAttention) {
+        this.set(
+          {
+            company_id: row.company_id,
+            company: row.company,
+            state: row.state,
+            tree_live: row.tree_live,
+            has_closed_blocker: row.has_closed_blocker,
+          },
+          row.cnt,
+        );
+      }
+    },
+  });
+
+  const issuesOpenAgeQuantile = new Gauge({
+    name: "paperclip_issues_open_age_seconds_quantile",
+    help: "Open Paperclip backlog age quantiles (p50 and p90) in seconds per company.",
+    labelNames: ["company_id", "company", "quantile"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.openIssueAgeQuantiles) return;
+      for (const row of snap.openIssueAgeQuantiles) {
+        this.set({ company_id: row.company_id, company: row.company, quantile: "0.5" }, row.p50_age_seconds);
+        this.set({ company_id: row.company_id, company: row.company, quantile: "0.9" }, row.p90_age_seconds);
+      }
+    },
+  });
+
   void snapshotTimestamp;
   void agents;
   void issuesByPhase;
@@ -606,4 +845,7 @@ export function registerDeliveryLifecycleMetrics(
   void runsTotal;
   void runsOldestQueuedAge;
   void agentMaxConcurrentRuns;
+  void agentRunsQueued;
+  void issuesBlockedByAttention;
+  void issuesOpenAgeQuantile;
 }

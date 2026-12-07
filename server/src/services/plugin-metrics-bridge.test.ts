@@ -83,6 +83,9 @@ describe("PluginMetricsBridge", () => {
     expect(bridge.record("example.github", BRIDGE_DROPPED_METRIC_NAME, 5)).toBe(false);
     // Plugin attempts to collide with built-in server lifecycle / process metrics.
     expect(bridge.record("example.github", "paperclip_runs_active", 99)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_agent_runs_queued", 12)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_issues_blocked_by_attention", 4)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_issues_open_age_seconds_quantile", 500)).toBe(false);
     expect(bridge.record("example.github", "nodejs_array_buffers_bytes", 123)).toBe(false);
     // Normal metric fits into the 1-series budget; second normal metric hits the cap.
     expect(bridge.record("example.github", "paperclip_github_prs_open", 3, { repo: "a" })).toBe(true);
@@ -91,8 +94,11 @@ describe("PluginMetricsBridge", () => {
     const out = bridge.renderPrometheus();
     assertValidPrometheusExposition(out);
     expect(out.match(/# TYPE paperclip_plugin_metrics_dropped_total /g)?.length).toBe(1);
-    expect(out).toContain('paperclip_plugin_metrics_dropped_total{plugin_id="example.github"} 4');
+    expect(out).toContain('paperclip_plugin_metrics_dropped_total{plugin_id="example.github"} 7');
     expect(out).not.toContain("paperclip_runs_active");
+    expect(out).not.toContain("paperclip_agent_runs_queued");
+    expect(out).not.toContain("paperclip_issues_blocked_by_attention");
+    expect(out).not.toContain("paperclip_issues_open_age_seconds_quantile");
   });
 
   it("enforces one metric type per family across plugins", () => {
