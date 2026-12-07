@@ -377,11 +377,13 @@ export function buildApprovalPullRequests(
 }
 
 /**
- * A review stage handed to a human after an agent requested changes — the
- * exhausted agent review loop with no agent manager to escalate to. The
- * reviewer did not approve, so this is never a Board approval card; the human
- * still sees it as an issue assigned to them. A human's own changes request
- * resets `changesRequestedCount`, so a resubmission they asked for still shows.
+ * A review stage handed to a human after an agent requested changes. New
+ * exhausted loops with no agent manager now block the issue instead (no
+ * pending stage), so this matches holds escalated before that change, which
+ * stay pending until their human decides. The reviewer did not approve, so
+ * this is never a Board approval card; the human still sees it as an issue
+ * assigned to them. A human's own changes request resets
+ * `changesRequestedCount`, so a resubmission they asked for still shows.
  */
 export function isChangesRequestedReviewHandoff(state: IssueExecutionState | null | undefined): boolean {
   return (

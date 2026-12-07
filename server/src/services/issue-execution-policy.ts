@@ -115,14 +115,26 @@ type TransitionResult = {
   patch: Record<string, unknown>;
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
+  /**
+   * The patch blocks the issue and names its unblock owner itself (an
+   * exhausted review loop with no agent manager). Callers accept that
+   * `unblockDescriptor` without the requester-identity checks a caller-supplied
+   * descriptor gets.
+   */
+  workflowBlocked?: true;
 };
+
+/** Unblock action recorded when an exhausted review loop blocks on a human. */
+export const REVIEW_LOOP_UNBLOCK_ACTION =
+  "Agent review rounds ran out with changes still requested. Re-scope the issue, " +
+  "reassign it to the implementer to resubmit (review rounds restart), or cancel it.";
 
 /**
  * Consecutive agent-initiated changes-requested rounds tolerated on one stage
  * before the review loop escalates: to the return assignee's agent manager
- * when one can be woken, otherwise to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions and manager escalations
- * reset the counter.
+ * when one can be woken, otherwise the issue is blocked on the responsible
+ * human. Policies can override via `maxReviewRounds`; human decisions and
+ * escalations reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -612,9 +624,9 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
 }
 
 /**
- * The human a review stage escalates to when agents exhaust their
- * changes-requested rounds. Without one the loop keeps handing back to the
- * return assignee (pre-existing behavior) rather than stalling the stage.
+ * The human an issue is blocked on when agents exhaust their changes-requested
+ * rounds and no agent manager can take it. Without one the loop keeps handing
+ * back to the return assignee (pre-existing behavior) rather than stalling.
  */
 function reviewEscalationUserId(issue: IssueLike): string | null {
   const responsible = issue.responsibleUserId?.trim();
@@ -1554,28 +1566,24 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           }
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
-            // Rounds exhausted: keep the stage pending but hand it to the
-            // responsible human instead of bouncing back to the implementer.
-            // The recorded changes-requested decision carries the reviewer's
-            // reasoning; the human approves, requests changes (resetting the
-            // counter), or re-scopes.
-            buildPendingStagePatch({
-              patch,
-              previous: {
-                ...changesState,
-                lastDecisionOutcome: "changes_requested",
-              },
-              policy: input.policy,
-              stage: activeStage,
-              participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: changesState.returnAssignee,
-              reviewRequest: effectiveReviewRequest,
-              changesRequestedCount: nextRounds,
-            });
+            // Rounds exhausted and no agent manager: block the issue on the
+            // responsible human, mirroring the manager hand-off. The stage
+            // stays in changes_requested (not pending), so no approve card or
+            // action exists until the reviewer approves a resubmission. The
+            // human re-scopes, reassigns to the implementer (whose
+            // resubmission re-pends the review with full rounds), or cancels.
+            patch.status = "blocked";
+            Object.assign(patch, patchForPrincipal({ type: "user", agentId: null, userId: escalationUserId }));
+            patch.executionState = buildChangesRequestedState(changesState, activeStage, 0);
+            patch.unblockDescriptor = {
+              owner: { userId: escalationUserId },
+              action: REVIEW_LOOP_UNBLOCK_ACTION,
+            };
             return {
               patch,
               decision,
               workflowControlledAssignment: true,
+              workflowBlocked: true,
             };
           }
         }

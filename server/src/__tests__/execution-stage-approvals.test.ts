@@ -994,4 +994,67 @@ describePostgres("unified execution-stage approvals", () => {
       await db.delete(issues).where(eq(issues.id, humanRereviewId));
     }
   });
+
+  it("never projects a review loop blocked on a human as an approval card", async () => {
+    const reviewStageId = randomUUID();
+    const policy: IssueExecutionPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [
+        {
+          id: reviewStageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: reviewerId, userId: null }],
+        },
+      ],
+    };
+    // What an exhausted agent review loop with no agent manager leaves behind.
+    const blockedState: IssueExecutionState = {
+      status: "changes_requested",
+      currentStageId: reviewStageId,
+      currentStageIndex: 0,
+      currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: reviewerId, userId: null },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 0,
+    };
+    const badgesBefore = await sidebarBadgeService(db).get(companyId);
+    const blockedId = randomUUID();
+    await db.insert(issues).values({
+      id: blockedId,
+      companyId,
+      projectId,
+      identifier: "AP-122",
+      title: "AP-122",
+      priority: "high",
+      status: "blocked",
+      assigneeUserId: "board-user-1",
+      assigneeAgentId: null,
+      createdByAgentId: engineerId,
+      unblockDescriptor: { owner: { userId: "board-user-1" }, action: "Re-scope, reassign or cancel" },
+      blockedTransitionAt: new Date(),
+      executionPolicy: policy as unknown as Record<string, unknown>,
+      executionState: blockedState as unknown as Record<string, unknown>,
+    });
+
+    try {
+      const approvalId = formatIssueExecutionStageApprovalId(blockedId, reviewStageId);
+      const listRes = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
+      expect(listRes.status).toBe(200);
+      expect((listRes.body as Array<{ id: string }>).map((item) => item.id)).not.toContain(approvalId);
+
+      const badges = await sidebarBadgeService(db).get(companyId);
+      expect(badges.approvals).toBe(badgesBefore.approvals);
+
+      const detailRes = await request(app).get(`/api/approvals/${approvalId}`);
+      expect(detailRes.status).toBe(404);
+    } finally {
+      await db.delete(issues).where(eq(issues.id, blockedId));
+    }
+  });
 });
