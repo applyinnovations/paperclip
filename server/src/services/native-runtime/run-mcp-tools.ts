@@ -15,6 +15,12 @@
  * Tools are named `<server>_<tool>` (for example `grafana_query_loki_logs`).
  * A tool that does not declare `readOnlyHint` is treated as a write and is
  * withheld outside standard work mode.
+ *
+ * A server can list more tools, or larger schemas, than the Runner's tool
+ * catalog holds (256 operations, 768 KiB, less the run's reserved attachment
+ * bytes). The tool authority then offers them through
+ * paperclip_search_run_mcp_tools and paperclip_call_run_mcp_tool instead, as
+ * assigned app tools already are; every call is checked the same way.
  */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -47,6 +53,46 @@ const TOOL_NAME_MAX = 64;
 const LIST_PAGE_LIMIT = 20;
 const CALL_TIMEOUT_MS = 120_000;
 const LIST_TIMEOUT_MS = 30_000;
+export const RUN_MCP_SEARCH_TOOL = "paperclip_search_run_mcp_tools";
+export const RUN_MCP_CALL_TOOL = "paperclip_call_run_mcp_tool";
+// Same result bounds as assigned-tool search: PRP results stay below the
+// 768 KiB provider-result bound; OpenCode's HTTP bridge returns at most 64K
+// JSON characters, so its pages and schema chunks are smaller.
+const SEARCH_PAGE_BYTES = 640 * 1024;
+const SCHEMA_CHUNK_CHARACTERS = 64 * 1024;
+const ON_DEMAND_SEARCH_PAGE_BYTES = 32 * 1024;
+const ON_DEMAND_SCHEMA_CHUNK_CHARACTERS = 16 * 1024;
+const ON_DEMAND_TOOLS: readonly ToolDefinition[] = Object.freeze([
+  {
+    name: RUN_MCP_SEARCH_TOOL,
+    description: "Search the operator tools (for example grafana and kubernetes) this run can use, by name or description, and read their input schemas. Pass {\"query\":\"search terms\"}, or an empty query to browse. Use limit from 1 to 20 (default 5). To fetch the next page, pass the returned nextOffset as offset. A large definition returns inputSchemaRef: set schemaTool to that name with an empty query, then pass the returned nextSchemaOffset as schemaOffset until null, and concatenate the schemaJson chunks. Call a returned tool with paperclip_call_run_mcp_tool.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 200 },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 20, default: 5, description: "Maximum results per page (1 to 20; default 5)." },
+        schemaTool: { type: "string", description: "Exact inputSchemaRef from a search result. Omit for a normal tool search." },
+        schemaOffset: { type: "integer", minimum: 0, description: "Schema chunk offset. A positive offset requires schemaTool." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: RUN_MCP_CALL_TOOL,
+    description: "Call an operator tool found with paperclip_search_run_mcp_tools. Use its exact returned name and arguments matching its inputSchema. The same checks apply as for a directly listed tool.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: { name: { type: "string" }, arguments: { type: "object", additionalProperties: true } },
+      required: ["name", "arguments"],
+    },
+  },
+].map(definition => Object.freeze(definition)));
+
+function objectArgument(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("run_mcp_tool_invalid_arguments");
+  return value as Record<string, unknown>;
+}
 
 export function runMcpToolName(server: string, tool: string): string {
   const sanitize = (value: string) => value.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
@@ -85,6 +131,8 @@ export async function createRunMcpTools(input: {
   servers: readonly RunMcpToolServer[];
   workMode?: WorkMode;
   connect?: RunMcpToolConnector;
+  /** Always offer the tools through search/call (OpenCode bounds provider grammar). */
+  delivery?: "on_demand";
 }) {
   if (input.servers.length === 0) return undefined;
   const connect = input.connect ?? connectSdkClient;
@@ -150,22 +198,82 @@ export async function createRunMcpTools(input: {
     logger.warn({ unavailable }, "run MCP tools whose input schema the Runner cannot validate are not offered");
   }
   const permits = (tool: RunMcpTool, mode: WorkMode | undefined) => (mode ?? "standard") === "standard" || tool.read;
+  const permitted = (currentWorkMode?: WorkMode) =>
+    [...tools].filter(([, tool]) => permits(tool, input.workMode) && permits(tool, currentWorkMode));
+  const pageBytes = input.delivery === "on_demand" ? ON_DEMAND_SEARCH_PAGE_BYTES : SEARCH_PAGE_BYTES;
+  const chunkCharacters = input.delivery === "on_demand" ? ON_DEMAND_SCHEMA_CHUNK_CHARACTERS : SCHEMA_CHUNK_CHARACTERS;
+
+  function search(argumentsValue: unknown, currentWorkMode?: WorkMode) {
+    const args = objectArgument(argumentsValue);
+    const offset = args.offset ?? 0;
+    const limit = args.limit ?? 5;
+    const schemaOffset = args.schemaOffset ?? 0;
+    const schemaTool = typeof args.schemaTool === "string" ? args.schemaTool.trim() : "";
+    if (typeof args.query !== "string" || args.query.length > 200 ||
+      typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 ||
+      typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
+      (args.schemaTool !== undefined && typeof args.schemaTool !== "string") ||
+      typeof schemaOffset !== "number" || !Number.isSafeInteger(schemaOffset) || schemaOffset < 0 ||
+      (schemaOffset > 0 && !schemaTool)) {
+      throw new Error("run_mcp_tool_invalid_arguments");
+    }
+    const authorized = permitted(currentWorkMode);
+    if (schemaTool) {
+      const selected = authorized.find(([name]) => name === schemaTool);
+      if (!selected) throw new Error("run_mcp_tool_unknown: schemaTool must be an exact inputSchemaRef returned by paperclip_search_run_mcp_tools.");
+      const schema = JSON.stringify(selected[1].definition.inputSchema);
+      const end = schemaOffset + chunkCharacters;
+      return { name: selected[0], schemaJson: schema.slice(schemaOffset, end), nextSchemaOffset: end < schema.length ? end : null };
+    }
+    const terms = args.query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const matches = authorized
+      .filter(([name, tool]) => terms.every(term => `${name} ${String(tool.definition.description)}`.toLowerCase().includes(term)))
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const page: ToolDefinition[] = [];
+    let nextOffset = offset;
+    while (nextOffset < matches.length && page.length < limit) {
+      const [name, tool] = matches[nextOffset]!;
+      let next: ToolDefinition = structuredClone(tool.definition) as ToolDefinition;
+      if (Buffer.byteLength(JSON.stringify([next]), "utf8") > pageBytes) {
+        next = { name, description: String(next.description).slice(0, 2000), inputSchemaRef: name };
+      }
+      if (Buffer.byteLength(JSON.stringify([...page, next]), "utf8") > pageBytes) break;
+      page.push(next);
+      nextOffset += 1;
+    }
+    return { tools: page, nextOffset: nextOffset < matches.length ? nextOffset : null };
+  }
 
   return {
     /** Server names in the order configured, for logs and tests. */
     servers: input.servers.map((server) => server.name),
+    /** Each permitted tool listed directly, or the search/call pair for on-demand delivery. */
     definitions(): ToolDefinition[] {
-      return [...tools.values()].filter((tool) => permits(tool, input.workMode)).map((tool) => tool.definition as ToolDefinition);
+      if (input.delivery === "on_demand") return this.onDemandDefinitions();
+      return permitted().map(([, tool]) => tool.definition as ToolDefinition);
+    },
+    /** The bounded search/call pair; the tool authority uses it when the direct list does not fit. */
+    onDemandDefinitions(): ToolDefinition[] {
+      return permitted().length === 0 ? [] : structuredClone(ON_DEMAND_TOOLS) as ToolDefinition[];
     },
     has(name: string): boolean {
-      return tools.has(name);
+      return tools.has(name) || name === RUN_MCP_SEARCH_TOOL || name === RUN_MCP_CALL_TOOL;
     },
     async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
-      const tool = tools.get(call.tool);
+      if (call.tool === RUN_MCP_SEARCH_TOOL) return search(call.arguments, currentWorkMode);
+      let name = call.tool;
+      let args: unknown = call.arguments ?? {};
+      if (name === RUN_MCP_CALL_TOOL) {
+        const wrapper = objectArgument(call.arguments);
+        if (typeof wrapper.name !== "string") throw new Error("run_mcp_tool_invalid_arguments");
+        name = wrapper.name.trim();
+        args = wrapper.arguments ?? {};
+        if (!tools.has(name)) throw new Error("run_mcp_tool_unknown: name must be an exact name returned by paperclip_search_run_mcp_tools.");
+      }
+      const tool = tools.get(name);
       if (!tool) throw new Error("run_mcp_tool_unknown");
       if (!permits(tool, input.workMode) || !permits(tool, currentWorkMode)) throw new Error("paperclip_runner_tool_mode_denied");
-      const args = call.arguments ?? {};
-      if (typeof args !== "object" || Array.isArray(args)) throw new Error("run_mcp_tool_invalid_arguments");
+      if (typeof args !== "object" || args === null || Array.isArray(args)) throw new Error("run_mcp_tool_invalid_arguments");
       const client = clients.get(tool.server);
       if (!client) throw new Error("run_mcp_tool_unknown");
       const result = await client.callTool({ name: tool.upstreamName, arguments: args as Record<string, unknown> });

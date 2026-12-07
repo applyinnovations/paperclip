@@ -108,6 +108,30 @@ describe("createRunMcpTools (APP-4823)", () => {
     } finally { standard.close(); }
   });
 
+  it("offers the tools through bounded search and call on demand, with the same mode checks", async () => {
+    const tools = (await createRunMcpTools({ servers: servers(), delivery: "on_demand" }))!;
+    try {
+      expect(tools.definitions().map(tool => tool.name)).toEqual(["paperclip_search_run_mcp_tools", "paperclip_call_run_mcp_tool"]);
+      expect(tools.onDemandDefinitions()).toEqual(tools.definitions());
+      await expect(tools.execute({ tool: "paperclip_search_run_mcp_tools", arguments: { query: "", limit: 2 } }))
+        .resolves.toMatchObject({ tools: [{ name: "grafana_query_loki_logs" }, { name: "grafana_update_dashboard" }], nextOffset: 2 });
+      await expect(tools.execute({ tool: "paperclip_search_run_mcp_tools", arguments: { query: "pods", offset: 0 } }))
+        .resolves.toMatchObject({ tools: [{ name: "kubernetes_pods_list" }, { name: "kubernetes_pods_log" }], nextOffset: null });
+      await expect(tools.execute({ tool: "paperclip_search_run_mcp_tools", arguments: { query: "", schemaTool: "grafana_query_loki_logs" } }))
+        .resolves.toMatchObject({ name: "grafana_query_loki_logs", nextSchemaOffset: null });
+      calls.length = 0;
+      await expect(tools.execute({ tool: "paperclip_call_run_mcp_tool", arguments: { name: "kubernetes_pods_list", arguments: {} } }))
+        .resolves.toMatchObject({ content: [{ type: "text", text: "pod-a" }] });
+      expect(calls).toEqual([{ server: "kubernetes", tool: "pods_list", args: {} }]);
+      await expect(tools.execute({ tool: "paperclip_call_run_mcp_tool", arguments: { name: "grafana_nope", arguments: {} } }))
+        .rejects.toThrow("run_mcp_tool_unknown");
+      const planningSearch = await tools.execute({ tool: "paperclip_search_run_mcp_tools", arguments: { query: "dashboard" } }, "planning");
+      expect(planningSearch).toMatchObject({ tools: [] });
+      await expect(tools.execute({ tool: "paperclip_call_run_mcp_tool", arguments: { name: "grafana_update_dashboard", arguments: { uid: "a" } } }, "ask"))
+        .rejects.toThrow("paperclip_runner_tool_mode_denied");
+    } finally { tools.close(); }
+  });
+
   it("fails before agent work with run_mcp_unavailable when a server cannot be listed", async () => {
     const failure = await createRunMcpTools({ servers: [...servers(), { name: "missing", url: `${base}/missing`, token: RUN_TOKEN }] })
       .catch(error => error);

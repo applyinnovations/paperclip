@@ -361,7 +361,11 @@ server. It lists the tools when the session opens and offers them next to the
 Paperclip tools as `<server>_<tool>` (for example `grafana_query_loki_logs`).
 A server whose tools cannot be listed also fails the run before agent work with
 `run_mcp_unavailable`. Outside standard work mode, a native run gets only the
-tools that declare `readOnlyHint`.
+tools that declare `readOnlyHint`. When the listed tools would not fit the
+Runner's tool catalog (256 tools, 768 KiB, less the run's reserved attachment
+bytes), or the provider is OpenCode, the run gets
+`paperclip_search_run_mcp_tools` and `paperclip_call_run_mcp_tool` instead.
+Every tool stays reachable through them, with the same checks on each call.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

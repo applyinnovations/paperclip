@@ -16940,7 +16940,11 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined),
     earlyPluginTaskOwner,
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && input.runMcpServers?.length
-      ? timeController("run_mcp", () => createRunMcpTools({ servers: input.runMcpServers!, workMode: input.execution.task.workMode }))
+      ? timeController("run_mcp", () => createRunMcpTools({
+        servers: input.runMcpServers!,
+        workMode: input.execution.task.workMode,
+        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+      }))
         // Reattaching a run that already did work: go on without these tools.
         .catch((error: unknown) => { if (input.restartRecovery && findRunMcpUnavailableError(error)) return undefined; throw error; })
       : undefined),

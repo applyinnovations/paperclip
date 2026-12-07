@@ -509,12 +509,37 @@ export class PaperclipRunnerToolAuthority {
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && (this.binding.assignedMcpTools || this.binding.runMcpTools)) definitions.push(READ_TOOL_RESULT_DEFINITION);
-    const runMcpTools = this.binding.firstPartyOnly ? [] : this.binding.runMcpTools?.definitions() ?? [];
-    const assignedTools = this.binding.firstPartyOnly ? [] : this.binding.assignedMcpTools?.definitions((tools) =>
-      runnerCodexDynamicToolsFit([...connectionTools, ...runMcpTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
+    const { runMcpTools, assignedTools } = this.binding.firstPartyOnly ? { runMcpTools: [], assignedTools: [] }
+      : this.#optionalCatalogs([...connectionTools, ...definitions]);
     const all = [...connectionTools, ...runMcpTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
     return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+  }
+
+  /**
+   * Choose how run-MCP and assigned app tools are offered so the whole catalog
+   * fits the Runner's bounds (operation count, bytes, and the run's reserved
+   * attachment bytes). Direct definitions are preferred; assigned tools move
+   * to search/call first, then run-MCP tools. Tools that are not listed stay
+   * reachable through their search/call pair.
+   */
+  #optionalCatalogs(base: Array<Record<string, unknown>>): { runMcpTools: Array<Record<string, unknown>>; assignedTools: Array<Record<string, unknown>> } {
+    const { runMcpTools: run, assignedMcpTools: assigned } = this.binding;
+    const fits = (tools: Array<Record<string, unknown>>) =>
+      runnerCodexDynamicToolsFit([...base, ...tools], this.binding.runAttachReservedBytes ?? 0);
+    if (!run) return { runMcpTools: [], assignedTools: assigned?.definitions(fits) ?? [] };
+    const withAssigned = (runMcpTools: Array<Record<string, unknown>>) => {
+      if (!assigned) return fits(runMcpTools) ? { runMcpTools, assignedTools: [] } : undefined;
+      try {
+        return { runMcpTools, assignedTools: assigned.definitions((tools) => fits([...runMcpTools, ...tools])) };
+      } catch (error) {
+        if (error instanceof Error && error.message === "assigned_mcp_tool_catalog_capacity_exceeded") return undefined;
+        throw error;
+      }
+    };
+    const selected = withAssigned(run.definitions()) ?? withAssigned(run.onDemandDefinitions());
+    if (selected) return selected;
+    throw new Error(assigned ? "assigned_mcp_tool_catalog_capacity_exceeded" : "run_mcp_tool_catalog_capacity_exceeded");
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
