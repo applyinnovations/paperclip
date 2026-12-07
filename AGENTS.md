@@ -215,6 +215,13 @@ its own before blaming a change for it.
      local toolchain, or scoped `pnpm verify`).
   2. Run the local scoped PR gate (`dev.sh pr-check`) before pushing so static
      checks, scoped typecheck, and exact affected tests pass locally first.
+     Invoke `dev.sh pr-check` in the **foreground** as its own shell call with
+     `timeout 590` and log redirection (for example,
+     `timeout 590 dev.sh pr-check > /tmp/prc.log 2>&1; echo exit=$?; tail -40 /tmp/prc.log`),
+     never chained after `git commit`. If it hits the timeout (exit `124`), run
+     it once more in the background and stay in the turn until it completes.
+     Never end the turn while `pr-check` is running, and run only one `pr-check`
+     at a time.
   3. When tests fail, iterate on only the failing files (`dev.sh retry-failed`)
      until every previously failing file passes, then run one final clean
      `pr-check` and push once.
