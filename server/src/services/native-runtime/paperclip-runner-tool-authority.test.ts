@@ -1166,6 +1166,31 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("advertises and relays run-MCP tools (grafana, kubernetes) only while the native run owns its task (APP-4823)", async () => {
+    const tool = { name: "grafana_query_loki_logs", description: "grafana: Query Loki logs", inputSchema: { type: "object" } };
+    const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "synthetic lines" }] });
+    const close = vi.fn();
+    const runMcpTools = { servers: ["grafana"], definitions: () => [tool], has: (name: string) => name === tool.name, execute, close };
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, runMcpTools });
+    expect(authority.definitions()).toContainEqual(tool);
+    expect(authority.definitions().map(definition => definition.name)).toContain("read_tool_result");
+    const call = { tool: tool.name, callId: "run-mcp", arguments: { logql: "{app=\"x\"}" } };
+    await expect(authority.execute(call)).resolves.toEqual({ content: [{ type: "text", text: "synthetic lines" }] });
+    expect(execute).toHaveBeenCalledWith(call, "standard");
+    execute.mockClear();
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    try {
+      await expect(authority.execute(call)).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    }
+    const grok = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, runMcpTools, firstPartyOnly: true });
+    expect(grok.definitions()).not.toContainEqual(tool);
+    authority.close();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("does not advertise delegation tools during pre-acceptance planning", () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,

@@ -1061,6 +1061,57 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(probes).toEqual([]);
     });
 
+    // APP-4823: native paperclip_runner runs had only the paperclip server.
+    async function allowlistedNativeFixture() {
+      const f = await fixture(true);
+      runMcp.servers = [{ name: "grafana", url: "https://grafana.example/api/mcp", companyIds: new Set([f.input.agent.companyId]),
+        agentUrlKeys: new Set(["executing-agent"]), tokenUrl: "https://sso.example/token", clientId: "paperclip",
+        clientSecretFile: "/run/secrets/grafana", scopes: ["mcp"] }];
+      return f;
+    }
+
+    it("dispatches a native run with its run-MCP servers, proven through the proxy with a run JWT", async () => {
+      ready = true;
+      const { input } = await allowlistedNativeFixture();
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([{ url: "/api/run-mcp/grafana/probe", authorization: expect.stringMatching(/^Bearer \S+$/) }]);
+      const token = probes[0]!.authorization!.slice("Bearer ".length);
+      const port = (proxy.address() as AddressInfo).port;
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({
+        runMcpServers: [expect.objectContaining({ name: "grafana", url: `http://127.0.0.1:${port}/api/run-mcp/grafana`, token })],
+      }));
+      // The run JWT stays on the server: it is not in the provider environment.
+      const [native] = vi.mocked(executePaperclipNativeSession).mock.calls[0]!;
+      expect(JSON.stringify(native.runnerEnvironment ?? {})).not.toContain(token);
+    });
+
+    it("fails a native run visibly before agent work when its run-MCP server never turns Ready", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input } = await allowlistedNativeFixture();
+      const failure = await executeHeartbeatRuntime(db, input).catch(error => error);
+      expect(failure).toBeInstanceOf(RunMcpUnavailableError);
+      expect(failure).toMatchObject({ code: "run_mcp_unavailable", failures: [{ server: "grafana", reason: "unreachable" }] });
+      expect(executePaperclipNativeSession).not.toHaveBeenCalled();
+      expect(input.effects.onNativeDispatchStarted).not.toHaveBeenCalled();
+    }, 20_000);
+
+    it("does not fail a reattached native run that already did work when its run-MCP server is unavailable", async () => {
+      setRunMcpProbeDeadlineForTests(2_000);
+      const { input } = await allowlistedNativeFixture();
+      input.runtime.runOptions.nativeRestartRecovery = { kind: "reattach_existing_runner", runId: input.run.id } as never;
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({ runMcpServers: [] }));
+      expect(input.output.onLog).toHaveBeenCalledWith("stderr", expect.stringContaining('MCP server "grafana" unavailable at run start (unreachable)'));
+    }, 20_000);
+
+    it("dispatches a native run without run-MCP servers when the agent is not allowlisted", async () => {
+      const { input } = await allowlistedNativeFixture();
+      runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];
+      expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+      expect(probes).toEqual([]);
+      expect(executePaperclipNativeSession).toHaveBeenCalledWith(expect.objectContaining({ runMcpServers: [] }));
+    });
+
     it("starts without probing when the agent is not allowlisted", async () => {
       const { input, adapter } = await allowlistedFixture();
       runMcp.servers = [{ ...(runMcp.servers[0] as object), agentUrlKeys: new Set(["someone-else"]) }];

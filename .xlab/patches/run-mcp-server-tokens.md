@@ -31,3 +31,18 @@ A run started while the server was still in startup recovery got no run MCP serv
 - Upstream moved the transient pre-dispatch code list out of `heartbeat/retries.ts` into `TRANSIENT_WORKSPACE_PREPARATION_CODES` in `server/src/services/failed-preparation-retry.ts`, which `retries.ts` now re-exports. `run_mcp_unavailable` is one entry in that list and one in `failedPreparationOwnsBoundedRetry`'s accepted-interaction list (beside `workspace_storage_pending`), instead of the `retries.ts` function; the `retries.ts` interaction-continuation list keeps its one entry. That list is close to the registration point named above.
 - `recovery/stranded-notice.ts`: the notice is reworded in upstream's new style (what happened, then what to press) next to upstream's rewritten entries.
 - The proxy itself remains a candidate for a plugin route once the plugin SDK can serve run-JWT-authenticated proxies.
+
+## Follow-up APP-4823: native `paperclip_runner` runs
+
+Native runs (acpx, Antigravity, Codex and OpenCode through `paperclip-runnerd`) listed only the `paperclip` server. The run-MCP block in `runtime-execution.ts` ran only on the legacy adapter path, and the native branch dispatches one assigned gateway through `PAPERCLIP_NATIVE_MCP_{NAME,URL,TOKEN}`. A native provider reaches tools only through the server-held tool authority over PRP, and the server keeps MCP credentials out of the sandbox. So the server is the MCP client for native runs. The native branch mints the run JWT on the server and runs the same `resolveRunMcpServersAtRunStart(...)` check, so the run fails before dispatch with `run_mcp_unavailable`. Then it passes the proven servers to `executePaperclipNativeSession` as `runMcpServers`. That is a typed input, not an environment variable, so the JWT never reaches the runner. The executor connects to `/api/run-mcp/<name>` with the MCP SDK client while it prepares the assigned gateway, and lists the tools. A server that cannot be listed also fails the run with `RunMcpUnavailableError`. The tool authority offers the tools as `<server>_<tool>` next to the assigned app tools, and forwards each call through the proxy. The proxy still checks the run, the company and the allowlist on every request. Tools without `readOnlyHint` are withheld outside standard work mode, as assigned app tools without `read` risk are.
+
+Not done: the pre-dispatch retry classification in `run-completion.ts` applies only to legacy runs. A native run that fails this check is not put on the bounded bootstrap retry.
+
+### Where it lives
+
+- Fork file: `server/src/services/native-runtime/run-mcp-tools.ts` (new), with the standalone test `run-mcp-tools.test.ts`. It runs a real SDK MCP server over HTTP.
+- `heartbeat/runtime-execution.ts`: one `resolveRunMcpServersAtRunStart(...)` call in the native branch, and one `runMcpServers` property on the native dispatch.
+- `native-runtime/native-session-executor.ts`: an import, a `runMcpServers` field on the two input types, one more entry in the `Promise.allSettled` that already prepares the assigned gateway (with close on failure), and `runMcpTools` passed to the authority.
+- `native-runtime/paperclip-runner-tool-authority.ts`: a `runMcpTools` binding field, used beside each existing `assignedMcpTools` check (definitions, the argument-variant bypass, the Grok first-party refusal, execute, `read_tool_result`, close).
+- `execution-preparation-timing.ts`: the phase names `run_mcp` and `execution.run_mcp_probe`.
+- Upstream test files: three native cases appended to the run-MCP `describe` in `heartbeat/runtime-execution.test.ts`, and one case in `paperclip-runner-tool-authority.test.ts`.

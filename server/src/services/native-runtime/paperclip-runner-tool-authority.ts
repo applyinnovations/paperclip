@@ -41,6 +41,7 @@ import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import type { createAssignedMcpTools } from "./assigned-mcp-tools.js";
+import type { RunMcpTools } from "./run-mcp-tools.js";
 import { captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
@@ -263,6 +264,8 @@ type Binding = {
   /** Server-owned suppression for baseline evals; true never overrides operator opt-in. */
   connectorAssignments?: Pick<ConnectorAssignment, "tools">[];
   assignedMcpTools?: Awaited<ReturnType<typeof createAssignedMcpTools>>;
+  /** Operator run-MCP servers (grafana, kubernetes) for an allowlisted agent, reached through /api/run-mcp (APP-4823). */
+  runMcpTools?: RunMcpTools;
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
@@ -388,7 +391,7 @@ function hireAgentResult(value: unknown, provider: unknown) {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
-  close() { this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); }
+  close() { this.#taskAttachmentCache.close(); this.#skillLibraryCache.close(); this.binding.assignedMcpTools?.close?.(); this.binding.runMcpTools?.close(); }
 
   async scheduleToolCallLoopContinuation(loop: ToolCallLoopError): Promise<boolean> {
     const review = this.binding.nativeReview;
@@ -505,10 +508,11 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
-    if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
+    if (!this.binding.firstPartyOnly && (this.binding.assignedMcpTools || this.binding.runMcpTools)) definitions.push(READ_TOOL_RESULT_DEFINITION);
+    const runMcpTools = this.binding.firstPartyOnly ? [] : this.binding.runMcpTools?.definitions() ?? [];
     const assignedTools = this.binding.firstPartyOnly ? [] : this.binding.assignedMcpTools?.definitions((tools) =>
-      runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
-    const all = [...connectionTools, ...assignedTools, ...definitions]
+      runnerCodexDynamicToolsFit([...connectionTools, ...runMcpTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
+    const all = [...connectionTools, ...runMcpTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
     return this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
   }
@@ -699,7 +703,7 @@ export class PaperclipRunnerToolAuthority {
   }): Promise<unknown> {
     // Advertised schemas are plain objects so every model host shows their
     // arguments; their cross-field variants are checked here with named errors.
-    if (!this.binding.assignedMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
+    if (!this.binding.assignedMcpTools?.has(call.tool) && !this.binding.runMcpTools?.has(call.tool) && !isConnectorTool(call.tool)) {
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
     }
@@ -801,7 +805,7 @@ export class PaperclipRunnerToolAuthority {
       }
       return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input))));
     }
-    if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
+    if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || this.binding.runMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
@@ -812,6 +816,11 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.assignedMcpTools?.has(call.tool)) {
       const current = await this.#boundContext({ tool: call.tool });
       const result = await this.binding.assignedMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
+      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"));
+    }
+    if (this.binding.runMcpTools?.has(call.tool)) {
+      const current = await this.#boundContext({ tool: call.tool });
+      const result = await this.binding.runMcpTools.execute(call, current.issue.workMode as "standard" | "planning" | "ask");
       return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"));
     }
     if (isConnectorTool(call.tool)) {
@@ -1648,7 +1657,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #readToolResult(value: unknown): Promise<unknown> {
-    if (!this.binding.assignedMcpTools) throw forbidden("Saved app-tool results are unavailable to this run");
+    if (!this.binding.assignedMcpTools && !this.binding.runMcpTools) throw forbidden("Saved app-tool results are unavailable to this run");
     const input = readToolResultSchema.parse(value);
     const context = await this.#boundContext();
     const authorize = async () => {
