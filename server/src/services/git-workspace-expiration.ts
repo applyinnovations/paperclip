@@ -166,12 +166,13 @@ export async function gitWorkspaceLastActivityAt(db: Db | Tx, workspace: Workspa
 }
 
 export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Workspace, now: Date, idleCutoff?: Date,
-  options: { closedSiblingsAllowed?: boolean } = {}) {
+  options: { closedSiblingsAllowed?: boolean; terminalGraceMs?: number } = {}) {
   if (workspace.metadata?.reopenPendingConsumption === true || workspace.metadata?.remoteWorkspaceMigration != null) return false;
   const siblingBlocks = options.closedSiblingsAllowed
     ? sql`AND (other.status NOT IN ('archived', 'cleanup_failed') OR other.closed_at IS NULL
         OR other.metadata->${TASK_DIRECTORY_RETENTION_KEY}->>'removed' = 'false')`
     : sql``;
+  const terminalGraceMs = options.terminalGraceMs ?? DAY_MS;
   const closedTree = idleCutoff ? sql`
       NOT EXISTS (SELECT 1 FROM tree WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
       AND NOT EXISTS (SELECT 1 FROM bound WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
@@ -179,7 +180,7 @@ export async function isGitWorkspaceExpirationEligible(tx: Tx, workspace: Worksp
       NOT EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.companyId} = ${workspace.companyId}
         AND ${issues.id} IN (SELECT id FROM tree) AND ${issueUsesWorkspace(workspace)}
         AND (${issues.status} NOT IN ('done', 'cancelled')
-          OR coalesce(CASE WHEN ${issues.status} = 'done' THEN ${issues.completedAt} ELSE ${issues.cancelledAt} END, ${issues.updatedAt}) > ${new Date(now.getTime() - DAY_MS).toISOString()}::timestamptz))
+          ${terminalGraceMs > 0 ? sql`OR coalesce(CASE WHEN ${issues.status} = 'done' THEN ${issues.completedAt} ELSE ${issues.cancelledAt} END, ${issues.updatedAt}) > ${new Date(now.getTime() - terminalGraceMs).toISOString()}::timestamptz` : sql``}))
       AND NOT EXISTS (SELECT 1 FROM ${issues} WHERE company_id = ${workspace.companyId}
         AND execution_workspace_id = ${workspace.id} AND status NOT IN ('done', 'cancelled'))`;
   const recoveryActionBlocks = idleCutoff ? sql`true` : sql`(cause = 'native_workspace_finalization_owner_unverified'

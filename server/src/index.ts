@@ -67,7 +67,10 @@ import {
   purgeNativeWorkspaceSeedCache,
   registerNativeWorkspaceSyncRetentionWork,
 } from "./services/native-runtime/native-workspace-sync-retention.js";
-import { sweepIsolatedWorkspaceAttempts } from "./services/isolated-task-directory-retention.js";
+import {
+  sweepIsolatedTaskDirectoriesUnderPressure,
+  sweepIsolatedWorkspaceAttempts,
+} from "./services/isolated-task-directory-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
@@ -1844,6 +1847,7 @@ async function startServerWithDatabaseTeardown(
         const pressureSyncRetention = nativeWorkspaceSyncRetentionService(db as any, {
           dryRun: watermarkConfig.dryRun,
         });
+        let taskDirPressureCursor: string | null = null;
         const watermarkService = worktreeDiskWatermarkService(db as any, {
           config: watermarkConfig,
           get restorePoints() { return currentWatermarkRestorePoints({ storage: storageService, storageProvider: config.storageProvider }); },
@@ -1856,6 +1860,7 @@ async function startServerWithDatabaseTeardown(
           reclaimUnderPressure: async ({ usage, signal }) => {
             let removedEntries = 0;
             let reclaimedBytes = 0;
+            const criticalPressure = usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
             const attempts = await sweepIsolatedWorkspaceAttempts(db as any, {
               dryRun: watermarkConfig.dryRun,
               now: new Date(),
@@ -1871,7 +1876,26 @@ async function startServerWithDatabaseTeardown(
               removedEntries += attempts.removed;
               reclaimedBytes += attempts.reclaimedBytes;
             }
-            const criticalPressure = usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
+            const taskDirs = await sweepIsolatedTaskDirectoriesUnderPressure(db as any, {
+              dryRun: watermarkConfig.dryRun,
+              now: new Date(),
+              orphanGraceMs: watermarkConfig.pressureMinIdleMs,
+              restorePoint: currentWatermarkRestorePoints({ storage: storageService, storageProvider: config.storageProvider }),
+              allowWithoutRestorePoint: criticalPressure,
+              after: taskDirPressureCursor,
+              limit: 50,
+              maxScanned: 500,
+              signal,
+            }).catch((error: unknown) => {
+              signal?.throwIfAborted();
+              logger.warn({ err: error }, "isolated task directories pressure sweep failed");
+              return null;
+            });
+            if (taskDirs) {
+              taskDirPressureCursor = taskDirs.next;
+              removedEntries += taskDirs.removed + taskDirs.preservedAndRemoved;
+              reclaimedBytes += taskDirs.reclaimedBytes;
+            }
             const syncRetention = await pressureSyncRetention.tick({
               retentionMs: criticalPressure ? Math.min(watermarkConfig.pressureMinIdleMs, 60_000) : watermarkConfig.pressureMinIdleMs,
               dryRun: watermarkConfig.dryRun,

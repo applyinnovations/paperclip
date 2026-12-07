@@ -31,6 +31,8 @@ export { TASK_DIRECTORY_RETENTION_KEY } from "./isolated-task-directory-snapshot
 export const TASK_DIRECTORY_RETENTION_SCHEMA = "paperclip.task-directory-retention.v1";
 export const TASK_DIRECTORY_RESTORE_POINT_SCHEMA = "paperclip.task-directory-restore-point.v1";
 export const TASK_DIRECTORY_RETENTION_REASON = "isolated task directory retention";
+export const TASK_DIRECTORY_PRESSURE_REASON = "isolated task directory pressure reclamation";
+export const TASK_DIRECTORY_ARCHIVE_CLEANUP_REASON = "archived isolated task directory cleanup";
 export const TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING = "The saved files of this task directory expired, so it was reopened as an empty directory. Files from before it was cleaned up are no longer available.";
 export const TASK_DIRECTORY_RETRY_MS = 60 * 60 * 1000;
 export const TASK_DIRECTORY_RECHECK_MS = 24 * 60 * 60 * 1000;
@@ -44,6 +46,7 @@ const RETRYABLE_SKIPS = new Set(["source_busy", "lifecycle_busy", "workspace_cha
   "task_directory_changed", "inspection_failed"]);
 
 type Workspace = typeof executionWorkspaces.$inferSelect;
+type DbOrTx = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export type TaskDirectoryRestorePointRef = {
   schema: typeof TASK_DIRECTORY_RESTORE_POINT_SCHEMA;
@@ -222,6 +225,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
   dryRun: boolean;
   now: Date;
   notBefore: Date;
+  terminalGraceMs?: number;
   restorePoint?: TaskDirectoryRestorePointOptions;
   signal?: AbortSignal;
   beforeDelete?: (workspace: Workspace) => Promise<void>;
@@ -237,6 +241,19 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
     if (!options.restorePoint) return { ...result, skipReason: "restore_points_disabled" };
     if (!options.restorePoint.keyDurable) return { ...result, skipReason: "restore_point_key_not_durable" };
   }
+  const verifyTerminalEligibility = async (tx: DbOrTx, workspace: Workspace) => {
+    if (!await isGitWorkspaceExpirationEligible(tx as Parameters<typeof isGitWorkspaceExpirationEligible>[0], workspace, options.now, undefined,
+      { closedSiblingsAllowed: true, terminalGraceMs: options.terminalGraceMs })) {
+      throw new Error("live_or_unresolved_consumer");
+    }
+    if (options.terminalGraceMs !== undefined) {
+      const tree = await issueTreeState(tx, workspace.companyId, workspace.sourceIssueId!);
+      if (!tree.exists || tree.open || !tree.closedAt
+        || (options.terminalGraceMs > 0 && tree.closedAt.getTime() + options.terminalGraceMs > options.now.getTime())) {
+        throw new Error("live_or_unresolved_consumer");
+      }
+    }
+  };
   try {
     return await withIsolatedRepositorySourceLock(db, snapshot.companyId, snapshot.sourceIssueId!, () =>
       withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
@@ -246,9 +263,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
           eq(executionWorkspaces.companyId, snapshot.companyId)));
         if (!workspace || workspace.updatedAt.getTime() !== snapshot.updatedAt.getTime()) throw new Error("workspace_changed");
         if (!await issueBoundToWorkspace(tx, workspace)) throw new Error("issue_not_bound");
-        if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, undefined, { closedSiblingsAllowed: true })) {
-          throw new Error("live_or_unresolved_consumer");
-        }
+        await verifyTerminalEligibility(tx, workspace);
         const cwd = workspace.cwd!;
         let state = readTaskDirectoryRetention(workspace);
         const present = await directoryState(cwd) === "present";
@@ -292,9 +307,7 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
         }
         if (!workspace) throw new Error("workspace_changed");
         await options.beforeDelete?.(workspace);
-        if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, undefined, { closedSiblingsAllowed: true })) {
-          throw new Error("live_or_unresolved_consumer");
-        }
+        await verifyTerminalEligibility(tx, workspace);
         if (await directoryState(cwd) === "present") {
           const current = await inspectTaskDirectory(cwd, { limits: options.restorePoint?.limits, signal: options.signal })
             .catch((error: unknown) => {
@@ -315,7 +328,17 @@ export async function expireIsolatedTaskDirectory(db: Db, snapshot: Workspace, o
             await abandonTaskDirectoryRestorePoint(db, workspace.id, state.restorePoint.objectKey);
             throw new Error("task_directory_changed");
           }
-          await fs.rename(cwd, state.trash);
+          try {
+            await fs.rename(cwd, state.trash);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOSPC") {
+              const bytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; }).catch(() => result.candidateBytes);
+              await removeTaskDirectoryTree(cwd);
+              result.reclaimedBytes = bytes;
+            } else {
+              throw error;
+            }
+          }
         }
         if (await exists(state.trash)) {
           const bytes = await allocatedBytes(state.trash, () => { options.signal?.throwIfAborted(); return true; }).catch(() => result.candidateBytes);
@@ -416,7 +439,7 @@ export type TaskDirectoryFolderResult = {
 
 type IssueTree = { exists: boolean; open: boolean; closedAt: Date | null };
 
-async function issueTreeState(db: Db, companyId: string, issueId: string): Promise<IssueTree> {
+async function issueTreeState(db: DbOrTx, companyId: string, issueId: string): Promise<IssueTree> {
   const rows = await db.execute<{ total: number; open: number; closed_at: string | Date | null }>(sql`
     WITH RECURSIVE tree AS (
       SELECT id, status, completed_at, cancelled_at, updated_at FROM ${issues}
@@ -435,13 +458,23 @@ async function issueTreeState(db: Db, companyId: string, issueId: string): Promi
   return { exists: true, open: state.open > 0, closedAt: state.closed_at ? new Date(state.closed_at) : null };
 }
 
-async function folderRows(db: Db, folder: string) {
+async function folderRows(db: DbOrTx, folder: string) {
   return db.select().from(executionWorkspaces).where(or(eq(executionWorkspaces.cwd, folder), eq(executionWorkspaces.providerRef, folder),
     sql`left(${executionWorkspaces.cwd}, length(${folder}) + 1) = ${folder} || '/'`,
     sql`left(${executionWorkspaces.providerRef}, length(${folder}) + 1) = ${folder} || '/'`));
 }
 
-async function orphanConsumer(db: Db, companyId: string, issueId: string, folder: string) {
+async function hasOpenBoundIssue(db: DbOrTx, companyId: string, workspaceIds: string[]) {
+  if (workspaceIds.length === 0) return false;
+  const rows = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId),
+    inArray(issues.executionWorkspaceId, workspaceIds),
+    sql`${issues.status} NOT IN ('done', 'cancelled')`,
+  )).limit(1);
+  return rows.length > 0;
+}
+
+async function orphanConsumer(db: DbOrTx, companyId: string, issueId: string, folder: string) {
   const scope = { companyId, sourceIssueId: issueId, id: "00000000-0000-0000-0000-000000000000", cwd: folder } as Workspace;
   const rows = await db.execute<{ reason: string | null }>(sql`${expirationScope(scope)}
     SELECT CASE
@@ -765,4 +798,511 @@ export async function sweepIsolatedWorkspaceAttempts(db: Db, options: {
     }
   }
   return result;
+}
+
+export type IsolatedTaskDirectoriesPressureSweepResult = {
+  inspected: number;
+  removed: number;
+  preservedAndRemoved: number;
+  archived: number;
+  reclaimedBytes: number;
+  skipped: Record<string, number>;
+  next: string | null;
+};
+
+/**
+ * Reclaim settled terminal `isolated-workspaces/<companyId>/<issueId>` directories
+ * under disk pressure without waiting for multi-day retention delays.
+ *
+ * - Orphans (no open workspace row and not bound by `issues.executionWorkspaceId`,
+ *   including `shared_workspace` rows archived via PATCH) and leftover trash entries
+ *   are removed directly (ENOSPC-safe) once their issue tree is terminal (or deleted)
+ *   past `orphanGraceMs` and zero active consumers remain.
+ * - Bound task directories (active or already-archived) are preserved in a durable
+ *   restore point and archived/removed via `expireIsolatedTaskDirectory` with
+ *   `terminalDelayMs: 0` when `restorePoint` is configured and durable.
+ * - When `allowWithoutRestorePoint` is true (e.g. critical pressure / ENOSPC fallback),
+ *   settled terminal bound task directories may be archived, unbound from their closed
+ *   issues, and removed directly so the volume does not hit ENOSPC.
+ * - Active/open issue trees and any directory with a live run, lease, runtime service,
+ *   finalization, recovery action, or open bound issue are never touched.
+ */
+export async function sweepIsolatedTaskDirectoriesUnderPressure(db: Db, options: {
+  dryRun: boolean;
+  now: Date;
+  orphanGraceMs: number;
+  restorePoint?: TaskDirectoryRestorePointOptions;
+  allowWithoutRestorePoint?: boolean;
+  after?: string | null;
+  limit?: number;
+  maxScanned?: number;
+  signal?: AbortSignal;
+}): Promise<IsolatedTaskDirectoriesPressureSweepResult> {
+  const result: IsolatedTaskDirectoriesPressureSweepResult = {
+    inspected: 0,
+    removed: 0,
+    preservedAndRemoved: 0,
+    archived: 0,
+    reclaimedBytes: 0,
+    skipped: {},
+    next: null,
+  };
+  const skip = (reason: string) => {
+    result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
+  };
+  const limit = Math.max(1, options.limit ?? 50);
+  const maxScanned = Math.max(limit, options.maxScanned ?? 500);
+  const nowMs = options.now.getTime();
+  const root = await isolatedTaskDirectoriesRoot();
+  if (!root) return result;
+  const rootStat = await fs.lstat(root).catch(() => null);
+  if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return result;
+
+  const [afterCompany, afterName] = options.after?.split("/") ?? [];
+  let scanned = 0;
+  let lastPosition: string | null = null;
+
+  for (const companyId of await listDirectory(root)) {
+    options.signal?.throwIfAborted();
+    if (!IDENTITY.test(companyId)) continue;
+    const companyDir = path.join(root, companyId);
+    for (const name of await listDirectory(companyDir)) {
+      options.signal?.throwIfAborted();
+      if (afterCompany !== undefined && (companyId < afterCompany || (companyId === afterCompany && name <= afterName!))) continue;
+      if (result.removed + result.preservedAndRemoved >= limit || scanned >= maxScanned) {
+        result.next = lastPosition;
+        return result;
+      }
+      scanned += 1;
+      lastPosition = `${companyId}/${name}`;
+
+      const folder = path.join(companyDir, name);
+      if (TRASH.test(name)) {
+        result.inspected += 1;
+        const stat = await fs.lstat(folder).catch(() => null);
+        if (!stat) continue;
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          skip("unsafe_task_directory");
+          continue;
+        }
+        const graceMs = name.startsWith(".restoring-") ? Math.max(options.orphanGraceMs, TRASH_GRACE_MS) : options.orphanGraceMs;
+        const touched = Math.max(stat.mtimeMs, stat.ctimeMs);
+        if (touched + graceMs > nowMs) {
+          skip("grace_pending");
+          continue;
+        }
+        const bytes = await allocatedBytes(folder, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+        if (!options.dryRun) {
+          try {
+            await removeTaskDirectoryTree(folder);
+            result.removed += 1;
+            result.reclaimedBytes += bytes;
+          } catch (error) {
+            options.signal?.throwIfAborted();
+            skip(skipReason(error));
+          }
+        }
+        continue;
+      }
+
+      if (!UUID.test(companyId) || !UUID.test(name)) {
+        skip("unrecognized_task_directory_name");
+        continue;
+      }
+
+      try {
+        if (await directoryState(folder) !== "present") continue;
+        const tree = await issueTreeState(db, companyId, name);
+        if (tree.exists && (tree.open || !tree.closedAt)) {
+          skip("issue_open");
+          continue;
+        }
+        if (tree.exists && tree.closedAt!.getTime() + options.orphanGraceMs > nowMs) {
+          skip("grace_pending");
+          continue;
+        }
+
+        result.inspected += 1;
+        const rows = await folderRows(db, folder);
+        const openRows = rows.filter(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null);
+        const pendingRetention = rows.find(row => hasPendingTaskDirectoryRetention(row));
+        const [issue] = await db.select({ id: issues.id, executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, name)));
+        const bound = issue ? rows.find(row => row.id === issue.executionWorkspaceId) : undefined;
+
+        // 1. Finish any interrupted restore-point removal first.
+        if (pendingRetention) {
+          const expiration = await expireIsolatedTaskDirectory(db, pendingRetention, {
+            dryRun: options.dryRun,
+            now: options.now,
+            notBefore: new Date(0),
+            terminalGraceMs: options.orphanGraceMs,
+            restorePoint: options.restorePoint,
+            signal: options.signal,
+          });
+          if (expiration.expired) {
+            result.preservedAndRemoved += 1;
+            result.reclaimedBytes += expiration.reclaimedBytes;
+          } else if (!options.dryRun || !expiration.candidate) {
+            skip(expiration.skipReason ?? "not_expired");
+          }
+          continue;
+        }
+
+        // 2. Bound task directory (active or already archived).
+        if (bound) {
+          if (bound.cwd !== folder || !await isIsolatedTaskDirectoryWorkspace(bound)) {
+            skip("bound_workspace");
+            continue;
+          }
+          if (openRows.some(row => row.id !== bound.id)) {
+            skip("live_workspace");
+            continue;
+          }
+          const newest = await newestTaskDirectoryMtime(folder, options.signal);
+          if (newest + options.orphanGraceMs > nowMs) {
+            skip("recently_modified");
+            continue;
+          }
+          const wasOpen = openRows.some(row => row.id === bound.id);
+          if (options.restorePoint?.keyDurable) {
+            const expiration = await expireIsolatedTaskDirectory(db, bound, {
+              dryRun: options.dryRun,
+              now: options.now,
+              notBefore: new Date(0),
+              terminalGraceMs: options.orphanGraceMs,
+              restorePoint: options.restorePoint,
+              signal: options.signal,
+            });
+            if (expiration.expired) {
+              result.preservedAndRemoved += 1;
+              result.reclaimedBytes += expiration.reclaimedBytes;
+              if (wasOpen) result.archived += 1;
+              continue;
+            }
+            if (options.dryRun && expiration.candidate) continue;
+            if (!(options.allowWithoutRestorePoint && expiration.failure?.code === "ENOSPC")) {
+              skip(expiration.skipReason ?? "not_expired");
+              continue;
+            }
+          } else if (!options.allowWithoutRestorePoint) {
+            skip(options.restorePoint ? "restore_point_key_not_durable" : "restore_points_disabled");
+            continue;
+          }
+
+          await withIsolatedRepositorySourceLock(db, companyId, name, () =>
+            withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+              const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${bound.id}`}, 0)) as locked`);
+              if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
+              const [workspace] = await db.select().from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.id, bound.id),
+                eq(executionWorkspaces.companyId, companyId),
+              ));
+              if (!workspace || workspace.updatedAt.getTime() !== bound.updatedAt.getTime()) throw new Error("workspace_changed");
+              if (workspace.cwd !== folder || !await isIsolatedTaskDirectoryWorkspace(workspace)) throw new Error("bound_workspace");
+              if (hasPendingTaskDirectoryRetention(workspace)) throw new Error("retention_pending");
+              if (!await isGitWorkspaceExpirationEligible(tx, workspace, options.now, undefined,
+                { closedSiblingsAllowed: true, terminalGraceMs: options.orphanGraceMs })) {
+                throw new Error("live_or_unresolved_consumer");
+              }
+              const latestTree = await issueTreeState(tx, companyId, name);
+              if (latestTree.exists && (latestTree.open || !latestTree.closedAt || latestTree.closedAt.getTime() + options.orphanGraceMs > nowMs)) {
+                throw new Error("issue_open");
+              }
+              if (await hasOpenBoundIssue(tx, companyId, [workspace.id])) throw new Error("live_or_unresolved_consumer");
+              if (await directoryState(folder) !== "present") throw new Error("task_directory_changed");
+              const bytes = await allocatedBytes(folder, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+              if (!options.dryRun) {
+                const isOpen = !["archived", "cleanup_failed"].includes(workspace.status) || workspace.closedAt === null;
+                await db.transaction(async archiveTx => {
+                  if (isOpen) {
+                    const generation = Number(workspace.metadata?.lifecycleGeneration ?? 0) + 1;
+                    const metadata = { ...workspace.metadata, lifecycleGeneration: generation };
+                    await archiveTx.update(executionWorkspaces).set({
+                      status: "archived",
+                      closedAt: options.now,
+                      cleanupEligibleAt: options.now,
+                      cleanupReason: TASK_DIRECTORY_PRESSURE_REASON,
+                      metadata,
+                      updatedAt: options.now,
+                    }).where(eq(executionWorkspaces.id, workspace.id));
+                  }
+                  await archiveTx.update(issues).set({
+                    executionWorkspaceId: null,
+                    updatedAt: options.now,
+                  }).where(and(
+                    eq(issues.companyId, companyId),
+                    eq(issues.executionWorkspaceId, workspace.id),
+                    inArray(issues.status, ["done", "cancelled"]),
+                  ));
+                });
+                await removeTaskDirectoryTree(folder);
+                await logActivity(db, {
+                  companyId,
+                  actorType: "system",
+                  actorId: "worktree_disk_watermark",
+                  action: "execution_workspace.task_directory_removed",
+                  entityType: "execution_workspace",
+                  entityId: workspace.id,
+                  details: { sourceIssueId: name, reclaimedBytes: bytes, cleanupReason: TASK_DIRECTORY_PRESSURE_REASON },
+                });
+                result.removed += 1;
+                result.reclaimedBytes += bytes;
+                if (isOpen) result.archived += 1;
+              }
+            })), true);
+          continue;
+        }
+
+        const newest = await newestTaskDirectoryMtime(folder, options.signal);
+        if (newest + options.orphanGraceMs > nowMs) {
+          skip("recently_modified");
+          continue;
+        }
+
+        // 3. Unbound open isolated task directory row(s) whose issue tree is terminal.
+        if (openRows.length > 0) {
+          let allTaskDirs = true;
+          for (const row of openRows) {
+            if (row.cwd !== folder || !await isIsolatedTaskDirectoryWorkspace(row)) {
+              allTaskDirs = false;
+              break;
+            }
+          }
+          if (!allTaskDirs) {
+            skip("live_workspace");
+            continue;
+          }
+          const openIds = openRows.map(row => row.id).sort();
+          const openIdSet = new Set(openIds);
+          await withIsolatedRepositorySourceLock(db, companyId, name, () =>
+            withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+              for (const workspaceId of openIds) {
+                const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)) as locked`);
+                if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
+              }
+              if (await directoryState(folder) !== "present") throw new Error("task_directory_changed");
+              const current = await folderRows(tx, folder);
+              const currentOpen = current.filter(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null);
+              if (currentOpen.some(row => !openIdSet.has(row.id) || row.cwd !== folder
+                || row.metadata?.reopenPendingConsumption === true || row.metadata?.remoteWorkspaceMigration != null)) {
+                throw new Error("live_workspace");
+              }
+              for (const row of currentOpen) {
+                if (!await isIsolatedTaskDirectoryWorkspace(row)) throw new Error("live_workspace");
+              }
+              if (current.some(row => hasPendingTaskDirectoryRetention(row))) throw new Error("retention_pending");
+              const [currentIssue] = await tx.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+                .where(and(eq(issues.companyId, companyId), eq(issues.id, name)));
+              if (Boolean(currentIssue) !== Boolean(issue)
+                || (currentIssue && currentIssue.executionWorkspaceId !== issue!.executionWorkspaceId)
+                || (currentIssue && current.some(row => row.id === currentIssue.executionWorkspaceId))) {
+                throw new Error("task_directory_changed");
+              }
+              if (await hasOpenBoundIssue(tx, companyId, current.map(row => row.id))) throw new Error("live_or_unresolved_consumer");
+              const consumer = await orphanConsumer(tx, companyId, name, folder);
+              if (consumer) throw new Error(consumer);
+              const latestTree = await issueTreeState(tx, companyId, name);
+              if (latestTree.exists && (latestTree.open || !latestTree.closedAt || latestTree.closedAt.getTime() + options.orphanGraceMs > nowMs)) {
+                throw new Error("issue_open");
+              }
+              const bytes = await allocatedBytes(folder, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+              if (!options.dryRun) {
+                await db.transaction(async archiveTx => {
+                  for (const row of currentOpen) {
+                    const generation = Number(row.metadata?.lifecycleGeneration ?? 0) + 1;
+                    const metadata = { ...row.metadata, lifecycleGeneration: generation };
+                    await archiveTx.update(executionWorkspaces).set({
+                      status: "archived",
+                      closedAt: options.now,
+                      cleanupEligibleAt: options.now,
+                      cleanupReason: TASK_DIRECTORY_PRESSURE_REASON,
+                      metadata,
+                      updatedAt: options.now,
+                    }).where(eq(executionWorkspaces.id, row.id));
+                  }
+                });
+                await removeTaskDirectoryTree(folder);
+                result.removed += 1;
+                result.archived += currentOpen.length;
+                result.reclaimedBytes += bytes;
+              }
+            })), true);
+          continue;
+        }
+
+        // 4. Orphan / unbound archived task directory (direct ENOSPC-safe removal).
+        await withIsolatedRepositorySourceLock(db, companyId, name, async () => {
+          if (await directoryState(folder) !== "present") throw new Error("task_directory_changed");
+          const current = await folderRows(db, folder);
+          if (current.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) {
+            throw new Error("live_workspace");
+          }
+          if (current.some(row => hasPendingTaskDirectoryRetention(row))) {
+            throw new Error("retention_pending");
+          }
+          const [currentIssue] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+            .where(and(eq(issues.companyId, companyId), eq(issues.id, name)));
+          if (Boolean(currentIssue) !== Boolean(issue) || (currentIssue && currentIssue.executionWorkspaceId !== issue!.executionWorkspaceId)) {
+            throw new Error("task_directory_changed");
+          }
+          if (await hasOpenBoundIssue(db, companyId, current.map(row => row.id))) {
+            throw new Error("live_or_unresolved_consumer");
+          }
+          const consumer = await orphanConsumer(db, companyId, name, folder);
+          if (consumer) throw new Error(consumer);
+          const latest = await issueTreeState(db, companyId, name);
+          if (latest.exists && (latest.open || !latest.closedAt || latest.closedAt.getTime() + options.orphanGraceMs > nowMs)) {
+            throw new Error("issue_open");
+          }
+          const bytes = await allocatedBytes(folder, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+          if (!options.dryRun) {
+            await removeTaskDirectoryTree(folder);
+            result.removed += 1;
+            result.reclaimedBytes += bytes;
+          }
+        }, true);
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        skip(skipReason(error));
+      }
+    }
+  }
+  return result;
+}
+
+export type ArchivedTaskDirectoryCleanupResult = {
+  outcome: "removed" | "preserved_and_removed" | "skipped";
+  reason: string | null;
+  reclaimedBytes: number;
+};
+
+/**
+ * Clean up an isolated task directory immediately after `PATCH /api/execution-workspaces/:id`
+ * transitions its workspace row to `archived`, when the source issue tree is completely
+ * terminal (or deleted) and zero active consumers reference the directory.
+ *
+ * - For unbound archived rows (e.g. `shared_workspace` rows whose `issues.executionWorkspaceId`
+ *   was cleared on archive), removes the directory directly under the source and lifecycle locks.
+ * - For bound archived rows (e.g. `isolated_workspace` rows still bound to their source issue),
+ *   saves a restore point and removes the directory via `expireIsolatedTaskDirectory` when
+ *   restore points are enabled and durable; otherwise keeps the directory so reopenable files
+ *   are never silently discarded.
+ */
+export async function cleanupArchivedIsolatedTaskDirectory(db: Db, snapshot: {
+  id: string;
+  companyId: string;
+  sourceIssueId: string | null;
+  strategyType: string;
+  providerType: string;
+  repoUrl: string | null;
+  branchName: string | null;
+  cwd: string | null;
+  providerRef: string | null;
+  mode: string;
+}, options: {
+  now: Date;
+  capturedGeneration: number;
+  restorePoint?: TaskDirectoryRestorePointOptions;
+  signal?: AbortSignal;
+}): Promise<ArchivedTaskDirectoryCleanupResult> {
+  if (!await isIsolatedTaskDirectoryWorkspace(snapshot)) {
+    return { outcome: "skipped", reason: "not_task_directory", reclaimedBytes: 0 };
+  }
+  const companyId = snapshot.companyId;
+  const issueId = snapshot.sourceIssueId!;
+  const cwd = snapshot.cwd!;
+
+  const tree = await issueTreeState(db, companyId, issueId);
+  if (tree.exists && (tree.open || !tree.closedAt)) {
+    return { outcome: "skipped", reason: "issue_open", reclaimedBytes: 0 };
+  }
+
+  const [issue] = await db.select({ id: issues.id, executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  if (issue && issue.executionWorkspaceId === snapshot.id) {
+    const [fresh] = await db.select().from(executionWorkspaces).where(and(
+      eq(executionWorkspaces.id, snapshot.id),
+      eq(executionWorkspaces.companyId, companyId),
+    ));
+    if (!fresh || fresh.status !== "archived" || fresh.closedAt === null
+      || Number(fresh.metadata?.lifecycleGeneration ?? 0) !== options.capturedGeneration) {
+      return { outcome: "skipped", reason: "workspace_changed", reclaimedBytes: 0 };
+    }
+    if (!options.restorePoint) {
+      return { outcome: "skipped", reason: "restore_points_disabled", reclaimedBytes: 0 };
+    }
+    if (!options.restorePoint.keyDurable) {
+      return { outcome: "skipped", reason: "restore_point_key_not_durable", reclaimedBytes: 0 };
+    }
+    const expiration = await expireIsolatedTaskDirectory(db, fresh, {
+      dryRun: false,
+      now: options.now,
+      notBefore: new Date(0),
+      terminalGraceMs: 0,
+      restorePoint: options.restorePoint,
+      signal: options.signal,
+    });
+    return {
+      outcome: expiration.expired ? "preserved_and_removed" : "skipped",
+      reason: expiration.skipReason,
+      reclaimedBytes: expiration.reclaimedBytes,
+    };
+  }
+
+  try {
+    return await withIsolatedRepositorySourceLock(db, companyId, issueId, () =>
+      withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+        const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${snapshot.id}`}, 0)) as locked`);
+        if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
+        const [fresh] = await tx.select().from(executionWorkspaces).where(and(
+          eq(executionWorkspaces.id, snapshot.id),
+          eq(executionWorkspaces.companyId, companyId),
+        ));
+        if (!fresh || fresh.status !== "archived" || fresh.closedAt === null
+          || Number(fresh.metadata?.lifecycleGeneration ?? 0) !== options.capturedGeneration) {
+          throw new Error("workspace_changed");
+        }
+        if (hasPendingTaskDirectoryRetention(fresh)) throw new Error("retention_pending");
+        if (await directoryState(cwd) !== "present") {
+          return { outcome: "skipped" as const, reason: "missing_task_directory", reclaimedBytes: 0 };
+        }
+        const current = await folderRows(tx, cwd);
+        if (current.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) {
+          throw new Error("live_workspace");
+        }
+        if (current.some(row => hasPendingTaskDirectoryRetention(row))) {
+          throw new Error("retention_pending");
+        }
+        const [currentIssue] = await tx.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+          .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+        if (currentIssue && currentIssue.executionWorkspaceId === fresh.id) {
+          throw new Error("task_directory_changed");
+        }
+        if (await hasOpenBoundIssue(tx, companyId, current.map(row => row.id))) {
+          throw new Error("live_or_unresolved_consumer");
+        }
+        const consumer = await orphanConsumer(tx, companyId, issueId, cwd);
+        if (consumer) throw new Error(consumer);
+        const latestTree = await issueTreeState(tx, companyId, issueId);
+        if (latestTree.exists && (latestTree.open || !latestTree.closedAt)) {
+          throw new Error("issue_open");
+        }
+        const bytes = await allocatedBytes(cwd, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+        await removeTaskDirectoryTree(cwd);
+        await logActivity(db, {
+          companyId,
+          actorType: "system",
+          actorId: "execution_workspace_archive",
+          action: "execution_workspace.task_directory_removed",
+          entityType: "execution_workspace",
+          entityId: fresh.id,
+          details: { sourceIssueId: issueId, reclaimedBytes: bytes, cleanupReason: TASK_DIRECTORY_ARCHIVE_CLEANUP_REASON },
+        });
+        return { outcome: "removed" as const, reason: null, reclaimedBytes: bytes };
+      })), true);
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    return { outcome: "skipped", reason: skipReason(error), reclaimedBytes: 0 };
+  }
 }

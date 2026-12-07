@@ -1,5 +1,5 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -14,6 +14,8 @@ import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, regis
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
 import { purgeNativeWorkspaceSeedCache } from "../services/native-runtime/native-workspace-sync-retention.js";
+import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
+import { sweepIsolatedTaskDirectoriesUnderPressure } from "../services/isolated-task-directory-retention.js";
 
 const execFile = promisify(execFileCallback);
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKTREE_DISK_WATERMARK_TEST_DATABASE_URL");
@@ -44,6 +46,7 @@ describeDb("worktree disk watermark", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await db.execute(sql`set client_min_messages = warning`);
     await db.execute(sql`truncate table companies restart identity cascade`);
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
@@ -404,5 +407,72 @@ describeDb("worktree disk watermark", () => {
     expect(purged.removedDirectories).toBe(1);
     await expect(stat(genDir)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(stat(pendingDir)).resolves.toBeTruthy();
+  });
+
+  it("reclaims settled terminal isolated task directories via reclaimUnderPressure while keeping open ones", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "watermark-task-dirs-"));
+    dirs.push(home);
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+
+    const c = await company();
+    const past = new Date(Date.now() - 2 * HOUR);
+    const [doneIssue] = await db.insert(issues).values({
+      companyId: c.id,
+      title: "Finished task",
+      status: "done",
+      completedAt: past,
+      updatedAt: past,
+    }).returning();
+    const [openIssue] = await db.insert(issues).values({
+      companyId: c.id,
+      title: "Active task",
+      status: "in_progress",
+      updatedAt: past,
+    }).returning();
+
+    const doneDir = await materializeIsolatedTaskDirectory({ companyId: c.id, issueId: doneIssue!.id });
+    const openDir = await materializeIsolatedTaskDirectory({ companyId: c.id, issueId: openIssue!.id });
+    await writeFile(path.join(doneDir, "artifact.bin"), "x".repeat(4096));
+    await writeFile(path.join(openDir, "artifact.bin"), "y".repeat(4096));
+    await utimes(path.join(doneDir, "artifact.bin"), past, past);
+    await utimes(doneDir, past, past);
+    await utimes(path.join(openDir, "artifact.bin"), past, past);
+    await utimes(openDir, past, past);
+
+    await db.insert(executionWorkspaces).values({
+      companyId: c.id,
+      sourceIssueId: doneIssue!.id,
+      name: "Finished task",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      status: "archived",
+      closedAt: past,
+      cwd: doneDir,
+      metadata: { createdByRuntime: false },
+    });
+
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(80),
+      reclaimUnderPressure: async ({ signal }) => {
+        const res = await sweepIsolatedTaskDirectoriesUnderPressure(db, {
+          dryRun: false,
+          now: new Date(),
+          orphanGraceMs: DEFAULT_WORKTREE_DISK_WATERMARK.pressureMinIdleMs,
+          signal,
+        });
+        return { removedEntries: res.removed + res.preservedAndRemoved, reclaimedBytes: res.reclaimedBytes };
+      },
+      resolveGitAuth: () => async () => null,
+    });
+
+    const swept = await svc.sweep();
+    expect(swept.pressure).toBe(true);
+    expect(swept.pressureReclaimed?.removedEntries).toBe(1);
+    expect(swept.pressureReclaimed?.reclaimedBytes).toBeGreaterThan(0);
+    await expect(stat(doneDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(openDir)).resolves.toBeTruthy();
   });
 });
