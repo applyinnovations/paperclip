@@ -3,11 +3,12 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, heartbeatRuns, issueInboxArchives, issues } from "@paperclipai/db";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
+import { agents, approvals, authUsers, companyMemberships, heartbeatRuns, issueApprovals, issueComments, issueInboxArchives, issues, issueThreadInteractions } from "@paperclipai/db";
+import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, type CompactIssue, type InboxMineSnapshot } from "@paperclipai/shared";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
 import * as heartbeatServices from "../services/heartbeat.js";
@@ -38,6 +39,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     }));
     app.use("/api", issueRoutes(ctx.db, {} as never, options));
     app.use("/api", agentRoutes(ctx.db));
+    app.use("/api", sidebarBadgeRoutes(ctx.db));
     app.use(errorHandler);
     return app;
   }
@@ -82,7 +84,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const snapshotResponse = await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200);
     const snapshot = snapshotResponse.body as InboxMineSnapshot;
     const index = await request(app).get(`/api/companies/${f.companyId}/issues`).query({
-      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ISSUE_STATUS_FILTER,
+      touchedByUserId: "me", inboxArchivedByUserId: "me", status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER,
       view: "index", sortField: "updated", sortDir: "desc", limit: 100,
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     }).expect(200);
@@ -105,8 +107,62 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     expect(snapshot.contextIssues.find(row => row.id === resolvedTask.id)?.interruption).toMatchObject({ state: "resolved", canRetry: false });
     expect(snapshot.failureRuns.map(run => run.agentId)).not.toContain(supersededAgent.id);
     expect(snapshotResponse.headers["cache-control"]).toBe("private, no-store");
+    const timingPhases = new Map((snapshotResponse.headers["server-timing"] ?? "").split(", ").map((entry: string) => {
+      const match = /^([a-z_]+);dur=(\d+\.\d)$/.exec(entry);
+      expect(match, entry).not.toBeNull();
+      return [match![1]!, Number(match![2])] as const;
+    }));
+    for (const phase of [
+      "paperclip_inbox", "inbox_access", "inbox_issues", "inbox_parents", "inbox_failures", "inbox_failure_context",
+      "inbox_issues_candidates", "inbox_issues_query", "inbox_issues_labels", "inbox_issues_user_stats", "inbox_issues_read_stats",
+      "inbox_issues_last_activity", "inbox_issues_archives", "inbox_issues_live_descendants",
+    ]) expect(timingPhases.get(phase), phase).toBeGreaterThanOrEqual(0);
+    // Attribution: list sub-phases run inside inbox_issues, and every phase inside the request.
+    expect(timingPhases.get("inbox_issues")!).toBeGreaterThanOrEqual(timingPhases.get("inbox_issues_candidates")! + timingPhases.get("inbox_issues_query")! - 0.2);
+    expect(timingPhases.get("paperclip_inbox")!).toBeGreaterThanOrEqual(timingPhases.get("inbox_issues")! - 0.1);
     expect(snapshot).not.toHaveProperty("failureError");
     expect(snapshot).not.toHaveProperty("contextError");
+  });
+
+  it("keeps done and cancelled tasks in Mine and the badge only while a human action is open", async () => {
+    const f = await seed("Snapshot terminal actions");
+    const app = appFor(f.userId);
+    const agent = await addAgent(f.companyId);
+    const at = (minute: number) => new Date(Date.UTC(2026, 10, 1, 0, minute));
+    const byAgent = { createdByUserId: null, createdByAgentId: agent.id, assigneeAgentId: agent.id, createdAt: at(0), updatedAt: at(0) };
+    // Only link to the viewer is the open request: no creator, assignee, comment or read.
+    const doneRequest = await addTask(f.companyId, f.userId, { ...byAgent, title: "Done with request", status: "done", completedAt: at(1) });
+    const cancelledRequest = await addTask(f.companyId, f.userId, { ...byAgent, title: "Cancelled with request", status: "cancelled", cancelledAt: at(1) });
+    // Touched by the viewer; the open approval is what keeps it.
+    const cancelledApproval = await addTask(f.companyId, f.userId, { title: "Cancelled with approval", status: "cancelled", cancelledAt: at(1), createdAt: at(0), updatedAt: at(0) });
+    const cancelledPlain = await addTask(f.companyId, f.userId, { title: "Cancelled plain", status: "cancelled", cancelledAt: at(1), createdAt: at(0), updatedAt: at(0) });
+    const [request1, request2] = await ctx.db.insert(issueThreadInteractions).values([doneRequest, cancelledRequest].map(task => ({
+      companyId: f.companyId, issueId: task.id, kind: "request_confirmation" as const, status: "pending" as const, addresseeUserId: f.userId,
+      effectiveResolverPolicy: "human_only" as const, effectiveResolverPolicySource: "requested" as const,
+      payload: { version: 1 as const, prompt: "Accept?" }, createdAt: at(2),
+    }))).returning();
+    const [approval] = await ctx.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval", payload: {}, status: "pending" }).returning();
+    await ctx.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: cancelledApproval.id, approvalId: approval!.id });
+    await ctx.db.insert(issueComments).values([cancelledApproval, cancelledPlain].map(task => ({
+      companyId: f.companyId, issueId: task.id, authorAgentId: agent.id, body: "Result", createdAt: at(3),
+    })));
+
+    const mineIds = async () => ((await request(app).get(`/api/companies/${f.companyId}/inbox/mine`).expect(200)).body as InboxMineSnapshot).issues.map(row => row.id).sort();
+    const agentApp = appFor(null, {}, { type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key" });
+    const agentMineIds = async () => ((await request(agentApp).get("/api/agents/me/inbox/mine").query({ userId: f.userId }).expect(200)).body as Array<{ id: string }>).map(row => row.id).sort();
+    const unreadIds = async () => ((await request(app).get(`/api/companies/${f.companyId}/sidebar-badges`).expect(200)).body.unreadIssueIds as string[]).sort();
+    const open = [doneRequest.id, cancelledRequest.id, cancelledApproval.id].sort();
+    expect(await mineIds()).toEqual(open);
+    expect(await unreadIds()).toEqual(open);
+    expect(await agentMineIds()).toEqual(open);
+
+    // Resolving each action drops its terminal task from Mine and the badge.
+    await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request1!.id));
+    await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request2!.id));
+    await ctx.db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+    expect(await mineIds()).toEqual([]);
+    expect(await unreadIds()).toEqual([]);
+    expect(await agentMineIds()).toEqual([]);
   });
 
   it("keeps private and missing task runs locked and excludes another company's data", async () => {
@@ -142,6 +198,51 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     const legacy = await request(app).get(`/api/companies/${f.companyId}/heartbeat-runs`)
       .query({ summary: true, latestFailuresOnly: true, limit: 200 }).expect(200);
     expect(snapshot.failureRuns).toEqual(legacy.body);
+  });
+
+  it("limits an agent's Mine read to tasks the agent may open", async () => {
+    const f = await seed("Agent Mine privacy");
+    const owner = `owner-${randomUUID()}`;
+    const agent = await addAgent(f.companyId);
+    const privateId = randomUUID();
+    const visible = await addTask(f.companyId, owner, { title: "OPEN_OWNER_TASK" });
+    await addTask(f.companyId, owner, {
+      id: privateId, identifier: "AMP-77", title: "PRIVATE_OWNER_TITLE", description: "PRIVATE_OWNER_DESCRIPTION",
+      visibility: "private", privacyRootIssueId: privateId, responsibleUserId: owner,
+    });
+    const app = appFor(null, {}, { type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key" });
+
+    await request(app).get(`/api/issues/${privateId}`).expect(404);
+    const res = await request(app).get("/api/agents/me/inbox/mine").query({ userId: owner }).expect(200);
+
+    expect((res.body as Array<{ id: string }>).map(row => row.id)).toEqual([visible.id]);
+    for (const leaked of [privateId, "AMP-77", "PRIVATE_OWNER_TITLE", "PRIVATE_OWNER_DESCRIPTION"]) {
+      expect(JSON.stringify(res.body)).not.toContain(leaked);
+    }
+  });
+
+  it("keeps an agent's assigned private task in its queue only when its responsible user may open it", async () => {
+    const f = await seed("Agent queue privacy");
+    const other = `other-${randomUUID()}`;
+    const agent = await addAgent(f.companyId);
+    const ownId = randomUUID(), otherId = randomUUID();
+    await addTask(f.companyId, f.userId, {
+      id: ownId, title: "OWN_PRIVATE_TASK", visibility: "private", privacyRootIssueId: ownId,
+      responsibleUserId: f.userId, assigneeAgentId: agent.id,
+    });
+    await addTask(f.companyId, other, {
+      id: otherId, title: "OTHER_PRIVATE_TASK", visibility: "private", privacyRootIssueId: otherId,
+      responsibleUserId: other, assigneeAgentId: agent.id,
+    });
+    const app = appFor(null, {}, {
+      type: "agent", agentId: agent.id, companyId: f.companyId, source: "agent_key", onBehalfOfUserId: f.userId,
+    });
+
+    const queue = await request(app).get("/api/agents/me/inbox-lite").expect(200);
+    expect((queue.body as Array<{ id: string }>).map(row => row.id)).toEqual([ownId]);
+    const mine = await request(app).get("/api/agents/me/inbox/mine").query({ userId: f.userId }).expect(200);
+    expect((mine.body as Array<{ id: string }>).map(row => row.id)).toEqual([ownId]);
+    expect(JSON.stringify([queue.body, mine.body])).not.toContain("OTHER_PRIVATE_TASK");
   });
 
   it("owns the 100-task and 200-run bounds and rejects caller filters or unauthorized identities", async () => {
@@ -284,7 +385,13 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
       release();
       const responses = await Promise.all(requests);
       expect(responses.every(response => response.status === 200)).toBe(true);
-      if (coalesced) expect((await coalesced).headers["x-paperclip-request-cache"]).toBe("coalesced");
+      if (coalesced) {
+        const shared = await coalesced as { headers: Record<string, string> };
+        expect(shared.headers["x-paperclip-request-cache"]).toBe("coalesced");
+        // The coalesced reader reports the shared read's phases, not only its own access check.
+        expect(shared.headers["server-timing"]).toMatch(/inbox_issues;dur=/);
+        expect(shared.headers["server-timing"]).toMatch(/inbox_issues_query;dur=/);
+      }
       // The aborted snapshot can outlive the seven ordinary reads. A coalesced
       // response waits for that compute to settle before we require a fresh one.
       const settled = await request(app).get(snapshotPath).expect(200);

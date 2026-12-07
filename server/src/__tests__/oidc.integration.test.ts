@@ -13,6 +13,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import type { Config } from "../config.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { startOidcProvider } from "./helpers/oidc-provider.js";
+import { resetProcessStartupDependencyDeadline } from "../startup-dependency-wait.js";
 
 const ORIGIN = "http://127.0.0.1:41999";
 const PASSWORD = "correct-horse-battery-staple";
@@ -63,6 +64,8 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     provider.state.stallDiscovery = false;
     provider.state.endpointQuery = false;
     provider.state.authMethod = "client_secret_basic";
+    delete process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS;
+    resetProcessStartupDependencyDeadline();
   });
 
   function app(disableSignUp = false, disablePasswordLogin = false) {
@@ -211,7 +214,9 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     expect(response.headers.location).toContain("/invite/test-invite");
     const accounts = await db.select().from(authAccounts);
     expect(accounts).toHaveLength(1);
-    expect(accounts[0]).toMatchObject({ providerId: "oidc", issuer: provider.issuer, accountId: "person-subject" });
+    // Better Auth 1.7.16 dropped `accountIssuer`; upstream 0465 keys accounts on (provider_id, account_id).
+    // The issuer binds discovery, ID-token verification and `provider.issuer` instead (APP-1766, APP-2737).
+    expect(accounts[0]).toMatchObject({ providerId: "oidc", accountId: "person-subject" });
     expect(await db.select().from(companyMemberships)).toHaveLength(0);
     expect(await db.select().from(instanceUserRoles)).toHaveLength(0);
     const session = cookies(response);
@@ -321,7 +326,10 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
     const flow = await start(api, cookies(local), PASSWORD);
     await db.delete(authSessions);
     const response = await complete(api, flow);
-    expect(response.headers.location).toContain("link_reauthentication_required");
+    // Better Auth 1.7.16 refuses a link without a live session before our validateUserInfo
+    // check runs, so either refusal code is accepted; no account may be linked.
+    expect(response.headers.location).toMatch(/error=(link_reauthentication_required|unable_to_link_account)/);
+    expect(response.headers.location).not.toContain("/invite/test-invite");
     expect(await db.select().from(authAccounts)).toHaveLength(1);
   });
 
@@ -504,13 +512,40 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       expect(() => oidcOnly()).toThrow("PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true requires OIDC sign-in");
     });
 
+    const oidcOnlyAuth = () => createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private",
+      authBaseUrlMode: "explicit", authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
+      allowedHostnames: ["127.0.0.1"], port: 41999 } as Config, [ORIGIN]);
+
     it("rejects readiness when provider discovery fails instead of falling back to passwords", async () => {
       provider.state.outage = true;
-      const config = { deploymentMode: "authenticated", deploymentExposure: "private", authBaseUrlMode: "explicit",
-        authPublicBaseUrl: ORIGIN, authDisableSignUp: false, authDisablePasswordLogin: true,
-        allowedHostnames: ["127.0.0.1"], port: 41999 } as Config;
-      const auth = createBetterAuthInstance(db, config, [ORIGIN]);
-      await expect(auth.ready()).rejects.toThrow("Refusing to start without a sign-in method");
+      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "0";
+      const ready = oidcOnlyAuth().ready();
+      await expect(ready).rejects.toThrow("Refusing to start without a sign-in method");
+      // The underlying cause is in the message the startup failure log carries.
+      await expect(ready).rejects.toThrow(`OIDC discovery at ${provider.issuer}/.well-known/openid-configuration returned HTTP 503`);
+    });
+
+    it("waits for a provider that is briefly unavailable, then starts", async () => {
+      provider.state.outage = true;
+      provider.state.discoveryRequests = 0;
+      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "20000";
+      const recovered = setTimeout(() => { provider.state.outage = false; }, 1500);
+      try {
+        await oidcOnlyAuth().ready();
+      } finally { clearTimeout(recovered); }
+      expect(provider.state.discoveryRequests).toBeGreaterThan(1);
+      const api = oidcOnly();
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: { providerId: "oidc", displayName: "OpenID Connect" } });
+    }, 30_000);
+
+    it("fails at once on an invalid discovery document", async () => {
+      provider.state.discoveryIssuer = "https://other-issuer.example.test";
+      provider.state.discoveryRequests = 0;
+      process.env.PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS = "20000";
+      const startedAt = Date.now();
+      await expect(oidcOnlyAuth().ready()).rejects.toThrow("Cause: OIDC discovery issuer does not match configuration.");
+      expect(Date.now() - startedAt).toBeLessThan(900);
+      expect(provider.state.discoveryRequests).toBe(1);
     });
 
     it("leaves password sign-in unchanged when the flag is off", async () => {

@@ -3,7 +3,7 @@ import { activityLog, agents, companies, createDb, heartbeatRuns, issues } from 
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveIssueCreationSource, runBoundIssueReference } from "../services/issue-creation-source.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -31,8 +31,7 @@ describe.skipIf(!support.supported)("creation source run projections", () => {
   }, 60_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await database?.cleanup();
+    await closeTestDatabase(db, database);
   });
 
   async function fixture(values: Partial<typeof heartbeatRuns.$inferInsert>) {
@@ -70,7 +69,7 @@ describe.skipIf(!support.supported)("creation source run projections", () => {
       expect(JSON.stringify(events)).not.toContain("retained-source-context");
     } finally {
       capture.flush();
-      await observed.$client.end();
+      await observed.$client.end({ timeout: 1 });
     }
   });
 

@@ -1,10 +1,13 @@
 # Check "tekton-xlab / fork-guard-" on pull requests into xlab: carried
 # patches stay generic (.xlab/fork_guard.py; rules in .xlab/README.md).
-# The script and its deny-list come from the target branch (clone-base), not
-# the pull request, so a pull request cannot loosen the check it is held to.
-# Sandboxed Nix with python3 from the target branch's .xlab flake pin; no
-# credentials beyond PaC's read-only clone token, which only the clone tasks
-# see.
+# The script, its deny-list and the .xlab flake pin come from the target
+# branch (extracted from origin/ci-base, fetched by nix-v1's central clone
+# step), not the pull request, so a pull request cannot loosen the check it
+# is held to.
+# One pod, no claim: nix-v1 clones in clone mode into a pod-local emptyDir,
+# so the run binds no volume and schedules on whichever worker has room.
+# No credentials beyond PaC's read-only clone token, which only nix-v1's
+# clone step sees.
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -39,8 +42,15 @@ spec:
           computeResources:
             requests: { cpu: 500m, memory: 1Gi }
             limits: { memory: 4Gi }
+  # The guard has no task timeout: a TaskRun's clock starts when it is
+  # created, so it would also count the time its pod waits Pending for room
+  # (APP-2221, as test-affected in pull-request.yaml). nix-v1's clone step
+  # stops itself after 5m, and SCRIPT limits the guard to 8m, so a hung run
+  # still ends about when the old 15m task timeout ended it. This covers the
+  # same 3-hour wait as test-affected (pull-request.yaml), plus the clone,
+  # the 8m guard and slack.
   timeouts:
-    pipeline: 20m
+    pipeline: 270m
   pipelineSpec:
     params:
       - name: revision
@@ -48,48 +58,9 @@ spec:
       - name: target-branch
         type: string
     workspaces:
-      - name: source
       - name: git-auth
     tasks:
-      - name: clone
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - { name: kind, value: task }
-            - { name: name, value: git-clone-v1 }
-            - { name: namespace, value: tekton-pipelines }
-        params:
-          - { name: url, value: https://github.com/applyinnovations/paperclip.git }
-          - { name: revision, value: $(params.revision) }
-          - { name: expectedCommitSha, value: $(params.revision) }
-          - name: additionalRefspecs
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
-          # Full history: the merge base with the target branch and which
-          # upstream releases HEAD contains.
-          - { name: depth, value: "0" }
-        workspaces:
-          - { name: output, workspace: source, subPath: pr }
-          - { name: basic-auth, workspace: git-auth }
-      # The target branch's .xlab/: the script that judges the pull request.
-      - name: clone-base
-        timeout: 10m
-        taskRef:
-          resolver: cluster
-          params:
-            - { name: kind, value: task }
-            - { name: name, value: git-clone-v1 }
-            - { name: namespace, value: tekton-pipelines }
-        params:
-          - { name: url, value: https://github.com/applyinnovations/paperclip.git }
-          - { name: revision, value: refs/heads/$(params.target-branch) }
-          - { name: sparseCheckoutPatterns, value: /.xlab/ }
-        workspaces:
-          - { name: output, workspace: source, subPath: base }
-          - { name: basic-auth, workspace: git-auth }
       - name: guard
-        timeout: 10m
-        runAfter: [clone, clone-base]
         taskRef:
           resolver: cluster
           params:
@@ -97,22 +68,29 @@ spec:
             - { name: name, value: nix-v1 }
             - { name: namespace, value: tekton-buildkit }
         params:
-          - { name: WORKING_DIR, value: pr }
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+          # Full history (blobs stay lazy): the merge base with the target
+          # branch and which upstream releases HEAD contains.
+          - { name: DEPTH, value: "0" }
+          - name: ADDITIONAL_REFSPECS
+            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+          # timeout(1) bounds the guard itself (124 when it stops it).
           - name: SCRIPT
-            value: >-
-              nix shell --inputs-from "path:$PWD/../base/.xlab" nixpkgs#python3 --command
-              python3 -I ../base/.xlab/fork_guard.py check origin/ci-base HEAD
+            value: |
+              base="$(mktemp -d)"
+              trap 'rm -rf "$base"' EXIT
+              git archive origin/ci-base .xlab | tar -x -C "$base"
+              timeout --kill-after=1m 8m \
+                nix shell --inputs-from "path:$base/.xlab" nixpkgs#python3 --command \
+                python3 -I "$base/.xlab/fork_guard.py" check origin/ci-base HEAD || {
+                status=$?
+                [ "${status}" != 124 ] || echo "error: fork-guard ran longer than its 8m limit" >&2
+                exit "${status}"
+              }
         workspaces:
-          - { name: source, workspace: source }
+          - { name: basic-auth, workspace: git-auth }
   workspaces:
-    - name: source
-      volumeClaimTemplate:
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: scratch-local
-          resources:
-            requests:
-              storage: 20Gi
     - name: git-auth
       secret:
         secretName: "{{ git_auth_secret }}"

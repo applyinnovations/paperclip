@@ -30,6 +30,7 @@ import type { Http2BridgeForwardRequest, Http2BridgeForwardResult } from "./http
 import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { SANDBOX_LOST_MARKER } from "./sandbox-lost.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -771,6 +772,59 @@ describe("sandbox callback bridge", () => {
     expect(listCalls).toBeGreaterThan(3);
   });
 
+  // APP-1691: after a Sandbox expired, workers kept polling its deleted pod for
+  // over an hour as "transient poll failure N; retrying". A lost sandbox is
+  // terminal: the worker reports it once and stops polling.
+  it("stops polling once the provider reports the sandbox lost", async () => {
+    const lostStderr =
+      `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: Sandbox pod pc-1 no longer exists ` +
+      "(Sandbox expired at 2026-12-01T12:42:10.000Z). Its workspace cannot be recovered from this lease; " +
+      "a new lease is required.\n";
+    const runner = {
+      execute: vi.fn(async (): Promise<RunProcessResult> => ({
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: lostStderr,
+        pid: null,
+        startedAt: new Date().toISOString(),
+      })),
+    };
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((message: unknown) => {
+      warnings.push(String(message));
+    });
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: {
+          ...createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: "/workspace", timeoutMs: 5_000 }),
+          makeDir: async () => {},
+          makeDirs: async () => {},
+        },
+        queueDir: "/workspace/.paperclip-runtime/claude/paperclip-bridge/queue",
+        pollIntervalMs: 5,
+        authorizeRequest: async () => null,
+        handleRequest: async () => ({ status: 200, body: "ok" }),
+      });
+      cleanupFns.push(async () => { await worker.stop({ drainTimeoutMs: 10 }); });
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const callsAfterLoss = runner.execute.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      // One list, plus the one listing that fails the queued requests; then nothing.
+      expect(callsAfterLoss).toBeLessThanOrEqual(2);
+      expect(runner.execute.mock.calls.length).toBe(callsAfterLoss);
+      expect(warnings.some((line) => line.includes("sandbox lost; bridge worker stopped"))).toBe(true);
+      expect(warnings.some((line) => line.includes("the sandbox is gone"))).toBe(true);
+      expect(warnings.some((line) => line.includes("transient poll failure"))).toBe(false);
+      expect(warnings.some((line) => line.includes("timed out"))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the queue-directory setup on the startup step but resets the poll loop store", async () => {
     // The worker starts inside the measured `bridge.paperclip` step. Its awaited
     // queue-directory setup is startup work, so a `makeDir` `sandbox.exec` span
@@ -1446,6 +1500,31 @@ describe("sandbox callback bridge", () => {
     ).resolves.toEqual([]);
   });
 
+  it("creates every staged copy of a private file without group or other access", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-private-sync-"));
+    cleanupDirs.push(rootDir);
+    const shimDir = path.join(rootDir, "shim");
+    const umaskLog = path.join(rootDir, "umask.log");
+    await mkdir(shimDir);
+    await writeFile(path.join(shimDir, "base64"),
+      `#!/bin/sh\numask > ${JSON.stringify(umaskLog)}\nPATH=${JSON.stringify(process.env.PATH ?? "")} exec base64 "$@"\n`, { mode: 0o700 });
+    const inner = createExecRunner();
+    const runner = {
+      execute: (input: Parameters<typeof inner.execute>[0]) =>
+        inner.execute({ ...input, env: { ...input.env, PATH: `${shimDir}:${process.env.PATH ?? ""}` } }),
+    };
+    const remoteDir = path.join(rootDir, "launchers");
+    const remotePath = path.posix.join(remoteDir, "broker.json");
+    const result = await syncRemoteTextFileWithHashSkip({
+      runner, remoteCwd: rootDir, remoteDir, remotePath, body: "{\"token\":\"fixture\"}\n",
+      label: "Private fixture", action: "sync private fixture",
+      lockDir: path.posix.join(remoteDir, ".broker.json.lock"), private: true, timeoutMs: 30_000,
+    });
+    expect(result.uploaded).toBe(true);
+    expect((await readFile(umaskLog, "utf8")).trim()).toMatch(/^0?077$/);
+    expect((await fs.stat(remotePath)).mode & 0o777).toBe(0o600);
+  });
+
   it("test_process_session_script_rewritten_on_hash_mismatch: a mismatched remote hash still rewrites the script", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-hashskip-cold-"));
     cleanupDirs.push(rootDir);
@@ -1572,6 +1651,7 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/approvals" },
       { method: "GET", path: "/api/companies/co-1/routines" },
       { method: "GET", path: "/api/companies/co-1/skills" },
+      { method: "GET", path: "/api/agents/me/mcp-skills/skill-1/files" },
       { method: "GET", path: "/api/companies/co-1/email/inboxes" },
       { method: "GET", path: "/api/companies/co-1/email/tasks/issue-1" },
       { method: "GET", path: "/api/companies/co-1/email/deliveries/send-1" },

@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
-import { getTableName } from "drizzle-orm";
+import { getTableName, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpError, unprocessable } from "../errors.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
@@ -39,6 +40,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async (): Promise<unknown> => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async (): Promise<unknown> => null),
 }));
 
@@ -160,6 +162,22 @@ vi.mock("../services/access.js", () => ({
   accessService: () => mockAccessService,
 }));
 
+const mockSwarm = vi.hoisted(() => ({
+  refusal: vi.fn(async (): Promise<string | null> => null),
+  record: vi.fn(async () => undefined),
+  // Stands in for the stored request record: marks every comment it is given.
+  markers: vi.fn(async (_db: unknown, _companyId: string, _issueId: string, comments: Array<Record<string, unknown>>) =>
+    comments.map(comment => ({ ...comment, nativeCommand: "swarm" }))),
+}));
+vi.mock("../services/antigravity-swarm.js", async () => ({
+  ...await vi.importActual<object>("../services/antigravity-swarm.js"),
+  ANTIGRAVITY_SWARM_COMMAND: "swarm",
+  ANTIGRAVITY_SWARM_UNAVAILABLE: "antigravity_swarm_unavailable",
+  antigravitySwarmCommentRefusal: mockSwarm.refusal,
+  recordAntigravitySwarmRequest: mockSwarm.record,
+  withAntigravitySwarmMarkers: mockSwarm.markers,
+}));
+
 vi.mock("../services/activity-log.js", () => ({
   logActivity: mockLogActivity,
 }));
@@ -258,6 +276,23 @@ vi.mock("../services/index.js", () => ({
 
 vi.mock("../services/external-objects.js", () => ({
   externalObjectService: () => mockExternalObjectService,
+}));
+
+const mockAgentTaskWorkspaceHoldRefusesStart = vi.hoisted(() => vi.fn(async (_db: unknown, _input: Record<string, string>) => false));
+vi.mock("../services/remote-workspace-writer-hold.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../services/remote-workspace-writer-hold.js")>(),
+  agentTaskWorkspaceHoldRefusesStart: mockAgentTaskWorkspaceHoldRefusesStart,
+}));
+
+// Resolving the implementer's manager reads the agents table, which the
+// hand-rolled db mock answers with no rows; tests that exercise the manager
+// escalation return one explicitly. review-escalation-manager.test.ts covers
+// the lookup itself.
+const mockLoadReviewEscalationManager = vi.hoisted(() =>
+  vi.fn(async (): Promise<Record<string, unknown>> => ({})),
+);
+vi.mock("../services/review-escalation-manager.js", () => ({
+  loadReviewEscalationManager: mockLoadReviewEscalationManager,
 }));
 
 vi.mock("../services/cross-issue-influence-limit.js", () => ({
@@ -419,6 +454,8 @@ function createScheduledRetry() {
 describe("issue comment reopen routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockLoadReviewEscalationManager.mockReset();
+    mockLoadReviewEscalationManager.mockResolvedValue({});
     mockIssueService.getById.mockReset();
     mockIssueService.getByIdForUpdate.mockReset();
     mockIssueService.assertCheckoutOwner.mockReset();
@@ -477,6 +514,20 @@ describe("issue comment reopen routes", () => {
     }));
     mockDbSelectFrom.mockImplementation((table) => {
       const name = getTableName(table as Parameters<typeof getTableName>[0]);
+      if (name === "issues" || name === "agents") return { where: (condition: SQL) => {
+        const ids = [...new Set(new PgDialect().sqlToQuery(condition).params
+          .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
+        const rows = async () => name === "issues"
+          ? (await Promise.all(ids.map(id => mockIssueService.getById(id)))).filter(row => row && ids.includes(row.id))
+          : ids.map(id => ({ id, companyId: "company-1", permissions: null }));
+        const query = {
+          orderBy: () => query,
+          for: () => query,
+          then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
+            rows().then(resolve, reject),
+        };
+        return query;
+      } };
       if (name === "case_handoffs") return { where: vi.fn(() => ({
         orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
       })) };
@@ -620,6 +671,52 @@ describe("issue comment reopen routes", () => {
       },
     );
   });
+
+  it.each([
+    ["post", true, true, 0], ["patch", true, true, 0], ["post", false, true, 1], ["patch", false, true, 1], ["post", true, false, 1],
+  ] as const)("%s comment (agent author: %s) behind a refusing workspace hold (%s) wakes the assignee %i time(s)",
+    async (method, agentAuthor, refuses, wakes) => {
+      const issue = makeIssue("in_progress");
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+      mockAgentTaskWorkspaceHoldRefusesStart.mockReset().mockResolvedValue(refuses);
+      const app = request(await installActor(createApp(), agentAuthor
+        ? { ...agentActor("33333333-3333-4333-8333-333333333333"), runId: "77777777-7777-4777-8777-777777777777" } : undefined));
+
+      const res = method === "post" ? await app.post(`/api/issues/${issue.id}/comments`).send({ body: "note" })
+        : await app.patch(`/api/issues/${issue.id}`).send({ comment: "note" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(method === "post" ? 201 : 200);
+      if (agentAuthor) await vi.waitFor(() => expect(mockAgentTaskWorkspaceHoldRefusesStart).toHaveBeenCalledWith(mockDb,
+        { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId }));
+      else expect(mockAgentTaskWorkspaceHoldRefusesStart).not.toHaveBeenCalled();
+      await new Promise(resolve => setImmediate(resolve));
+      await vi.waitFor(() => expect(mockHeartbeatService.wakeup.mock.calls.filter(([agentId, wake]) =>
+        agentId === issue.assigneeAgentId && wake.reason === "issue_commented")).toHaveLength(wakes));
+    });
+
+  it.each([[true, 0], [false, 1]] as const)(
+    "an agent PATCH moving a blocked task to todo with a comment behind a refusing workspace hold (%s) wakes the assignee %i time(s)",
+    async (refuses, wakes) => {
+      const issue = makeIssue("blocked");
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch));
+      mockAgentTaskWorkspaceHoldRefusesStart.mockReset().mockResolvedValue(refuses);
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "tasks:manage_active_checkouts", action: input.action,
+        reason: "allow_visible_issue_write", explanation: "Allowed by the shared visible-issue write rule." }));
+      const app = request(await installActor(createApp(),
+        { ...agentActor("33333333-3333-4333-8333-333333333333"), runId: "77777777-7777-4777-8777-777777777777" }));
+
+      const res = await app.patch(`/api/issues/${issue.id}`).send({ comment: "note", status: "todo" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentTaskWorkspaceHoldRefusesStart).toHaveBeenCalledTimes(1);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(mockHeartbeatService.wakeup.mock.calls.filter(([agentId]) => agentId === issue.assigneeAgentId)).toHaveLength(wakes);
+    });
 
   it.each(["comment", "update"])("accepts an authorized cross-task %s without restoring the target's files", async operation => {
     const issue = { ...makeIssue("done"), executionWorkspaceId: "33333333-3333-4333-8333-333333333333" };
@@ -1069,7 +1166,7 @@ describe("issue comment reopen routes", () => {
       // Plan §6: name the boundary, who can act, and the sanctioned path.
       expect(res.body.error).toContain("Issue visibility");
       expect(res.body.error).toContain("Who can act:");
-      expect(res.body.details.sanctionedPath).toContain("child issue");
+      expect(res.body.details.sanctionedPath).toContain("Ask the board to widen visibility");
       expect(mockAccessService.decide).toHaveBeenCalledWith(
         expect.objectContaining({ action: "issue:comment" }),
       );
@@ -1253,6 +1350,7 @@ describe("issue comment reopen routes", () => {
         assigneeAgentId: otherAgentId,
         status: "todo",
       }),
+      mockTx,
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -1304,6 +1402,92 @@ describe("issue comment reopen routes", () => {
         }),
       ),
     );
+  });
+
+  it("records a signed-in user's /swarm request and marks the assignee's wake with it", async () => {
+    mockSwarm.refusal.mockResolvedValue(null);
+    mockIssueService.getById.mockResolvedValue(makeIssue("blocked"));
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...makeIssue("blocked"), ...patch }));
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "two helpers write a.txt and b.txt", nativeCommand: "swarm" });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ id: "comment-1", nativeCommand: "swarm" });
+    // Written in the same transaction as the comment, so neither can exist without the other.
+    expect(mockSwarm.record).toHaveBeenCalledWith(mockTx, expect.objectContaining({ commentId: "comment-1", userId: "local-board" }));
+    expect(mockIssueService.addComment).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), expect.anything(), mockTx);
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      "22222222-2222-4222-8222-222222222222",
+      expect.objectContaining({ contextSnapshot: expect.objectContaining({ antigravitySwarmCommentId: "comment-1" }) }),
+    ));
+  });
+
+  it("refuses an unavailable /swarm in plain language and posts nothing", async () => {
+    mockSwarm.refusal.mockResolvedValue("Swarm is not turned on for this Paperclip.");
+    mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "do it", nativeCommand: "swarm" });
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({ error: "Swarm is not turned on for this Paperclip.", code: "antigravity_swarm_unavailable" });
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an empty request", "", /no request/],
+    ["no request", "  ", /no request/],
+    ["a request that is too long", "x".repeat(16_001), /too long/],
+  ])("refuses a /swarm with %s at submit and posts nothing", async (_name, body, message) => {
+    mockSwarm.refusal.mockResolvedValue(null);
+    mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body, nativeCommand: "swarm" });
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({ error: expect.stringMatching(message), code: "antigravity_swarm_unavailable" });
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockSwarm.record).not.toHaveBeenCalled();
+  });
+
+  it("still rejects an empty ordinary comment with the validation error it always had", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "" });
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({ error: "Validation error",
+      details: [expect.objectContaining({ code: "too_small", minimum: 1, path: ["body"] })] });
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+  });
+
+  it("returns the original receipt for an accepted /swarm resent after the setting was turned off, starting nothing twice", async () => {
+    // The first send committed but its response was lost; then the swarm setting was turned off.
+    mockSwarm.refusal.mockResolvedValue("Swarm is not turned on for this Paperclip.");
+    const issue = makeIssue("todo");
+    mockIssueService.getById.mockResolvedValue(issue);
+    const selectFrom = mockDbSelectFrom.getMockImplementation()!;
+    mockDbSelectFrom.mockImplementation((table) => getTableName(table as Parameters<typeof getTableName>[0]) === "issue_comments"
+      ? { where: vi.fn(() => Object.assign(Promise.resolve([{ id: "comment-1" }]), { for: async () => [{ id: "comment-1" }] })) } as any
+      : getTableName(table as Parameters<typeof getTableName>[0]) === "activity_log" ? { where: async () => [{ id: "activity-1" }] } as any : selectFrom(table));
+    const response = await request(await installActor(createApp())).post(`/api/issues/${issue.id}/comments`)
+      .send({ body: "two helpers", nativeCommand: "swarm", clientRequestId: "77777777-7777-4777-8777-777777777777" });
+    expect(response.status).toBe(201);
+    expect(response.body.id).toBe("comment-1");
+    // The resent receipt carries the same marker as the first send, from the stored record.
+    expect(response.body.nativeCommand).toBe("swarm");
+    expect(mockSwarm.markers).toHaveBeenCalledWith(expect.anything(), issue.companyId, issue.id, [expect.objectContaining({ id: "comment-1" })]);
+    expect(mockSwarm.record).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("accepts a swarm request only from a signed-in user", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("todo"));
+    const res = await request(await installActor(createApp(), { type: "agent", agentId: "33333333-3333-4333-8333-333333333333", companyId: "company-1" }))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "do it", nativeCommand: "swarm" });
+    expect(res.status).toBe(403);
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
   it("moves in-progress issues with a scheduled retry back to todo via POST human comments", async () => {
@@ -2430,6 +2614,7 @@ describe("issue comment reopen routes", () => {
         actorAgentId: "22222222-2222-4222-8222-222222222222",
         actorUserId: null,
       }),
+      mockTx,
     );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
@@ -4017,6 +4202,88 @@ describe("issue comment reopen routes", () => {
         }),
       ),
     );
+  });
+
+  it("wakes the implementer's manager with execution_review_loop_escalated when agent rounds run out", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const executorAgentId = "22222222-2222-4222-8222-222222222222";
+    const managerAgentId = "44444444-4444-4444-8444-444444444444";
+    const policy = await normalizePolicy({
+      stages: [
+        {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerAgentId }],
+        },
+      ],
+    })!;
+    const issue = {
+      ...makeIssue("todo"),
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: executorAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+      },
+    };
+    mockLoadReviewEscalationManager.mockResolvedValue({
+      reviewEscalationManager: { type: "agent", agentId: managerAgentId, userId: null },
+    });
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }),
+    );
+
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "run-2",
+      }),
+    )
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ status: "in_progress", comment: "P1 still open after three rounds" });
+
+    expect(res.status).toBe(200);
+    expect(mockLoadReviewEscalationManager).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ actorAgentId: reviewerAgentId }),
+    );
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      expect.objectContaining({ status: "in_progress", assigneeAgentId: managerAgentId }),
+      expect.anything(),
+    );
+    await waitForWakeup(() =>
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        managerAgentId,
+        expect.objectContaining({
+          reason: "execution_review_loop_escalated",
+          payload: expect.objectContaining({
+            executionStage: expect.objectContaining({
+              wakeRole: "manager",
+              lastDecisionOutcome: "changes_requested",
+              returnAssignee: expect.objectContaining({ agentId: executorAgentId }),
+            }),
+          }),
+        }),
+      ),
+    );
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
   });
 
   describe("review approval with delivery outstanding (APP-306)", () => {

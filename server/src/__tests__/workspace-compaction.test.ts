@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WORKSPACE_COMPACTION_TRASH_DIR,
   deleteWorkspaceCompactionTrash,
@@ -11,6 +11,7 @@ import {
   isLinkedGitWorktree,
   moveWorkspaceDirsToTrash,
   purgeStaleWorkspaceCompactionTrash,
+  removeWorkspaceDirsUnderPressure,
   restoreWorkspaceDirsFromTrash,
 } from "../services/workspace-compaction.ts";
 
@@ -158,6 +159,51 @@ describe("findRegenerableWorkspaceDirs", () => {
     await write(path.join(worktreePath, "src/index.ts"));
     expect(await findRegenerableWorkspaceDirs(worktreePath)).toEqual([]);
   });
+
+  it("finds ignored provider-assets and Python cache directories while protecting tracked files", async () => {
+    const { worktreePath } = await createRepoWithWorktree([
+      "/server/provider-assets/",
+      "/packages/paperclip-runner/provider-assets/",
+      "__pycache__/",
+      ".pytest_cache/",
+      ".mypy_cache/",
+      ".ruff_cache/",
+      "tracked-pkg/provider-assets/",
+      "tracked-py/__pycache__/",
+    ]);
+    await write(path.join(worktreePath, "server/provider-assets/copilot/linux-x64/bin"));
+    await write(path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/linux-x64/bin"));
+    await write(path.join(worktreePath, "scripts/__pycache__/runner.cpython-312.pyc"));
+    await write(path.join(worktreePath, ".pytest_cache/v/cache/nodeids"));
+    await write(path.join(worktreePath, ".mypy_cache/3.12/app.meta.json"));
+    await write(path.join(worktreePath, ".ruff_cache/0.8.0/index"));
+    // Non-gitignored provider-assets is source, not regenerable.
+    await write(path.join(worktreePath, "custom/provider-assets/keep.txt"));
+    // Ignored directories containing force-added tracked files stay untouched.
+    await write(path.join(worktreePath, "tracked-pkg/provider-assets/manifest.json"));
+    await git(worktreePath, ["add", "-f", "tracked-pkg/provider-assets/manifest.json"]);
+    await write(path.join(worktreePath, "tracked-py/__pycache__/pinned.pyc"));
+    await git(worktreePath, ["add", "-f", "tracked-py/__pycache__/pinned.pyc"]);
+
+    const dirs = (await findRegenerableWorkspaceDirs(worktreePath)).sort();
+    expect(dirs).toEqual([
+      ".mypy_cache",
+      ".pytest_cache",
+      ".ruff_cache",
+      "packages/paperclip-runner/provider-assets",
+      "scripts/__pycache__",
+      "server/provider-assets",
+    ]);
+
+    const move = await moveWorkspaceDirsToTrash(worktreePath, dirs);
+    await deleteWorkspaceCompactionTrash(move.trashDir);
+    await expect(fs.access(path.join(worktreePath, "server/provider-assets"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "scripts/__pycache__"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "custom/provider-assets/keep.txt"))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(worktreePath, "tracked-pkg/provider-assets/manifest.json"))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(worktreePath, "tracked-py/__pycache__/pinned.pyc"))).resolves.toBeUndefined();
+  });
 });
 
 describe("isLinkedGitWorktree", () => {
@@ -210,5 +256,52 @@ describe("compaction trash", () => {
     await purgeStaleWorkspaceCompactionTrash(parent, 60 * 60 * 1000);
     await expect(fs.access(stale)).rejects.toThrow();
     await expect(fs.access(fresh)).resolves.toBeUndefined();
+  });
+});
+
+describe("removeWorkspaceDirsUnderPressure", () => {
+  it("removes gitignored provider-assets and reports reclaimed bytes while preserving source files", async () => {
+    const { worktreePath } = await createRepoWithWorktree([
+      "packages/paperclip-runner/provider-assets/",
+      "**/__pycache__/",
+    ]);
+    await write(path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/bin"), "x".repeat(8192));
+    await write(path.join(worktreePath, "scripts/__pycache__/mod.pyc"), "y".repeat(4096));
+    await write(path.join(worktreePath, "untracked-note.txt"), "keep me\n");
+
+    const dirs = (await findRegenerableWorkspaceDirs(worktreePath)).sort();
+    expect(dirs).toEqual(["packages/paperclip-runner/provider-assets", "scripts/__pycache__"]);
+
+    const dry = await removeWorkspaceDirsUnderPressure(worktreePath, dirs, { dryRun: true });
+    expect(dry.removedPaths).toEqual(dirs);
+    expect(dry.reclaimedBytes).toBeGreaterThan(0);
+    await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).resolves.toBeUndefined();
+
+    const actual = await removeWorkspaceDirsUnderPressure(worktreePath, dirs);
+    expect(actual.removedPaths).toEqual(dirs);
+    expect(actual.reclaimedBytes).toBeGreaterThan(0);
+    await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "scripts/__pycache__"))).rejects.toThrow();
+    expect(await fs.readFile(path.join(worktreePath, "untracked-note.txt"), "utf8")).toBe("keep me\n");
+  });
+
+  it("falls back to direct removal on ENOSPC when creating compaction trash fails", async () => {
+    const { worktreePath } = await createRepoWithWorktree(["packages/paperclip-runner/provider-assets/"]);
+    const assetPath = path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/bin");
+    await write(assetPath, "z".repeat(8192));
+
+    const mkdirSpy = vi.spyOn(fs, "mkdir").mockRejectedValueOnce(
+      Object.assign(new Error("no space left on device"), { code: "ENOSPC" }),
+    );
+    try {
+      const removed = await removeWorkspaceDirsUnderPressure(worktreePath, [
+        "packages/paperclip-runner/provider-assets",
+      ]);
+      expect(removed.removedPaths).toEqual(["packages/paperclip-runner/provider-assets"]);
+      expect(removed.reclaimedBytes).toBeGreaterThan(0);
+      await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
+    } finally {
+      mkdirSpy.mockRestore();
+    }
   });
 });

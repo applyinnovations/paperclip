@@ -2688,6 +2688,182 @@ describe("review round circuit breaker", () => {
   });
 });
 
+describe("review loop escalation to the return assignee's manager", () => {
+  const policy = reviewOnlyPolicy();
+  const reviewStageId = policy.stages[0].id;
+  const manager = { type: "agent" as const, agentId: ctoAgentId, userId: null };
+
+  function exhaustedRoundIssue(stateOverrides: Record<string, unknown> = {}) {
+    return {
+      status: "in_review",
+      assigneeAgentId: qaAgentId,
+      assigneeUserId: null,
+      responsibleUserId: boardUserId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: qaAgentId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+        ...stateOverrides,
+      },
+    };
+  }
+
+  function requestChangesAtCap(reviewEscalationManager: typeof manager | null | undefined) {
+    return applyIssueExecutionPolicyTransition({
+      issue: exhaustedRoundIssue(),
+      policy,
+      decision: "request_changes",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "P1: migration still lacks a downgrade guard",
+      reviewEscalationManager,
+    });
+  }
+
+  it("hands the issue to the manager with the decision recorded and the counter reset", () => {
+    const result = requestChangesAtCap(manager);
+
+    expect(result.decision).toEqual({
+      stageId: reviewStageId,
+      stageType: "review",
+      outcome: "changes_requested",
+      body: "P1: migration still lacks a downgrade guard",
+    });
+    expect(result.workflowControlledAssignment).toBe(true);
+    expect(result.patch.status).toBe("in_progress");
+    expect(result.patch.assigneeAgentId).toBe(ctoAgentId);
+    expect(result.patch.assigneeUserId).toBeNull();
+    expect(result.patch.executionState).toMatchObject({
+      status: "changes_requested",
+      currentStageId: reviewStageId,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 0,
+    });
+  });
+
+  it("does not put the manager escalation under the human escalated hold", () => {
+    const escalated = requestChangesAtCap(manager);
+    // The manager hands the issue back to the implementer: no stage is
+    // active, so nothing re-asserts a hold or re-pends the review.
+    const handBack = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: ctoAgentId,
+        assigneeUserId: null,
+        responsibleUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: escalated.patch.executionState as Record<string, unknown>,
+      },
+      policy,
+      requestedAssigneePatch: { assigneeAgentId: coderAgentId },
+      actor: { agentId: ctoAgentId },
+    });
+    expect(handBack.patch).toEqual({});
+  });
+
+  it("gives a handed-back loop its full rounds again", () => {
+    const escalated = requestChangesAtCap(manager);
+    const resubmitted = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        responsibleUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: escalated.patch.executionState as Record<string, unknown>,
+      },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect(resubmitted.patch.status).toBe("in_review");
+    expect(resubmitted.patch.assigneeAgentId).toBe(qaAgentId);
+    expect(resubmitted.patch.executionState).toMatchObject({ status: "pending", changesRequestedCount: 0 });
+
+    const nextRound = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        responsibleUserId: boardUserId,
+        executionPolicy: policy,
+        executionState: resubmitted.patch.executionState as Record<string, unknown>,
+      },
+      policy,
+      decision: "request_changes",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "One more fix",
+      reviewEscalationManager: manager,
+    });
+    expect(nextRound.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(nextRound.patch.executionState).toMatchObject({ status: "changes_requested", changesRequestedCount: 1 });
+  });
+
+  it.each([
+    ["no manager was resolved (missing, paused or terminated)", null],
+    ["the caller did not resolve a manager", undefined],
+    ["the manager is the reviewer", { type: "agent" as const, agentId: qaAgentId, userId: null }],
+    ["the manager is the return assignee", { type: "agent" as const, agentId: coderAgentId, userId: null }],
+  ])("falls back to the responsible human when %s", (_label, reviewEscalationManager) => {
+    const result = requestChangesAtCap(reviewEscalationManager as typeof manager | null | undefined);
+
+    expect(result.patch.status).toBe("in_review");
+    expect(result.patch.assigneeAgentId).toBeNull();
+    expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.executionState).toMatchObject({
+      status: "pending",
+      currentParticipant: { type: "user", userId: boardUserId },
+      changesRequestedCount: 3,
+    });
+  });
+
+  it("leaves rounds below the cap with the implementer", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: exhaustedRoundIssue({ changesRequestedCount: 0 }),
+      policy,
+      decision: "request_changes",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Round one",
+      reviewEscalationManager: manager,
+    });
+    expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.executionState).toMatchObject({ status: "changes_requested", changesRequestedCount: 1 });
+  });
+
+  it("still resets the counter on a human decision", () => {
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        ...exhaustedRoundIssue({
+          currentParticipant: { type: "user", userId: boardUserId },
+          changesRequestedCount: 3,
+        }),
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+      },
+      policy,
+      decision: "request_changes",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      commentBody: "Human direction: split the migration",
+      reviewEscalationManager: manager,
+    });
+    expect(result.patch.assigneeAgentId).toBe(coderAgentId);
+    expect(result.patch.executionState).toMatchObject({ status: "changes_requested", changesRequestedCount: 0 });
+  });
+});
+
 describe("mandatory structured review decisions", () => {
   const policy = reviewOnlyPolicy();
   const stageId = policy.stages[0].id;
@@ -3446,6 +3622,83 @@ describe("executor is the only participant of a later stage", () => {
       actor: { agentId: coderAgentId },
     });
     expect(result.patch.status).toBe("in_review");
+  });
+
+  function changesRequestedState(policy: IssueExecutionPolicy, returnAssignee: IssueExecutionState["returnAssignee"]) {
+    return {
+      ...pendingReviewState(policy, returnAssignee),
+      status: "changes_requested",
+      lastDecisionOutcome: "changes_requested",
+    } satisfies IssueExecutionState;
+  }
+
+  // APP-4214: board submits → changes requested → reassigned to an agent → agent resubmits.
+  it("makes the reassigned assignee the executor when resubmitting after changes requested", () => {
+    const policy = boardApprovalPolicy();
+    const resubmit = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: changesRequestedState(policy, boardExecutor),
+      },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+      commentBody: "Addressed the review",
+    });
+    expect(resubmit.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+    const pending = resubmit.patch.executionState as IssueExecutionState;
+    expect(pending).toMatchObject({
+      status: "pending",
+      currentStageId: policy.stages[0].id,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+    });
+
+    const approve = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: pending,
+      },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: qaAgentId },
+      commentBody: "Looks good",
+    });
+    expect(approve.patch).toMatchObject({ status: "in_review", assigneeAgentId: null, assigneeUserId: boardUserId });
+    expect(approve.patch.executionState).toMatchObject({
+      status: "pending",
+      currentStageId: policy.stages[1].id,
+      currentParticipant: { type: "user", userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+    });
+  });
+
+  it("still rejects the resubmit when the board executor was not reassigned after changes requested", () => {
+    const policy = boardApprovalPolicy();
+    const error = captureError(() =>
+      applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: null,
+          assigneeUserId: boardUserId,
+          executionPolicy: policy,
+          executionState: changesRequestedState(policy, boardExecutor),
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { userId: boardUserId },
+        commentBody: "Addressed the review",
+      }),
+    );
+    expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
   });
 
   it("names the cause when the reviewer approves an issue already in the deadlock", () => {

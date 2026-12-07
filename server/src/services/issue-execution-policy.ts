@@ -18,6 +18,11 @@ import {
   parseReviewedSha,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
+import {
+  restoreAgentReturnAssigneePatch,
+  withChangesReturnAssignee,
+} from "./issue-execution-return-assignee.js";
 
 type AssigneeLike = {
   assigneeAgentId?: string | null;
@@ -74,6 +79,21 @@ type TransitionInput = {
   participantLoads?: ReadonlyMap<string, number>;
   /** Participants (by `stageParticipantKey`) that cannot be woken right now. */
   ineligibleParticipants?: ReadonlySet<string>;
+  /**
+   * Pull requests the server found linked to the issue (work products and
+   * GitHub PR references on the issue and in this request's comment). A
+   * `requireReviewedSha` stage waives `Reviewed-SHA` only when this is an
+   * empty list. Left undefined (not checked) it fails closed like a linked PR.
+   */
+  linkedPullRequests?: readonly string[];
+  /**
+   * The return assignee's manager (`reportsTo`), resolved by the caller when
+   * it is an agent that can be woken (not paused, terminated or pending
+   * approval). When an agent review stage exhausts its changes-requested
+   * rounds, the issue is handed to this agent before falling back to the
+   * responsible human. Left undefined, rounds escalate to the human.
+   */
+  reviewEscalationManager?: IssueExecutionStagePrincipal | null;
 };
 
 export type ExecutionPolicyDecisionLike = {
@@ -99,8 +119,10 @@ type TransitionResult = {
 
 /**
  * Consecutive agent-initiated changes-requested rounds tolerated on one stage
- * before the pending review escalates to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions always reset the counter.
+ * before the review loop escalates: to the return assignee's agent manager
+ * when one can be woken, otherwise to the responsible human. Policies can
+ * override via `maxReviewRounds`; human decisions and manager escalations
+ * reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -602,6 +624,23 @@ function reviewEscalationUserId(issue: IssueLike): string | null {
   return null;
 }
 
+/**
+ * The agent manager a review loop escalates to, when the caller resolved one
+ * that is neither the reviewer making the decision nor the implementer the
+ * loop keeps returning to.
+ */
+function reviewEscalationManager(
+  input: TransitionInput,
+  reviewer: IssueExecutionStagePrincipal | null,
+  returnAssignee: IssueExecutionStagePrincipal,
+): IssueExecutionStagePrincipal | null {
+  const manager = input.reviewEscalationManager;
+  if (manager?.type !== "agent" || !manager.agentId) return null;
+  if (returnAssignee.type !== "agent") return null;
+  if (principalsEqual(manager, reviewer) || principalsEqual(manager, returnAssignee)) return null;
+  return { type: "agent", agentId: manager.agentId, userId: null };
+}
+
 function findStageById(policy: IssueExecutionPolicy, stageId: string | null | undefined) {
   if (!stageId) return null;
   return policy.stages.find((stage) => stage.id === stageId) ?? null;
@@ -854,7 +893,7 @@ function buildStateWithCompletedStages(input: {
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
+    returnAssignee: input.returnAssignee ?? input.previous?.returnAssignee ?? null,
     reviewRequest: input.previous?.reviewRequest ?? null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -876,7 +915,7 @@ function buildSkippedStageCompletedState(input: {
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
-    returnAssignee: input.previous?.returnAssignee ?? input.returnAssignee,
+    returnAssignee: input.returnAssignee ?? input.previous?.returnAssignee ?? null,
     reviewRequest: null,
     completedStageIds: input.completedStageIds,
     lastDecisionId: input.previous?.lastDecisionId ?? null,
@@ -1171,6 +1210,16 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
+  const maybeRestoreAgentReturnAssignee = (leavingStage: boolean) =>
+    restoreAgentReturnAssigneePatch({
+      requestedStatus,
+      currentStatus: input.issue.status,
+      currentAssignee,
+      requestedAssigneePatch: input.requestedAssigneePatch,
+      existingState,
+      issue: input.issue,
+      leavingStage,
+    });
 
   if (requestedDecision !== undefined) {
     if (!activeStage) {
@@ -1196,6 +1245,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   if (!input.policy) {
     if (existingState) {
       patch.executionState = null;
+      const restored = maybeRestoreAgentReturnAssignee(true);
+      if (restored) {
+        Object.assign(patch, restored);
+        return { patch, workflowControlledAssignment: true };
+      }
       if (input.issue.status === "in_review" && existingState.returnAssignee) {
         patch.status = "in_progress";
         Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
@@ -1211,6 +1265,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus !== "cancelled"
   ) {
     patch.executionState = null;
+    const restored = maybeRestoreAgentReturnAssignee(false);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1239,6 +1298,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       requestedStatus,
       returnAssignee: existingState.returnAssignee,
     });
+    const restored = maybeRestoreAgentReturnAssignee(true);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1344,9 +1408,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         if (
           activeStage.type === "review" &&
           activeStage.requireReviewedSha === true &&
-          parseReviewedSha(input.commentBody) === null
+          parseReviewedSha(input.commentBody) === null &&
+          !waivesReviewedShaWithoutPullRequest(activeStage, input.commentBody, input.linkedPullRequests)
         ) {
-          throw unprocessable(REVIEWED_SHA_REQUIRED_MESSAGE, {
+          throw unprocessable(`${REVIEWED_SHA_REQUIRED_MESSAGE} ${REVIEWED_TARGET_NO_PR_HINT}`, {
             code: "reviewed_sha_required",
             stageId: activeStage.id,
             stageType: activeStage.type,
@@ -1426,6 +1491,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         requestedStatus !== "in_progress"
       ) {
         patch.executionState = null;
+        const restored = maybeRestoreAgentReturnAssignee(true);
+        if (restored) {
+          Object.assign(patch, restored);
+          return { patch, workflowControlledAssignment: true };
+        }
         return { patch };
       }
 
@@ -1449,7 +1519,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
           );
         }
-        if (!existingState?.returnAssignee) {
+        // APP-3503: a null return assignee falls back to the issue creator.
+        const changesState = withChangesReturnAssignee(existingState, input.issue);
+        if (!changesState) {
           throw unprocessable("This execution stage has no return assignee");
         }
         const decision = {
@@ -1461,8 +1533,25 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // Human decisions reset the round counter: the cap exists to stop
         // unattended agent↔agent ping-pong, not to limit human review.
         const actorIsHuman = actor?.type === "user";
-        const nextRounds = actorIsHuman ? 0 : (existingState.changesRequestedCount ?? 0) + 1;
+        const nextRounds = actorIsHuman ? 0 : (changesState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
+          const manager = reviewEscalationManager(input, actor, changesState.returnAssignee);
+          if (manager) {
+            // Rounds exhausted: hand the issue to the implementer's manager
+            // rather than the Board. The stage stays in changes_requested
+            // with the implementer as return assignee, so the manager can
+            // re-scope, reassign back (the implementer's resubmission
+            // re-pends the review), or cancel. The counter restarts here so a
+            // handed-back loop gets its full rounds again.
+            patch.status = "in_progress";
+            Object.assign(patch, patchForPrincipal(manager));
+            patch.executionState = buildChangesRequestedState(changesState, activeStage, 0);
+            return {
+              patch,
+              decision,
+              workflowControlledAssignment: true,
+            };
+          }
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
             // Rounds exhausted: keep the stage pending but hand it to the
@@ -1473,13 +1562,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             buildPendingStagePatch({
               patch,
               previous: {
-                ...existingState,
+                ...changesState,
                 lastDecisionOutcome: "changes_requested",
               },
               policy: input.policy,
               stage: activeStage,
               participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: existingState.returnAssignee,
+              returnAssignee: changesState.returnAssignee,
               reviewRequest: effectiveReviewRequest,
               changesRequestedCount: nextRounds,
             });
@@ -1491,8 +1580,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           }
         }
         patch.status = "in_progress";
-        Object.assign(patch, patchForPrincipal(existingState.returnAssignee));
-        patch.executionState = buildChangesRequestedState(existingState, activeStage, nextRounds);
+        Object.assign(patch, patchForPrincipal(changesState.returnAssignee));
+        patch.executionState = buildChangesRequestedState(changesState, activeStage, nextRounds);
         return {
           patch,
           decision,
@@ -1513,6 +1602,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     if (input.allowBoardOverride && attemptedStageAdvance) {
       if (requestedStatus !== undefined && requestedStatus !== "in_review") {
         patch.executionState = null;
+        const restored = maybeRestoreAgentReturnAssignee(true);
+        if (restored) {
+          Object.assign(patch, restored);
+          return { patch, workflowControlledAssignment: true };
+        }
         return { patch };
       }
       // Assignee-only override: the issue stays in_review, so clearing the
@@ -1576,6 +1670,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     requestedStatus === "in_review";
 
   if (!shouldStartWorkflow) {
+    const restored = maybeRestoreAgentReturnAssignee(false);
+    if (restored) {
+      Object.assign(patch, restored);
+      return { patch, workflowControlledAssignment: true };
+    }
     return { patch };
   }
 
@@ -1591,7 +1690,18 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       : nextPendingStage(input.policy, existingState);
   if (!pendingStage) return { patch };
 
-  const returnAssignee = existingState?.returnAssignee ?? currentAssignee;
+  // APP-3503: a missing return assignee falls back to the current assignee, then the actor.
+  // APP-4214: after changes were requested the issue is back with its executor, so if
+  // it has since been reassigned, whoever holds it now is the executor resubmitting the
+  // work. Keeping the previous executor would exclude the wrong principal and can leave
+  // a later stage unreachable (e.g. a Board submitter who is also the only approver).
+  const reassignedAfterChangesRequested =
+    existingState?.status === CHANGES_REQUESTED_STATUS &&
+    currentAssignee !== null &&
+    !principalsEqual(currentAssignee, existingState.returnAssignee);
+  const returnAssignee = reassignedAfterChangesRequested
+    ? currentAssignee
+    : existingState?.returnAssignee ?? currentAssignee ?? actor;
   const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
@@ -1747,7 +1857,22 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
   }
 
   if (stagePatch.executionState !== undefined || !monitorStatesEqual(currentMonitorState, targetMonitorState)) {
-    patch.executionState = executionStateWithMonitor(stageState, targetMonitorState);
+    const nextExecutionState = executionStateWithMonitor(stageState, targetMonitorState);
+    const previousDeferral =
+      !input.monitorExplicitlyUpdated &&
+      targetMonitorState?.status === "scheduled" &&
+      currentMonitorState?.status === "scheduled" &&
+      currentMonitorState.nextCheckAt === targetMonitorState.nextCheckAt &&
+      input.issue.executionState &&
+      typeof input.issue.executionState === "object" &&
+      !Array.isArray(input.issue.executionState) &&
+      "monitorDeferral" in input.issue.executionState
+        ? (input.issue.executionState as Record<string, unknown>).monitorDeferral
+        : undefined;
+    patch.executionState =
+      nextExecutionState && previousDeferral !== undefined
+        ? { ...nextExecutionState, monitorDeferral: previousDeferral }
+        : nextExecutionState;
   }
 
   return patch;
@@ -1860,6 +1985,61 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
   return stageResult;
 }
 
+/** Status decision reason when verified native work enters a configured review stage. */
+export const COMPLETION_REVIEW_STAGE_REASON = "execution_stage_review_required";
+/** Status decision reason when the configured review policy refuses the completion, as the route would. */
+export const COMPLETION_REVIEW_STAGE_REJECTED_REASON = "execution_stage_transition_rejected";
+
+export type CompletionReviewStageEntry =
+  | { kind: "none" }
+  | { kind: "starts"; patch: Record<string, unknown>; state: IssueExecutionState }
+  | { kind: "rejected"; message: string };
+
+/**
+ * What a worker's completion does to the task's configured execution policy,
+ * exactly as the issue route would apply `status: "done"`: start the next
+ * pending stage (with the monitor transition for the new assignee), leave the
+ * task free to close, or refuse the transition. Refusals fail closed.
+ */
+export function completionReviewStageEntry(issue: IssueLike, actorAgentId: string): CompletionReviewStageEntry {
+  let patch: Record<string, unknown>;
+  try {
+    const policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+    if (!policy) return { kind: "none" };
+    ({ patch } = applyIssueExecutionPolicyTransition({
+      issue, policy, previousPolicy: policy, requestedStatus: "done",
+      requestedAssigneePatch: {}, actor: { agentId: actorAgentId, userId: null },
+    }));
+  } catch (error) {
+    return { kind: "rejected", message: error instanceof Error ? error.message : String(error) };
+  }
+  const state = patch.executionState as IssueExecutionState | null | undefined;
+  if (patch.status !== "in_review" || state?.status !== "pending" || !state.currentParticipant) return { kind: "none" };
+  return { kind: "starts", patch, state };
+}
+
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {
   return { patch: applyMonitorTransition(input, {}) };
+}
+
+/**
+ * True when an issue is in `in_review` and its active pending execution stage
+ * is a read-only `review` stage owned by `agentId`. Unlike an implementation
+ * task parked in `in_review` waiting on a human reviewer, an interrupted or
+ * blocked run here belongs to the active agent reviewer.
+ */
+export function isActiveAgentReviewStage(
+  issue: Pick<IssueLike, "status" | "assigneeAgentId" | "assigneeUserId" | "executionState">,
+  agentId: string | null | undefined,
+): boolean {
+  if (issue.status !== "in_review" || !agentId || issue.assigneeUserId || issue.assigneeAgentId !== agentId) {
+    return false;
+  }
+  const state = parseIssueExecutionState(issue.executionState);
+  return (
+    state?.status === "pending" &&
+    state.currentStageType === "review" &&
+    state.currentParticipant?.type === "agent" &&
+    state.currentParticipant.agentId === agentId
+  );
 }

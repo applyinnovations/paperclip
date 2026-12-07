@@ -1,6 +1,9 @@
+import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
+import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { isPluginWakeRefusedError } from "./plugin-wake-refusal.js";
 /**
  * PluginWorkerManager — spawns and manages out-of-process plugin worker child
  * processes, routes JSON-RPC 2.0 calls over stdio, and handles lifecycle
@@ -28,6 +31,12 @@ import {
   SANDBOX_PROBE_MESSAGE_TYPE,
   type PluginWorkerSandboxPlan,
 } from "./plugin-worker-sandbox.js";
+import {
+  PluginWorkerMemoryMonitor,
+  pluginWorkerMemorySpawnArgs,
+  resolvePluginWorkerMemoryPolicy,
+  type PluginWorkerMemorySample,
+} from "./plugin-worker-memory.js";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -74,9 +83,11 @@ import {
   type LoginCommandKey,
 } from "./login-command.js";
 import { logger } from "../middleware/logger.js";
+import { redactPluginHostErrorMessage } from "./plugin-host-error-redaction.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { traceparentFromContextToken } from "../instrumentation.js";
+import { requiresCompanyContext } from "./plugin-invocation-company-calls.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -604,6 +615,7 @@ export type ExecuteLogSink = (
  * carries no command string, so a caller cannot select the command.
  */
 export interface LoginPtyOpenInput {
+  expiresAt?: string;
   /** The environment driver key. It routes the worker; it confers no command authority. */
   driverKey: string;
   companyId: string;
@@ -830,6 +842,8 @@ export interface WorkerDiagnostics {
   nextRestartAt: number | null;
   /** How the current worker process was sandboxed and what its startup probe saw. */
   sandbox?: WorkerSandboxReport | null;
+  /** The worker's last reported `process.memoryUsage()`, when sampling is on. */
+  memory?: PluginWorkerMemorySample | null;
 }
 
 /** One protected secret path the startup probe tried to open: `readable` or the error code. */
@@ -878,6 +892,10 @@ export function parseSandboxProbeMessage(message: unknown, expectedPaths: readon
  * for starting/stopping all workers and routing RPC calls.
  */
 export interface PluginWorkerManager {
+  /** Installs the loader's on-demand re-activation for plugins errored by activation timeouts. */
+  setActivationTimeoutRecovery?(handler: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null): void;
+  /** Whether a re-activation of a plugin errored by activation timeouts is now in flight. */
+  requestActivationTimeoutRecovery?(plugin: { id: string; status: string; lastError: string | null }): boolean;
   drainStartup?(contextId: string): Promise<void>;
   recoverStartupAcquisition?(contextId: string, creationOperationId: string): void;
   retireStartup?(contextId: string): Promise<void>;
@@ -998,11 +1016,12 @@ export function createPluginWorkerHandle(
   // Worker process state
   let childProcess: ChildProcess | null = null;
   let readline: ReadlineInterface | null = null;
-  let stderrReadline: ReadlineInterface | null = null;
   let status: WorkerStatus = "stopped";
   let startedAt: number | null = null;
   let stderrExcerpt = "";
   let sandboxReport: WorkerSandboxReport | null = null;
+  // Memory sampling, RSS ceiling and exit classification for the current process.
+  let memoryMonitor: PluginWorkerMemoryMonitor | null = null;
   let sandboxProbeArrived: Promise<void> = Promise.resolve();
 
   // Pending RPC requests awaiting a response
@@ -1329,36 +1348,43 @@ export function createPluginWorkerHandle(
   ): PluginInvocationScope | null {
     if (!isRecord(params)) return null;
 
+    if (method === "executeTool" && isRecord(params.runContext)) {
+      const companyId = readNonEmptyString(params.runContext.companyId);
+      const agentId = readNonEmptyString(params.runContext.agentId);
+      const runId = readNonEmptyString(params.runContext.runId);
+      return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
+    }
+    if (method === "performAction" && isRecord(params.actorContext)) {
+      const companyId = readNonEmptyString(params.actorContext.companyId);
+      const agentId = params.actorContext.type === "agent" ? readNonEmptyString(params.actorContext.agentId) : null;
+      const runId = readNonEmptyString(params.actorContext.runId);
+      return companyId ? { companyId, ...(agentId ? { agentOrigin: { agentId, runId } } : {}) } : null;
+    }
+
     const directCompanyId = readNonEmptyString(params.companyId);
     if (directCompanyId) {
       if (method === "resourceLifecycle" && params.resourceType === "project" && readNonEmptyString(params.resourceId)) {
         return { companyId: directCompanyId, projectGit: { projectId: params.resourceId as string } };
       }
-      if (method === "workspaceOperation" && isRecord(params.operation)) {
+      if ((method === "workspaceOperation" || method === "workspacePrepare") && isRecord(params.operation)) {
         const operation = params.operation;
         const source = operation.kind === "prepare" ? operation.source : operation.binding;
         const workspaceId = isRecord(source) ? readNonEmptyString(operation.kind === "prepare" ? source.id : source.projectWorkspaceId) : null;
         const projectId = readNonEmptyString(params.projectId);
         if (projectId && workspaceId && (operation.kind === "prepare" || operation.kind === "inspect" || operation.kind === "remove")) {
-          // Only foreground preparation may use a run. Maintenance uses project consent.
-          const runId = operation.kind === "prepare" ? readNonEmptyString(params.runId) : null;
-          const agentId = operation.kind === "prepare" ? readNonEmptyString(params.agentId) : null;
+          const executionWorkspaceId = readNonEmptyString(params.executionWorkspaceId);
+          // Reconciliation preserves the provider's request identity while Git uses project consent.
+          const foreground = operation.kind === "prepare" && !(executionWorkspaceId && isPluginWorkspaceReplay({
+            pluginId, companyId: directCompanyId, projectId, projectWorkspaceId: workspaceId, executionWorkspaceId,
+          }));
+          const runId = foreground ? readNonEmptyString(params.runId) : null;
+          const agentId = foreground ? readNonEmptyString(params.agentId) : null;
           if (Boolean(runId) !== Boolean(agentId)) return { companyId: directCompanyId };
           return { companyId: directCompanyId, projectGit: { projectId, workspaceId, operation: operation.kind,
             ...(runId && agentId ? { runId, agentId } : {}) } };
         }
       }
       return { companyId: directCompanyId };
-    }
-
-    if (method === "performAction" && isRecord(params.actorContext)) {
-      const companyId = readNonEmptyString(params.actorContext.companyId);
-      return companyId ? { companyId } : null;
-    }
-
-    if (method === "executeTool" && isRecord(params.runContext)) {
-      const companyId = readNonEmptyString(params.runContext.companyId);
-      return companyId ? { companyId } : null;
     }
 
     if (method === "onEvent" && isRecord(params.event)) {
@@ -1628,7 +1654,9 @@ export function createPluginWorkerHandle(
   type LoginPtyPreBindRecord = LoginPtyPreBindOutputRecord | LoginPtyPreBindExitRecord;
 
   interface LoginPtyRoute {
+    companyId: string;
     hostRouteId: string;
+    closePromise: Promise<void> | null;
     state: LoginPtyRouteState;
     workerSessionId: string | null;
     listener: ((chunk: string) => void) | null;
@@ -1690,11 +1718,11 @@ export function createPluginWorkerHandle(
   // that carries the exact host route identifier. An absent, malformed,
   // mismatched, or timed-out acknowledgement returns false, so the caller fails
   // closed.
-  async function closeLoginPtyTerminal(hostRouteId: string): Promise<boolean> {
+  async function closeLoginPtyTerminal(hostRouteId: string, companyId: string): Promise<boolean> {
     try {
       const ack = await callInternal(
         "loginPtyClose",
-        { hostRouteId },
+        { hostRouteId, companyId },
         loginPtyCloseTimeoutMs,
       );
       return isRecord(ack) && readNonEmptyString(ack.hostRouteId) === hostRouteId;
@@ -1711,6 +1739,9 @@ export function createPluginWorkerHandle(
   // every other route this worker still holds settles through the worker-exit
   // path that follows.
   async function terminalizeLoginPtyRoute(route: LoginPtyRoute): Promise<void> {
+    // A notification may already have started close. Every later disposer must
+    // join that acknowledgement before its owner can release the allocation.
+    if (route.closePromise) return route.closePromise;
     if (route.terminalized) return;
     route.terminalized = true;
     route.state = "closed";
@@ -1724,20 +1755,22 @@ export function createPluginWorkerHandle(
       loginPtyRoutesByWorkerSessionId.delete(route.workerSessionId);
     }
     releaseLoginPtyRouteSlot(route);
-    // A terminalized route reports a null exit code, which the runner treats as a
-    // failure.
+    route.closePromise = (async () => {
+      const confirmed = await closeLoginPtyTerminal(route.hostRouteId, route.companyId);
+      if (!confirmed) {
+        // The worker did not acknowledge the close, so the host cannot prove the
+        // terminal is gone. Retire the worker before any reuse.
+        log.error(
+          { pluginId },
+          "login pseudo-terminal close not acknowledged; retiring worker",
+        );
+        retireWorkerProcess();
+      }
+    })();
+    // Report failure promptly, but retain the shared close barrier so the
+    // runner's following dispose waits for confirmed stop (or worker retirement).
     settleRouteWait(route, { exitCode: null });
-    const confirmed = await closeLoginPtyTerminal(route.hostRouteId);
-    if (!confirmed) {
-      // The worker did not acknowledge the close, so the host cannot prove the
-      // terminal is gone. Fail closed: retire the worker before any reuse. This
-      // also settles and clears every other route the worker still holds.
-      log.error(
-        { pluginId },
-        "login pseudo-terminal close not acknowledged; retiring worker",
-      );
-      retireWorkerProcess();
-    }
+    return route.closePromise;
   }
 
   // Resolve one login pseudo-terminal notification to its route. Return null
@@ -1984,7 +2017,9 @@ export function createPluginWorkerHandle(
       settleWait = resolve;
     });
     const route: LoginPtyRoute = {
+      companyId: input.companyId,
       hostRouteId,
+      closePromise: null,
       state: "reserved",
       workerSessionId: null,
       listener: null,
@@ -2021,6 +2056,7 @@ export function createPluginWorkerHandle(
           providerLeaseId: input.providerLeaseId,
           loginCommandKey: input.loginCommandKey,
           sessionHome: input.sessionHome,
+          ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
         },
         loginPtyOpenTimeoutMs,
       );
@@ -2065,9 +2101,9 @@ export function createPluginWorkerHandle(
         if (route.state !== "open" || !sid) return;
         void callInternal(
           "loginPtyInput",
-          { workerSessionId: sid, data },
+          { companyId: route.companyId, workerSessionId: sid, data, inputId: randomUUID() },
           loginPtyOpenTimeoutMs,
-        ).catch(() => {});
+        ).catch(() => terminalizeLoginPtyRoute(route));
       },
       wait(): Promise<{ exitCode: number | null }> {
         return waitPromise;
@@ -2077,7 +2113,7 @@ export function createPluginWorkerHandle(
         if (!sid) return;
         void callInternal(
           "loginPtyStop",
-          { workerSessionId: sid },
+          { companyId: route.companyId, workerSessionId: sid },
           loginPtyOpenTimeoutMs,
         ).catch(() => {});
       },
@@ -2896,6 +2932,9 @@ export function createPluginWorkerHandle(
       (message as { paperclipInvocationId?: unknown }).paperclipInvocationId,
     );
     if (!invocationId) {
+      if (Array.from(activeInvocations.values()).some(entry => entry.scope.agentOrigin)) {
+        return { invalidInvocationScope: true };
+      }
       // No host-issued invocation is being echoed. This is a genuinely
       // proactive worker→host call (timer/loop). If it references a company the
       // plugin is authorized to act on proactively, resolve it to that
@@ -2976,21 +3015,43 @@ export function createPluginWorkerHandle(
     }
 
     try {
-      const result = await handler(request.params, contextForWorkerMessage(request));
+      const context = contextForWorkerMessage(request);
+      // An invalid scope denies only calls that act on company data.
+      if (context.invalidInvocationScope && requiresCompanyContext(method, request.params)) throw Object.assign(new Error("Missing or unknown invocation scope"), {
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+      const source = context.invocationScope?.agentOrigin;
+      const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
+      const result = await withPluginInteractionOrigin(origin, () => handler(request.params, context));
       sendMessage({
         jsonrpc: JSONRPC_VERSION,
         id: request.id,
         result: result ?? null,
       });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      // Handlers and the libraries they wrap can echo their arguments (URLs,
+      // headers, bound query values) into the message, so scrub it before it
+      // reaches the log or the worker (APP-335).
+      const errorMessage = redactPluginHostErrorMessage(err instanceof Error ? err.message : String(err));
+      // An expected refusal (e.g. waking a blocked issue) is an outcome the
+      // plugin asked about, not a host fault: log it below `error` with the
+      // issue and reason, and hand the worker the typed data (APP-2766).
+      const wakeRefusal = isPluginWakeRefusedError(err) ? err.data : undefined;
+      if (wakeRefusal) {
+        log.info(
+          { method, issueId: wakeRefusal.issueId, code: wakeRefusal.reason, refusal: wakeRefusal, err: errorMessage },
+          "host handler refused wake request",
+        );
+      } else {
+        log.error({ method, err: errorMessage }, "host handler error");
+      }
       try {
         sendMessage(
           createErrorResponse(
             request.id,
             errorCodeForWorkerHostError(err),
             errorMessage,
+            wakeRefusal,
           ),
         );
       } catch {
@@ -3145,8 +3206,16 @@ export function createPluginWorkerHandle(
     // operator secret files such as GitHub App private keys. See
     // plugin-worker-sandbox.ts and PLUGIN_SPEC.md §12.6.
     // Every plan carries the complete execArgv, including --disable-sigusr1.
-    const execArgv = sandbox.execArgv;
-    Object.assign(workerEnv, sandbox.env);
+    // Memory containment (plugin-worker-memory.ts): a V8 heap cap and the
+    // memory-sample preload, appended after the sandbox's flags.
+    const memoryPolicy = resolvePluginWorkerMemoryPolicy({
+      pluginId,
+      pluginKey: options.manifest.id,
+      execArgv: sandbox.execArgv,
+    });
+    const memoryArgs = pluginWorkerMemorySpawnArgs(memoryPolicy);
+    const execArgv = [...sandbox.execArgv, ...memoryArgs.execArgv];
+    Object.assign(workerEnv, sandbox.env, memoryArgs.env);
 
     const child = fork(options.entrypointPath, [], {
       stdio: ["pipe", "pipe", "pipe", "ipc"],
@@ -3156,10 +3225,34 @@ export function createPluginWorkerHandle(
       detached: false,
     });
 
+    memoryMonitor = new PluginWorkerMemoryMonitor({
+      pluginId,
+      pluginKey: options.manifest.id,
+      policy: memoryPolicy,
+      log,
+      killForRssCeiling: () => {
+        // The exit is not intentional, so it takes the crash restart path.
+        if (childProcess !== child) return;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already gone; its exit event still runs the exit path.
+        }
+      },
+    });
+
     return child;
   }
 
   function attachStdioHandlers(child: ChildProcess): void {
+    const monitor = memoryMonitor;
+    if (monitor) {
+      child.on("message", (message) => monitor.handleMessage(message));
+      // `close` follows `exit` once stdio is drained, so the heap-exhaustion
+      // message on stderr has been seen by then.
+      child.once("close", () => monitor.reportExit());
+    }
+
     // Read NDJSON from stdout
     if (child.stdout) {
       readline = createInterface({ input: child.stdout });
@@ -3173,17 +3266,26 @@ export function createPluginWorkerHandle(
       child.stdin.on("close", () => {});
     }
 
-    // Capture stderr for logging
+    // Capture stderr for logging. The reader belongs to this process and lives
+    // until its stdio closes: Node can emit `exit` before stderr is drained, and
+    // V8's heap-exhaustion message often arrives in that gap. `handleProcessExit`
+    // must not close it, and a later process never shares it.
     if (child.stderr) {
-      stderrReadline = createInterface({ input: child.stderr });
-      stderrReadline.on("line", (line: string) => {
-        stderrExcerpt = appendStderrExcerpt(stderrExcerpt, line);
+      const stderrReader = createInterface({ input: child.stderr });
+      stderrReader.on("line", (line: string) => {
+        monitor?.noteStderrLine(line);
+        // A replacement process has its own excerpt; keep this one's lines out.
+        if (childProcess === child || childProcess === null) {
+          stderrExcerpt = appendStderrExcerpt(stderrExcerpt, line);
+        }
         log.warn({ stream: "stderr" }, `[plugin stderr] ${line}`);
       });
+      child.once("close", () => stderrReader.close());
     }
 
     // Handle process exit
     child.on("exit", (code, signal) => {
+      monitor?.noteExit(code, signal, !intentionalStop && !retirementPending);
       handleProcessExit(code, signal);
     });
 
@@ -3217,10 +3319,6 @@ export function createPluginWorkerHandle(
     if (readline) {
       readline.close();
       readline = null;
-    }
-    if (stderrReadline) {
-      stderrReadline.close();
-      stderrReadline = null;
     }
     childProcess = null;
     startedAt = null;
@@ -3502,7 +3600,7 @@ export function createPluginWorkerHandle(
       log.error({ err: msg }, "worker initialize failed");
       await killProcess();
       setStatus("crashed");
-      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`);
+      throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
     }
 
     // Startup probe: a sandboxed worker that can open a protected secret path
@@ -4071,6 +4169,7 @@ export function createPluginWorkerHandle(
         sandbox: sandboxReport
           ? { ...sandboxReport, protectedPathProbe: sandboxReport.protectedPathProbe?.map((r) => ({ ...r })) ?? null }
           : null,
+        memory: memoryMonitor?.sample ?? null,
       };
     },
   };
@@ -4214,7 +4313,14 @@ export function createPluginWorkerManager(
   const idleWorkerManifests = new WeakMap<PluginWorkerHandle, string>();
   const idleManagerGeneration = randomUUID();
   let nextIdleWorkerIdentity = 0;
+  let activationTimeoutRecovery: ((plugin: { id: string; status: string; lastError: string | null }) => boolean) | null = null;
   return {
+    setActivationTimeoutRecovery(handler) {
+      activationTimeoutRecovery = handler;
+    },
+    requestActivationTimeoutRecovery(plugin) {
+      return activationTimeoutRecovery?.(plugin) ?? false;
+    },
     onConfigApplied(listener) {
       configApplied.add(listener);
       return () => { configApplied.delete(listener); };

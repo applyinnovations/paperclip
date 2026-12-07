@@ -3,7 +3,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
   activityLog,
   agentWakeupRequests,
@@ -35,6 +36,26 @@ import {
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+// Lets one test make the host's heartbeat.wakeup throw a real fault; every
+// other test gets the real heartbeat service.
+const heartbeatWakeupFault = vi.hoisted(() => ({ error: null as Error | null }));
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return {
+        ...service,
+        wakeup: (...wakeArgs: Parameters<typeof service.wakeup>) => {
+          if (heartbeatWakeupFault.error) return Promise.reject(heartbeatWakeupFault.error);
+          return service.wakeup(...wakeArgs);
+        },
+      };
+    },
+  };
+});
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -157,6 +178,39 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     tempRoots.push(root);
     return root;
   }
+
+  it("pages plugin issues past the first page instead of silently returning an empty tail", async () => {
+    const { companyId } = await seedCompanyAndAgent();
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    for (let index = 0; index < 5; index += 1) {
+      await services.issues.create({
+        companyId,
+        title: `Issue ${index}`,
+        originKind: "plugin:paperclip.missions:page",
+      });
+    }
+
+    const params = { companyId, originKind: "plugin:paperclip.missions:page" };
+    const all = await services.issues.list(params);
+    expect(all).toHaveLength(5);
+
+    const page0 = await services.issues.list({ ...params, limit: 2, offset: 0 });
+    const page1 = await services.issues.list({ ...params, limit: 2, offset: 2 });
+    const page2 = await services.issues.list({ ...params, limit: 2, offset: 4 });
+    expect(page0).toEqual(all.slice(0, 2));
+    expect(page1).toEqual(all.slice(2, 4));
+    expect(page2).toEqual(all.slice(4, 5));
+
+    expect(await services.issues.list({ ...params, limit: 0 })).toEqual([]);
+    expect(await services.issues.list({ ...params, limit: 1, offset: 5 })).toEqual([]);
+
+    await expect(
+      services.issues.list({ ...params, limit: 0, assigneeAgentId: "invalid-id" }),
+    ).rejects.toThrow("assigneeAgentId must be a UUID or 'null'");
+    await expect(
+      services.issues.list({ ...params, limit: 1, assigneeAgentId: "invalid-id" }),
+    ).rejects.toThrow("assigneeAgentId must be a UUID or 'null'");
+  });
 
   it("returns plugin-safe execution workspace metadata scoped to the company", async () => {
     const { companyId } = await seedCompanyAndAgent();
@@ -727,7 +781,77 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
         companyId,
         reason: "mission_advance",
       }),
-    ).rejects.toThrow("Issue is blocked by unresolved blockers");
+    ).rejects.toMatchObject({
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Issue is blocked by unresolved blockers",
+      data: {
+        kind: "wake_refused",
+        reason: "blocked_by_unresolved_blockers",
+        issueId: blockedIssueId,
+        blockerIssueIds: [blockerIssueId],
+      },
+    });
+  });
+
+  it("refuses plugin wakeups for an issue whose assignee is paused as a typed agent_not_invokable refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Assigned to a paused agent",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const expected = {
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Agent is not invokable in its current state",
+      data: {
+        kind: "wake_refused",
+        reason: "agent_not_invokable",
+        issueId,
+        agentId,
+        agentBlockReason: "paused",
+      },
+    };
+    await expect(
+      services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+    await expect(
+      services.issues.requestWakeups({ issueIds: [issueId], companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+  });
+
+  it("rethrows a real fault from heartbeat.wakeup instead of turning it into a wake refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Wake hits a connection fault",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const fault = new Error("Connection terminated unexpectedly");
+    heartbeatWakeupFault.error = fault;
+    try {
+      const err = await services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }).then(
+        () => { throw new Error("expected failure"); },
+        (e: unknown) => e,
+      );
+      expect(err).toBe(fault);
+    } finally {
+      heartbeatWakeupFault.error = null;
+    }
   });
 
   it("narrows orchestration cost summaries by subtree and billing code", async () => {

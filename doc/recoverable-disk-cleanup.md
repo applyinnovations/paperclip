@@ -720,3 +720,118 @@ the old path. The workspace is
 rebuilt as a worktree of the shared clone at the standard location, with the saved commit
 and restore point imported and applied as before. Without a shared clone, the old
 behavior applies.
+
+## Disk watermark and worktree eviction
+
+Paperclip keeps the volume that holds `PAPERCLIP_HOME` below a hard watermark,
+however small that volume is. The worker runs on the shared delivery-work
+coordinator (queue `worktree-disk-watermark`) and does nothing on a timer
+unless an obligation is pending:
+
+- **Producers.** Every issue status change (for example to `blocked`) and
+  every execution workspace write already signals terminal-workspace work. Its
+  settlement wakes this worker, which starts a fresh pass over the workspace
+  table.
+- **Deadlines.** After a pass, the worker schedules its earliest real
+  obligation: the moment a workspace's WIP grace or idle window ends, a retry
+  for a refused push, eviction or `cleanup_failed` row (1 hour), or the end of
+  an unfinished pass. When none is owed, nothing is scheduled.
+- **Volume pressure (polling exception).** A filesystem gives no notification
+  when it fills, so while this process has local activity (a running agent
+  process, or tracked requests and deliveries) the worker re-reads `statfs`
+  every minute (`PAPERCLIP_DISK_WATERMARK_INTERVAL_SECONDS`, minimum 5). That
+  probe is one local syscall: it makes no database query or network call
+  unless the volume is above the high-water mark or another obligation is due.
+  An idle server writes nothing, so cannot fill its volume. The probe stops with
+  the activity and does not keep the server awake. While usage stays above the
+  high-water mark the worker keeps retrying every minute, because that
+  obligation is still unmet.
+
+Each run, in order:
+
+1. **Caps log directories.** `data/run-logs` (default 1 GiB,
+   `PAPERCLIP_RUN_LOGS_MAX_BYTES`) and `data/workspace-operation-logs` (default
+   256 MiB, `PAPERCLIP_WORKSPACE_OPERATION_LOGS_MAX_BYTES`) are hard caps,
+   enforced on every write. When an append would pass the budget, the writer
+   first removes the oldest closed files (those not written in the last 10
+   minutes). If live logs alone still fill the budget, the append is refused:
+   the rest of that run log is dropped, with one warning, and operation log
+   lines go to stderr. Each admitted append stays reserved until it lands on
+   disk, including across a prune that rescans the directory, so concurrent
+   writers cannot overshoot either. However long a log keeps growing, the
+   directory never passes its cap. Sizes accept `512MiB`, `2G` and so on; `0` disables a cap.
+   Run logs mirrored to object storage stay readable from the mirror. Under
+   volume pressure the worker also prunes both directories.
+2. **Retries `cleanup_failed` workspaces.** A cleanup that failed (for example
+   on a full disk) is retried after 30 minutes when the worktree is clean and
+   its HEAD is merged into the base or verified on the remote. Operators can
+   also retry one with `PATCH /api/execution-workspaces/:id`
+   `{"status":"archived"}`.
+3. **Evicts worktrees.** When `statfs` usage reaches
+   `PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT` (default 70), the worker ignores the
+   normal cooldowns and evicts least recently used idle worktrees, by issue
+   status: `done`/`cancelled`, then `backlog`, then `blocked`, then
+   `in_review`, until usage is below `PAPERCLIP_DISK_WATERMARK_LOW_PERCENT`
+   (default 50). Worktrees touched in the last
+   `PAPERCLIP_DISK_WATERMARK_MIN_IDLE_MINUTES` (default 10) are kept. Below the
+   watermark, worktrees with those statuses that have been idle for
+   `PAPERCLIP_WORKTREE_IDLE_EVICTION_MINUTES` (default 240; `0` disables) are
+   evicted. `todo` and `in_progress` worktrees, and any worktree with a queued
+   or running run, are never evicted.
+4. **Persists work in progress to GitHub.** Before an eviction, and for any
+   worktree idle for `PAPERCLIP_WORKTREE_WIP_GRACE_MINUTES` (default 15; `0`
+   disables the standalone pass), dirty or unpushed work is committed as
+   `wip(<ISSUE>): persist uncommitted work (...)` and pushed to the issue
+   branch, or to `wip/<ISSUE>-<sha>` when that push is rejected. Only agents
+   with the `write` GitHub token profile push; `review` and `read-only` roles
+   are skipped. Secret-like paths (`.env`, private keys, credential files),
+   files over 50 MB, added lines matching known token formats, a failing
+   repository hook, and a merge or rebase in progress all abort the commit
+   and leave the tree as it was. Before either push, every commit that is not
+   yet on the remote gets the same path, content and size checks. This covers
+   an earlier local commit, and a secret added and then deleted again. "On the
+   remote" means reachable from a tip that an authenticated `ls-remote` of the
+   push destination just listed (its default branch, the base branch and the
+   issue branch). Local remote-tracking refs are not trusted, because they can
+   belong to another remote or outlive a deleted branch. A listed branch tip
+   the clone does not have yet (for example a base branch that moved since the
+   worktree was created) is fetched as objects only, without moving any local
+   ref, so published history is not mistaken for outgoing. If the destination
+   cannot be listed, nothing is pushed and the attempt is retried later. More
+   than 500 unpublished commits are refused rather than pushed unchecked. The
+   base branch is never pushed to.
+
+   The pass reads the table in id order, at most 10 git actions per run, and
+   continues where it stopped. A workspace whose WIP is pushed or refused (for
+   example a read-only role or a secret) is not inspected again until its
+   activity changes. A transient failure is retried after an hour. So old
+   `todo`/`in_progress` workspaces or refused rows cannot starve later ones.
+
+Eviction uses the same verified expiration as
+[Git workspace restore points](#git-workspace-restore-points): it removes a
+worktree only when it can rebuild the exact contents from the shared `.git`
+store and GitHub, or from a restore point when
+`PAPERCLIP_GIT_RESTORE_POINTS_ENABLED=true`. The next run re-materializes
+the worktree. A dirty worktree that cannot be pushed and has no restore point
+stays on disk and is logged with its skip reason. Under volume pressure, if a
+terminal (`done`/`cancelled`) issue's restore point fails only with
+`restore_point_too_large` because of ignored files, eviction retries with a
+reduced restore point that drops ignored files while keeping all tracked,
+dirty, and untracked work (logging `restorePointReduced: true` and
+`droppedIgnoredBytes`); set
+`PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE=false` to disable
+that fallback. Non-terminal issues and oversized tracked/untracked changes
+always keep skipping.
+
+Logs: `execution_workspace.disk_watermark_eviction`,
+`execution_workspace.wip_persistence`, and a `disk watermark sweep` summary
+with the usage before and after. When the volume stays above the high-water
+mark and nothing can be evicted, `execution_workspace.disk_watermark_exhausted`
+is logged. Set `PAPERCLIP_DISK_WATERMARK_DRY_RUN=true` to log candidates
+without changing anything, or `PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED=false`
+to turn the worker off. `PAPERCLIP_DISK_WATERMARK_PATH` overrides the measured
+path (default: the instance root).
+
+Log writes for workspace operations never fail the operation: on `ENOSPC`,
+`EDQUOT` or a read-only log volume, the log line goes to the server's stderr
+instead, so a cleanup can still free space on a full disk.

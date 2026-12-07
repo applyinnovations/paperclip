@@ -16,6 +16,7 @@ import {
   PR_HEAD_CHECKS_STALE_REASON,
   parseApprovalListPreferences,
   parseReviewWrapperTitle,
+  reviewedCommitUrl,
   selectTargetPullRequest,
   splitApprovalBrief,
   DEFAULT_APPROVAL_LIST_PREFERENCES,
@@ -166,6 +167,33 @@ describe("headline + target PR", () => {
     expect(target?.number).toBe(7);
     expect(related.map((p) => p.number)).toEqual([3]);
     expect(deriveApprovalHeadline(payload as never)).toEqual({ headline: "Faster sync", isWrapper: true });
+  });
+
+  it("keeps the server's target-first order instead of preferring tracked PRs", () => {
+    const payload = { title: "Tighten egress", pullRequests: [pr(291), pr(290, { status: "open" })] };
+    expect(selectTargetPullRequest(payload as never).target?.number).toBe(291);
+  });
+
+  it("prefers the PR whose live head matches the Reviewed-SHA", () => {
+    const sha = "0479cab1d2e3f4a5b6c7d8e9f001122334455667";
+    const payload = {
+      title: "Tighten egress",
+      pullRequests: [pr(290), pr(291, { live: { headSha: sha } })],
+      latestReview: { reviewedSha: sha.slice(0, 7) },
+    };
+    const { target, related } = selectTargetPullRequest(payload as never);
+    expect(target?.number).toBe(291);
+    expect(related.map((p) => p.number)).toEqual([290]);
+  });
+
+  it("links the reviewed commit inside the target PR, else the repository", () => {
+    const sha = "0479cab1d2e3f4a5b6c7d8e9f001122334455667";
+    expect(reviewedCommitUrl(pr(291), sha)).toBe(`https://github.com/acme/app/pull/291/commits/${sha}`);
+    expect(reviewedCommitUrl({ url: "https://example.com/x", repository: "acme/app" }, sha)).toBe(
+      `https://github.com/acme/app/commit/${sha}`,
+    );
+    expect(reviewedCommitUrl(null, sha)).toBeNull();
+    expect(reviewedCommitUrl(pr(291), "not-a-sha")).toBeNull();
   });
 
   it("falls back to a concise subject when the PR title is just its ref", () => {

@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, ilike, inArray, isNull, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   externalObjects,
+  issueComments,
   issueExecutionDecisions,
   issueWorkProducts,
   issues,
+  projectWorkspaces,
   projects,
 } from "@paperclipai/db";
 import {
@@ -29,6 +31,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { runAfterResponse } from "./run-after-response.js";
 import {
   persistActivity,
   publishActivity,
@@ -51,6 +54,7 @@ import {
   withRecordedExecutionDecision,
 } from "./issue-execution-policy.js";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { linkedPullRequestsForReviewedShaWaiver } from "./issue-linked-pull-requests.js";
 import {
   executeIssuePostCommitActions,
   issueService,
@@ -61,6 +65,16 @@ import type { heartbeatService } from "./heartbeat.js";
 
 const GITHUB_PR_URL_RE =
   /https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\b/g;
+
+/**
+ * Shorthand PR refs: `owner/repo#123` or `repo#123`. The lookbehind keeps it
+ * from matching inside URLs and paths (`.../pull/42#issuecomment`).
+ */
+const GITHUB_PR_SHORTHAND_RE =
+  /(?<![A-Za-z0-9_.\-/#:])(?:([A-Za-z0-9_.-]+)\/)?([A-Za-z0-9_.-]+)#(\d+)\b/g;
+
+/** Newest PR-bearing comments considered per issue. */
+const MAX_PR_COMMENTS_PER_ISSUE = 50;
 
 function normalizePrUrl(url: string): string {
   return url.trim().replace(/\/+$/, "").toLowerCase();
@@ -174,6 +188,210 @@ export function extractPullRequestsFromText(
   return results;
 }
 
+function pullRequestFromRef(repository: string, num: number): IssueExecutionStageApprovalPullRequest {
+  return {
+    title: `${repository}#${num}`,
+    url: `https://github.com/${repository}/pull/${num}`,
+    repository: repository.toLowerCase(),
+    number: num,
+    status: null,
+    reviewState: null,
+  };
+}
+
+/** `owner/repo` from a GitHub remote (`https://github.com/o/r(.git)`, `git@github.com:o/r.git`). */
+export function parseGitHubRepository(repoUrl: string | null | undefined): string | null {
+  if (!repoUrl) return null;
+  const match = /github\.com[/:]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(repoUrl.trim());
+  return match ? `${match[1]}/${match[2]}`.toLowerCase() : null;
+}
+
+export interface PullRequestRefContext {
+  /** Fully qualified `owner/repo` names known for this issue (project repos, PR URLs). */
+  knownRepositories: ReadonlyArray<string>;
+  /** Owners that a bare `repo#123` may resolve against (the project's GitHub org). */
+  defaultOwners: ReadonlyArray<string>;
+}
+
+/**
+ * Full PR URLs plus shorthand `owner/repo#123` / `repo#123` refs, in the order
+ * they appear in the text. A bare `repo#123` resolves only against a known
+ * repository of that name or a single unambiguous default owner.
+ */
+export function extractPullRequestRefsFromText(
+  text: string | null | undefined,
+  context: PullRequestRefContext,
+): IssueExecutionStageApprovalPullRequest[] {
+  if (!text) return [];
+  const known = new Map<string, string>();
+  for (const repository of context.knownRepositories) {
+    const lower = repository.toLowerCase();
+    const name = lower.split("/")[1];
+    if (!name) continue;
+    // A repo name shared by two owners is ambiguous: do not guess.
+    known.set(name, known.has(name) && known.get(name) !== lower ? "" : lower);
+  }
+  const owners = [...new Set(context.defaultOwners.map((owner) => owner.toLowerCase()))];
+
+  const found: Array<{ index: number; pr: IssueExecutionStageApprovalPullRequest }> = [];
+  for (const match of text.matchAll(GITHUB_PR_URL_RE)) {
+    const num = Number(match[2]);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    found.push({ index: match.index ?? 0, pr: pullRequestFromRef(match[1]!, num) });
+  }
+  for (const match of text.matchAll(GITHUB_PR_SHORTHAND_RE)) {
+    const num = Number(match[3]);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    const owner = match[1]?.toLowerCase();
+    const name = match[2]!.toLowerCase();
+    let repository: string | null = null;
+    if (owner) {
+      repository = `${owner}/${name}`;
+    } else if (known.has(name)) {
+      // Known name: use it, or skip if it is ambiguous (""). Never fall back
+      // to the default owner for a name we know belongs to several owners.
+      repository = known.get(name) || null;
+    } else if (owners.length === 1) {
+      repository = `${owners[0]}/${name}`;
+    }
+    if (!repository) continue;
+    found.push({ index: match.index ?? 0, pr: pullRequestFromRef(repository, num) });
+  }
+  found.sort((a, b) => a.index - b.index);
+
+  const seen = new Set<string>();
+  const results: IssueExecutionStageApprovalPullRequest[] = [];
+  for (const { pr } of found) {
+    const key = normalizePrUrl(pr.url);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(pr);
+  }
+  return results;
+}
+
+function shaMatches(headSha: string | null | undefined, reviewedSha: string | null | undefined): boolean {
+  if (!headSha || !reviewedSha) return false;
+  const a = headSha.trim().toLowerCase();
+  const b = reviewedSha.trim().toLowerCase();
+  if (a.length < 7 || b.length < 7) return false;
+  return a.startsWith(b) || b.startsWith(a);
+}
+
+export interface ApprovalPullRequestSources {
+  /** Latest review / approval brief: names the PR actually being approved. */
+  reviewBody: string | null | undefined;
+  workProducts: ReadonlyArray<{
+    title: string | null;
+    url: string | null;
+    status: string | null;
+    reviewState: string | null;
+    metadata?: Record<string, unknown> | null;
+  }>;
+  /** Issue comment bodies, newest first. */
+  commentBodies: ReadonlyArray<string>;
+  /** Issue description: background / related PRs only. */
+  description: string | null | undefined;
+  reviewedSha: string | null | undefined;
+  refContext: PullRequestRefContext;
+  liveByExternalId?: ReadonlyMap<string, IssueExecutionStageApprovalPullRequestLive>;
+}
+
+/** Repositories named by full PR URLs in any source, for resolving `repo#123`. */
+export function collectKnownPullRequestRepositories(sources: {
+  texts: ReadonlyArray<string | null | undefined>;
+  workProductUrls: ReadonlyArray<string | null | undefined>;
+}): string[] {
+  const repos = new Set<string>();
+  for (const url of sources.workProductUrls) {
+    const parsed = url ? parseGitHubPrRef(url) : null;
+    if (parsed) repos.add(parsed.repository);
+  }
+  for (const pr of extractPullRequestsFromText(sources.texts)) {
+    if (pr.repository) repos.add(pr.repository);
+  }
+  return [...repos];
+}
+
+/**
+ * The approval's PR list, target first. Priority: the PR whose live head SHA
+ * equals the Reviewed-SHA, then PRs cited in the latest review, then work
+ * products, then PRs posted in comments (newest first), and last the PRs the
+ * description mentions as background. No source can drop another's PR.
+ */
+export function buildApprovalPullRequests(
+  sources: ApprovalPullRequestSources,
+): IssueExecutionStageApprovalPullRequest[] {
+  const prMap = new Map<string, IssueExecutionStageApprovalPullRequest>();
+  const add = (pr: IssueExecutionStageApprovalPullRequest) => {
+    const key = normalizePrUrl(pr.url);
+    const existing = prMap.get(key);
+    if (!existing) {
+      prMap.set(key, pr);
+      return;
+    }
+    // Keep the earlier (higher-priority) position but prefer tracked work-product data.
+    if (existing.status === null && pr.status !== null) prMap.set(key, { ...pr });
+  };
+
+  for (const pr of extractPullRequestRefsFromText(sources.reviewBody, sources.refContext)) add(pr);
+  const workProductHeadShas = new Map<string, string>();
+  for (const wp of sources.workProducts) {
+    if (!wp.url) continue;
+    const parsed = parseGitHubPrRef(wp.url);
+    const pr: IssueExecutionStageApprovalPullRequest = {
+      title: wp.title || (parsed ? `${parsed.repository}#${parsed.number}` : wp.url),
+      url: parsed ? `https://github.com/${parsed.repository}/pull/${parsed.number}` : wp.url,
+      repository: parsed?.repository ?? null,
+      number: parsed?.number ?? null,
+      status: wp.status ?? null,
+      reviewState: wp.reviewState ?? null,
+    };
+    const headSha = wp.metadata?.headSha;
+    if (typeof headSha === "string" && headSha) workProductHeadShas.set(normalizePrUrl(pr.url), headSha);
+    add(pr);
+  }
+  for (const body of sources.commentBodies) {
+    for (const pr of extractPullRequestsFromText([body])) add(pr);
+  }
+  for (const pr of extractPullRequestsFromText([sources.description])) add(pr);
+
+  const withLive = [...prMap.values()].map((pr) => {
+    const externalId = githubPullExternalId(pr);
+    const live = externalId ? sources.liveByExternalId?.get(externalId) : undefined;
+    return { ...pr, live: live ?? null };
+  });
+
+  if (sources.reviewedSha) {
+    const targetIndex = withLive.findIndex(
+      (pr) =>
+        shaMatches(pr.live?.headSha, sources.reviewedSha) ||
+        shaMatches(workProductHeadShas.get(normalizePrUrl(pr.url)), sources.reviewedSha),
+    );
+    if (targetIndex > 0) {
+      const [target] = withLive.splice(targetIndex, 1);
+      withLive.unshift(target!);
+    }
+  }
+  return withLive;
+}
+
+/**
+ * A review stage handed to a human after an agent requested changes — the
+ * exhausted agent review loop with no agent manager to escalate to. The
+ * reviewer did not approve, so this is never a Board approval card; the human
+ * still sees it as an issue assigned to them. A human's own changes request
+ * resets `changesRequestedCount`, so a resubmission they asked for still shows.
+ */
+export function isChangesRequestedReviewHandoff(state: IssueExecutionState | null | undefined): boolean {
+  return (
+    state?.status === "pending" &&
+    state.currentStageType === "review" &&
+    state.lastDecisionOutcome === "changes_requested" &&
+    (state.changesRequestedCount ?? 0) > 0
+  );
+}
+
 export function isPendingHumanExecutionStage(
   issue: { status: string; executionState: unknown },
 ): {
@@ -192,6 +410,7 @@ export function isPendingHumanExecutionStage(
   if (state.currentParticipant?.type !== "user" || !state.currentParticipant.userId) {
     return null;
   }
+  if (isChangesRequestedReviewHandoff(state)) return null;
   return {
     state,
     stageId: state.currentStageId,
@@ -374,51 +593,6 @@ export async function listPendingExecutionStageApprovals(
 
   const projectNameById = new Map(projectRows.map((row) => [row.id, row.name]));
 
-  // Live PR state (mergeability / CI) from cached GitHub snapshots. A PR without
-  // a snapshot keeps live=null and is treated as unknown CI by readiness.
-  const prExternalIds = new Set<string>();
-  for (const entry of pending) {
-    for (const wp of workProductsByIssueId.get(entry.row.id) ?? []) {
-      const parsed = wp.url ? parseGitHubPrRef(wp.url) : null;
-      const id = parsed ? githubPullExternalId(parsed) : null;
-      if (id) prExternalIds.add(id);
-    }
-    for (const pr of extractPullRequestsFromText([entry.row.description])) {
-      const id = githubPullExternalId(pr);
-      if (id) prExternalIds.add(id);
-    }
-    for (const decision of decisionsByIssueId.get(entry.row.id) ?? []) {
-      for (const pr of extractPullRequestsFromText([decision.body])) {
-        const id = githubPullExternalId(pr);
-        if (id) prExternalIds.add(id);
-      }
-    }
-  }
-  const liveRows =
-    prExternalIds.size > 0
-      ? await db
-          .select({
-            externalId: externalObjects.externalId,
-            statusKey: externalObjects.statusKey,
-            data: externalObjects.data,
-            lastResolvedAt: externalObjects.lastResolvedAt,
-          })
-          .from(externalObjects)
-          .where(
-            and(
-              eq(externalObjects.companyId, companyId),
-              eq(externalObjects.providerKey, "github"),
-              eq(externalObjects.objectType, "pull_request"),
-              inArray(externalObjects.externalId, [...prExternalIds]),
-            ),
-          )
-      : [];
-  const liveByExternalId = new Map<string, IssueExecutionStageApprovalPullRequestLive>();
-  for (const row of liveRows) {
-    const key = row.externalId.toLowerCase();
-    if (!liveByExternalId.has(key)) liveByExternalId.set(key, toPullRequestLiveState(row));
-  }
-
   const agentIds = new Set<string>();
   for (const entry of pending) {
     if (entry.state.returnAssignee?.type === "agent" && entry.state.returnAssignee.agentId) {
@@ -491,6 +665,119 @@ export async function listPendingExecutionStageApprovals(
     }
   }
 
+  // Comments are where implementers, reviewers and the GitHub plugin post the
+  // actual PR URL; only bodies that contain one are loaded.
+  const commentRows = await db
+    .select({ issueId: issueComments.issueId, body: issueComments.body })
+    .from(issueComments)
+    .where(
+      and(
+        eq(issueComments.companyId, companyId),
+        inArray(issueComments.issueId, issueIds),
+        isNull(issueComments.deletedAt),
+        ilike(issueComments.body, "%github.com/%/pull/%"),
+      ),
+    )
+    .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+  const commentBodiesByIssueId = new Map<string, string[]>();
+  for (const row of commentRows) {
+    const existing = commentBodiesByIssueId.get(row.issueId);
+    if (!existing) commentBodiesByIssueId.set(row.issueId, [row.body]);
+    else if (existing.length < MAX_PR_COMMENTS_PER_ISSUE) existing.push(row.body);
+  }
+
+  // The project's GitHub repos resolve shorthand `repo#123` refs in a review.
+  const projectRepoRows =
+    projectIds.length > 0
+      ? await db
+          .select({ projectId: projectWorkspaces.projectId, repoUrl: projectWorkspaces.repoUrl })
+          .from(projectWorkspaces)
+          .where(
+            and(
+              eq(projectWorkspaces.companyId, companyId),
+              inArray(projectWorkspaces.projectId, projectIds),
+            ),
+          )
+      : [];
+  const projectReposByProjectId = new Map<string, string[]>();
+  for (const row of projectRepoRows) {
+    const repository = parseGitHubRepository(row.repoUrl);
+    if (!repository) continue;
+    const existing = projectReposByProjectId.get(row.projectId);
+    if (existing) existing.push(repository);
+    else projectReposByProjectId.set(row.projectId, [repository]);
+  }
+
+  const reviewedShaByIssueId = new Map<string, string | null>();
+  const prSourcesByIssueId = new Map<string, Omit<ApprovalPullRequestSources, "liveByExternalId">>();
+  const prExternalIds = new Set<string>();
+  for (const entry of pending) {
+    const selectedDecision = selectedDecisionByIssueId.get(entry.row.id) ?? null;
+    const reviewedSha = selectedDecision
+      ? (parseReviewedSha(selectedDecision.body) ??
+        attestedShaByDecisionId.get(selectedDecision.id) ??
+        null)
+      : null;
+    reviewedShaByIssueId.set(entry.row.id, reviewedSha);
+    const workProducts = workProductsByIssueId.get(entry.row.id) ?? [];
+    const commentBodies = commentBodiesByIssueId.get(entry.row.id) ?? [];
+    const projectRepos = entry.row.projectId
+      ? (projectReposByProjectId.get(entry.row.projectId) ?? [])
+      : [];
+    const knownRepositories = [
+      ...new Set([
+        ...projectRepos,
+        ...collectKnownPullRequestRepositories({
+          texts: [selectedDecision?.body, ...commentBodies, entry.row.description],
+          workProductUrls: workProducts.map((wp) => wp.url),
+        }),
+      ]),
+    ];
+    const sources: Omit<ApprovalPullRequestSources, "liveByExternalId"> = {
+      reviewBody: selectedDecision?.body ?? null,
+      workProducts,
+      commentBodies,
+      description: entry.row.description,
+      reviewedSha,
+      refContext: {
+        knownRepositories,
+        defaultOwners: projectRepos.map((repository) => repository.split("/")[0]!),
+      },
+    };
+    prSourcesByIssueId.set(entry.row.id, sources);
+    for (const pr of buildApprovalPullRequests(sources)) {
+      const id = githubPullExternalId(pr);
+      if (id) prExternalIds.add(id);
+    }
+  }
+
+  // Live PR state (mergeability / CI) from cached GitHub snapshots. A PR without
+  // a snapshot keeps live=null and is treated as unknown CI by readiness.
+  const liveRows =
+    prExternalIds.size > 0
+      ? await db
+          .select({
+            externalId: externalObjects.externalId,
+            statusKey: externalObjects.statusKey,
+            data: externalObjects.data,
+            lastResolvedAt: externalObjects.lastResolvedAt,
+          })
+          .from(externalObjects)
+          .where(
+            and(
+              eq(externalObjects.companyId, companyId),
+              eq(externalObjects.providerKey, "github"),
+              eq(externalObjects.objectType, "pull_request"),
+              inArray(externalObjects.externalId, [...prExternalIds]),
+            ),
+          )
+      : [];
+  const liveByExternalId = new Map<string, IssueExecutionStageApprovalPullRequestLive>();
+  for (const row of liveRows) {
+    const key = row.externalId.toLowerCase();
+    if (!liveByExternalId.has(key)) liveByExternalId.set(key, toPullRequestLiveState(row));
+  }
+
   return pending.map((entry) => {
     const { row, state, stageId, stageType, participantUserId } = entry;
     const policy = policyByIssueId.get(row.id) ?? null;
@@ -507,40 +794,14 @@ export async function listPendingExecutionStageApprovals(
             : null,
           actorUserId: selectedDecision.actorUserId ?? null,
           body: selectedDecision.body,
-          reviewedSha:
-            parseReviewedSha(selectedDecision.body) ??
-            attestedShaByDecisionId.get(selectedDecision.id) ??
-            null,
+          reviewedSha: reviewedShaByIssueId.get(row.id) ?? null,
           createdAt: selectedDecision.createdAt.toISOString(),
         }
       : null;
 
-    const prMap = new Map<string, IssueExecutionStageApprovalPullRequest>();
-    for (const wp of workProductsByIssueId.get(row.id) ?? []) {
-      if (!wp.url) continue;
-      const parsed = parseGitHubPrRef(wp.url);
-      const key = normalizePrUrl(wp.url);
-      if (prMap.has(key)) continue;
-      prMap.set(key, {
-        title: wp.title || (parsed ? `${parsed.repository}#${parsed.number}` : wp.url),
-        url: wp.url,
-        repository: parsed?.repository ?? null,
-        number: parsed?.number ?? null,
-        status: wp.status ?? null,
-        reviewState: wp.reviewState ?? null,
-      });
-    }
-    for (const extracted of extractPullRequestsFromText([
-      row.description,
-      latestReview?.body,
-    ])) {
-      const key = normalizePrUrl(extracted.url);
-      if (!prMap.has(key)) prMap.set(key, extracted);
-    }
-    const pullRequests = [...prMap.values()].map((pr) => {
-      const externalId = githubPullExternalId(pr);
-      const live = externalId ? liveByExternalId.get(externalId) : undefined;
-      return { ...pr, live: live ?? null };
+    const pullRequests = buildApprovalPullRequests({
+      ...prSourcesByIssueId.get(row.id)!,
+      liveByExternalId,
     });
 
     const returnAssignee: IssueExecutionStageApprovalActor | null = state.returnAssignee
@@ -647,6 +908,18 @@ export async function countPendingExecutionStageApprovals(
     dismissals?: ReadonlyMap<string, number>;
   } = {},
 ): Promise<number> {
+  return (await listPendingExecutionStageApprovalIssueIds(db, companyId, options)).length;
+}
+
+/** Issues whose pending human stage the sidebar counts under `approvals`. */
+export async function listPendingExecutionStageApprovalIssueIds(
+  db: Db,
+  companyId: string,
+  options: {
+    readCondition?: SQL<boolean>;
+    dismissals?: ReadonlyMap<string, number>;
+  } = {},
+): Promise<string[]> {
   const rows = await db
     .select({
       id: issues.id,
@@ -664,7 +937,7 @@ export async function countPendingExecutionStageApprovals(
       ),
     );
 
-  let count = 0;
+  const issueIds: string[] = [];
   const dismissals = options.dismissals;
   for (const row of rows) {
     const stage = isPendingHumanExecutionStage(row);
@@ -674,9 +947,9 @@ export async function countPendingExecutionStageApprovals(
       const dismissedAt = dismissals.get(approvalKey);
       if (dismissedAt != null && dismissedAt >= row.updatedAt.getTime()) continue;
     }
-    count += 1;
+    issueIds.push(row.id);
   }
-  return count;
+  return issueIds;
 }
 
 export interface ResolveExecutionStageApprovalInput {
@@ -692,6 +965,12 @@ export interface ResolveExecutionStageApprovalInput {
   };
   allowBoardOverride: boolean;
   heartbeat: ReturnType<typeof heartbeatService>;
+  /**
+   * The pending projection the caller already loaded (the approvals route
+   * resolves it while authorizing the request). Passing it skips a second
+   * full projection read before the decision transaction.
+   */
+  beforeSnapshot?: Approval | null;
 }
 
 /**
@@ -710,11 +989,9 @@ export async function resolveExecutionStageApproval(
     throw unprocessable("A note is required when requesting changes.");
   }
 
-  const beforeSnapshot = await getPendingExecutionStageApproval(
-    db,
-    input.issueId,
-    input.expectedStageId,
-  );
+  const beforeSnapshot = input.beforeSnapshot !== undefined
+    ? input.beforeSnapshot
+    : await getPendingExecutionStageApproval(db, input.issueId, input.expectedStageId);
 
   const postCommitPublications: ActivityPublication[] = [];
   const postCommitIssueActions: IssuePostCommitAction[] = [];
@@ -752,6 +1029,10 @@ export async function resolveExecutionStageApproval(
       },
       allowBoardOverride: input.allowBoardOverride,
       commentBody,
+      linkedPullRequests:
+        input.action === "approve"
+          ? await linkedPullRequestsForReviewedShaWaiver(tx as unknown as Db, locked, commentBody)
+          : undefined,
     });
 
     const updateFields: Record<string, unknown> = {
@@ -862,7 +1143,14 @@ export async function resolveExecutionStageApproval(
   for (const publication of postCommitPublications) {
     publishActivity(publication);
   }
-  await executeIssuePostCommitActions(db, postCommitIssueActions);
+  // The decision is committed: respond without waiting on run cancellation.
+  // executeIssuePostCommitActions leaves a durable marker for the recovery
+  // sweep when a cancellation fails, so nothing is lost by not awaiting it.
+  runAfterResponse(
+    "execution stage approval post-commit actions",
+    { issueId: txResult.updated.id },
+    () => executeIssuePostCommitActions(db, postCommitIssueActions),
+  );
 
   // Queue downstream / next-stage / return-assignee wakeups asynchronously, matching PATCH /api/issues/:id.
   void (async () => {

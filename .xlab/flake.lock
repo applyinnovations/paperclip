@@ -16,9 +16,22 @@
         "type": "github"
       }
     },
+    "pnpmSrc": {
+      "flake": false,
+      "locked": {
+        "path": "./pnpm-src-stub",
+        "type": "path"
+      },
+      "original": {
+        "path": "./pnpm-src-stub",
+        "type": "path"
+      },
+      "parent": []
+    },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "pnpmSrc": "pnpmSrc"
       }
     }
   },

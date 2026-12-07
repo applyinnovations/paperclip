@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { activityLog, agents, authUsers, issues } from "@paperclipai/db";
+import { activityLog, agents, authUsers, issueComments, issues } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { deriveIssueUserContext, issueService } from "../services/issues.js";
 import { describeEmbeddedPostgres, resetCompanyIssueFixtures, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -109,6 +109,43 @@ describeEmbeddedPostgres("human assignee unread comments", () => {
     expect(seen.count).toBe(0);
     expect(seen.row!.isUnreadForMe).toBe(false);
     expect(seen.row!.myLastTouchAt).toEqual(new Date(ownReply.createdAt));
+  });
+
+  it("keeps routine agent comments on agent-owned issues out of unread, but not mentions or human replies", async () => {
+    const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Agent-owned noise");
+    const [agent] = await ctx.db.insert(agents).values({ companyId, name: "Builder", role: "engineer", status: "idle", adapterType: "codex_local" }).returning();
+    const agentId = agent!.id;
+    const names = ["routine", "mention", "otherMention", "humanReply", "humanAssigned", "awaitingMe", "awaitingOther", "systemNote"] as const;
+    const ids = Object.fromEntries(names.map(name => [name, randomUUID()])) as Record<(typeof names)[number], string>;
+    const stage = (participantUserId: string) => ({ status: "pending", currentStageId: randomUUID(), currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: { type: "user", agentId: null, userId: participantUserId }, returnAssignee: null, reviewRequest: null,
+      completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null, completionRequested: true, cycleDecisionIds: [] });
+    const created = new Date("2026-01-01T00:00:00Z"), commented = new Date("2026-01-02T00:00:00Z");
+    await ctx.db.insert(issues).values(names.map(name => ({
+      id: ids[name], companyId, title: name, createdByUserId: userId, createdAt: created, updatedAt: created,
+      status: name.startsWith("awaiting") ? "in_review" as const : "in_progress" as const,
+      assigneeAgentId: name === "humanAssigned" ? null : agentId,
+      assigneeUserId: name === "humanAssigned" ? userId : null,
+      executionState: name === "awaitingMe" ? stage(userId) : name === "awaitingOther" ? stage("someone-else") : null,
+    })));
+    const body: Record<(typeof names)[number], string> = {
+      routine: "Pushed the fix.", mention: `Ready for you, [@Board](user://${userId}).`, otherMention: "Ping [@Other](user://someone-else).",
+      humanReply: "", humanAssigned: "Pushed the fix.", awaitingMe: "Ready for review.", awaitingOther: "Ready for review.", systemNote: "",
+    };
+    await ctx.db.insert(issueComments).values(names.map(name => name === "humanReply"
+      ? { companyId, issueId: ids[name], authorUserId: "other-human", body: "I looked at this.", createdAt: commented }
+      : name === "systemNote"
+        ? { companyId, issueId: ids[name], body: "Run recovered.", createdAt: commented }
+        : { companyId, issueId: ids[name], authorAgentId: agentId, body: body[name], createdAt: commented }));
+    const svc = issueService(ctx.db);
+    const expected = [ids.mention, ids.humanReply, ids.humanAssigned, ids.awaitingMe].sort();
+    expect((await svc.unreadInboxIssueIds(companyId, userId, sql<boolean>`true`)).sort()).toEqual(expected);
+    expect(await svc.countUnreadTouchedByUser(companyId, userId)).toBe(expected.length);
+    const rows = await svc.list(companyId, { touchedByUserId: userId }) as IssueRowForUser[];
+    expect(rows.filter(row => row.isUnreadForMe).map(row => row.id).sort()).toEqual(expected);
+    // Handing the issue to a human makes the agent's earlier comment count again.
+    await ctx.db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, ids.routine));
+    expect((await svc.unreadInboxIssueIds(companyId, userId, sql<boolean>`true`)).sort()).toEqual([...expected, ids.routine].sort());
   });
 
 });

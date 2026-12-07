@@ -90,6 +90,9 @@ type RefUpdateData = {
   beforeSha: string;
   afterSha: string;
   evidenceForced: boolean | null;
+  /** `sender.login` / `sender.type` of the first verified `push` delivery; absent on older rows. */
+  githubSenderLogin: string | null;
+  githubSenderType: string | null;
 };
 
 type PushAttemptData = {
@@ -111,6 +114,8 @@ function readRefUpdateData(raw: Record<string, unknown>): RefUpdateData {
     beforeSha: typeof raw.beforeSha === "string" ? raw.beforeSha : "",
     afterSha: typeof raw.afterSha === "string" ? raw.afterSha : "",
     evidenceForced: typeof raw.evidenceForced === "boolean" ? raw.evidenceForced : null,
+    githubSenderLogin: typeof raw.githubSenderLogin === "string" ? raw.githubSenderLogin : null,
+    githubSenderType: typeof raw.githubSenderType === "string" ? raw.githubSenderType : null,
   };
 }
 
@@ -206,6 +211,8 @@ async function upsertRefUpdate(
     beforeSha: values.beforeSha,
     afterSha: values.afterSha,
     evidenceForced: null,
+    githubSenderLogin: null,
+    githubSenderType: null,
   };
   const [row] = await db
     .insert(externalObjects)
@@ -358,7 +365,19 @@ export type ParsedPushEvidence = {
   beforeSha: string;
   afterSha: string;
   forced: boolean;
+  /** GitHub's `sender.login` / `sender.type`; null when absent or malformed. */
+  senderLogin: string | null;
+  senderType: string | null;
 };
+
+const MAX_SENDER_FIELD_LENGTH = 255;
+
+function senderField(input: unknown): string | null {
+  if (typeof input !== "string") return null;
+  const value = input.trim();
+  // GitHub logins and account types are short printable ASCII; reject anything else.
+  return value && value.length <= MAX_SENDER_FIELD_LENGTH && /^[\x21-\x7e]+$/.test(value) ? value : null;
+}
 
 export function parsePushEvidence(rawBody: string): ParsedPushEvidence | null {
   let payload: Record<string, unknown>;
@@ -377,7 +396,18 @@ export function parsePushEvidence(rawBody: string): ParsedPushEvidence | null {
   const beforeSha = canonicalSha(payload.before);
   const afterSha = canonicalSha(payload.after);
   if (!repository || !ref || !beforeSha || !afterSha || beforeSha === afterSha) return null;
-  return { repository, ref, beforeSha, afterSha, forced: payload.forced === true };
+  const sender = payload.sender && typeof payload.sender === "object"
+    ? payload.sender as Record<string, unknown>
+    : {};
+  return {
+    repository,
+    ref,
+    beforeSha,
+    afterSha,
+    forced: payload.forced === true,
+    senderLogin: senderField(sender.login),
+    senderType: senderField(sender.type),
+  };
 }
 
 /**
@@ -409,7 +439,11 @@ export async function recordPushEvidence(
       lastResolvedAt: now,
       etag: verification.deliveryId,
       updatedAt: now,
-      data: sql`jsonb_set(${externalObjects.data}, '{evidenceForced}', ${evidence.forced ? sql`'true'::jsonb` : sql`'false'::jsonb`}, true)`,
+      data: sql`${externalObjects.data} || jsonb_build_object(
+        'evidenceForced', ${evidence.forced}::boolean,
+        'githubSenderLogin', ${evidence.senderLogin}::text,
+        'githubSenderType', ${evidence.senderType}::text
+      )`,
     })
     .where(and(eq(externalObjects.id, refUpdateId), isNull(externalObjects.lastResolvedAt)))
     .returning({ id: externalObjects.id });
@@ -544,6 +578,8 @@ export async function listBranchUpdates(
       issueId: confirmed?.issueId ?? null,
       firstSeenAt: row.createdAt.toISOString(),
       githubReceivedAt: row.lastResolvedAt?.toISOString() ?? null,
+      githubSenderLogin: evidenced ? details.githubSenderLogin : null,
+      githubSenderType: evidenced ? details.githubSenderType : null,
     };
   });
   const last = page.at(-1);

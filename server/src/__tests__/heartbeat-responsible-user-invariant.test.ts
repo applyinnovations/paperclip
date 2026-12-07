@@ -17,7 +17,10 @@ import {
   heartbeatRuns,
   issueComments,
   issues,
+  routines,
+  routineRuns,
 } from "@paperclipai/db";
+import { createRoutineSchema } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -26,6 +29,7 @@ import { heartbeatService } from "../services/heartbeat.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { routineService } from "../services/routines.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -53,8 +57,16 @@ vi.mock("../adapters/index.ts", async () => {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
+// Wall-clock deadlines, not attempt counts. On a loaded CI node this file runs
+// about 5x slower than alone (149s vs 31s in test-affected-sdqdj): 80 x 50ms
+// (4s) returned runs that were still "running", and a 5s wait for the adapter
+// to start expired before the claimed run was dispatched.
+const RUN_SETTLE_TIMEOUT_MS = 20_000;
+const ADAPTER_START_TIMEOUT_MS = 20_000;
+
 async function waitForRun(db: ReturnType<typeof createDb>, runId: string) {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  const deadline = Date.now() + RUN_SETTLE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     const run = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0] ?? null);
     if (run && run.status !== "queued" && run.status !== "running") return run;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -83,7 +95,7 @@ async function deleteHeartbeatRunsAfterEvents(db: ReturnType<typeof createDb>) {
   }
 }
 
-describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
+describeEmbeddedPostgres("heartbeat responsible-user invariant", { timeout: 90_000 }, () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -115,6 +127,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     await db.delete(issueComments);
     await db.delete(activityLog);
+    await db.delete(routines);
     await deleteHeartbeatRunsAfterEvents(db);
     await db.delete(agentWakeupRequests);
     await db.delete(agentRuntimeState);
@@ -300,7 +313,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     const first = await heartbeat.wakeup(agentId, { payload: { issueId },
       requestedByActorType: "user", requestedByActorId: ownerUserId });
     try {
-      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: 5_000 });
+      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: ADAPTER_START_TIMEOUT_MS });
       await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: ownerUserId, body: "Pending work" });
       await db.insert(agentWakeupRequests).values({ id: queueId, companyId, agentId,
         source: "automation", reason: "issue_commented", status: "deferred_issue_execution",
@@ -340,7 +353,7 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
       requestedByActorType: "user", requestedByActorId: ownerUserId });
     let second: Awaited<ReturnType<typeof heartbeat.wakeup>>;
     try {
-      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: 5_000 });
+      await vi.waitFor(() => expect(mockAdapterExecute).toHaveBeenCalled(), { timeout: ADAPTER_START_TIMEOUT_MS });
       second = await heartbeat.wakeup(agentId, { manualUserWake: true, source: "on_demand", triggerDetail: "manual",
         requestedByActorType: "user", requestedByActorId: operatorId });
       expect(second?.id).not.toBe(first!.id);
@@ -493,6 +506,45 @@ describeEmbeddedPostgres("heartbeat responsible-user invariant", () => {
     expect(run).not.toBeNull();
     const completed = await waitForRun(db, run!.id);
     expect(completed?.responsibleUserId).toBe(triggeringUserId);
+  });
+
+  it("launches a manual routine run with the caller's identity and selected agent", async () => {
+    const { companyId, agentId, ownerUserId } = await seedCompany();
+    const callerUserId = `caller-${randomUUID()}`;
+    await db.insert(authUsers).values({
+      id: callerUserId, name: "Manual caller", email: `${callerUserId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: callerUserId,
+      membershipRole: "member", status: "active",
+    });
+    const [callerAgent] = await db.insert(agents).values({
+      companyId, name: "Caller's agent", adapterType: "codex_local", status: "idle",
+      adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    }).returning();
+    const svc = routineService(db, { heartbeat });
+    const routine = await svc.create(companyId, createRoutineSchema.parse({
+      title: "Shared routine", assigneeAgentId: agentId,
+    }), { userId: ownerUserId });
+
+    const run = await svc.runRoutine(routine.id, {
+      source: "manual", assigneeAgentId: callerAgent.id,
+    }, { userId: callerUserId });
+
+    const [task] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+    const [execution] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, callerAgent.id),
+    ));
+    expect(task).toMatchObject({ responsibleUserId: callerUserId, assigneeAgentId: callerAgent.id });
+    expect(run.responsibleUserId).toBe(callerUserId);
+    expect(execution.responsibleUserId).toBe(callerUserId);
+    const completed = await waitForRun(db, execution.id);
+    expect(completed).toMatchObject({ status: "succeeded", responsibleUserId: callerUserId });
+    const [savedRoutine] = await db.select().from(routines).where(eq(routines.id, routine.id));
+    expect(savedRoutine.responsibleUserId).toBe(ownerUserId);
+    const [savedRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, run.id));
+    expect(savedRun.responsibleUserId).toBe(callerUserId);
   });
 
   it("falls back to the company default for system-originated runs without an issue", async () => {

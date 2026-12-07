@@ -3,12 +3,18 @@ import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
+import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
+import {
+  sandboxEndpointWaitFailure,
+  waitForSandboxEndpoints,
+} from "@paperclipai/adapter-utils/sandbox-endpoint-readiness";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import type { RunProcessResult } from "@paperclipai/adapter-utils/server-utils";
 import {
+  managedRemoteHomeEnvironment,
   adapterExecutionTargetIsRemote,
   adapterExecutionTargetRemoteCwd,
   overrideAdapterExecutionTargetRemoteCwd,
@@ -18,6 +24,7 @@ import {
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
   ensureAdapterExecutionTargetCommandResolvable,
+  ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
@@ -26,6 +33,7 @@ import {
   resolveAdapterExecutionTargetTimeoutSec,
   resolveAdapterExecutionTargetCommandForLogs,
   runAdapterExecutionTargetProcess,
+  runAdapterExecutionTargetShellCommand,
   startAdapterExecutionTargetPaperclipBridge,
   adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
@@ -43,7 +51,6 @@ import {
   readPaperclipIssueWorkModeFromContext,
   joinPromptSections,
   buildInvocationEnvForLogs,
-  ensureAbsoluteDirectory,
   ensurePathInEnv,
   isForbiddenConfigEnvKey,
   isPaperclipRuntimeEnvKey,
@@ -106,6 +113,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
+import { IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE, idleAfterResultJsonFields, isIdleAfterResultCleanupFailure, resolveIdleAfterResultMs } from "@paperclipai/adapter-utils/sandbox-idle-after-result";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -221,7 +229,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     executionTargetIsRemote,
     executionCwd: effectiveExecutionCwd,
   });
-  await ensureAbsoluteDirectory(cwd, { createIfMissing: true });
+  await ensureAdapterExecutionTargetLocalWorkspace(executionTarget, cwd);
 
   const envConfig = parseObject(config.env);
   const env: Record<string, string> = { ...buildPaperclipEnv(agent, input.agentIdentity) };
@@ -633,7 +641,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
   }
   const useManagedRemoteClaudeConfig =
     executionTargetIsRemote &&
-    adapterExecutionTargetUsesManagedHome(executionTarget) &&
+    adapterExecutionTargetUsesManagedHome(executionTarget, Boolean(config.managedAiConnection)) &&
     (!hasExplicitClaudeConfigDir || Boolean(config.managedAiConnection));
   const claudeConfigSeedDir = useManagedRemoteClaudeConfig
     ? config.managedAiConnection ? sharedClaudeConfigDir : await prepareClaudeConfigSeed(process.env, onLog, agent.companyId)
@@ -645,11 +653,13 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
           `[paperclip] Syncing workspace and Claude runtime assets to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
         );
         return await prepareAdapterExecutionTargetRuntime({
+          privateRuntime: Boolean(config.managedAiConnection),
           runId,
           target: executionTarget,
           adapterKey: "claude",
           timeoutSec,
           workspaceLocalDir: cwd,
+          syncWorkspace: executionTarget?.workspaceRealization?.mode !== "in_place",
           installCommand: SANDBOX_INSTALL_COMMAND,
           detectCommand: command,
           onProgress: (line) => onLog("stdout", line),
@@ -676,656 +686,690 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
         });
       })()
     : null;
-  if (preparedExecutionTargetRuntime?.workspaceRemoteDir) {
-    effectiveExecutionCwd = preparedExecutionTargetRuntime.workspaceRemoteDir;
-  }
-  const runtimeExecutionTarget = overrideAdapterExecutionTargetRemoteCwd(executionTarget, effectiveExecutionCwd);
-  refreshPaperclipWorkspaceEnvForExecution({
-    env,
-    envConfig: configEnv,
-    workspaceCwd: effectiveWorkspaceCwd,
-    workspaceSource,
-    workspaceStrategy,
-    workspaceId,
-    workspaceRepoUrl,
-    workspaceRepoRef,
-    workspaceBranch,
-    workspaceWorktreePath,
-    workspaceHints,
-    agentHome,
-    executionTargetIsRemote,
-    executionCwd: effectiveExecutionCwd,
-  });
-  // Re-enforce after workspace env refresh so config.env can never re-enable
-  // claude.ai cloud MCP connectors.
-  env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
   const restoreRemoteWorkspace = preparedExecutionTargetRuntime
     ? () => preparedExecutionTargetRuntime.restoreWorkspace((line) => onLog("stdout", line))
     : null;
-  const effectivePromptBundleAddDir = executionTargetIsRemote
-    ? preparedExecutionTargetRuntime?.assetDirs.skills ??
-      path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
-    : promptBundle.addDir;
-  const effectiveInstructionsFilePath = promptBundle.instructionsFilePath
-    ? executionTargetIsRemote
-      ? path.posix.join(effectivePromptBundleAddDir, path.basename(promptBundle.instructionsFilePath))
-      : promptBundle.instructionsFilePath
-    : undefined;
-  const effectiveMcpConfigPath = executionTargetIsRemote
-    ? path.posix.join(
-        preparedExecutionTargetRuntime?.assetDirs["mcp-config"] ??
-          path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "mcp-config"),
-        path.basename(localMcpConfigPath),
-      )
-    : localMcpConfigPath;
-  const remoteClaudeRuntimeRoot = executionTargetIsRemote
-    ? preparedExecutionTargetRuntime?.runtimeRootDir ??
-      path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude")
-    : null;
-  const remoteClaudeConfigSeedDir = claudeConfigSeedDir && remoteClaudeRuntimeRoot
-    ? preparedExecutionTargetRuntime?.assetDirs["config-seed"] ??
-      path.posix.join(remoteClaudeRuntimeRoot, "config-seed")
-    : null;
-  const remoteClaudeConfigDir = useManagedRemoteClaudeConfig && remoteClaudeRuntimeRoot
-    ? path.posix.join(remoteClaudeRuntimeRoot, "config")
-    : null;
-  if (remoteClaudeConfigDir && remoteClaudeConfigSeedDir && remoteClaudeRuntimeRoot) {
-    env.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
-    loggedEnv.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
-    const remoteToolShellPrefixPath = resolveRemoteClaudeToolShellPrefixPath(env, remoteClaudeRuntimeRoot);
-    await onLog(
-      "stdout",
-      `[paperclip] Materializing Claude auth/config into ${remoteClaudeConfigDir}.\n`,
-    );
-    const { toolShellPrefixInstalled } = await materializeRemoteClaudeConfig({
-      runId,
-      target: executionTarget,
-      remoteClaudeConfigDir,
-      remoteClaudeConfigSeedDir,
-      remoteToolShellPrefixPath,
-      options: {
-        cwd,
-        env,
-        timeoutSec: Math.max(timeoutSec, 15),
-        graceSec,
-        onLog,
-      },
-    });
-    if (toolShellPrefixInstalled && remoteToolShellPrefixPath) {
-      env.CLAUDE_CODE_SHELL_PREFIX = remoteToolShellPrefixPath;
-      loggedEnv.CLAUDE_CODE_SHELL_PREFIX = remoteToolShellPrefixPath;
-    }
-  }
   let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
-  if (executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(runtimeExecutionTarget)) {
-    paperclipBridge = await startAdapterExecutionTargetPaperclipBridge({
-      runId,
-      target: runtimeExecutionTarget,
-      enableSandboxDuplexBridge: adapterExecutionTargetEnablesSandboxDuplexBridge(runtimeExecutionTarget),
-      duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(runtimeExecutionTarget),
-      runtimeRootDir: preparedExecutionTargetRuntime?.runtimeRootDir,
-      adapterKey: "claude",
-      timeoutSec,
-      hostApiToken: env.PAPERCLIP_API_KEY,
-      onLog,
+  let sshSessionState: Awaited<ReturnType<typeof prepareSshConversationState>> | null = null;
+  try {
+    if (preparedExecutionTargetRuntime?.workspaceRemoteDir) {
+      effectiveExecutionCwd = preparedExecutionTargetRuntime.workspaceRemoteDir;
+    }
+    const runtimeExecutionTarget = overrideAdapterExecutionTargetRemoteCwd(executionTarget, effectiveExecutionCwd);
+    refreshPaperclipWorkspaceEnvForExecution({
+      env,
+      envConfig: configEnv,
+      workspaceCwd: effectiveWorkspaceCwd,
+      workspaceSource,
+      workspaceStrategy,
+      workspaceId,
+      workspaceRepoUrl,
+      workspaceRepoRef,
+      workspaceBranch,
+      workspaceWorktreePath,
+      workspaceHints,
+      agentHome,
+      executionTargetIsRemote,
+      executionCwd: effectiveExecutionCwd,
     });
-    if (paperclipBridge) {
-      Object.assign(env, paperclipBridge.env);
-      const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
-      loggedEnv = buildInvocationEnvForLogs(env, {
-        runtimeEnv,
-        includeRuntimeKeys: ["HOME", "CLAUDE_CONFIG_DIR"],
-        resolvedCommand,
+    // Re-enforce after workspace env refresh so config.env can never re-enable
+    // claude.ai cloud MCP connectors.
+    env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
+    const effectivePromptBundleAddDir = executionTargetIsRemote
+      ? preparedExecutionTargetRuntime?.assetDirs.skills ??
+        path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
+      : promptBundle.addDir;
+    const effectiveInstructionsFilePath = promptBundle.instructionsFilePath
+      ? executionTargetIsRemote
+        ? path.posix.join(effectivePromptBundleAddDir, path.basename(promptBundle.instructionsFilePath))
+        : promptBundle.instructionsFilePath
+      : undefined;
+    const effectiveMcpConfigPath = executionTargetIsRemote
+      ? path.posix.join(
+          preparedExecutionTargetRuntime?.assetDirs["mcp-config"] ??
+            path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "mcp-config"),
+          path.basename(localMcpConfigPath),
+        )
+      : localMcpConfigPath;
+    const remoteClaudeRuntimeRoot = executionTargetIsRemote
+      ? preparedExecutionTargetRuntime?.runtimeRootDir ??
+        path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude")
+      : null;
+    const remoteClaudeConfigSeedDir = claudeConfigSeedDir && remoteClaudeRuntimeRoot
+      ? preparedExecutionTargetRuntime?.assetDirs["config-seed"] ??
+        path.posix.join(remoteClaudeRuntimeRoot, "config-seed")
+      : null;
+    let remoteClaudeConfigDir = useManagedRemoteClaudeConfig && remoteClaudeRuntimeRoot
+      ? path.posix.join(remoteClaudeRuntimeRoot, "config")
+      : null;
+    if (executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === false
+      && config.managedAiConnection && executionTarget.workspaceRealization?.mode === "in_place" && remoteClaudeConfigDir) {
+      const account = parseObject(config.managedAiConnection);
+      const identity = asString(account.sessionIdentity, asString(account.identity, ""));
+      if (!identity) throw new Error("Managed SSH Claude execution requires an account identity");
+      const saved = parseObject(runtime.sessionParams);
+      sshSessionState = await prepareSshConversationState({
+        adapterKey: "claude", preserve: ["projects"],
+        remoteRoot: executionTarget.spec.remoteWorkspacePath, companyId: agent.companyId, agentId: agent.id,
+        accountIdentity: identity, executionIdentity: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+        runId, savedScope: saved.sshClaudeAccountScope, savedConversationId: saved.sshClaudeConversationId,
+        run: async command => {
+          const result = await runAdapterExecutionTargetShellCommand(runId, runtimeExecutionTarget, command, { cwd: effectiveExecutionCwd, env: {}, timeoutSec: 15 });
+          if (result.exitCode !== 0 || result.timedOut) throw new Error("Cannot prepare or clean up SSH Claude conversation state");
+        },
       });
-      if (remoteClaudeConfigDir) {
-        loggedEnv.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
+      remoteClaudeConfigDir = sshSessionState.home;
+    }
+    if (executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.useHostAuth === false && config.managedAiConnection && remoteClaudeRuntimeRoot) Object.assign(env, managedRemoteHomeEnvironment(remoteClaudeRuntimeRoot));
+    if (remoteClaudeConfigDir && remoteClaudeConfigSeedDir && remoteClaudeRuntimeRoot) {
+      env.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
+      loggedEnv.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
+      const remoteToolShellPrefixPath = resolveRemoteClaudeToolShellPrefixPath(env, remoteClaudeRuntimeRoot);
+      await onLog(
+        "stdout",
+        `[paperclip] Materializing Claude auth/config into ${remoteClaudeConfigDir}.\n`,
+      );
+      const { toolShellPrefixInstalled } = await materializeRemoteClaudeConfig({
+        allowHostCredentials: !config.managedAiConnection,
+        runId,
+        target: executionTarget,
+        remoteClaudeConfigDir,
+        remoteClaudeConfigSeedDir,
+        remoteToolShellPrefixPath,
+        options: {
+          cwd,
+          env,
+          timeoutSec: Math.max(timeoutSec, 15),
+          graceSec,
+          onLog,
+        },
+      });
+      if (toolShellPrefixInstalled && remoteToolShellPrefixPath) {
+        env.CLAUDE_CODE_SHELL_PREFIX = remoteToolShellPrefixPath;
+        loggedEnv.CLAUDE_CODE_SHELL_PREFIX = remoteToolShellPrefixPath;
       }
     }
-  }
-  let effectiveEffort = effort;
-
-  const runtimeSessionParams = parseObject(runtime.sessionParams);
-  const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
-  const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
-  const runtimeRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
-  const runtimePromptBundleKey = asString(runtimeSessionParams.promptBundleKey, "");
-  const runtimeMcpServerIdentity = asString(runtimeSessionParams.mcpServerIdentity, "");
-  const hasMatchingPromptBundle =
-    runtimePromptBundleKey.length === 0 || runtimePromptBundleKey === promptBundle.bundleKey;
-  const hasMatchingMcpServers =
-    runtimeMcpServerIdentity.length === 0
-      ? runtimeMcpServers.length === 0
-      : runtimeMcpServerIdentity === runtimeMcpIdentity;
-  const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runtimeSessionId);
-  const hasMatchingSessionCwd = claudeSessionCwdMatchesExecutionTarget({
-    runtimeSessionCwd,
-    effectiveExecutionCwd,
-    executionTargetIsRemote,
-  });
-  const hasMatchingExecutionTarget = adapterExecutionTargetSessionMatches(runtimeRemoteExecution, runtimeExecutionTarget);
-  const canResumeSession =
-    runtimeSessionId.length > 0 &&
-    isValidUuid &&
-    hasMatchingPromptBundle &&
-    // Each CLI invocation loads --mcp-config, including --resume invocations.
-    // Refreshing tools does not invalidate the saved conversation.
-    hasMatchingSessionCwd &&
-    hasMatchingExecutionTarget;
-  const sessionId = canResumeSession ? runtimeSessionId : null;
-  if (runtimeSessionId && !isValidUuid) {
-    await onLog(
-      "stdout",
-      `[paperclip] Claude session "${runtimeSessionId}" is not a valid UUID and will not be passed to --resume.\n`,
-    );
-  }
-  if (
-    runtimeSessionId &&
-    isValidUuid &&
-    !hasMatchingExecutionTarget
-  ) {
-    await onLog(
-      "stdout",
-      `[paperclip] Claude session "${runtimeSessionId}" does not match the current execution target and will not be resumed in "${effectiveExecutionCwd}". Starting a fresh session.\n`,
-    );
-  } else if (
-    runtimeSessionId &&
-    isValidUuid &&
-    runtimeSessionCwd.length > 0 &&
-    !hasMatchingSessionCwd
-  ) {
-    await onLog(
-      "stdout",
-      `[paperclip] Claude session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
-    );
-  }
-  if (runtimeSessionId && runtimePromptBundleKey.length > 0 && runtimePromptBundleKey !== promptBundle.bundleKey) {
-    await onLog(
-      "stdout",
-      `[paperclip] Claude session "${runtimeSessionId}" was saved for prompt bundle "${runtimePromptBundleKey}" and will not be resumed with "${promptBundle.bundleKey}".\n`,
-    );
-  }
-  if (runtimeSessionId && !hasMatchingMcpServers) {
-    await onLog(
-      "stdout",
-      `[paperclip] Claude runtime MCP server set changed; loading current tools when resuming session "${runtimeSessionId}".\n`,
-    );
-  }
-  const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
-  const templateData = {
-    agentId: agent.id,
-    companyId: agent.companyId,
-    runId,
-    company: { id: agent.companyId },
-    agent,
-    run: { id: runId, source: "on_demand" },
-    context,
-  };
-  const passesConfiguredModel = Boolean(
-    model && (!isBedrockAuth(modelEnv) || isBedrockModelId(model)),
-  );
-
-  const buildClaudeArgs = (
-    resumeSessionId: string | null,
-    attemptInstructionsFilePath: string | undefined,
-  ) => {
-    const args = ["--print", "--output-format", "stream-json", "--verbose"];
-    if (config.managedAiConnection) args.push("--setting-sources", "user");
-    if (resumeSessionId) args.push("--resume", resumeSessionId);
-    args.push(...buildClaudeExecutionPermissionArgs({
-      dangerouslySkipPermissions,
-      targetIsRemote: executionTargetIsRemote,
-      localProcessUid: process.getuid?.() ?? null,
-    }));
-    if (chrome) args.push("--chrome");
-    // For Bedrock: only pass --model when the ID is a Bedrock-native identifier
-    // (e.g. "us.anthropic.*" or ARN). Anthropic-style IDs like "claude-opus-4-6" are invalid
-    // on Bedrock, so skip them and let the CLI use its own configured model.
-    if (passesConfiguredModel) {
-      args.push("--model", model);
-    }
-    if (effectiveEffort) args.push("--effort", effectiveEffort);
-    if (maxTurns > 0) args.push("--max-turns", String(maxTurns));
-    // On resumed sessions the instructions are already in the session cache;
-    // re-injecting them via --append-system-prompt-file wastes 5-10K tokens
-    // per heartbeat and the Claude CLI may reject the combination outright.
-    if (attemptInstructionsFilePath && !resumeSessionId) {
-      args.push("--append-system-prompt-file", attemptInstructionsFilePath);
-    }
-    // Always enforce strict MCP allowlisting so undeclared user/project/cloud
-    // MCP servers can never load — even when the agent has zero allowlisted
-    // servers (`{"mcpServers":{}}`).
-    args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
-    args.push("--add-dir", effectivePromptBundleAddDir);
-    if (extraArgs.length > 0) args.push(...extraArgs);
-    return args;
-  };
-
-  const parseFallbackErrorMessage = (proc: RunProcessResult) => {
-    const stderrLine =
-      proc.stderr
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find(Boolean) ?? "";
-
-    if ((proc.exitCode ?? 0) === 0) {
-      return "Failed to parse claude JSON output";
-    }
-
-    return stderrLine
-      ? `Claude exited with code ${proc.exitCode ?? -1}: ${stderrLine}`
-      : `Claude exited with code ${proc.exitCode ?? -1}`;
-  };
-
-  const runAttempt = async (resumeSessionId: string | null) => {
-    await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
-    const renderedBootstrapPrompt =
-      !resumeSessionId && bootstrapPromptTemplate.trim().length > 0
-        ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
-        : "";
-    const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
-      resumedSession: Boolean(resumeSessionId),
-      includeCommunicationGuidance: false,
-    });
-    const shouldUseResumeDeltaPrompt = Boolean(resumeSessionId) && wakePrompt.length > 0;
-    const renderedPrompt = shouldUseResumeDeltaPrompt || isPaperclipRecoveryWakePayload(context.paperclipWake)
-      ? ""
-      : renderTemplate(promptTemplate, templateData);
-    const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
-    const prompt = joinPromptSections([
-      instructionsPathDirective,
-      renderedBootstrapPrompt,
-      selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
-      wakePrompt,
-      sessionHandoffNote,
-      taskContextNote,
-      renderedPrompt,
-    ]);
-    const promptMetrics = {
-      promptChars: prompt.length,
-      bootstrapPromptChars: renderedBootstrapPrompt.length,
-      wakePromptChars: wakePrompt.length,
-      sessionHandoffChars: sessionHandoffNote.length,
-      taskContextChars: taskContextNote.length,
-      heartbeatPromptChars: renderedPrompt.length,
-    };
-    const attemptInstructionsFilePath = resumeSessionId ? undefined : effectiveInstructionsFilePath;
-    const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath);
-    const commandNotes: string[] = [];
-    if (!resumeSessionId) {
-      commandNotes.push(`Using stable Claude prompt bundle ${promptBundle.bundleKey}.`);
-    }
-    if (dangerouslySkipPermissions && executionTargetIsRemote) {
-      commandNotes.push(
-        "Using full Claude permission bypass for remote execution, including connected tools.",
-      );
-    }
-    if (attemptInstructionsFilePath && !resumeSessionId) {
-      commandNotes.push(
-        `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with current file location in the run prompt)`,
-      );
-    }
-    if (runtimeMcpServers.length > 0) {
-      commandNotes.push(
-        `Using ${runtimeMcpServers.length} Paperclip-managed MCP server(s) from strict config ${effectiveMcpConfigPath}.`,
-      );
-    }
-    if (onMeta) {
-      await onMeta({
-        adapterType: "claude_local",
-        command: resolvedCommand,
-        cwd: effectiveExecutionCwd,
-        commandArgs: args,
-        commandNotes,
-        env: loggedEnv,
-        prompt,
-        promptMetrics,
-        context,
+    if (executionTargetIsRemote && adapterExecutionTargetUsesPaperclipBridge(runtimeExecutionTarget)) {
+      paperclipBridge = await startAdapterExecutionTargetPaperclipBridge({
+        runId,
+        target: runtimeExecutionTarget,
+        enableSandboxDuplexBridge: adapterExecutionTargetEnablesSandboxDuplexBridge(runtimeExecutionTarget),
+        duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(runtimeExecutionTarget),
+        runtimeRootDir: preparedExecutionTargetRuntime?.runtimeRootDir,
+        adapterKey: "claude",
+        timeoutSec,
+        hostApiToken: env.PAPERCLIP_API_KEY,
+        onLog,
       });
+      if (paperclipBridge) {
+        Object.assign(env, paperclipBridge.env);
+        const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+        loggedEnv = buildInvocationEnvForLogs(env, {
+          runtimeEnv,
+          includeRuntimeKeys: ["HOME", "CLAUDE_CONFIG_DIR"],
+          resolvedCommand,
+        });
+        if (remoteClaudeConfigDir) {
+          loggedEnv.CLAUDE_CONFIG_DIR = remoteClaudeConfigDir;
+        }
+      }
     }
+    let effectiveEffort = effort;
 
-    const consumeAccounting = createClaudeStreamParser();
-    const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
-      const parsed = consumeAccounting(stdout);
-      return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
-        provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-        billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
-          usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+    const runtimeSessionParams = parseObject(runtime.sessionParams);
+    const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
+    const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
+    const runtimeRemoteExecution = parseObject(runtimeSessionParams.remoteExecution);
+    const runtimePromptBundleKey = asString(runtimeSessionParams.promptBundleKey, "");
+    const runtimeMcpServerIdentity = asString(runtimeSessionParams.mcpServerIdentity, "");
+    const hasMatchingPromptBundle =
+      runtimePromptBundleKey.length === 0 || runtimePromptBundleKey === promptBundle.bundleKey;
+    const hasMatchingMcpServers =
+      runtimeMcpServerIdentity.length === 0
+        ? runtimeMcpServers.length === 0
+        : runtimeMcpServerIdentity === runtimeMcpIdentity;
+    const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runtimeSessionId);
+    const hasMatchingSessionCwd = claudeSessionCwdMatchesExecutionTarget({
+      runtimeSessionCwd,
+      effectiveExecutionCwd,
+      executionTargetIsRemote,
     });
-    const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
-      onProcessStopped: providerStop.beginInvocation(),
-      cwd,
-      env,
-      stdin: prompt,
-      timeoutSec,
-      graceSec,
-      onSpawn,
-      onRuntimeProgress: ctx.onRuntimeProgress,
-      onLog: accountingLog,
-      runLogTail: paperclipBridge?.runLogTail,
-      settleRunDisposition: paperclipBridge?.settleRunDisposition,
-      terminalResultCleanup: {
-        graceMs: terminalResultCleanupGraceMs,
-        hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
-      },
-      localProcessSandbox,
-    });
-    await accountingLog.flush();
+    const hasMatchingExecutionTarget = adapterExecutionTargetSessionMatches(runtimeRemoteExecution, runtimeExecutionTarget);
+    const canResumeSession =
+      (!sshSessionState || sshSessionState.canResume) &&
+      runtimeSessionId.length > 0 &&
+      isValidUuid &&
+      hasMatchingPromptBundle &&
+      // Each CLI invocation loads --mcp-config, including --resume invocations.
+      // Refreshing tools does not invalidate the saved conversation.
+      hasMatchingSessionCwd &&
+      hasMatchingExecutionTarget;
+    const sessionId = canResumeSession ? runtimeSessionId : null;
+    if (runtimeSessionId && !isValidUuid) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude session "${runtimeSessionId}" is not a valid UUID and will not be passed to --resume.\n`,
+      );
+    }
+    if (
+      runtimeSessionId &&
+      isValidUuid &&
+      !hasMatchingExecutionTarget
+    ) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude session "${runtimeSessionId}" does not match the current execution target and will not be resumed in "${effectiveExecutionCwd}". Starting a fresh session.\n`,
+      );
+    } else if (
+      runtimeSessionId &&
+      isValidUuid &&
+      runtimeSessionCwd.length > 0 &&
+      !hasMatchingSessionCwd
+    ) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
+      );
+    }
+    if (runtimeSessionId && runtimePromptBundleKey.length > 0 && runtimePromptBundleKey !== promptBundle.bundleKey) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude session "${runtimeSessionId}" was saved for prompt bundle "${runtimePromptBundleKey}" and will not be resumed with "${promptBundle.bundleKey}".\n`,
+      );
+    }
+    if (runtimeSessionId && !hasMatchingMcpServers) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude runtime MCP server set changed; loading current tools when resuming session "${runtimeSessionId}".\n`,
+      );
+    }
+    const bootstrapPromptTemplate = asString(config.bootstrapPromptTemplate, "");
+    const templateData = {
+      agentId: agent.id,
+      companyId: agent.companyId,
+      runId,
+      company: { id: agent.companyId },
+      agent,
+      run: { id: runId, source: "on_demand" },
+      context,
+    };
+    const passesConfiguredModel = Boolean(
+      model && (!isBedrockAuth(modelEnv) || isBedrockModelId(model)),
+    );
 
-    const parsedStream = parseClaudeStreamJson(proc.stdout);
-    const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-    return { proc, parsedStream, parsed };
-  };
+    const buildClaudeArgs = (
+      resumeSessionId: string | null,
+      attemptInstructionsFilePath: string | undefined,
+    ) => {
+      const args = ["--print", "--output-format", "stream-json", "--verbose"];
+      if (config.managedAiConnection) args.push("--setting-sources", "user");
+      if (resumeSessionId) args.push("--resume", resumeSessionId);
+      args.push(...buildClaudeExecutionPermissionArgs({
+        dangerouslySkipPermissions,
+        targetIsRemote: executionTargetIsRemote,
+        localProcessUid: process.getuid?.() ?? null,
+      }));
+      if (chrome) args.push("--chrome");
+      // For Bedrock: only pass --model when the ID is a Bedrock-native identifier
+      // (e.g. "us.anthropic.*" or ARN). Anthropic-style IDs like "claude-opus-4-6" are invalid
+      // on Bedrock, so skip them and let the CLI use its own configured model.
+      if (passesConfiguredModel) {
+        args.push("--model", model);
+      }
+      if (effectiveEffort) args.push("--effort", effectiveEffort);
+      if (maxTurns > 0) args.push("--max-turns", String(maxTurns));
+      // On resumed sessions the instructions are already in the session cache;
+      // re-injecting them via --append-system-prompt-file wastes 5-10K tokens
+      // per heartbeat and the Claude CLI may reject the combination outright.
+      if (attemptInstructionsFilePath && !resumeSessionId) {
+        args.push("--append-system-prompt-file", attemptInstructionsFilePath);
+      }
+      // Always enforce strict MCP allowlisting so undeclared user/project/cloud
+      // MCP servers can never load — even when the agent has zero allowlisted
+      // servers (`{"mcpServers":{}}`).
+      args.push("--mcp-config", effectiveMcpConfigPath, "--strict-mcp-config");
+      args.push("--add-dir", effectivePromptBundleAddDir);
+      if (extraArgs.length > 0) args.push(...extraArgs);
+      return args;
+    };
 
-  const toAdapterResult = (
-    attempt: {
-      proc: RunProcessResult;
-      parsedStream: ReturnType<typeof parseClaudeStreamJson>;
-      parsed: Record<string, unknown> | null;
-    },
-    opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
-  ): AdapterExecutionResult => {
-    const { proc, parsedStream, parsed } = attempt;
-    const detectedLogin = detectClaudeLoginRequired({
-      parsed,
-      stdout: proc.stdout,
-      stderr: proc.stderr,
-    });
-    // A process killed by a signal (OOM kill: exit 137, SIGKILL/SIGTERM) never
-    // reached an auth decision. Classifying it claude_auth_required revokes the
-    // account for every agent that shares it (APP-199).
-    const loginMeta = wasClaudeProcessKilled(proc)
-      ? { ...detectedLogin, requiresLogin: false }
-      : detectedLogin;
-    const errorMeta =
-      loginMeta.loginUrl != null
-        ? {
-            loginUrl: loginMeta.loginUrl,
-          }
-        : undefined;
+    const parseFallbackErrorMessage = (proc: RunProcessResult) => {
+      const stderrLine =
+        proc.stderr
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find(Boolean) ?? "";
 
-    if (proc.timedOut) {
-      return {
-        exitCode: proc.exitCode,
-        signal: proc.signal,
-        timedOut: true,
-        usageComplete: parsedStream.resultJson !== null,
-        usage: parsedStream.usage ?? undefined,
-        usageBasis: "per_run",
-        provider: "anthropic",
-        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-        model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-        usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
-        billingType,
-        costUsd: parsedStream.costUsd,
-        errorMessage: `Timed out after ${timeoutSec}s`,
-        errorCode: "timeout",
-        errorMeta,
-        clearSession: Boolean(opts.clearSessionOnMissingSession),
+      if ((proc.exitCode ?? 0) === 0) {
+        return "Failed to parse claude JSON output";
+      }
+
+      return stderrLine
+        ? `Claude exited with code ${proc.exitCode ?? -1}: ${stderrLine}`
+        : `Claude exited with code ${proc.exitCode ?? -1}`;
+    };
+
+    const runAttempt = async (resumeSessionId: string | null) => {
+      await hydrateFreshSessionHandoff(ctx, { resumedSession: Boolean(resumeSessionId) });
+      const renderedBootstrapPrompt =
+        !resumeSessionId && bootstrapPromptTemplate.trim().length > 0
+          ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
+          : "";
+      const { taskContextNote, wakePrompt } = selectPaperclipPromptSections(context, {
+        resumedSession: Boolean(resumeSessionId),
+        includeCommunicationGuidance: false,
+      });
+      const shouldUseResumeDeltaPrompt = Boolean(resumeSessionId) && wakePrompt.length > 0;
+      const renderedPrompt = shouldUseResumeDeltaPrompt || isPaperclipRecoveryWakePayload(context.paperclipWake)
+        ? ""
+        : renderTemplate(promptTemplate, templateData);
+      const sessionHandoffNote = asString(context.paperclipSessionHandoffMarkdown, "").trim();
+      const prompt = joinPromptSections([
+        instructionsPathDirective,
+        renderedBootstrapPrompt,
+        selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
+        wakePrompt,
+        sessionHandoffNote,
+        taskContextNote,
+        renderedPrompt,
+      ]);
+      const promptMetrics = {
+        promptChars: prompt.length,
+        bootstrapPromptChars: renderedBootstrapPrompt.length,
+        wakePromptChars: wakePrompt.length,
+        sessionHandoffChars: sessionHandoffNote.length,
+        taskContextChars: taskContextNote.length,
+        heartbeatPromptChars: renderedPrompt.length,
       };
-    }
+      const attemptInstructionsFilePath = resumeSessionId ? undefined : effectiveInstructionsFilePath;
+      const args = buildClaudeArgs(resumeSessionId, attemptInstructionsFilePath);
+      const commandNotes: string[] = [];
+      if (!resumeSessionId) {
+        commandNotes.push(`Using stable Claude prompt bundle ${promptBundle.bundleKey}.`);
+      }
+      if (dangerouslySkipPermissions && executionTargetIsRemote) {
+        commandNotes.push(
+          "Using full Claude permission bypass for remote execution, including connected tools.",
+        );
+      }
+      if (attemptInstructionsFilePath && !resumeSessionId) {
+        commandNotes.push(
+          `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with current file location in the run prompt)`,
+        );
+      }
+      if (runtimeMcpServers.length > 0) {
+        commandNotes.push(
+          `Using ${runtimeMcpServers.length} Paperclip-managed MCP server(s) from strict config ${effectiveMcpConfigPath}.`,
+        );
+      }
+      if (onMeta) {
+        await onMeta({
+          adapterType: "claude_local",
+          command: resolvedCommand,
+          cwd: effectiveExecutionCwd,
+          commandArgs: args,
+          commandNotes,
+          env: loggedEnv,
+          prompt,
+          promptMetrics,
+          context,
+        });
+      }
 
-    if (!parsed) {
-      const fallbackErrorMessage = parseFallbackErrorMessage(proc);
-      const providerQuota =
-        !loginMeta.requiresLogin &&
-        (proc.exitCode ?? 0) !== 0 &&
-        isClaudeProviderQuotaError({
-          parsed: null,
-          stdout: proc.stdout,
-          stderr: proc.stderr,
-          errorMessage: fallbackErrorMessage,
-        });
-      const transientUpstream =
-        !loginMeta.requiresLogin &&
-        !providerQuota &&
-        (proc.exitCode ?? 0) !== 0 &&
-        isClaudeTransientUpstreamError({
-          parsed: null,
-          stdout: proc.stdout,
-          stderr: proc.stderr,
-          errorMessage: fallbackErrorMessage,
-        });
-      const transientRetryNotBefore = providerQuota || transientUpstream
-        ? extractClaudeRetryNotBefore({
+      const consumeAccounting = createClaudeStreamParser();
+      const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
+        const parsed = consumeAccounting(stdout);
+        return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
+          provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
+            usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
+      });
+      const proc = await runAdapterExecutionTargetProcess(runId, runtimeExecutionTarget, command, args, {
+        onProcessStopped: providerStop.beginInvocation(),
+        cwd,
+        env,
+        stdin: prompt,
+        timeoutSec,
+        graceSec,
+        onSpawn,
+        onRuntimeProgress: ctx.onRuntimeProgress,
+        onLog: accountingLog,
+        runLogTail: paperclipBridge?.runLogTail,
+        settleRunDisposition: paperclipBridge?.settleRunDisposition,
+        terminalResultCleanup: {
+          graceMs: terminalResultCleanupGraceMs,
+          idleAfterResultMs: resolveIdleAfterResultMs(config.idleAfterResultSec),
+          hasTerminalResult: ({ stdout }) => parseClaudeStreamJson(stdout).resultJson !== null,
+        },
+        localProcessSandbox,
+      });
+      await accountingLog.flush();
+
+      const parsedStream = parseClaudeStreamJson(proc.stdout);
+      const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
+      return { proc, parsedStream, parsed };
+    };
+
+    const toAdapterResult = (
+      attempt: {
+        proc: RunProcessResult;
+        parsedStream: ReturnType<typeof parseClaudeStreamJson>;
+        parsed: Record<string, unknown> | null;
+      },
+      opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
+    ): AdapterExecutionResult => {
+      const { proc, parsedStream, parsed } = attempt;
+      const detectedLogin = detectClaudeLoginRequired({
+        parsed,
+        stdout: proc.stdout,
+        stderr: proc.stderr,
+      });
+      // A process killed by a signal (OOM kill: exit 137, SIGKILL/SIGTERM) never
+      // reached an auth decision. Classifying it claude_auth_required revokes the
+      // account for every agent that shares it (APP-199).
+      const loginMeta = wasClaudeProcessKilled(proc)
+        ? { ...detectedLogin, requiresLogin: false }
+        : detectedLogin;
+      const errorMeta =
+        loginMeta.loginUrl != null
+          ? {
+              loginUrl: loginMeta.loginUrl,
+            }
+          : undefined;
+
+      if (proc.timedOut) {
+        return {
+          exitCode: proc.exitCode,
+          signal: proc.signal,
+          timedOut: true,
+          usageComplete: parsedStream.resultJson !== null,
+          usage: parsedStream.usage ?? undefined,
+          usageBasis: "per_run",
+          provider: "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
+          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          billingType,
+          costUsd: parsedStream.costUsd,
+          errorMessage: `Timed out after ${timeoutSec}s`,
+          errorCode: "timeout",
+          errorMeta,
+          clearSession: Boolean(opts.clearSessionOnMissingSession),
+        };
+      }
+
+      if (!parsed) {
+        const fallbackErrorMessage = parseFallbackErrorMessage(proc);
+        const providerQuota =
+          !loginMeta.requiresLogin &&
+          (proc.exitCode ?? 0) !== 0 &&
+          isClaudeProviderQuotaError({
+            parsed: null,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            errorMessage: fallbackErrorMessage,
+          });
+        const transientUpstream =
+          !loginMeta.requiresLogin &&
+          !providerQuota &&
+          (proc.exitCode ?? 0) !== 0 &&
+          isClaudeTransientUpstreamError({
+            parsed: null,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            errorMessage: fallbackErrorMessage,
+          });
+        const transientRetryNotBefore = providerQuota || transientUpstream
+          ? extractClaudeRetryNotBefore({
+              parsed: null,
+              stdout: proc.stdout,
+              stderr: proc.stderr,
+              errorMessage: fallbackErrorMessage,
+            })
+          : null;
+        const errorCode = proc.errorCode
+          // Forward the transport-level error code from the run-disposition seam
+          // first, even on the unparsed path. A lost duplex control channel
+          // surfaces the typed `duplex_channel_lost` code before any provider
+          // classification, so the CLI lane and the ACP lane report it alike.
+          ? proc.errorCode
+          : loginMeta.requiresLogin
+          ? "claude_auth_required"
+          : isClaudeModelNotFoundError({
             parsed: null,
             stdout: proc.stdout,
             stderr: proc.stderr,
             errorMessage: fallbackErrorMessage,
           })
+          ? "model_not_found"
+          : providerQuota
+          ? "provider_quota"
+          : transientUpstream
+          ? "claude_transient_upstream"
+          : null;
+        const errorFamily = providerQuota ? "provider_quota" : transientUpstream ? "transient_upstream" : null;
+        return {
+          exitCode: proc.exitCode,
+          signal: proc.signal,
+          timedOut: false,
+          usageComplete: parsedStream.resultJson !== null,
+          usage: parsedStream.usage ?? undefined,
+          usageBasis: "per_run",
+          provider: "anthropic",
+          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
+          usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
+          billingType,
+          costUsd: parsedStream.costUsd,
+          errorMessage: fallbackErrorMessage,
+          errorCode,
+          errorFamily,
+          retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
+          errorMeta,
+          resultJson: {
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            ...(errorFamily ? { errorFamily } : {}),
+            ...(transientRetryNotBefore
+              ? { retryNotBefore: transientRetryNotBefore.toISOString() }
+              : {}),
+            ...(transientRetryNotBefore
+              ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
+              : {}),
+            ...(providerQuota && transientRetryNotBefore
+              ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+              : {}),
+            ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+            ...idleAfterResultJsonFields(proc, true),
+          },
+          clearSession: Boolean(opts.clearSessionOnMissingSession),
+        };
+      }
+
+      const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(parsed.modelUsage);
+      const usage =
+        parsedStream.usage ??
+        fallbackModelUsageTotals ??
+        (() => {
+          const usageObj = parseObject(parsed.usage);
+          return {
+            inputTokens: asNumber(usageObj.input_tokens, 0),
+            cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
+            outputTokens: asNumber(usageObj.output_tokens, 0),
+          };
+        })();
+      const usageBasis = parsedStream.usage
+        ? parsedStream.usageBasis
+        : fallbackModelUsageTotals
+        ? ("per_run" as const)
         : null;
-      const errorCode = proc.errorCode
+
+      const rawResolvedSessionId =
+        parsedStream.sessionId ??
+        (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
+      const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
+      const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
+      // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
+      // is intentionally independent of `failed` — otherwise a refusal looks like a
+      // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
+      const claudeRefusal = isClaudeRefusalResult(parsed);
+      const promptBlockedReason = parsedStream.promptBlockedReason;
+      const parsedIsError = asBoolean(parsed.is_error, false);
+      const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
+      const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
+      const failed = isIdleAfterResultCleanupFailure(proc) || (!parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError));
+      // Validate-before-persist guard: never persist a sessionId whose transcript
+      // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
+      // session id; if the last entry contains a non-`msg_`-prefixed
+      // `previous_message_id`, every subsequent `--resume` hits a 400 from
+      // /v1/messages and the issue is permanently unrecoverable until the
+      // sessionId is dropped server-side. Drop here so resolveNextSessionState
+      // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
+      const shouldDropSessionForPoison = poisonedPreviousMessageId;
+      const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
+      const resolvedSessionParams = resolvedSessionId
+        ? ({
+          sessionId: resolvedSessionId,
+          ...(sshSessionState ? { sshClaudeConversationId: sshSessionState.conversationId, sshClaudeAccountScope: sshSessionState.scope } : {}),
+          cwd,
+          promptBundleKey: promptBundle.bundleKey,
+          mcpServerIdentity: runtimeMcpIdentity,
+          ...(executionTargetIsRemote
+            ? {
+                remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
+              }
+            : {}),
+          ...(workspaceId ? { workspaceId } : {}),
+          ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
+          ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
+        } as Record<string, unknown>)
+        : null;
+      const errorMessage = isIdleAfterResultCleanupFailure(proc) ? IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE : promptBlockedReason
+        ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
+        : failed
+        ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
+        : null;
+      const providerQuota =
+        failed &&
+        !loginMeta.requiresLogin &&
+        !clearSessionForMaxTurns &&
+        !poisonedPreviousMessageId &&
+        isClaudeProviderQuotaError({
+          parsed,
+          stdout: proc.stdout,
+          stderr: proc.stderr,
+          errorMessage,
+        });
+      const transientUpstream =
+        failed &&
+        !loginMeta.requiresLogin &&
+        !clearSessionForMaxTurns &&
+        !poisonedPreviousMessageId &&
+        !providerQuota &&
+        isClaudeTransientUpstreamError({
+          parsed,
+          stdout: proc.stdout,
+          stderr: proc.stderr,
+          errorMessage,
+        });
+      const transientRetryNotBefore = providerQuota || transientUpstream
+        ? extractClaudeRetryNotBefore({
+            parsed,
+            stdout: proc.stdout,
+            stderr: proc.stderr,
+            errorMessage,
+          })
+        : null;
+      const resolvedErrorCode = proc.errorCode
         // Forward the transport-level error code from the run-disposition seam
-        // first, even on the unparsed path. A lost duplex control channel
-        // surfaces the typed `duplex_channel_lost` code before any provider
-        // classification, so the CLI lane and the ACP lane report it alike.
+        // first. A lost duplex control channel surfaces the typed
+        // `duplex_channel_lost` code before any provider classification.
         ? proc.errorCode
         : loginMeta.requiresLogin
         ? "claude_auth_required"
-        : isClaudeModelNotFoundError({
-          parsed: null,
-          stdout: proc.stdout,
-          stderr: proc.stderr,
-          errorMessage: fallbackErrorMessage,
-        })
-        ? "model_not_found"
-        : providerQuota
-        ? "provider_quota"
-        : transientUpstream
-        ? "claude_transient_upstream"
-        : null;
-      const errorFamily = providerQuota ? "provider_quota" : transientUpstream ? "transient_upstream" : null;
-      return {
-        exitCode: proc.exitCode,
-        signal: proc.signal,
-        timedOut: false,
-        usageComplete: parsedStream.resultJson !== null,
-        usage: parsedStream.usage ?? undefined,
-        usageBasis: "per_run",
-        provider: "anthropic",
-        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-        model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
-        usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
-        billingType,
-        costUsd: parsedStream.costUsd,
-        errorMessage: fallbackErrorMessage,
-        errorCode,
-        errorFamily,
-        retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
-        errorMeta,
-        resultJson: {
-          stdout: proc.stdout,
-          stderr: proc.stderr,
-          ...(errorFamily ? { errorFamily } : {}),
-          ...(transientRetryNotBefore
-            ? { retryNotBefore: transientRetryNotBefore.toISOString() }
-            : {}),
-          ...(transientRetryNotBefore
-            ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
-            : {}),
-          ...(providerQuota && transientRetryNotBefore
-            ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
-            : {}),
-          ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-        },
-        clearSession: Boolean(opts.clearSessionOnMissingSession),
-      };
-    }
-
-    const fallbackModelUsageTotals = parsedStream.usage ? null : claudeModelUsageTotals(parsed.modelUsage);
-    const usage =
-      parsedStream.usage ??
-      fallbackModelUsageTotals ??
-      (() => {
-        const usageObj = parseObject(parsed.usage);
-        return {
-          inputTokens: asNumber(usageObj.input_tokens, 0),
-          cachedInputTokens: asNumber(usageObj.cache_read_input_tokens, 0),
-          outputTokens: asNumber(usageObj.output_tokens, 0),
-        };
-      })();
-    const usageBasis = parsedStream.usage
-      ? parsedStream.usageBasis
-      : fallbackModelUsageTotals
-      ? ("per_run" as const)
-      : null;
-
-    const rawResolvedSessionId =
-      parsedStream.sessionId ??
-      (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
-    const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
-    const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
-    // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
-    // is intentionally independent of `failed` — otherwise a refusal looks like a
-    // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
-    const claudeRefusal = isClaudeRefusalResult(parsed);
-    const parsedIsError = asBoolean(parsed.is_error, false);
-    const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
-    const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
-    const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
-    // Validate-before-persist guard: never persist a sessionId whose transcript
-    // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
-    // session id; if the last entry contains a non-`msg_`-prefixed
-    // `previous_message_id`, every subsequent `--resume` hits a 400 from
-    // /v1/messages and the issue is permanently unrecoverable until the
-    // sessionId is dropped server-side. Drop here so resolveNextSessionState
-    // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
-    const shouldDropSessionForPoison = poisonedPreviousMessageId;
-    const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
-    const resolvedSessionParams = resolvedSessionId
-      ? ({
-        sessionId: resolvedSessionId,
-        cwd,
-        promptBundleKey: promptBundle.bundleKey,
-        mcpServerIdentity: runtimeMcpIdentity,
-        ...(executionTargetIsRemote
-          ? {
-              remoteExecution: adapterExecutionTargetSessionIdentity(runtimeExecutionTarget),
-            }
-          : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-        ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
-        ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
-      } as Record<string, unknown>)
-      : null;
-    const errorMessage = failed
-      ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
-      : null;
-    const providerQuota =
-      failed &&
-      !loginMeta.requiresLogin &&
-      !clearSessionForMaxTurns &&
-      !poisonedPreviousMessageId &&
-      isClaudeProviderQuotaError({
-        parsed,
-        stdout: proc.stdout,
-        stderr: proc.stderr,
-        errorMessage,
-      });
-    const transientUpstream =
-      failed &&
-      !loginMeta.requiresLogin &&
-      !clearSessionForMaxTurns &&
-      !poisonedPreviousMessageId &&
-      !providerQuota &&
-      isClaudeTransientUpstreamError({
-        parsed,
-        stdout: proc.stdout,
-        stderr: proc.stderr,
-        errorMessage,
-      });
-    const transientRetryNotBefore = providerQuota || transientUpstream
-      ? extractClaudeRetryNotBefore({
+        // Structured CLI signals outrank the model-not-found detector, which
+        // scans the run's full stdout for a literal "model not found" phrase.
+        // An agent's own tool output (grepping runtime source, tailing logs,
+        // echoing an issue body) lands in that stdout, so a genuine
+        // error_max_turns run that merely *mentions* the phrase would otherwise
+        // be sealed as model_not_found. Same guard the providerQuota and
+        // transientUpstream branches above already apply.
+        : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && isClaudeModelNotFoundError({
           parsed,
           stdout: proc.stdout,
           stderr: proc.stderr,
           errorMessage,
         })
-      : null;
-    const resolvedErrorCode = proc.errorCode
-      // Forward the transport-level error code from the run-disposition seam
-      // first. A lost duplex control channel surfaces the typed
-      // `duplex_channel_lost` code before any provider classification.
-      ? proc.errorCode
-      : loginMeta.requiresLogin
-      ? "claude_auth_required"
-      // Structured CLI signals outrank the model-not-found detector, which
-      // scans the run's full stdout for a literal "model not found" phrase.
-      // An agent's own tool output (grepping runtime source, tailing logs,
-      // echoing an issue body) lands in that stdout, so a genuine
-      // error_max_turns run that merely *mentions* the phrase would otherwise
-      // be sealed as model_not_found. Same guard the providerQuota and
-      // transientUpstream branches above already apply.
-      : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && isClaudeModelNotFoundError({
-        parsed,
-        stdout: proc.stdout,
-        stderr: proc.stderr,
+        ? "model_not_found"
+        : failed && clearSessionForMaxTurns
+        ? "max_turns_exhausted"
+        : failed && poisonedPreviousMessageId
+        ? "claude_poisoned_previous_message_id"
+        : providerQuota
+        ? "provider_quota"
+        : transientUpstream
+        ? "claude_transient_upstream"
+        : promptBlockedReason
+        ? "claude_prompt_blocked_by_hook"
+        : claudeRefusal
+        ? "claude_refusal"
+        : null;
+      const errorFamily = providerQuota
+        ? "provider_quota"
+        : transientUpstream
+        ? "transient_upstream"
+        : claudeRefusal
+        ? "model_refusal"
+        : null;
+      const mergedResultJson: Record<string, unknown> = {
+        ...parsed,
+        ...(sshSessionState && runtimeSessionId && !sshSessionState.canResume
+          ? { sessionReset: { code: "claude_ssh_session_state_unavailable" } } : {}),
+        ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
+        ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
+        ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
+        ...(promptBlockedReason ? { result: null, stopReason: "prompt_blocked_by_hook" } : {}),
+        ...(errorFamily ? { errorFamily } : {}),
+        ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
+        ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
+        ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
+        ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        ...idleAfterResultJsonFields(proc, !failed && !claudeRefusal),
+      };
+
+      return {
+        exitCode: proc.exitCode,
+        signal: proc.signal,
+        timedOut: false,
+        usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
         errorMessage,
-      })
-      ? "model_not_found"
-      : failed && clearSessionForMaxTurns
-      ? "max_turns_exhausted"
-      : failed && poisonedPreviousMessageId
-      ? "claude_poisoned_previous_message_id"
-      : providerQuota
-      ? "provider_quota"
-      : transientUpstream
-      ? "claude_transient_upstream"
-      : claudeRefusal
-      ? "claude_refusal"
-      : null;
-    const errorFamily = providerQuota
-      ? "provider_quota"
-      : transientUpstream
-      ? "transient_upstream"
-      : claudeRefusal
-      ? "model_refusal"
-      : null;
-    const mergedResultJson: Record<string, unknown> = {
-      ...parsed,
-      ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
-      ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
-      ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
-      ...(errorFamily ? { errorFamily } : {}),
-      ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
-      ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
-      ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
-      ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
+        errorCode: resolvedErrorCode,
+        errorFamily,
+        retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
+        errorMeta,
+        usage,
+        usageByModel: claudeModelReceipts(parsed.modelUsage),
+        ...(usageBasis ? { usageBasis } : {}),
+        sessionId: resolvedSessionId,
+        sessionParams: resolvedSessionParams,
+        sessionDisplayId: resolvedSessionId,
+        provider: "anthropic",
+        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+        model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
+        billingType,
+        costUsd: parsedStream.costUsd,
+        resultJson: mergedResultJson,
+        summary: promptBlockedReason ? "" : parsedStream.summary || asString(parsed.result, ""),
+        clearSession:
+          clearSessionForMaxTurns ||
+          // Clear-on-error: a poisoned previous_message_id is a deterministic
+          // state error. Force the server to drop persisted session state for
+          // this issue so the next continuation starts from a clean slate.
+          poisonedPreviousMessageId ||
+          Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
+      };
     };
 
-    return {
-      exitCode: proc.exitCode,
-      signal: proc.signal,
-      timedOut: false,
-      usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
-      errorMessage,
-      errorCode: resolvedErrorCode,
-      errorFamily,
-      retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
-      errorMeta,
-      usage,
-      usageByModel: claudeModelReceipts(parsed.modelUsage),
-      ...(usageBasis ? { usageBasis } : {}),
-      sessionId: resolvedSessionId,
-      sessionParams: resolvedSessionParams,
-      sessionDisplayId: resolvedSessionId,
-      provider: "anthropic",
-      biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
-      model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
-      billingType,
-      costUsd: parsedStream.costUsd,
-      resultJson: mergedResultJson,
-      summary: parsedStream.summary || asString(parsed.result, ""),
-      clearSession:
-        clearSessionForMaxTurns ||
-        // Clear-on-error: a poisoned previous_message_id is a deterministic
-        // state error. Force the server to drop persisted session state for
-        // this issue so the next continuation starts from a clean slate.
-        poisonedPreviousMessageId ||
-        Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
-    };
-  };
-
-  try {
     const minimumCliVersion = passesConfiguredModel && claudeCommandLooksLike(command, "claude")
       ? minimumClaudeCliVersionForModel(model)
       : null;
@@ -1400,6 +1444,21 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
       }
     }
 
+    // Claude Code connects MCP servers only at session start. Do not launch it
+    // while the in-cluster Paperclip endpoints still refuse connections (the
+    // server is starting or restarting), or the whole session runs without them.
+    const endpointWait = await waitForSandboxEndpoints({
+      runId,
+      target: runtimeExecutionTarget,
+      urls: [...runtimeMcpServers.map((server) => server.url), env.PAPERCLIP_GITHUB_BROKER_URL],
+      onLog,
+    });
+    const endpointWaitFailure = sandboxEndpointWaitFailure(endpointWait);
+    if (endpointWaitFailure) {
+      await onLog("stderr", `[paperclip] ${endpointWaitFailure.errorMessage}\n`);
+      return endpointWaitFailure;
+    }
+
     const initial = await runAttempt(sessionId ?? null);
     const sessionErrorKind =
       sessionId &&
@@ -1450,20 +1509,27 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
       return toAdapterResult(retry, { fallbackSessionId: null, clearSessionOnMissingSession: true });
     }
 
-    return toAdapterResult(initial, { fallbackSessionId: runtimeSessionId || runtime.sessionId });
+    return toAdapterResult(initial, { fallbackSessionId: !sshSessionState || sshSessionState.canResume ? runtimeSessionId || runtime.sessionId : null });
   } finally {
     try {
       await providerStop.collectBeforeRestore();
     } finally {
-      if (paperclipBridge) {
-        await paperclipBridge.stop();
-      }
-      if (restoreRemoteWorkspace) {
-        await onLog(
-          "stdout",
-          `[paperclip] Restoring workspace changes from ${describeAdapterExecutionTarget(executionTarget)}.\n`,
-        );
-        await restoreRemoteWorkspace();
+      try {
+        if (paperclipBridge) {
+          await paperclipBridge.stop();
+        }
+      } finally {
+        try {
+          await sshSessionState?.cleanup();
+        } finally {
+          if (restoreRemoteWorkspace) {
+            await onLog(
+              "stdout",
+              `[paperclip] Restoring workspace changes from ${describeAdapterExecutionTarget(executionTarget)}.\n`,
+            ).catch(() => undefined);
+            await restoreRemoteWorkspace();
+          }
+        }
       }
     }
   }

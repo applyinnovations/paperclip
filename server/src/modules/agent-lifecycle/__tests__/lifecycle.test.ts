@@ -8,6 +8,7 @@ import { agentLifecycleCompanyDeletion } from "../company-deletion.js";
 import { requireServerAdapter } from "../../../adapters/index.js";
 import { agentExecutionsHaveStopped } from "../../../services/agent-execution-stop.js";
 import { remoteTerminationReceipt } from "../../../services/remote-execution-termination.js";
+import { createReusableLeaseHandoff } from "../../../services/environment-lease-handoff.js";
 import { approvalService } from "../../../services/approvals.js";
 import { updateAgentConfigurationInTransaction } from "../../../services/agent-configuration-transaction.js";
 import { agentService as agentConfiguration } from "../../../services/agents.js";
@@ -19,7 +20,7 @@ import { errorHandler } from "../../../middleware/error-handler.js";
 import { createLifecycleDriver } from "../../../services/agent-lifecycle-driver.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, approvals, projects, issues, heartbeatRuns, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
+import { agents, approvals, projects, issues, heartbeatRuns, heartbeatRunEvents, nativeRunFinalizations, budgetPolicies, environmentLeases, environments, agentApiKeys, activityLog, agentConfigRevisions, userCompanyPreferences, companies, companyMemberships, principalPermissionGrants, plugins, pluginCompanySettings, applyPendingMigrations, closeRegisteredClients, createDb, type Db } from "@paperclipai/db";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, startAgentLifecycle } from "../../../services/agent-lifecycle.js";
@@ -357,6 +358,49 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect((await current(setupId)).lifecycleHolds).toContain("setup");
   });
 
+  it("saves the immediate hire budget and actual operator audit in its transaction", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Capped hire", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" });
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toMatchObject([{ amount: 5000 }]);
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")));
+    expect(audit).toMatchObject([{ actorType: "user", actorId: "operator-user", agentId: null }]);
+  });
+
+  it("preserves trusted no-user provisioning without inventing initial board authority", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Internal declared budget", budgetMonthlyCents: 5000 });
+    expect(agent.budgetMonthlyCents).toBe(5000);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")))).toHaveLength(0);
+  });
+
+  it("credits only the approving operator for a positive-budget approval without a precreated agent", async () => {
+    const approval = await approvalService(db).create(companyId, { type: "hire_agent", requestedByUserId: "requester", payload: { name: "Approved cap", role: "engineer", budgetMonthlyCents: 5000 } });
+    await approvalService(db).approve(approval.id, "approver");
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))).toMatchObject([{ amount: 5000, createdByUserId: "approver" }]);
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "budget.policy_upserted")))).toMatchObject([{ actorType: "user", actorId: "approver" }]);
+  });
+
+  it("does not activate a proposed hire budget before human approval", async () => {
+    const agent = await createAgentLifecycle(db).requestHire(companyId, { name: "Proposed cap", status: "pending_approval", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" });
+    expect(agent.budgetMonthlyCents).toBe(5000);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.scopeId, agent.id))).toHaveLength(0);
+  });
+
+  it("rolls back the hire, grants, policy and audit together when its initial budget write fails", async () => {
+    const effects = createAgentLifecycleEffects();
+    const setAgentBudget = vi.fn(async (...args: Parameters<typeof effects.setAgentBudget>) => {
+      await effects.setAgentBudget(...args);
+      throw new Error("Initial budget failed");
+    });
+    const lifecycle = createLifecycleCommands(db, { ...effects, setAgentBudget });
+    await expect(lifecycle.requestHire(companyId, { name: "Budget rollback", adapterType: "process", budgetMonthlyCents: 5000 }, { createdByUserId: "operator-user", initialBudgetPolicyUserId: "operator-user" }))
+      .rejects.toThrow("Initial budget failed");
+    expect(setAgentBudget).toHaveBeenCalledWith(expect.anything(), expect.any(Array), companyId, expect.any(String), 5000, "operator-user");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
+  });
+
   it("rolls back a hire and its grants when hire initialization fails", async () => {
     const effects = createAgentLifecycleEffects();
     const lifecycle = createLifecycleCommands(db, { ...effects,
@@ -543,6 +587,149 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     },
   );
 
+  it("unblocks pausing and resume when a legacy run was cancelled during preparing with no execution evidence", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ adapterType: "claude_local", lifecycleState: "ready", lifecycleOperation: null, status: "idle" }).where(eq(agents.id, agent.id));
+    const startedAt = new Date(Date.now() - 120_000);
+    const finishedAt = new Date(Date.now() - 90_000);
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "assignment",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+      controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000),
+      startedAt,
+      finishedAt,
+      processPid: null,
+      processGroupId: null,
+      resultJson: {
+        executionCancellation: { state: "requested", requestedAt: finishedAt.toISOString() },
+      },
+    }).returning();
+
+    // Still blocked while the preparing controller lease is unexpired.
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    // Once the controller lease expires, pre-dispatch preparing runs with no execution evidence unblock pause/resume.
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() - 30_000) }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+
+    const driver = createLifecycleDriver(db, {} as never);
+    const work = worker(driver.runHost);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("paused");
+
+    await createAgentLifecycle(db).resumeAgent(agent.id);
+    await work.process(agent.id);
+    expect((await current(agent.id)).lifecycleState).toBe("ready");
+
+    // Execution-started evidence still blocks stop proof even if executionStage stayed "preparing".
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: run.id,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "adapter.invoke",
+      stream: "system",
+      level: "info",
+      message: "adapter invoked",
+    });
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+  });
+
+  it("still requires stop proof for a cancelled legacy run that reached dispatching without acknowledgement", async () => {
+    const agent = await hire();
+    const now = new Date();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "legacy",
+      executionStage: "dispatching",
+      controllerLeaseExpiresAt: new Date(0),
+      startedAt: now,
+      finishedAt: now,
+      processPid: null,
+      processGroupId: null,
+      resultJson: { executionCancellation: { state: "requested", requestedAt: now.toISOString() } },
+    }).returning();
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    await db.update(heartbeatRuns).set({
+      resultJson: { executionCancellation: { state: "acknowledged", acknowledgedAt: now.toISOString() } },
+    }).where(eq(heartbeatRuns.id, run.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
+  // APP-2451: a pause whose Stop cannot be confirmed (here another server
+  // still holds the run's controller lease) must not retry silently for hours,
+  // and a resume must take effect without waiting for it.
+  it("ends a pause stuck on an active run with a classified error, and a resume supersedes it", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", lifecycleOperation: null, status: "running" }).where(eq(agents.id, agent.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running",
+      invocationSource: "on_demand", runtimeMode: "legacy", startedAt: new Date(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) }).returning();
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    const store = createLifecycleStore(db);
+
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    const waiting = await current(agent.id);
+    expect(waiting).toMatchObject({ lifecycleState: "pausing", status: "paused", lifecycleError: null,
+      lifecycleOperation: { pendingSince: expect.any(String), retryAt: expect.any(String) } });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.resultJson)
+      .toMatchObject({ pauseStop: { holds: ["manual"] } });
+
+    // The wait outlives the ceiling: the next attempt ends the pause classified.
+    await db.update(agents).set({ lifecycleOperation: sql`(${agents.lifecycleOperation} - 'retryAt')
+      || ${JSON.stringify({ pendingSince: new Date(Date.now() - 31 * 60_000).toISOString() })}::jsonb` }).where(eq(agents.id, agent.id));
+    await work.process(agent.id);
+    const parked = await current(agent.id);
+    expect(parked).toMatchObject({ lifecycleState: "pausing", lifecycleOperation: { retryRequired: true },
+      lifecycleError: expect.stringContaining("Stopping agent execution failed. The step did not finish within 30 minutes") });
+    expect(await store.pending(100, new Date())).not.toContain(agent.id);
+    expect(await store.claim(agent.id, randomUUID(), new Date())).toBeNull();
+
+    // A resume issued while the pause is still pending wins at once.
+    const resumed = await createAgentLifecycle(db).resumeAgent(agent.id);
+    expect(resumed).toMatchObject({ lifecycleState: "resuming", lifecycleError: null });
+    expect(resumed!.lifecycleVersion).toBeGreaterThan(parked.lifecycleVersion);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleHolds: [], lifecycleError: null });
+  });
+
+  it("lets a resume supersede a pause whose Stop is still pending, before any ceiling", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "ready", lifecycleOperation: null, status: "running" }).where(eq(agents.id, agent.id));
+    await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "running",
+      invocationSource: "on_demand", runtimeMode: "legacy", startedAt: new Date(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 10 * 60_000) });
+    const work = worker(createLifecycleDriver(db, {} as never).runHost);
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await work.process(agent.id);
+    const pausing = await current(agent.id);
+    expect(pausing.lifecycleState).toBe("pausing");
+
+    expect(await createAgentLifecycle(db).resumeAgent(agent.id)).toMatchObject({ lifecycleState: "resuming" });
+    // The superseded pause's late write is fenced by the new operation.
+    expect(await createLifecycleStore(db).defer(pausing, pausing.lifecycleOperation!.leaseOwner ?? "old-owner", "late", new Date())).toBe(false);
+    await work.process(agent.id);
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "ready", lifecycleError: null });
+  });
+
+  it("keeps a resume that leaves another hold in place from cancelling the pause", async () => {
+    const agent = await hire();
+    await db.update(agents).set({ lifecycleState: "pausing", lifecycleHolds: ["manual", "budget"], status: "paused",
+      lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 3 } }).where(eq(agents.id, agent.id));
+    expect(await createAgentLifecycle(db).resumeAgent(agent.id)).toMatchObject({ lifecycleState: "pausing", lifecycleHolds: ["budget"] });
+  });
+
   it("does not cancel a reporting agent when its manager pauses", async () => {
     const parent = await hire();
     const [child] = await db.insert(agents).values({ companyId, name: "Report", reportsTo: parent.id,
@@ -698,6 +885,90 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await db.update(environmentLeases).set({ metadata: {
       remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "destroyed" }),
     } }).where(eq(environmentLeases.id, lease.id));
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
+  });
+
+  it("resolves termination proof for a cancelled run's retired reusable remote lease via its destroyed successor", async () => {
+    const agent = await hire();
+    const [env] = await db.insert(environments).values({
+      name: "Remote sandbox",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "kubernetes" },
+    }).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Reusable remote lease" }).returning();
+    const t1 = new Date(Date.now() - 120_000);
+    const t2 = new Date(Date.now() - 60_000);
+    const [priorRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "cancelled",
+      invocationSource: "on_demand",
+      runtimeMode: "native",
+      startedAt: t1,
+      finishedAt: t2,
+    }).returning();
+    const [successorRun] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent.id,
+      issueId: issue.id,
+      status: "succeeded",
+      invocationSource: "on_demand",
+      runtimeMode: "native",
+      startedAt: t2,
+      finishedAt: new Date(),
+    }).returning();
+    const [priorLease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: env.id,
+      issueId: issue.id,
+      heartbeatRunId: priorRun.id,
+      provider: "kubernetes",
+      providerLeaseId: "pc-reusable-1",
+      leasePolicy: "reuse_by_environment",
+      status: "expired",
+      cleanupStatus: "success",
+      acquiredAt: t1,
+      releasedAt: t2,
+      metadata: { agentId: agent.id },
+    }).returning();
+    const [successorLease] = await db.insert(environmentLeases).values({
+      companyId,
+      environmentId: env.id,
+      issueId: issue.id,
+      heartbeatRunId: successorRun.id,
+      provider: "kubernetes",
+      providerLeaseId: "pc-reusable-1",
+      leasePolicy: "reuse_by_environment",
+      status: "released",
+      cleanupStatus: "success",
+      acquiredAt: t2,
+      releasedAt: new Date(),
+      metadata: { agentId: agent.id },
+    }).returning();
+    const handoff = createReusableLeaseHandoff(priorLease, successorLease);
+    await db.update(environmentLeases).set({
+      metadata: { agentId: agent.id, reusableLeaseSuccessor: handoff },
+    }).where(eq(environmentLeases.id, priorLease.id));
+    await db.update(environmentLeases).set({
+      metadata: { agentId: agent.id, reusableLeasePredecessor: handoff },
+    }).where(eq(environmentLeases.id, successorLease.id));
+
+    // Successor has no destroy receipt yet -> still blocked.
+    expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(false);
+
+    // Once the successor tip records a destroyed termination receipt, the retired predecessor resolves cleanly.
+    await db.update(environmentLeases).set({
+      metadata: {
+        agentId: agent.id,
+        reusableLeasePredecessor: handoff,
+        remoteExecutionTermination: remoteTerminationReceipt(successorLease, {
+          providerLeaseId: successorLease.providerLeaseId,
+          state: "destroyed",
+        }),
+      },
+    }).where(eq(environmentLeases.id, successorLease.id));
     expect(await agentExecutionsHaveStopped(db, [agent.id])).toBe(true);
   });
 

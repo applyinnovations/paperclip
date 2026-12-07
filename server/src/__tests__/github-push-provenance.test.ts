@@ -1,7 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, externalObjects, heartbeatRuns, issues } from "@paperclipai/db";
 import { createHostClientHandlers } from "../../../packages/plugins/sdk/src/host-client-factory.js";
@@ -313,6 +313,43 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(handlers()["githubApp.recordPushEvidence"](delivery(companyA, { action: "opened" }, randomUUID(), "pull_request")))
       .resolves.toEqual({ recorded: false, reason: "not_push_event" });
     expect((await readAll(companyA, ref)).updates).toHaveLength(1);
+  });
+
+  it("stores and returns GitHub's verified push sender for human, bot and legacy evidence", async () => {
+    const engineer = await run(companyA, await agent(companyA, "Mixed engineer"), await issue(companyA, "Mixed branch"));
+    const ref = "refs/heads/mixed-sender";
+    // The agent's managed push, before evidence: no sender is known yet.
+    await push(engineer, ref, sha("s0"), sha("s1"));
+    expect((await readAll(companyA, ref)).updates).toMatchObject([{ state: "attempted", githubSenderLogin: null, githubSenderType: null }]);
+    await evidence(companyA, ref, sha("s0"), sha("s1"), { sender: { login: "paperclip-acme[bot]", type: "Bot", id: 1 } });
+    // A human pushes locally with their own account; a bot pushes outside the managed hook.
+    const humanDelivery = randomUUID();
+    await evidence(companyA, ref, sha("s1"), sha("s2"), { sender: { login: "alex", type: "User", id: 2 } }, humanDelivery);
+    await evidence(companyA, ref, sha("s2"), sha("s3"), { sender: { login: "other-app[bot]", type: "Bot" } });
+    // Evidence without a usable sender stays null, as do rows recorded before senders were stored.
+    await evidence(companyA, ref, sha("s3"), sha("s4"));
+    await evidence(companyA, ref, sha("s4"), sha("s5"), { sender: { login: "", type: 42 } });
+    await evidence(companyA, ref, sha("s5"), sha("s6"), { sender: { login: "alex", type: "User" } });
+    await db.execute(sql`update external_objects set data = data - 'githubSenderLogin' - 'githubSenderType'
+      where provider_key = ${PUSH_PROVENANCE_PROVIDER_KEY} and status_key = ${sha("s6")}`);
+    // A later delivery of the same transition does not overwrite the first delivery's sender.
+    await expect(evidence(companyA, ref, sha("s1"), sha("s2"), { sender: { login: "mallory", type: "Bot" } }))
+      .resolves.toEqual({ recorded: true, duplicate: true });
+    await expect(evidence(companyA, ref, sha("s1"), sha("s2"), { sender: { login: "alex", type: "User" } }, humanDelivery))
+      .resolves.toEqual({ recorded: true, duplicate: true });
+
+    const { updates } = await readAll(companyA, ref);
+    expect(updates.map((u) => [u.afterSha, u.state, u.agentId, u.githubSenderLogin, u.githubSenderType])).toEqual([
+      [sha("s1"), "confirmed", engineer.agentId, "paperclip-acme[bot]", "Bot"],
+      [sha("s2"), "unattributed", null, "alex", "User"],
+      [sha("s3"), "unattributed", null, "other-app[bot]", "Bot"],
+      [sha("s4"), "unattributed", null, null, null],
+      [sha("s5"), "unattributed", null, null, null],
+      [sha("s6"), "unattributed", null, null, null],
+    ]);
+    // Exact-head reads carry the sender too, and the evidence keeps its forced flag.
+    const head = await readAll(companyA, ref, { afterSha: sha("s2") });
+    expect(head.updates).toMatchObject([{ state: "unattributed", forced: false, githubSenderLogin: "alex", githubSenderType: "User" }]);
   });
 
   it("pages through more than 100 runs on one issue and says when the read is complete", async () => {

@@ -19,6 +19,7 @@ import {
 } from "./sandbox-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { isSandboxLostOutput, SANDBOX_LOST_ERROR_CODE } from "./sandbox-lost.js";
 import type { RuntimeProgressSink, RuntimeStatusSink } from "./runtime-progress.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
 import type { GitWorkspaceSnapshot } from "./git-workspace-sync.js";
@@ -216,6 +217,9 @@ function formatFailedCommandOutput(result: RunProcessResult): string {
 }
 
 function describeCommandFailure(result: RunProcessResult, timeoutMs: number | undefined): string {
+  // The provider lost the sandbox (pod deleted or expired). That is neither a
+  // timeout nor a command exit code; the stderr detail names the cause.
+  if (isSandboxLostOutput(result.stderr)) return "failed: the sandbox is gone";
   if (result.timedOut) {
     return typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
       ? `timed out after ${timeoutMs}ms`
@@ -229,6 +233,7 @@ export function requireSuccessfulResult(result: RunProcessResult, action: string
   const detail = formatFailedCommandOutput(result);
   throw Object.assign(new Error(`${action} ${describeCommandFailure(result, timeoutMs)}${detail}`), {
     exitCode: result.exitCode, timedOut: result.timedOut,
+    ...(isSandboxLostOutput(result.stderr) ? { code: SANDBOX_LOST_ERROR_CODE } : {}),
   });
 }
 

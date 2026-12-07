@@ -21,6 +21,8 @@ export interface AgentLifecycleOperation {
   recheckRequested?: boolean;
   /** A failed configuration check waits for configuration repair or an explicit retry. */
   retryRequired?: boolean;
+  /** When the current step started returning pending; it is parked past the worker's ceiling. */
+  pendingSince?: string;
   /** Failed generic host verification tests for this saved configuration. */
   verificationFailures?: number;
   attempts: number;
@@ -36,6 +38,7 @@ export interface AgentLifecycleRequest {
   operationId: string;
   version: number;
   phase: AgentLifecycleState;
+  environmentDriverKey?: string;
   instanceSecrets?: Record<string, string>;
 }
 export interface AgentLifecycleResult {
