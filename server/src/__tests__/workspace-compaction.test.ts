@@ -172,7 +172,7 @@ describe("findRegenerableWorkspaceDirs", () => {
     ]);
     await write(path.join(worktreePath, "server/provider-assets/copilot/linux-x64/bin"));
     await write(path.join(worktreePath, "packages/paperclip-runner/provider-assets/pi/linux-x64/bin"));
-    await write(path.join(worktreePath, ".xlab/__pycache__/runner.cpython-312.pyc"));
+    await write(path.join(worktreePath, "scripts/__pycache__/runner.cpython-312.pyc"));
     await write(path.join(worktreePath, ".pytest_cache/v/cache/nodeids"));
     await write(path.join(worktreePath, ".mypy_cache/3.12/app.meta.json"));
     await write(path.join(worktreePath, ".ruff_cache/0.8.0/index"));
@@ -189,7 +189,7 @@ describe("findRegenerableWorkspaceDirs", () => {
       ".mypy_cache",
       ".pytest_cache",
       ".ruff_cache",
-      ".xlab/__pycache__",
+      "scripts/__pycache__",
       "packages/paperclip-runner/provider-assets",
       "server/provider-assets",
     ]);
@@ -198,7 +198,7 @@ describe("findRegenerableWorkspaceDirs", () => {
     await deleteWorkspaceCompactionTrash(move.trashDir);
     await expect(fs.access(path.join(worktreePath, "server/provider-assets"))).rejects.toThrow();
     await expect(fs.access(path.join(worktreePath, "packages/paperclip-runner/provider-assets"))).rejects.toThrow();
-    await expect(fs.access(path.join(worktreePath, ".xlab/__pycache__"))).rejects.toThrow();
+    await expect(fs.access(path.join(worktreePath, "scripts/__pycache__"))).rejects.toThrow();
     await expect(fs.access(path.join(worktreePath, "custom/provider-assets/keep.txt"))).resolves.toBeUndefined();
     await expect(fs.access(path.join(worktreePath, "tracked-pkg/provider-assets/manifest.json"))).resolves.toBeUndefined();
     await expect(fs.access(path.join(worktreePath, "tracked-py/__pycache__/pinned.pyc"))).resolves.toBeUndefined();

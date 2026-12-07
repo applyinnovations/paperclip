@@ -358,7 +358,7 @@ describe("git restore points", () => {
     it("excludes gitignored provider-assets and Python cache directories so restore points stay within size limits", async () => {
       expect(restorePointSavesIgnoredFile("server/provider-assets/copilot/linux-x64/bin")).toBe(false);
       expect(restorePointSavesIgnoredFile("packages/paperclip-runner/provider-assets/pi/linux-x64/bin")).toBe(false);
-      expect(restorePointSavesIgnoredFile(".xlab/__pycache__/runner.cpython-312.pyc")).toBe(false);
+      expect(restorePointSavesIgnoredFile("scripts/__pycache__/runner.cpython-312.pyc")).toBe(false);
       expect(restorePointSavesIgnoredFile(".pytest_cache/v/cache/nodeids")).toBe(false);
       expect(restorePointSavesIgnoredFile(".mypy_cache/3.12/app.meta.json")).toBe(false);
       expect(restorePointSavesIgnoredFile(".ruff_cache/0.8.0/index")).toBe(false);
@@ -376,7 +376,7 @@ describe("git restore points", () => {
       // Large ignored artifacts that exceed the restore point byte limits must be skipped cleanly.
       await write(work, "server/provider-assets/copilot/linux-x64/blob.bin", "a".repeat(4096));
       await write(work, "packages/paperclip-runner/provider-assets/pi/linux-x64/blob.bin", "b".repeat(4096));
-      await write(work, ".xlab/__pycache__/runner.cpython-312.pyc", "c".repeat(4096));
+      await write(work, "scripts/__pycache__/runner.cpython-312.pyc", "c".repeat(4096));
       await write(work, ".pytest_cache/v/cache/nodeids", "d".repeat(2048));
       await write(work, ".mypy_cache/3.12/app.meta.json", "e".repeat(2048));
       await write(work, ".ruff_cache/0.8.0/index", "f".repeat(2048));
@@ -395,7 +395,7 @@ describe("git restore points", () => {
       for (const missing of [
         "server/provider-assets/copilot/linux-x64/blob.bin",
         "packages/paperclip-runner/provider-assets/pi/linux-x64/blob.bin",
-        ".xlab/__pycache__/runner.cpython-312.pyc",
+        "scripts/__pycache__/runner.cpython-312.pyc",
       ]) {
         await expect(fs.access(path.join(restored, missing))).rejects.toMatchObject({ code: "ENOENT" });
       }
