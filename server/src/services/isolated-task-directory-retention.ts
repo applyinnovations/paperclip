@@ -103,6 +103,11 @@ export async function isolatedTaskDirectoriesRoot() {
   return root ? path.join(root, "isolated-workspaces") : null;
 }
 
+export async function isolatedWorkspaceAttemptsRoot() {
+  const root = await instanceRoot();
+  return root ? path.join(root, "isolated-workspace-attempts") : null;
+}
+
 export async function canonicalTaskDirectory(companyId: string, issueId: string) {
   if (!IDENTITY.test(companyId) || !IDENTITY.test(issueId)) return null;
   const root = await isolatedTaskDirectoriesRoot();
@@ -649,4 +654,115 @@ export async function taskDirectoryFoldersForHints(db: Db, hints: { workspaceIds
 export function taskDirectoryCandidateFilter() {
   return and(inArray(executionWorkspaces.status, ["archived", "cleanup_failed"]),
     sql`${executionWorkspaces.metadata}->${TASK_DIRECTORY_RETENTION_KEY}->>'removed' = 'false'`);
+}
+
+export type IsolatedWorkspaceAttemptsSweepResult = {
+  inspected: number;
+  removed: number;
+  reclaimedBytes: number;
+  skipped: Record<string, number>;
+};
+
+/**
+ * Remove settled `isolated-workspace-attempts/<companyId>/<issueId>/<attemptId>`
+ * directories once their issue tree is terminal (or deleted) and no active run,
+ * lease, finalization, recovery action, runtime service, or workspace row references them.
+ * Removes directly without creating staging files so it works even at ENOSPC.
+ */
+export async function sweepIsolatedWorkspaceAttempts(db: Db, options: {
+  dryRun: boolean;
+  now: Date;
+  orphanGraceMs: number;
+  limit?: number;
+  signal?: AbortSignal;
+}): Promise<IsolatedWorkspaceAttemptsSweepResult> {
+  const result: IsolatedWorkspaceAttemptsSweepResult = { inspected: 0, removed: 0, reclaimedBytes: 0, skipped: {} };
+  const skip = (reason: string) => {
+    result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
+  };
+  const limit = Math.max(1, options.limit ?? 50);
+  const nowMs = options.now.getTime();
+  const root = await isolatedWorkspaceAttemptsRoot();
+  if (!root) return result;
+  const rootStat = await fs.lstat(root).catch(() => null);
+  if (!rootStat || !rootStat.isDirectory() || rootStat.isSymbolicLink()) return result;
+
+  for (const companyId of await listDirectory(root)) {
+    options.signal?.throwIfAborted();
+    if (!UUID.test(companyId)) continue;
+    const companyDir = path.join(root, companyId);
+    for (const issueId of await listDirectory(companyDir)) {
+      options.signal?.throwIfAborted();
+      if (!UUID.test(issueId)) continue;
+      const issueDir = path.join(companyDir, issueId);
+      const issueStat = await fs.lstat(issueDir).catch(() => null);
+      if (!issueStat || !issueStat.isDirectory() || issueStat.isSymbolicLink()) continue;
+
+      const attempts = await listDirectory(issueDir);
+      if (attempts.length === 0) {
+        if (!options.dryRun) await fs.rmdir(issueDir).catch(() => undefined);
+        continue;
+      }
+
+      const tree = await issueTreeState(db, companyId, issueId);
+      if (tree.exists && (tree.open || !tree.closedAt)) {
+        skip("issue_open");
+        continue;
+      }
+      if (tree.exists && tree.closedAt!.getTime() + options.orphanGraceMs > nowMs) {
+        skip("grace_pending");
+        continue;
+      }
+
+      for (const attemptId of attempts) {
+        options.signal?.throwIfAborted();
+        if (result.inspected >= limit) return result;
+        if (!IDENTITY.test(attemptId)) {
+          skip("unrecognized_attempt_name");
+          continue;
+        }
+        result.inspected += 1;
+        const attemptDir = path.join(issueDir, attemptId);
+        try {
+          if (await directoryState(attemptDir) !== "present") continue;
+          const newest = await newestTaskDirectoryMtime(attemptDir, options.signal);
+          if (newest + options.orphanGraceMs > nowMs) {
+            skip("recently_modified");
+            continue;
+          }
+          await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+            if (await directoryState(attemptDir) !== "present") throw new Error("task_directory_changed");
+            const current = await folderRows(db, attemptDir);
+            if (current.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) {
+              throw new Error("live_workspace");
+            }
+            if (current.some(row => hasPendingTaskDirectoryRetention(row))) {
+              throw new Error("retention_pending");
+            }
+            const consumer = await orphanConsumer(db, companyId, issueId, attemptDir);
+            if (consumer) throw new Error(consumer);
+            const latest = await issueTreeState(db, companyId, issueId);
+            if (latest.exists && (latest.open || !latest.closedAt || latest.closedAt.getTime() + options.orphanGraceMs > nowMs)) {
+              throw new Error("issue_open");
+            }
+            const bytes = await allocatedBytes(attemptDir, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+            if (!options.dryRun) {
+              await removeTaskDirectoryTree(attemptDir);
+              result.removed += 1;
+              result.reclaimedBytes += bytes;
+            }
+          }, true);
+        } catch (error) {
+          options.signal?.throwIfAborted();
+          skip(skipReason(error));
+        }
+      }
+
+      if (!options.dryRun) {
+        const remaining = await listDirectory(issueDir);
+        if (remaining.length === 0) await fs.rmdir(issueDir).catch(() => undefined);
+      }
+    }
+  }
+  return result;
 }
