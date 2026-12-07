@@ -26,7 +26,9 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
 import {
   cleanupArchivedIsolatedTaskDirectory,
+  isCriticalDiskPressure,
   readTaskDirectoryRetention,
+  reclaimVolumeUnderPressure,
   restoreIsolatedTaskDirectory,
   sweepIsolatedTaskDirectoriesUnderPressure,
   TASK_DIRECTORY_PRESSURE_REASON,
@@ -491,6 +493,108 @@ describeDb("isolated task directory pressure reclamation and archive cleanup", (
       expect(preserved.outcome).toBe("preserved_and_removed");
       expect(preserved.reclaimedBytes).toBeGreaterThan(0);
       await expect(fs.stat(bound.cwd)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("skips direct deletion when a terminal issue stays bound to a sibling archived workspace pointing at the same folder", async () => {
+      const { companyId } = await setupInstance();
+      const now = new Date();
+      const sibling = await seedTaskDir({
+        companyId,
+        issueStatus: "done",
+        closedAgoMs: 5_000,
+        fileAgeMs: 5_000,
+        workspaceStatus: "archived",
+        mode: "isolated_workspace",
+        bindIssue: true,
+        lifecycleGeneration: 2,
+        fileContent: "keep for sibling reopen\n",
+      });
+
+      // Add a second archived shared_workspace row pointing at the exact same task directory
+      // (unbound from the issue, which remains bound to `sibling.workspaceId`).
+      const extraWorkspaceId = randomUUID();
+      await db.insert(executionWorkspaces).values({
+        id: extraWorkspaceId,
+        companyId,
+        sourceIssueId: sibling.issueId,
+        mode: "shared_workspace",
+        strategyType: "project_primary",
+        name: "archived-shared-dup",
+        status: "archived",
+        cwd: sibling.cwd,
+        providerType: "local_fs",
+        closedAt: new Date(now.getTime() - 2_000),
+        metadata: { lifecycleGeneration: 3 },
+      });
+      const [extraWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, extraWorkspaceId));
+
+      const result = await cleanupArchivedIsolatedTaskDirectory(db, extraWs!, {
+        now,
+        capturedGeneration: 3,
+      });
+      expect(result).toEqual({ outcome: "skipped", reason: "bound_workspace", reclaimedBytes: 0 });
+      await expect(fs.stat(sibling.cwd)).resolves.toBeTruthy();
+      await expect(fs.readFile(path.join(sibling.cwd, "output.txt"), "utf8")).resolves.toBe("keep for sibling reopen\n");
+    });
+
+    it("reclaims disposable artifacts first and skips unrecoverable bound deletion when critical pressure clears", async () => {
+      const { companyId } = await setupInstance();
+      const now = new Date();
+      const bound = await seedTaskDir({
+        companyId,
+        issueStatus: "done",
+        closedAgoMs: 20 * MINUTE_MS,
+        fileAgeMs: 20 * MINUTE_MS,
+        workspaceStatus: "active",
+        mode: "isolated_workspace",
+        bindIssue: true,
+        fileContent: "must not be permanently deleted after recovery\n",
+      });
+
+      const order: string[] = [];
+      let currentUsage = { usedPercent: 93, availableBytes: 512 * 1024 * 1024 };
+      let observedCriticalInTaskSweep: boolean | null = null;
+
+      const summary = await reclaimVolumeUnderPressure({
+        initialUsage: currentUsage,
+        readUsage: async () => currentUsage,
+        sweepAttempts: async () => {
+          order.push("attempts");
+          // Disposable attempts reclaim enough space to exit critical pressure (<90% and >=1 GiB free).
+          currentUsage = { usedPercent: 84, availableBytes: 16 * 1024 * 1024 * 1024 };
+          return { removedEntries: 3, reclaimedBytes: 4 * 1024 * 1024 * 1024 };
+        },
+        sweepSync: async (critical) => {
+          order.push(`sync:${critical}`);
+          return { removedEntries: 1, reclaimedBytes: 512 * 1024 * 1024 };
+        },
+        purgeSeedCache: async () => {
+          order.push("seedCache");
+          return { removedEntries: 1, reclaimedBytes: 1024 };
+        },
+        sweepTaskDirectories: async (isCriticalNow) => {
+          order.push("taskDirs");
+          observedCriticalInTaskSweep = await isCriticalNow();
+          const res = await sweepIsolatedTaskDirectoriesUnderPressure(db, {
+            dryRun: false,
+            now,
+            orphanGraceMs: 10 * MINUTE_MS,
+            allowWithoutRestorePoint: isCriticalNow,
+          });
+          return { removedEntries: res.removed + res.preservedAndRemoved, reclaimedBytes: res.reclaimedBytes };
+        },
+      });
+
+      expect(isCriticalDiskPressure({ usedPercent: 93, availableBytes: 512 * 1024 * 1024 })).toBe(true);
+      expect(isCriticalDiskPressure({ usedPercent: 84, availableBytes: 16 * 1024 * 1024 * 1024 })).toBe(false);
+      // Disposable sweeps run first; seedCache is skipped because post-disposable usage left critical pressure.
+      expect(order).toEqual(["attempts", "sync:true", "taskDirs"]);
+      expect(observedCriticalInTaskSweep).toBe(false);
+      expect(summary.removedEntries).toBe(4);
+      // Bound directory was NOT deleted without a restore point once critical pressure cleared.
+      await expect(fs.stat(bound.cwd)).resolves.toBeTruthy();
+      await expect(fs.readFile(path.join(bound.cwd, "output.txt"), "utf8"))
+        .resolves.toBe("must not be permanently deleted after recovery\n");
     });
   });
 });

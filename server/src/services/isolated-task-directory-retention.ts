@@ -474,6 +474,15 @@ async function hasOpenBoundIssue(db: DbOrTx, companyId: string, workspaceIds: st
   return rows.length > 0;
 }
 
+async function hasAnyBoundIssue(db: DbOrTx, companyId: string, workspaceIds: string[]) {
+  if (workspaceIds.length === 0) return false;
+  const rows = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId),
+    inArray(issues.executionWorkspaceId, workspaceIds),
+  )).limit(1);
+  return rows.length > 0;
+}
+
 async function orphanConsumer(db: DbOrTx, companyId: string, issueId: string, folder: string) {
   const scope = { companyId, sourceIssueId: issueId, id: "00000000-0000-0000-0000-000000000000", cwd: folder } as Workspace;
   const rows = await db.execute<{ reason: string | null }>(sql`${expirationScope(scope)}
@@ -832,12 +841,16 @@ export async function sweepIsolatedTaskDirectoriesUnderPressure(db: Db, options:
   now: Date;
   orphanGraceMs: number;
   restorePoint?: TaskDirectoryRestorePointOptions;
-  allowWithoutRestorePoint?: boolean;
+  allowWithoutRestorePoint?: boolean | (() => boolean | Promise<boolean>);
   after?: string | null;
   limit?: number;
   maxScanned?: number;
   signal?: AbortSignal;
 }): Promise<IsolatedTaskDirectoriesPressureSweepResult> {
+  const shouldAllowWithoutRestorePoint = async () =>
+    typeof options.allowWithoutRestorePoint === "function"
+      ? Boolean(await options.allowWithoutRestorePoint())
+      : Boolean(options.allowWithoutRestorePoint);
   const result: IsolatedTaskDirectoriesPressureSweepResult = {
     inspected: 0,
     removed: 0,
@@ -981,17 +994,18 @@ export async function sweepIsolatedTaskDirectoriesUnderPressure(db: Db, options:
               continue;
             }
             if (options.dryRun && expiration.candidate) continue;
-            if (!(options.allowWithoutRestorePoint && expiration.failure?.code === "ENOSPC")) {
+            if (!(expiration.failure?.code === "ENOSPC" && await shouldAllowWithoutRestorePoint())) {
               skip(expiration.skipReason ?? "not_expired");
               continue;
             }
-          } else if (!options.allowWithoutRestorePoint) {
+          } else if (!await shouldAllowWithoutRestorePoint()) {
             skip(options.restorePoint ? "restore_point_key_not_durable" : "restore_points_disabled");
             continue;
           }
 
           await withIsolatedRepositorySourceLock(db, companyId, name, () =>
             withDedicatedDbConnection(db, connection => connection.transaction(async tx => {
+              if (!await shouldAllowWithoutRestorePoint()) throw new Error("critical_pressure_cleared");
               const acquired = await tx.execute<{ locked: boolean }>(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${bound.id}`}, 0)) as locked`);
               if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
               const [workspace] = await db.select().from(executionWorkspaces).where(and(
@@ -1282,6 +1296,9 @@ export async function cleanupArchivedIsolatedTaskDirectory(db: Db, snapshot: {
         if (await hasOpenBoundIssue(tx, companyId, current.map(row => row.id))) {
           throw new Error("live_or_unresolved_consumer");
         }
+        if (await hasAnyBoundIssue(tx, companyId, current.map(row => row.id))) {
+          throw new Error("bound_workspace");
+        }
         const consumer = await orphanConsumer(tx, companyId, issueId, cwd);
         if (consumer) throw new Error(consumer);
         const latestTree = await issueTreeState(tx, companyId, issueId);
@@ -1305,4 +1322,65 @@ export async function cleanupArchivedIsolatedTaskDirectory(db: Db, snapshot: {
     options.signal?.throwIfAborted();
     return { outcome: "skipped", reason: skipReason(error), reclaimedBytes: 0 };
   }
+}
+
+export type PressureVolumeUsage = { usedPercent: number; availableBytes: number };
+
+export function isCriticalDiskPressure(usage: PressureVolumeUsage): boolean {
+  return usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
+}
+
+/**
+ * Reclaim disposable workspace artifacts (attempts, sync leftovers, and pure
+ * seed caches) before running task-directory pressure reclamation, then
+ * re-measure volume usage before enabling unrecoverable deletion of bound task
+ * directories so recovery during disposable cleanup prevents permanent loss.
+ */
+export async function reclaimVolumeUnderPressure(input: {
+  initialUsage: PressureVolumeUsage;
+  readUsage: () => Promise<PressureVolumeUsage>;
+  sweepAttempts: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+  sweepSync: (criticalPressure: boolean) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+  purgeSeedCache: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+  sweepTaskDirectories: (isCriticalNow: () => Promise<boolean>) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+}): Promise<{ removedEntries: number; reclaimedBytes: number }> {
+  let removedEntries = 0;
+  let reclaimedBytes = 0;
+  const initiallyCritical = isCriticalDiskPressure(input.initialUsage);
+
+  const attempts = await input.sweepAttempts();
+  if (attempts) {
+    removedEntries += attempts.removedEntries;
+    reclaimedBytes += attempts.reclaimedBytes;
+  }
+
+  const sync = await input.sweepSync(initiallyCritical);
+  if (sync) {
+    removedEntries += sync.removedEntries;
+    reclaimedBytes += sync.reclaimedBytes;
+  }
+
+  const postDisposableUsage = await input.readUsage().catch(() => input.initialUsage);
+  if (isCriticalDiskPressure(postDisposableUsage)) {
+    const seedCache = await input.purgeSeedCache();
+    if (seedCache) {
+      removedEntries += seedCache.removedEntries;
+      reclaimedBytes += seedCache.reclaimedBytes;
+    }
+  }
+
+  // Re-measure right before enabling unrecoverable task-directory deletion,
+  // and re-check on every bound candidate so unrecoverable deletion stops as
+  // soon as the volume leaves critical pressure.
+  const isCriticalNow = async () => {
+    const current = await input.readUsage().catch(() => null);
+    return current !== null && isCriticalDiskPressure(current);
+  };
+  const taskDirs = await input.sweepTaskDirectories(isCriticalNow);
+  if (taskDirs) {
+    removedEntries += taskDirs.removedEntries;
+    reclaimedBytes += taskDirs.reclaimedBytes;
+  }
+
+  return { removedEntries, reclaimedBytes };
 }
