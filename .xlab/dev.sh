@@ -631,6 +631,9 @@ cmd_test() {
       "$e2e_dir"/*)
         [ -f "$f" ] || continue
         if grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else e2e+=("$f"); fi ;;
+      scripts/*)
+        [ -f "$f" ] || continue
+        if grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else root_files+=("$f"); fi ;;
       *) root_files+=("$f") ;;
     esac
   done

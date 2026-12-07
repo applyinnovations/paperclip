@@ -24,6 +24,12 @@ class NonCodePathTest(unittest.TestCase):
             "LICENSE",
             "docs/guides/intro.md",
             "doc/OIDC.md",
+            "docker/browser-sidecar/Dockerfile",
+            "docker/browser-sidecar/bin/smoke.mjs",
+            "docker/daytona-runner/Dockerfile",
+            "skills/paperclip/references/api-reference.md",
+            "skills/paperclip/SKILL.md",
+            "skills/paperclip/scripts/submit-agent-commentary.mjs",
             ".xlab/ci.sh",
             ".xlab/ci_scope.py",
             ".xlab/patches/some-fix.md",
@@ -42,8 +48,12 @@ class NonCodePathTest(unittest.TestCase):
             "server/src/index.ts",
             "packages/shared/src/cliplab/PROVENANCE.md",
             "packages/paperclip-runner/README.md",
+            "packages/skills-catalog/src/index.ts",
             "Dockerfile",
+            ".dockerignore",
             "scripts/run-tsc.mjs",
+            "scripts/ci/vitest-selection-graph.mjs",
+            "scripts/__tests__/provision-worktree-self-heal.test.mjs",
         ):
             self.assertFalse(ci_scope.is_non_code_path(path), path)
 
@@ -207,10 +217,136 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             self.assertIn("paperclipai", plan["affected_packages"], path)
 
     def test_lockfile_or_root_config_triggers_full_scope(self):
-        for path in ("pnpm-lock.yaml", "package.json", "tsconfig.base.json", "scripts/run-tsc.mjs", "Dockerfile"):
+        for path in (
+            "pnpm-lock.yaml",
+            "package.json",
+            "tsconfig.base.json",
+            "Dockerfile",
+            ".dockerignore",
+            "patches/acpx@0.22.0.patch",
+            "scripts/typecheck-sandbox-providers/package.json",
+            *sorted(ci_scope.FULL_SCOPE_SCRIPTS),
+        ):
             plan = ci_scope.plan_scope([path], self.packages)
             self.assertEqual(plan["mode"], "full", path)
             self.assertTrue(plan["needs_runner_rust"], path)
+
+    def test_docker_tree_skips_without_tests_and_scopes_with_tests(self):
+        plan = ci_scope.plan_scope(
+            [
+                "docker/browser-sidecar/Dockerfile",
+                "docker/browser-sidecar/README.md",
+                "docker/browser-sidecar/bin/smoke.mjs",
+            ],
+            self.packages,
+        )
+        self.assertEqual(plan["mode"], "skip")
+        self.assertFalse(plan["run_install"])
+        self.assertEqual(plan["affected_packages"], [])
+        self.assertFalse(plan["needs_runner_rust"])
+
+        with_test = ci_scope.plan_scope(
+            ["docker/daytona-runner/Dockerfile", "tests/runner-e2e/daytona-image.test.ts"],
+            self.packages,
+            selected_tests=["tests/runner-e2e/daytona-image.test.ts"],
+        )
+        self.assertEqual(with_test["mode"], "scoped")
+        self.assertTrue(with_test["run_install"])
+        self.assertEqual(with_test["affected_packages"], [])
+        self.assertFalse(with_test["needs_runner_rust"])
+
+    def test_skills_tree_skips_without_tests_and_scopes_when_paired_with_tests(self):
+        plan = ci_scope.plan_scope(
+            ["skills/paperclip/references/api-reference.md"],
+            self.packages,
+        )
+        self.assertEqual(plan["mode"], "skip")
+        self.assertFalse(plan["run_install"])
+        self.assertEqual(plan["affected_packages"], [])
+        self.assertFalse(plan["needs_runner_rust"])
+
+        with_server_test = ci_scope.plan_scope(
+            [
+                "skills/paperclip/scripts/submit-agent-commentary.mjs",
+                "server/src/__tests__/agent-commentary-helper.test.ts",
+            ],
+            self.packages,
+            selected_tests=["server/src/__tests__/agent-commentary-helper.test.ts"],
+        )
+        self.assertEqual(with_server_test["mode"], "scoped")
+        self.assertEqual(with_server_test["affected_packages"], ["@paperclipai/server", "paperclipai"])
+        self.assertFalse(with_server_test["needs_runner_rust"])
+
+        with_e2e_test = ci_scope.plan_scope(
+            ["skills/paperclip/references/api-reference.md", "tests/runner-e2e/first-task.test.ts"],
+            self.packages,
+            selected_tests=["tests/runner-e2e/first-task.test.ts"],
+        )
+        self.assertEqual(with_e2e_test["mode"], "scoped")
+        self.assertEqual(with_e2e_test["affected_packages"], [])
+        self.assertFalse(with_e2e_test["needs_runner_rust"])
+
+    def test_standalone_scripts_skip_without_tests_and_scope_with_own_tests(self):
+        # scripts/ci/vitest-selection-graph.mjs alone has no workspace build impact.
+        ci_script_only = ci_scope.plan_scope(
+            ["scripts/ci/vitest-selection-graph.mjs"],
+            self.packages,
+        )
+        self.assertEqual(ci_script_only["mode"], "skip")
+        self.assertFalse(ci_script_only["run_install"])
+        self.assertEqual(ci_script_only["affected_packages"], [])
+        self.assertFalse(ci_script_only["needs_runner_rust"])
+
+        # With its own test selected, runs scoped with 0 workspace builds and no Rust.
+        ci_script_with_test = ci_scope.plan_scope(
+            ["scripts/ci/vitest-selection-graph.mjs", "scripts/ci/test-selection-inputs.test.mjs"],
+            self.packages,
+            selected_tests=["scripts/ci/test-selection-inputs.test.mjs"],
+        )
+        self.assertEqual(ci_script_with_test["mode"], "scoped")
+        self.assertTrue(ci_script_with_test["run_install"])
+        self.assertEqual(ci_script_with_test["affected_packages"], [])
+        self.assertFalse(ci_script_with_test["needs_runner_rust"])
+
+        # Worktree helper + scripts/__tests__ test runs scoped with 0 workspace builds.
+        worktree_plan = ci_scope.plan_scope(
+            [
+                "scripts/__tests__/provision-worktree-self-heal.test.mjs",
+                "scripts/setup-paperclip-worktree.sh",
+            ],
+            self.packages,
+            selected_tests=["scripts/__tests__/provision-worktree-self-heal.test.mjs"],
+        )
+        self.assertEqual(worktree_plan["mode"], "scoped")
+        self.assertTrue(worktree_plan["run_install"])
+        self.assertEqual(worktree_plan["affected_packages"], [])
+        self.assertEqual(worktree_plan["typecheck_packages"], [])
+        self.assertEqual(worktree_plan["build_packages"], [])
+        self.assertFalse(worktree_plan["needs_runner_rust"])
+
+    def test_workspace_specific_scripts_scope_to_owning_workspace_only(self):
+        for ui_script in (
+            "scripts/storybook-catalog.mjs",
+            "scripts/storybook-feature-index.mjs",
+            "scripts/check-maps.mjs",
+            "scripts/feature-map.mjs",
+            "scripts/storybook-agent-avatar-assets.mjs",
+            "scripts/storybook-button-usage.mjs",
+            "scripts/generate-ui-package-json.mjs",
+        ):
+            plan = ci_scope.plan_scope([ui_script], self.packages)
+            self.assertEqual(plan["mode"], "scoped", ui_script)
+            self.assertEqual(plan["affected_packages"], ["@paperclipai/ui"], ui_script)
+            self.assertFalse(plan["needs_runner_rust"], ui_script)
+
+        cli_plan = ci_scope.plan_scope(["scripts/cli-bundled-npm-dependencies.mjs"], self.packages)
+        self.assertEqual(cli_plan["mode"], "scoped")
+        self.assertEqual(cli_plan["affected_packages"], ["paperclipai"])
+        self.assertFalse(cli_plan["needs_runner_rust"])
+
+    def test_explicit_script_lists_reference_existing_files(self):
+        for path in sorted(ci_scope.FULL_SCOPE_SCRIPTS | set(ci_scope.SCRIPT_WORKSPACE_MAP)):
+            self.assertTrue((ci_scope.REPO_ROOT / path).is_file(), f"missing script in ci_scope map: {path}")
 
     def test_runner_e2e_test_only_avoids_full_build(self):
         plan = ci_scope.plan_scope(
