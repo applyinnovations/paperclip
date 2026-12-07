@@ -51,19 +51,23 @@ spec:
           computeResources:
             requests: { cpu: "2", memory: 10Gi }
             limits: { memory: 24Gi }
-  # The checks TaskRun has no timeout of its own: a TaskRun's clock starts
-  # when it is created, so it would also count the time its pod waits Pending
-  # for a worker with 10 GiB free, and runs that never failed ended in
-  # TaskRunTimeout (APP-2221; deployments APP-1609 does the same for its
-  # integration tests). The SCRIPT below limits the checks' own run time to
-  # 145m, so a hung run still ends about when the old 150m task timeout (clone
-  # included) ended it. This covers the wait: up to 3 hours with no worker
-  # room, as seen on 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the
-  # 145m run and slack. Four runs on 2 Dec 2026 took 13-20 minutes once
-  # scheduled. The clone needs no live token: the repository is public, so a
-  # long wait does not outlast PaC's one-hour clone token.
+  # A TaskRun's clock starts when it is created, so its timeout must cover the
+  # time its pod waits Pending for a worker with 10 GiB free as well as the
+  # clone and run (APP-2221). Omitting both PipelineTask.timeout and
+  # spec.timeouts.tasks leaves TaskRun.spec.timeout nil when Tekton creates
+  # the TaskRun, so the TaskRun defaulting webhook applies
+  # default-timeout-minutes (1h0m0s) regardless of spec.timeouts.pipeline
+  # (APP-4876). Set tasks/task timeout explicitly to 335m (5m headroom inside
+  # the 340m pipeline budget): up to 3 hours waiting with no worker room, as
+  # seen on 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the SCRIPT's
+  # 145m run limit (+ 1m --kill-after) and slack. The SCRIPT's timeout(1)
+  # still bounds a hung run itself to 145m once scheduled. Four runs on 2 Dec
+  # 2026 took 13-20 minutes once scheduled. The clone needs no live token: the
+  # repository is public, so a long wait does not outlast PaC's one-hour clone
+  # token.
   timeouts:
     pipeline: 340m
+    tasks: 335m
   pipelineSpec:
     params:
       - name: revision
@@ -74,12 +78,14 @@ spec:
       - name: git-auth
     tasks:
       - name: checks
-        # No task timeout (see timeouts above). The SCRIPT's 145m limit has
-        # room for a weekly upstream checkpoint PR, which selects every test
-        # the fork changes from upstream (about 210 files):
-        # test-affected-x7n68 spent 19 minutes on install, typecheck and build
-        # and had run 132 of them when 85m expired (APP-2924). Ordinary PRs
-        # finish far inside this.
+        # Explicit task timeout (see timeouts above; Tekton defaults unset
+        # TaskRun spec.timeout to 1h0m0s). The SCRIPT's 145m limit has room
+        # for a weekly upstream checkpoint PR, which selects every test the
+        # fork changes from upstream (about 210 files): test-affected-x7n68
+        # spent 19 minutes on install, typecheck and build and had run 132 of
+        # them when 85m expired (APP-2924). Ordinary PRs finish far inside
+        # this.
+        timeout: 335m
         taskRef:
           resolver: cluster
           params:

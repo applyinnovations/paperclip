@@ -42,15 +42,20 @@ spec:
           computeResources:
             requests: { cpu: 500m, memory: 1Gi }
             limits: { memory: 4Gi }
-  # The guard has no task timeout: a TaskRun's clock starts when it is
-  # created, so it would also count the time its pod waits Pending for room
-  # (APP-2221, as test-affected in pull-request.yaml). nix-v1's clone step
-  # stops itself after 5m, and SCRIPT limits the guard to 8m, so a hung run
-  # still ends about when the old 15m task timeout ended it. This covers the
-  # same 3-hour wait as test-affected (pull-request.yaml), plus the clone,
-  # the 8m guard and slack.
+  # A TaskRun's clock starts when it is created, so its timeout must cover the
+  # time its pod waits Pending for room as well as clone and run (APP-2221, as
+  # test-affected in pull-request.yaml). Omitting both PipelineTask.timeout
+  # and spec.timeouts.tasks leaves TaskRun.spec.timeout nil when Tekton
+  # creates the TaskRun, so the TaskRun defaulting webhook applies
+  # default-timeout-minutes (1h0m0s) regardless of spec.timeouts.pipeline
+  # (APP-4876). Set tasks/task timeout explicitly to 265m (5m headroom inside
+  # the 270m pipeline budget), covering the same 3-hour wait as test-affected
+  # plus the clone (5m), the 8m guard (+ 1m --kill-after) and slack. nix-v1's
+  # clone step stops itself after 5m, and SCRIPT limits a hung guard itself to
+  # 8m once scheduled.
   timeouts:
     pipeline: 270m
+    tasks: 265m
   pipelineSpec:
     params:
       - name: revision
@@ -61,6 +66,9 @@ spec:
       - name: git-auth
     tasks:
       - name: guard
+        # Explicit task timeout (see timeouts above; Tekton defaults unset
+        # TaskRun spec.timeout to 1h0m0s).
+        timeout: 265m
         taskRef:
           resolver: cluster
           params:
