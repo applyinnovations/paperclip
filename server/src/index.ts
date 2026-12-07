@@ -67,7 +67,11 @@ import {
   purgeNativeWorkspaceSeedCache,
   registerNativeWorkspaceSyncRetentionWork,
 } from "./services/native-runtime/native-workspace-sync-retention.js";
-import { sweepIsolatedWorkspaceAttempts } from "./services/isolated-task-directory-retention.js";
+import {
+  reclaimVolumeUnderPressure,
+  sweepIsolatedTaskDirectoriesUnderPressure,
+  sweepIsolatedWorkspaceAttempts,
+} from "./services/isolated-task-directory-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
@@ -254,7 +258,7 @@ import { qualifyCloudConfigurationForCurrentImage } from "./services/cloud-confi
 import { systemdNotify } from "./services/systemd-notify.js";
 import { enforceRunLogByteBudget, flushInFlightRunLogMirrors } from "./services/run-log-store.js";
 import { enforceWorkspaceOperationLogByteBudget } from "./services/workspace-operation-log-store.js";
-import { readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
+import { readVolumeUsage, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork, worktreeDiskWatermarkService } from "./services/worktree-disk-watermark.js";
 import { runningProcesses } from "./adapters/utils.js";
 import {
   createEmbeddedPostgresSupervisor,
@@ -1844,6 +1848,7 @@ async function startServerWithDatabaseTeardown(
         const pressureSyncRetention = nativeWorkspaceSyncRetentionService(db as any, {
           dryRun: watermarkConfig.dryRun,
         });
+        let taskDirPressureCursor: string | null = null;
         const watermarkService = worktreeDiskWatermarkService(db as any, {
           config: watermarkConfig,
           get restorePoints() { return currentWatermarkRestorePoints({ storage: storageService, storageProvider: config.storageProvider }); },
@@ -1853,56 +1858,72 @@ async function startServerWithDatabaseTeardown(
             return { removedFiles: runLogs.removedFiles + operationLogs.removedFiles,
               removedBytes: runLogs.removedBytes + operationLogs.removedBytes };
           },
-          reclaimUnderPressure: async ({ usage, signal }) => {
-            let removedEntries = 0;
-            let reclaimedBytes = 0;
-            const attempts = await sweepIsolatedWorkspaceAttempts(db as any, {
-              dryRun: watermarkConfig.dryRun,
-              now: new Date(),
-              orphanGraceMs: watermarkConfig.pressureMinIdleMs,
-              limit: 50,
-              signal,
-            }).catch((error: unknown) => {
-              signal?.throwIfAborted();
-              logger.warn({ err: error }, "isolated workspace attempts pressure sweep failed");
-              return null;
-            });
-            if (attempts) {
-              removedEntries += attempts.removed;
-              reclaimedBytes += attempts.reclaimedBytes;
-            }
-            const criticalPressure = usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
-            const syncRetention = await pressureSyncRetention.tick({
-              retentionMs: criticalPressure ? Math.min(watermarkConfig.pressureMinIdleMs, 60_000) : watermarkConfig.pressureMinIdleMs,
-              dryRun: watermarkConfig.dryRun,
-              maxEntries: 200,
-              maxRemovals: 100,
-              shouldContinue: () => !signal?.aborted && !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
-            }).catch((error: unknown) => {
-              signal?.throwIfAborted();
-              logger.warn({ err: error }, "native workspace sync pressure sweep failed");
-              return null;
-            });
-            if (syncRetention) {
-              removedEntries += syncRetention.expired + syncRetention.leftoversRemoved;
-              reclaimedBytes += syncRetention.reclaimedBytes;
-            }
-            if (criticalPressure) {
-              const seedCache = await purgeNativeWorkspaceSeedCache({
-                dryRun: watermarkConfig.dryRun,
-                signal,
-              }).catch((error: unknown) => {
-                signal?.throwIfAborted();
-                logger.warn({ err: error }, "native workspace seed cache purge failed");
-                return null;
-              });
-              if (seedCache) {
-                removedEntries += seedCache.removedDirectories;
-                reclaimedBytes += seedCache.reclaimedBytes;
-              }
-            }
-            return { removedEntries, reclaimedBytes };
-          },
+          reclaimUnderPressure: async ({ usage, signal }) =>
+            reclaimVolumeUnderPressure({
+              initialUsage: usage,
+              readUsage: () => readVolumeUsage(watermarkConfig.path),
+              sweepAttempts: async () => {
+                const attempts = await sweepIsolatedWorkspaceAttempts(db as any, {
+                  dryRun: watermarkConfig.dryRun,
+                  now: new Date(),
+                  orphanGraceMs: watermarkConfig.pressureMinIdleMs,
+                  limit: 50,
+                  signal,
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "isolated workspace attempts pressure sweep failed");
+                  return null;
+                });
+                return attempts ? { removedEntries: attempts.removed, reclaimedBytes: attempts.reclaimedBytes } : null;
+              },
+              sweepSync: async (criticalPressure) => {
+                const syncRetention = await pressureSyncRetention.tick({
+                  retentionMs: criticalPressure ? Math.min(watermarkConfig.pressureMinIdleMs, 60_000) : watermarkConfig.pressureMinIdleMs,
+                  dryRun: watermarkConfig.dryRun,
+                  maxEntries: 200,
+                  maxRemovals: 100,
+                  shouldContinue: () => !signal?.aborted && !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "native workspace sync pressure sweep failed");
+                  return null;
+                });
+                return syncRetention
+                  ? { removedEntries: syncRetention.expired + syncRetention.leftoversRemoved, reclaimedBytes: syncRetention.reclaimedBytes }
+                  : null;
+              },
+              purgeSeedCache: async () => {
+                const seedCache = await purgeNativeWorkspaceSeedCache({
+                  dryRun: watermarkConfig.dryRun,
+                  signal,
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "native workspace seed cache purge failed");
+                  return null;
+                });
+                return seedCache ? { removedEntries: seedCache.removedDirectories, reclaimedBytes: seedCache.reclaimedBytes } : null;
+              },
+              sweepTaskDirectories: async (isCriticalNow) => {
+                const taskDirs = await sweepIsolatedTaskDirectoriesUnderPressure(db as any, {
+                  dryRun: watermarkConfig.dryRun,
+                  now: new Date(),
+                  orphanGraceMs: watermarkConfig.pressureMinIdleMs,
+                  restorePoint: currentWatermarkRestorePoints({ storage: storageService, storageProvider: config.storageProvider }),
+                  allowWithoutRestorePoint: isCriticalNow,
+                  after: taskDirPressureCursor,
+                  limit: 50,
+                  maxScanned: 500,
+                  signal,
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "isolated task directories pressure sweep failed");
+                  return null;
+                });
+                if (!taskDirs) return null;
+                taskDirPressureCursor = taskDirs.next;
+                return { removedEntries: taskDirs.removed + taskDirs.preservedAndRemoved, reclaimedBytes: taskDirs.reclaimedBytes };
+              },
+            }),
         });
         // The volume only fills while this process does work: running agent
         // processes, or tracked work (requests, deliveries) other than the
