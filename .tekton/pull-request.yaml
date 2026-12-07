@@ -1,15 +1,20 @@
 # Required check "tekton-xlab / test-affected-" on pull requests into xlab:
-# frozen install, typecheck, build and the tests affected by the change, with
-# the .xlab toolchain.
+# change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
+# Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
+# and skip install/typecheck/build/vitest; code PRs run frozen install, then
+# overlap low-memory typecheck + emit-only build with affected vitest suites in
+# the same pod (avoiding a second cold clone/install/pod startup) and print a
+# compact <= 4 KiB failure digest on any failure. `path:./.xlab` evaluates the
+# flake from .xlab alone instead of copying the whole checkout into /nix/store.
 # Sandboxed Nix in its own store (nix-v1); no credentials beyond PaC's
 # read-only clone token, which only nix-v1's clone step sees.
 #
-# One pod, no claim: nix-v1 clones in clone mode (full history and the base
-# branch as origin/ci-base), so the run binds no volume and the checks pod goes
-# to whichever worker has room. With a scratch-local claim the run followed its
-# affinity assistant's node: on 2026-12-02 runs whose assistant was on rigel
-# waited over an hour for 10.5 GiB rigel did not have, while sirius took
-# others (APP-1990).
+# One pod, no claim (zero PVCs): nix-v1 clones in clone mode (full history and
+# the base branch as origin/ci-base) into pod-local emptyDir, so the run binds
+# no volume and the checks pod goes to whichever worker has room. With a
+# scratch-local claim the run followed its affinity assistant's node: on
+# 2026-12-02 runs whose assistant was on rigel waited over an hour for 10.5 GiB
+# rigel did not have, while sirius took others (APP-1990).
 apiVersion: tekton.dev/v1
 kind: PipelineRun
 metadata:
@@ -40,12 +45,25 @@ spec:
       stepSpecs:
         # Measured peak over the 14 days to 22 Nov 2026: RSS 8.2 GiB, working
         # set 9.3 GiB. Request what it uses so it is not packed onto a small node.
+        # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
+        # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
         - name: run
           computeResources:
-            requests: { cpu: "1", memory: 10Gi }
+            requests: { cpu: "2", memory: 10Gi }
             limits: { memory: 24Gi }
+  # The checks TaskRun has no timeout of its own: a TaskRun's clock starts
+  # when it is created, so it would also count the time its pod waits Pending
+  # for a worker with 10 GiB free, and runs that never failed ended in
+  # TaskRunTimeout (APP-2221; deployments APP-1609 does the same for its
+  # integration tests). The SCRIPT below limits the checks' own run time to
+  # 145m, so a hung run still ends about when the old 150m task timeout (clone
+  # included) ended it. This covers the wait: up to 3 hours with no worker
+  # room, as seen on 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the
+  # 145m run and slack. Four runs on 2 Dec 2026 took 13-20 minutes once
+  # scheduled. The clone needs no live token: the repository is public, so a
+  # long wait does not outlast PaC's one-hour clone token.
   timeouts:
-    pipeline: 90m
+    pipeline: 340m
   pipelineSpec:
     params:
       - name: revision
@@ -56,8 +74,12 @@ spec:
       - name: git-auth
     tasks:
       - name: checks
-        # Includes the clone step (5m) and any wait for a worker with room.
-        timeout: 85m
+        # No task timeout (see timeouts above). The SCRIPT's 145m limit has
+        # room for a weekly upstream checkpoint PR, which selects every test
+        # the fork changes from upstream (about 210 files):
+        # test-affected-x7n68 spent 19 minutes on install, typecheck and build
+        # and had run 132 of them when 85m expired (APP-2924). Ordinary PRs
+        # finish far inside this.
         taskRef:
           resolver: cluster
           params:
@@ -72,8 +94,16 @@ spec:
           - { name: DEPTH, value: "0" }
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+          # timeout(1) bounds the run itself (124 when it stops it); the pod's
+          # wait for room does not count against it.
           - name: SCRIPT
-            value: CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base nix develop ./.xlab --command .xlab/ci.sh
+            value: |-
+              CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 145m \
+                nix develop path:./.xlab --command .xlab/ci.sh || {
+                status=$?
+                [ "${status}" != 124 ] || echo "error: the checks ran longer than their 145m limit" >&2
+                exit "${status}"
+              }
         workspaces:
           - { name: basic-auth, workspace: git-auth }
   workspaces:

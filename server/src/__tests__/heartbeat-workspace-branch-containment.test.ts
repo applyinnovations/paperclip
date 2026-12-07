@@ -40,6 +40,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -48,6 +49,7 @@ import { buildEffectiveRunWorkspaceConfigMetadata, heartbeatService } from "../s
 import { resolveManagedProjectWorkspaceDir } from "../home-paths.js";
 import { noticeMetadataReferencesRecoveryAction } from "../services/recovery/index.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
+import * as productTelemetry from "../services/product-telemetry.ts";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.ts";
 import {
   WORKSPACE_WORKTREE_REQUIRES_PROJECT_CODE,
@@ -712,7 +714,7 @@ async function expectContainedWorkspaceBranchFailure(input: {
         }),
       }),
     }),
-    nextAction: expect.stringContaining("choose a new execution workspace"),
+    nextAction: expect.stringContaining("workspace no longer matches its branch"),
     wakePolicy: expect.objectContaining({
       type: "board_escalation",
       reason: "workspace_validation_failed",
@@ -950,8 +952,7 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
 
   afterAll(async () => {
     if (externalTestDatabaseUrl) await closeRegisteredClients(externalTestDatabaseUrl);
-    await db.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   }, 60_000);
 
   async function seedRetainedSourceRun(kind: "deleted" | "explicit_conflict" | "foreign_project" | "foreign_company" | "unproven") {
@@ -1178,11 +1179,15 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
     const routineEvents: string[] = [];
     const unsubscribeRoutine = subscribeDatabaseWork(db, DELIVERY_QUEUES.routineExecutionStatus, event => routineEvents.push(event));
     const heartbeat = heartbeatService(db);
+    const blockedTelemetry = vi.spyOn(productTelemetry, "emitSystemTaskBlockedAfterCommit");
     let run;
     try {
       run = await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
         payload: { issueId }, contextSnapshot: { issueId, wakeReason: "issue_assigned" } });
     } finally { unsubscribeRoutine(); }
+    expect(blockedTelemetry.mock.calls.map(([, task, previousStatus]) => [task.id, task.companyId, previousStatus]))
+      .toEqual([[issueId, companyId, "todo"]]);
+    blockedTelemetry.mockRestore();
     expect(routineEvents).toContain("intent"); expect(routineEvents).toContain("settled");
     expect(run).toBeNull();
     expect(adapterExecute).not.toHaveBeenCalled();

@@ -1,4 +1,5 @@
 import express from "express";
+import { getTableName } from "drizzle-orm";
 import request from "supertest";
 import { isAcknowledgedNativeStop } from "../services/acknowledged-native-stop.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -48,6 +49,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   reportRunActivity: vi.fn(async () => undefined),
   getRun: vi.fn(async (_runId: string): Promise<Record<string, unknown> | null> => null),
   getActiveRunForAgent: vi.fn(async () => null),
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
   cancelRun: vi.fn(async (
     _runId: string,
     _reason: string,
@@ -61,8 +63,16 @@ const mockIssueThreadInteractionService = vi.hoisted(() => ({
   expireStaleRequestConfirmationsForIssueDocument: vi.fn(async () => []),
 }));
 const mockRunnerGoalService = vi.hoisted(() => ({
-  projection: vi.fn(async () => null),
+  projection: vi.fn(async (): Promise<{ goal: { status: "active" }; workingNow: boolean } | null> => null),
   act: vi.fn(),
+}));
+
+const mockQueueLiveRunnerPrpCommand = vi.hoisted(() => vi.fn<
+  typeof import("../realtime/runner-prp-ws.js").queueLiveRunnerPrpCommand
+>());
+vi.mock("../realtime/runner-prp-ws.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../realtime/runner-prp-ws.js")>(),
+  queueLiveRunnerPrpCommand: mockQueueLiveRunnerPrpCommand,
 }));
 
 vi.mock("../services/native-runtime/native-question-bridge.js", () => ({
@@ -77,7 +87,7 @@ vi.mock("../services/runner-goals.js", () => ({
   RunnerGoalConflictError: class RunnerGoalConflictError extends Error {},
 }));
 
-vi.mock("../services/index.js", () => ({
+const createServicesMock = vi.hoisted(() => () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),
   }),
@@ -136,7 +146,7 @@ vi.mock("../services/index.js", () => ({
   issueTreeControlService: () => ({ getActivePauseHoldGate: mockPauseGate }),
   issueService: () => mockIssueService,
   issueThreadInteractionService: () => mockIssueThreadInteractionService,
-  logActivity: vi.fn(async () => undefined),
+  logActivity: mockRouteLogActivity,
   projectService: () => ({}),
   questionResponseDeliveryService: () => ({
     deliver: vi.fn(async () => undefined),
@@ -146,6 +156,7 @@ vi.mock("../services/index.js", () => ({
   }),
   workProductService: () => ({}),
 }));
+vi.mock("../services/index.js", createServicesMock);
 
 function registerModuleMocks() {
   vi.doMock("../services/external-objects.js", () => ({
@@ -155,75 +166,7 @@ function registerModuleMocks() {
     }),
   }));
 
-  vi.doMock("../services/index.js", () => ({
-    companyService: () => ({
-      getById: vi.fn(async () => ({ id: "company-1" })),
-    }),
-    accessService: () => ({
-      canUser: vi.fn(async () => true),
-      decide: mockAccessDecide,
-      hasPermission: vi.fn(async () => true),
-    }),
-    agentService: () => ({
-      getById: vi.fn(async () => null),
-      resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
-        ambiguous: false,
-        agent: { id: raw },
-      })),
-    }),
-    companySkillService: () => ({
-      completeTestRunForIssue: vi.fn(async () => null),
-    }),
-    documentAnnotationService: () => ({ remapOpenThreadsForDocument: async () => [] }),
-    documentService: () => ({}),
-    executionWorkspaceService: () => ({}),
-    feedbackService: () => ({
-      listIssueVotesForUser: vi.fn(async () => []),
-      saveIssueVote: vi.fn(async () => ({ vote: null, consentEnabledNow: false, sharingEnabled: false })),
-    }),
-    goalService: () => ({}),
-    heartbeatService: () => mockHeartbeatService,
-    instanceSettingsService: () => ({
-      get: vi.fn(async () => ({
-        id: "instance-settings-1",
-        general: {
-          censorUsernameInLogs: false,
-          feedbackDataSharingPreference: "prompt",
-        },
-      })),
-      listCompanyIds: vi.fn(async () => ["company-1"]),
-    }),
-    issueApprovalService: () => ({}),
-    issueReferenceService: () => ({
-      deleteDocumentSource: async () => undefined,
-      diffIssueReferenceSummary: () => ({
-        addedReferencedIssues: [],
-        removedReferencedIssues: [],
-        currentReferencedIssues: [],
-      }),
-      emptySummary: () => ({ outbound: [], inbound: [] }),
-      listIssueReferenceSummary: async () => ({ outbound: [], inbound: [] }),
-      syncComment: async () => undefined,
-      syncDocument: async () => undefined,
-      syncIssue: async () => undefined,
-    }),
-    issueRecoveryActionService: () => ({
-      getActiveForIssue: vi.fn(async () => null),
-      listActiveForIssues: vi.fn(async () => new Map()),
-    }),
-    issueTreeControlService: () => ({ getActivePauseHoldGate: mockPauseGate }),
-  issueService: () => mockIssueService,
-    issueThreadInteractionService: () => mockIssueThreadInteractionService,
-    logActivity: mockRouteLogActivity,
-    projectService: () => ({}),
-    questionResponseDeliveryService: () => ({
-      deliver: vi.fn(async () => undefined),
-    }),
-    routineService: () => ({
-      syncRunStatusForIssue: vi.fn(async () => undefined),
-    }),
-    workProductService: () => ({}),
-  }));
+  vi.doMock("../services/index.js", createServicesMock);
 }
 
 async function loadAppModules() {
@@ -236,7 +179,8 @@ async function loadAppModules() {
 let actorOverride: Record<string, unknown> | null = null;
 
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
-  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
+  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any),
+  select: (...args: unknown[]) => unknown = () => ({ from: () => ({ where: async () => [] }) })) {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
@@ -251,10 +195,7 @@ async function createApp(transaction: (callback: (tx: Record<string, never>) => 
     };
     next();
   });
-  app.use("/api", issueRoutes({
-    transaction,
-    select: () => ({ from: () => ({ where: async () => [] }) }),
-  } as any, {} as any));
+  app.use("/api", issueRoutes({ transaction, select } as any, {} as any));
   app.use(errorHandler);
   return app;
 }
@@ -909,6 +850,47 @@ describe("issue update comment wakeups", () => {
     expect(mockIssueService.update.mock.calls.every(([id]) => id === existing.id)).toBe(true);
   });
 
+  it.each((["post", "patch"] as const).flatMap((method) =>
+    (["acknowledged", "rejected", "timeout", "unavailable"] as const).map((delivery) => ({ method, delivery })),
+  ))("uses automatic goal steering for $method comments with $delivery delivery", async ({ method, delivery }) => {
+    const existing = makeIssue({ status: "in_progress", assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null });
+    const body = "Use a darker shade of blue.";
+    const comment = { id: "goal-steering-comment", issueId: existing.id, companyId: existing.companyId, body };
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockIssueService.update.mockResolvedValue(existing);
+    mockIssueService.addComment.mockResolvedValue(comment);
+    mockRunnerGoalService.projection.mockResolvedValue({ goal: { status: "active" }, workingNow: true });
+    const commandId = `goal_comment_${comment.id}`;
+    mockQueueLiveRunnerPrpCommand.mockImplementation(() => delivery === "unavailable" ? null : {
+      runId: SOURCE_RUN_ID,
+      commandId,
+      controllerSeq: 1,
+      completion: delivery === "acknowledged" ? Promise.resolve(null) : Promise.reject(new Error(delivery)),
+    });
+
+    const app = await createApp();
+    const res = method === "post"
+      ? await request(app).post(`/api/issues/${existing.id}/comments`).send({ body })
+      : await request(app).patch(`/api/issues/${existing.id}`).send({ comment: body });
+
+    expect(res.status).toBe(method === "post" ? 201 : 200);
+    expect(mockIssueService.addComment).toHaveBeenCalledOnce();
+    expect(mockRunnerGoalService.projection).toHaveBeenCalledExactlyOnceWith(existing.companyId, existing.id, ASSIGNEE_AGENT_ID);
+    expect(mockQueueLiveRunnerPrpCommand).toHaveBeenCalledExactlyOnceWith({
+      companyId: existing.companyId, issueId: existing.id, agentId: ASSIGNEE_AGENT_ID,
+      type: "turn.steer", payload: { text: body }, commandId,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (delivery === "acknowledged") {
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    } else {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledExactlyOnceWith(ASSIGNEE_AGENT_ID, expect.objectContaining({
+        reason: "issue_commented",
+        payload: expect.objectContaining({ issueId: existing.id, commentId: comment.id }),
+      }));
+    }
+  });
+
   it("preserves an explicit resume on a run-authenticated top-level comment", async () => {
     const existing = makeIssue({
       assigneeAgentId: ASSIGNEE_AGENT_ID,
@@ -1059,9 +1041,16 @@ describe("issue update comment wakeups", () => {
 
     // The run row the cross-issue check locks: this agent's run on this issue.
     const runRow = { id: SOURCE_RUN_ID, companyId: existing.companyId, agentId: ASSIGNEE_AGENT_ID, contextSnapshot: { issueId: existing.id } };
+    // Upstream's agent-interaction policy (#20411) reads the task and the acting agent.
+    const policyRead = (table: unknown) => {
+      const rows = getTableName(table as Parameters<typeof getTableName>[0]) === "issues"
+        ? [existing] : [{ id: ASSIGNEE_AGENT_ID, companyId: existing.companyId, permissions: null }];
+      const query = { orderBy: () => query, for: () => query, then: (resolve: (r: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) };
+      return { where: () => query };
+    };
     const app = await createApp(async (callback) => callback({
       select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [runRow] }) }) }),
-    } as any));
+    } as any), () => ({ from: policyRead }));
     const res = await request(app).patch(`/api/issues/${existing.id}`)
       .set("X-Paperclip-Run-Id", SOURCE_RUN_ID).send({ status });
 

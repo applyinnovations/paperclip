@@ -33,7 +33,7 @@ const maintenanceTest = it.extend<{ databaseUrl: string }>({
         try {
           const tables = await fixture.$client<{ tablename: string }[]>`select tablename from pg_tables where schemaname='public'`;
           if (tables.length) await fixture.$client.unsafe(`truncate ${tables.map(table => `"${table.tablename.replaceAll('"', '""')}"`).join(",")} cascade`);
-        } finally { await fixture.$client.end(); }
+        } finally { await fixture.$client.end({ timeout: 1 }); }
       }
       await use(databaseUrl);
     } finally { await temporary?.cleanup(); }
@@ -115,7 +115,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         frames: { before: frames, real: realFrames, after: server.proxy.frames }, transport: { before: transport, real: realTransport, after: server.proxy.transport },
         boundary: "actual startServer, real elapsed 90s plus qualified child clock; pool connection housekeeping reported separately; no active provider/native work, Cloud enrollment, installed plugins, telemetry exporter, announcements or database backup; no host or database suspension claim",
       }, null, 2));
-    } finally { await server.stop(); await fixture.$client.end(); }
+    } finally { await server.stop(); await fixture.$client.end({ timeout: 1 }); }
   });
 
   maintenanceTest.concurrent("releases an ordinary held task Retry into one real process execution", async ({ databaseUrl, expect }) => {
@@ -170,7 +170,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await writeFile(path.join(server.directory, "receipt-measurement.json"), JSON.stringify({ phase: "ordinary-held-task-retry", companyId: company.id, issueId: issue!.id,
         requestId: retry.requestId, waiting, grace, parked, executed, count: count!.count, parkedRealMs: 30_000, parkedQueries: 0, settledClockMs: 120_000, settledQueries: 0,
         boundary: "actual Retry and subtree release HTTP, wakeAgents false, real clock through process/controller authority, real local process, no outcome seeded", frames: server.proxy.frames }, null, 2));
-    } finally { await server.stop(); await fixture.$client.end(); }
+    } finally { await server.stop(); await fixture.$client.end({ timeout: 1 }); }
   }, 150_000);
 
   maintenanceTest.concurrent("reconstructs residual work from a normal scheduler-admission change after suppression", async ({ databaseUrl, expect }) => {
@@ -202,7 +202,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         admitted: admitted!.experimental, reconstructed, cleaned, frames: server.proxy.frames,
         boundary: "actual suppressed runtime, committed environment-cleanup ingress, normal operator activation; no direct worker wake or safety-gate bypass",
       }, null, 2));
-    } finally { await server.stop(); await fixture.$client.end(); }
+    } finally { await server.stop(); await fixture.$client.end({ timeout: 1 }); }
   }, 150_000);
 
   maintenanceTest.concurrent("isolates a real goal-startup write failure and still registers residual and attention owners", async ({ databaseUrl, expect }) => {
@@ -261,7 +261,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       await fixture.$client.unsafe("drop function if exists maintenance_fail_goal_startup()").catch(() => {});
       await fixture.$client.unsafe("drop trigger if exists maintenance_age_isolation_attention on issue_thread_interactions").catch(() => {});
       await fixture.$client.unsafe("drop function if exists maintenance_age_isolation_attention()").catch(() => {});
-      await server?.stop(); await fixture.$client.end();
+      await server?.stop(); await fixture.$client.end({ timeout: 1 });
     }
     if (server!.retainedDirectory) await access(server!.retainedDirectory);
     else await expect(access(server!.directory)).rejects.toMatchObject({ code: "ENOENT" });
@@ -302,7 +302,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       if (reserved) { await reserved`select pg_advisory_unlock(913703)`.catch(() => {}); reserved.release(); }
       await fixture.$client.unsafe("drop trigger if exists maintenance_hold_startup_archive on decision_retention").catch(() => {});
       await fixture.$client.unsafe("drop function if exists maintenance_hold_startup_archive()").catch(() => {});
-      await fixture.$client.end(); await server?.stop();
+      await fixture.$client.end({ timeout: 1 }); await server?.stop();
     }
   }, 150_000);
 
@@ -346,7 +346,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     } finally {
       release();
       await Promise.allSettled([query, advancing]);
-      await client.$client.end(); socket.destroy(); await server.stop();
+      await client.$client.end({ timeout: 1 }); socket.destroy(); await server.stop();
     }
   }, 150_000);
 
@@ -379,7 +379,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       try {
         const [saved] = await persisted.$client`select company_id, status from issues where id=${history.id}`;
         expect(saved).toMatchObject({ company_id: company.id, status: "done" });
-      } finally { await persisted.$client.end(); }
+      } finally { await persisted.$client.end({ timeout: 1 }); }
       const historyBaseline = server.proxy.queries.length;
       await server.drain();
       for (let step = 0; step < 3; step++) { await server.advance(30_000); await server.settled(10); }
@@ -438,7 +438,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
           frames: server.proxy.frames,
         }, null, 2));
       } finally {
-        try { await server?.stop(); } finally { await fixture.$client.end(); }
+        try { await server?.stop(); } finally { await fixture.$client.end({ timeout: 1 }); }
       }
     });
   }, 150_000);
@@ -483,7 +483,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.drain();
         await reserved`select pg_advisory_unlock(913701)`; reserved.release(); reserved = undefined;
         const issue = await pendingIssue;
-        await server.settled();
+        await settleClock(server);
         expect(providerRequests).toEqual([]);
         const [waiting] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.last_resolved_at from external_objects eo
           join external_object_mentions em on em.object_id=eo.id where em.source_issue_id=${issue.id}`;
@@ -539,7 +539,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await pendingIssue?.catch(() => {});
         await fixture.$client.unsafe("drop trigger if exists maintenance_hold_issue on issues").catch(() => {});
         await fixture.$client.unsafe("drop function if exists maintenance_hold_issue()").catch(() => {});
-        try { await fixture.$client.end(); } finally { await runtime?.stop(); }
+        try { await fixture.$client.end({ timeout: 1 }); } finally { await runtime?.stop(); }
       }
     });
   }, 150_000);
@@ -612,7 +612,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
           providerBoundary: "simulated Cloud HTTP validates real Ed25519 request and seals X25519/AES-GCM event; actual runtime decrypts/persists/acks",
         }, null, 2));
       } finally {
-        try { await fixture.$client.end(); } finally { await runtime?.stop(); }
+        try { await fixture.$client.end({ timeout: 1 }); } finally { await runtime?.stop(); }
       }
     });
   }, 150_000);
@@ -671,7 +671,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         compiled, pending, generating, result, saved, frames: server.proxy.frames,
         executionBoundary: "controlled summarizer execution rows/key only; real authenticated query/summary routes; production execution suppressed; no model provider",
       }, null, 2));
-    } finally { await fixture.$client.end(); await server.stop(); }
+    } finally { await fixture.$client.end({ timeout: 1 }); await server.stop(); }
   }, 150_000);
 
   maintenanceTest.concurrent("expires an ordinarily published backup after its ordinary task close without losing run history", async ({ databaseUrl, expect }) => {
@@ -714,7 +714,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     } finally {
       await fixture.$client.unsafe("drop trigger if exists maintenance_age_close on issues").catch(() => {});
       await fixture.$client.unsafe("drop function if exists maintenance_age_close()").catch(() => {});
-      await fixture.$client.end(); await server.stop();
+      await fixture.$client.end({ timeout: 1 }); await server.stop();
     }
   }, 150_000);
 
@@ -751,7 +751,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
     } finally {
       await fixture.$client.unsafe("drop trigger if exists maintenance_age_attention on issue_thread_interactions").catch(() => {});
       await fixture.$client.unsafe("drop function if exists maintenance_age_attention()").catch(() => {});
-      await fixture.$client.end(); await server.stop();
+      await fixture.$client.end({ timeout: 1 }); await server.stop();
     }
   }, 150_000);
 
@@ -790,7 +790,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
           providerBoundary: "simulated GitHub HTTP; actual production worker and interaction acceptance",
         }, null, 2));
       } finally {
-        try { await fixture.$client.end(); } finally { await runtime?.stop(); }
+        try { await fixture.$client.end({ timeout: 1 }); } finally { await runtime?.stop(); }
       }
     });
   }, 150_000);
@@ -866,7 +866,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
       } finally {
         await fixture.$client.unsafe("drop trigger if exists maintenance_hold_completion on issues").catch(() => {});
         await fixture.$client.unsafe("drop function if exists maintenance_hold_completion()").catch(() => {});
-        try { await runtime?.stop(); } finally { await fixture.$client.end(); }
+        try { await runtime?.stop(); } finally { await fixture.$client.end({ timeout: 1 }); }
       }
     });
   }, 150_000);
@@ -909,7 +909,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
           expect(transfers!.count).toBe(0);
           const [identity] = await fixture.$client`select general from instance_settings where singleton_key='cloud-runtime-identity/v1'`;
           expect(identity!.general).toMatchObject({ stackId: "maintenance-stack", claimId: "maintenance-claim", canonicalOrigin: "https://claimed-maintenance.staging.paperclip.app" });
-        } finally { await fixture.$client.end(); }
+        } finally { await fixture.$client.end({ timeout: 1 }); }
         await writeFile(path.join(server.directory, "standby-measurement.json"), JSON.stringify({ phase: "real-cloud-standby-signed-claim",
           cloudBoundary: "actual managed configuration, local S3 HTTP guard, generated Ed25519 trust root; no production Cloud claim",
           clockMs: 7_200_000, standbyQueries: 0,

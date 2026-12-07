@@ -813,7 +813,15 @@ worktree only when it can rebuild the exact contents from the shared `.git`
 store and GitHub, or from a restore point when
 `PAPERCLIP_GIT_RESTORE_POINTS_ENABLED=true`. The next run re-materializes
 the worktree. A dirty worktree that cannot be pushed and has no restore point
-stays on disk and is logged with its skip reason.
+stays on disk and is logged with its skip reason. Under volume pressure, if a
+terminal (`done`/`cancelled`) issue's restore point fails only with
+`restore_point_too_large` because of ignored files, eviction retries with a
+reduced restore point that drops ignored files while keeping all tracked,
+dirty, and untracked work (logging `restorePointReduced: true` and
+`droppedIgnoredBytes`); set
+`PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE=false` to disable
+that fallback. Non-terminal issues and oversized tracked/untracked changes
+always keep skipping.
 
 Logs: `execution_workspace.disk_watermark_eviction`,
 `execution_workspace.wip_persistence`, and a `disk watermark sweep` summary

@@ -54,3 +54,22 @@ it("passes only host GOOGLE_APPLICATION_CREDENTIALS through when the launch env 
   expect(codexShellEnvironmentKeys({}, {}, false)).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
   expect(codexShellEnvironmentKeys({}, {}, false, { GOOGLE_APPLICATION_CREDENTIALS: "" })).not.toContain("GOOGLE_APPLICATION_CREDENTIALS");
 });
+
+it.each([false, true])("keeps certificate-trust names allowed before sandbox values exist (identity %s)", (identity) => {
+  const names = codexShellEnvironmentKeys({}, {}, identity);
+  expect(names).toEqual(expect.arrayContaining([
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "DENO_CERT", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+  ]));
+  expect(names).not.toContain("OPENAI_API_KEY");
+});
+
+it("lists GOOGLE_APPLICATION_CREDENTIALS for remote targets whose env is unknown here (APP-1418)", () => {
+  const names = codexShellEnvironmentKeys({ GOOGLE_API_KEY: "" }, {}, false, "execution-target");
+  expect(names).toContain("GOOGLE_APPLICATION_CREDENTIALS");
+  expect(names).not.toContain("GOOGLE_API_KEY");
+  expect(names).not.toContain("GOOGLE_CLOUD_ACCESS_TOKEN");
+  expect(names).not.toContain("DATABASE_URL");
+  // A launch-env value, including the "" blank, is listed because it is set, not ambient.
+  expect(codexShellEnvironmentKeys({ GOOGLE_APPLICATION_CREDENTIALS: "" }, {}, false, "execution-target"))
+    .toContain("GOOGLE_APPLICATION_CREDENTIALS");
+});

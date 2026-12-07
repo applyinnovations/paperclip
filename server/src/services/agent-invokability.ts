@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { agents } from "@paperclipai/db";
-import { getAgentWorkEligibility, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { getAgentWorkEligibility, isAgentStatusInvokable, type AgentEligibilityAgent, type AgentOrgChainHealth } from "@paperclipai/shared";
+import { readAgentReportingChain } from "../lib/agent-reporting-chain.js";
 
 type AgentStatus = (typeof agents.$inferSelect)["status"];
 
@@ -10,17 +10,24 @@ export type AgentOrgRow = Pick<
   "id" | "companyId" | "name" | "reportsTo" | "status"
 >;
 
-export type AgentInvokabilityBlockReason =
-  | "missing"
-  | "paused"
-  | "terminated"
-  | "pending_approval"
-  | "unknown_status"
-  | "manager_missing"
-  | "manager_company_mismatch"
-  | "manager_terminated"
-  | "reporting_cycle"
-  | "reporting_chain_too_deep";
+export const AGENT_INVOKABILITY_BLOCK_REASONS = [
+  "missing",
+  "paused",
+  "terminated",
+  "pending_approval",
+  "unknown_status",
+  "manager_missing",
+  "manager_company_mismatch",
+  "manager_terminated",
+  "reporting_cycle",
+  "reporting_chain_too_deep",
+] as const;
+
+export type AgentInvokabilityBlockReason = (typeof AGENT_INVOKABILITY_BLOCK_REASONS)[number];
+
+export function isAgentInvokabilityBlockReason(value: unknown): value is AgentInvokabilityBlockReason {
+  return typeof value === "string" && (AGENT_INVOKABILITY_BLOCK_REASONS as readonly string[]).includes(value);
+}
 
 export type AgentInvokability =
   | { invokable: true }
@@ -119,18 +126,8 @@ export async function evaluateAgentInvokabilityFromDb(
   db: Db,
   agent: AgentOrgRow | null | undefined,
 ): Promise<AgentInvokability> {
-  if (!agent) return evaluateAgentInvokability(agent, []);
-  const companyAgents = await db
-    .select({
-      id: agents.id,
-      companyId: agents.companyId,
-      name: agents.name,
-      reportsTo: agents.reportsTo,
-      status: agents.status,
-    })
-    .from(agents)
-    .where(eq(agents.companyId, agent.companyId));
-  return evaluateAgentInvokability(agent, companyAgents);
+  if (!agent || !isAgentStatusInvokable(agent.status)) return evaluateAgentInvokability(agent, []);
+  return evaluateAgentInvokability(agent, await readAgentReportingChain(db, agent));
 }
 
 export function listInvalidOrgChainDescendantIds(

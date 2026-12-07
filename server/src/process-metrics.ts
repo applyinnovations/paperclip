@@ -14,6 +14,10 @@
  * - `paperclip_plugin_worker_resident_memory_bytes`, the RSS of each plugin
  *   worker child process. Sandbox providers run transfers in those workers, so
  *   their memory counts against the container but not this process's RSS.
+ * - `paperclip_plugin_worker_memory_bytes`, each running worker's own last
+ *   `process.memoryUsage()` sample by `pool` (rss, heap_total, heap_used,
+ *   external, array_buffers), so a growing worker shows which pool grows
+ *   (APP-2077; the V8 heap cap does not bound external or array buffers).
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
  * - `paperclip_plugin_status`, 1 for each installed plugin labelled by its key,
@@ -27,6 +31,8 @@
  *   dispatching instead of only one plugin's own gauges going stale.
  * - `paperclip_plugin_webhook_failures_total`, plugin webhook deliveries
  *   answered 502, by plugin, endpoint and reason (rpc_timeout, worker_error...).
+ * - `paperclip_run_mcp_unavailable_total`, run-MCP servers found unavailable
+ *   when a run started, by server name and reason (APP-2382).
  *
  * Metrics are process-level only. No label carries company, user, or issue
  * data; plugin workers are labelled by their plugin id.
@@ -41,10 +47,19 @@ import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions 
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
+import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
   pid: number | null;
+  /** The worker's last self-reported `process.memoryUsage()`, in bytes. */
+  memory?: {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    external: number;
+    arrayBuffers: number;
+  } | null;
 }
 
 export interface ProcessMetricsSources {
@@ -134,6 +149,27 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
         }));
       },
     });
+    new Gauge({
+      name: "paperclip_plugin_worker_memory_bytes",
+      help: "Each running plugin worker's last self-reported process.memoryUsage(), in bytes, by pool.",
+      labelNames: ["plugin_id", "pool"],
+      registers: [registry],
+      collect() {
+        this.reset();
+        for (const worker of pluginWorkers()) {
+          const m = worker.memory;
+          if (worker.pid === null || !m) continue;
+          const pools = {
+            rss: m.rss,
+            heap_total: m.heapTotal,
+            heap_used: m.heapUsed,
+            external: m.external,
+            array_buffers: m.arrayBuffers,
+          };
+          for (const [pool, value] of Object.entries(pools)) this.set({ plugin_id: worker.pluginId, pool }, value);
+        }
+      },
+    });
   }
 
   const pluginStatuses = sources.pluginStatuses;
@@ -180,6 +216,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
 
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
+  registerRunMcpUnavailableMetrics(registry);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

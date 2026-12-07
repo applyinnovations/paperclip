@@ -12,7 +12,12 @@ const h = vi.hoisted(() => ({
 
 vi.mock("../../src/kube-client.js", () => ({
   createKubeConfig: vi.fn(() => ({})),
-  makeKubeClients: vi.fn(() => ({})),
+  makeKubeClients: vi.fn(() => ({
+    core: {
+      readNamespacedPod: vi.fn(async () => ({ metadata: { uid: "pod-uid-1" }, status: { phase: "Running" } })),
+      deleteNamespacedPod: vi.fn(async () => undefined),
+    },
+  })),
 }));
 vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: vi.fn(async () => undefined) }));
 vi.mock("../../src/secret-manager.js", () => ({ createPerRunSecret: vi.fn(async () => undefined) }));

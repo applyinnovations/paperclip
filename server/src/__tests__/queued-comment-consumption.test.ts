@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, createDb, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { captureQueuedCommentQuery, fixtureTime, planNodes, seedQueuedCommentConsumption } from "./helpers/queued-comment-consumption-fixture.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const external = process.env.QUEUED_COMMENT_TEST_DATABASE_URL;
@@ -20,7 +20,7 @@ describePostgres("queued-comment consumption in the execution blocker", () => {
     await db.$client.unsafe("set client_min_messages = warning");
   }, 30_000);
   afterEach(async () => { await db?.execute(sql`TRUNCATE companies CASCADE`); });
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   it("bounds repeated run-context reads for eight unconsumed saved comments", async () => {
     const f = await seedQueuedCommentConsumption(db, { comments: 8, history: 300, payloadBytes: 32 * 1024 });

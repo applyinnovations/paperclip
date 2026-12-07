@@ -1713,6 +1713,62 @@ describe("effective run execution workspace config freshness", () => {
     expect(decision.changedCategories).toContain(category);
   });
 
+  describe("provider-owned storage", () => {
+    const pluginEnvironment = (template: string) => ({
+      selectedEnvironmentId: "environment-1",
+      driver: "plugin",
+      config: { pluginKey: "example.sandbox", driverKey: "tasks", driverConfig: { template } },
+    });
+
+    it("records environment drift as a refresh that persists the new fingerprint", () => {
+      const base = buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") });
+      const next = buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-b") });
+
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(base),
+        nextMetadata: next,
+        providerOwnedStorage: true,
+      });
+      const policy = resolveExecutionWorkspaceReuseProvisioningPolicy({
+        requestedShouldReuseExisting: true,
+        workspaceConfigFreshness: decision,
+      });
+
+      expect(decision).toMatchObject({ action: "refresh", shouldReuseExisting: true, changedCategories: ["environment"] });
+      expect(policy).toMatchObject({ shouldRestoreExistingWorkspace: true, shouldPersistLatestWorkspaceConfigMetadata: true });
+    });
+
+    it("still replaces on environment drift when Core owns the workspace", () => {
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(
+          buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") }),
+        ),
+        nextMetadata: buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-b") }),
+      });
+
+      expect(decision.action).toBe("replace");
+    });
+
+    it("still replaces when another replacement-class category drifts alongside the environment", () => {
+      const decision = resolveExecutionWorkspaceConfigFreshness({
+        hasExistingWorkspace: true,
+        existingWorkspaceMetadata: persistedWorkspaceConfigFingerprint(
+          buildWorkspaceConfigMetadata({ environment: pluginEnvironment("template-a") }),
+        ),
+        nextMetadata: buildWorkspaceConfigMetadata({
+          environment: pluginEnvironment("template-b"),
+          repoRef: "origin/release",
+        }),
+        providerOwnedStorage: true,
+      });
+
+      expect(decision.action).toBe("replace");
+      expect(decision.changedCategories).toEqual(expect.arrayContaining(["environment", "repo"]));
+    });
+  });
+
   it("keeps replacement-class drift visible when explicit reuse restores the old workspace", () => {
     const base = buildWorkspaceConfigMetadata();
     const next = buildWorkspaceConfigMetadata({
@@ -1795,7 +1851,7 @@ describe("effective run execution workspace config freshness", () => {
     });
     const realizeWorkspace = vi.fn(async () => ({ id: "fallback-workspace", warnings: [] }));
 
-    await expect(provisionExecutionWorkspaceForFreshnessDecision({
+    const restoreError = await provisionExecutionWorkspaceForFreshnessDecision({
       requestedShouldReuseExisting: true,
       existingExecutionWorkspaceId: "workspace-old",
       issueRef: { id: "issue-1", identifier: "PAP-42" },
@@ -1805,7 +1861,11 @@ describe("effective run execution workspace config freshness", () => {
         throw new Error("restore command failed");
       },
       realizeWorkspace,
-    })).rejects.toThrow(/restore command failed/);
+    }).catch((error: unknown) => error);
+    expect(restoreError).toBeInstanceOf(Error);
+    expect((restoreError as Error).message).toMatch(/restore command failed/);
+    // A restore command can fail transiently, so it stays a retryable setup failure.
+    expect((restoreError as { code?: unknown }).code).toBeUndefined();
     expect(realizeWorkspace).not.toHaveBeenCalled();
   });
 
@@ -1844,7 +1904,18 @@ describe("effective run execution workspace config freshness", () => {
         ? async () => ({ id: "workspace-old", warnings: [] })
         : null,
       realizeWorkspace,
-    })).rejects.toThrow(/could not be restored/);
+    })).rejects.toMatchObject({
+      // APP-2521: nothing to restore fails every retry the same way, so it is
+      // a non-retryable validation failure, not a transient setup_failed.
+      code: "workspace_validation_failed",
+      message: expect.stringMatching(/could not be restored/),
+      resultJson: { workspaceValidation: {
+        reason: "inherited_workspace_reuse_unavailable",
+        issueId: "issue-1",
+        issueExecutionWorkspaceId: "workspace-old",
+        fingerprint: "inherited_workspace_reuse_unavailable:workspace-old",
+      } },
+    });
     expect(realizeWorkspace).not.toHaveBeenCalled();
   });
 
@@ -1935,7 +2006,18 @@ describe("effective run execution workspace config freshness", () => {
       workspaceConfigFreshness: decision,
       restoreExistingWorkspace: async () => null,
       realizeWorkspace,
-    })).rejects.toThrow(/could not be restored/);
+    })).rejects.toMatchObject({
+      // APP-2521: nothing to restore fails every retry the same way, so it is
+      // a non-retryable validation failure, not a transient setup_failed.
+      code: "workspace_validation_failed",
+      message: expect.stringMatching(/could not be restored/),
+      resultJson: { workspaceValidation: {
+        reason: "inherited_workspace_reuse_unavailable",
+        issueId: "issue-1",
+        issueExecutionWorkspaceId: "workspace-old",
+        fingerprint: "inherited_workspace_reuse_unavailable:workspace-old",
+      } },
+    });
     expect(realizeWorkspace).not.toHaveBeenCalled();
   });
 

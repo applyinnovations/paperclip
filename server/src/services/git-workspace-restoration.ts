@@ -48,6 +48,7 @@ export type GitCacheRestoration = {
 export type GitCacheExpiration = {
   schema: "paperclip.git-cache-expiration.v1"; generation: number; workspaceRemoved: boolean;
   worktreeTrash: string; worktreeAdmin: string; baseTrash: string | null; completed: boolean; lockToken?: string;
+  droppedIgnored?: boolean; droppedIgnoredCheckouts?: string[];
 };
 type Workspace = {
   id: string; companyId: string; projectId: string | null; sourceIssueId: string | null; repoUrl: string | null;
@@ -91,7 +92,10 @@ export type GitCacheRestorationStep = "recipe" | "trash_recovery" | "source_chec
 export type WorkspaceRestorationFailureKind = "remote_unavailable" | "auth_rejected" | "commit_unavailable" | "timeout"
   | "verification" | "filesystem" | "git_command" | "unknown";
 
+export const GIT_CACHE_RESTORATION_FAILED_CODE = "git_cache_restoration_failed";
+
 export class GitCacheRestorationFailure extends Error {
+  readonly code = GIT_CACHE_RESTORATION_FAILED_CODE;
   readonly step: GitCacheRestorationStep | null;
   readonly kind: WorkspaceRestorationFailureKind | null;
   constructor(diagnostic: { step: GitCacheRestorationStep; kind: WorkspaceRestorationFailureKind } | null = null) {
@@ -337,7 +341,7 @@ async function assertOwnedNestedHead(linked: LinkedNestedCheckout, signal?: Abor
 }
 
 export async function assertReproducibleManagedCheckout(checkout: string, input: {
-  repoUrl: string; resolveGitAuth: GitRemoteAuthProvider; signal?: AbortSignal; restorePoint?: boolean; baseCandidates?: string[];
+  repoUrl: string; resolveGitAuth: GitRemoteAuthProvider; signal?: AbortSignal; restorePoint?: boolean; dropIgnored?: boolean; baseCandidates?: string[];
 }): Promise<{ headOnRemote: boolean; preserve: string[] }> {
   const { signal } = input;
   const linked = await readLinkedNestedCheckout(checkout, input.baseCandidates ?? []);
@@ -356,7 +360,7 @@ export async function assertReproducibleManagedCheckout(checkout: string, input:
       .split("\n").filter(line => line.startsWith("worktree "));
     if (worktrees.length !== 1) throw new Error("managed_checkout_has_worktrees");
   }
-  await assertReproducibleGitFiles(checkout, signal, { preserveSettings: true, restorePoint: input.restorePoint,
+  await assertReproducibleGitFiles(checkout, signal, { preserveSettings: true, restorePoint: input.restorePoint, dropIgnored: input.dropIgnored,
     ...(linked ? { verifyFetchedCommit: (commit: string, verificationSignal?: AbortSignal) =>
       verifyRemoteGitCommit(input.repoUrl, commit, input.resolveGitAuth, verificationSignal) } : {}) });
   if (!linked) {
@@ -552,6 +556,7 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
   preserveSettings?: boolean;
   verifyFetchedCommit?: (commit: string, signal?: AbortSignal) => Promise<void>;
   restorePoint?: boolean;
+  dropIgnored?: boolean;
 } = {}) {
   if (!options.restorePoint && (await gitCacheCommand(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"], signal)).length) throw new Error("dirty_or_untracked_files");
   if ((await gitCacheCommand(cwd, ["ls-files", "-v"], signal)).split("\n").some(line => /^[a-zS] /.test(line))) throw new Error("unsupported_index_flags");
@@ -560,7 +565,7 @@ export async function assertReproducibleGitFiles(cwd: string, signal?: AbortSign
   const regenerable = await findRegenerableWorkspaceDirs(cwd, { signal });
   const ignored = (await gitCacheCommand(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], signal)).split("\0").filter(Boolean);
   const unexplained = ignored.filter(file => !(options.preserveSettings && file === PAPERCLIP_CLAUDE_SETTINGS_FILE) && !regenerable.some(dir => file.startsWith(`${dir}/`))
-    && !(options.restorePoint && (/^\.env(\..*)?$/.test(path.posix.basename(file)) || restorePointSavesIgnoredFile(file))));
+    && !((options.restorePoint || options.dropIgnored) && (/^\.env(\..*)?$/.test(path.posix.basename(file)) || restorePointSavesIgnoredFile(file))));
   const checkouts = new Set<string>();
   for (const file of unexplained) {
     const [namespace, name, rest] = file.split("/", 3);
@@ -673,6 +678,9 @@ export function readGitCacheExpiration(workspace: Workspace): GitCacheExpiration
   if (!recipe || state.schema !== "paperclip.git-cache-expiration.v1" || !Number.isSafeInteger(state.generation)
     || state.generation !== workspace.metadata?.lifecycleGeneration
     || (state.lockToken !== undefined && !/^[a-f0-9]{64}$/.test(state.lockToken))
+    || (state.droppedIgnored !== undefined && typeof state.droppedIgnored !== "boolean")
+    || (state.droppedIgnoredCheckouts !== undefined
+      && (!Array.isArray(state.droppedIgnoredCheckouts) || state.droppedIgnoredCheckouts.some(name => typeof name !== "string")))
     || state.worktreeTrash !== path.join(path.dirname(recipe.worktreePath), `.expired-git-worktree-${workspace.id}-${state.generation}`)
     || path.dirname(state.worktreeAdmin) !== path.join(recipe.sourcePath, ".git", "worktrees")
     || (state.baseTrash !== null && state.baseTrash !== path.join(path.dirname(recipe.sourcePath), `.expired-git-base-${workspace.id}-${state.generation}`))) {

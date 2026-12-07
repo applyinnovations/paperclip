@@ -59,13 +59,13 @@ beforeEach(() => {
 });
 
 describe("onEnvironmentRealizeWorkspace", () => {
-  it("works in a directory the agent user creates inside /workspace", async () => {
+  it("works in a directory the agent user creates inside /workspace and clears inherited setgid", async () => {
     const result = await realize({ podName: "pc-pod-1" });
     expect(result.cwd).toBe("/workspace/paperclip-workspace");
     expect(result.metadata).toMatchObject({ remoteCwd: "/workspace/paperclip-workspace" });
     expect(h.execInPod).toHaveBeenCalledWith(
       expect.anything(), "paperclip-company-1", "pc-pod-1", "agent",
-      ["mkdir", "-p", "/workspace/paperclip-workspace"], undefined, 30_000,
+      ["sh", "-c", 'mkdir -p "$1" && chmod g-s "$1"', "pc-workspace-dir", "/workspace/paperclip-workspace"], undefined, 30_000,
     );
   });
 
@@ -75,7 +75,7 @@ describe("onEnvironmentRealizeWorkspace", () => {
     expect(h.findPod).toHaveBeenCalled();
     expect(h.execInPod).toHaveBeenCalledWith(
       expect.anything(), "paperclip-company-1", "pc-pod", "agent",
-      ["mkdir", "-p", "/workspace/paperclip-workspace"], undefined, 30_000,
+      ["sh", "-c", 'mkdir -p "$1" && chmod g-s "$1"', "pc-workspace-dir", "/workspace/paperclip-workspace"], undefined, 30_000,
     );
   });
 

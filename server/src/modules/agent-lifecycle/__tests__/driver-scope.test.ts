@@ -1,8 +1,8 @@
 import type { Db } from "@paperclipai/db";
 import { describe, expect, it, vi } from "vitest";
 
-const stop = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("../../../services/heartbeat.js", () => ({ heartbeatService: () => ({ stopInvocationsForAgents: stop }) }));
+const stop = vi.hoisted(() => vi.fn(async () => null));
+vi.mock("../../../services/heartbeat.js", () => ({ heartbeatService: () => ({ agentInvocationStopBlocker: stop }) }));
 const saveContinuations = vi.hoisted(() => vi.fn(async () => 0));
 vi.mock("../../../services/heartbeat/pause-wake-intents.js", () => ({ savePauseStopContinuations: saveContinuations }));
 vi.mock("../../../services/agent-harness-verification.js", () => ({ agentHarnessVerificationService: () => ({ verify: vi.fn() }) }));
@@ -18,7 +18,7 @@ describe("lifecycle host stop scope", () => {
       lifecycleVersion: 2, lifecycleRequiredPluginIds: [], lifecycleError: null, lifecycleOperation: null } as never)).toBe("complete");
     expect(update).toHaveBeenCalledOnce();
     // A pause keeps the messages it deferred (work-intent outbox).
-    expect(stop).toHaveBeenCalledWith(["target"], "Agent lifecycle stop requested", { preservePauseDeferred: true });
+    expect(stop).toHaveBeenCalledWith(["target"], "Agent lifecycle stop requested", expect.objectContaining({ preservePauseDeferred: true }));
     // Resuming continues only this agent's own stopped runs.
     expect(saveContinuations).toHaveBeenCalledWith(db, expect.objectContaining({ companyId: "company", agentId: "target",
       holds: ["manual"] }));

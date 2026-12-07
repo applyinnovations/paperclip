@@ -360,6 +360,71 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
         expect(event!.payload).toMatchObject({ stageId, outcome: "approved", reviewedSha: null });
       });
 
+      // APP-2388: APP-2363 got 422 reviewed_sha_required in production. It had no
+      // PR work product and no PR URL; its text named other PRs only as short
+      // `owner/repo#N` refs, and it carried GitHub issue (not pull request)
+      // mentions and plugin entities. None of these link a PR to the issue.
+      it("status done completes the stage when the issue names PRs only as short owner/repo#N refs (APP-2388)", async () => {
+        const seeded = await seedCompany("XSR");
+        const { issueId, stageId } = await seedPendingReview({
+          ...seeded,
+          identifier: "XSR-1",
+          requireReviewedSha: true,
+          description: "Decide the rollout order; context in deployments#778 and acme/widgets#236.",
+        });
+        await db.insert(issueComments).values([
+          {
+            companyId: seeded.companyId,
+            issueId,
+            authorAgentId: seeded.implementerAgentId,
+            body: "Recommendation: land paperclip#236 first, then deployments#778 (see #12 and GH-5).",
+          },
+          {
+            companyId: seeded.companyId,
+            issueId,
+            authorAgentId: seeded.implementerAgentId,
+            body: "Background: https://github.com/acme/widgets/issues/236",
+          },
+        ]);
+        await db.insert(externalObjectMentions).values({
+          companyId: seeded.companyId,
+          sourceIssueId: issueId,
+          sourceKind: "comment",
+          providerKey: "github",
+          objectType: "issue",
+          sanitizedDisplayUrl: "https://github.com/acme/widgets/issues/236",
+        });
+        const pluginId = randomUUID();
+        await db.insert(plugins).values({
+          id: pluginId,
+          pluginKey: `github-${pluginId}`,
+          packageName: "paperclip-plugin-github",
+          version: "1.0.0",
+          manifestJson: {} as never,
+          status: "ready",
+        });
+        await db.insert(pluginEntities).values({
+          pluginId,
+          companyId: seeded.companyId,
+          entityType: "github_issue",
+          scopeKind: "issue",
+          scopeId: issueId,
+          externalId: "acme/widgets#issues/236",
+          title: "acme/widgets#236",
+        });
+        const runId = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
+        const res = await request(app(agentActor(seeded.companyId, seeded.reviewerAgentId, runId)))
+          .patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved. Order: paperclip#236 then deployments#778." });
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+        const rows = await db.select().from(issueExecutionDecisions).where(eq(issueExecutionDecisions.issueId, issueId));
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ stageId, outcome: "approved" });
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(issue!.executionState).toMatchObject({ status: "completed" });
+      });
+
       it.each([
         { name: "a PR URL in the title", linkedBy: "title" },
         { name: "a PR URL in the description", linkedBy: "description" },
@@ -834,6 +899,11 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       .send({ status: "done", comment: "Cycle 1 delivered." });
     expect(close1Res.status, JSON.stringify(close1Res.body)).toBe(200);
     expect(close1Res.body.status).toBe("done");
+    // Cycle 1's runs have ended by the time the issue is reopened; a seeded
+    // run left "running" would still hold the issue's live-run lock.
+    for (const runId of [reviewerRun1, implRun1]) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    }
 
     // Reopen the closed issue via board PATCH -> clears executionState while retaining policy & Cycle 1 decision row.
     const reopenRes = await request(app(boardActor))

@@ -15,6 +15,15 @@ export function getPendingExecutionStageApprovalId(issue: BannerIssue | null | u
   if (!issue || !state || state.status !== "pending") return null;
   if (state.currentStageType !== "approval" && state.currentStageType !== "review") return null;
   if (state.currentParticipant?.type !== "user" || !state.currentStageId) return null;
+  // An agent review loop that ran out of rounds and fell back to a human is
+  // their assigned task, not an approval card (mirrors the server projection).
+  if (
+    state.currentStageType === "review" &&
+    state.lastDecisionOutcome === "changes_requested" &&
+    (state.changesRequestedCount ?? 0) > 0
+  ) {
+    return null;
+  }
   return formatIssueExecutionStageApprovalId(issue.id, state.currentStageId);
 }
 

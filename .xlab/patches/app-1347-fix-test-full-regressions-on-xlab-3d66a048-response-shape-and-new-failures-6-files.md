@@ -20,3 +20,8 @@ Six files failed `test-full` on `3d66a048`. The fixes are test-side only, with n
 | `.xlab/ci.sh` | fork-only | One guarded `ln -s` in the FHS CI block |
 | `server/src/__tests__/issue-activity-events-routes.test.ts` | upstream test | Mock contract for the fork's `actorRunHandsOffIssue` field, plus import warm-up; drop the mock line if APP-760 goes upstream or is dropped |
 | `server/src/__tests__/agent-adapter-validation-routes.test.ts`, `heartbeat-responsible-user-invariant.test.ts`, `server/src/services/workspace-recovery-admission.test.ts`, `ui/src/pages/apps/gateways/ConnectClientDialog.test.tsx` | upstream test | Generic timing and fixture fixes; drop on intake if upstream fixes them |
+
+## Checkpoint `f91e05406d0c` (APP-1766)
+
+- `ConnectClientDialog.test.tsx` was deleted upstream (#22831, soak-suite pruning), so the fixture fix went with it.
+- `issue-activity-events-routes`: upstream now loads the routes once in its own `beforeAll` (30 s). Ours keeps that hook and only raises its budget to 120 s, the time the serialized fork shard needs. The `actorRunHandsOffIssue` mock line stays while `app-765` is carried.

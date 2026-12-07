@@ -69,6 +69,33 @@ async function savedIgnoredFiles(cwd: string, signal?: AbortSignal) {
     .filter(restorePointSavesIgnoredFile).sort();
 }
 
+export async function measureRestorePointIgnoredBytes(
+  input: string,
+  signal?: AbortSignal,
+): Promise<{ fileCount: number; totalBytes: number; hasNestedRepository: boolean }> {
+  const cwd = await fs.realpath(input);
+  const files = await savedIgnoredFiles(cwd, signal);
+  let totalBytes = 0;
+  let hasNestedRepository = false;
+  for (const relative of files) {
+    if (relative.endsWith("/")) {
+      hasNestedRepository = true;
+      continue;
+    }
+    const stat = await fs.lstat(path.join(cwd, relative)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!stat) continue;
+    if (stat.isDirectory()) {
+      hasNestedRepository = true;
+      continue;
+    }
+    if (stat.isFile()) totalBytes += stat.size;
+  }
+  return { fileCount: files.length, totalBytes, hasNestedRepository };
+}
+
 export type RestorePointIdentity = { companyId: string; workspaceId: string; restorePointId: string; generation: number };
 
 export type SealedRestorePoint = {
@@ -178,12 +205,12 @@ async function copyIndex(cwd: string, target: string) {
   });
 }
 
-async function scanChangedPaths(cwd: string, limits: RestorePointLimits, signal?: AbortSignal) {
+async function scanChangedPaths(cwd: string, limits: RestorePointLimits, signal?: AbortSignal, includeIgnored = true) {
   const changed = new Set([
     ...nulList(await git(cwd, ["ls-files", "-z", "--modified"], { signal })),
     ...nulList(await git(cwd, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"], { signal })),
     ...nulList(await git(cwd, ["ls-files", "-z", "--others", "--exclude-standard", "--", ".", ...EXCLUDED_UNTRACKED], { signal })),
-    ...await savedIgnoredFiles(cwd, signal),
+    ...(includeIgnored ? await savedIgnoredFiles(cwd, signal) : []),
   ]);
   if (changed.size > limits.maxFiles) throw new RestorePointSkip("restore_point_too_large");
   let totalBytes = 0;
@@ -296,7 +323,7 @@ async function writeIgnoredFiles(cwd: string, commit: string, signal?: AbortSign
   }
 }
 
-async function snapshotTrees(cwd: string, env: Record<string, string>, temporary: string, signal?: AbortSignal) {
+async function snapshotTrees(cwd: string, env: Record<string, string>, temporary: string, signal?: AbortSignal, includeIgnored = true) {
   const indexCopy = path.join(temporary, "index");
   await copyIndex(cwd, indexCopy);
   const indexTree = await gitText(cwd, ["write-tree"], { env: { ...env, GIT_INDEX_FILE: indexCopy }, signal })
@@ -309,14 +336,16 @@ async function snapshotTrees(cwd: string, env: Record<string, string>, temporary
   const worktreeTree = await gitText(cwd, ["write-tree"], { env: worktreeEnv, signal });
   const gitlinks = await gitText(cwd, ["ls-tree", "-r", worktreeTree], { env, signal });
   if (/^160000 /m.test(gitlinks)) throw new RestorePointSkip("submodules_unsupported");
-  const ignoredTree = await rawIgnoredTree(cwd, env, temporary, await savedIgnoredFiles(cwd, signal), signal);
+  const ignoredTree = includeIgnored
+    ? await rawIgnoredTree(cwd, env, temporary, await savedIgnoredFiles(cwd, signal), signal)
+    : null;
   return { indexTree, worktreeTree, ignoredTree };
 }
 
-async function snapshotCommits(cwd: string, env: Record<string, string>, temporary: string, modes: RestorePointSnapshot["modes"], signal?: AbortSignal): Promise<RestorePointSnapshot> {
+async function snapshotCommits(cwd: string, env: Record<string, string>, temporary: string, modes: RestorePointSnapshot["modes"], signal?: AbortSignal, includeIgnored = true): Promise<RestorePointSnapshot> {
   const head = await gitText(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], { signal });
   const headTree = await gitText(cwd, ["rev-parse", "HEAD^{tree}"], { signal });
-  const { indexTree, worktreeTree, ignoredTree } = await snapshotTrees(cwd, env, temporary, signal);
+  const { indexTree, worktreeTree, ignoredTree } = await snapshotTrees(cwd, env, temporary, signal, includeIgnored);
   const ignored = ignoredTree
     ? await gitText(cwd, ["commit-tree", ignoredTree, "-p", head, "-m", "paperclip restore point ignored files"], { env, signal }) : null;
   if (indexTree === headTree && worktreeTree === headTree) return { head, index: null, worktree: null, ignored, modes: ignored ? modes : [] };
@@ -333,13 +362,18 @@ const UNBOUNDED_LIMITS: RestorePointLimits = {
   maxBundleBytes: Number.POSITIVE_INFINITY,
 };
 
-export async function currentRestorePointSnapshot(input: string, signal?: AbortSignal): Promise<RestorePointSnapshot> {
+export async function currentRestorePointSnapshot(
+  input: string,
+  signal?: AbortSignal,
+  options: { includeIgnored?: boolean } = {},
+): Promise<RestorePointSnapshot> {
+  const includeIgnored = options.includeIgnored ?? true;
   const cwd = await fs.realpath(input);
-  const { modes } = await scanChangedPaths(cwd, UNBOUNDED_LIMITS, signal);
+  const { modes } = await scanChangedPaths(cwd, UNBOUNDED_LIMITS, signal, includeIgnored);
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-restore-point-"));
   try {
     const { env } = await snapshotStore(cwd, temporary);
-    return await snapshotCommits(cwd, env, temporary, modes, signal);
+    return await snapshotCommits(cwd, env, temporary, modes, signal, includeIgnored);
   } finally {
     await fs.rm(temporary, { recursive: true, force: true });
   }
@@ -418,15 +452,17 @@ export async function captureRestorePoint(input: {
   upstreamCommits: readonly string[];
   preserveCommits?: readonly string[];
   limits?: Partial<RestorePointLimits>;
+  includeIgnored?: boolean;
   signal?: AbortSignal;
 }): Promise<{ payload: Buffer; manifest: RestorePointManifest } | null> {
+  const includeIgnored = input.includeIgnored ?? true;
   const limits = { ...DEFAULT_RESTORE_POINT_LIMITS, ...input.limits };
   const cwd = await fs.realpath(input.cwd);
-  const { modes } = await scanChangedPaths(cwd, limits, input.signal);
+  const { modes } = await scanChangedPaths(cwd, limits, input.signal, includeIgnored);
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-restore-point-"));
   try {
     const { store, env } = await snapshotStore(cwd, temporary);
-    const snapshot = await snapshotCommits(cwd, env, temporary, modes, input.signal);
+    const snapshot = await snapshotCommits(cwd, env, temporary, modes, input.signal, includeIgnored);
     const boundary = await existingCommits(cwd, input.upstreamCommits, input.signal);
     const preserved = await unpreservedHistory(cwd, snapshot.head, boundary, input.signal, input.preserveCommits);
     const headOnUpstream = await (async () => {

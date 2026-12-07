@@ -401,10 +401,22 @@ export function enforceCodexFeaturesAppsDisabled(config: string): string {
   return stringifyCodexConfigToml(doc);
 }
 
+function readCodexMcpServerNames(config: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of config.matchAll(/^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"]+)"|'([^']+)'|([^\]\s#]+))\s*\]/gm)) {
+    const name = match[1] ?? match[2] ?? match[3];
+    if (name) names.add(name.trim());
+  }
+  return names;
+}
+
 function buildManagedMcpBlock(input: {
   gateways: ManagedCodexMcpGateway[];
   apiBaseUrl: string;
-}): { block: string } {
+  existingNames?: Set<string>;
+}): { block: string; warnings: string[] } {
+  const warnings: string[] = [];
+  const existingNames = input.existingNames ?? new Set<string>();
   const usedNames = new Set<string>();
   const lines = [
     MANAGED_MCP_BLOCK_START,
@@ -412,13 +424,19 @@ function buildManagedMcpBlock(input: {
   ];
   input.gateways.forEach((gateway, index) => {
     const baseName = sanitizeMcpServerName(gateway.name, `gateway-${index + 1}`);
-    let managedName = baseName;
+    const directOverlap = existingNames.has(gateway.name) || existingNames.has(baseName);
+    let managedName = directOverlap ? `paperclip-${baseName}` : baseName;
     let suffix = 2;
-    while (usedNames.has(managedName)) {
+    while (usedNames.has(managedName) || existingNames.has(managedName)) {
       managedName = `paperclip-${baseName}-${suffix}`;
       suffix += 1;
     }
     usedNames.add(managedName);
+    if (directOverlap) {
+      warnings.push(
+        `Found unmanaged Codex MCP server "${gateway.name}" overlapping a Paperclip-governed gateway; leaving the direct entry in place and adding managed gateway "${managedName}". Paperclip cannot enforce policies for that direct entry.`,
+      );
+    }
     const url = new URL(gateway.endpointPath, input.apiBaseUrl).toString();
     lines.push(
       "",
@@ -428,13 +446,20 @@ function buildManagedMcpBlock(input: {
     );
   });
   lines.push(MANAGED_MCP_BLOCK_END);
-  return { block: lines.join("\n") };
+  return { block: lines.join("\n"), warnings };
 }
 
 export async function writeManagedCodexMcpConfig(input: {
   codexHome: string;
   apiBaseUrl: string;
   gateways: ManagedCodexMcpGateway[];
+  /**
+   * The home is the remote user's own native Codex home (SSH host auth), not
+   * a Paperclip-managed one: keep its MCP servers and config bytes as upstream
+   * does, and add the managed block alongside (renaming on overlap). Personal
+   * `codex_apps` connectors stay off through `-c features.apps=false`.
+   */
+  preserveUnmanagedMcpServers?: boolean;
 }): Promise<{ configPath: string; warnings: string[] }> {
   const configPath = path.join(input.codexHome, "config.toml");
   await fs.mkdir(input.codexHome, { recursive: true });
@@ -443,6 +468,19 @@ export async function writeManagedCodexMcpConfig(input: {
     throw error;
   });
   const withoutManagedBlock = stripManagedMcpBlock(existing);
+  if (input.preserveUnmanagedMcpServers) {
+    const { block, warnings } = buildManagedMcpBlock({
+      gateways: input.gateways,
+      apiBaseUrl: input.apiBaseUrl,
+      existingNames: readCodexMcpServerNames(withoutManagedBlock),
+    });
+    const next = input.gateways.length > 0
+      ? `${withoutManagedBlock}${withoutManagedBlock ? "\n\n" : ""}${block}\n`
+      : `${withoutManagedBlock}${withoutManagedBlock ? "\n" : ""}`;
+    await fs.writeFile(configPath, next, { mode: 0o600 });
+    await fs.chmod(configPath, 0o600);
+    return { configPath, warnings };
+  }
   const { content: strippedConfig, removedNames, unparseable } = stripUnmanagedCodexMcpServers(withoutManagedBlock);
   const baseConfig = enforceCodexFeaturesAppsDisabled(strippedConfig);
   const { block } = buildManagedMcpBlock({

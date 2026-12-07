@@ -239,6 +239,125 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     return { companyId, agentId, issueSvc, projectId, routine, svc, wakeups };
   }
 
+  it("checks the author of an agent-edited routine revision when dispatching later work", async () => {
+    const f = await seedFixture();
+    const editorId = randomUUID();
+    await db.insert(agents).values({ id: editorId, companyId: f.companyId, name: "Editor", status: "active", adapterType: "process" });
+    await f.svc.update(f.routine.id, { description: "Agent-authored instructions" }, { agentId: editorId });
+    await db.update(agents).set({ permissions: { interactions: { canAssignTasksToAgents: false } } }).where(eq(agents.id, editorId));
+    await expect(f.svc.runRoutine(f.routine.id, { source: "api" }, {})).rejects.toMatchObject({ status: 403,
+      details: expect.objectContaining({ permission: "canAssignTasksToAgents", actorAgentId: editorId }) });
+    expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
+    expect(f.wakeups).toEqual([]);
+  });
+
+  it("dispatches an agent-authored routine under a parent task without a cross-connection self-deadlock", async () => {
+    // APP-3747: dispatch locks the parent task while checking the agent interaction policy. Creating the
+    // child task on another pool connection then waited on that lock forever (FK key-share on parent_id).
+    const f = await seedFixture();
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Alert intake parent",
+      status: "todo" }).returning();
+    const routine = await f.svc.create(f.companyId, createRoutineSchema.parse({ title: "Alert intake",
+      parentIssueId: parent!.id, assigneeAgentId: f.agentId, status: "active" }), { agentId: f.agentId });
+    expect(routine.createdByAgentId).toBe(f.agentId);
+
+    const dispatch = async (source: "api" | "manual", actor: { agentId?: string }) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const hung = new Promise<"hung">((resolve) => { timer = setTimeout(() => resolve("hung"), 10_000); });
+      const outcome = await Promise.race([f.svc.runRoutine(routine.id, { source }, actor), hung]);
+      clearTimeout(timer);
+      if (outcome === "hung") {
+        // Release the stuck transaction so cleanup does not hang behind it.
+        await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+          where datname = current_database() and state = 'idle in transaction' and pid <> pg_backend_pid()`);
+      }
+      return outcome;
+    };
+
+    for (const [source, actor] of [["api", {}], ["manual", { agentId: f.agentId }]] as const) {
+      const run = await dispatch(source, actor);
+      expect(run).not.toBe("hung");
+      if (run === "hung") return;
+      expect(run.status).toBe("issue_created");
+      const [child] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+      expect(child).toMatchObject({ parentId: parent!.id, originRunId: run.id, executionRunId: expect.any(String) });
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, child!.id));
+    }
+  }, 30_000);
+
+  it("re-checks the routine actor against a parent reassigned after dispatch's unlocked policy check", async () => {
+    // APP-3747 review: dispatch reads the parent without a lock, so the binding check must be the one create
+    // runs under the parent lock in the transaction that inserts the child.
+    const f = await seedFixture();
+    const guardedAgentId = randomUUID();
+    await db.insert(agents).values({ id: guardedAgentId, companyId: f.companyId, name: "Guarded", role: "engineer",
+      status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {},
+      permissions: { interactions: { canReceiveTaskEditsFromAgents: false } } });
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Alert intake parent",
+      status: "todo" }).returning();
+    const routine = await f.svc.create(f.companyId, createRoutineSchema.parse({ title: "Alert intake",
+      parentIssueId: parent!.id, assigneeAgentId: f.agentId, status: "active" }), { agentId: f.agentId });
+    expect(routine.createdByAgentId).toBe(f.agentId);
+
+    // Hold the company row the create transaction locks first. Dispatch has already passed its own policy
+    // check by then; routine_runs' company FK only needs key-share, which this lock does not block.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let holderReady!: (pid: number) => void;
+    const holderPid = new Promise<number>((resolve) => { holderReady = resolve; });
+    const holder = db.transaction(async (tx) => {
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, f.companyId)).for("no key update");
+      const [row] = await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>;
+      holderReady(Number(row!.pid));
+      await released;
+      await tx.update(issues).set({ assigneeAgentId: guardedAgentId }).where(eq(issues.id, parent!.id));
+    });
+    const pid = await holderPid;
+
+    let settled = false;
+    const dispatched = f.svc.runRoutine(routine.id, { source: "api" }).finally(() => { settled = true; });
+    try {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity
+          where ${pid} = any(pg_blocking_pids(pid)) and query ilike '%"companies"%for no key update%'`);
+        if ((waiting as unknown as unknown[]).length > 0) break;
+        if (settled || Date.now() > deadline) throw new Error("dispatch never reached the create transaction");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+      await holder;
+    }
+
+    const run = await dispatched;
+    expect(run.status).toBe("failed");
+    expect(run.failureReason).toContain("canReceiveTaskEditsFromAgents");
+    const children = await db.select({ id: issues.id }).from(issues).where(eq(issues.parentId, parent!.id));
+    expect(children).toEqual([]);
+    expect(f.wakeups).toEqual([]);
+  }, 30_000);
+
+  it("lets only a person choose an unauthenticated public webhook trigger", async () => {
+    const f = await seedFixture();
+    const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;
+    const agent = { agentId: f.agentId };
+    await expect(f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, agent))
+      .rejects.toMatchObject({ status: 403, message: expect.stringContaining("Agents can only create authenticated webhook triggers") });
+    const signed = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "bearer" }, agent);
+    expect(signed.trigger.signingMode).toBe("bearer");
+    await expect(f.svc.updateTrigger(signed.trigger.id, { signingMode: "none" }, agent)).rejects.toMatchObject({ status: 403 });
+    const open = await f.svc.createTrigger(f.routine.id, { ...webhook, signingMode: "none" }, { userId: "board-user" });
+    expect(open.trigger.signingMode).toBe("none");
+    await expect(f.svc.updateTrigger(open.trigger.id, { label: "Inbound", signingMode: "none" }, agent))
+      .resolves.toMatchObject({ trigger: { label: "Inbound", signingMode: "none" } });
+    await f.svc.updateTrigger(signed.trigger.id, { signingMode: "none" }, { userId: "board-user" });
+    const unsafeRevision = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.updateTrigger(signed.trigger.id, { signingMode: "bearer" }, { userId: "board-user" });
+    await expect(f.svc.restoreRevision(f.routine.id, unsafeRevision, agent)).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.getTrigger(signed.trigger.id))!.signingMode).toBe("bearer");
+  });
+
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
@@ -1166,6 +1285,23 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(serialized).not.toContain("runtimeConfig");
   });
 
+  it("returns only the same agent's earlier api receipt when it retries its key as a manual run", async () => {
+    const { companyId, routine, svc, agentId } = await seedFixture();
+    await db.update(routines).set({ concurrencyPolicy: "always_enqueue" }).where(eq(routines.id, routine.id));
+    const boardApi = await svc.runRoutine(routine.id, { source: "api", idempotencyKey: "shared-key" }, { userId: "operator" });
+    await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "operator", action: "routine.run_triggered", entityType: "routine_run", entityId: boardApi.id });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, boardApi.linkedIssueId!));
+    const agentRun = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "shared-key" }, { agentId });
+    expect(agentRun.id).not.toBe(boardApi.id);
+    const earlier = await svc.runRoutine(routine.id, { source: "api", idempotencyKey: "agent-retry" }, { agentId });
+    await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId, action: "routine.run_triggered", entityType: "routine_run", entityId: earlier.id });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, earlier.linkedIssueId!));
+    const retry = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "agent-retry" }, { agentId });
+    expect(retry.id).toBe(earlier.id);
+    const board = await svc.runRoutine(routine.id, { source: "manual", idempotencyKey: "agent-retry" }, { userId: "operator" });
+    expect(board.id).not.toBe(earlier.id);
+  });
+
   it("versions responsibility transfers and uses the new person only for future automatic tasks", async () => {
     const { companyId, routine, svc } = await seedFixture();
     const userId = "new-responsible-person";
@@ -1679,7 +1815,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
           payload: { issueId: run.linkedIssueId, mutation: "create" },
           requestedByActorType: undefined,
           requestedByActorId: null,
-          contextSnapshot: { issueId: run.linkedIssueId, source: "routine.dispatch" },
+          contextSnapshot: { issueId: run.linkedIssueId, source: "routine.dispatch", responsibleUserId: routine.responsibleUserId },
         },
       },
     ]);
@@ -2854,6 +2990,54 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(dispatchedRun(first).triggerPayload).toEqual(meeting);
 
   });
+
+  it.each([
+    "both signature headers",
+    "SHA-256 header only",
+    "legacy header only",
+  ])("accepts a signed app webhook with %s", async (headers) => {
+    const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+    const payload = { event: "deployment.completed", deployment_id: "deploy-headers" };
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    const secret = secretMaterial!.webhookSecret;
+    const signature = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+    const result = await svc.firePublicTrigger(trigger.publicId!, {
+      rawBody,
+      payload,
+      hubSignatureHeader: headers === "legacy header only" ? undefined : signature,
+      firefliesSignatureHeader: headers === "SHA-256 header only"
+        ? undefined
+        : headers === "legacy header only"
+          ? signature
+          : `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`,
+    });
+
+    expect(result.status).toBe("issue_created");
+    const runs = await svc.listRuns(routine.id);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].triggerPayload).toEqual(payload);
+  });
+
+  it.each(["invalid SHA-256 header", "SHA-1 header only"])(
+    "rejects an app webhook with %s despite valid bearer authorization",
+    async (headers) => {
+      const { svc, routine, trigger, secretMaterial } = await firefliesFixture(false, "app_webhook");
+      const payload = { event: "deployment.completed", deployment_id: "deploy-invalid" };
+      const rawBody = Buffer.from(JSON.stringify(payload));
+      const secret = secretMaterial!.webhookSecret;
+
+      await expect(svc.firePublicTrigger(trigger.publicId!, {
+        rawBody,
+        payload,
+        authorizationHeader: `Bearer ${secret}`,
+        hubSignatureHeader: headers === "SHA-1 header only" ? undefined : `sha256=${"0".repeat(64)}`,
+        firefliesSignatureHeader: headers === "SHA-1 header only"
+          ? `sha1=${createHmac("sha1", secret).update(rawBody).digest("hex")}`
+          : `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`,
+      })).rejects.toMatchObject({ status: 401 });
+      expect(await svc.listRuns(routine.id)).toEqual([]);
+    },
+  );
 
   it("dispatches one Fireflies run for concurrent retries and passes meeting metadata", async () => {
     const { svc, routine, trigger, delivery, wakeups } = await firefliesFixture();
