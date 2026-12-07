@@ -309,7 +309,11 @@ describeDb("worktree disk watermark", () => {
     const blocked = await workspace(c.id, { status: "blocked", idleHours: 8 });
     const inReview = await workspace(c.id, { status: "in_review", idleHours: 7 });
 
-    const expire = vi.fn(async () => ({ ...expired(), restorePoint: true, restorePointReduced: true, droppedIgnoredBytes: 12_345 }));
+    const expire = vi.fn(async (
+      _db: unknown,
+      ws: { id: string },
+      opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => ({ ...expired(), restorePoint: true, restorePointReduced: true, droppedIgnoredBytes: 12_345, _ws: ws, _opts: opts }));
     const storage = {} as never;
     const svc = worktreeDiskWatermarkService(db, {
       config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
@@ -321,8 +325,8 @@ describeDb("worktree disk watermark", () => {
     await svc.sweep();
 
     const byId = new Map(expire.mock.calls.map(call => [
-      (call[1] as { id: string }).id,
-      (call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge,
+      call[1].id,
+      call[2].restorePoint?.dropIgnoredOnTooLarge,
     ]));
     expect(byId.get(done.workspace.id)).toBe(true);
     expect(byId.get(cancelled.workspace.id)).toBe(true);
@@ -330,7 +334,11 @@ describeDb("worktree disk watermark", () => {
     expect(byId.get(inReview.workspace.id)).toBeUndefined();
 
     // Idle eviction (not under volume pressure) must NOT drop ignored files even on terminal issues.
-    const idleExpire = vi.fn(async () => expired());
+    const idleExpire = vi.fn(async (
+      _db: unknown,
+      _ws: { id: string },
+      _opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => expired());
     const idleSvc = worktreeDiskWatermarkService(db, {
       config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 4 * HOUR },
       restorePoints: { storage, keyDurable: true },
@@ -340,11 +348,15 @@ describeDb("worktree disk watermark", () => {
     });
     await idleSvc.sweep();
     for (const call of idleExpire.mock.calls) {
-      expect((call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+      expect(call[2].restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
     }
 
     // Disabling the env flag turns off dropIgnoredOnTooLarge under pressure too.
-    const disabledExpire = vi.fn(async () => expired());
+    const disabledExpire = vi.fn(async (
+      _db: unknown,
+      _ws: { id: string },
+      _opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => expired());
     const disabledSvc = worktreeDiskWatermarkService(db, {
       config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0, dropIgnoredOnTerminalTooLarge: false },
       restorePoints: { storage, keyDurable: true },
@@ -355,7 +367,7 @@ describeDb("worktree disk watermark", () => {
     await disabledSvc.sweep();
     expect(disabledExpire).toHaveBeenCalled();
     for (const call of disabledExpire.mock.calls) {
-      expect((call[2] as { restorePoint?: { dropIgnoredOnTooLarge?: boolean } }).restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+      expect(call[2].restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
     }
   });
 

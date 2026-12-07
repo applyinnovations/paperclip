@@ -189,8 +189,8 @@ describe("findRegenerableWorkspaceDirs", () => {
       ".mypy_cache",
       ".pytest_cache",
       ".ruff_cache",
-      "scripts/__pycache__",
       "packages/paperclip-runner/provider-assets",
+      "scripts/__pycache__",
       "server/provider-assets",
     ]);
 
