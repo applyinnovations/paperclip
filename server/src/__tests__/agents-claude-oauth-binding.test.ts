@@ -557,7 +557,7 @@ describeEmbeddedPostgres("agent service Claude OAuth binding claim", () => {
     expect(await createPromise).toBe(CLAUDE_OAUTH_CLAIM_REJECTED);
     expect((await readClaim(sessionId))?.boundAt).toBeNull();
     expect(await countAgents(scope.companyId)).toBe(0);
-    await lockDb.$client.end();
+    await lockDb.$client.end({ timeout: 1 });
   });
 
   it("removes the fixed binding on a normal update", async () => {
@@ -1017,7 +1017,7 @@ describeEmbeddedPostgres("agent service Claude OAuth binding claim", () => {
     // longer holds.
     expect(await createPromise).toBe(CLAUDE_OAUTH_CLAIM_REJECTED);
     expect(await countAgents(scope.companyId)).toBe(1);
-    await lockDb.$client.end();
+    await lockDb.$client.end({ timeout: 1 });
   });
 
   // --- The atomic credential-claim writer (item 2) ---------------------------

@@ -10,7 +10,7 @@ import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments,
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createHttpLogger } from "../middleware/logger.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -25,8 +25,7 @@ describePostgres("issue PATCH response under PostgreSQL lock contention", () => 
   }, 90_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await temporary?.cleanup();
+    await closeTestDatabase(db, temporary);
   });
 
   async function fixture(options: { httpLogger?: Logger; onError?: () => void } = {}) {

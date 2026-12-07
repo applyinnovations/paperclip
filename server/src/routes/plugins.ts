@@ -68,6 +68,7 @@ import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import type { PluginPerformActionActorContext, ToolRunContext } from "@paperclipai/plugin-sdk";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { findPluginWorkerUnavailableError } from "../services/plugin-worker-unavailable-error.js";
 import {
   assertAuthenticated,
   assertBoard,
@@ -105,6 +106,7 @@ import {
 } from "../services/plugin-config-apply.js";
 import type { PluginConfigFileManagedCheck } from "../services/plugin-config-file.js";
 import { recordPluginWebhookFailure } from "../services/plugin-webhook-failures.js";
+import { pluginWebhookResponseStatus } from "./plugin-webhook-response-status.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -1372,7 +1374,11 @@ export function pluginRoutes(
     const message = err instanceof Error ? err.message : String(err);
 
     // Worker not running — surface as WORKER_UNAVAILABLE
-    if (message.includes("not running") || message.includes("not registered")) {
+    if (
+      findPluginWorkerUnavailableError(err) ||
+      message.includes("not running") ||
+      message.includes("not registered")
+    ) {
       return {
         code: "WORKER_UNAVAILABLE",
         message,
@@ -2736,7 +2742,8 @@ export function pluginRoutes(
    * endpoints must be publicly accessible for external callers. Signature
    * verification is the plugin's responsibility.
    *
-   * Response: `{ deliveryId: string, status: string }`
+   * Response: `{ deliveryId: string, status: string }`, with the HTTP status
+   * the plugin's `onWebhook` result names (2xx, 4xx or 5xx), else 200.
    * Errors:
    * - 404 if plugin not found or endpointKey not declared
    * - 400 if plugin is not in ready state or lacks webhooks.receive capability
@@ -2827,7 +2834,7 @@ export function pluginRoutes(
 
     // Step 7: Dispatch to the worker via handleWebhook RPC
     try {
-      await webhookDeps.workerManager.call(plugin.id, "handleWebhook", {
+      const result = await webhookDeps.workerManager.call(plugin.id, "handleWebhook", {
         endpointKey,
         headers: req.headers as Record<string, string | string[]>,
         rawBody,
@@ -2835,21 +2842,24 @@ export function pluginRoutes(
         requestId,
       });
 
-      // Step 8: Update delivery record to success
+      // Step 8: Update the delivery record with the plugin's outcome
+      const httpStatus = pluginWebhookResponseStatus(result);
+      const rejected = httpStatus >= 400;
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       await db
         .update(pluginWebhookDeliveries)
         .set({
-          status: "success",
+          status: rejected ? "failed" : "success",
           durationMs,
+          error: rejected ? `Plugin rejected the delivery with HTTP ${httpStatus}` : null,
           finishedAt,
         })
         .where(eq(pluginWebhookDeliveries.id, delivery.id));
 
-      res.status(200).json({
+      res.status(httpStatus).json({
         deliveryId: delivery.id,
-        status: "success",
+        status: rejected ? "failed" : "success",
       });
     } catch (err) {
       // Step 8 (error): Update delivery record to failed

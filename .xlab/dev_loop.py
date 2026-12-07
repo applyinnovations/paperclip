@@ -149,6 +149,7 @@ def route_tests(files, repo_root=REPO_ROOT):
     routed = {
         "server": [],
         "workspace": [],
+        "runner_pkg": [],
         "runner_e2e": [],
         "runner_e2e_node": [],
         "standalone": {},
@@ -161,6 +162,10 @@ def route_tests(files, repo_root=REPO_ROOT):
         seen.add(rel)
         full = repo_root / rel
         if not full.is_file():
+            continue
+
+        if rel.startswith("packages/paperclip-runner/"):
+            routed["runner_pkg"].append(rel)
             continue
 
         if rel.startswith("tests/runner-e2e/"):
@@ -510,6 +515,20 @@ def cmd_run_tests(argv):
                 {"VITEST_MAX_WORKERS": max_workers},
             )
             records.append({"bucket": "workspace", "dir": ".", "exit_code": rc, "json_path": jpath, "files": routed["workspace"]})
+            if rc != 0:
+                overall_status = rc
+
+        if routed["runner_pkg"]:
+            rel_files = [f[len("packages/paperclip-runner/"):] for f in routed["runner_pkg"]]
+            idx += 1
+            jpath = str(work_tmp / f"vitest-{idx}.json")
+            log(f"test packages/paperclip-runner ({len(routed['runner_pkg'])} file(s))")
+            rc = run_cmd(
+                ["pnpm", "--dir", "packages/paperclip-runner", "exec", "vitest", "run", "--reporter=default", "--reporter=json", f"--outputFile.json={jpath}", *rel_files, *extra],
+                REPO_ROOT,
+                {"VITEST_MAX_WORKERS": max_workers},
+            )
+            records.append({"bucket": "paperclip-runner", "dir": "packages/paperclip-runner", "exit_code": rc, "json_path": jpath, "files": routed["runner_pkg"]})
             if rc != 0:
                 overall_status = rc
 

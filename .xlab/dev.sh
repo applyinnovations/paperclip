@@ -42,6 +42,65 @@ fi
 
 log() { printf '::: %s\n' "$*" >&2; }
 
+# First native (non-#!) `git` binary on PATH when the first `git` on PATH is a
+# wrapper script. Prints nothing when `git` already resolves to a binary or no
+# binary `git` exists on PATH.
+find_native_git_when_wrapped() {
+  local remaining="${PATH}:" dir candidate magic abs_dir seen_wrapper=false
+  while [ -n "$remaining" ]; do
+    dir=${remaining%%:*}
+    remaining=${remaining#*:}
+    [ -n "$dir" ] || dir=.
+    candidate="$dir/git"
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      if ! magic=$({ head -c2 "$candidate" | tr '\0' '?'; } 2>/dev/null); then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$magic" = '#!' ]; then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$seen_wrapper" = true ]; then
+        abs_dir=$(cd -- "$dir" 2>/dev/null && pwd) || continue
+        printf '%s/git\n' "${abs_dir%/}"
+      fi
+      return 0
+    fi
+  done
+  return 0
+}
+
+# Run a command with a native `git` symlink prepended to PATH when the first
+# `git` on PATH is a wrapper script (#!). Preserves every directory and other
+# tool on PATH in its original order (e.g., when a profile bin dir holds both a
+# git wrapper and python3). Agent sandboxes put a node `git` launcher first on
+# PATH that costs ~60 ms per call and asks the credential broker for commands
+# outside its local list (commit, tag, merge...). The .xlab unit tests make
+# thousands of git calls in throwaway repositories that never talk to a remote:
+# with the launcher the suite took 254-727 s in sandboxes against 55 s in CI,
+# and 63 s without it (APP-4880). Same binary-vs-wrapper rule as
+# xlab_test_git.real_git(); leaves PATH unchanged when `git` is already a binary
+# or no binary `git` exists on PATH.
+run_with_native_git() {
+  local native_git tmp_base
+  native_git=$(find_native_git_when_wrapped)
+  if [ -z "$native_git" ]; then
+    "$@"
+    return $?
+  fi
+  tmp_base=${TMPDIR:-/tmp}
+  (
+    shim_dir=$(mktemp -d "${tmp_base%/}/xlab-native-git.XXXXXX") || exit 1
+    cleanup() { rm -rf -- "$shim_dir"; }
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
+    ln -s -- "$native_git" "$shim_dir/git" || exit 1
+    PATH="$shim_dir:$PATH" "$@"
+  )
+}
+
 has_toolchain() {
   local need_rust=${1:-false}
   # XLAB_GLIBC alone is not enough: an interactive `nix develop` shell keeps
@@ -312,7 +371,14 @@ cmd_pr_check() {
     esac
   done
 
-  local start=$SECONDS base merge_base
+  # Re-entering through `nix develop` execs a new bash and resets $SECONDS, so
+  # "done in" used to leave out fork-guard and the .xlab unit tests (up to
+  # 10 min). Carry the first start time across the exec.
+  local start start_epoch
+  start_epoch=${XLAB_PR_CHECK_START_EPOCH:-$(date +%s)}
+  unset XLAB_PR_CHECK_START_EPOCH
+  start=$(( SECONDS - ($(date +%s) - start_epoch) ))
+  local base merge_base
   base=$(resolve_base_ref "$requested_base")
   merge_base=$(git merge-base "$base" HEAD 2>/dev/null || printf '%s\n' "$base")
 
@@ -334,7 +400,7 @@ cmd_pr_check() {
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at fork-guard"; return 1
     fi
     log "pr-check [2/5]: .xlab Python unit tests"
-    if ! env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
+    if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
     fi
   fi
@@ -367,7 +433,7 @@ cmd_pr_check() {
   if [ "$needs_runner_rust" = true ]; then need_rust=true; fi
   if ! has_toolchain "$need_rust"; then
     rm -f "$plan_tmp"
-    export XLAB_PR_CHECK_STATIC_DONE=1
+    export XLAB_PR_CHECK_STATIC_DONE=1 XLAB_PR_CHECK_START_EPOCH=$start_epoch
     if [ "$need_rust" = true ]; then export XLAB_DEV_NEED_RUST=1; fi
     if [ ${#orig_args[@]} -gt 0 ]; then enter_toolchain pr-check "${orig_args[@]}"; else enter_toolchain pr-check; fi
   fi

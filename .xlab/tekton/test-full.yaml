@@ -4,9 +4,10 @@
 # paperclip-test-full-trigger CronJob (manifests/tekton) creates the
 # PipelineRun in tekton-buildkit each night for xlab's HEAD, resolving this
 # file with the git resolver at that same commit. The PipelineRun, not this
-# file, sets what a Pipeline cannot: the ci-background priority class (pull
-# request checks, at ci-check, and releases, at ci-ship, evict the lanes
-# when they need the room), the lanes' memory requests and the pipeline
+# file, sets what a Pipeline cannot: the ci-nightly priority class (level
+# with pull request checks and preempting nothing, so an admitted lane is
+# not evicted by other CI and runs to the end; a lane waits for room like
+# any PR check, APP-3296), the lanes' memory requests and the pipeline
 # timeout. The run has no PaC identity, so it reads no CI Secret: the clone
 # is anonymous (this repository is public). It reports no GitHub check;
 # PaperclipFullTestsFailed (deployments, Mimir) alerts on a failed run.
@@ -14,11 +15,12 @@
 # tested source (.xlab/ci.sh).
 #
 # The suite runs as upstream's CI shards it, packed into the lanes of
-# .xlab/full-test-lanes.txt: one pod per lane, in parallel, each with its own
-# clone, install and build (nix-v1 clone mode). On one pod it no longer fit
-# its 4 hours (test-full-wjtgv, 27 Nov 2026, APP-749). The run binds no
-# volume, so each lane goes to whichever worker has room. It warms no Nix
-# cache: that needs a shared claim, which would pin every lane to one node.
+# .xlab/full-test-lanes.txt: one pod per lane, at most 3 at once, each with
+# its own clone, install and build (nix-v1 clone mode). On one pod it no
+# longer fit its 4 hours (test-full-wjtgv, 27 Nov 2026, APP-749). The run
+# binds no volume, so each lane goes to whichever worker has room. It warms
+# no Nix cache: that needs a shared claim, which would pin every lane to one
+# node.
 #
 # The Pipeline's name is the `pipeline` label of Tekton's run metrics, which
 # PaperclipFullTestsFailed selects (pipeline="test-full"): keep it.
@@ -32,15 +34,25 @@ spec:
       type: string
       description: Full commit SHA of xlab to test.
   tasks:
+    # At most 3 lanes run at once (APP-4135). A matrix has no concurrency
+    # cap, and CI has about 40 GiB on sirius beside its other pods: five
+    # 12.5 GiB lanes at once took all of it and left the rest Pending. So
+    # lanes 1-3 run here and lanes 4-5 in finally (lanes-wave-2), which
+    # Tekton starts only once every lane here has ended, failed or not, so
+    # the run still reports every lane. A failed lane in either wave fails
+    # the run.
+    #
+    # Each wave's timeout covers its wait for room and its own run: lanes run
+    # 0.3-1.4 hours (Mimir, 7 days to 6 Dec 2026). 240m twice stays inside
+    # the run's 490m (deployments' start_paperclip_test_full.py).
+    #
+    # deployments' start_paperclip_test_full.py sizes the lanes through
+    # taskRunSpecs keyed by pipeline task name, so every task here that runs
+    # lanes needs its entry there. Tekton fails a run whose taskRunSpecs names
+    # a task the Pipeline lacks, so the start script adds lanes-wave-2 only
+    # for commits whose Pipeline has it.
     - name: lanes
-      # A TaskRun's clock starts when it is created, not when its pod is
-      # scheduled, so a lane's timeout must cover its wait for room and the
-      # waves before it as well as its own run. Lanes run 44-85 minutes
-      # (test-full-2d5zs, test-full-mpg79); on 2 Dec 2026 (test-full-l5gmd)
-      # they ran one at a time, all on sirius, 17:20-22:05Z. A wait of up to
-      # 3 hours plus three waves of up to 85 minutes is about 435 minutes;
-      # 480m adds slack. A Pending pod holds no node room.
-      timeout: 480m
+      timeout: 240m
       taskRef:
         resolver: cluster
         params:
@@ -57,5 +69,27 @@ spec:
               - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop path:./.xlab --command .xlab/ci.sh
               - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop path:./.xlab --command .xlab/ci.sh
               - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh
+  finally:
+    - name: lanes-wave-2
+      # Not after a cancel: a cancelled run should start no more lanes.
+      # paperclip-test-full-yield cancels outright (spec.status Cancelled),
+      # which runs no finally task; this also covers a graceful cancel
+      # (CancelledRunFinally), whose cancelled lanes end TaskRunCancelled.
+      when:
+        - { input: $(tasks.lanes.reason), operator: notin, values: [TaskRunCancelled] }
+      timeout: 240m
+      taskRef:
+        resolver: cluster
+        params:
+          - { name: kind, value: task }
+          - { name: name, value: nix-v1 }
+          - { name: namespace, value: tekton-buildkit }
+      params:
+        - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+        - { name: REVISION, value: $(params.revision) }
+      matrix:
+        params:
+          - name: SCRIPT
+            value:
               - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop path:./.xlab --command .xlab/ci.sh
               - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop path:./.xlab --command .xlab/ci.sh

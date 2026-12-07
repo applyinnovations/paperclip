@@ -55,9 +55,10 @@ follow-up to offer it.
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
-   `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
-   shards packed into the parallel lanes of
-   [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
+   `.xlab/tekton/test-full.yaml` runs it nightly on `xlab`, as upstream's CI
+   shards packed into the lanes of
+   [full-test-lanes.txt](full-test-lanes.txt) (one pod each, at most 3 at
+   once; run one with
    `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
    shipping. Run the
    PR checks locally with
@@ -388,8 +389,20 @@ Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh r
 1. **Iterate on the target file(s)**: `.xlab/dev.sh test <file>` runs only the
    file(s) you name in the clean Nix toolchain (preserving `TMPDIR` so warm
    embedded-Postgres and Node compile caches are reused).
-2. **Run the local PR gate**: `.xlab/dev.sh pr-check [--base <ref>]` (base
-   defaults to `origin/xlab`, falling back to `xlab`) mirrors Tekton's PR checks:
+2. **Run the local PR gate**: invoke `.xlab/dev.sh pr-check [--base <ref>]`
+   (base defaults to `origin/xlab`, falling back to `xlab`) in the **foreground**
+   as its own shell call (never chained after `git commit`):
+
+   ```sh
+   timeout 590 .xlab/dev.sh pr-check > /tmp/prc.log 2>&1; echo exit=$?; tail -40 /tmp/prc.log
+   ```
+
+   If it hits the timeout (exit `124`), run it once more in the background and
+   stay in the turn until it finishes. Never end the turn while `pr-check` is
+   running (`idle_after_result` loses the result), and run only one `pr-check`
+   at a time.
+
+   The gate mirrors Tekton's PR checks:
    - runs `python3 -I .xlab/fork_guard.py check <base> HEAD` (and warns if the
      working tree is dirty);
    - runs `.xlab` Python unit tests
@@ -438,7 +451,8 @@ What it does, so nobody has to:
 - Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
   from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
   never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
-  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`). Any
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
+  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
   cache miss or unreachable `niks3` logs one line and falls back to plain
   `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
 - Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of

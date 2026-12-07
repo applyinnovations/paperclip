@@ -10,11 +10,18 @@ import pathlib
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from xlab_test_git import real_git  # noqa: E402
+
+REAL_GIT = real_git()
 DEV_SH = HERE / "dev.sh"
 DEV_LOOP_PY = HERE / "dev_loop.py"
 PRE_PUSH_HOOK = HERE / "pre-push-hook.sh"
@@ -37,7 +44,7 @@ def _git(repo, *args, check=True, env=None):
     if env:
         merged_env.update(env)
     return subprocess.run(
-        ["git", *args],
+        [REAL_GIT, *args],
         cwd=repo,
         check=check,
         capture_output=True,
@@ -133,6 +140,11 @@ def _install_mock_toolchain(bin_dir, log_file, state_file):
     # Stub cargo & lsof so has_toolchain() succeeds without invoking nix develop.
     for tool in ("cargo", "lsof"):
         _write(bin_dir / tool, "#!/usr/bin/env bash\nexit 0\n", executable=True)
+
+    # The mock node below would also run a node-script git launcher (agent
+    # sandboxes), so scripts under test get the real git binary first.
+    if REAL_GIT and not os.path.exists(bin_dir / "git"):
+        os.symlink(REAL_GIT, bin_dir / "git")
 
     # Mock pnpm: logs every invocation, handles install, typecheck, and vitest JSON output.
     _write(
@@ -343,6 +355,113 @@ class PrCheckFastSkipTest(unittest.TestCase):
         head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(stamp[0], head)
         self.assertTrue(stamp[1].endswith("Z"))
+
+    def test_xlab_unit_tests_run_without_git_wrapper_scripts_on_path(self):
+        # Agent sandboxes put a node `git` launcher first on PATH; through it
+        # the .xlab suite took 254-727 s instead of ~60 s (APP-4880). The unit
+        # test stage must substitute native git for the test process and its
+        # children while preserving every other tool from the wrapper directory
+        # (including when that directory holds the only `python3`); fork-guard
+        # keeps the caller's git.
+        wrapper_dir = pathlib.Path(self.tmp.name) / "profile-bin"
+        native_git_dir = pathlib.Path(self.tmp.name) / "native-git"
+        sys_bin_dir = pathlib.Path(self.tmp.name) / "sys-bin"
+        test_tmpdir = pathlib.Path(self.tmp.name) / "pr-check-tmp"
+        wrapper_dir.mkdir()
+        native_git_dir.mkdir()
+        sys_bin_dir.mkdir()
+        test_tmpdir.mkdir()
+
+        marker = pathlib.Path(self.tmp.name) / "wrapper-called"
+        probe_out = pathlib.Path(self.tmp.name) / "stage2-probe.json"
+
+        _write(
+            wrapper_dir / "git",
+            f'#!/usr/bin/env bash\necho called >>{str(marker)!r}\nexec {REAL_GIT!r} "$@"\n',
+            executable=True,
+        )
+        os.symlink(sys.executable, wrapper_dir / "python3")
+        _write(
+            wrapper_dir / "suite-tool",
+            "#!/usr/bin/env bash\nprintf 'ok-from-wrapper-dir\\n'\n",
+            executable=True,
+        )
+        os.symlink(REAL_GIT, native_git_dir / "git")
+
+        # Provide only the basic POSIX utilities dev.sh needs, with NO python3
+        # and NO git, so wrapper_dir is the sole provider of python3 and
+        # suite-tool while native_git_dir is the sole provider of native git.
+        for util in ("bash", "sh", "env", "dirname", "date", "rm", "mktemp", "ln", "head", "tr"):
+            target = shutil.which(util)
+            self.assertIsNotNone(target, f"required utility {util!r} not found on PATH")
+            os.symlink(target, sys_bin_dir / util)
+
+        _write(
+            self.repo / ".xlab/test_which_git.py",
+            textwrap.dedent(f"""\
+                import json, os, pathlib, shutil, subprocess, unittest
+                class WhichGitTest(unittest.TestCase):
+                    def test_record(self):
+                        marker_path = pathlib.Path({str(marker)!r})
+                        before = len(marker_path.read_text(encoding="utf-8").splitlines()) if marker_path.exists() else 0
+                        subprocess.run(["git", "--version"], check=True, capture_output=True, text=True)
+                        child = subprocess.run(
+                            ["sh", "-c", 'printf "%s\\n%s\\n" "$(command -v git)" "$(suite-tool)" && git --version >/dev/null'],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                        )
+                        child_lines = child.stdout.splitlines()
+                        after = len(marker_path.read_text(encoding="utf-8").splitlines()) if marker_path.exists() else 0
+                        pathlib.Path({str(probe_out)!r}).write_text(
+                            json.dumps({{
+                                "which_git": shutil.which("git") or "",
+                                "real_git": os.path.realpath(shutil.which("git") or ""),
+                                "which_python3": shutil.which("python3") or "",
+                                "which_suite_tool": shutil.which("suite-tool") or "",
+                                "child_which_git": child_lines[0] if len(child_lines) > 0 else "",
+                                "child_suite_tool_out": child_lines[1] if len(child_lines) > 1 else "",
+                                "marker_lines_before": before,
+                                "marker_lines_after": after,
+                            }}),
+                            encoding="utf-8",
+                        )
+            """),
+        )
+        _write(self.repo / ".xlab/notes.md", "# docs only\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "docs: note")
+
+        env = dict(self.env)
+        # A sandbox BASH_ENV re-exports its own PATH in every bash it starts.
+        env.pop("BASH_ENV", None)
+        env["PATH"] = f"{wrapper_dir}:{native_git_dir}:{sys_bin_dir}"
+        env["TMPDIR"] = str(test_tmpdir)
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("pr-check fast-skip", res.stderr)
+
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        self.assertTrue(probe["which_git"], "unit test stage found no git")
+        self.assertFalse(probe["which_git"].startswith(str(wrapper_dir)), probe["which_git"])
+        self.assertEqual(probe["real_git"], os.path.realpath(REAL_GIT))
+        self.assertEqual(probe["which_python3"], str(wrapper_dir / "python3"))
+        self.assertEqual(probe["which_suite_tool"], str(wrapper_dir / "suite-tool"))
+        self.assertEqual(probe["child_which_git"], probe["which_git"])
+        self.assertEqual(probe["child_suite_tool_out"], "ok-from-wrapper-dir")
+        self.assertGreater(probe["marker_lines_before"], 0, "fork-guard should still use the caller's git")
+        self.assertEqual(
+            probe["marker_lines_after"],
+            probe["marker_lines_before"],
+            "unit test stage and its child processes must not invoke the git wrapper",
+        )
+        self.assertEqual(list(test_tmpdir.iterdir()), [], "temporary native-git shim dir must be cleaned up")
 
     def test_fast_skip_dirty_tree_warns_and_does_not_stamp(self):
         _write(self.repo / ".xlab/notes.md", "# committed\n")

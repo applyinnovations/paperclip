@@ -105,9 +105,11 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
   "issue.comments.create_human_attributed": ["issue.comments.create_human_attributed"],
   "issue.interactions.create": ["issue.interactions.create"],
   "issue.interactions.respond": ["issue.interactions.respond"],
+  "issue.attachments.create": ["issue.attachments.write"],
   "approvals.respond": ["approvals.respond"],
   "approvals.decide": ["approvals.respond"],
   "activity.log": ["activity.log.write"],
+  "environmentTasks.reportStartupStage": ["environment.drivers.register"],
   "metrics.write": ["metrics.write"],
   "telemetry.track": ["telemetry.track"],
   "db.migrate": ["database.namespace.migrate"],
@@ -211,6 +213,7 @@ const LAUNCHER_PLACEMENT_CAPABILITIES: Record<
  */
 const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   tools: "agent.tools.register",
+  apps: "connectors.provide",
   jobs: "jobs.schedule",
   webhooks: "webhooks.receive",
   database: "database.namespace.migrate",
