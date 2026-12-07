@@ -42,22 +42,63 @@ fi
 
 log() { printf '::: %s\n' "$*" >&2; }
 
-# PATH without directories whose `git` is a wrapper script (#!) rather than a
-# binary. Agent sandboxes put a node `git` launcher first on PATH that costs
-# ~60 ms per call and asks the credential broker for commands outside its
-# local list (commit, tag, merge...). The .xlab unit tests make thousands of
-# git calls in throwaway repositories that never talk to a remote: with the
-# launcher the suite took 254-727 s in sandboxes against 55 s in CI, and 63 s
-# without it (APP-4880). Same rule as xlab_test_git.real_git(); unchanged when
-# no binary git would be left.
-path_without_git_wrappers() {
-  local out="" dir
-  local IFS=:
-  for dir in $PATH; do
-    if [ -f "$dir/git" ] && [ "$(head -c2 "$dir/git" 2>/dev/null)" = '#!' ]; then continue; fi
-    out=${out:+$out:}$dir
+# First native (non-#!) `git` binary on PATH when the first `git` on PATH is a
+# wrapper script. Prints nothing when `git` already resolves to a binary or no
+# binary `git` exists on PATH.
+find_native_git_when_wrapped() {
+  local remaining="${PATH}:" dir candidate magic abs_dir seen_wrapper=false
+  while [ -n "$remaining" ]; do
+    dir=${remaining%%:*}
+    remaining=${remaining#*:}
+    [ -n "$dir" ] || dir=.
+    candidate="$dir/git"
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      if ! magic=$({ head -c2 "$candidate" | tr '\0' '?'; } 2>/dev/null); then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$magic" = '#!' ]; then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$seen_wrapper" = true ]; then
+        abs_dir=$(cd -- "$dir" 2>/dev/null && pwd) || continue
+        printf '%s/git\n' "${abs_dir%/}"
+      fi
+      return 0
+    fi
   done
-  if PATH=$out command -v git >/dev/null 2>&1; then printf '%s\n' "$out"; else printf '%s\n' "$PATH"; fi
+  return 0
+}
+
+# Run a command with a native `git` symlink prepended to PATH when the first
+# `git` on PATH is a wrapper script (#!). Preserves every directory and other
+# tool on PATH in its original order (e.g., when a profile bin dir holds both a
+# git wrapper and python3). Agent sandboxes put a node `git` launcher first on
+# PATH that costs ~60 ms per call and asks the credential broker for commands
+# outside its local list (commit, tag, merge...). The .xlab unit tests make
+# thousands of git calls in throwaway repositories that never talk to a remote:
+# with the launcher the suite took 254-727 s in sandboxes against 55 s in CI,
+# and 63 s without it (APP-4880). Same binary-vs-wrapper rule as
+# xlab_test_git.real_git(); leaves PATH unchanged when `git` is already a binary
+# or no binary `git` exists on PATH.
+run_with_native_git() {
+  local native_git tmp_base
+  native_git=$(find_native_git_when_wrapped)
+  if [ -z "$native_git" ]; then
+    "$@"
+    return $?
+  fi
+  tmp_base=${TMPDIR:-/tmp}
+  (
+    shim_dir=$(mktemp -d "${tmp_base%/}/xlab-native-git.XXXXXX") || exit 1
+    cleanup() { rm -rf -- "$shim_dir"; }
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
+    ln -s -- "$native_git" "$shim_dir/git" || exit 1
+    PATH="$shim_dir:$PATH" "$@"
+  )
 }
 
 has_toolchain() {
@@ -359,7 +400,7 @@ cmd_pr_check() {
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at fork-guard"; return 1
     fi
     log "pr-check [2/5]: .xlab Python unit tests"
-    if ! env PATH="$(path_without_git_wrappers)" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
+    if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
     fi
   fi
