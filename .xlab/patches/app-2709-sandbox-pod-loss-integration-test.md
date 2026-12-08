@@ -1,0 +1,11 @@
+# Integration tests for mid-run Sandbox pod deletion and recovery
+
+- Branch: `APP-2709-sandbox-pod-loss-integration-test`
+- Upstream status: Not yet offered; generic, upstream candidate together with `app-2679-sandbox-lease-pinned-to-pod-uid.md`, `app-2707-sandbox-lost-failure-class.md`, and `app-2708-sandbox-prestop-keeps-workspace-exportable.md`
+- Disposition: `upstream-pr` — pure test additions covering the generic pod-loss recovery lifecycle across the Kubernetes sandbox provider and Paperclip server; offer upstream with the slice 1–3 patches and drop once upstream lands them.
+
+Adds integration test coverage for deleting a Kubernetes Sandbox pod mid-run and asserting end-to-end recovery (APP-2709, APP-2679 slice 4, ADR-2587 D2 gate):
+
+- `packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-pod-deletion-recovery.test.ts`: drives the real `@paperclipai/plugin-kubernetes` lifecycle hooks (`acquireLease`, `realizeWorkspace`, `syncIn`, `execute`, `syncOut`, `releaseLease`, `resumeLease`) against a stateful fake Kubernetes API with real child processes and per-pod `emptyDir` directories, proving graceful mid-run pod deletion (`preStop` SIGTERM -> `[paperclip:sandbox_lost]` with `workspaceExportable: true`, real git-bundle and file export from the held terminating pod, `gracePeriodSeconds: 1` release, new lease + restored workspace continuation) and abrupt controller same-name replacement refusal.
+- `packages/plugins/sandbox-providers/kubernetes/test/integration/end-to-end-run.test.ts`: adds a `RUN_K8S_INTEGRATION_TESTS=1` kind-cluster `sandbox-cr` test deleting a live Sandbox pod mid-run with `kubectl delete pod --wait=false`.
+- `server/src/__tests__/sandbox-pod-loss-recovery.integration.test.ts`: embedded-Postgres integration test wiring `@paperclipai/plugin-sdk` JSON-RPC worker transport, `environmentRuntimeService`, `environmentRunOrchestrator`, `prepareAdapterExecutionTargetRuntime` / `restoreWorkspace`, `createHeartbeatRunCompletion`, `createHeartbeatRetries`, and `createRunDispatch` to prove mid-run pod deletion exports unpushed commits and files, settles `sandbox_lost`, schedules and promotes a `sandbox_lost_wait` retry without spending transient failure retries, refuses same-name replacement pods on reusable-lease resume, acquires a new lease, restores the workspace, and completes the continued run.
