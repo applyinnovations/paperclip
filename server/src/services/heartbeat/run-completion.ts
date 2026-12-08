@@ -46,7 +46,7 @@ import { findWorkspaceProviderFailure, findWorkspaceStoragePendingFailure, WORKS
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
-import { isAdapterResultSandboxLost, isSandboxLostRun, sandboxLostAdapterResultErrorCode, sandboxLostErrorCode } from "../sandbox-lost.js";
+import { isAdapterResultSandboxLost, isSandboxLostRun, resolveFailedAdapterResultErrorCode, sandboxLostErrorCode } from "../sandbox-lost.js";
 import { scheduleSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
@@ -575,10 +575,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (sandboxLostAdapterResultErrorCode(adapterResult, output.stderrExcerpt, recordedResponsibleUserDenialCode) ??
-              adapterResult.errorCode ??
-              recordedResponsibleUserDenialCode ??
-              "adapter_failed")
+            ? resolveFailedAdapterResultErrorCode(adapterResult, output.stderrExcerpt, recordedResponsibleUserDenialCode)
             : null;
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)

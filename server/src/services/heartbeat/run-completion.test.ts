@@ -1996,6 +1996,73 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
     });
 
+    it("preserves a recorded responsible-user denial even when the process wrapper projected sandbox_lost", async () => {
+      const f = await fixture({ errorCode: "RESPONSIBLE_USER_UNAUTHORIZED" }, "SLDN");
+      f.input.output = { ...f.input.output, stderrExcerpt: `${lost}\n` };
+      await f.completion.completeRun({
+        ...f.input,
+        adapterResult: {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorMessage: "Process exited without an exit code",
+        },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "RESPONSIBLE_USER_UNAUTHORIZED" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("preserves a non-transient adapter error family even when the process wrapper projected sandbox_lost", async () => {
+      // Mirrors codex-local forwarding proc.errorCode ("sandbox_lost") ahead of
+      // its own auth-refresh classification while keeping errorFamily populated.
+      const fAuth = await fixture({}, "SLFA");
+      fAuth.input.output = { ...fAuth.input.output, stderrExcerpt: `${lost}\n` };
+      await fAuth.completion.completeRun({
+        ...fAuth.input,
+        adapterResult: {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorFamily: "refresh_token_invalidated",
+          errorMessage: "OAuth failed: refresh_token_invalidated",
+        },
+      });
+      expect(await read(fAuth.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "refresh_token_invalidated",
+        resultJson: { errorFamily: "refresh_token_invalidated" },
+      });
+      expect(fAuth.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      // Mirrors codex-local / claude-local forwarding proc.errorCode ("sandbox_lost")
+      // alongside errorFamily: "provider_quota": settlement persists provider_quota
+      // (never sandbox_lost) so sandbox_lost_wait never overrides quota handling.
+      const fQuota = await fixture({}, "SLFQ");
+      fQuota.input.output = { ...fQuota.input.output, stderrExcerpt: `${lost}\n` };
+      await fQuota.completion.completeRun({
+        ...fQuota.input,
+        adapterResult: {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorFamily: "provider_quota",
+          errorMessage: "You've hit your usage limit",
+        },
+      });
+      expect(await read(fQuota.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "provider_quota",
+        resultJson: { errorFamily: "provider_quota" },
+      });
+      expect(fQuota.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: fQuota.run.id, errorCode: "provider_quota" }),
+        fQuota.agent,
+      );
+    });
+
     it("preserves sandbox_disk_full in setup failure when the error also contains the sandbox-loss marker", async () => {
       const f = await fixture();
       const diskFullWithMarker = new Error(REMOTE_WORKSPACE_SANDBOX_DISK_FULL, { cause: new Error(lost) });

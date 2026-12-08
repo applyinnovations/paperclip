@@ -114,23 +114,75 @@ export function isAdapterResultSandboxLost(
   return isSandboxLostFailure(adapterResult.errorMeta, adapterResult.resultJson, stderrExcerpt);
 }
 
+function readNonTransientErrorFamily(adapterResult: AdapterResultForSandboxLost): string | null {
+  const topLevel = typeof adapterResult.errorFamily === "string" ? adapterResult.errorFamily.trim() : "";
+  const fromResult = typeof adapterResult.resultJson?.errorFamily === "string"
+    ? adapterResult.resultJson.errorFamily.trim()
+    : "";
+  const family = topLevel || fromResult || null;
+  return family && family !== "transient_upstream" ? family : null;
+}
+
 /**
- * `SANDBOX_LOST_CODE` for a failed adapter result when it signals sandbox loss
- * without overriding an authoritative terminal outcome, responsible-user
- * denial, non-transient error family, or typed hold / infrastructure code.
+ * Resolve the persisted `errorCode` for a failed `completeRun` settlement.
+ *
+ * Authoritative outcomes always win even when the sandbox process wrapper
+ * already projected `errorCode: "sandbox_lost"` onto `RunProcessResult` (which
+ * adapters such as `codex-local` and `claude-local` forward ahead of their own
+ * classification):
+ * - A recorded responsible-user denial (`latestRun.errorCode`) wins over a
+ *   projected or inferred `sandbox_lost`.
+ * - An authoritative `nativeFinalization` keeps its own failure classification
+ *   and never enters `sandbox_lost_wait`.
+ * - A non-transient adapter `errorFamily` (for example `provider_quota`,
+ *   `refresh_token_invalidated`, or `model_refusal`) wins over a projected or
+ *   inferred `sandbox_lost`, falling back to `errorFamily` when a projected
+ *   `sandbox_lost` masked the adapter's own `errorCode`.
+ * - Any other non-replaceable typed hold or dedicated infrastructure code
+ *   (`sandbox_disk_full`, `storage_unavailable`, etc.) is preserved verbatim.
+ * - Otherwise, a sandbox-loss signal classifies the failure as `sandbox_lost`,
+ *   replacing only missing, generic, or downstream transport-loss codes.
  */
-export function sandboxLostAdapterResultErrorCode(
+export function resolveFailedAdapterResultErrorCode(
   adapterResult: AdapterResultForSandboxLost,
   stderrExcerpt?: string | null,
   recordedResponsibleUserDenialCode?: string | null,
-): typeof SANDBOX_LOST_CODE | null {
-  if (recordedResponsibleUserDenialCode) return null;
-  if (adapterResult.nativeFinalization && adapterResult.errorCode !== SANDBOX_LOST_CODE) return null;
-  if (adapterResult.errorFamily && adapterResult.errorFamily !== "transient_upstream") return null;
-  if (adapterResult.errorCode && !REPLACEABLE_ADAPTER_ERROR_CODES.has(adapterResult.errorCode)) {
-    return null;
+): string {
+  const incomingCode = adapterResult.errorCode && adapterResult.errorCode.trim().length > 0
+    ? adapterResult.errorCode
+    : null;
+  const nonTransientErrorFamily = readNonTransientErrorFamily(adapterResult);
+
+  if (recordedResponsibleUserDenialCode) {
+    if (incomingCode && incomingCode !== SANDBOX_LOST_CODE) {
+      return incomingCode;
+    }
+    return recordedResponsibleUserDenialCode;
   }
-  return isAdapterResultSandboxLost(adapterResult, stderrExcerpt) ? SANDBOX_LOST_CODE : null;
+
+  if (adapterResult.nativeFinalization) {
+    if (incomingCode && incomingCode !== SANDBOX_LOST_CODE) {
+      return incomingCode;
+    }
+    return nonTransientErrorFamily ?? "adapter_failed";
+  }
+
+  if (nonTransientErrorFamily) {
+    if (incomingCode === SANDBOX_LOST_CODE) {
+      return nonTransientErrorFamily;
+    }
+    return incomingCode ?? "adapter_failed";
+  }
+
+  if (incomingCode && !REPLACEABLE_ADAPTER_ERROR_CODES.has(incomingCode)) {
+    return incomingCode;
+  }
+
+  if (isAdapterResultSandboxLost(adapterResult, stderrExcerpt)) {
+    return SANDBOX_LOST_CODE;
+  }
+
+  return incomingCode ?? "adapter_failed";
 }
 
 /**

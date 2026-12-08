@@ -5,7 +5,7 @@ import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.
 import { classifyContinuationFailure } from "./recovery/service.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS, isTransientWorkspacePreparationCode } from "./heartbeat/retries.js";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "./runner-revision-mismatch.js";
-import { isAdapterResultSandboxLost, isSandboxLostFailure, isSandboxLostRun, sandboxLostAdapterResultErrorCode, sandboxLostErrorCode, sandboxLostProcessResultEvidence, SANDBOX_LOST_CODE, SANDBOX_LOST_MARKER, SANDBOX_LOST_RETRY, SANDBOX_LOST_WAIT_RETRY_REASON } from "./sandbox-lost.js";
+import { isAdapterResultSandboxLost, isSandboxLostFailure, isSandboxLostRun, resolveFailedAdapterResultErrorCode, sandboxLostErrorCode, sandboxLostProcessResultEvidence, SANDBOX_LOST_CODE, SANDBOX_LOST_MARKER, SANDBOX_LOST_RETRY, SANDBOX_LOST_WAIT_RETRY_REASON } from "./sandbox-lost.js";
 
 const stderr = `${SANDBOX_LOST_MARKER} Sandbox pod pc-abc was replaced (uid a -> b)\n`;
 
@@ -58,10 +58,14 @@ describe("sandbox loss classification", () => {
     expect(isAdapterResultSandboxLost({ exitCode: 0, errorMessage: stderr.trim() }, "")).toBe(true);
   });
 
-  it("reclassifies only generic or downstream transport codes and preserves typed holds and infrastructure owners", () => {
-    for (const replaceable of [null, undefined, "adapter_failed", "duplex_channel_lost", "acpx_handshake_transport_lost", "acpx_runtime_error", "acpx_turn_failed", "codex_harness_crash"]) {
-      expect(sandboxLostAdapterResultErrorCode({ exitCode: null, errorCode: replaceable }, stderr)).toBe(SANDBOX_LOST_CODE);
+  it("reclassifies only generic or downstream transport codes and lets authoritative outcomes win even when sandbox_lost was projected", () => {
+    for (const replaceable of [null, undefined, "adapter_failed", "duplex_channel_lost", "acpx_handshake_transport_lost", "acpx_runtime_error", "acpx_turn_failed", "codex_harness_crash", SANDBOX_LOST_CODE]) {
+      expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorCode: replaceable }, stderr)).toBe(SANDBOX_LOST_CODE);
     }
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: 1, errorCode: "duplex_channel_lost" }, "boom")).toBe("duplex_channel_lost");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: 1 }, "boom")).toBe("adapter_failed");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorCode: SANDBOX_LOST_CODE, errorFamily: "transient_upstream" }, stderr)).toBe(SANDBOX_LOST_CODE);
+
     for (const authoritative of [
       "sandbox_disk_full",
       "native_run_payload_too_large",
@@ -74,15 +78,28 @@ describe("sandbox loss classification", () => {
       "configuration_incomplete",
       "claude_auth_required",
     ]) {
-      expect(sandboxLostAdapterResultErrorCode({
+      expect(resolveFailedAdapterResultErrorCode({
         exitCode: 1,
         errorCode: authoritative,
         resultJson: { metadata: { sandboxLost: { reason: "pod gone" } } },
-      }, stderr)).toBeNull();
+      }, stderr)).toBe(authoritative);
     }
-    expect(sandboxLostAdapterResultErrorCode({ exitCode: null, errorFamily: "provider_quota" }, stderr)).toBeNull();
-    expect(sandboxLostAdapterResultErrorCode({ exitCode: null, nativeFinalization: { terminal: { runTerminalState: "failed" } } }, stderr)).toBeNull();
-    expect(sandboxLostAdapterResultErrorCode({ exitCode: null }, stderr, "responsible_user_denied")).toBeNull();
+
+    // Recorded responsible-user denial beats both marker stderr and a projected sandbox_lost errorCode.
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null }, stderr, "RESPONSIBLE_USER_UNAUTHORIZED")).toBe("RESPONSIBLE_USER_UNAUTHORIZED");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorCode: SANDBOX_LOST_CODE }, stderr, "RESPONSIBLE_USER_UNAUTHORIZED")).toBe("RESPONSIBLE_USER_UNAUTHORIZED");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorCode: SANDBOX_LOST_CODE }, "", "RESPONSIBLE_USER_UNAVAILABLE")).toBe("RESPONSIBLE_USER_UNAVAILABLE");
+
+    // Non-transient error families beat both marker stderr and a projected sandbox_lost errorCode
+    // (for example when codex-local or claude-local forwards proc.errorCode ahead of its own code).
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorFamily: "provider_quota" }, stderr)).toBe("adapter_failed");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: 1, errorCode: SANDBOX_LOST_CODE, errorFamily: "provider_quota" }, stderr)).toBe("provider_quota");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: 1, errorCode: SANDBOX_LOST_CODE, errorFamily: "refresh_token_invalidated" }, stderr)).toBe("refresh_token_invalidated");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: 1, errorCode: SANDBOX_LOST_CODE, resultJson: { errorFamily: "model_refusal" } }, stderr)).toBe("model_refusal");
+
+    // Authoritative nativeFinalization never enters sandbox_lost even if projected.
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, nativeFinalization: { terminal: { runTerminalState: "failed" } } }, stderr)).toBe("adapter_failed");
+    expect(resolveFailedAdapterResultErrorCode({ exitCode: null, errorCode: SANDBOX_LOST_CODE, nativeFinalization: { terminal: { runTerminalState: "failed" } } }, stderr)).toBe("adapter_failed");
   });
 
   it("projects structured provider metadata onto process results without duplicating stderr or overriding typed codes", () => {
