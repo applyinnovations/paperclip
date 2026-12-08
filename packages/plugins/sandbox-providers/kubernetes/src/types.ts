@@ -132,4 +132,10 @@ export interface KubernetesLeaseMetadata {
    * Sandbox's own value wins whenever it can be read.
    */
   shutdownTime?: string;
+  /**
+   * True when the plugin keeps the Sandbox `shutdownTime` ahead of the lease's
+   * activity (a `sandbox-cr` lease without a caller deadline). A lease with a
+   * caller deadline keeps the attested `shutdownTime` it was created with.
+   */
+  renewShutdownTime?: boolean;
 }
