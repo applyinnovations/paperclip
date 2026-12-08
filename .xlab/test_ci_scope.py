@@ -350,6 +350,20 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                 "scripts/ci/test-selection-regression.integration.test.mjs",
                 "scripts/ci/test-selection.integration.test.mjs",
             ],
+            "scripts/ci/select-tests.mjs": [
+                "scripts/ci/test-selection.integration.test.mjs",
+            ],
+            "scripts/ci/selection-eligibility.mjs": [
+                "scripts/ci/test-selection.integration.test.mjs",
+            ],
+            "scripts/ci/test-selection-plan.mjs": [
+                "scripts/ci/test-selection-workflow.test.mjs",
+                "scripts/ci/test-selection.integration.test.mjs",
+            ],
+            "scripts/ci/select-projects.mjs": [
+                "scripts/ci/test-selection-projects.integration.test.mjs",
+                "scripts/ci/test-selection.integration.test.mjs",
+            ],
             "scripts/setup-paperclip-worktree.sh": [
                 "scripts/__tests__/provision-worktree-self-heal.test.mjs",
             ],

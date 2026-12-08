@@ -785,6 +785,11 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
                 "scripts/ci/vitest-selection-graph.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs\n",
             ),
             (
+                "scripts/ci/select-tests.mjs",
+                ["scripts/ci/test-selection.integration.test.mjs"],
+                "scripts/ci/select-tests.mjs -> scripts/ci/test-selection.integration.test.mjs\n",
+            ),
+            (
                 "scripts/setup-paperclip-worktree.sh",
                 ["scripts/__tests__/provision-worktree-self-heal.test.mjs"],
                 "scripts/setup-paperclip-worktree.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs\n",

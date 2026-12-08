@@ -39,6 +39,12 @@ scripts/ci/nightly-only-suites.mjs scripts/ci/nightly-only-suites.json -> script
 # focused node:test suites with zero workspace builds and no Rust).
 scripts/ci/vitest-selection-graph.mjs scripts/ci/repository-file-inputs.mjs scripts/ci/reviewed-test-dependencies.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-regression.integration.test.mjs
 
+# PR test-selection entry point and its direct eligibility/planning/worker
+# helpers (APP-4906).
+scripts/ci/select-tests.mjs scripts/ci/selection-eligibility.mjs -> scripts/ci/test-selection.integration.test.mjs
+scripts/ci/test-selection-plan.mjs -> scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-workflow.test.mjs
+scripts/ci/select-projects.mjs -> scripts/ci/test-selection-projects.integration.test.mjs scripts/ci/test-selection.integration.test.mjs
+
 # Worktree setup and runtime provisioning scripts (APP-4906: narrowed out of
 # full scope so source-only edits still run their focused node:test suite with
 # zero workspace builds and no Rust).
