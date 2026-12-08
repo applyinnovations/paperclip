@@ -5,7 +5,7 @@ import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.
 import { classifyContinuationFailure } from "./recovery/service.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS, isTransientWorkspacePreparationCode } from "./heartbeat/retries.js";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "./runner-revision-mismatch.js";
-import { isSandboxLostFailure, isSandboxLostRun, sandboxLostErrorCode, SANDBOX_LOST_CODE, SANDBOX_LOST_MARKER, SANDBOX_LOST_RETRY, SANDBOX_LOST_WAIT_RETRY_REASON } from "./sandbox-lost.js";
+import { isAdapterResultSandboxLost, isSandboxLostFailure, isSandboxLostRun, sandboxLostAdapterResultErrorCode, sandboxLostErrorCode, sandboxLostProcessResultEvidence, SANDBOX_LOST_CODE, SANDBOX_LOST_MARKER, SANDBOX_LOST_RETRY, SANDBOX_LOST_WAIT_RETRY_REASON } from "./sandbox-lost.js";
 
 const stderr = `${SANDBOX_LOST_MARKER} Sandbox pod pc-abc was replaced (uid a -> b)\n`;
 
@@ -43,9 +43,69 @@ describe("sandbox loss classification", () => {
     ["an ordinary error", new Error("Kubernetes exec failed without a command exit code")],
     ["a command result without the loss", { exitCode: 1, stderr: "boom", metadata: {} }],
     ["a falsy sandboxLost flag", { metadata: { sandboxLost: null } }],
+    ["an array sandboxLost value", { metadata: { sandboxLost: [] } }],
     ["the bare code without the marker", "sandbox_lost"],
   ])("leaves %s alone", (_label, value) => {
     expect(isSandboxLostFailure(value)).toBe(false);
+  });
+
+  it("recognises marker-only and structured metadata on adapter results while keeping clean exit 0 successful", () => {
+    expect(isAdapterResultSandboxLost({ exitCode: null }, stderr)).toBe(true);
+    expect(isAdapterResultSandboxLost({ exitCode: null, errorCode: SANDBOX_LOST_CODE }, "")).toBe(true);
+    expect(isAdapterResultSandboxLost({ exitCode: null, resultJson: { metadata: { sandboxLost: { reason: "pod gone" } } } }, "")).toBe(true);
+    expect(isAdapterResultSandboxLost({ exitCode: null, errorMeta: { sandboxLost: { reason: "pod gone" } } }, "")).toBe(true);
+    expect(isAdapterResultSandboxLost({ exitCode: 0 }, stderr)).toBe(false);
+    expect(isAdapterResultSandboxLost({ exitCode: 0, errorMessage: stderr.trim() }, "")).toBe(true);
+  });
+
+  it("reclassifies only generic or downstream transport codes and preserves typed holds and infrastructure owners", () => {
+    for (const replaceable of [null, undefined, "adapter_failed", "duplex_channel_lost", "acpx_handshake_transport_lost", "acpx_runtime_error", "acpx_turn_failed", "codex_harness_crash"]) {
+      expect(sandboxLostAdapterResultErrorCode({ exitCode: null, errorCode: replaceable }, stderr)).toBe(SANDBOX_LOST_CODE);
+    }
+    for (const authoritative of [
+      "sandbox_disk_full",
+      "native_run_payload_too_large",
+      "provider_tool_definition_invalid",
+      "native_provider_model_rejected",
+      "provider_quota",
+      "storage_unavailable",
+      "kubernetes_api_unavailable",
+      "runner_revision_mismatch",
+      "configuration_incomplete",
+      "claude_auth_required",
+    ]) {
+      expect(sandboxLostAdapterResultErrorCode({
+        exitCode: 1,
+        errorCode: authoritative,
+        resultJson: { metadata: { sandboxLost: { reason: "pod gone" } } },
+      }, stderr)).toBeNull();
+    }
+    expect(sandboxLostAdapterResultErrorCode({ exitCode: null, errorFamily: "provider_quota" }, stderr)).toBeNull();
+    expect(sandboxLostAdapterResultErrorCode({ exitCode: null, nativeFinalization: { terminal: { runTerminalState: "failed" } } }, stderr)).toBeNull();
+    expect(sandboxLostAdapterResultErrorCode({ exitCode: null }, stderr, "responsible_user_denied")).toBeNull();
+  });
+
+  it("projects structured provider metadata onto process results without duplicating stderr or overriding typed codes", () => {
+    expect(sandboxLostProcessResultEvidence({
+      stderr: "",
+      metadata: { sandboxLost: { reason: "Sandbox pod pc-abc no longer exists", workspaceExportable: false } },
+    })).toEqual({
+      errorCode: SANDBOX_LOST_CODE,
+      stderrNote: `${SANDBOX_LOST_MARKER} Sandbox pod pc-abc no longer exists\n`,
+    });
+    expect(sandboxLostProcessResultEvidence({
+      stderr,
+      metadata: { sandboxLost: { reason: "Sandbox pod pc-abc was replaced", workspaceExportable: false } },
+    })).toEqual({
+      errorCode: SANDBOX_LOST_CODE,
+      stderrNote: "",
+    });
+    expect(sandboxLostProcessResultEvidence({
+      errorCode: "sandbox_disk_full",
+      stderr: "",
+      metadata: { sandboxLost: { reason: "Sandbox pod pc-abc no longer exists" } },
+    })).toBeNull();
+    expect(sandboxLostProcessResultEvidence({ stderr: "boom", metadata: {} })).toBeNull();
   });
 });
 

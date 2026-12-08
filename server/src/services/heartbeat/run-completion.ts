@@ -46,7 +46,7 @@ import { findWorkspaceProviderFailure, findWorkspaceStoragePendingFailure, WORKS
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
-import { isSandboxLostRun, sandboxLostErrorCode } from "../sandbox-lost.js";
+import { isAdapterResultSandboxLost, isSandboxLostRun, sandboxLostAdapterResultErrorCode, sandboxLostErrorCode } from "../sandbox-lost.js";
 import { scheduleSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
@@ -530,7 +530,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (adapterResult.exitCode ?? 0) === 0 &&
       !adapterResult.errorMessage &&
       !adapterResult.signal &&
-      !processCancellation?.failed
+      !processCancellation?.failed &&
+      !isAdapterResultSandboxLost(adapterResult, output.stderrExcerpt)
     ) {
       outcome = "succeeded";
     } else {
@@ -574,7 +575,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (sandboxLostErrorCode(adapterResult.errorMessage, output.stderrExcerpt) ??
+            ? (sandboxLostAdapterResultErrorCode(adapterResult, output.stderrExcerpt, recordedResponsibleUserDenialCode) ??
               adapterResult.errorCode ??
               recordedResponsibleUserDenialCode ??
               "adapter_failed")
@@ -1801,7 +1802,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       reviewedChatBindingNotReady?.code ??
       kubernetesApiUnavailable?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
-      sandboxLostErrorCode(outerErr) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
       configurationIncompleteSetupFailure?.code ??
@@ -1812,6 +1812,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      sandboxLostErrorCode(outerErr) ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
     // The bounded retry resumes the same lease once the provider recovers, so

@@ -21,15 +21,49 @@ export const SANDBOX_LOST_RETRY = {
   retryReason: SANDBOX_LOST_WAIT_RETRY_REASON, wakeReason: "sandbox_lost_retry", maxAttempts: 10, delayMs: 120_000,
 } as const;
 
+/**
+ * Generic or downstream transport-loss adapter codes that a lost sandbox pod
+ * can produce as a symptom. Any other non-empty code (typed retry holds such
+ * as `sandbox_disk_full`, `native_run_payload_too_large`,
+ * `provider_tool_definition_invalid`, auth/quota/config refusals, and
+ * dedicated infrastructure owners such as `storage_unavailable` or
+ * `kubernetes_api_unavailable`) is authoritative and must not be replaced by
+ * `sandbox_lost`.
+ */
+const REPLACEABLE_ADAPTER_ERROR_CODES: ReadonlySet<string> = new Set([
+  SANDBOX_LOST_CODE,
+  "adapter_failed",
+  "duplex_channel_lost",
+  "acpx_handshake_transport_lost",
+  "acpx_runtime_error",
+  "acpx_turn_failed",
+  "codex_harness_crash",
+]);
+
+function readSandboxLostMetadata(value: unknown, depth = 0): Record<string, unknown> | null {
+  if (depth > 4 || value == null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const sandboxLost = record.sandboxLost;
+  if (sandboxLost != null && typeof sandboxLost === "object" && !Array.isArray(sandboxLost)) {
+    return sandboxLost as Record<string, unknown>;
+  }
+  for (const key of ["metadata", "errorMeta", "resultJson", "cause"]) {
+    if (!(key in record)) continue;
+    const nested = readSandboxLostMetadata(record[key], depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
 function carriesSandboxLost(value: unknown, depth: number): boolean {
   if (depth > 4 || value == null) return false;
   if (typeof value === "string") return value.includes(SANDBOX_LOST_MARKER);
-  if (typeof value !== "object") return false;
+  if (typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   const sandboxLost = record.sandboxLost;
-  if (sandboxLost != null && typeof sandboxLost === "object") return true;
+  if (sandboxLost != null && typeof sandboxLost === "object" && !Array.isArray(sandboxLost)) return true;
   if (value instanceof Error && carriesSandboxLost(value.message, depth + 1)) return true;
-  return ["metadata", "cause", "errorMessage", "message", "stderr"].some(key =>
+  return ["metadata", "errorMeta", "resultJson", "cause", "errorMessage", "message", "stderr"].some(key =>
     key in record && carriesSandboxLost(record[key], depth + 1));
 }
 
@@ -43,11 +77,86 @@ export function isSandboxLostFailure(...values: unknown[]): boolean {
 
 /**
  * `SANDBOX_LOST_CODE` when any source carries the loss signal, otherwise
- * null. Settlement puts this first in its error-code chain: the marker names
- * the cause even when the adapter reported a generic or downstream code.
+ * null. Thrown-error settlement calls this after authoritative terminal and
+ * infrastructure owners so only generic failures are reclassified.
  */
 export function sandboxLostErrorCode(...values: unknown[]): typeof SANDBOX_LOST_CODE | null {
   return isSandboxLostFailure(...values) ? SANDBOX_LOST_CODE : null;
+}
+
+type AdapterResultForSandboxLost = {
+  exitCode?: number | null;
+  errorCode?: string | null;
+  errorFamily?: string | null;
+  errorMessage?: string | null;
+  errorMeta?: Record<string, unknown> | null;
+  resultJson?: Record<string, unknown> | null;
+  nativeFinalization?: unknown;
+};
+
+/**
+ * Whether an adapter execution result carries a sandbox-loss signal that must
+ * prevent `completeRun` from inferring success (for example when `exitCode` is
+ * `null` with no `errorMessage` or `signal`). Structured provider metadata or
+ * `errorCode === "sandbox_lost"` always counts; stderr marker text counts only
+ * when the process did not exit cleanly with `exitCode === 0`.
+ */
+export function isAdapterResultSandboxLost(
+  adapterResult: AdapterResultForSandboxLost,
+  stderrExcerpt?: string | null,
+): boolean {
+  if (adapterResult.errorCode === SANDBOX_LOST_CODE) return true;
+  if (readSandboxLostMetadata(adapterResult.errorMeta) || readSandboxLostMetadata(adapterResult.resultJson)) {
+    return true;
+  }
+  if (isSandboxLostFailure(adapterResult.errorMessage)) return true;
+  if (adapterResult.exitCode === 0) return false;
+  return isSandboxLostFailure(adapterResult.errorMeta, adapterResult.resultJson, stderrExcerpt);
+}
+
+/**
+ * `SANDBOX_LOST_CODE` for a failed adapter result when it signals sandbox loss
+ * without overriding an authoritative terminal outcome, responsible-user
+ * denial, non-transient error family, or typed hold / infrastructure code.
+ */
+export function sandboxLostAdapterResultErrorCode(
+  adapterResult: AdapterResultForSandboxLost,
+  stderrExcerpt?: string | null,
+  recordedResponsibleUserDenialCode?: string | null,
+): typeof SANDBOX_LOST_CODE | null {
+  if (recordedResponsibleUserDenialCode) return null;
+  if (adapterResult.nativeFinalization && adapterResult.errorCode !== SANDBOX_LOST_CODE) return null;
+  if (adapterResult.errorFamily && adapterResult.errorFamily !== "transient_upstream") return null;
+  if (adapterResult.errorCode && !REPLACEABLE_ADAPTER_ERROR_CODES.has(adapterResult.errorCode)) {
+    return null;
+  }
+  return isAdapterResultSandboxLost(adapterResult, stderrExcerpt) ? SANDBOX_LOST_CODE : null;
+}
+
+/**
+ * Project structured `metadata.sandboxLost` from a sandbox provider execute
+ * result onto the host `RunProcessResult` returned to adapters: sets
+ * `errorCode: "sandbox_lost"` unless the provider already returned a
+ * non-replaceable typed code, and emits the stable marker line when stderr
+ * does not already include it so both `proc.errorCode` and stderr-only
+ * adapters reach settlement with the loss signal intact.
+ */
+export function sandboxLostProcessResultEvidence(result: {
+  errorCode?: string | null;
+  stderr?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): { errorCode: typeof SANDBOX_LOST_CODE; stderrNote: string } | null {
+  const meta = readSandboxLostMetadata(result.metadata);
+  if (!meta) return null;
+  if (result.errorCode && !REPLACEABLE_ADAPTER_ERROR_CODES.has(result.errorCode)) {
+    return null;
+  }
+  const stderr = result.stderr ?? "";
+  const reason = typeof meta.reason === "string" && meta.reason.trim() ? meta.reason.trim().slice(0, 500) : null;
+  const stderrNote = stderr.includes(SANDBOX_LOST_MARKER)
+    ? ""
+    : `${stderr.length > 0 && !stderr.endsWith("\n") ? "\n" : ""}${SANDBOX_LOST_MARKER}${reason ? ` ${reason}` : ""}\n`;
+  return { errorCode: SANDBOX_LOST_CODE, stderrNote };
 }
 
 /** Whether a settled run was recorded as a lost sandbox. */
