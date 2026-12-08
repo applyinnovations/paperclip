@@ -45,7 +45,7 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
 
   it("names the agent, its limit and each run's place in the order dispatch starts them", async () => {
     const f = await fixture({ maxConcurrentRuns: 2, running: 2 });
-    // Created oldest first, but dispatch starts a person's retry first, then by priority.
+    // Created oldest first, but dispatch starts by severity first, then a person's retry ahead of older same-priority work.
     const lowOld = await f.queue({ priority: "low", createdMinutesAgo: 30 });
     const medium = await f.queue({ priority: "medium", createdMinutesAgo: 20 });
     const critical = await f.queue({ priority: "critical", createdMinutesAgo: 10 });
@@ -57,13 +57,13 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
       phase: "queued",
       label: "Waiting for Codie",
       cause: "agent_at_capacity",
-      agentQueue: { agentId: f.agentId, agentName: "Codie", maxConcurrentRuns: 2, runningCount: 2, position: 2, queuedCount: 4 },
+      agentQueue: { agentId: f.agentId, agentName: "Codie", maxConcurrentRuns: 2, runningCount: 2, position: 1, queuedCount: 4 },
     });
-    expect([personRetry, critical, medium, lowOld].map(runId => queueOf(runId)?.position)).toEqual([1, 2, 3, 4]);
+    expect([critical, medium, personRetry, lowOld].map(runId => queueOf(runId)?.position)).toEqual([1, 2, 3, 4]);
 
     // The position is the dispatch line itself, not a client-side sort.
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([personRetry, critical, medium, lowOld]);
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([critical, medium, personRetry, lowOld]);
   });
 
   it("does not claim a run waits on the limit while the agent has a free slot", async () => {

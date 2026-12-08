@@ -170,6 +170,11 @@ export interface Approval {
   decidedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
+  /**
+   * Highest priority among issues linked to this approval (`critical` > `high` >
+   * `medium` > `low`), or `null` when unlinked.
+   */
+  linkedIssuePriority?: IssuePriority | null;
 }
 
 export interface ApprovalComment {

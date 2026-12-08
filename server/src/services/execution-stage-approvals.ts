@@ -61,6 +61,7 @@ import {
   type IssuePostCommitAction,
 } from "./issues.js";
 import { loadStageParticipantLoads } from "./stage-participant-loads.js";
+import { sortApprovalsForList } from "./approvals.js";
 import type { heartbeatService } from "./heartbeat.js";
 
 const GITHUB_PR_URL_RE =
@@ -479,6 +480,7 @@ function toProjectedApproval(input: {
     decidedAt: input.decidedAt ?? null,
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
+    linkedIssuePriority: input.payload.priority ?? null,
   };
 }
 
@@ -778,7 +780,7 @@ export async function listPendingExecutionStageApprovals(
     if (!liveByExternalId.has(key)) liveByExternalId.set(key, toPullRequestLiveState(row));
   }
 
-  return pending.map((entry) => {
+  const projected = pending.map((entry) => {
     const { row, state, stageId, stageType, participantUserId } = entry;
     const policy = policyByIssueId.get(row.id) ?? null;
     const selectedDecision = selectedDecisionByIssueId.get(row.id) ?? null;
@@ -879,6 +881,8 @@ export async function listPendingExecutionStageApprovals(
       updatedAt: row.updatedAt,
     });
   });
+
+  return sortApprovalsForList(projected, "pending");
 }
 
 export async function getPendingExecutionStageApproval(

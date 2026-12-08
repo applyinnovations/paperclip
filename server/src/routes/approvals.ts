@@ -26,6 +26,7 @@ import {
   logActivity,
   secretService,
 } from "../services/index.js";
+import { sortApprovalsForList } from "../services/approvals.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -416,7 +417,8 @@ export function approvalRoutes(
           })
         : Promise.resolve([]),
     ]);
-    res.json([...storedApprovals, ...stageApprovals].map((approval) => redactApprovalPayload(approval)));
+    const combined = sortApprovalsForList([...storedApprovals, ...stageApprovals], status);
+    res.json(combined.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
