@@ -771,11 +771,16 @@ async function supersededAttemptConsumer(
     ? sql`EXISTS (SELECT 1 FROM ${issues} WHERE company_id = ${companyId}
         AND (checkout_run_id = ${attemptId}::uuid OR execution_run_id = ${attemptId}::uuid))`
     : sql`false`;
-  const opClause = wsUuidList
-    ? sql`EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${companyId}
-        AND o.execution_workspace_id IN (${wsUuidList})
-        AND (o.status IN ('running', 'pending') OR o.metadata->>'uncertain' = 'true'))`
-    : sql`false`;
+  const opMatchPredicates = [
+    sql`o.cwd = ${folder}`,
+    sql`left(o.cwd, length(${folder}) + 1) = ${folder} || '/'`,
+    sql`o.heartbeat_run_id IN (SELECT id FROM attempt_runs)`,
+  ];
+  if (isUuidAttempt) opMatchPredicates.push(sql`o.heartbeat_run_id = ${attemptId}::uuid`);
+  if (wsUuidList) opMatchPredicates.push(sql`o.execution_workspace_id IN (${wsUuidList})`);
+  const opClause = sql`EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${companyId}
+    AND (${sql.join(opMatchPredicates, sql` OR `)})
+    AND (o.status IN ('running', 'pending') OR o.metadata->>'uncertain' = 'true'))`;
 
   const rows = await db.execute<{ reason: string | null }>(sql`
     WITH attempt_runs AS (${relevantRunsSql})
@@ -1513,6 +1518,23 @@ export type PressureVolumeUsage = { usedPercent: number; availableBytes: number 
 
 export function isCriticalDiskPressure(usage: PressureVolumeUsage): boolean {
   return usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
+}
+
+export function resolvePressureHarnessBackupExpiration(input: {
+  backupExpirationEnabled: boolean;
+  backupExpirationDryRun: boolean;
+  watermarkDryRun: boolean;
+  pressureMinIdleMs: number;
+  criticalPressure: boolean;
+}): { enabled: false } | { enabled: true; dryRun: boolean; closedForMs: number } {
+  if (!input.backupExpirationEnabled) return { enabled: false };
+  return {
+    enabled: true,
+    dryRun: input.watermarkDryRun || input.backupExpirationDryRun,
+    closedForMs: input.criticalPressure
+      ? Math.min(input.pressureMinIdleMs, 60_000)
+      : input.pressureMinIdleMs,
+  };
 }
 
 /**

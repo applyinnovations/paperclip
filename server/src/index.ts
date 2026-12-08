@@ -69,6 +69,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import {
   reclaimVolumeUnderPressure,
+  resolvePressureHarnessBackupExpiration,
   sweepIsolatedTaskDirectoriesUnderPressure,
   sweepIsolatedWorkspaceAttempts,
 } from "./services/isolated-task-directory-retention.js";
@@ -1848,11 +1849,13 @@ async function startServerWithDatabaseTeardown(
         const pressureSyncRetention = nativeWorkspaceSyncRetentionService(db as any, {
           dryRun: watermarkConfig.dryRun,
         });
-        const pressureHarnessBackupExpiration = nativeHarnessBackupExpirationService(db as any, {
-          duty: "backups",
-          dryRun: watermarkConfig.dryRun,
-          storage: storageService,
-        });
+        const pressureHarnessBackupExpiration = config.nativeHarnessBackupExpirationEnabled
+          ? nativeHarnessBackupExpirationService(db as any, {
+            duty: "backups",
+            dryRun: watermarkConfig.dryRun || config.nativeHarnessBackupExpirationDryRun,
+            storage: storageService,
+          })
+          : null;
         let attemptsPressureCursor: string | null = null;
         let taskDirPressureCursor: string | null = null;
         let worktreeCompactionPressureCursor: string | null = null;
@@ -1904,9 +1907,17 @@ async function startServerWithDatabaseTeardown(
                   : null;
               },
               expireHarnessBackups: async (criticalPressure) => {
+                const policy = resolvePressureHarnessBackupExpiration({
+                  backupExpirationEnabled: config.nativeHarnessBackupExpirationEnabled,
+                  backupExpirationDryRun: config.nativeHarnessBackupExpirationDryRun,
+                  watermarkDryRun: watermarkConfig.dryRun,
+                  pressureMinIdleMs: watermarkConfig.pressureMinIdleMs,
+                  criticalPressure,
+                });
+                if (!policy.enabled || !pressureHarnessBackupExpiration) return null;
                 const backups = await pressureHarnessBackupExpiration.tick({
-                  closedForMs: criticalPressure ? Math.min(watermarkConfig.pressureMinIdleMs, 60_000) : watermarkConfig.pressureMinIdleMs,
-                  dryRun: watermarkConfig.dryRun,
+                  closedForMs: policy.closedForMs,
+                  dryRun: policy.dryRun,
                   maxEntries: 200,
                   maxRemovals: 50,
                   shouldContinue: () => !signal?.aborted && !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),

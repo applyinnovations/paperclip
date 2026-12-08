@@ -15,6 +15,7 @@ import {
   executionWorkspaces,
   heartbeatRuns,
   issues,
+  workspaceOperations,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
@@ -31,6 +32,7 @@ import {
   ISOLATED_ATTEMPT_TERMINAL_REASON,
   readTaskDirectoryRetention,
   reclaimVolumeUnderPressure,
+  resolvePressureHarnessBackupExpiration,
   restoreIsolatedTaskDirectory,
   sweepIsolatedTaskDirectoriesUnderPressure,
   sweepIsolatedWorkspaceAttempts,
@@ -767,6 +769,80 @@ describeDb("isolated task directory pressure reclamation and archive cleanup", (
       expect(boundWs?.status).toBe("active");
       const [liveWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, live.ws.id));
       expect(liveWs?.status).toBe("active");
+    });
+
+    it("preserves an attempt directory with no workspace rows while a running workspace operation uses its cwd", async () => {
+      const { companyId } = await setupInstance();
+      const now = new Date();
+      const oldTime = new Date(now.getTime() - 30 * MINUTE_MS);
+
+      const [openIssue] = await db.insert(issues).values({
+        companyId,
+        title: "Open issue with in-flight provisioning operation",
+        status: "in_progress",
+      }).returning();
+
+      const attemptId = randomUUID();
+      const attemptDir = await materializeIsolatedTaskDirectory({ companyId, issueId: openIssue.id, attemptId });
+      const wsDir = path.join(attemptDir, "workspace");
+      await fs.mkdir(wsDir, { recursive: true });
+      await fs.writeFile(path.join(wsDir, "seed.txt"), "provisioning");
+      await backdateTree(attemptDir, oldTime);
+
+      // No execution_workspaces row exists yet; operation holds executionWorkspaceId = null and cwd inside attemptDir.
+      await db.insert(workspaceOperations).values({
+        companyId,
+        executionWorkspaceId: null,
+        heartbeatRunId: null,
+        issueId: openIssue.id,
+        phase: "worktree_prepare",
+        cwd: wsDir,
+        status: "running",
+      });
+
+      const res = await sweepIsolatedWorkspaceAttempts(db, {
+        dryRun: false,
+        now,
+        orphanGraceMs: 10 * MINUTE_MS,
+      });
+
+      expect(res.removed).toBe(0);
+      expect(res.skipped.workspace_operation).toBe(1);
+      await expect(fs.stat(attemptDir)).resolves.toBeTruthy();
+    });
+
+    it("honors backup expiration enable and dry-run operator controls under disk pressure", () => {
+      expect(resolvePressureHarnessBackupExpiration({
+        backupExpirationEnabled: false,
+        backupExpirationDryRun: false,
+        watermarkDryRun: false,
+        pressureMinIdleMs: 10 * MINUTE_MS,
+        criticalPressure: true,
+      })).toEqual({ enabled: false });
+
+      expect(resolvePressureHarnessBackupExpiration({
+        backupExpirationEnabled: true,
+        backupExpirationDryRun: true,
+        watermarkDryRun: false,
+        pressureMinIdleMs: 10 * MINUTE_MS,
+        criticalPressure: true,
+      })).toEqual({ enabled: true, dryRun: true, closedForMs: 60_000 });
+
+      expect(resolvePressureHarnessBackupExpiration({
+        backupExpirationEnabled: true,
+        backupExpirationDryRun: false,
+        watermarkDryRun: true,
+        pressureMinIdleMs: 10 * MINUTE_MS,
+        criticalPressure: false,
+      })).toEqual({ enabled: true, dryRun: true, closedForMs: 10 * MINUTE_MS });
+
+      expect(resolvePressureHarnessBackupExpiration({
+        backupExpirationEnabled: true,
+        backupExpirationDryRun: false,
+        watermarkDryRun: false,
+        pressureMinIdleMs: 10 * MINUTE_MS,
+        criticalPressure: false,
+      })).toEqual({ enabled: true, dryRun: false, closedForMs: 10 * MINUTE_MS });
     });
   });
 });
