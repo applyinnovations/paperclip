@@ -1848,6 +1848,12 @@ async function startServerWithDatabaseTeardown(
         const pressureSyncRetention = nativeWorkspaceSyncRetentionService(db as any, {
           dryRun: watermarkConfig.dryRun,
         });
+        const pressureHarnessBackupExpiration = nativeHarnessBackupExpirationService(db as any, {
+          duty: "backups",
+          dryRun: watermarkConfig.dryRun,
+          storage: storageService,
+        });
+        let attemptsPressureCursor: string | null = null;
         let taskDirPressureCursor: string | null = null;
         let worktreeCompactionPressureCursor: string | null = null;
         const watermarkService = worktreeDiskWatermarkService(db as any, {
@@ -1868,14 +1874,18 @@ async function startServerWithDatabaseTeardown(
                   dryRun: watermarkConfig.dryRun,
                   now: new Date(),
                   orphanGraceMs: watermarkConfig.pressureMinIdleMs,
+                  after: attemptsPressureCursor,
                   limit: 50,
+                  maxScanned: 500,
                   signal,
                 }).catch((error: unknown) => {
                   signal?.throwIfAborted();
                   logger.warn({ err: error }, "isolated workspace attempts pressure sweep failed");
                   return null;
                 });
-                return attempts ? { removedEntries: attempts.removed, reclaimedBytes: attempts.reclaimedBytes } : null;
+                if (!attempts) return null;
+                attemptsPressureCursor = attempts.next;
+                return { removedEntries: attempts.removed, reclaimedBytes: attempts.reclaimedBytes };
               },
               sweepSync: async (criticalPressure) => {
                 const syncRetention = await pressureSyncRetention.tick({
@@ -1891,6 +1901,22 @@ async function startServerWithDatabaseTeardown(
                 });
                 return syncRetention
                   ? { removedEntries: syncRetention.expired + syncRetention.leftoversRemoved, reclaimedBytes: syncRetention.reclaimedBytes }
+                  : null;
+              },
+              expireHarnessBackups: async (criticalPressure) => {
+                const backups = await pressureHarnessBackupExpiration.tick({
+                  closedForMs: criticalPressure ? Math.min(watermarkConfig.pressureMinIdleMs, 60_000) : watermarkConfig.pressureMinIdleMs,
+                  dryRun: watermarkConfig.dryRun,
+                  maxEntries: 200,
+                  maxRemovals: 50,
+                  shouldContinue: () => !signal?.aborted && !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "native harness backup pressure expiration failed");
+                  return null;
+                });
+                return backups
+                  ? { removedEntries: backups.expired, reclaimedBytes: backups.reclaimedBytes }
                   : null;
               },
               compactIdleWorktrees: async () => {

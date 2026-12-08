@@ -27,10 +27,13 @@ import { materializeIsolatedTaskDirectory } from "../services/isolated-task-dire
 import {
   cleanupArchivedIsolatedTaskDirectory,
   isCriticalDiskPressure,
+  ISOLATED_ATTEMPT_SUPERSEDED_REASON,
+  ISOLATED_ATTEMPT_TERMINAL_REASON,
   readTaskDirectoryRetention,
   reclaimVolumeUnderPressure,
   restoreIsolatedTaskDirectory,
   sweepIsolatedTaskDirectoriesUnderPressure,
+  sweepIsolatedWorkspaceAttempts,
   TASK_DIRECTORY_PRESSURE_REASON,
 } from "../services/isolated-task-directory-retention.js";
 import { createStorageServiceFromConfig } from "../storage/index.js";
@@ -595,6 +598,175 @@ describeDb("isolated task directory pressure reclamation and archive cleanup", (
       await expect(fs.stat(bound.cwd)).resolves.toBeTruthy();
       await expect(fs.readFile(path.join(bound.cwd, "output.txt"), "utf8"))
         .resolves.toBe("must not be permanently deleted after recovery\n");
+    });
+
+    it("runs expireHarnessBackups during disposable pressure reclamation before critical fallback", async () => {
+      const order: string[] = [];
+      let currentUsage = { usedPercent: 92, availableBytes: 512 * 1024 * 1024 };
+      const summary = await reclaimVolumeUnderPressure({
+        initialUsage: currentUsage,
+        readUsage: async () => currentUsage,
+        sweepAttempts: async () => {
+          order.push("attempts");
+          return { removedEntries: 1, reclaimedBytes: 100 };
+        },
+        sweepSync: async () => {
+          order.push("sync");
+          return { removedEntries: 0, reclaimedBytes: 0 };
+        },
+        expireHarnessBackups: async (critical) => {
+          order.push(`backups:${critical}`);
+          currentUsage = { usedPercent: 78, availableBytes: 20 * 1024 * 1024 * 1024 };
+          return { removedEntries: 2, reclaimedBytes: 2048 };
+        },
+        purgeSeedCache: async () => {
+          order.push("seedCache");
+          return { removedEntries: 1, reclaimedBytes: 512 };
+        },
+        sweepTaskDirectories: async (isCriticalNow) => {
+          order.push(`taskDirs:${await isCriticalNow()}`);
+          return { removedEntries: 0, reclaimedBytes: 0 };
+        },
+      });
+      expect(order).toEqual(["attempts", "sync", "backups:true", "taskDirs:false"]);
+      expect(summary).toEqual({ removedEntries: 3, reclaimedBytes: 2148 });
+    });
+
+    it("reclaims superseded open-issue attempts and active terminal attempts while preserving bound and live runs", async () => {
+      const { companyId } = await setupInstance();
+      const now = new Date();
+      const oldTime = new Date(now.getTime() - 30 * MINUTE_MS);
+
+      const [agent] = await db.insert(agents).values({
+        companyId,
+        name: "Attempt Test Agent",
+        role: "engineer",
+      }).returning();
+
+      const [openIssue] = await db.insert(issues).values({
+        companyId,
+        title: "Open blocked issue with retries",
+        status: "blocked",
+      }).returning();
+
+      const [doneIssue] = await db.insert(issues).values({
+        companyId,
+        title: "Done issue with unarchived attempt workspace",
+        status: "done",
+        completedAt: oldTime,
+      }).returning();
+
+      const supersededRunId = randomUUID();
+      const liveRunId = randomUUID();
+      const boundRunId = randomUUID();
+      const doneRunId = randomUUID();
+
+      await db.insert(heartbeatRuns).values([
+        {
+          id: supersededRunId,
+          companyId,
+          agentId: agent.id,
+          invocationSource: "assignment",
+          status: "failed",
+          finishedAt: oldTime,
+        },
+        {
+          id: liveRunId,
+          companyId,
+          agentId: agent.id,
+          invocationSource: "assignment",
+          status: "running",
+          finishedAt: null,
+        },
+        {
+          id: boundRunId,
+          companyId,
+          agentId: agent.id,
+          invocationSource: "assignment",
+          status: "failed",
+          finishedAt: oldTime,
+        },
+        {
+          id: doneRunId,
+          companyId,
+          agentId: agent.id,
+          invocationSource: "assignment",
+          status: "succeeded",
+          finishedAt: oldTime,
+        },
+      ]);
+
+      const seedAttempt = async (issueId: string, attemptId: string) => {
+        const dir = await materializeIsolatedTaskDirectory({ companyId, issueId, attemptId });
+        const wsDir = path.join(dir, "workspace");
+        await fs.mkdir(wsDir, { recursive: true });
+        await fs.writeFile(path.join(wsDir, "data.bin"), "x".repeat(4096));
+        await backdateTree(dir, oldTime);
+        const [ws] = await db.insert(executionWorkspaces).values({
+          companyId,
+          sourceIssueId: issueId,
+          mode: "isolated_workspace",
+          strategyType: "project_primary",
+          name: `attempt-${attemptId.slice(0, 8)}`,
+          status: "active",
+          cwd: wsDir,
+          providerType: "local_fs",
+        }).returning();
+        return { dir, wsDir, ws };
+      };
+
+      const superseded = await seedAttempt(openIssue.id, supersededRunId);
+      const live = await seedAttempt(openIssue.id, liveRunId);
+      const bound = await seedAttempt(openIssue.id, boundRunId);
+      const terminal = await seedAttempt(doneIssue.id, doneRunId);
+
+      // Bind the open issue to `bound` and the done issue to `terminal`.
+      await db.update(issues).set({ executionWorkspaceId: bound.ws.id }).where(eq(issues.id, openIssue.id));
+      await db.update(issues).set({ executionWorkspaceId: terminal.ws.id }).where(eq(issues.id, doneIssue.id));
+
+      // Test cursor pagination with limit=1 across all attempts.
+      let cursor: string | null = null;
+      let totalRemoved = 0;
+      let totalArchived = 0;
+      for (let pass = 0; pass < 10; pass += 1) {
+        const res = await sweepIsolatedWorkspaceAttempts(db, {
+          dryRun: false,
+          now,
+          orphanGraceMs: 10 * MINUTE_MS,
+          after: cursor,
+          limit: 1,
+          maxScanned: 10,
+        });
+        totalRemoved += res.removed;
+        totalArchived += res.archived;
+        cursor = res.next;
+        if (!cursor) break;
+      }
+
+      expect(totalRemoved).toBe(2);
+      expect(totalArchived).toBe(2);
+      expect(cursor).toBeNull();
+
+      // Superseded open-issue attempt and active terminal-issue attempt are removed & archived.
+      await expect(fs.stat(superseded.dir)).rejects.toThrow();
+      await expect(fs.stat(terminal.dir)).rejects.toThrow();
+      const [supersededWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, superseded.ws.id));
+      expect(supersededWs?.status).toBe("archived");
+      expect(supersededWs?.cleanupReason).toBe(ISOLATED_ATTEMPT_SUPERSEDED_REASON);
+
+      const [terminalWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, terminal.ws.id));
+      expect(terminalWs?.status).toBe("archived");
+      expect(terminalWs?.cleanupReason).toBe(ISOLATED_ATTEMPT_TERMINAL_REASON);
+      const [refreshedDoneIssue] = await db.select().from(issues).where(eq(issues.id, doneIssue.id));
+      expect(refreshedDoneIssue?.executionWorkspaceId).toBeNull();
+
+      // Bound open-issue attempt and live-run attempt MUST remain intact and active.
+      await expect(fs.stat(bound.dir)).resolves.toBeTruthy();
+      await expect(fs.stat(live.dir)).resolves.toBeTruthy();
+      const [boundWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, bound.ws.id));
+      expect(boundWs?.status).toBe("active");
+      const [liveWs] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, live.ws.id));
+      expect(liveWs?.status).toBe("active");
     });
   });
 });
