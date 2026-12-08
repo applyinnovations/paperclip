@@ -1,8 +1,9 @@
-# Check "tekton-xlab / fork-guard-" on pull requests into xlab: carried
-# patches stay generic (.xlab/fork_guard.py; rules in .xlab/README.md).
-# The script, its deny-list and the .xlab flake pin come from the target
-# branch (extracted from origin/ci-base, fetched by nix-v1's central clone
-# step), not the pull request, so a pull request cannot loosen the check it
+# Check "tekton-xlab / fork-guard-" on ready pull requests into xlab and
+# GitHub merge-queue pushes (gh-readonly-queue/xlab/*): carried patches stay
+# generic (.xlab/fork_guard.py; rules in .xlab/README.md).
+# The script, its deny-list and the .xlab flake pin come from xlab (extracted
+# from origin/ci-base, fetched by nix-v1's central clone step), not the pull
+# request or merge-queue commit, so a pull request cannot loosen the check it
 # is held to.
 # One pod, no claim: nix-v1 clones in clone mode into a pod-local emptyDir,
 # so the run binds no volume and schedules on whichever worker has room.
@@ -13,8 +14,14 @@ kind: PipelineRun
 metadata:
   generateName: fork-guard-
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    # Ready pull requests targeting xlab (plus /retest and /test comments,
+    # which arrive with event "pull_request" and an issue_comment body without
+    # pull_request: has() prevents CEL evaluation failure), and GitHub
+    # merge-queue pushes (gh-readonly-queue/xlab/*, reported as push; each
+    # queue entry has its own branch so cancel-in-progress never cancels a
+    # sibling speculative entry). Direct pushes to xlab are excluded.
+    pipelinesascode.tekton.dev/on-cel-expression: |
+      (target_branch == "xlab" && event == "pull_request" && !(has(body.pull_request) && body.pull_request.draft)) || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
@@ -22,8 +29,6 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
-    - name: target-branch
-      value: "{{ target_branch }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -55,8 +60,6 @@ spec:
     params:
       - name: revision
         type: string
-      - name: target-branch
-        type: string
     workspaces:
       - name: git-auth
     tasks:
@@ -73,8 +76,11 @@ spec:
           # Full history (blobs stay lazy): the merge base with the target
           # branch and which upstream releases HEAD contains.
           - { name: DEPTH, value: "0" }
+          # Always fetch xlab explicitly into origin/ci-base: on merge-queue
+          # pushes, PaC sets {{ target_branch }} to gh-readonly-queue/xlab/...,
+          # not xlab, and fork-guard must read its trusted .xlab/ rules from xlab.
           - name: ADDITIONAL_REFSPECS
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
           # timeout(1) bounds the guard itself (124 when it stops it).
           - name: SCRIPT
             value: |
