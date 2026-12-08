@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaceRestorePoints, executionWorkspaces, issueRecoveryActions, issues, nativeRunFinalizations,
-  projectWorkspaces, withDedicatedDbConnection, workspaceRuntimeServices, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaceRestorePoints, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations,
+  projectWorkspaces, withDedicatedDbConnection, workspaceOperations, workspaceRuntimeServices, type Db } from "@paperclipai/db";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
@@ -33,6 +33,8 @@ export const TASK_DIRECTORY_RESTORE_POINT_SCHEMA = "paperclip.task-directory-res
 export const TASK_DIRECTORY_RETENTION_REASON = "isolated task directory retention";
 export const TASK_DIRECTORY_PRESSURE_REASON = "isolated task directory pressure reclamation";
 export const TASK_DIRECTORY_ARCHIVE_CLEANUP_REASON = "archived isolated task directory cleanup";
+export const ISOLATED_ATTEMPT_TERMINAL_REASON = "terminal isolated workspace attempt cleanup";
+export const ISOLATED_ATTEMPT_SUPERSEDED_REASON = "superseded isolated workspace attempt cleanup";
 export const TASK_DIRECTORY_RESTORE_POINT_EXPIRED_WARNING = "The saved files of this task directory expired, so it was reopened as an empty directory. Files from before it was cleaned up are no longer available.";
 export const TASK_DIRECTORY_RETRY_MS = 60 * 60 * 1000;
 export const TASK_DIRECTORY_RECHECK_MS = 24 * 60 * 60 * 1000;
@@ -701,28 +703,144 @@ export function taskDirectoryCandidateFilter() {
 export type IsolatedWorkspaceAttemptsSweepResult = {
   inspected: number;
   removed: number;
+  archived: number;
   reclaimedBytes: number;
   skipped: Record<string, number>;
+  next: string | null;
 };
+
+async function hasSelectedOrBoundIssue(
+  db: DbOrTx,
+  companyId: string,
+  workspaceIds: string[],
+  options: { openOnly?: boolean } = {},
+) {
+  if (workspaceIds.length === 0) return false;
+  const idList = sql.join(workspaceIds.map(id => sql`${id}`), sql`, `);
+  const openClause = options.openOnly ? sql`AND status NOT IN ('done', 'cancelled')` : sql``;
+  const rows = await db.execute<{ found: boolean }>(sql`
+    SELECT EXISTS (
+      SELECT 1 FROM ${issues}
+      WHERE company_id = ${companyId}
+        ${openClause}
+        AND (
+          execution_workspace_id IN (${sql.join(workspaceIds.map(id => sql`${id}::uuid`), sql`, `)})
+          OR (workspace_selection->'selection'->>'kind' = 'existing'
+            AND workspace_selection->'selection'->>'workspaceId' IN (${idList}))
+          OR (workspace_pending_selection->'intent'->'selection'->>'kind' = 'existing'
+            AND workspace_pending_selection->'intent'->'selection'->>'workspaceId' IN (${idList}))
+        )
+    ) AS found`);
+  return rows[0]?.found === true;
+}
+
+async function supersededAttemptConsumer(
+  db: DbOrTx,
+  companyId: string,
+  attemptId: string,
+  folder: string,
+  workspaceIds: string[],
+) {
+  const isUuidAttempt = UUID.test(attemptId);
+  const wsUuidList = workspaceIds.length > 0
+    ? sql.join(workspaceIds.map(id => sql`${id}::uuid`), sql`, `)
+    : null;
+  const wsTextList = workspaceIds.length > 0
+    ? sql.join(workspaceIds.map(id => sql`${id}`), sql`, `)
+    : null;
+
+  const runPredicates = [];
+  if (isUuidAttempt) runPredicates.push(sql`id = ${attemptId}::uuid`);
+  if (wsTextList) {
+    runPredicates.push(sql`(context_snapshot ? 'executionWorkspaceId' AND (context_snapshot ->> 'executionWorkspaceId') IN (${wsTextList}))`);
+  }
+  const relevantRunsSql = runPredicates.length > 0
+    ? sql`SELECT r.id, r.status, r.finished_at, r.controller_lease_expires_at
+      FROM ${heartbeatRuns} r
+      WHERE r.company_id = ${companyId} AND (${sql.join(runPredicates, sql` OR `)})`
+    : sql`SELECT r.id, r.status, r.finished_at, r.controller_lease_expires_at
+      FROM ${heartbeatRuns} r WHERE false`;
+
+  const wsServiceClause = wsUuidList
+    ? sql`OR execution_workspace_id IN (${wsUuidList})`
+    : sql``;
+  const leaseWsClause = wsUuidList
+    ? sql`OR l.execution_workspace_id IN (${wsUuidList})`
+    : sql``;
+  const boundRunClause = isUuidAttempt
+    ? sql`EXISTS (SELECT 1 FROM ${issues} WHERE company_id = ${companyId}
+        AND (checkout_run_id = ${attemptId}::uuid OR execution_run_id = ${attemptId}::uuid))`
+    : sql`false`;
+  const opMatchPredicates = [
+    sql`o.cwd = ${folder}`,
+    sql`left(o.cwd, length(${folder}) + 1) = ${folder} || '/'`,
+    sql`o.heartbeat_run_id IN (SELECT id FROM attempt_runs)`,
+  ];
+  if (isUuidAttempt) opMatchPredicates.push(sql`o.heartbeat_run_id = ${attemptId}::uuid`);
+  if (wsUuidList) opMatchPredicates.push(sql`o.execution_workspace_id IN (${wsUuidList})`);
+  const opClause = sql`EXISTS (SELECT 1 FROM ${workspaceOperations} o WHERE o.company_id = ${companyId}
+    AND (${sql.join(opMatchPredicates, sql` OR `)})
+    AND (o.status IN ('running', 'pending') OR o.metadata->>'uncertain' = 'true'))`;
+
+  const rows = await db.execute<{ reason: string | null }>(sql`
+    WITH attempt_runs AS (${relevantRunsSql})
+    SELECT CASE
+      WHEN EXISTS (SELECT 1 FROM ${projectWorkspaces} WHERE cwd = ${folder} OR left(cwd, length(${folder}) + 1) = ${folder} || '/') THEN 'project_workspace'
+      WHEN EXISTS (SELECT 1 FROM ${workspaceRuntimeServices} WHERE status <> 'stopped'
+        AND (cwd = ${folder} OR left(cwd, length(${folder}) + 1) = ${folder} || '/' ${wsServiceClause})) THEN 'live_runtime_service'
+      WHEN ${boundRunClause} THEN 'bound_issue_run'
+      WHEN EXISTS (SELECT 1 FROM attempt_runs WHERE status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+        OR finished_at IS NULL OR controller_lease_expires_at > now()) THEN 'live_run'
+      WHEN EXISTS (SELECT 1 FROM ${nativeRunFinalizations} f WHERE f.company_id = ${companyId}
+        AND f.run_id IN (SELECT id FROM attempt_runs)
+        AND (f.lease_owner IS NOT NULL OR f.phase NOT IN ('committed', 'terminal_failure'))) THEN 'unsettled_finalization'
+      WHEN EXISTS (SELECT 1 FROM ${environmentLeases} l WHERE l.company_id = ${companyId}
+        AND (l.heartbeat_run_id IN (SELECT id FROM attempt_runs)
+          ${leaseWsClause}
+          OR l.execution_workspace_id IN (SELECT w.id FROM ${executionWorkspaces} w WHERE w.cwd = ${folder} OR w.provider_ref = ${folder}
+            OR left(w.cwd, length(${folder}) + 1) = ${folder} || '/' OR left(w.provider_ref, length(${folder}) + 1) = ${folder} || '/'))
+        AND (l.status = 'pending_cleanup' OR l.cleanup_status = 'failed' OR l.metadata ? 'nativeWorkspaceExportResume'
+          OR (l.released_at IS NULL AND NOT coalesce(l.status = 'retained' AND l.lease_policy = 'reuse_by_environment' AND l.cleanup_status = 'success', false)))) THEN 'live_lease'
+      WHEN ${opClause} THEN 'workspace_operation'
+      ELSE NULL END AS reason`);
+  return rows[0]?.reason ?? null;
+}
 
 /**
  * Remove settled `isolated-workspace-attempts/<companyId>/<issueId>/<attemptId>`
- * directories once their issue tree is terminal (or deleted) and no active run,
- * lease, finalization, recovery action, runtime service, or workspace row references them.
- * Removes directly without creating staging files so it works even at ENOSPC.
+ * directories directly without creating staging files so it works even at ENOSPC:
+ *
+ * 1. Terminal (or deleted) issue trees past `orphanGraceMs` with no active consumers
+ *    (archiving stale active attempt workspace rows and unbinding closed issues).
+ * 2. Superseded attempts on open issues that are no longer bound or selected by any
+ *    issue, past `orphanGraceMs`, and free of attempt-scoped live runs, leases,
+ *    finalizations, operations, or runtime services.
  */
 export async function sweepIsolatedWorkspaceAttempts(db: Db, options: {
   dryRun: boolean;
   now: Date;
   orphanGraceMs: number;
+  after?: string | null;
   limit?: number;
+  maxScanned?: number;
   signal?: AbortSignal;
 }): Promise<IsolatedWorkspaceAttemptsSweepResult> {
-  const result: IsolatedWorkspaceAttemptsSweepResult = { inspected: 0, removed: 0, reclaimedBytes: 0, skipped: {} };
+  const result: IsolatedWorkspaceAttemptsSweepResult = {
+    inspected: 0,
+    removed: 0,
+    archived: 0,
+    reclaimedBytes: 0,
+    skipped: {},
+    next: null,
+  };
   const skip = (reason: string) => {
     result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
   };
   const limit = Math.max(1, options.limit ?? 50);
+  const maxScanned = Math.max(limit, options.maxScanned ?? 500);
+  let scanned = 0;
+  let acted = 0;
+  let lastKey: string | null = null;
   const nowMs = options.now.getTime();
   const root = await isolatedWorkspaceAttemptsRoot();
   if (!root) return result;
@@ -747,18 +865,22 @@ export async function sweepIsolatedWorkspaceAttempts(db: Db, options: {
       }
 
       const tree = await issueTreeState(db, companyId, issueId);
-      if (tree.exists && (tree.open || !tree.closedAt)) {
-        skip("issue_open");
-        continue;
-      }
-      if (tree.exists && tree.closedAt!.getTime() + options.orphanGraceMs > nowMs) {
+      const isTerminalTree = !tree.exists || (!tree.open && tree.closedAt !== null);
+      if (tree.exists && !tree.open && tree.closedAt && tree.closedAt.getTime() + options.orphanGraceMs > nowMs) {
         skip("grace_pending");
         continue;
       }
 
       for (const attemptId of attempts) {
         options.signal?.throwIfAborted();
-        if (result.inspected >= limit) return result;
+        const key = `${companyId}/${issueId}/${attemptId}`;
+        if (options.after && key <= options.after) continue;
+        if (acted >= limit || scanned >= maxScanned) {
+          result.next = lastKey;
+          return result;
+        }
+        scanned += 1;
+        lastKey = key;
         if (!IDENTITY.test(attemptId)) {
           skip("unrecognized_attempt_name");
           continue;
@@ -775,24 +897,92 @@ export async function sweepIsolatedWorkspaceAttempts(db: Db, options: {
           await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
             if (await directoryState(attemptDir) !== "present") throw new Error("task_directory_changed");
             const current = await folderRows(db, attemptDir);
-            if (current.some(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null)) {
-              throw new Error("live_workspace");
-            }
             if (current.some(row => hasPendingTaskDirectoryRetention(row))) {
               throw new Error("retention_pending");
             }
-            const consumer = await orphanConsumer(db, companyId, issueId, attemptDir);
-            if (consumer) throw new Error(consumer);
+            const rowIds = current.map(row => row.id);
+            const openRows = current.filter(row => !["archived", "cleanup_failed"].includes(row.status) || row.closedAt === null);
             const latest = await issueTreeState(db, companyId, issueId);
-            if (latest.exists && (latest.open || !latest.closedAt || latest.closedAt.getTime() + options.orphanGraceMs > nowMs)) {
-              throw new Error("issue_open");
+            const latestTerminal = !latest.exists || (!latest.open && latest.closedAt !== null);
+
+            if (latestTerminal) {
+              if (latest.exists && latest.closedAt!.getTime() + options.orphanGraceMs > nowMs) {
+                throw new Error("grace_pending");
+              }
+              const consumer = await orphanConsumer(db, companyId, issueId, attemptDir);
+              if (consumer) throw new Error(consumer);
+              const attemptConsumer = await supersededAttemptConsumer(db, companyId, attemptId, attemptDir, rowIds);
+              if (attemptConsumer) throw new Error(attemptConsumer);
+              if (await hasSelectedOrBoundIssue(db, companyId, rowIds, { openOnly: true })) {
+                throw new Error("bound_workspace");
+              }
+              const bytes = await allocatedBytes(attemptDir, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
+              if (!options.dryRun) {
+                if (openRows.length > 0 || rowIds.length > 0) {
+                  await db.transaction(async tx => {
+                    if (await hasSelectedOrBoundIssue(tx, companyId, rowIds, { openOnly: true })) {
+                      throw new Error("bound_workspace");
+                    }
+                    const txConsumer = await orphanConsumer(tx, companyId, issueId, attemptDir);
+                    if (txConsumer) throw new Error(txConsumer);
+                    if (rowIds.length > 0) {
+                      await tx.update(issues).set({ executionWorkspaceId: null, updatedAt: options.now }).where(and(
+                        eq(issues.companyId, companyId),
+                        inArray(issues.executionWorkspaceId, rowIds),
+                        sql`${issues.status} IN ('done', 'cancelled')`,
+                      ));
+                    }
+                    if (openRows.length > 0) {
+                      await tx.update(executionWorkspaces).set({
+                        status: "archived",
+                        closedAt: options.now,
+                        cleanupEligibleAt: options.now,
+                        cleanupReason: ISOLATED_ATTEMPT_TERMINAL_REASON,
+                        updatedAt: options.now,
+                      }).where(inArray(executionWorkspaces.id, openRows.map(row => row.id)));
+                      result.archived += openRows.length;
+                    }
+                  });
+                }
+                await removeTaskDirectoryTree(attemptDir);
+                result.removed += 1;
+                result.reclaimedBytes += bytes;
+              }
+              acted += 1;
+              return;
             }
+
+            // Open issue: only reclaim attempts that are clearly superseded and unbound.
+            if (isTerminalTree) throw new Error("issue_open");
+            if (await hasSelectedOrBoundIssue(db, companyId, rowIds)) {
+              throw new Error("bound_workspace");
+            }
+            const attemptConsumer = await supersededAttemptConsumer(db, companyId, attemptId, attemptDir, rowIds);
+            if (attemptConsumer) throw new Error(attemptConsumer);
             const bytes = await allocatedBytes(attemptDir, () => { options.signal?.throwIfAborted(); return true; }).catch(() => 0);
             if (!options.dryRun) {
+              if (openRows.length > 0) {
+                await db.transaction(async tx => {
+                  if (await hasSelectedOrBoundIssue(tx, companyId, rowIds)) {
+                    throw new Error("bound_workspace");
+                  }
+                  const txConsumer = await supersededAttemptConsumer(tx, companyId, attemptId, attemptDir, rowIds);
+                  if (txConsumer) throw new Error(txConsumer);
+                  await tx.update(executionWorkspaces).set({
+                    status: "archived",
+                    closedAt: options.now,
+                    cleanupEligibleAt: options.now,
+                    cleanupReason: ISOLATED_ATTEMPT_SUPERSEDED_REASON,
+                    updatedAt: options.now,
+                  }).where(inArray(executionWorkspaces.id, openRows.map(row => row.id)));
+                  result.archived += openRows.length;
+                });
+              }
               await removeTaskDirectoryTree(attemptDir);
               result.removed += 1;
               result.reclaimedBytes += bytes;
             }
+            acted += 1;
           }, true);
         } catch (error) {
           options.signal?.throwIfAborted();
@@ -1330,6 +1520,23 @@ export function isCriticalDiskPressure(usage: PressureVolumeUsage): boolean {
   return usage.usedPercent >= 90 || usage.availableBytes < 1024 * 1024 * 1024;
 }
 
+export function resolvePressureHarnessBackupExpiration(input: {
+  backupExpirationEnabled: boolean;
+  backupExpirationDryRun: boolean;
+  watermarkDryRun: boolean;
+  pressureMinIdleMs: number;
+  criticalPressure: boolean;
+}): { enabled: false } | { enabled: true; dryRun: boolean; closedForMs: number } {
+  if (!input.backupExpirationEnabled) return { enabled: false };
+  return {
+    enabled: true,
+    dryRun: input.watermarkDryRun || input.backupExpirationDryRun,
+    closedForMs: input.criticalPressure
+      ? Math.min(input.pressureMinIdleMs, 60_000)
+      : input.pressureMinIdleMs,
+  };
+}
+
 /**
  * Reclaim disposable workspace artifacts (attempts, sync leftovers, and pure
  * seed caches) before running task-directory pressure reclamation, then
@@ -1341,6 +1548,7 @@ export async function reclaimVolumeUnderPressure(input: {
   readUsage: () => Promise<PressureVolumeUsage>;
   sweepAttempts: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   sweepSync: (criticalPressure: boolean) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
+  expireHarnessBackups?: (criticalPressure: boolean) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   compactIdleWorktrees?: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   purgeSeedCache: () => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
   sweepTaskDirectories: (isCriticalNow: () => Promise<boolean>) => Promise<{ removedEntries: number; reclaimedBytes: number } | null>;
@@ -1359,6 +1567,14 @@ export async function reclaimVolumeUnderPressure(input: {
   if (sync) {
     removedEntries += sync.removedEntries;
     reclaimedBytes += sync.reclaimedBytes;
+  }
+
+  if (input.expireHarnessBackups) {
+    const backups = await input.expireHarnessBackups(initiallyCritical);
+    if (backups) {
+      removedEntries += backups.removedEntries;
+      reclaimedBytes += backups.reclaimedBytes;
+    }
   }
 
   if (input.compactIdleWorktrees) {

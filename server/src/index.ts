@@ -69,6 +69,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import {
   reclaimVolumeUnderPressure,
+  resolvePressureHarnessBackupExpiration,
   sweepIsolatedTaskDirectoriesUnderPressure,
   sweepIsolatedWorkspaceAttempts,
 } from "./services/isolated-task-directory-retention.js";
@@ -1848,6 +1849,14 @@ async function startServerWithDatabaseTeardown(
         const pressureSyncRetention = nativeWorkspaceSyncRetentionService(db as any, {
           dryRun: watermarkConfig.dryRun,
         });
+        const pressureHarnessBackupExpiration = config.nativeHarnessBackupExpirationEnabled
+          ? nativeHarnessBackupExpirationService(db as any, {
+            duty: "backups",
+            dryRun: watermarkConfig.dryRun || config.nativeHarnessBackupExpirationDryRun,
+            storage: storageService,
+          })
+          : null;
+        let attemptsPressureCursor: string | null = null;
         let taskDirPressureCursor: string | null = null;
         let worktreeCompactionPressureCursor: string | null = null;
         const watermarkService = worktreeDiskWatermarkService(db as any, {
@@ -1868,14 +1877,18 @@ async function startServerWithDatabaseTeardown(
                   dryRun: watermarkConfig.dryRun,
                   now: new Date(),
                   orphanGraceMs: watermarkConfig.pressureMinIdleMs,
+                  after: attemptsPressureCursor,
                   limit: 50,
+                  maxScanned: 500,
                   signal,
                 }).catch((error: unknown) => {
                   signal?.throwIfAborted();
                   logger.warn({ err: error }, "isolated workspace attempts pressure sweep failed");
                   return null;
                 });
-                return attempts ? { removedEntries: attempts.removed, reclaimedBytes: attempts.reclaimedBytes } : null;
+                if (!attempts) return null;
+                attemptsPressureCursor = attempts.next;
+                return { removedEntries: attempts.removed, reclaimedBytes: attempts.reclaimedBytes };
               },
               sweepSync: async (criticalPressure) => {
                 const syncRetention = await pressureSyncRetention.tick({
@@ -1891,6 +1904,30 @@ async function startServerWithDatabaseTeardown(
                 });
                 return syncRetention
                   ? { removedEntries: syncRetention.expired + syncRetention.leftoversRemoved, reclaimedBytes: syncRetention.reclaimedBytes }
+                  : null;
+              },
+              expireHarnessBackups: async (criticalPressure) => {
+                const policy = resolvePressureHarnessBackupExpiration({
+                  backupExpirationEnabled: config.nativeHarnessBackupExpirationEnabled,
+                  backupExpirationDryRun: config.nativeHarnessBackupExpirationDryRun,
+                  watermarkDryRun: watermarkConfig.dryRun,
+                  pressureMinIdleMs: watermarkConfig.pressureMinIdleMs,
+                  criticalPressure,
+                });
+                if (!policy.enabled || !pressureHarnessBackupExpiration) return null;
+                const backups = await pressureHarnessBackupExpiration.tick({
+                  closedForMs: policy.closedForMs,
+                  dryRun: policy.dryRun,
+                  maxEntries: 200,
+                  maxRemovals: 50,
+                  shouldContinue: () => !signal?.aborted && !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+                }).catch((error: unknown) => {
+                  signal?.throwIfAborted();
+                  logger.warn({ err: error }, "native harness backup pressure expiration failed");
+                  return null;
+                });
+                return backups
+                  ? { removedEntries: backups.expired, reclaimedBytes: backups.reclaimedBytes }
                   : null;
               },
               compactIdleWorktrees: async () => {
