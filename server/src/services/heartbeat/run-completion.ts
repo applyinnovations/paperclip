@@ -46,6 +46,8 @@ import { findWorkspaceProviderFailure, findWorkspaceStoragePendingFailure, WORKS
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
+import { isAdapterResultSandboxLost, isSandboxLostRun, resolveFailedAdapterResultErrorCode, sandboxLostErrorCode } from "../sandbox-lost.js";
+import { scheduleSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -528,7 +530,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (adapterResult.exitCode ?? 0) === 0 &&
       !adapterResult.errorMessage &&
       !adapterResult.signal &&
-      !processCancellation?.failed
+      !processCancellation?.failed &&
+      !isAdapterResultSandboxLost(adapterResult, output.stderrExcerpt)
     ) {
       outcome = "succeeded";
     } else {
@@ -572,9 +575,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
-              recordedResponsibleUserDenialCode ??
-              "adapter_failed")
+            ? resolveFailedAdapterResultErrorCode(adapterResult, output.stderrExcerpt, recordedResponsibleUserDenialCode)
             : null;
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)
@@ -1072,7 +1073,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       } else if (
         outcome === "failed" &&
-        readTransientRecoveryContractFromRun(livenessRun)
+        (readTransientRecoveryContractFromRun(livenessRun) || isSandboxLostRun(livenessRun))
       ) {
         await scheduleBoundedRetryForRun(livenessRun, agent);
       } else if (
@@ -1406,6 +1407,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       // the typed provider failure qualifies; a command that ran and exited
       // non-zero stays `adapter_failed`.
       (findKubernetesApiUnavailableError(err) ? KUBERNETES_API_UNAVAILABLE_CODE : null) ??
+      sandboxLostErrorCode(err) ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -1574,12 +1576,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : !stoppedDuringFailure && predecessorRetirementFallback
           ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
           : await scheduleNativePreDispatchRetry(livenessRun, agent);
+      const sandboxLostRetry = storageWait !== null || kubernetesApiRetry !== null || nativePreDispatchRetry !== null
+        || nativeTerminalFailureCode !== null || (predecessorRetirementFallback && !stoppedDuringFailure) ? null
+        : await scheduleSandboxLostRetry(livenessRun, () => scheduleBoundedRetryForRun(livenessRun, agent));
       // The workspace may hold this run's setup files: the caller preserves it as today.
       preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
       let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
       // The predecessor fallback already asked the interaction continuation retry once.
       if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted" && nativePreDispatchRetry === null
-        && kubernetesApiRetry === null && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
+        && kubernetesApiRetry === null && !isSandboxLostRun(livenessRun) && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
         fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
           agent,
@@ -1594,7 +1599,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // replacement retryOfRunId chain for the same provider work.
         suppressImmediateRecovery: nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
           || storageWait?.outcome === "retry_exhausted" || nativePreDispatchRetry?.outcome === "scheduled"
-          || kubernetesApiRetry?.outcome === "scheduled",
+          || kubernetesApiRetry?.outcome === "scheduled" || sandboxLostRetry?.outcome === "scheduled"
+          || sandboxLostRetry?.outcome === "retry_exhausted",
       });
       await handleIssueReviewPathDisposition(livenessRun);
 
@@ -1803,6 +1809,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      sandboxLostErrorCode(outerErr) ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
     // The bounded retry resumes the same lease once the provider recovers, so
