@@ -8,6 +8,7 @@ import {
   type SandboxLeaseAcquisition,
 } from "@paperclipai/adapter-utils/execution-target";
 import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
+import { resolveSandboxPodShutdownAt } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   clampSpanLabel,
   getActiveStepContext,
@@ -444,6 +445,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       environmentId: input.environment.id ?? null,
       leaseId: input.leaseId ?? null,
       timeoutMs,
+      podShutdownAt: resolveSandboxPodShutdownAt(input.lease?.expiresAt ?? null, input.leaseMetadata),
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
