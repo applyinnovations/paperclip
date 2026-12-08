@@ -221,103 +221,155 @@ describe("plugin-kubernetes end-to-end", () => {
         jobTtlSecondsAfterFinished: 60,
       };
 
-      const lease1 = await plugin.definition.onEnvironmentAcquireLease!({
-        driverKey: "kubernetes",
-        config,
-        runId: "r-test-e2e-pod-loss-1",
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-      });
-      const pod1Name = (lease1.metadata as { podName?: string }).podName!;
-      const pod1Uid = (lease1.metadata as { podUid?: string }).podUid!;
-      expect(pod1Name).toBeTruthy();
-      expect(pod1Uid).toBeTruthy();
+      const companyId = "22222222-2222-2222-2222-222222222222";
+      const environmentId = "env-test-cr";
+      let lease1: Awaited<ReturnType<NonNullable<typeof plugin.definition.onEnvironmentAcquireLease>>> | undefined;
+      let lease1Released = false;
+      let lease2: Awaited<ReturnType<NonNullable<typeof plugin.definition.onEnvironmentAcquireLease>>> | undefined;
+      let lease2Released = false;
+      let run1Promise: ReturnType<NonNullable<typeof plugin.definition.onEnvironmentExecute>> | undefined;
 
-      const realized = await plugin.definition.onEnvironmentRealizeWorkspace!({
-        driverKey: "kubernetes",
-        config,
-        lease: lease1,
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-        workspace: { cwd: "/tmp" },
-      });
+      try {
+        lease1 = await plugin.definition.onEnvironmentAcquireLease!({
+          driverKey: "kubernetes",
+          config,
+          runId: "r-test-e2e-pod-loss-1",
+          companyId,
+          environmentId,
+        });
+        const pod1Name = (lease1.metadata as { podName?: string }).podName!;
+        const pod1Uid = (lease1.metadata as { podUid?: string }).podUid!;
+        expect(pod1Name).toBeTruthy();
+        expect(pod1Uid).toBeTruthy();
 
-      // Start an in-flight command that writes unpushed workspace state and stays running.
-      const run1Promise = plugin.definition.onEnvironmentExecute!({
-        driverKey: "kubernetes",
-        config,
-        lease: lease1,
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-        command: "sh",
-        args: [
-          "-c",
-          `printf "unpushed-e2e-work\\n" > "${realized.cwd}/work.txt" && touch "${realized.cwd}/.ready" && exec sleep 60`,
-        ],
-        cwd: realized.cwd,
-        timeoutMs: 60_000,
-      });
+        const realized = await plugin.definition.onEnvironmentRealizeWorkspace!({
+          driverKey: "kubernetes",
+          config,
+          lease: lease1,
+          companyId,
+          environmentId,
+          workspace: { cwd: "/tmp" },
+        });
 
-      // Wait until the marker file is written inside the pod, then delete the pod mid-run.
-      const kc = createKubeConfig({ inCluster: false, kubeconfig });
-      for (let i = 0; i < 40; i++) {
-        const probe = await execInPod(kc, NAMESPACE, pod1Name, "agent", ["test", "-f", `${realized.cwd}/.ready`]);
-        if (probe.exitCode === 0) break;
-        await new Promise((r) => setTimeout(r, 250));
+        // Start an in-flight command that writes unpushed workspace state and stays running.
+        let run1Settled = false;
+        run1Promise = plugin.definition.onEnvironmentExecute!({
+          driverKey: "kubernetes",
+          config,
+          lease: lease1,
+          companyId,
+          environmentId,
+          command: "sh",
+          args: [
+            "-c",
+            `printf "unpushed-e2e-work\\n" > "${realized.cwd}/work.txt" && touch "${realized.cwd}/.ready" && exec sleep 60`,
+          ],
+          cwd: realized.cwd,
+          timeoutMs: 60_000,
+        });
+        void run1Promise.then(
+          () => {
+            run1Settled = true;
+          },
+          () => {
+            run1Settled = true;
+          },
+        );
+
+        // Require confirmed marker readiness inside the pod before deleting it mid-run.
+        const kc = createKubeConfig({ inCluster: false, kubeconfig });
+        let markerReady = false;
+        for (let i = 0; i < 40; i++) {
+          const probe = await execInPod(kc, NAMESPACE, pod1Name, "agent", ["test", "-f", `${realized.cwd}/.ready`]);
+          if (probe.exitCode === 0) {
+            markerReady = true;
+            break;
+          }
+          if (run1Settled) break;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        expect(
+          markerReady,
+          `Readiness marker ${realized.cwd}/.ready was never observed in pod ${pod1Name} before pod deletion`,
+        ).toBe(true);
+        kubectl(`delete pod ${pod1Name} -n ${NAMESPACE} --wait=false`);
+
+        const run1Result = await run1Promise;
+        expect(run1Result.exitCode).toBeNull();
+        expect(run1Result.timedOut).toBe(false);
+        expect(run1Result.stderr).toContain("[paperclip:sandbox_lost]");
+        expect(run1Result.metadata).toMatchObject({
+          sandboxLost: { workspaceExportable: true },
+        });
+
+        // The preStop hook holds the container so post-run export still reads the unpushed work.
+        const exported = await plugin.definition.onEnvironmentExecute!({
+          driverKey: "kubernetes",
+          config,
+          lease: lease1,
+          companyId,
+          environmentId,
+          command: "cat",
+          args: [`${realized.cwd}/work.txt`],
+          cwd: realized.cwd,
+          timeoutMs: 15_000,
+        });
+        expect(exported.exitCode).toBe(0);
+        expect(exported.stdout.trim()).toBe("unpushed-e2e-work");
+
+        // Release Lease 1 promptly, then verify Lease 2 receives a distinct lease and pod UID.
+        await plugin.definition.onEnvironmentReleaseLease!({
+          driverKey: "kubernetes",
+          config,
+          providerLeaseId: lease1.providerLeaseId,
+          leaseMetadata: lease1.metadata,
+          companyId,
+          environmentId,
+        });
+        lease1Released = true;
+
+        lease2 = await plugin.definition.onEnvironmentAcquireLease!({
+          driverKey: "kubernetes",
+          config,
+          runId: "r-test-e2e-pod-loss-2",
+          companyId,
+          environmentId,
+        });
+        expect(lease2.providerLeaseId).not.toBe(lease1.providerLeaseId);
+        expect((lease2.metadata as { podUid?: string }).podUid).not.toBe(pod1Uid);
+
+        await plugin.definition.onEnvironmentReleaseLease!({
+          driverKey: "kubernetes",
+          config,
+          providerLeaseId: lease2.providerLeaseId,
+          leaseMetadata: lease2.metadata,
+          companyId,
+          environmentId,
+        });
+        lease2Released = true;
+      } finally {
+        if (lease2 && !lease2Released) {
+          await plugin.definition.onEnvironmentReleaseLease!({
+            driverKey: "kubernetes",
+            config,
+            providerLeaseId: lease2.providerLeaseId,
+            leaseMetadata: lease2.metadata,
+            companyId,
+            environmentId,
+          }).catch(() => undefined);
+        }
+        if (lease1 && !lease1Released) {
+          await plugin.definition.onEnvironmentReleaseLease!({
+            driverKey: "kubernetes",
+            config,
+            providerLeaseId: lease1.providerLeaseId,
+            leaseMetadata: lease1.metadata,
+            companyId,
+            environmentId,
+          }).catch(() => undefined);
+        }
+        await run1Promise?.catch(() => undefined);
       }
-      kubectl(`delete pod ${pod1Name} -n ${NAMESPACE} --wait=false`);
-
-      const run1Result = await run1Promise;
-      expect(run1Result.exitCode).toBeNull();
-      expect(run1Result.timedOut).toBe(false);
-      expect(run1Result.stderr).toContain("[paperclip:sandbox_lost]");
-      expect(run1Result.metadata).toMatchObject({
-        sandboxLost: { workspaceExportable: true },
-      });
-
-      // The preStop hook holds the container so post-run export still reads the unpushed work.
-      const exported = await plugin.definition.onEnvironmentExecute!({
-        driverKey: "kubernetes",
-        config,
-        lease: lease1,
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-        command: "cat",
-        args: [`${realized.cwd}/work.txt`],
-        cwd: realized.cwd,
-        timeoutMs: 15_000,
-      });
-      expect(exported.exitCode).toBe(0);
-      expect(exported.stdout.trim()).toBe("unpushed-e2e-work");
-
-      // Release Lease 1 promptly, then verify Lease 2 receives a distinct lease and pod UID.
-      await plugin.definition.onEnvironmentReleaseLease!({
-        driverKey: "kubernetes",
-        config,
-        providerLeaseId: lease1.providerLeaseId,
-        leaseMetadata: lease1.metadata,
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-      });
-
-      const lease2 = await plugin.definition.onEnvironmentAcquireLease!({
-        driverKey: "kubernetes",
-        config,
-        runId: "r-test-e2e-pod-loss-2",
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-      });
-      expect(lease2.providerLeaseId).not.toBe(lease1.providerLeaseId);
-      expect((lease2.metadata as { podUid?: string }).podUid).not.toBe(pod1Uid);
-
-      await plugin.definition.onEnvironmentReleaseLease!({
-        driverKey: "kubernetes",
-        config,
-        providerLeaseId: lease2.providerLeaseId,
-        leaseMetadata: lease2.metadata,
-        companyId: "22222222-2222-2222-2222-222222222222",
-        environmentId: "env-test-cr",
-      });
     },
     300_000,
   );

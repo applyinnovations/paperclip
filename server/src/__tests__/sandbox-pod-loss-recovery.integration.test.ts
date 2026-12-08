@@ -1,20 +1,27 @@
 /**
  * APP-2709 (APP-2679 slice 4 / ADR-2587 D2 gate): End-to-end integration test
- * proving mid-run sandbox pod deletion recovers without manual intervention.
+ * proving mid-run sandbox pod deletion recovers through the production
+ * heartbeat execution and retry-dispatch path without manual intervention.
  *
  * Exercises the real production server + adapter-utils + plugin-sdk + Postgres
  * layers together:
- *  - Real embedded PostgreSQL database (`startRecoveryPostgres`)
+ *  - Real embedded PostgreSQL database (`startEmbeddedPostgresTestDatabase`)
  *  - Real `@paperclipai/plugin-sdk` JSON-RPC worker host (`startWorkerRpcHost`)
  *    implementing the Kubernetes `sandbox-cr` pod-UID / `preStop` contract
  *    backed by real per-pod ephemeral `emptyDir` directories and real OS
  *    child processes
- *  - Real `environmentRuntimeService` + `environmentRunOrchestrator`
+ *  - Real `heartbeatService` (`wakeup` -> `executeRun` -> `prepareHeartbeatWorkspace`
+ *    -> `acquireForRun` / `realizeForRun` -> `executeHeartbeatRuntime` ->
+ *    `runCompletion` -> `releaseEnvironmentLeasesForRun`)
+ *  - Real `createDeliveryWorkCoordinator` + `heartbeat.registerRunDispatchWork`
+ *    (automatic scheduled-retry promotion -> `resumeQueuedRunsAfterDrain` ->
+ *    `startNextQueuedRunForAgent` -> `executeRun`)
  *  - Real `prepareAdapterExecutionTargetRuntime` + `restoreWorkspace`
  *    (`@paperclipai/adapter-utils`: real git-bundle & file staging + export)
- *  - Real `createHeartbeatRunCompletion` + `createHeartbeatRetries` +
- *    `createRunDispatch` (classification, `sandbox_lost_wait` retry lane,
- *    due-retry promotion, and lease replacement)
+ *
+ * Only the external agent CLI adapter entry point (`../adapters/index.js`) is
+ * stubbed so the test can run deterministic shell commands through the real
+ * sandbox runner and `prepareAdapterExecutionTargetRuntime` / `restoreWorkspace`.
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -23,12 +30,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } f
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases,
@@ -36,8 +45,11 @@ import {
   heartbeatRuns,
   issues,
   plugins,
+  projects,
+  projectWorkspaces,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import {
   prepareAdapterExecutionTargetRuntime,
   type AdapterExecutionTarget,
@@ -52,28 +64,44 @@ import {
   parseMessage,
   serializeMessage,
 } from "../../../packages/plugins/sdk/src/protocol.js";
-import { createRunDispatch } from "../modules/run-dispatch/index.js";
-import { evaluateAgentInvokabilityFromDb } from "../services/agent-invokability.js";
-import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
-import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../services/heartbeat/run-lifecycle.js";
-import {
-  createHeartbeatRunCompletion,
-  type CompleteHeartbeatRunInput,
-  type HeartbeatRunCompletionDependencies,
-} from "../services/heartbeat/run-completion.js";
-import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
-import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
-import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
-import { createHeartbeatRetries, type HeartbeatRetryDependencies } from "../services/heartbeat/retries.js";
+import { notifyScheduledRetryDispatch } from "../services/run-dispatch-notifications.js";
 import { SANDBOX_LOST_CODE, SANDBOX_LOST_MARKER, SANDBOX_LOST_RETRY } from "../services/sandbox-lost.js";
-import * as usageReceipts from "../services/usage-receipts.js";
-import { recoveryPostgresSupport as support, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import {
+  closeTestDatabase,
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
 
-vi.mock("../services/live-events.js", () => ({ publishLiveEvent: vi.fn() }));
+const adapterExecute = vi.hoisted(() =>
+  vi.fn<(ctx: AdapterExecutionContext) => Promise<AdapterExecutionResult>>(),
+);
 
-const databaseSuite = support.supported ? describe : describe.skip;
+vi.mock("../adapters/index.js", () => ({
+  getServerAdapter: () => ({
+    type: "codex_local",
+    execute: adapterExecute,
+    supportsLocalAgentJwt: false,
+  }),
+  findActiveServerAdapter: () => ({
+    type: "codex_local",
+    execute: adapterExecute,
+    supportsLocalAgentJwt: false,
+  }),
+  runningProcesses: new Map(),
+}));
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const databaseSuite = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+if (!embeddedPostgresSupport.supported) {
+  console.warn(
+    `Skipping sandbox pod loss recovery integration tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`,
+  );
+}
 
 type PodState = {
   leaseId: string;
@@ -102,7 +130,7 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
-async function waitForFile(filePath: string, timeoutMs = 10_000): Promise<void> {
+async function waitForFile(filePath: string, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (existsSync(filePath)) return;
@@ -158,7 +186,7 @@ function workerHarness(plugin: ReturnType<typeof definePlugin>, manifest: Paperc
  * the `preStop` hook (SIGTERM to run process while holding container for export),
  * or abrupt controller same-name replacement (new pod UID + empty `emptyDir`).
  */
-function createSandboxClusterFixture(rootDir: string) {
+function createSandboxClusterFixture(rootDir: string, timeline: string[]) {
   let seq = 0;
   const podsByLeaseId = new Map<string, PodState>();
   const lostLeases = new Map<string, string>();
@@ -195,6 +223,7 @@ function createSandboxClusterFixture(rootDir: string) {
   function gracefullyDeletePod(providerLeaseId: string) {
     const pod = podsByLeaseId.get(providerLeaseId);
     if (!pod) throw new Error(`Pod for lease ${providerLeaseId} not found`);
+    timeline.push(`pod_deleted:${providerLeaseId}`);
     pod.deletionTimestamp = new Date().toISOString();
     pod.containerRunning = true;
     for (const child of [...pod.activeProcs]) {
@@ -241,6 +270,7 @@ function createSandboxClusterFixture(rootDir: string) {
       providerLeaseId,
       'Kubernetes exec failed without a command exit code (Failure: container not found ("agent")); evicted.\n',
     );
+    timeline.push(`pod_replaced:${providerLeaseId}:${replacementUid}`);
     return replacementUid;
   }
 
@@ -263,6 +293,7 @@ function createSandboxClusterFixture(rootDir: string) {
         activeProcs: new Set(),
         execCalls: 0,
       });
+      timeline.push(`acquire:${leaseId}`);
       return {
         providerLeaseId: leaseId,
         metadata: {
@@ -297,14 +328,17 @@ function createSandboxClusterFixture(rootDir: string) {
           ? `Sandbox pod ${params.providerLeaseId} no longer exists`
           : `Sandbox pod ${pod.podName} is terminating`;
         resumeAttempts.push({ providerLeaseId: params.providerLeaseId, expectedPodUid, outcome: `expired:${reason}` });
+        timeline.push(`resume_expired:${params.providerLeaseId}`);
         return { providerLeaseId: null, metadata: { expired: true, reason } };
       }
       if (expectedPodUid && pod.podUid !== expectedPodUid) {
         const reason = `Sandbox pod ${pod.podName} was replaced (uid ${expectedPodUid} -> ${pod.podUid})`;
         resumeAttempts.push({ providerLeaseId: params.providerLeaseId, expectedPodUid, outcome: `expired:${reason}` });
+        timeline.push(`resume_refused:${params.providerLeaseId}`);
         return { providerLeaseId: null, metadata: { expired: true, reason } };
       }
       resumeAttempts.push({ providerLeaseId: params.providerLeaseId, expectedPodUid, outcome: "resumed" });
+      timeline.push(`resume_ok:${params.providerLeaseId}`);
       return {
         providerLeaseId: params.providerLeaseId,
         metadata: {
@@ -463,6 +497,7 @@ function createSandboxClusterFixture(rootDir: string) {
       // pool without tearing down the Sandbox CR; `onEnvironmentDestroyLease`
       // tears down stale/replaced leases.
       if ((params.config as { reuseLease?: boolean } | undefined)?.reuseLease === true) {
+        timeline.push(`release:${leaseId}:stopped`);
         return { providerLeaseId: leaseId, state: "stopped" };
       }
       pod.released = true;
@@ -478,6 +513,7 @@ function createSandboxClusterFixture(rootDir: string) {
       pod.activeProcs.clear();
       // Destroy the pod's ephemeral emptyDir volume on release.
       rmSync(pod.emptyDir, { recursive: true, force: true });
+      timeline.push(`release:${leaseId}:destroyed`);
       return { providerLeaseId: leaseId, state: "destroyed" };
     },
     async onEnvironmentDestroyLease(params) {
@@ -499,6 +535,7 @@ function createSandboxClusterFixture(rootDir: string) {
       }
       pod.activeProcs.clear();
       rmSync(pod.emptyDir, { recursive: true, force: true });
+      timeline.push(`destroy:${leaseId}`);
       return { providerLeaseId: leaseId, state: "destroyed" };
     },
   });
@@ -514,53 +551,90 @@ function createSandboxClusterFixture(rootDir: string) {
   };
 }
 
+function makeHostGitRepo(baseDir: string): { hostRepo: string; baseSha: string } {
+  const hostRepo = path.join(baseDir, "host-workspace");
+  mkdirSync(hostRepo, { recursive: true, mode: 0o755 });
+  chmodSync(hostRepo, 0o755);
+  git(hostRepo, "init", "-b", "main");
+  execFileSync("sh", ["-c", 'printf "base-line\\n" > app.txt'], { cwd: hostRepo });
+  git(hostRepo, "add", "app.txt");
+  git(hostRepo, "commit", "-m", "chore: initial baseline");
+  return { hostRepo, baseSha: git(hostRepo, "rev-parse", "HEAD") };
+}
+
+function requireSandboxTarget(target: AdapterExecutionTarget | null | undefined) {
+  if (!target || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
+    throw new Error(`Expected remote sandbox execution target with runner, got ${target?.kind ?? "null"}`);
+  }
+  return target;
+}
+
 databaseSuite("Sandbox pod loss mid-run recovery integration (APP-2709)", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: ReturnType<typeof createDb>;
-  let stopDb: (() => Promise<void>) | undefined;
   let rootDir = "";
   let stopWorker: (() => void) | undefined;
   let cleanupCluster: (() => void) | undefined;
+  let activeHeartbeat: ReturnType<typeof heartbeatService> | null = null;
+  let activeDispatchWork: ReturnType<ReturnType<typeof heartbeatService>["registerRunDispatchWork"]> | null = null;
+  let activeCoordinator: ReturnType<typeof createDeliveryWorkCoordinator> | null = null;
+  let coordinatorErrors: unknown[] = [];
 
   beforeAll(async () => {
-    vi.spyOn(usageReceipts, "indexPendingUsageReceipts").mockResolvedValue(new Map());
-    vi.spyOn(usageReceipts, "recoverPendingRunUsageReceipts").mockResolvedValue([]);
-    const started = await startRecoveryPostgres("sandbox-pod-loss-e2e");
-    stopDb = started.cleanup;
-    db = createDb(started.connectionString);
+    database = await startEmbeddedPostgresTestDatabase("sandbox-pod-loss-e2e");
+    db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
-    cleanupCluster?.();
-    cleanupCluster = undefined;
-    stopWorker?.();
-    stopWorker = undefined;
-    await db.delete(plugins);
-    if (rootDir) {
-      rmSync(rootDir, { recursive: true, force: true });
-      rootDir = "";
+    try {
+      cleanupCluster?.();
+      if (activeHeartbeat) {
+        await drainHeartbeatRunsToQuiescence(db, activeHeartbeat);
+      }
+    } finally {
+      if (activeDispatchWork) {
+        await activeDispatchWork.stop().catch(() => undefined);
+        activeDispatchWork = null;
+      }
+      if (activeCoordinator) {
+        await activeCoordinator.stop().catch(() => undefined);
+        activeCoordinator = null;
+      }
+      activeHeartbeat = null;
+      cleanupCluster?.();
+      cleanupCluster = undefined;
+      stopWorker?.();
+      stopWorker = undefined;
+      adapterExecute.mockReset();
+      await db.delete(plugins);
+      if (rootDir) {
+        rmSync(rootDir, { recursive: true, force: true });
+        rootDir = "";
+      }
     }
-  });
+  }, 45_000);
 
   afterAll(async () => {
-    await stopDb?.();
-    vi.restoreAllMocks();
+    await closeTestDatabase(db, database);
   });
 
   async function setupEnvironment(opts: { reuseLease: boolean; issuePrefix: string }) {
     rootDir = mkdtempSync(path.join(tmpdir(), "paperclip-pod-loss-e2e-"));
     chmodSync(rootDir, 0o755);
+    const { hostRepo, baseSha } = makeHostGitRepo(rootDir);
 
-    const cluster = createSandboxClusterFixture(rootDir);
+    const timeline: string[] = [];
+    const cluster = createSandboxClusterFixture(rootDir, timeline);
     cleanupCluster = cluster.cleanupAllProcesses;
 
     const companyId = randomUUID();
+    const ownerId = `owner-${companyId}`;
+    const projectId = randomUUID();
+    const workspaceId = randomUUID();
     const agentId = randomUUID();
     const environmentId = randomUUID();
-    const localEnvironmentId = randomUUID();
     const pluginId = randomUUID();
     const issueId = randomUUID();
-    const run1Id = randomUUID();
-    const wake1Id = randomUUID();
 
     const manifest: PaperclipPluginManifestV1 = {
       id: `test.k8s-sandbox.${pluginId.slice(0, 8)}`,
@@ -587,22 +661,45 @@ databaseSuite("Sandbox pod loss mid-run recovery integration (APP-2709)", () => 
     stopWorker = rpc.stop;
     const { supportedMethods } = await rpc.initialize();
     const workers = {
-      isRunning: () => true,
+      isRunning: (id: string) => id === pluginId,
       getWorker: () => ({ supportedMethods }),
       call: (_id: string, method: string, params: unknown) => rpc.call(method, params),
     } as unknown as PluginWorkerManager;
 
-    await db.insert(companies).values({ id: companyId, name: "Pod Loss E2E", issuePrefix: opts.issuePrefix });
-    await db.insert(agents).values({
-      id: agentId,
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: ownerId,
+      name: "Responsible Owner",
+      email: `${ownerId}@example.test`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Pod Loss E2E",
+      issuePrefix: opts.issuePrefix,
+      defaultResponsibleUserId: ownerId,
+    });
+    await db.insert(companyMemberships).values({
       companyId,
-      name: "Sandbox Engineer",
-      role: "engineer",
+      principalType: "user",
+      principalId: ownerId,
       status: "active",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
+      membershipRole: "owner",
+    });
+    await db.insert(projects).values({
+      id: projectId,
+      companyId,
+      name: "Sandbox Recovery Project",
+      status: "active",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      name: "Primary",
+      cwd: hostRepo,
+      isPrimary: true,
     });
     await db.insert(plugins).values({
       id: pluginId,
@@ -627,369 +724,259 @@ databaseSuite("Sandbox pod loss mid-run recovery integration (APP-2709)", () => 
         reuseLease: opts.reuseLease,
       },
     });
-    const [existingLocalEnv] = await db.select().from(environments).where(eq(environments.driver, "local"));
-    const resolvedLocalEnvironmentId = existingLocalEnv?.id ?? localEnvironmentId;
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Sandbox Engineer",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      defaultEnvironmentId: environmentId,
+      permissions: {},
+    });
     await db.insert(issues).values({
       id: issueId,
       companyId,
+      projectId,
+      projectWorkspaceId: workspaceId,
       title: "Prove pod deletion mid-run recovers",
       status: "in_progress",
+      responsibleUserId: ownerId,
       assigneeAgentId: agentId,
     });
-    await db.insert(agentWakeupRequests).values({
-      id: wake1Id,
-      companyId,
-      agentId,
-      source: "assignment",
-      status: "claimed",
-      payload: { issueId },
-    });
-    await db.insert(heartbeatRuns).values({
-      id: run1Id,
-      companyId,
-      agentId,
-      wakeupRequestId: wake1Id,
-      invocationSource: "assignment",
-      scopeKind: "issue",
-      issueId,
-      status: "running",
-      contextSnapshot: { issueId, wakeReason: "issue_assigned" },
-    });
-    await db.update(issues).set({ executionRunId: run1Id, checkoutRunId: run1Id }).where(eq(issues.id, issueId));
 
-    const envRuntime = environmentRuntimeService(db, { pluginWorkerManager: workers });
-    const envOrchestrator = environmentRunOrchestrator(db, { environmentRuntime: envRuntime });
-
-    const state = createHeartbeatRunState(db);
-    const lifecycleDeps: HeartbeatLifecycleDependencies = {
-      ...state,
-      ...createHeartbeatRunPreparation(db),
-      issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
-      recovery: { escalateStrandedAssignedIssue: vi.fn() },
-      companySkills: { completeTestRunForIssue: vi.fn() },
-      budgets: { getInvocationBlock: vi.fn(async () => null) },
-      treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },
-      enqueueWakeup: vi.fn(),
-      getCurrentUserRedactionOptions: vi.fn(async () => ({ enabled: false })),
-      getAgentInvokability: (agent) => evaluateAgentInvokabilityFromDb(db, agent),
-      emitTerminalAgentTaskRun: vi.fn(),
-      budgetHooks: {},
-    };
-    const lifecycle = createHeartbeatLifecycle(db, lifecycleDeps);
-    const runDispatch = createRunDispatch(db);
-    const retryDeps: HeartbeatRetryDependencies = {
-      hasCaseHandoffForRun: vi.fn(async () => false),
-      getRun: state.getRun,
-      getAgent: state.getAgent,
-      resolveSessionBeforeForWakeup: state.resolveSessionBeforeForWakeup,
-      resolveResponsibleUserIdForRunContext: vi.fn(async () => "board-user"),
-      getAgentInvokability: (agent) => evaluateAgentInvokabilityFromDb(db, agent),
-      appendRunEvent: vi.fn(async () => undefined),
-      escalatePlanApprovalResumeFailureNeedsAttention: vi.fn(async () => null),
-      recordPlanApprovalResumeFailureRetry: vi.fn(async () => null),
-      setRunStatusIfRunning: lifecycle.setRunStatusIfRunning,
-      setWakeupStatus: lifecycle.setWakeupStatus,
-      releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
-      finalizeAgentStatus: vi.fn(async () => undefined),
-      getWorktreeExecutionCutoff: vi.fn(async () => null),
-      applyRunDispatchPostCommitEffects: vi.fn(),
-      runDispatch,
-    };
-    const retries = createHeartbeatRetries(db, retryDeps);
-
-    const completionDeps: HeartbeatRunCompletionDependencies = {
-      ...state,
-      ...lifecycle,
-      classifyAndPersistRunLiveness: vi.fn(async (run) => run),
-      completeSkillTestRunForHeartbeatOutcome: vi.fn(async () => null),
-      refreshContinuationSummaryForRun: vi.fn(async () => null),
-      findRunIssueComment: vi.fn(async () => null),
-      findLatestCompletedFinalAgentMessage: vi.fn(async () => null),
-      finalizeIssueCommentPolicy: vi.fn<HeartbeatRunCompletionDependencies["finalizeIssueCommentPolicy"]>(async () => ({
-        outcome: "not_applicable",
-        queuedRun: null,
-      })),
-      handleIssueReviewPathDisposition: vi.fn(async () => undefined),
-      handleRunLivenessContinuation: vi.fn(async () => undefined),
-      handleSuccessfulRunHandoff: vi.fn(async () => undefined),
-      updateRuntimeState: vi.fn(async () => undefined),
-      scheduleBoundedRetryForRun: (run, agent, retryOpts) => retries.scheduleBoundedRetryForRun(run, agent, retryOpts),
-      scheduleInteractionContinuationInfrastructureRetryIfEligible: vi.fn(async () => null),
-      timerClaimWasFirstHeartbeat: vi.fn(() => undefined),
-      releaseIssueExecutionAndPromote: vi.fn(async (run) => {
-        if (run.issueId) {
-          await db
-            .update(issues)
-            .set({ executionRunId: null })
-            .where(eq(issues.id, run.issueId));
-        }
-      }),
-      finalizeAgentStatus: vi.fn(async () => undefined),
-      enqueueWakeup: vi.fn(),
-      issuesSvc: { addComment: vi.fn() },
-      recovery: {
-        reconcileLegacyContinuation: vi.fn<
-          HeartbeatRunCompletionDependencies["recovery"]["reconcileLegacyContinuation"]
-        >(async () => "skipped"),
-        reconcileResolvedDependencyWakeBackstop: vi.fn<
-          HeartbeatRunCompletionDependencies["recovery"]["reconcileResolvedDependencyWakeBackstop"]
-        >(),
+    coordinatorErrors = [];
+    const heartbeat = heartbeatService(db, { pluginWorkerManager: workers });
+    activeHeartbeat = heartbeat;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      onError: (err) => {
+        coordinatorErrors.push(err);
       },
-      getCurrentUserRedactionOptions: lifecycleDeps.getCurrentUserRedactionOptions,
-      budgetHooks: {},
-      runLogStore: { finalize: vi.fn(async () => ({ bytes: 128, sha256: "e2e-log-sha", compressed: true })) },
-      traceStore: { finalize: vi.fn<HeartbeatRunCompletionDependencies["traceStore"]["finalize"]>(async () => null) },
-      processRunCancellationSettlements: new Map(),
-      failedProcessRunCancellations: new Map(),
-    };
-    const completion = createHeartbeatRunCompletion(db, completionDeps);
+    });
+    activeCoordinator = coordinator;
+    const dispatchWork = heartbeat.registerRunDispatchWork(coordinator, () => true);
+    activeDispatchWork = dispatchWork;
+    await dispatchWork.ready;
 
-    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-    const [run1] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run1Id));
+    const leaseOf = async (runId: string) =>
+      (
+        await db
+          .select()
+          .from(environmentLeases)
+          .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)))
+      )[0];
+
+    const triggerDueRetry = async (retryRunId: string) => {
+      await db.transaction(async (tx) => {
+        await tx
+          .update(heartbeatRuns)
+          .set({ scheduledRetryAt: new Date(Date.now() - 1_000) })
+          .where(eq(heartbeatRuns.id, retryRunId));
+        await notifyScheduledRetryDispatch(tx, { companyId, runId: retryRunId });
+      });
+    };
 
     return {
       rootDir,
+      hostRepo,
+      baseSha,
+      timeline,
       cluster,
       companyId,
+      projectId,
       agentId,
       environmentId,
-      localEnvironmentId: resolvedLocalEnvironmentId,
       pluginId,
       issueId,
-      run1Id,
-      agent: agent!,
-      run1: run1!,
-      envRuntime,
-      envOrchestrator,
-      retries,
-      completion,
-      state,
+      heartbeat,
+      leaseOf,
+      triggerDueRetry,
     };
   }
 
-  function makeHostGitRepo(baseDir: string): { hostRepo: string; baseSha: string } {
-    const hostRepo = path.join(baseDir, "host-workspace");
-    mkdirSync(hostRepo, { recursive: true, mode: 0o755 });
-    chmodSync(hostRepo, 0o755);
-    git(hostRepo, "init", "-b", "main");
-    execFileSync("sh", ["-c", 'printf "base-line\\n" > app.txt'], { cwd: hostRepo });
-    git(hostRepo, "add", "app.txt");
-    git(hostRepo, "commit", "-m", "chore: initial baseline");
-    return { hostRepo, baseSha: git(hostRepo, "rev-parse", "HEAD") };
-  }
-
-  function makeRealizedWorkspace(hostRepo: string) {
-    return {
-      baseCwd: hostRepo,
-      cwd: hostRepo,
-      source: "project_primary" as const,
-      projectId: null,
-      workspaceId: null,
-      repoUrl: null,
-      repoRef: null,
-      strategy: "project_primary" as const,
-      branchName: "main",
-      worktreePath: null,
-      warnings: [],
-      created: false,
-      branchCreatedByRuntime: false,
-    };
-  }
-
-  async function buildCompletionInput(params: {
-    run: typeof heartbeatRuns.$inferSelect;
-    agent: typeof agents.$inferSelect;
-    issueId: string;
-    stdoutExcerpt: string;
-    stderrExcerpt: string;
-    adapterResult: CompleteHeartbeatRunInput["adapterResult"];
-  }): Promise<CompleteHeartbeatRunInput> {
-    const controller = new AbortController();
-    return {
-      run: params.run,
-      agent: params.agent,
-      issueId: params.issueId,
-      issueRef: null,
-      signal: controller.signal,
-      output: {
-        handle: { store: "local_file", logRef: `e2e-log-${params.run.id}` },
-        outputProgressState: { pending: { bytes: params.stderrExcerpt.length } },
-        flushOutputProgress: vi.fn(async () => {}),
-        stdoutExcerpt: params.stdoutExcerpt,
-        stderrExcerpt: params.stderrExcerpt,
-      },
-      session: {
-        runtimeForAdapter: { sessionId: null, sessionDisplayId: null },
-        previousSessionParams: null,
-        taskKey: params.issueId,
-        configuredModel: "test-model",
-        sessionConfigMetadata: await buildEffectiveRunSessionConfigMetadata({
-          adapterType: params.agent.adapterType,
-          effectiveAdapterConfig: {},
-          agentRuntimeConfig: {},
-          issueOverrides: null,
-          workspaceConfig: null,
-          environment: null,
-          environmentEnv: null,
-          projectEnv: null,
-          routineEnv: null,
-          runtimeSkills: [],
-        }),
-      },
-      readFailureReportSecrets: () => [],
-      adapterResult: params.adapterResult,
-      sessionCodec: getAdapterSessionCodec(params.agent.adapterType),
-      taskSessionForRun: null,
-      sessionCompaction: { rotate: false, reason: null },
-      configFreshnessResultMetadata: { version: 1 },
-      runLedgerScope: {},
-      currentUserRedactionOptions: { enabled: false },
-      providerTraceCapture: false,
-      onProviderTraceFinalized: vi.fn(),
-      issueContext: null,
-      onLog: vi.fn(async () => {}),
-    };
-  }
-
-  function requireSandboxTarget(target: AdapterExecutionTarget | null) {
-    if (!target || target.kind !== "remote" || target.transport !== "sandbox" || !target.runner) {
-      throw new Error(`Expected remote sandbox execution target with runner, got ${target?.kind ?? "null"}`);
-    }
-    return target;
-  }
-
-  it("deletes the sandbox pod mid-run, preserves unpushed workspace work, re-queues on sandbox_lost_wait, acquires a new lease, and finishes the continued run", async () => {
+  it("drives mid-run pod deletion, workspace export before lease release, automatic retry promotion & startup, new lease, and continuation through heartbeatService", async () => {
     const f = await setupEnvironment({ reuseLease: false, issuePrefix: "PLR1" });
-    const { hostRepo, baseSha } = makeHostGitRepo(f.rootDir);
-
-    // ── Run 1: acquire Lease 1, stage real host git repo into Pod 1's emptyDir ──
-    const acquired1 = await f.envOrchestrator.acquireForRun({
-      companyId: f.companyId,
-      selectedEnvironmentId: f.environmentId,
-      localEnvironmentId: f.localEnvironmentId,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: f.run1Id,
-      agentId: f.agentId,
-      persistedExecutionWorkspace: null,
-      executionWorkspaceSettings: null,
+    const dispatchedRunIds: string[] = [];
+    let lease1ProviderId = "";
+    let pod1Uid = "";
+    let pod1EmptyDir = "";
+    let readySentinel = "";
+    let run1StartedResolve!: () => void;
+    const run1Started = new Promise<void>((resolve) => {
+      run1StartedResolve = resolve;
     });
-    const lease1ProviderId = acquired1.lease.providerLeaseId!;
-    const pod1Uid = (acquired1.lease.metadata as { podUid?: string }).podUid!;
-    expect(lease1ProviderId).toMatch(/^pc-e2e-lease-/);
-    expect(pod1Uid).toMatch(/^pod-uid-/);
+    let expectedRecoveredSha = "";
 
-    const realized1 = await f.envOrchestrator.realizeForRun({
-      companyId: f.companyId,
-      environment: acquired1.environment,
-      lease: acquired1.lease,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: f.run1Id,
-      executionWorkspace: makeRealizedWorkspace(hostRepo),
-      effectiveExecutionWorkspaceMode: null,
-      persistedExecutionWorkspace: null,
-    });
-    const target1 = requireSandboxTarget(realized1.executionTarget);
-    const prepared1 = await prepareAdapterExecutionTargetRuntime({
-      target: target1,
-      runId: f.run1Id,
-      adapterKey: "codex_local",
-      workspaceLocalDir: hostRepo,
-      workspaceRemoteDir: target1.remoteCwd,
-      syncWorkspace: true,
-    });
-    const runner1 = target1.runner!;
-    const pod1WorkspaceDir = prepared1.workspaceRemoteDir!;
-    const readySentinel = path.join(pod1WorkspaceDir, ".mid-run-ready");
+    // Run 1: stage real host repo into Pod 1, commit unpushed work + uncommitted
+    // file, wait while pod is deleted mid-run, and export workspace in finally
+    // BEFORE heartbeatService releases the lease.
+    adapterExecute.mockImplementationOnce(async (ctx) => {
+      dispatchedRunIds.push(ctx.runId);
+      const target = requireSandboxTarget(ctx.executionTarget);
+      const leaseRow = await f.leaseOf(ctx.runId);
+      expect(leaseRow).toBeDefined();
+      lease1ProviderId = leaseRow!.providerLeaseId!;
+      pod1Uid = (leaseRow!.metadata as { podUid?: string }).podUid!;
+      pod1EmptyDir = f.cluster.podsByLeaseId.get(lease1ProviderId)!.emptyDir;
+      f.timeline.push(`dispatch:${ctx.runId}:${lease1ProviderId}`);
 
-    // ── Start Run 1's in-flight agent process inside Pod 1 ──
-    let run1StreamedStderr = "";
-    const run1ExecPromise = runner1.execute({
-      command: "sh",
-      args: [
-        "-c",
-        [
-          'git config user.name "Integration Agent"',
-          'git config user.email "agent@example.test"',
-          'printf "mid-run-unpushed-commit\\n" >> app.txt',
-          "git add app.txt",
-          'git commit -m "feat: unpushed progress before pod preemption"',
-          'mkdir -p notes && printf "uncommitted-scratch-note\\n" > notes/wip.txt',
-          `touch "${readySentinel}"`,
-          "exec sleep 60",
-        ].join(" && "),
-      ],
-      cwd: pod1WorkspaceDir,
-      env: {},
-      timeoutMs: 30_000,
-      onLog: async (stream, chunk) => {
-        if (stream === "stderr") run1StreamedStderr += chunk;
-      },
+      const prepared = await prepareAdapterExecutionTargetRuntime({
+        target,
+        runId: ctx.runId,
+        adapterKey: "codex_local",
+        workspaceLocalDir: f.hostRepo,
+        workspaceRemoteDir: target.remoteCwd,
+        syncWorkspace: true,
+      });
+      const pod1WorkspaceDir = prepared.workspaceRemoteDir!;
+      readySentinel = path.join(pod1WorkspaceDir, ".mid-run-ready");
+      run1StartedResolve();
+
+      try {
+        const proc = await target.runner!.execute({
+          command: "sh",
+          args: [
+            "-c",
+            [
+              'git config user.name "Integration Agent"',
+              'git config user.email "agent@example.test"',
+              'printf "mid-run-unpushed-commit\\n" >> app.txt',
+              "git add app.txt",
+              'git commit -m "feat: unpushed progress before pod preemption"',
+              'mkdir -p notes && printf "uncommitted-scratch-note\\n" > notes/wip.txt',
+              `touch "${readySentinel}"`,
+              "exec sleep 60",
+            ].join(" && "),
+          ],
+          cwd: pod1WorkspaceDir,
+          env: {},
+          timeoutMs: 30_000,
+          onLog: ctx.onLog,
+        });
+        return {
+          exitCode: proc.exitCode,
+          signal: proc.signal,
+          timedOut: proc.timedOut,
+          errorCode: proc.errorCode,
+        };
+      } finally {
+        // Must succeed while heartbeatService still holds Lease 1 (preStop held
+        // container). A regression that released the pod before workspace export
+        // would wipe pod1EmptyDir and fail this call.
+        await prepared.restoreWorkspace();
+        f.timeline.push(`workspace_export:${lease1ProviderId}`);
+      }
     });
 
+    // Run 2 (promoted and started automatically by registerRunDispatchWork):
+    // stages the recovered host repo into Pod 2's fresh emptyDir, asserts both
+    // the unpushed commit and uncommitted file survived pod loss, adds a
+    // continuation commit, exports it, and completes cleanly.
+    adapterExecute.mockImplementationOnce(async (ctx) => {
+      dispatchedRunIds.push(ctx.runId);
+      const target = requireSandboxTarget(ctx.executionTarget);
+      const leaseRow = await f.leaseOf(ctx.runId);
+      expect(leaseRow).toBeDefined();
+      const lease2ProviderId = leaseRow!.providerLeaseId!;
+      f.timeline.push(`dispatch:${ctx.runId}:${lease2ProviderId}`);
+
+      const prepared = await prepareAdapterExecutionTargetRuntime({
+        target,
+        runId: ctx.runId,
+        adapterKey: "codex_local",
+        workspaceLocalDir: f.hostRepo,
+        workspaceRemoteDir: target.remoteCwd,
+        syncWorkspace: true,
+      });
+      try {
+        const proc = await target.runner!.execute({
+          command: "sh",
+          args: [
+            "-c",
+            [
+              `test "$(git rev-parse HEAD)" = "${expectedRecoveredSha}"`,
+              'grep -qx "mid-run-unpushed-commit" app.txt',
+              'test "$(cat notes/wip.txt)" = "uncommitted-scratch-note"',
+              'git config user.name "Integration Agent"',
+              'git config user.email "agent@example.test"',
+              'printf "continued-on-new-lease\\n" >> app.txt',
+              "git add app.txt",
+              'git commit -m "feat: completed on new sandbox lease"',
+            ].join(" && "),
+          ],
+          cwd: prepared.workspaceRemoteDir!,
+          env: {},
+          timeoutMs: 15_000,
+          onLog: ctx.onLog,
+        });
+        expect(proc.exitCode, proc.stderr).toBe(0);
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+        return {
+          exitCode: proc.exitCode,
+          signal: proc.signal,
+          timedOut: proc.timedOut,
+        };
+      } finally {
+        await prepared.restoreWorkspace();
+        f.timeline.push(`workspace_export:${lease2ProviderId}`);
+      }
+    });
+
+    // ── Start Run 1 through the production heartbeat entry point ──
+    const run1 = await f.heartbeat.wakeup(f.agentId, {
+      source: "assignment",
+      triggerDetail: "manual",
+      contextSnapshot: { issueId: f.issueId, projectId: f.projectId },
+    });
+    expect(run1).not.toBeNull();
+
+    // Wait until Run 1's process inside Pod 1 has committed + written scratch file,
+    // then delete Pod 1 mid-run (graceful preemption: preStop stops run, holds container).
+    await run1Started;
     await waitForFile(readySentinel);
-
-    // ── Delete Pod 1 mid-run (graceful preemption: preStop stops run, holds container) ──
     f.cluster.gracefullyDeletePod(lease1ProviderId);
 
-    const run1Proc = await run1ExecPromise;
-    expect(run1Proc.exitCode).toBeNull();
-    expect(run1Proc.timedOut).toBe(false);
-    expect(run1Proc.errorCode).toBe(SANDBOX_LOST_CODE);
-    expect(run1StreamedStderr).toContain(SANDBOX_LOST_MARKER);
-    expect(run1StreamedStderr).toContain("is terminating");
-
-    // ── Run 1 teardown: real restoreWorkspace exports unpushed commit & file from held Pod 1 ──
-    await prepared1.restoreWorkspace();
-
-    // Verify host workspace immediately has BOTH the unpushed git commit and uncommitted file.
-    const recoveredSha = git(hostRepo, "rev-parse", "HEAD");
-    expect(recoveredSha).not.toBe(baseSha);
-    expect(git(hostRepo, "log", "-1", "--pretty=%s")).toBe("feat: unpushed progress before pod preemption");
-    expect(readFileSync(path.join(hostRepo, "app.txt"), "utf8")).toBe("base-line\nmid-run-unpushed-commit\n");
-    expect(readFileSync(path.join(hostRepo, "notes", "wip.txt"), "utf8")).toBe("uncommitted-scratch-note\n");
-
-    // ── Release Lease 1 (ends held pod & wipes Pod 1's emptyDir) ──
-    const pod1EmptyDir = f.cluster.podsByLeaseId.get(lease1ProviderId)!.emptyDir;
-    const release1 = await f.envOrchestrator.releaseForRun({
-      heartbeatRunId: f.run1Id,
-      companyId: f.companyId,
-      agentId: f.agentId,
-      status: "released",
-    });
-    expect(release1.errors).toEqual([]);
-    expect(existsSync(pod1EmptyDir)).toBe(false);
-
-    const [persistedLease1] = await db
-      .select()
-      .from(environmentLeases)
-      .where(eq(environmentLeases.id, acquired1.lease.id));
-    expect(persistedLease1).toMatchObject({ status: "released", cleanupStatus: "success" });
-
-    // ── Settle Run 1 through real runCompletion + real retries + real Postgres ──
-    await f.completion.completeRun(
-      await buildCompletionInput({
-        run: f.run1,
-        agent: f.agent,
-        issueId: f.issueId,
-        stdoutExcerpt: run1Proc.stdout,
-        stderrExcerpt: run1StreamedStderr,
-        adapterResult: {
-          exitCode: run1Proc.exitCode,
-          signal: run1Proc.signal,
-          timedOut: run1Proc.timedOut,
-          errorCode: run1Proc.errorCode,
-        },
-      }),
+    // Wait for heartbeatService to finish Run 1 (export -> completeRun -> release lease).
+    await vi.waitFor(
+      async () => {
+        const settled = await f.heartbeat.getRun(run1!.id);
+        expect(settled?.status).toBe("failed");
+      },
+      { timeout: 60_000 },
     );
+    await f.heartbeat.drainActiveRunExecutions();
 
-    // Assert Run 1 settled as `sandbox_lost` (NOT `adapter_failed`) and scheduled Run 2 on `sandbox_lost_wait`.
-    const [settledRun1] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run1Id));
+    // Assert Run 1 settled as `sandbox_lost` (NOT `adapter_failed`) and heartbeat
+    // exported the workspace BEFORE releasing Lease 1 (which wiped Pod 1's emptyDir).
+    const settledRun1 = (await f.heartbeat.getRun(run1!.id))!;
     expect(settledRun1).toMatchObject({ status: "failed", errorCode: SANDBOX_LOST_CODE });
 
-    const [scheduledRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.run1Id));
-    expect(scheduledRun2).toBeDefined();
+    const persistedLease1 = (await f.leaseOf(run1!.id))!;
+    expect(persistedLease1).toMatchObject({ status: "failed", cleanupStatus: "success" });
+    expect(existsSync(pod1EmptyDir)).toBe(false);
+
+    const export1Idx = f.timeline.indexOf(`workspace_export:${lease1ProviderId}`);
+    const release1Idx = f.timeline.indexOf(`release:${lease1ProviderId}:destroyed`);
+    expect(export1Idx).toBeGreaterThan(-1);
+    expect(release1Idx).toBeGreaterThan(export1Idx);
+
+    // Verify host workspace immediately has BOTH the unpushed git commit and uncommitted file.
+    expectedRecoveredSha = git(f.hostRepo, "rev-parse", "HEAD");
+    expect(expectedRecoveredSha).not.toBe(f.baseSha);
+    expect(git(f.hostRepo, "log", "-1", "--pretty=%s")).toBe("feat: unpushed progress before pod preemption");
+    expect(readFileSync(path.join(f.hostRepo, "app.txt"), "utf8")).toBe("base-line\nmid-run-unpushed-commit\n");
+    expect(readFileSync(path.join(f.hostRepo, "notes", "wip.txt"), "utf8")).toBe("uncommitted-scratch-note\n");
+
+    // Assert heartbeat scheduled Run 2 on `sandbox_lost_wait`.
+    let scheduledRun2: typeof heartbeatRuns.$inferSelect | undefined;
+    await vi.waitFor(async () => {
+      [scheduledRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run1!.id));
+      expect(scheduledRun2?.status).toBe("scheduled_retry");
+    }, { timeout: 15_000 });
     expect(scheduledRun2).toMatchObject({
       status: "scheduled_retry",
       scheduledRetryReason: SANDBOX_LOST_RETRY.retryReason,
@@ -1006,256 +993,215 @@ databaseSuite("Sandbox pod loss mid-run recovery integration (APP-2709)", () => 
       .where(eq(agentWakeupRequests.id, scheduledRun2!.wakeupRequestId!));
     expect(retryWake).toBeDefined();
 
-    // ── Promote Run 2 when the capacity-waiting retry timer becomes due ──
-    const dueAt = new Date(scheduledRun2!.scheduledRetryAt!.getTime() + 1_000);
-    const promoted = await f.retries.promoteDueScheduledRetries(dueAt);
-    expect(promoted.promoted).toBe(1);
-    expect(promoted.runIds).toContain(scheduledRun2!.id);
+    // ── Make the capacity-waiting retry due and let registerRunDispatchWork promote & start Run 2 ──
+    await f.triggerDueRetry(scheduledRun2!.id);
 
-    const [queuedRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, scheduledRun2!.id));
-    expect(queuedRun2!.status).toBe("queued");
+    await vi.waitFor(
+      async () => {
+        const settled2 = await f.heartbeat.getRun(scheduledRun2!.id);
+        expect(settled2?.status).toBe("succeeded");
+      },
+      { timeout: 60_000 },
+    );
+    await drainHeartbeatRunsToQuiescence(db, f.heartbeat);
 
-    // Transition Run 2 to running (simulating queue admission).
-    const [run2] = await db
-      .update(heartbeatRuns)
-      .set({ status: "running", startedAt: dueAt })
-      .where(eq(heartbeatRuns.id, scheduledRun2!.id))
-      .returning();
-    await db.update(issues).set({ executionRunId: run2!.id, checkoutRunId: run2!.id }).where(eq(issues.id, f.issueId));
-
-    // ── Run 2 acquires a BRAND-NEW lease + pod UID + fresh emptyDir ──
-    const acquired2 = await f.envOrchestrator.acquireForRun({
-      companyId: f.companyId,
-      selectedEnvironmentId: f.environmentId,
-      localEnvironmentId: f.localEnvironmentId,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: run2!.id,
-      agentId: f.agentId,
-      persistedExecutionWorkspace: null,
-      executionWorkspaceSettings: null,
-    });
-    expect(acquired2.lease.id).not.toBe(acquired1.lease.id);
-    expect(acquired2.lease.providerLeaseId).not.toBe(lease1ProviderId);
-    const pod2Uid = (acquired2.lease.metadata as { podUid?: string }).podUid!;
+    // Assert production dispatch ran Run 1 -> Run 2 automatically on a brand-new lease & pod UID.
+    expect(dispatchedRunIds).toEqual([run1!.id, scheduledRun2!.id]);
+    const persistedLease2 = (await f.leaseOf(scheduledRun2!.id))!;
+    expect(persistedLease2).toMatchObject({ status: "released", cleanupStatus: "success" });
+    expect(persistedLease2.id).not.toBe(persistedLease1.id);
+    expect(persistedLease2.providerLeaseId).not.toBe(lease1ProviderId);
+    const pod2Uid = (persistedLease2.metadata as { podUid?: string }).podUid!;
     expect(pod2Uid).not.toBe(pod1Uid);
 
-    const realized2 = await f.envOrchestrator.realizeForRun({
-      companyId: f.companyId,
-      environment: acquired2.environment,
-      lease: acquired2.lease,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: run2!.id,
-      executionWorkspace: makeRealizedWorkspace(hostRepo),
-      effectiveExecutionWorkspaceMode: null,
-      persistedExecutionWorkspace: null,
-    });
-    const target2 = requireSandboxTarget(realized2.executionTarget);
-    const prepared2 = await prepareAdapterExecutionTargetRuntime({
-      target: target2,
-      runId: run2!.id,
-      adapterKey: "codex_local",
-      workspaceLocalDir: hostRepo,
-      workspaceRemoteDir: target2.remoteCwd,
-      syncWorkspace: true,
-    });
-    const runner2 = target2.runner!;
-    const pod2WorkspaceDir = prepared2.workspaceRemoteDir!;
-
-    // ── Run 2 verifies Run 1's unpushed commit + uncommitted file exist in Pod 2, then finishes ──
-    const run2Proc = await runner2.execute({
-      command: "sh",
-      args: [
-        "-c",
-        [
-          `test "$(git rev-parse HEAD)" = "${recoveredSha}"`,
-          'grep -qx "mid-run-unpushed-commit" app.txt',
-          'test "$(cat notes/wip.txt)" = "uncommitted-scratch-note"',
-          'git config user.name "Integration Agent"',
-          'git config user.email "agent@example.test"',
-          'printf "continued-on-new-lease\\n" >> app.txt',
-          "git add app.txt",
-          'git commit -m "feat: completed on new sandbox lease"',
-        ].join(" && "),
-      ],
-      cwd: pod2WorkspaceDir,
-      env: {},
-      timeoutMs: 15_000,
-    });
-    expect(run2Proc.exitCode, run2Proc.stderr).toBe(0);
-
-    await prepared2.restoreWorkspace();
-    await f.envOrchestrator.releaseForRun({
-      heartbeatRunId: run2!.id,
-      companyId: f.companyId,
-      agentId: f.agentId,
-      status: "released",
-    });
-
-    await f.completion.completeRun(
-      await buildCompletionInput({
-        run: run2!,
-        agent: f.agent,
-        issueId: f.issueId,
-        stdoutExcerpt: run2Proc.stdout,
-        stderrExcerpt: run2Proc.stderr,
-        adapterResult: { exitCode: 0, signal: null, timedOut: false },
-      }),
-    );
-
-    const [settledRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run2!.id));
-    expect(settledRun2).toMatchObject({ status: "succeeded" });
+    // Assert strict end-to-end phase ordering across both runs.
+    const acquire1Idx = f.timeline.indexOf(`acquire:${lease1ProviderId}`);
+    const delete1Idx = f.timeline.indexOf(`pod_deleted:${lease1ProviderId}`);
+    const acquire2Idx = f.timeline.indexOf(`acquire:${persistedLease2.providerLeaseId}`);
+    const export2Idx = f.timeline.indexOf(`workspace_export:${persistedLease2.providerLeaseId}`);
+    const release2Idx = f.timeline.indexOf(`release:${persistedLease2.providerLeaseId}:destroyed`);
+    expect(acquire1Idx).toBeGreaterThan(-1);
+    expect(delete1Idx).toBeGreaterThan(acquire1Idx);
+    expect(export1Idx).toBeGreaterThan(delete1Idx);
+    expect(release1Idx).toBeGreaterThan(export1Idx);
+    expect(acquire2Idx).toBeGreaterThan(release1Idx);
+    expect(export2Idx).toBeGreaterThan(acquire2Idx);
+    expect(release2Idx).toBeGreaterThan(export2Idx);
 
     // Final host git history contains baseline -> Run 1's unpushed commit -> Run 2's completion commit.
-    const subjects = git(hostRepo, "log", "--pretty=%s", "-3").split("\n");
+    const subjects = git(f.hostRepo, "log", "--pretty=%s", "-3").split("\n");
     expect(subjects).toEqual([
       "feat: completed on new sandbox lease",
       "feat: unpushed progress before pod preemption",
       "chore: initial baseline",
     ]);
-    expect(readFileSync(path.join(hostRepo, "app.txt"), "utf8")).toBe(
+    expect(readFileSync(path.join(f.hostRepo, "app.txt"), "utf8")).toBe(
       "base-line\nmid-run-unpushed-commit\ncontinued-on-new-lease\n",
     );
-    expect(readFileSync(path.join(hostRepo, "notes", "wip.txt"), "utf8")).toBe("uncommitted-scratch-note\n");
-  }, 60_000);
+    expect(readFileSync(path.join(f.hostRepo, "notes", "wip.txt"), "utf8")).toBe("uncommitted-scratch-note\n");
+    expect(coordinatorErrors).toEqual([]);
+  }, 150_000);
 
-  it("refuses a controller-replaced same-name pod on reusable-lease retry, preserves the failure budget, and provisions a fresh lease", async () => {
+  it("refuses controller-replaced same-name pods on reusable-lease resume and mid-run exec, preserves the failure budget, and completes the automatic retry on a fresh lease", async () => {
     const f = await setupEnvironment({ reuseLease: true, issuePrefix: "PLR2" });
-    const { hostRepo } = makeHostGitRepo(f.rootDir);
+    const dispatchedRunIds: string[] = [];
+    let lease2ProviderId = "";
+    let pod2Uid = "";
+    let replacementUid2 = "";
+
+    // Turn 0: succeeds on reusable Lease 1 so Lease 1 is returned to the reusable pool (`status: "released"`).
+    adapterExecute.mockImplementationOnce(async (ctx) => {
+      dispatchedRunIds.push(ctx.runId);
+      const target = requireSandboxTarget(ctx.executionTarget);
+      const proc = await target.runner!.execute({
+        command: "sh",
+        args: ["-c", "echo warm-seed-turn"],
+        cwd: target.remoteCwd,
+        env: {},
+        timeoutMs: 10_000,
+        onLog: ctx.onLog,
+      });
+      expect(proc.exitCode).toBe(0);
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+      return { exitCode: 0, signal: null, timedOut: false };
+    });
+
+    const run0 = await f.heartbeat.wakeup(f.agentId, {
+      source: "assignment",
+      triggerDetail: "manual",
+      contextSnapshot: { issueId: f.issueId, projectId: f.projectId },
+    });
+    expect(run0).not.toBeNull();
+    await vi.waitFor(async () => expect((await f.heartbeat.getRun(run0!.id))?.status).toBe("succeeded"), {
+      timeout: 30_000,
+    });
+    await drainHeartbeatRunsToQuiescence(db, f.heartbeat);
+
+    const lease1 = (await f.leaseOf(run0!.id))!;
+    const lease1ProviderId = lease1.providerLeaseId!;
+    const pod1Uid = (lease1.metadata as { podUid?: string }).podUid!;
+    expect(lease1).toMatchObject({ status: "released", cleanupStatus: "success", leasePolicy: "reuse_by_environment" });
+
+    // Between turns, the controller abruptly replaces Pod 1 under the SAME name with an empty replacement pod.
+    const replacementUid1 = f.cluster.abruptlyReplacePodWithSameName(lease1ProviderId);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+
+    // Turn 1: heartbeatService attempts to resume reusable Lease 1 -> provider refuses the replaced UID ->
+    // server destroys Lease 1 and provisions fresh Lease 2. Then mid-run on Lease 2, the controller abruptly
+    // replaces Pod 2 under the same name -> runner refuses exec (`execCalls === 0`) and returns `sandbox_lost`.
+    adapterExecute.mockImplementationOnce(async (ctx) => {
+      dispatchedRunIds.push(ctx.runId);
+      const target = requireSandboxTarget(ctx.executionTarget);
+      const leaseRow = (await f.leaseOf(ctx.runId))!;
+      lease2ProviderId = leaseRow.providerLeaseId!;
+      pod2Uid = (leaseRow.metadata as { podUid?: string }).podUid!;
+
+      replacementUid2 = f.cluster.abruptlyReplacePodWithSameName(lease2ProviderId);
+
+      const proc = await target.runner!.execute({
+        command: "sh",
+        args: ["-c", "echo should-not-run-in-replacement"],
+        cwd: target.remoteCwd,
+        env: {},
+        timeoutMs: 10_000,
+        onLog: ctx.onLog,
+      });
+      expect(proc.exitCode).toBeNull();
+      expect(proc.errorCode).toBe(SANDBOX_LOST_CODE);
+      expect(f.cluster.podsByLeaseId.get(lease2ProviderId)!.execCalls).toBe(0);
+      return {
+        exitCode: proc.exitCode,
+        signal: proc.signal,
+        timedOut: proc.timedOut,
+        errorCode: proc.errorCode,
+      };
+    });
+
+    // Turn 2 (promoted & started automatically by registerRunDispatchWork): runs on fresh Lease 3 and succeeds.
+    adapterExecute.mockImplementationOnce(async (ctx) => {
+      dispatchedRunIds.push(ctx.runId);
+      const target = requireSandboxTarget(ctx.executionTarget);
+      const proc = await target.runner!.execute({
+        command: "sh",
+        args: ["-c", "echo recovered-on-lease-3"],
+        cwd: target.remoteCwd,
+        env: {},
+        timeoutMs: 10_000,
+        onLog: ctx.onLog,
+      });
+      expect(proc.exitCode).toBe(0);
+      expect(proc.stdout.trim()).toBe("recovered-on-lease-3");
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+      return { exitCode: 0, signal: null, timedOut: false };
+    });
 
     // Exhaust the 2 transient failure retries beforehand to prove sandbox_lost_wait
     // uses its own capacity-waiting lane without spending the failure budget.
-    const [run1WithSpentTransient] = await db
-      .update(heartbeatRuns)
-      .set({
-        contextSnapshot: {
-          issueId: f.issueId,
-          wakeReason: "issue_assigned",
-          executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 },
-        },
-      })
-      .where(eq(heartbeatRuns.id, f.run1Id))
-      .returning();
-
-    const acquired1 = await f.envOrchestrator.acquireForRun({
-      companyId: f.companyId,
-      selectedEnvironmentId: f.environmentId,
-      localEnvironmentId: f.localEnvironmentId,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: f.run1Id,
-      agentId: f.agentId,
-      persistedExecutionWorkspace: null,
-      executionWorkspaceSettings: null,
-    });
-    const lease1ProviderId = acquired1.lease.providerLeaseId!;
-    const pod1Uid = (acquired1.lease.metadata as { podUid?: string }).podUid!;
-
-    const realized1 = await f.envOrchestrator.realizeForRun({
-      companyId: f.companyId,
-      environment: acquired1.environment,
-      lease: acquired1.lease,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: f.run1Id,
-      executionWorkspace: makeRealizedWorkspace(hostRepo),
-      effectiveExecutionWorkspaceMode: null,
-      persistedExecutionWorkspace: null,
-    });
-    const target1 = requireSandboxTarget(realized1.executionTarget);
-    const runner1 = target1.runner!;
-
-    // Controller abruptly replaces Pod 1 under the SAME name with an empty replacement pod.
-    const replacementUid = f.cluster.abruptlyReplacePodWithSameName(lease1ProviderId);
-
-    let run1Stderr = "";
-    const lostProc = await runner1.execute({
-      command: "sh",
-      args: ["-c", "echo should-not-run-in-replacement"],
-      cwd: target1.remoteCwd,
-      env: {},
-      timeoutMs: 10_000,
-      onLog: async (stream, chunk) => {
-        if (stream === "stderr") run1Stderr += chunk;
+    const run1 = await f.heartbeat.wakeup(f.agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      contextSnapshot: {
+        issueId: f.issueId,
+        projectId: f.projectId,
+        executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 },
       },
     });
-    expect(lostProc.exitCode).toBeNull();
-    expect(lostProc.errorCode).toBe(SANDBOX_LOST_CODE);
-    expect(run1Stderr).toContain(SANDBOX_LOST_MARKER);
-    expect(run1Stderr).toContain(`was replaced (uid ${pod1Uid} -> ${replacementUid})`);
-    expect(f.cluster.podsByLeaseId.get(lease1ProviderId)!.execCalls).toBe(0);
+    expect(run1).not.toBeNull();
 
-    // On a reusable-lease environment, releasing Lease 1 marks it released in DB
-    // without calling provider release (leaving the Sandbox CR alive with the replaced pod).
-    await f.envOrchestrator.releaseForRun({
-      heartbeatRunId: f.run1Id,
-      companyId: f.companyId,
-      agentId: f.agentId,
-      status: "released",
+    await vi.waitFor(async () => expect((await f.heartbeat.getRun(run1!.id))?.status).toBe("failed"), {
+      timeout: 30_000,
     });
+    await f.heartbeat.drainActiveRunExecutions();
 
-    await f.completion.completeRun(
-      await buildCompletionInput({
-        run: run1WithSpentTransient!,
-        agent: f.agent,
-        issueId: f.issueId,
-        stdoutExcerpt: lostProc.stdout,
-        stderrExcerpt: run1Stderr,
-        adapterResult: {
-          exitCode: lostProc.exitCode,
-          signal: lostProc.signal,
-          timedOut: lostProc.timedOut,
-          errorCode: lostProc.errorCode,
-        },
+    // Assert Lease 1's replaced pod was refused on resume and destroyed before Lease 2 was acquired.
+    expect(f.cluster.resumeAttempts).toContainEqual(
+      expect.objectContaining({
+        providerLeaseId: lease1ProviderId,
+        expectedPodUid: pod1Uid,
+        outcome: expect.stringContaining(`was replaced (uid ${pod1Uid} -> ${replacementUid1})`),
       }),
     );
+    expect(f.cluster.destroyedLeaseIds).toContain(lease1ProviderId);
+    expect(lease2ProviderId).not.toBe(lease1ProviderId);
+    expect(pod2Uid).not.toBe(pod1Uid);
+    expect(pod2Uid).not.toBe(replacementUid1);
 
-    const [scheduledRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.run1Id));
+    // Assert Turn 1 settled as `sandbox_lost` and scheduled Turn 2 on `sandbox_lost_wait`
+    // without charging transient `failureRetries`.
+    expect(await f.heartbeat.getRun(run1!.id)).toMatchObject({ status: "failed", errorCode: SANDBOX_LOST_CODE });
+    let scheduledRun2: typeof heartbeatRuns.$inferSelect | undefined;
+    await vi.waitFor(async () => {
+      [scheduledRun2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run1!.id));
+      expect(scheduledRun2?.status).toBe("scheduled_retry");
+    }, { timeout: 15_000 });
     expect(scheduledRun2).toMatchObject({
       status: "scheduled_retry",
       scheduledRetryReason: SANDBOX_LOST_RETRY.retryReason,
       scheduledRetryAttempt: 1,
     });
-    // Transient failure budget was NOT charged by sandbox_lost_wait.
     expect(scheduledRun2!.contextSnapshot).toMatchObject({
       wakeReason: SANDBOX_LOST_RETRY.wakeReason,
       executionRetryAccounting: { failureRetries: 2 },
     });
 
-    const dueAt = new Date(scheduledRun2!.scheduledRetryAt!.getTime() + 1_000);
-    expect((await f.retries.promoteDueScheduledRetries(dueAt)).promoted).toBe(1);
-    const [run2] = await db
-      .update(heartbeatRuns)
-      .set({ status: "running", startedAt: dueAt })
-      .where(eq(heartbeatRuns.id, scheduledRun2!.id))
-      .returning();
+    // Trigger automatic promotion + queued-run startup through registerRunDispatchWork.
+    await f.triggerDueRetry(scheduledRun2!.id);
 
-    // Run 2 tries to resume reusable Lease 1 -> provider refuses the replaced UID ->
-    // server expires Lease 1 and automatically acquires a fresh Lease 2 on a new pod.
-    const acquired2 = await f.envOrchestrator.acquireForRun({
-      companyId: f.companyId,
-      selectedEnvironmentId: f.environmentId,
-      localEnvironmentId: f.localEnvironmentId,
-      adapterType: "codex_local",
-      issueId: f.issueId,
-      heartbeatRunId: run2!.id,
-      agentId: f.agentId,
-      persistedExecutionWorkspace: null,
-      executionWorkspaceSettings: null,
+    await vi.waitFor(async () => expect((await f.heartbeat.getRun(scheduledRun2!.id))?.status).toBe("succeeded"), {
+      timeout: 45_000,
     });
-    expect(f.cluster.resumeAttempts).toContainEqual(
-      expect.objectContaining({
-        providerLeaseId: lease1ProviderId,
-        expectedPodUid: pod1Uid,
-        outcome: expect.stringContaining(`was replaced (uid ${pod1Uid} -> ${replacementUid})`),
-      }),
-    );
-    expect(f.cluster.destroyedLeaseIds).toContain(lease1ProviderId);
-    expect(acquired2.lease.id).not.toBe(acquired1.lease.id);
-    expect(acquired2.lease.providerLeaseId).not.toBe(lease1ProviderId);
-    const pod2Uid = (acquired2.lease.metadata as { podUid?: string }).podUid!;
-    expect(pod2Uid).not.toBe(pod1Uid);
-    expect(pod2Uid).not.toBe(replacementUid);
-  }, 60_000);
+    await drainHeartbeatRunsToQuiescence(db, f.heartbeat);
+
+    expect(dispatchedRunIds).toEqual([run0!.id, run1!.id, scheduledRun2!.id]);
+    const lease3 = (await f.leaseOf(scheduledRun2!.id))!;
+    expect(lease3.id).not.toBe(lease1.id);
+    expect(lease3.providerLeaseId).not.toBe(lease1ProviderId);
+    expect(lease3.providerLeaseId).not.toBe(lease2ProviderId);
+    const pod3Uid = (lease3.metadata as { podUid?: string }).podUid!;
+    expect(pod3Uid).not.toBe(pod1Uid);
+    expect(pod3Uid).not.toBe(replacementUid1);
+    expect(pod3Uid).not.toBe(pod2Uid);
+    expect(pod3Uid).not.toBe(replacementUid2);
+    expect(coordinatorErrors).toEqual([]);
+  }, 150_000);
 });
