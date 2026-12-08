@@ -64,12 +64,11 @@ export function queuedRunDispatchClass(run: QueuedRunDispatchFacts, now: Date): 
   return "work";
 }
 
-// System recovery sits below all other work and never ages out of it: a
-// person's run always goes first, and recovery takes only its share of the
-// starts that would otherwise go to agent work.
+// Within a severity band (`priorityRank`), person work goes first, agent work
+// next, and system recovery sits below both: recovery takes only its share of
+// starts within the highest ready priority band.
 const CLASS_TIER: Record<QueuedRunDispatchClass, number> = { person: 0, work: 1, recovery: 2, recovery_backlog: 3 };
 const NOT_READY_RANK = 3;
-const NOT_READY_TIER = 4;
 
 const isReady = (run: QueuedRunDispatchFacts) => run.readinessRank < NOT_READY_RANK;
 const isPersonRun = (run: QueuedRunDispatchFacts, now: Date) => queuedRunDispatchClass(run, now) === "person";
@@ -77,6 +76,15 @@ const holdsRecoveryShare = (run: QueuedRunDispatchFacts) => isReady(run) && !isS
 /** A run a person asked for, or any run on a task tree a person created. */
 const isPersonWaitingRun = (run: QueuedRunDispatchFacts, now: Date) => Boolean(run.personTask) || isPersonRun(run, now);
 const isOldestShareEligible = (run: QueuedRunDispatchFacts) => isReady(run) && !run.shareDeferred;
+
+/** Lowest (most urgent) priorityRank among ready runs, or null when none are ready. */
+export function highestReadyPriorityRank<T extends QueuedRunDispatchFacts>(runs: readonly T[]): number | null {
+  let best = Infinity;
+  for (const run of runs) {
+    if (isReady(run) && run.priorityRank < best) best = run.priorityRank;
+  }
+  return Number.isFinite(best) ? best : null;
+}
 
 export type QueuedRunDispatchInput = { now: Date; startsSinceRecovery: number; startsSinceOldest?: number };
 
@@ -95,19 +103,18 @@ export function oldestReadyQueuedRun<T extends QueuedRunDispatchFacts>(runs: rea
 }
 
 /**
- * The run the oldest-run share serves next: the longest-waiting run past the
- * aging bound that a person asked for or whose task a person created (a
- * system continuation of a person's stalled task included), else the
- * longest-waiting agent-work run past it. Other system recovery is never
- * served by this share; it has its own.
- *
- * So such a run that has waited past the bound starts within
- * OLDEST_DISPATCH_SHARE x (aged person-task runs queued before it + 1) starts,
- * however much newer or higher-priority work arrives. Waiting never fails or
- * cancels it; it only moves it forward.
+ * The run the oldest-run share serves next within the highest ready severity
+ * band (`highestReadyPriorityRank`): the longest-waiting run past the aging
+ * bound that a person asked for or whose task a person created (a system
+ * continuation of a person's stalled task included), else the longest-waiting
+ * agent-work run past it in that same severity band. Lower-priority runs never
+ * steal a turn from higher-priority ready work, and other system recovery has
+ * its own share.
  */
 export function oldestShareCandidate<T extends QueuedRunDispatchFacts>(runs: readonly T[], now: Date): T | null {
-  const aged = (run: T) => hasQueuedRunAged(run, now);
+  const topPriority = highestReadyPriorityRank(runs);
+  if (topPriority === null) return null;
+  const aged = (run: T) => run.priorityRank === topPriority && hasQueuedRunAged(run, now);
   return oldestReadyQueuedRun(runs, run => aged(run) && isPersonWaitingRun(run, now))
     ?? oldestReadyQueuedRun(runs, run => aged(run) && !isSystemRecoveryRun(run));
 }
@@ -138,7 +145,10 @@ function servesOldestShare(started: { createdAt: Date; personWaiting: boolean },
 
 /** Where the start history must reach back to for `dispatchCountersFromStarts`, or null when no counter needs it. */
 export function dispatchHistoryStart<T extends QueuedRunDispatchFacts>(runs: readonly T[], now: Date): Date | null {
-  const recovery = runs.filter(run => isSystemRecoveryRun(run));
+  const topPriority = highestReadyPriorityRank(runs);
+  const recovery = topPriority === null
+    ? []
+    : runs.filter(run => isReady(run) && run.priorityRank === topPriority && isSystemRecoveryRun(run));
   const countsRecovery = recovery.length > 0 && recovery.length < runs.length;
   const candidate = runs.length > 1 ? oldestShareCandidate(runs, now) : null;
   const at = Math.min(countsRecovery ? Math.min(...recovery.map(run => run.createdAt.getTime())) : Infinity,
@@ -156,7 +166,10 @@ export function dispatchHistoryStart<T extends QueuedRunDispatchFacts>(runs: rea
 export function dispatchCountersFromStarts<T extends QueuedRunDispatchFacts>(runs: readonly T[],
   recentStarts: readonly QueuedRunStart[], now: Date): Pick<QueuedRunDispatchInput, "startsSinceRecovery" | "startsSinceOldest"> {
   const startsSince = (at: number) => recentStarts.filter(start => !start.startedAt || start.startedAt.getTime() >= at);
-  const recovery = runs.filter(run => isSystemRecoveryRun(run));
+  const topPriority = highestReadyPriorityRank(runs);
+  const recovery = topPriority === null
+    ? []
+    : runs.filter(run => isReady(run) && run.priorityRank === topPriority && isSystemRecoveryRun(run));
   let startsSinceRecovery = 0;
   if (recovery.length > 0 && recovery.length < runs.length) {
     const starts = startsSince(Math.min(...recovery.map(run => run.createdAt.getTime()))).slice(0, RECOVERY_DISPATCH_SHARE);
@@ -175,16 +188,17 @@ export function dispatchCountersFromStarts<T extends QueuedRunDispatchFacts>(run
 }
 
 function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], now: Date): T[] {
+  const readyGroup = (run: T) => (isReady(run) ? 0 : 1);
   const tier = (run: T) => {
-    if (!isReady(run)) return NOT_READY_TIER;
     const runClass = queuedRunDispatchClass(run, now);
     // Old backlog that has waited past the aging bound rejoins the other recovery, never more.
     return runClass === "recovery_backlog" && hasQueuedRunAged(run, now) ? CLASS_TIER.recovery : CLASS_TIER[runClass];
   };
   return [...runs].sort((left, right) =>
-    tier(left) - tier(right)
-    || left.readinessRank - right.readinessRank
+    readyGroup(left) - readyGroup(right)
     || left.priorityRank - right.priorityRank
+    || tier(left) - tier(right)
+    || left.readinessRank - right.readinessRank
     || left.createdAt.getTime() - right.createdAt.getTime());
 }
 
@@ -200,14 +214,18 @@ export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
       if (!remaining.length) return null;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
       if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
-      // Recovery's share comes out of agent work, never out of the turn of a run a person asked for.
-      const personWaiting = remaining.some(holdsRecoveryShare);
-      // The share goes to the longest-waiting recovery run once one has waited
-      // past the aging bound, so fresh recovery cannot keep an old one waiting.
-      const agedRecovery = oldestReadyQueuedRun(remaining, run => isSystemRecoveryRun(run) && hasQueuedRunAged(run, input.now));
-      const recoveryIndex = personWaiting || sinceRecovery < RECOVERY_DISPATCH_SHARE - 1 ? -1
+      const topPriority = highestReadyPriorityRank(remaining);
+      // Recovery's share applies within the highest ready severity band and
+      // never preempts a person-requested run in that band.
+      const personWaiting = topPriority !== null && remaining.some(run => run.priorityRank === topPriority && holdsRecoveryShare(run));
+      // Within the highest ready severity band, the share goes to the
+      // longest-waiting recovery run once one has waited past the aging bound.
+      const agedRecovery = topPriority === null
+        ? null
+        : oldestReadyQueuedRun(remaining, run => run.priorityRank === topPriority && isSystemRecoveryRun(run) && hasQueuedRunAged(run, input.now));
+      const recoveryIndex = topPriority === null || personWaiting || sinceRecovery < RECOVERY_DISPATCH_SHARE - 1 ? -1
         : agedRecovery ? remaining.indexOf(agedRecovery)
-        : remaining.findIndex(run => isReady(run) && isSystemRecoveryRun(run));
+        : remaining.findIndex(run => isReady(run) && run.priorityRank === topPriority && isSystemRecoveryRun(run));
       return remaining.splice(recoveryIndex < 0 ? 0 : recoveryIndex, 1)[0]!;
     },
     claimed(run: T) {
@@ -247,7 +265,6 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
   const now = input.now;
   const order = sortForDispatch(runs, now);
   const removed = new Uint8Array(order.length);
-  const indexes = (include: (run: T) => boolean) => order.map((_, index) => index).filter(index => include(order[index]!));
   // Oldest first; ties keep dispatch order, as oldestReadyQueuedRun keeps the first of equal ages.
   const byAge = (list: number[]) =>
     list.sort((left, right) => order[left]!.createdAt.getTime() - order[right]!.createdAt.getTime() || left - right);
@@ -263,27 +280,69 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
     const index = next();
     return index >= 0 && hasQueuedRunAged(order[index]!, now) ? index : -1;
   };
-  const oldestPersonWaiting = agedFirst(cursor(byAge(indexes(run => isOldestShareEligible(run) && isPersonWaitingRun(run, now)))));
-  const oldestWork = agedFirst(cursor(byAge(indexes(run => isOldestShareEligible(run) && !isSystemRecoveryRun(run)))));
-  const oldestShare = () => { const person = oldestPersonWaiting(); return person >= 0 ? person : oldestWork(); };
-  const oldestRecovery = agedFirst(cursor(byAge(indexes(run => isOldestShareEligible(run) && isSystemRecoveryRun(run)))));
-  const firstRecovery = cursor(indexes(run => isReady(run) && isSystemRecoveryRun(run)));
+  type PriorityCursors = {
+    oldestPersonWaiting: () => number;
+    oldestWork: () => number;
+    oldestRecovery: () => number;
+    firstRecovery: () => number;
+    readyPeople: number;
+  };
+  const buckets = new Map<number, {
+    personWaiting: number[];
+    work: number[];
+    agedRecovery: number[];
+    recovery: number[];
+    readyPeople: number;
+  }>();
+  for (let index = 0; index < order.length; index += 1) {
+    const run = order[index]!;
+    if (!isReady(run)) continue;
+    let bucket = buckets.get(run.priorityRank);
+    if (!bucket) {
+      bucket = { personWaiting: [], work: [], agedRecovery: [], recovery: [], readyPeople: 0 };
+      buckets.set(run.priorityRank, bucket);
+    }
+    const eligible = isOldestShareEligible(run);
+    const recovery = isSystemRecoveryRun(run);
+    if (eligible && isPersonWaitingRun(run, now)) bucket.personWaiting.push(index);
+    if (eligible && !recovery) bucket.work.push(index);
+    if (eligible && recovery) bucket.agedRecovery.push(index);
+    if (recovery) bucket.recovery.push(index);
+    if (holdsRecoveryShare(run)) bucket.readyPeople += 1;
+  }
+  const cursorsByPriority = new Map<number, PriorityCursors>();
+  for (const [priorityRank, bucket] of buckets) {
+    cursorsByPriority.set(priorityRank, {
+      oldestPersonWaiting: agedFirst(cursor(byAge(bucket.personWaiting))),
+      oldestWork: agedFirst(cursor(byAge(bucket.work))),
+      oldestRecovery: agedFirst(cursor(byAge(bucket.agedRecovery))),
+      firstRecovery: cursor(bucket.recovery),
+      readyPeople: bucket.readyPeople,
+    });
+  }
   const head = cursor(order.map((_, index) => index));
-  let readyPeople = order.filter(holdsRecoveryShare).length;
   let sinceRecovery = input.startsSinceRecovery;
   let sinceOldest = input.startsSinceOldest ?? 0;
   const result: T[] = [];
   while (result.length < order.length) {
-    const candidate = oldestShare();
+    const first = head();
+    const firstRun = order[first]!;
+    const band = isReady(firstRun) ? cursorsByPriority.get(firstRun.priorityRank) : undefined;
+    const candidate = band
+      ? (() => { const person = band.oldestPersonWaiting(); return person >= 0 ? person : band.oldestWork(); })()
+      : -1;
     let pick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
-    if (pick < 0 && readyPeople === 0 && sinceRecovery >= RECOVERY_DISPATCH_SHARE - 1) {
-      pick = oldestRecovery();
-      if (pick < 0) pick = firstRecovery();
+    if (pick < 0 && band && band.readyPeople === 0 && sinceRecovery >= RECOVERY_DISPATCH_SHARE - 1) {
+      pick = band.oldestRecovery();
+      if (pick < 0) pick = band.firstRecovery();
     }
-    if (pick < 0) pick = head();
+    if (pick < 0) pick = first;
     removed[pick] = 1;
     const run = order[pick]!;
-    if (holdsRecoveryShare(run)) readyPeople -= 1;
+    if (holdsRecoveryShare(run)) {
+      const runBand = cursorsByPriority.get(run.priorityRank);
+      if (runBand) runBand.readyPeople -= 1;
+    }
     result.push(run);
     sinceRecovery = countsAsRecoveryStart(run) ? 0 : sinceRecovery + 1;
     sinceOldest = candidate < 0 || servesOldestShare({ createdAt: run.createdAt, personWaiting: isPersonWaitingRun(run, now) },

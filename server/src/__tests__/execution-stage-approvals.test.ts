@@ -6,11 +6,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
+  approvals,
   companies,
   companyMemberships,
   createDb,
   externalObjects,
   getEmbeddedPostgresTestSupport,
+  issueApprovals,
   issueComments,
   issueExecutionDecisions,
   issueWorkProducts,
@@ -105,6 +107,8 @@ describePostgres("unified execution-stage approvals", () => {
   async function seedPendingBoardIssue(opts: {
     identifier: string;
     title: string;
+    priority?: "critical" | "high" | "medium" | "low";
+    reviewCreatedAt?: Date;
     withPrWorkProduct?: boolean;
     stageParticipantType?: "user" | "agent";
     status?: string;
@@ -167,7 +171,7 @@ describePostgres("unified execution-stage approvals", () => {
       identifier: opts.identifier,
       title: opts.title,
       description: opts.description ?? `PR link: https://github.com/acme/platform/pull/42`,
-      priority: "high",
+      priority: opts.priority ?? "high",
       status: (opts.status ?? "in_review") as any,
       assigneeUserId: participantType === "user" ? "board-user-1" : null,
       assigneeAgentId: participantType === "agent" ? reviewerId : null,
@@ -198,6 +202,7 @@ describePostgres("unified execution-stage approvals", () => {
       actorUserId: null,
       outcome: "approved",
       body: brief,
+      ...(opts.reviewCreatedAt ? { createdAt: opts.reviewCreatedAt } : {}),
     });
 
     if (opts.withPrWorkProduct) {
@@ -992,6 +997,175 @@ describePostgres("unified execution-stage approvals", () => {
     } finally {
       await db.delete(issues).where(eq(issues.id, exhaustedId));
       await db.delete(issues).where(eq(issues.id, humanRereviewId));
+    }
+  });
+
+  it("orders unified pending Board approvals severity-first across regular issue-linked approvals, execution-stage approvals, and unlinked approvals (APP-5527)", async () => {
+    const stageLowOld = await seedPendingBoardIssue({
+      identifier: "AP-501",
+      title: "Old low stage approval",
+      priority: "low",
+      reviewCreatedAt: new Date("2026-11-01T00:00:00Z"),
+    });
+    const stageHighNew = await seedPendingBoardIssue({
+      identifier: "AP-502",
+      title: "New high stage approval",
+      priority: "high",
+      reviewCreatedAt: new Date("2026-11-10T00:00:00Z"),
+    });
+    const stageCritNew = await seedPendingBoardIssue({
+      identifier: "AP-503",
+      title: "New critical stage approval",
+      priority: "critical",
+      reviewCreatedAt: new Date("2026-11-12T00:00:00Z"),
+    });
+
+    const regularCritIssueId = randomUUID();
+    const regularHighIssueId = randomUUID();
+    const regularMedIssueId = randomUUID();
+    const regularLowIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: regularCritIssueId, companyId, projectId, identifier: "AP-510", title: "Critical outage", priority: "critical", status: "in_review" },
+      { id: regularHighIssueId, companyId, projectId, identifier: "AP-511", title: "High bug", priority: "high", status: "in_review" },
+      { id: regularMedIssueId, companyId, projectId, identifier: "AP-512", title: "Medium task", priority: "medium", status: "in_review" },
+      { id: regularLowIssueId, companyId, projectId, identifier: "AP-513", title: "Low cleanup", priority: "low", status: "in_review" },
+    ]);
+
+    const regUnlinkedId = randomUUID();
+    const regMedId = randomUUID();
+    const regHighMultiId = randomUUID();
+    const regCritId = randomUUID();
+    const resolvedCritId = randomUUID();
+    const resolvedLowNewerId = randomUUID();
+
+    await db.insert(approvals).values([
+      {
+        id: regUnlinkedId,
+        companyId,
+        type: "hire_agent",
+        status: "pending",
+        payload: { name: "Old Unlinked Hire" },
+        createdAt: new Date("2026-10-15T00:00:00Z"),
+        updatedAt: new Date("2026-10-15T00:00:00Z"),
+      },
+      {
+        id: regMedId,
+        companyId,
+        type: "approve_ceo_strategy",
+        status: "pending",
+        payload: { title: "Old Medium Regular Approval" },
+        createdAt: new Date("2026-10-20T00:00:00Z"),
+        updatedAt: new Date("2026-10-20T00:00:00Z"),
+      },
+      {
+        // Linked to both a low and a high issue: highest linked severity ("high") must win.
+        id: regHighMultiId,
+        companyId,
+        type: "approve_ceo_strategy",
+        status: "pending",
+        payload: { title: "Older High Multi-Issue Approval" },
+        createdAt: new Date("2026-11-05T00:00:00Z"),
+        updatedAt: new Date("2026-11-05T00:00:00Z"),
+      },
+      {
+        id: regCritId,
+        companyId,
+        type: "approve_ceo_strategy",
+        status: "pending",
+        payload: { title: "Older Critical Regular Approval" },
+        createdAt: new Date("2026-11-09T00:00:00Z"),
+        updatedAt: new Date("2026-11-09T00:00:00Z"),
+      },
+      {
+        id: resolvedCritId,
+        companyId,
+        type: "approve_ceo_strategy",
+        status: "approved",
+        payload: { title: "Resolved Critical Older" },
+        createdAt: new Date("2026-11-01T00:00:00Z"),
+        updatedAt: new Date("2026-11-02T00:00:00Z"),
+      },
+      {
+        id: resolvedLowNewerId,
+        companyId,
+        type: "approve_ceo_strategy",
+        status: "approved",
+        payload: { title: "Resolved Low Newer" },
+        createdAt: new Date("2026-11-14T00:00:00Z"),
+        updatedAt: new Date("2026-11-15T00:00:00Z"),
+      },
+    ]);
+
+    await db.insert(issueApprovals).values([
+      { companyId, issueId: regularMedIssueId, approvalId: regMedId },
+      { companyId, issueId: regularLowIssueId, approvalId: regHighMultiId },
+      { companyId, issueId: regularHighIssueId, approvalId: regHighMultiId },
+      { companyId, issueId: regularCritIssueId, approvalId: regCritId },
+      { companyId, issueId: regularCritIssueId, approvalId: resolvedCritId },
+      { companyId, issueId: regularLowIssueId, approvalId: resolvedLowNewerId },
+    ]);
+
+    try {
+      const pendingRes = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
+      expect(pendingRes.status).toBe(200);
+      const pendingItems = pendingRes.body as Array<{ id: string; linkedIssuePriority?: string | null }>;
+      expect(pendingItems.map((entry) => entry.id)).toEqual([
+        regCritId,
+        stageCritNew.approvalId,
+        regHighMultiId,
+        stageHighNew.approvalId,
+        regMedId,
+        stageLowOld.approvalId,
+        regUnlinkedId,
+      ]);
+      expect(pendingItems.map((entry) => entry.linkedIssuePriority)).toEqual([
+        "critical",
+        "critical",
+        "high",
+        "high",
+        "medium",
+        "low",
+        null,
+      ]);
+
+      // Full list (no status filter): pending items severity-first, followed by resolved history newest-first.
+      const allRes = await request(app).get(`/api/companies/${companyId}/approvals`);
+      expect(allRes.status).toBe(200);
+      const allItems = allRes.body as Array<{ id: string }>;
+      expect(allItems.map((entry) => entry.id)).toEqual([
+        regCritId,
+        stageCritNew.approvalId,
+        regHighMultiId,
+        stageHighNew.approvalId,
+        regMedId,
+        stageLowOld.approvalId,
+        regUnlinkedId,
+        resolvedLowNewerId,
+        resolvedCritId,
+      ]);
+
+      // Resolved-only filter keeps history newest-first.
+      const approvedRes = await request(app).get(`/api/companies/${companyId}/approvals?status=approved`);
+      expect(approvedRes.status).toBe(200);
+      expect((approvedRes.body as Array<{ id: string }>).map((entry) => entry.id)).toEqual([
+        resolvedLowNewerId,
+        resolvedCritId,
+      ]);
+    } finally {
+      for (const id of [regUnlinkedId, regMedId, regHighMultiId, regCritId, resolvedCritId, resolvedLowNewerId]) {
+        await db.delete(approvals).where(eq(approvals.id, id));
+      }
+      for (const id of [
+        stageLowOld.issueId,
+        stageHighNew.issueId,
+        stageCritNew.issueId,
+        regularCritIssueId,
+        regularHighIssueId,
+        regularMedIssueId,
+        regularLowIssueId,
+      ]) {
+        await db.delete(issues).where(eq(issues.id, id));
+      }
     }
   });
 });

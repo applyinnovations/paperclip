@@ -501,7 +501,7 @@ export interface ApprovalListEntry {
 }
 
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
-const UNKNOWN_PRIORITY_RANK = 2.5;
+const UNKNOWN_PRIORITY_RANK = 4;
 
 function toMs(value: Date | string | null | undefined): number {
   if (!value) return 0;
@@ -533,10 +533,14 @@ export function buildApprovalListEntry(approval: Approval): ApprovalListEntry {
       .filter(Boolean)
       .join("\n")
       .toLowerCase();
-    const priority = (payload.priority in PRIORITY_RANK ? payload.priority : null) as ApprovalPriorityFilter | null;
+    const rawStagePriority =
+      typeof approval.linkedIssuePriority === "string"
+        ? approval.linkedIssuePriority
+        : payload.priority;
+    const priority = (rawStagePriority in PRIORITY_RANK ? rawStagePriority : null) as ApprovalPriorityFilter | null;
     return {
       approval,
-      priorityRank: PRIORITY_RANK[payload.priority] ?? UNKNOWN_PRIORITY_RANK,
+      priorityRank: PRIORITY_RANK[rawStagePriority] ?? UNKNOWN_PRIORITY_RANK,
       priority,
       projectKey,
       projectLabel,
@@ -548,7 +552,7 @@ export function buildApprovalListEntry(approval: Approval): ApprovalListEntry {
   }
   const p = (payload ?? {}) as Record<string, unknown>;
   const str = (v: unknown) => (typeof v === "string" ? v : null);
-  const rawPriority = str(p.priority);
+  const rawPriority = str(approval.linkedIssuePriority) ?? str(p.priority);
   const searchText = [
     approval.id,
     approval.type.replace(/_/g, " "),

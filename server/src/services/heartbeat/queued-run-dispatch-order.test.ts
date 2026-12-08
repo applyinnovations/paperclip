@@ -129,14 +129,14 @@ describe("queued run dispatch order", () => {
     expect(ordered.map(entry => entry.id)).toEqual([recovery.id, blockedRetry.id]);
   });
 
-  it("keeps the existing readiness, priority and age order within a class", () => {
+  it("orders by priority first, then readiness and age within a class", () => {
     const later = run({ wakeReason: "issue_assigned", createdAt: minutesAgo(1) });
     const earlier = run({ wakeReason: "issue_assigned", createdAt: minutesAgo(5) });
     const urgent = run({ wakeReason: "issue_assigned", priorityRank: 0, createdAt: minutesAgo(1) });
     const inProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(1) });
     const todo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(9) });
     const ordered = orderQueuedRunsForDispatch([todo, later, earlier, urgent, inProgress], { now, startsSinceRecovery: 0 });
-    expect(ordered.map(entry => entry.id)).toEqual([urgent.id, earlier.id, later.id, inProgress.id, todo.id]);
+    expect(ordered.map(entry => entry.id)).toEqual([urgent.id, todo.id, earlier.id, later.id, inProgress.id]);
   });
 
   it("starts an old queued continuation within a bounded number of starts while fresh agent and recovery work keeps arriving", () => {
@@ -157,9 +157,9 @@ describe("queued run dispatch order", () => {
     expect(started.slice(0, position).every(entry => entry.wakeReason === "issue_assigned")).toBe(true);
   });
 
-  it("serves the longest-waiting run once every share even when fresher work outranks it", () => {
+  it("serves the longest-waiting run within the highest ready priority once every share even when fresher work outranks it", () => {
     const people = Array.from({ length: 8 }, () => personRetry());
-    const old = run({ wakeReason: "issue_monitor_due", priorityRank: 3, createdAt: minutesAgo(200) });
+    const old = run({ wakeReason: "issue_monitor_due", priorityRank: 2, createdAt: minutesAgo(200) });
     const ordered = orderQueuedRunsForDispatch([...people, old], { now, startsSinceRecovery: 0, startsSinceOldest: 0 });
     expect(ordered.findIndex(entry => entry.id === old.id)).toBe(OLDEST_DISPATCH_SHARE - 1);
     const due = orderQueuedRunsForDispatch([...people, old], { now, startsSinceRecovery: 0, startsSinceOldest: OLDEST_DISPATCH_SHARE - 1 });
@@ -180,10 +180,10 @@ describe("queued run dispatch order", () => {
     expect(ordered.map(entry => entry.id)).toEqual([fresh.id, aged.id]);
   });
 
-  it("passes the oldest-run share to the next oldest run while the oldest one keeps failing to claim", () => {
+  it("passes the oldest-run share to the next oldest run in the active priority band while the oldest one keeps failing to claim", () => {
     const people = Array.from({ length: 3 }, () => personRetry());
     const stuck = run({ wakeReason: "issue_continuation_needed", createdAt: minutesAgo(300), shareDeferred: true });
-    const next = run({ wakeReason: "issue_monitor_due", priorityRank: 3, createdAt: minutesAgo(200) });
+    const next = run({ wakeReason: "issue_monitor_due", priorityRank: 2, createdAt: minutesAgo(200) });
     const ordered = orderQueuedRunsForDispatch([...people, stuck, next], { now, startsSinceRecovery: 0,
       startsSinceOldest: OLDEST_DISPATCH_SHARE - 1 });
     expect(ordered[0]!.id).toBe(next.id);
@@ -283,16 +283,16 @@ describe("work on a task tree a person created", () => {
     expect(dispatchCountersFromStarts([recovery, ...work], history, now).startsSinceRecovery).toBe(0);
   });
 
-  it("starts another person's new task within the oldest-run share while a deep tree keeps adding in-progress work", () => {
+  it("starts another person's new task within the oldest-run share while a deep tree keeps adding same-priority in-progress work", () => {
     const start = new Date(now.getTime() - 2 * 60 * 60_000);
     const at = (minutes: number) => new Date(start.getTime() + minutes * 60_000);
     let id = 0;
     const treeRun = (minutes: number) => ({ id: `tree-${++id}`, wakeReason: "issue_commented", requestedByUser: false,
-      personTask: true, sourceEndedAt: null, readinessRank: 0, priorityRank: 1, createdAt: at(minutes) });
+      personTask: true, sourceEndedAt: null, readinessRank: 0, priorityRank: 2, createdAt: at(minutes) });
     const otherPerson = { ...newAssignment(0), createdAt: at(0) };
     let pending: QueuedRunDispatchFacts[] = [otherPerson, ...Array.from({ length: 10 }, () => treeRun(0))];
     const started: QueuedRunDispatchFacts[] = [];
-    // One start a minute, and the tree adds two higher-ranked runs for every one that starts.
+    // One start a minute, and the tree adds two higher-ranked (in-progress) runs of the same priority for every one that starts.
     for (let minute = 0; minute < 120 && !started.includes(otherPerson); minute += 1) {
       pending.push(treeRun(minute), treeRun(minute));
       const clock = at(minute);
@@ -367,25 +367,26 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     return started;
   }
 
-  it("starts the oldest run on a task a person is waiting on within the oldest-run share, and never starts recovery while a person waits", () => {
+  it("starts the oldest run on a task a person is waiting on within the oldest-run share at the same severity, and never starts recovery while a person waits", () => {
     const { assignments, waitingPeople, laterPeople, burst } = todaysQueue();
-    const started = dispatchOneAtATime([...burst, ...assignments, ...laterPeople, ...waitingPeople], 40);
-    const position = started.findIndex(entry => entry.run.id === waitingPeople[0]!.id);
+    const highWaitingPeople = waitingPeople.map(entry => ({ ...entry, priorityRank: 1 }));
+    const started = dispatchOneAtATime([...burst, ...assignments, ...laterPeople, ...highWaitingPeople], 40);
+    const position = started.findIndex(entry => entry.run.id === highWaitingPeople[0]!.id);
     expect(position).toBeGreaterThanOrEqual(0);
     expect(position).toBeLessThan(OLDEST_DISPATCH_SHARE);
     // The next one starts within the following share.
-    const second = started.findIndex(entry => entry.run.id === waitingPeople[1]!.id);
+    const second = started.findIndex(entry => entry.run.id === highWaitingPeople[1]!.id);
     expect(second).toBeGreaterThanOrEqual(0);
     expect(second).toBeLessThan(2 * OLDEST_DISPATCH_SHARE);
     const recoveryAheadOfPeople = started.filter(entry => entry.run.wakeReason === "issue_recovery_action_restored" && entry.personWaiting);
     expect(recoveryAheadOfPeople).toHaveLength(0);
   });
 
-  it("does not let older agent work use up the turn of a run on a task a person created", () => {
-    // No person-requested arrivals: normal order serves the older, higher-priority assignments.
-    const assignments = Array.from({ length: 60 }, (_, index) => make({ wakeReason: "issue_assigned", priorityRank: 1,
+  it("does not let older agent work use up the turn of a same-priority run on a task a person created", () => {
+    // Same severity: older agent assignments run in normal order unless person-task share triggers.
+    const assignments = Array.from({ length: 60 }, (_, index) => make({ wakeReason: "issue_assigned", priorityRank: 2,
       createdAt: addMinutes(clock("05:00"), index * 2) }));
-    const monitor = make({ wakeReason: "issue_monitor_due", personTask: true, priorityRank: 3, createdAt: clock("07:29") });
+    const monitor = make({ wakeReason: "issue_monitor_due", personTask: true, priorityRank: 2, createdAt: clock("07:29") });
     const started: QueuedRunDispatchFacts[] = [];
     let pending = [...assignments, monitor];
     for (let step = 0; step < 2 * OLDEST_DISPATCH_SHARE && pending.length; step += 1) {
@@ -413,5 +414,88 @@ describe("deep per-agent queue: a recovery burst behind 20 busy slots (paperclip
     }
     expect(started.filter(entry => entry.wakeReason === "issue_recovery_action_restored")).toHaveLength(3);
     expect(started[0]!.wakeReason).toBe("issue_assigned");
+  });
+});
+
+describe("severity-first heartbeat queue dispatch (APP-5526)", () => {
+  it("dispatches critical and high todo work ahead of medium and low in_progress monitor wakes", () => {
+    const lowMonitor = run({ wakeReason: "issue_monitor_due", readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(30) });
+    const medMonitor = run({ wakeReason: "issue_monitor_due", readinessRank: 0, priorityRank: 2, createdAt: minutesAgo(20) });
+    const highTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 1, createdAt: minutesAgo(5) });
+    const criticalTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(1) });
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch([lowMonitor, medMonitor, highTodo, criticalTodo], input);
+    expect(ordered.map(entry => entry.id)).toEqual([criticalTodo.id, highTodo.id, medMonitor.id, lowMonitor.id]);
+    expect(queuedRunDispatchLine([lowMonitor, medMonitor, highTodo, criticalTodo], input).map(entry => entry.id))
+      .toEqual(ordered.map(entry => entry.id));
+  });
+
+  it("dispatches agent-filed critical and high work ahead of low and medium personTask descendants", () => {
+    const lowEpicChild = run({ wakeReason: "issue_assigned", personTask: true, readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(50) });
+    const medEpicChild = run({ wakeReason: "issue_monitor_due", personTask: true, readinessRank: 0, priorityRank: 2, createdAt: minutesAgo(40) });
+    const highIncident = run({ wakeReason: "issue_assigned", personTask: false, readinessRank: 1, priorityRank: 1, createdAt: minutesAgo(2) });
+    const criticalIncident = run({ wakeReason: "issue_assigned", personTask: false, readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(1) });
+    const ordered = orderQueuedRunsForDispatch([lowEpicChild, medEpicChild, highIncident, criticalIncident], { now, startsSinceRecovery: 0 });
+    expect(ordered.map(entry => entry.id)).toEqual([criticalIncident.id, highIncident.id, medEpicChild.id, lowEpicChild.id]);
+  });
+
+  it("never lets aged medium or low runs steal oldest-run turns while critical or high runs wait, while still aging within the highest priority", () => {
+    const agedLow = run({ wakeReason: "issue_monitor_due", personTask: true, readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(300) });
+    const agedMed = run({ wakeReason: "issue_monitor_due", personTask: true, readinessRank: 0, priorityRank: 2, createdAt: minutesAgo(250) });
+    const agedHighTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 1, createdAt: minutesAgo(180) });
+    const freshHighInProgress = Array.from({ length: 5 }, (_, i) =>
+      run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(5 - i) }));
+    const criticalTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(1) });
+
+    // Even with oldest share due, critical runs first, then aged high todo gets its share ahead of later high runs,
+    // and aged medium/low stay strictly behind ALL critical and high runs.
+    const queue = [agedLow, agedMed, agedHighTodo, ...freshHighInProgress, criticalTodo];
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: OLDEST_DISPATCH_SHARE - 1 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(queuedRunDispatchLine(queue, input).map(entry => entry.id)).toEqual(ordered.map(entry => entry.id));
+
+    expect(ordered[0]!.id).toBe(criticalTodo.id);
+    // All 6 high runs (including agedHighTodo) finish before agedMed and agedLow.
+    const highSlice = ordered.slice(1, 7);
+    expect(highSlice.every(entry => entry.priorityRank === 1)).toBe(true);
+    // Aged high todo is promoted via oldest-run share within the high band rather than starving behind all 5 fresh high in_progress runs.
+    expect(highSlice.findIndex(entry => entry.id === agedHighTodo.id)).toBeLessThan(OLDEST_DISPATCH_SHARE);
+    expect(ordered.slice(7).map(entry => entry.id)).toEqual([agedMed.id, agedLow.id]);
+  });
+
+  it("keeps crashed critical and high recovery ahead of fresh medium/low work and scopes recovery share to the highest ready priority", () => {
+    const criticalBacklog = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 0,
+      createdAt: minutesAgo(50), sourceEndedAt: minutesAgo(180) });
+    const highRecovery = run({ wakeReason: "issue_continuation_needed", priorityRank: 1,
+      createdAt: minutesAgo(5), sourceEndedAt: minutesAgo(6) });
+    const freshMedium = run({ wakeReason: "issue_assigned", priorityRank: 2, createdAt: minutesAgo(1) });
+    const agedLowRecovery = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 3,
+      createdAt: minutesAgo(300), sourceEndedAt: minutesAgo(310) });
+
+    // Even with recovery share due, aged low recovery cannot jump ahead of critical/high/medium;
+    // critical backlog recovery runs first, then high recovery, then fresh medium, then aged low recovery.
+    const queue = [agedLowRecovery, freshMedium, highRecovery, criticalBacklog];
+    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(queuedRunDispatchLine(queue, input).map(entry => entry.id)).toEqual(ordered.map(entry => entry.id));
+    expect(ordered.map(entry => entry.id)).toEqual([criticalBacklog.id, highRecovery.id, freshMedium.id, agedLowRecovery.id]);
+  });
+
+  it("never lets lower-priority recovery steal a recovery-share turn from higher-priority fresh work", () => {
+    const highWork = Array.from({ length: 6 }, (_, i) =>
+      run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(10 - i) }));
+    const agedMedRecovery = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 2,
+      createdAt: minutesAgo(240), sourceEndedAt: minutesAgo(250) });
+    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch([...highWork, agedMedRecovery], input);
+    expect(ordered.slice(0, 6).every(entry => entry.priorityRank === 1)).toBe(true);
+    expect(ordered[6]!.id).toBe(agedMedRecovery.id);
+  });
+
+  it("still keeps dependency-blocked critical runs behind ready low runs", () => {
+    const blockedCritical = run({ wakeReason: "task_retry", requestedByUser: true, priorityRank: 0, readinessRank: 3, createdAt: minutesAgo(1) });
+    const readyLow = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(2) });
+    const ordered = orderQueuedRunsForDispatch([blockedCritical, readyLow], { now, startsSinceRecovery: 0 });
+    expect(ordered.map(entry => entry.id)).toEqual([readyLow.id, blockedCritical.id]);
   });
 });
