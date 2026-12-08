@@ -168,13 +168,13 @@ EOF
   for dir in "${path_dirs[@]}"; do
     case $dir in /nix/store/*) ;; *) continue ;; esac
     for bin in "$dir"/*; do
-      name=${bin##*/}
+      bin_name=${bin##*/}
       if [ -x "$bin" ] && [ ! -d "$bin" ]; then
-        if [ ! -e "/usr/bin/$name" ] && [ ! -L "/usr/bin/$name" ]; then
-          ln -s "$bin" "/usr/bin/$name"
+        if [ ! -e "/usr/bin/$bin_name" ] && [ ! -L "/usr/bin/$bin_name" ]; then
+          ln -s "$bin" "/usr/bin/$bin_name"
         fi
-        if $link_bin && [ ! -e "/bin/$name" ] && [ ! -L "/bin/$name" ]; then
-          ln -s "$bin" "/bin/$name"
+        if $link_bin && [ ! -e "/bin/$bin_name" ] && [ ! -L "/bin/$bin_name" ]; then
+          ln -s "$bin" "/bin/$bin_name"
         fi
       fi
     done
@@ -187,18 +187,21 @@ fi
 
 # Runs and times a command, returning its status: under set -e a failed step
 # still ends the script, and `step ... || ...` can carry on past it.
+# Not `local name`: nix develop exports name=nix-shell-env, and a local of an
+# exported name stays exported, so every step's command saw name=test and
+# the run-failure redactor masked "test" in file names (APP-1694).
 step() {
-  local name=$1; shift
+  local step_name=$1; shift
   local start=$SECONDS status=0
-  ci_current_step=$name
-  echo "::: ${name}"
+  ci_current_step=$step_name
+  echo "::: ${step_name}"
   "$@" || status=$?
   if [ "$status" = 0 ]; then
-    echo "::: ${name} done in $((SECONDS - start))s"
+    echo "::: ${step_name} done in $((SECONDS - start))s"
     ci_current_step=""
   else
-    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
-    ci_failed_step=$name
+    echo "::: ${step_name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$step_name
     ci_failed_code=$status
   fi
   return "$status"
@@ -207,18 +210,20 @@ step() {
 # Like step(), but also tees stdout+stderr to a log file so the failure digest
 # can parse Vitest terminal output and crash excerpts even when no JSON report
 # was written (e.g., lane shards, full-suite runs, or early runner crashes).
+# Same reason as step(): avoid `local name` so an exported Nix `name` variable
+# is never overwritten and leaked into test commands (APP-1694).
 run_step_logged() {
-  local name=$1 log_file=$2; shift 2
+  local step_name=$1 log_file=$2; shift 2
   local start=$SECONDS status=0
-  ci_current_step=$name
-  echo "::: ${name}"
+  ci_current_step=$step_name
+  echo "::: ${step_name}"
   "$@" 2>&1 | tee "$log_file" || status=$?
   if [ "$status" = 0 ]; then
-    echo "::: ${name} done in $((SECONDS - start))s"
+    echo "::: ${step_name} done in $((SECONDS - start))s"
     ci_current_step=""
   else
-    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
-    ci_failed_step=$name
+    echo "::: ${step_name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$step_name
     ci_failed_code=$status
   fi
   return "$status"
@@ -286,6 +291,16 @@ prepare_test_user() {
     return 0
   fi
   test_user_prepared=true
+  # Nix stdenv and CI-wrapper variables whose short values (name=nix-shell-env,
+  # outputs=out, IN_NIX_SHELL=impure, NIX_BUILD_CORES=<node cores>,
+  # XLAB_DEV_SHELL=full/js, CI_TEST_SCOPE, CI_TEST_LANE, ...) are redacted as
+  # whole tokens by collectHostEnvironmentTokenSecrets (APP-1694).
+  local ci_env_unsets=(
+    -u name -u outputs -u IN_NIX_SHELL -u NIX_BUILD_CORES
+    -u XLAB_DEV_SHELL -u CI_TEST_SCOPE -u CI_TEST_LANE
+    -u CI_TEST_SHARD_TOTAL -u CI_TEST_SHARD_INDEX -u CI_WORKSPACE_CONCURRENCY
+    -u CI_BASE_REF
+  )
   if $fhs_ci; then
     # Embedded Postgres' bundled ICU needs the distribution's libstdc++; its
     # binaries search their own lib directory ($ORIGIN/../lib) first.
@@ -321,7 +336,13 @@ prepare_test_user() {
     # step does, and some tests wait for a killed child to disappear. The
     # tests also run without the compiler variables the Nix shell exports
     # (AR=ar, CC=gcc, ...): Ubuntu sets none, and the redactor masks their
-    # short values inside unrelated strings.
+    # short values inside unrelated strings. The same goes for the stdenv and
+    # CI-wrapper variables (name=nix-shell-env, outputs=out,
+    # IN_NIX_SHELL=impure, NIX_BUILD_CORES=<the node's cores>,
+    # XLAB_DEV_SHELL=full/js, CI_TEST_SCOPE, CI_TEST_LANE, ...): the redactor
+    # masks short host values as whole tokens, so on rigel NIX_BUILD_CORES=24
+    # turned "@types+node@24.13.3" into "@types+node@***REDACTED***.13.3"
+    # (APP-1694).
     # nix-v1 mounts its scratch volume at /tmp, so the tests' temporary
     # directories sit on a different filesystem from /. Git then stops its
     # repository search at /tmp and reports "not a git repository (or any
@@ -331,13 +352,16 @@ prepare_test_user() {
     # as it would there.
     as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
       -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
+      "${ci_env_unsets[@]}"
       HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
       "${postgres_tmpfs[@]}"
       setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
   else
     if shm_fits_test_postgres; then
       echo "::: using /dev/shm for embedded Postgres test clusters"
-      as_test_user=(env PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+      as_test_user=(env "${ci_env_unsets[@]}" PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+    else
+      as_test_user=(env "${ci_env_unsets[@]}")
     fi
   fi
 }
@@ -646,9 +670,9 @@ run_scoped_static_and_build() {
   local rc=0
 
   record_static_failure() {
-    local name=$1 code=$2
+    local step_name=$1 code=$2
     if [ -n "$step_file" ]; then
-      printf '%s\n' "$name" >"$step_file"
+      printf '%s\n' "$step_name" >"$step_file"
     fi
     return "$code"
   }
