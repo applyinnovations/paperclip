@@ -5,6 +5,7 @@ python3 -m unittest discover -s .xlab -p 'test_*.py'
 
 import json
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,6 +13,8 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import ci_scope  # noqa: E402
+import ci_test_map  # noqa: E402
+import dev_loop  # noqa: E402
 
 
 class NonCodePathTest(unittest.TestCase):
@@ -286,36 +289,105 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(with_e2e_test["affected_packages"], [])
         self.assertFalse(with_e2e_test["needs_runner_rust"])
 
-    def test_standalone_scripts_skip_without_tests_and_scope_with_own_tests(self):
-        # scripts/ci/vitest-selection-graph.mjs alone has no workspace build impact.
-        ci_script_only = ci_scope.plan_scope(
-            ["scripts/ci/vitest-selection-graph.mjs"],
-            self.packages,
-        )
-        self.assertEqual(ci_script_only["mode"], "skip")
-        self.assertFalse(ci_script_only["run_install"])
-        self.assertEqual(ci_script_only["affected_packages"], [])
-        self.assertFalse(ci_script_only["needs_runner_rust"])
+    def _select_via_committed_map(self, changed):
+        tracked = subprocess.run(
+            ["git", "-C", str(ci_scope.REPO_ROOT), "ls-files"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        rules = ci_test_map.parse(ci_test_map.MAP.read_text(encoding="utf-8"))
+        changed_tests = [p for p in changed if dev_loop.TEST_FILE_RE.search(p)]
+        mapped, _ = ci_test_map.select(rules, changed, tracked)
+        return sorted(set(changed_tests) | set(mapped))
 
-        # With its own test selected, runs scoped with 0 workspace builds and no Rust.
-        ci_script_with_test = ci_scope.plan_scope(
-            ["scripts/ci/vitest-selection-graph.mjs", "scripts/ci/test-selection-inputs.test.mjs"],
-            self.packages,
-            selected_tests=["scripts/ci/test-selection-inputs.test.mjs"],
-        )
-        self.assertEqual(ci_script_with_test["mode"], "scoped")
-        self.assertTrue(ci_script_with_test["run_install"])
-        self.assertEqual(ci_script_with_test["affected_packages"], [])
-        self.assertFalse(ci_script_with_test["needs_runner_rust"])
+    def test_nightly_only_suites_module_and_manifest_each_trigger_full_and_select_tests(self):
+        for path in (
+            "scripts/ci/nightly-only-suites.mjs",
+            "scripts/ci/nightly-only-suites.json",
+        ):
+            # Changing either input on its own must never skip: both are shared
+            # run-vitest-stable inputs and also map to focused PR-exclusion tests.
+            plan_no_tests = ci_scope.plan_scope([path], self.packages)
+            self.assertEqual(plan_no_tests["mode"], "full", path)
+            self.assertTrue(plan_no_tests["run_install"], path)
+            self.assertTrue(plan_no_tests["needs_runner_rust"], path)
 
-        # Worktree helper + scripts/__tests__ test runs scoped with 0 workspace builds.
-        worktree_plan = ci_scope.plan_scope(
-            [
-                "scripts/__tests__/provision-worktree-self-heal.test.mjs",
-                "scripts/setup-paperclip-worktree.sh",
+            selected = self._select_via_committed_map([path])
+            self.assertEqual(
+                selected,
+                [
+                    "scripts/__tests__/run-vitest-stable-pr-mode.test.mjs",
+                    "scripts/check-test-budget.test.mjs",
+                ],
+                path,
+            )
+            routed = dev_loop.route_tests(selected, ci_scope.REPO_ROOT)
+            self.assertEqual(routed["script_node"], selected, path)
+            self.assertEqual(routed["server"], [], path)
+            self.assertEqual(routed["workspace"], [], path)
+
+    def test_standalone_scripts_skip_without_tests_and_select_mapped_node_tests(self):
+        # An unmapped standalone script with no selected tests fast-skips.
+        unmapped_selected = self._select_via_committed_map(["scripts/kill-dev.sh"])
+        self.assertEqual(unmapped_selected, [])
+        unmapped_plan = ci_scope.plan_scope(
+            ["scripts/kill-dev.sh"],
+            self.packages,
+            selected_tests=unmapped_selected,
+        )
+        self.assertEqual(unmapped_plan["mode"], "skip")
+        self.assertFalse(unmapped_plan["run_install"])
+        self.assertEqual(unmapped_plan["affected_packages"], [])
+        self.assertFalse(unmapped_plan["needs_runner_rust"])
+
+        # Source-only changes to mapped scripts select and route their focused
+        # node:test suites via .xlab/ci-test-map.txt with zero workspace builds
+        # and no Rust.
+        expected_by_source = {
+            "scripts/ci/vitest-selection-graph.mjs": [
+                "scripts/ci/test-selection-inputs.test.mjs",
+                "scripts/ci/test-selection-regression.integration.test.mjs",
+                "scripts/ci/test-selection.integration.test.mjs",
             ],
+            "scripts/setup-paperclip-worktree.sh": [
+                "scripts/__tests__/provision-worktree-self-heal.test.mjs",
+            ],
+        }
+        for source, expected_tests in expected_by_source.items():
+            selected = self._select_via_committed_map([source])
+            self.assertEqual(selected, expected_tests, source)
+
+            plan = ci_scope.plan_scope([source], self.packages, selected_tests=selected)
+            self.assertEqual(plan["mode"], "scoped", source)
+            self.assertTrue(plan["run_install"], source)
+            self.assertEqual(plan["affected_packages"], [], source)
+            self.assertEqual(plan["typecheck_packages"], [], source)
+            self.assertEqual(plan["build_packages"], [], source)
+            self.assertEqual(plan["standalone_dirs"], [], source)
+            self.assertFalse(plan["needs_runner_rust"], source)
+
+            routed = dev_loop.route_tests(selected, ci_scope.REPO_ROOT)
+            self.assertEqual(routed["script_node"], expected_tests, source)
+            self.assertEqual(routed["server"], [], source)
+            self.assertEqual(routed["workspace"], [], source)
+            self.assertEqual(routed["runner_pkg"], [], source)
+            self.assertEqual(routed["runner_e2e"], [], source)
+            self.assertEqual(routed["runner_e2e_node"], [], source)
+            self.assertEqual(routed["standalone"], {}, source)
+
+        # Worktree helper + scripts/__tests__ test changed together also runs
+        # scoped with 0 workspace builds and no Rust.
+        both_changed = [
+            "scripts/__tests__/provision-worktree-self-heal.test.mjs",
+            "scripts/setup-paperclip-worktree.sh",
+        ]
+        both_selected = self._select_via_committed_map(both_changed)
+        self.assertEqual(both_selected, ["scripts/__tests__/provision-worktree-self-heal.test.mjs"])
+        worktree_plan = ci_scope.plan_scope(
+            both_changed,
             self.packages,
-            selected_tests=["scripts/__tests__/provision-worktree-self-heal.test.mjs"],
+            selected_tests=both_selected,
         )
         self.assertEqual(worktree_plan["mode"], "scoped")
         self.assertTrue(worktree_plan["run_install"])

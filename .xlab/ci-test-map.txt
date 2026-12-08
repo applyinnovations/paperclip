@@ -28,3 +28,18 @@ server/src/services/authorization.ts server/src/services/access.ts -> server/src
 # broke its correction-path fixtures, and only the server check was selected).
 # Two files, a few seconds.
 pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/prepare-report-lock.mjs -> server/scripts/reporting-lock-policy.test.mjs tests/runner-e2e/prepare-report-lock.test.ts
+
+# Nightly-only suite exclusion module and manifest (imported by
+# scripts/run-vitest-stable.mjs and scripts/ci/select-tests.mjs). Changing
+# either runs the PR exclusion and manifest invariant suites (APP-4906).
+scripts/ci/nightly-only-suites.mjs scripts/ci/nightly-only-suites.json -> scripts/__tests__/run-vitest-stable-pr-mode.test.mjs scripts/check-test-budget.test.mjs
+
+# Vitest test-selection graph and its file-input/dependency-review helpers
+# (APP-4906: narrowed out of full scope so source-only edits still run their
+# focused node:test suites with zero workspace builds and no Rust).
+scripts/ci/vitest-selection-graph.mjs scripts/ci/repository-file-inputs.mjs scripts/ci/reviewed-test-dependencies.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-regression.integration.test.mjs
+
+# Worktree setup and runtime provisioning scripts (APP-4906: narrowed out of
+# full scope so source-only edits still run their focused node:test suite with
+# zero workspace builds and no Rust).
+scripts/setup-paperclip-worktree.sh scripts/provision-worktree-runtime.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs

@@ -108,6 +108,9 @@ FULL_SCOPE_SCRIPTS = frozenset({
     # Root Vitest config, reporters, shard runner, and node:test runner
     "scripts/run-vitest-stable.mjs",
     "scripts/general-server-shard.mjs",
+    "scripts/ci/nightly-only-suites.mjs",
+    "scripts/ci/nightly-only-suites.json",
+    "scripts/ci/run-selected-vitest.mjs",
     "scripts/ci/vitest-retry.mjs",
     "scripts/ci/stalled-file-reporter.mjs",
     "scripts/ci/retry-reporter.mjs",
