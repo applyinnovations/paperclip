@@ -705,3 +705,40 @@ test("patch content changes invalidate an otherwise matching install fingerprint
   assert.equal(runProvision(baseCwd, options).result.status, 0);
   assert.equal(fs.readFileSync(callsPath, "utf8"), "install\ninstall\n");
 });
+
+/**
+ * A PATH with every tool the script uses except pnpm. The control plane image
+ * that rebuilds archived workspaces on reopen has no pnpm (APP-3300).
+ */
+function makePathWithoutPnpm() {
+  const bin = makeTempDir("paperclip-no-pnpm-bin-");
+  fs.symlinkSync(process.execPath, path.join(bin, "node"));
+  for (const dir of ["/usr/bin", "/bin"]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const name of fs.readdirSync(dir)) {
+      if (/^(pnpm|pnpx|corepack|node)$/.test(name) || fs.existsSync(path.join(bin, name))) continue;
+      fs.symlinkSync(path.join(dir, name), path.join(bin, name));
+    }
+  }
+  return bin;
+}
+
+test("dependency provisioning without pnpm succeeds and leaves the install for an environment that has it", () => {
+  const baseCwd = makeBaseWorkspace({ helpExit: 0, initExit: 0 });
+  const noPnpmPath = makePathWithoutPnpm();
+  const setupWorktree = (root) => {
+    fs.writeFileSync(path.join(root, "package.json"), "{}\n");
+    fs.writeFileSync(path.join(root, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+  };
+  const first = runProvision(baseCwd, { setupWorktree, env: { PATH: noPnpmPath } });
+  assert.equal(first.result.status, 0, first.result.stderr);
+  assert.match(first.result.stderr, /pnpm is not on PATH; skipping dependency install/);
+  assert.equal(fs.existsSync(path.join(first.worktreeCwd, ".paperclip/pnpm-install-fingerprint")), false);
+
+  const bin = makeTempDir("paperclip-later-pnpm-");
+  fs.writeFileSync(path.join(bin, "pnpm"), '#!/bin/sh\ncase "$1" in install) echo install >> pnpm-calls; mkdir -p node_modules ;; esac\n', { mode: 0o700 });
+  const second = runProvision(baseCwd, { pathPrefix: bin, existingWorktree: first.worktreeCwd });
+  assert.equal(second.result.status, 0, second.result.stderr);
+  assert.equal(fs.readFileSync(path.join(first.worktreeCwd, "pnpm-calls"), "utf8"), "install\n");
+  assert.equal(fs.existsSync(path.join(first.worktreeCwd, ".paperclip/pnpm-install-fingerprint")), true);
+});

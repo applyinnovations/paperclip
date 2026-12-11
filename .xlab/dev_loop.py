@@ -152,6 +152,7 @@ def route_tests(files, repo_root=REPO_ROOT):
         "runner_pkg": [],
         "runner_e2e": [],
         "runner_e2e_node": [],
+        "root_node": [],
         "standalone": {},
     }
     seen = set()
@@ -187,6 +188,15 @@ def route_tests(files, repo_root=REPO_ROOT):
                 pkg_dir = candidate
                 break
             parent = parent.parent
+
+        if pkg_dir is None:
+            try:
+                content = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+            if NODE_TEST_IMPORT_RE.search(content):
+                routed["root_node"].append(rel)
+                continue
 
         if pkg_dir is not None and pkg_dir not in workspace_dirs:
             routed["standalone"].setdefault(pkg_dir, []).append(rel)
@@ -550,6 +560,14 @@ def cmd_run_tests(argv):
             for nf in routed["runner_e2e_node"]:
                 rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
                 records.append({"bucket": "runner-e2e-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
+                if rc != 0:
+                    overall_status = rc
+
+        if routed["root_node"]:
+            log(f"test root node ({len(routed['root_node'])} file(s))")
+            for nf in routed["root_node"]:
+                rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
+                records.append({"bucket": "root-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
                 if rc != 0:
                     overall_status = rc
 

@@ -478,6 +478,7 @@ other_workspace_tests=()
 runner_pkg_tests=()
 runner_e2e_tests=()
 runner_e2e_node_tests=()
+root_node_tests=()
 declare -A standalone_tests=()
 partition_changed_tests() {
   local members file dir
@@ -487,6 +488,7 @@ partition_changed_tests() {
   runner_pkg_tests=()
   runner_e2e_tests=()
   runner_e2e_node_tests=()
+  root_node_tests=()
   standalone_tests=()
   for file in "${tests[@]}"; do
     # tests/runner-e2e and packages/paperclip-runner are not root vitest
@@ -508,7 +510,13 @@ partition_changed_tests() {
     esac
     dir=$(dirname "$file")
     while [ "$dir" != . ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
-    if [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
+    # node:test files outside every package (scripts/__tests__ and the like)
+    # belong to no vitest project: vitest given only those exits "No test
+    # files found" (APP-3300). They run under node, as test:release-registry
+    # runs them.
+    if [ "$dir" = . ] && grep -qE "from ['\"]node:test['\"]" "$file"; then
+      root_node_tests+=("$file")
+    elif [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
       standalone_tests[$dir]+="${file#"$dir"/}"$'\n'
     elif [[ "$file" == server/* ]]; then
       server_tests+=("$file")
@@ -523,6 +531,7 @@ partition_changed_tests() {
       runner_pkg_tests=()
       runner_e2e_tests=()
       runner_e2e_node_tests=()
+      root_node_tests=()
       standalone_tests=()
     fi
     echo "::: test shard ${shard_index}/${shard_total}: server=${#server_tests[@]} workspaces=${#other_workspace_tests[@]}"
@@ -596,6 +605,16 @@ run_changed_vitest_suites() {
     rc=0
     run_step_logged "test runner-e2e node" "$log_file" "${as_test_user[@]}" \
       node scripts/ci-profile/node-test.mjs "${runner_e2e_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#root_node_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-root-node.log"
+    rc=0
+    run_step_logged "test root node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${root_node_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
