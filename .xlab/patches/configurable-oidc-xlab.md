@@ -17,3 +17,29 @@ The issuer still binds the provider in three places:
 - `provider.issuer` is set.
 
 Account identity is now the configured `providerId` plus the token's `sub`. Changing the issuer while keeping the same `providerId` would map the new issuer's subjects onto existing accounts, so an issuer change needs a new `providerId`. This change was flagged for Security Watch and CTO sign-off on APP-1766.
+
+## Issuer binding (APP-2737)
+
+The "new issuer needs a new `providerId`" rule is now enforced, with no migration. A `providerId` is bound to one issuer by a durable binding row, written before any callback can run. Its `account` rows also record the issuer, in the nullable `account.issuer` column that upstream kept after 0465 but stopped writing for OAuth accounts.
+
+- **Binding row.** One row of Better Auth's `verification` table with id and identifier `paperclip:oidc-issuer-binding:<providerId>`, the issuer as `value` and `expires_at` 9999-12-31. The primary key allows one issuer per `providerId`. Better Auth's verification cleanup only deletes expired rows, and nothing else writes this identifier. It exists even when the `providerId` has no accounts, so two issuers can never both serve one `providerId`.
+- **OIDC init** (`server/src/auth/oidc-issuer-binding.ts`). In one transaction under a per-`providerId` advisory lock (`pg_advisory_xact_lock`), init:
+  - refuses when the binding row, or any account of that `providerId`, names a different issuer (this covers accounts written before 0465, when the issuer was part of the key);
+  - otherwise inserts the binding row if it is absent and records the configured issuer on accounts with none (written between 0465 and this change);
+  - re-reads everything before commit.
+  Instances that start concurrently with different issuers are serialized: the one that waits reads the winner's binding and refuses. When refused, OIDC stays unavailable and the server logs which issuer the `providerId` is bound to. With `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true`, `auth.ready()` rejects and the server does not start.
+- **Sign-in.** `user.validateUserInfo` requires the binding on every OIDC sign-in, sign-up and link of the configured `providerId`: the binding row must name the configured issuer, and no account may record another. Otherwise it refuses with `oidc_issuer_binding_mismatch`. A missing row fails closed; only init binds.
+- **Account creation.** `databaseHooks.account.create.before` refuses to create an account of the configured `providerId` unless the same binding holds. Otherwise it records the configured issuer on the account (`oidcAccountIssuer`, next to `legacyAccountIssuerForCreate`).
+- **`account` merge fix.** `createBetterAuthInstance` merges `oidcAccountOptions(...).account` into `account` instead of spreading it last. Spreading it last replaced `account.additionalFields`, so with OIDC configured Better Auth dropped `issuer` on every account write (credential accounts included).
+
+To move to a new issuer, set a new `PAPERCLIP_AUTH_OIDC_PROVIDER_ID` and have users link it. Deleting or editing the binding row by hand turns OIDC sign-in off for that `providerId` until the row is restored or a restart rebinds it; restore the row only with the issuer the accounts were created under.
+
+Regression tests: the `oidc.integration.test.ts` "issuer binding" block. It covers:
+- issuer rotation;
+- pre-0465 rows and unbound rows;
+- a second issuer refused on an empty `providerId` before any account exists, with a replayed callback getting no session;
+- two concurrent initializers against real PostgreSQL, with and without accounts;
+- the sign-in check when the binding row is removed or replaced;
+- an account that records another issuer.
+
+Seam: a new module, an optional `assertIssuerBinding` hook on `oidcPlugin`, and three call sites in `createBetterAuthInstance` (init check, account-create hook, `validateUserInfo` wrapper). No migration (the fork never authors one). If upstream changes the `verification` table or drops `account.issuer`, the binding needs another home (plugin storage). It goes upstream with the rest of the static OIDC candidate.
