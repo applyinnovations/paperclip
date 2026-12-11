@@ -122,6 +122,19 @@ function requestLogUrl(req: {
     : stripSecretBearingUrlParts(typeof req.url === "string" ? req.url : "");
 }
 
+/**
+ * Failed-request diagnostics record the shape of the body, not its contents:
+ * the top-level field names only. Issue titles, comment and document bodies
+ * and other free text never reach the access log, while the field names still
+ * show what the caller sent. Non-object bodies (arrays, buffers, raw text)
+ * have no useful shape and are omitted.
+ */
+function requestBodyKeys(body: unknown): string[] | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body) || Buffer.isBuffer(body)) return undefined;
+  const keys = Object.keys(body);
+  return keys.length > 0 ? keys : undefined;
+}
+
 function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
   if (!req.readableAborted && res.writableFinished) return null;
   return `${req.method} ${requestLogUrl(req)} — request aborted${res.headersSent ? " during response" : " before response"}`;
@@ -255,14 +268,19 @@ export function createHttpLogger(baseLogger: Logger) {
             req.method,
             requestClassificationUrl(req),
           );
+          const reqBodyKeys = toolCall ? undefined : requestBodyKeys(ctx.reqBody);
           return {
             // Provider SDK and validation errors sometimes echo the supplied
             // credential in their prose. Keep only a non-sensitive type marker
-            // for setup routes; the status, route, and redacted body remain.
+            // for setup routes; the status, route, and body field names remain.
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+            ...(toolCall
+              ? { reqBody: "[REDACTED]" }
+              : reqBodyKeys
+                ? { reqBodyKeys }
+                : {}),
             reqParams: redactSensitive(ctx.reqParams),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
@@ -271,8 +289,9 @@ export function createHttpLogger(baseLogger: Logger) {
         const { body, params } = req as any;
         if (toolCall) {
           props.reqBody = "[REDACTED]";
-        } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
-          props.reqBody = redactSensitive(body);
+        } else {
+          const reqBodyKeys = requestBodyKeys(body);
+          if (reqBodyKeys) props.reqBodyKeys = reqBodyKeys;
         }
         if (
           params &&

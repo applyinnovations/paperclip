@@ -398,10 +398,9 @@ describe("HTTP logger redaction", () => {
       .post("/api/issues/issue-1")
       .send({ title: "ordinary task", token: "redact-me" });
     const log = JSON.parse(chunks.join("").trim());
-    expect(log.reqBody).toEqual({
-      title: "ordinary task",
-      token: "[REDACTED]",
-    });
+    expect(log.reqBody).toBeUndefined();
+    expect(log.reqBodyKeys).toEqual(["title", "token"]);
+    expect(chunks.join("")).not.toMatch(/ordinary task|redact-me/);
     expect(log.reqParams).toEqual({ id: "issue-1" });
     expect(log.errorContext).toEqual({
       name: "Error",
@@ -685,7 +684,7 @@ describe("HTTP logger redaction", () => {
     for (const log of logs) expect(log.reqBody).toBe("[REDACTED]");
   });
 
-  it("keeps request bodies on other failed routes", async () => {
+  it("keeps request body field names on other failed routes", async () => {
     const chunks: string[] = [];
     const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
     const app = express();
@@ -694,8 +693,9 @@ describe("HTTP logger redaction", () => {
     app.use((_req, _res, next) => next(new HttpError(409, "Conflict")));
     app.use(errorHandler);
     await request(app).post("/api/tool-gateway/sessions").send({ agentId: "agent-1" });
-    const log = JSON.parse(chunks.join("").trim()) as { reqBody: unknown };
-    expect(log.reqBody).toEqual({ agentId: "agent-1" });
+    const log = JSON.parse(chunks.join("").trim()) as { reqBody?: unknown; reqBodyKeys?: unknown };
+    expect(log.reqBody).toBeUndefined();
+    expect(log.reqBodyKeys).toEqual(["agentId"]);
   });
 
   it("redacts failed secret payload values from structured request logs", async () => {
@@ -727,13 +727,11 @@ describe("HTTP logger redaction", () => {
     expect(output).not.toMatch(/value-canary-4c845d|token-canary-902ffc/);
 
     const log = JSON.parse(output.trim()) as {
-      reqBody: Record<string, unknown>;
+      reqBody?: unknown;
+      reqBodyKeys: string[];
     };
-    expect(log.reqBody).toEqual({
-      name: "OpenAI",
-      value: "[REDACTED]",
-      metadata: { token: "[REDACTED]" },
-    });
+    expect(log.reqBody).toBeUndefined();
+    expect(log.reqBodyKeys).toEqual(["name", "value", "metadata"]);
   });
 
   it("redacts every credential from serialized chat setup 422 and 500 logs", async () => {
@@ -856,20 +854,16 @@ describe("HTTP logger redaction", () => {
       msg: string;
       res: { statusCode: number };
       req: { url: string };
-      reqBody: Record<string, unknown>;
+      reqBody?: unknown;
+      reqBodyKeys: string[];
       errorContext?: Record<string, unknown>;
     }>;
     expect(logs).toHaveLength(4);
     const setupLogs = logs.filter((log) => log.req.url.endsWith("/setup"));
     expect(setupLogs).toHaveLength(3);
     for (const log of setupLogs) {
-      expect(log.reqBody).toEqual({
-        action: "configure",
-        credentials: "[Redacted]",
-        diagnostic: Object.fromEntries(
-          Object.keys(outsideEnvelope).map((key) => [key, "[REDACTED]"]),
-        ),
-      });
+      expect(log.reqBody).toBeUndefined();
+      expect(log.reqBodyKeys).toEqual(["action", "credentials", "diagnostic"]);
     }
     const crashLogs = logs.filter((log) => log.res.statusCode === 500);
     expect(crashLogs).toHaveLength(3);
@@ -878,10 +872,8 @@ describe("HTTP logger redaction", () => {
       expect(log.errorContext).toEqual({ name: "Error" });
     }
     expect(
-      logs.find((log) => log.req.url.endsWith("/setup-secret"))?.reqBody,
-    ).toEqual({
-      bot_token: "[REDACTED]",
-    });
+      logs.find((log) => log.req.url.endsWith("/setup-secret"))?.reqBodyKeys,
+    ).toEqual(["bot_token"]);
   });
 
   it.each([400, 500])(
@@ -922,10 +914,11 @@ describe("HTTP logger redaction", () => {
         });
       const output = chunks.join("");
       expect(output).not.toContain("canary-");
-      expect(JSON.parse(output.trim()).reqBody).toEqual({
-        adapterConfig: { model: "default" },
-        testCredentials: "[REDACTED]",
-      });
+      expect(JSON.parse(output.trim()).reqBody).toBeUndefined();
+      expect(JSON.parse(output.trim()).reqBodyKeys).toEqual([
+        "adapterConfig",
+        "testCredentials",
+      ]);
     },
   );
 
@@ -960,5 +953,93 @@ describe("HTTP logger redaction", () => {
     const output = chunks.join("");
     expect(output).not.toContain("github_pat_canary");
     expect(output).toContain('"galleryKey":"github"');
+  });
+  describe("failed request body shape", () => {
+    const titleCanary = "private-issue-title-canary-7a1c";
+    const descriptionCanary = "private-issue-description-canary-3e9d";
+    const commentCanary = "private-comment-body-canary-b52f";
+    const documentCanary = "private-document-body-canary-c08e";
+
+    function captureApp(
+      register: (app: express.Express) => void,
+    ): { app: express.Express; chunks: string[] } {
+      const chunks: string[] = [];
+      const stream = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk.toString()); callback(); } });
+      const app = express();
+      app.use(express.json());
+      app.use(createHttpLogger(pino({ redact: [...HTTP_LOG_REDACT_PATHS] }, stream)));
+      register(app);
+      app.use(errorHandler);
+      return { app, chunks };
+    }
+
+    function parseLines(chunks: string[]) {
+      return chunks.join("").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+    }
+
+    it.each([
+      { status: 400, method: "post" as const, path: "/api/companies/company-1/issues", route: "/api/companies/:companyId/issues" },
+      { status: 422, method: "patch" as const, path: "/api/issues/issue-1", route: "/api/issues/:id" },
+      { status: 404, method: "patch" as const, path: "/api/issues/issue-1", route: "/api/issues/:id" },
+    ])("logs issue field names, not values, on a $status $method", async ({ status, method, path, route }) => {
+      const { app, chunks } = captureApp(app => {
+        app[method](route, (_req, _res, next) => next(new HttpError(status, "rejected")));
+      });
+      const response = await request(app)[method](path).send({ title: titleCanary, description: descriptionCanary, status: "todo" });
+      expect(response.status).toBe(status);
+      const output = chunks.join("");
+      expect(output).not.toContain(titleCanary);
+      expect(output).not.toContain(descriptionCanary);
+      const [log] = parseLines(chunks);
+      expect(log.reqBody).toBeUndefined();
+      expect(log.reqBodyKeys).toEqual(["title", "description", "status"]);
+      expect(log.res.statusCode).toBe(status);
+    });
+
+    it("logs comment and document field names, not bodies, on 4xx", async () => {
+      const { app, chunks } = captureApp(app => {
+        app.post("/api/issues/:id/comments", (_req, res) => { res.status(400).json({ error: "invalid" }); });
+        app.put("/api/issues/:id/documents/:key", (_req, _res, next) => next(new HttpError(409, "conflict")));
+      });
+      await request(app).post("/api/issues/issue-1/comments").send({ body: commentCanary, reopen: true });
+      await request(app).put("/api/issues/issue-1/documents/plan").send({ title: titleCanary, format: "markdown", body: documentCanary, baseRevisionId: "rev-1" });
+      const output = chunks.join("");
+      for (const canary of [commentCanary, documentCanary, titleCanary]) expect(output).not.toContain(canary);
+      const logs = parseLines(chunks);
+      expect(logs).toHaveLength(2);
+      expect(logs[0].reqBodyKeys).toEqual(["body", "reopen"]);
+      expect(logs[1].reqBodyKeys).toEqual(["title", "format", "body", "baseRevisionId"]);
+      for (const log of logs) expect(log.reqBody).toBeUndefined();
+    });
+
+    it("logs field names, not values, when a 5xx carries error context", async () => {
+      const { app, chunks } = captureApp(app => {
+        app.patch("/api/issues/:id", () => { throw new Error("database exploded"); });
+      });
+      const response = await request(app).patch("/api/issues/issue-1").send({ title: titleCanary, description: descriptionCanary });
+      expect(response.status).toBe(500);
+      const output = chunks.join("");
+      expect(output).not.toContain(titleCanary);
+      expect(output).not.toContain(descriptionCanary);
+      const [log] = parseLines(chunks);
+      expect(log.reqBody).toBeUndefined();
+      expect(log.reqBodyKeys).toEqual(["title", "description"]);
+      expect(log.errorContext).toMatchObject({ message: "database exploded" });
+    });
+
+    it("omits the body summary for empty and non-object bodies", async () => {
+      const { app, chunks } = captureApp(app => {
+        app.post("/api/issues/:id/list", (_req, res) => { res.status(400).end(); });
+        app.post("/api/issues/:id/empty", (_req, res) => { res.status(400).end(); });
+      });
+      await request(app).post("/api/issues/issue-1/list").send([titleCanary, descriptionCanary]);
+      await request(app).post("/api/issues/issue-1/empty").send({});
+      const output = chunks.join("");
+      expect(output).not.toContain(titleCanary);
+      for (const log of parseLines(chunks)) {
+        expect(log.reqBody).toBeUndefined();
+        expect(log.reqBodyKeys).toBeUndefined();
+      }
+    });
   });
 });
