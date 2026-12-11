@@ -4144,7 +4144,7 @@ registry.registerPath({
   path: "/api/agents/{id}/permission-grants",
   tags: ["agents"],
   summary: "Grant or revoke one explicit agent permission",
-  description: "Board-only. Requires users:manage_permissions in the agent's company. Enables an unscoped grant or removes that permission key without replacing other grants. Does not reactivate inactive memberships or start agent work. Writes an activity record in the same transaction.",
+  description: "Board-only. Requires agents:create and users:manage_permissions in the agent's company, like PUT /api/agents/{id}/grants. Enables an unscoped grant or removes that permission key without replacing other grants. Enabling a key the agent already holds leaves that grant unchanged, so an existing scope is kept and never widened (the response then has scopeKept: true). Does not reactivate inactive memberships or start agent work. Runs under the agent's grant lock and records the before/after grants, plus agent.assignment_grants_removed when an active agent loses its last assignment grant, in the same transaction.",
   request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(updateAgentPermissionGrantSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
