@@ -127,6 +127,7 @@ import {
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
+import { restoreInstructionsBundleBinding } from "./import-instructions-binding.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
 const EXPORT_ISSUE_READ_CONCURRENCY = 2;
@@ -6054,6 +6055,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               updated = await updateImportedAgent(updated.id, { adapterConfig: materialized.adapterConfig }) ?? updated;
             } catch (err) {
               warnings.push(`Failed to materialize instructions bundle for ${manifestAgent.slug}: ${err instanceof Error ? err.message : String(err)}`);
+              updated = await restoreInstructionsBundleBinding(agents, updated, existingImportAgent?.adapterConfig);
             }
             await applyImportedAgentPermissionGrants(
               targetCompany.id,
