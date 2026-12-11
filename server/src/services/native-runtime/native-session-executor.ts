@@ -263,6 +263,7 @@ import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./code
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
+import { isSandboxToolCachePath } from "../heartbeat/sandbox-tool-caches.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -10741,6 +10742,8 @@ export async function executePaperclipNativeSession(input: {
   onTaskDispatched?: () => Promise<void> | void;
   pluginTaskDescription?: PluginTaskDescription;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
+  /** Target-owned XDG_CACHE_HOME verified inside the sandbox (container or workspace volume). */
+  sandboxTargetXdgCacheHome?: string;
   /** Resolved per-run authorization; not an independent instance setting. */
   runnerIngressAuthorized?: boolean;
   runnerPublicUrl?: string | null;
@@ -16644,6 +16647,8 @@ export async function createRunnerdBackend(input: {
   toolTrace?: NativeToolTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onDiagnosticLease?: (lease: NativeDiagnosticLease) => void;
+  /** Target-owned XDG_CACHE_HOME verified inside the sandbox (container or workspace volume). */
+  sandboxTargetXdgCacheHome?: string;
   stopTaskForReassignment?: (target: { companyId: string; issueId: string; agentId: string; runId: string | null }) => Promise<void>;
   syncIssueExternalObjects?: (issueId: string) => Promise<void>;
   enqueueWakeup?: (
@@ -18888,6 +18893,16 @@ async function createRunnerdBackendWithinSessionClaim(
       const home = await readRemoteUserHome(remoteCommandRunner);
       // Paths from the controller's account cannot select a remote account's config.
       const hostPathKeys = new Set(["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]);
+      // The sandbox tool cache (APP-20/APP-21) points XDG_CACHE_HOME at a
+      // verified path inside the sandbox target (container cache volume or
+      // `<remoteCwd>/.paperclip-runtime/cache`). That is target-owned, not a
+      // controller path.
+      const candidateXdgCache = effectiveRunnerEnvironmentBase.XDG_CACHE_HOME;
+      if (remoteTarget?.transport === "sandbox"
+        && (isSandboxToolCachePath(remoteTarget.remoteCwd, candidateXdgCache)
+          || (typeof input.sandboxTargetXdgCacheHome === "string" && candidateXdgCache === input.sandboxTargetXdgCacheHome))) {
+        hostPathKeys.delete("XDG_CACHE_HOME");
+      }
       const configured = configuredEnvironment(effectiveRunnerEnvironmentBase);
       for (const key of hostPathKeys) delete effectiveRunnerEnvironmentBase[key];
       if (configured.PAPERCLIP_CONFIGURED_ENV_KEYS !== undefined) {

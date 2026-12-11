@@ -155,6 +155,8 @@ export interface HeartbeatRuntimeExecutionInput {
   config: Pick<Selection["config"], "runtimeConfig" | "resolvedConfig" | "managedAiRuntime"> & {
     resolvedInstanceSettings: { experimental: Pick<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>, "enableWorkspaceBranchReconcileForward" | "enableWorkspaceDirtyQuarantineRepair"> };
     configuredTaskEnvironment: Parameters<typeof configuredEnvironmentProjection>[0];
+    /** Sandbox-verified XDG_CACHE_HOME (container cache volume or workspace fallback). */
+    sandboxTargetXdgCacheHome?: string;
     /** Names of configured entries resolved from secrets; values never leave the projection. */
     secretKeys?: ReadonlySet<string>;
     adapterEnv: Parameters<typeof buildNativeProviderEnvironment>[0];
@@ -764,6 +766,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onTaskDispatched: markDispatchStarted,
               runnerExecutionTarget: executionTarget,
+              ...(input.config.sandboxTargetXdgCacheHome ? { sandboxTargetXdgCacheHome: input.config.sandboxTargetXdgCacheHome } : {}),
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
