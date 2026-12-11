@@ -87,6 +87,18 @@ FULL_SCOPE_EXACT = frozenset({
     ".nvmrc",
 })
 
+# Fork-CI files that decide how dependencies install (niks3 pnpm store
+# restore, offline install, postinstall runner). A change to one runs the
+# install on the PR, with no workspace typechecked, built or tested, instead
+# of fast-skipping like the rest of .xlab/ (APP-3537).
+INSTALL_SCOPE_EXACT = frozenset({
+    ".xlab/pnpm_install.sh",
+    ".xlab/pnpm_cache.sh",
+    ".xlab/pnpm_cache_stream.py",
+    ".xlab/pnpm-deps.json",
+    ".xlab/postinstall_fast.mjs",
+})
+
 FULL_SCOPE_PREFIXES = (
     "patches/",
     "scripts/",
@@ -121,7 +133,7 @@ RUNNER_BINARY_TEST_RE = re.compile(
 
 def is_non_code_path(path):
     """True if path cannot affect Node/TypeScript/Rust builds or tests."""
-    if path in FULL_SCOPE_EXACT:
+    if path in FULL_SCOPE_EXACT or path in INSTALL_SCOPE_EXACT:
         return False
     if path.startswith(NON_CODE_PREFIXES):
         return True
@@ -296,8 +308,13 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
     direct_packages = set()
     standalone_dirs = set()
     full_triggers = []
+    install_paths = []
 
     for path in code_paths:
+        if path in INSTALL_SCOPE_EXACT:
+            install_paths.append(path)
+            continue
+
         if path in FULL_SCOPE_EXACT or path.startswith(FULL_SCOPE_PREFIXES):
             full_triggers.append(path)
             continue
@@ -359,6 +376,8 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
         reason_parts.append(f"changed workspaces: {', '.join(sorted(direct_packages))}")
     if standalone_dirs:
         reason_parts.append(f"standalone packages: {', '.join(sorted(standalone_dirs))}")
+    if install_paths:
+        reason_parts.append(f"install path changed: {', '.join(sorted(install_paths))}")
     if not reason_parts:
         reason_parts.append("test-only paths changed")
 

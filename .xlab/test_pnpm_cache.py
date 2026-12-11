@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / ".xlab" / "pnpm_cache.sh"
 DEV_SH = REPO_ROOT / ".xlab" / "dev.sh"
 CI_SH = REPO_ROOT / ".xlab" / "ci.sh"
+PNPM_INSTALL_SH = REPO_ROOT / ".xlab" / "pnpm_install.sh"
 META_FILE = REPO_ROOT / ".xlab" / "pnpm-deps.json"
 DEVSHELL_PIPELINE = REPO_ROOT / ".tekton" / "devshell-cache.yaml"
 FLAKE_FILE = REPO_ROOT / ".xlab" / "flake.nix"
@@ -453,19 +454,32 @@ class RepoPnpmCacheContractTests(unittest.TestCase):
         self.assertNotIn("--force", text.split("installFlags=(", 1)[1].split(")", 1)[0])
 
     def test_dev_and_ci_wire_pnpm_cache_restore(self):
+        # dev.sh and ci.sh share one restore + install path (APP-3537).
+        lib_text = PNPM_INSTALL_SH.read_text(encoding="utf-8")
+        self.assertIn("XLAB_PNPM_CACHE", lib_text)
+        self.assertIn(".xlab/pnpm_cache.sh restore --fallback-ok", lib_text)
+        self.assertIn("pnpm install --frozen-lockfile --prefer-offline", lib_text)
+        self.assertIn("pnpm install --frozen-lockfile --offline --no-verify-store-integrity --ignore-scripts", lib_text)
+
         dev_text = DEV_SH.read_text(encoding="utf-8")
-        self.assertIn("XLAB_PNPM_CACHE", dev_text)
-        self.assertIn('"$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}"', dev_text)
-        self.assertIn("pnpm install --frozen-lockfile --prefer-offline", dev_text)
+        self.assertIn('. "$root/.xlab/pnpm_install.sh"', dev_text)
+        self.assertIn('xlab_pnpm_restore "${npm_config_store_dir:-}"', dev_text)
+        self.assertIn("xlab_pnpm_install --plugin-build-deps", dev_text)
+        self.assertNotIn("pnpm install --frozen-lockfile", dev_text)
 
         ci_text = CI_SH.read_text(encoding="utf-8")
         self.assertIn("XLAB_PNPM_CACHE", ci_text)
+        self.assertIn(". .xlab/pnpm_install.sh", ci_text)
         # Tekton keeps the store on the 20Gi /tmp scratch volume, off the 10Gi checkout.
         self.assertIn("default_store_dir=/tmp/ci-pnpm-store", ci_text)
         self.assertIn("default_store_dir=$PWD/.xlab/.cache/pnpm-store", ci_text)
         self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"', ci_text)
-        self.assertIn('step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"', ci_text)
-        self.assertIn("step install pnpm install --frozen-lockfile --prefer-offline", ci_text)
+        # A restore problem never becomes the CI failure: the step is guarded
+        # and the failure tracking cleared before the plain install.
+        self.assertIn('if ! step pnpm-cache xlab_pnpm_restore "$npm_config_store_dir"; then', ci_text)
+        self.assertIn('ci_failed_step=""', ci_text)
+        self.assertIn("step install xlab_pnpm_install", ci_text)
+        self.assertNotIn("step install pnpm install", ci_text)
 
 
 class DevAndCiPnpmCacheIntegrationTests(unittest.TestCase):
@@ -487,6 +501,7 @@ class DevAndCiPnpmCacheIntegrationTests(unittest.TestCase):
         bin_dir.mkdir()
 
         shutil.copy2(DEV_SH, xlab / "dev.sh")
+        shutil.copy2(PNPM_INSTALL_SH, xlab / "pnpm_install.sh")
         (xlab / "dev.sh").chmod((xlab / "dev.sh").stat().st_mode | stat.S_IXUSR)
 
         (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
@@ -652,7 +667,7 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
         xlab.mkdir(parents=True)
         bin_dir.mkdir()
 
-        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py"):
+        for name in ("ci.sh", "ci_failure_digest.py", "full_test_lanes.py", "pnpm_install.sh"):
             shutil.copy2(REPO_ROOT / ".xlab" / name, xlab / name)
         (xlab / "full-test-lanes.txt").write_text("1 serialized 1/1\n", encoding="utf-8")
         (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
@@ -812,6 +827,79 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
         self.assertTrue(
             any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in disabled_calls)
         )
+
+    def test_ci_sh_takes_offline_fast_path_after_exact_restore(self):
+        """CI installs like `dev.sh install` after an exact niks3 restore (APP-3537)."""
+        repo, bin_dir, log_file = self._make_ci_repo()
+        (repo / ".xlab" / "postinstall_fast.mjs").write_text("// stub\n", encoding="utf-8")
+        # Record postinstall_fast.mjs calls; anything else (a git wrapper
+        # written in Node, say) runs on the real node.
+        real_node = shutil.which("node") or "/nonexistent/node"
+        self._write_exec(
+            bin_dir / "node",
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+if len(sys.argv) > 1 and sys.argv[1].endswith("postinstall_fast.mjs"):
+    with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"tool": "node", "args": sys.argv[1:]}}) + "\\n")
+    sys.exit(0)
+os.execv({real_node!r}, [{real_node!r}, *sys.argv[1:]])
+""",
+        )
+        stub_cache = repo / ".xlab" / "pnpm_cache.sh"
+        restore_status = repo.parent / "restore-status"
+        self._write_exec(
+            stub_cache,
+            f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "pnpm_cache", "args": sys.argv[1:]}}) + "\\n")
+status = pathlib.Path({str(restore_status)!r}).read_text(encoding="utf-8").strip()
+pathlib.Path(os.environ["XLAB_PNPM_RESTORE_STATUS_FILE"]).write_text(status + "\\n", encoding="utf-8")
+""",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["CI_TEST_SCOPE"] = "lane"
+        env["CI_TEST_LANE"] = "1"
+        env["CI_SHM_TMPDIR"] = "0"
+        for name in ("XLAB_GLIBC", "npm_config_store_dir", "XLAB_PNPM_CACHE", "XLAB_FAST_INSTALL"):
+            env.pop(name, None)
+
+        def run_ci(status: str, extra_env: dict | None = None) -> list[dict]:
+            restore_status.write_text(status + "\n", encoding="utf-8")
+            if log_file.exists():
+                log_file.unlink()
+            res = subprocess.run(
+                ["bash", str(repo / ".xlab" / "ci.sh")],
+                cwd=repo,
+                env={**env, **(extra_env or {})},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"::: install resources: restore={status}", res.stdout)
+            return self._read_calls(log_file)
+
+        fast_args = ["install", "--frozen-lockfile", "--offline", "--no-verify-store-integrity", "--ignore-scripts"]
+        plain_args = ["install", "--frozen-lockfile", "--prefer-offline"]
+
+        # Exact restore: offline install without scripts, then postinstall_fast.mjs runs them.
+        calls = run_ci("exact")
+        installs = [c["args"] for c in calls if c["tool"] == "pnpm" and c["args"][:1] == ["install"]]
+        self.assertEqual(installs, [fast_args])
+        self.assertIn([".xlab/postinstall_fast.mjs"], [c["args"] for c in calls if c["tool"] == "node"])
+
+        # Partial restore (manifests changed since the pin): plain install, then link repair.
+        calls = run_ci("partial")
+        installs = [c["args"] for c in calls if c["tool"] == "pnpm" and c["args"][:1] == ["install"]]
+        self.assertEqual(installs, [plain_args])
+        self.assertIn([".xlab/postinstall_fast.mjs", "--links-only"], [c["args"] for c in calls if c["tool"] == "node"])
+
+        # XLAB_FAST_INSTALL=0 keeps the plain install even after an exact restore.
+        calls = run_ci("exact", {"XLAB_FAST_INSTALL": "0"})
+        installs = [c["args"] for c in calls if c["tool"] == "pnpm" and c["args"][:1] == ["install"]]
+        self.assertEqual(installs, [plain_args])
 
     def test_lean_js_devshell_contract_and_prefetch_fod_path(self):
         flake_text = FLAKE_FILE.read_text(encoding="utf-8")

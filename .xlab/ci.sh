@@ -446,6 +446,13 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
   needs_runner_rust=$(jq -r '.needs_runner_rust' <<<"$scope_json")
 fi
 
+# Restore the pnpm store published to niks3 and install the way
+# `.xlab/dev.sh install` does (.xlab/pnpm_install.sh): after an exact restore
+# pnpm installs offline without lifecycle scripts and
+# .xlab/postinstall_fast.mjs runs them in parallel; on a partial restore or a
+# miss it is the plain frozen-lockfile install (APP-3537).
+# shellcheck source=pnpm_install.sh
+. .xlab/pnpm_install.sh
 if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
   # In Tekton (nix-v1) the checkout is a 10Gi emptyDir and /tmp is the 20Gi
   # scratch volume. A PR that changes pnpm-lock.yaml restores the old store
@@ -459,14 +466,39 @@ if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
     default_store_dir=$PWD/.xlab/.cache/pnpm-store
   fi
   export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"
-  if ! step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"; then
+  # xlab_pnpm_restore logs and returns 0 on a miss or error; the guard keeps a
+  # restore problem from ever being reported as the CI failure.
+  if ! step pnpm-cache xlab_pnpm_restore "$npm_config_store_dir"; then
     ci_current_step=""
     ci_failed_step=""
     ci_failed_code=0
     echo "::: pnpm-cache: restore failed; continuing with plain pnpm install" >&2
   fi
 fi
-step install pnpm install --frozen-lockfile --prefer-offline
+step install xlab_pnpm_install
+
+# Disk and memory the restored store costs the pod (APP-3537): the store and
+# what node_modules adds on top of it (copied rather than hard-linked when the
+# store is on /tmp scratch in Tekton), free space on the checkout's volume, and
+# the cgroup's peak memory so far.
+report_install_resources() {
+  local store=${npm_config_store_dir:-} store_mib="-" nm_mib="-" free_mib="-" peak_mib="-" peak bytes
+  # One du over both: node_modules files hard-linked from the store count
+  # once, under the store, as they do on disk.
+  if [ -n "$store" ] && [ -d "$store" ] && [ -d node_modules ]; then
+    { read -r store_mib _; read -r nm_mib _; } < <(du -sm "$store" node_modules 2>/dev/null || true)
+  fi
+  free_mib=$(df -Pm . 2>/dev/null | awk 'NR==2 {print $4}' || true)
+  for peak in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
+    bytes=$(cat "$peak" 2>/dev/null || true)
+    if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+      peak_mib=$((bytes / 1048576))
+      break
+    fi
+  done
+  echo "::: install resources: restore=${XLAB_PNPM_RESTORE_STATUS:-none} store=${store_mib:--}MiB node_modules_extra=${nm_mib:--}MiB volume_free=${free_mib:--}MiB memory_peak=${peak_mib}MiB"
+}
+report_install_resources || true
 step preflight pnpm run preflight:workspace-links
 
 declare -A standalone_installed=()
