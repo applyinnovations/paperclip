@@ -152,6 +152,7 @@ def route_tests(files, repo_root=REPO_ROOT):
         "runner_pkg": [],
         "runner_e2e": [],
         "runner_e2e_node": [],
+        "script_node": [],
         "standalone": {},
     }
     seen = set()
@@ -178,6 +179,15 @@ def route_tests(files, repo_root=REPO_ROOT):
             else:
                 routed["runner_e2e"].append(rel)
             continue
+
+        if rel.startswith("scripts/"):
+            try:
+                content = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+            if NODE_TEST_IMPORT_RE.search(content):
+                routed["script_node"].append(rel)
+                continue
 
         parent = pathlib.PurePosixPath(rel).parent
         pkg_dir = None
@@ -550,6 +560,14 @@ def cmd_run_tests(argv):
             for nf in routed["runner_e2e_node"]:
                 rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
                 records.append({"bucket": "runner-e2e-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
+                if rc != 0:
+                    overall_status = rc
+
+        if routed["script_node"]:
+            log(f"test scripts node ({len(routed['script_node'])} file(s))")
+            for nf in routed["script_node"]:
+                rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
+                records.append({"bucket": "scripts-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
                 if rc != 0:
                     overall_status = rc
 

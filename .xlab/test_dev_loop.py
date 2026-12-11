@@ -698,6 +698,158 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
             ],
         )
 
+    def test_scripts_node_test_runs_scoped_without_workspace_builds_and_supports_retry(self):
+        # Fresh repo with only a scripts/ helper and its node:test suite changed.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+            bin_dir = pathlib.Path(tmp) / "bin"
+            log_file = pathlib.Path(tmp) / "calls.jsonl"
+            state_file = pathlib.Path(tmp) / "state.json"
+            _install_mock_toolchain(bin_dir, log_file, state_file)
+            env = _base_env(bin_dir)
+
+            _write(repo / "scripts/setup-paperclip-worktree.sh", "#!/usr/bin/env bash\nexit 0\n", executable=True)
+            _write(
+                repo / "scripts/__tests__/provision-worktree-self-heal.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / ".xlab/patches/worktree-script.md",
+                "# Worktree script\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "fix: worktree script and node test")
+
+            state_file.write_text(
+                json.dumps({"failing_files": ["scripts/__tests__/provision-worktree-self-heal.test.mjs"]}),
+                encoding="utf-8",
+            )
+            fail_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "pr-check"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(fail_res.returncode, 1, fail_res.stderr)
+            self.assertIn("mode=scoped", fail_res.stderr)
+            self.assertIn("typecheck=0/", fail_res.stderr)
+            self.assertIn("build=0/", fail_res.stderr)
+            self.assertIn("runner_rust=no", fail_res.stderr)
+
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertFalse(any(c["tool"] == "pnpm" and "typecheck" in c["args"] for c in calls))
+            self.assertFalse(any(c["tool"] == "pnpm" and "build" in c["args"] for c in calls))
+            self.assertFalse(any(c["tool"] == "pnpm" and "vitest" in c["args"] for c in calls))
+            node_test_calls = [
+                c["args"] for c in calls
+                if c["tool"] == "node" and c["args"][:1] == ["scripts/ci-profile/node-test.mjs"]
+            ]
+            self.assertEqual(
+                node_test_calls,
+                [["scripts/ci-profile/node-test.mjs", "scripts/__tests__/provision-worktree-self-heal.test.mjs"]],
+            )
+            failed_txt = (repo / ".xlab/.cache/failed-tests.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(failed_txt, ["scripts/__tests__/provision-worktree-self-heal.test.mjs"])
+
+            # Clear failure and confirm retry-failed and clean pr-check pass.
+            state_file.write_text(json.dumps({"failing_files": []}), encoding="utf-8")
+            retry_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "retry-failed"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
+            ok_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "pr-check"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertTrue((repo / ".xlab/.cache/pr-check.passed").is_file())
+
+    def test_source_only_mapped_scripts_select_and_route_node_tests_without_builds(self):
+        # Commit source scripts, their node:test suites, and ci-test-map.txt on
+        # the base branch so feature branches touch ONLY the source file.
+        for source, mapped_tests, map_rule in (
+            (
+                "scripts/ci/vitest-selection-graph.mjs",
+                [
+                    "scripts/ci/test-selection-inputs.test.mjs",
+                    "scripts/ci/test-selection.integration.test.mjs",
+                ],
+                "scripts/ci/vitest-selection-graph.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs\n",
+            ),
+            (
+                "scripts/ci/select-tests.mjs",
+                ["scripts/ci/test-selection.integration.test.mjs"],
+                "scripts/ci/select-tests.mjs -> scripts/ci/test-selection.integration.test.mjs\n",
+            ),
+            (
+                "scripts/setup-paperclip-worktree.sh",
+                ["scripts/__tests__/provision-worktree-self-heal.test.mjs"],
+                "scripts/setup-paperclip-worktree.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs\n",
+            ),
+        ):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+                bin_dir = pathlib.Path(tmp) / "bin"
+                log_file = pathlib.Path(tmp) / "calls.jsonl"
+                state_file = pathlib.Path(tmp) / "state.json"
+                _install_mock_toolchain(bin_dir, log_file, state_file)
+                env = _base_env(bin_dir)
+
+                # Seed source + tests + map on base branch `xlab`.
+                _git(repo, "checkout", "xlab")
+                _write(repo / source, "// initial\n", executable=source.endswith(".sh"))
+                for test_path in mapped_tests:
+                    _write(repo / test_path, 'import test from "node:test";\ntest("ok", () => {});\n')
+                _write(repo / ".xlab/ci-test-map.txt", map_rule)
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "chore: seed script and mapped node tests")
+                _git(repo, "update-ref", "refs/remotes/origin/xlab", "HEAD")
+
+                # Feature branch edits ONLY the source file (no test file edits).
+                _git(repo, "checkout", "-B", "feat/source-only-script")
+                _write(repo / source, "// updated\n", executable=source.endswith(".sh"))
+                _write(
+                    repo / ".xlab/patches/source-only-script.md",
+                    "# Source-only script\n\n- Branch: `feat/source-only-script`\n- Upstream status: Not yet offered\n\nFixture.\n",
+                )
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "fix: source-only script edit")
+
+                res = subprocess.run(
+                    [str(repo / ".xlab/dev.sh"), "pr-check"],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=scoped", res.stderr)
+                self.assertIn("typecheck=0/", res.stderr)
+                self.assertIn("build=0/", res.stderr)
+                self.assertIn("runner_rust=no", res.stderr)
+
+                calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertFalse(any(c["tool"] == "pnpm" and "typecheck" in c["args"] for c in calls))
+                self.assertFalse(any(c["tool"] == "pnpm" and "build" in c["args"] for c in calls))
+                self.assertFalse(any(c["tool"] == "pnpm" and "vitest" in c["args"] for c in calls))
+                node_test_calls = [
+                    c["args"] for c in calls
+                    if c["tool"] == "node" and c["args"][:1] == ["scripts/ci-profile/node-test.mjs"]
+                ]
+                self.assertEqual(
+                    node_test_calls,
+                    [["scripts/ci-profile/node-test.mjs", t] for t in sorted(mapped_tests)],
+                )
+                self.assertTrue((repo / ".xlab/.cache/pr-check.passed").is_file())
+
 
 class PrePushHookAndInstallTest(unittest.TestCase):
     def setUp(self):
