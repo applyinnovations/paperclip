@@ -860,6 +860,40 @@ function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
     : { assigneeAgentId: null, assigneeUserId: principal.userId ?? null };
 }
 
+/** Actions an executor may take after a final approval handed delivery back to it. */
+export const FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS = ["continue_delivery", "mark_done"] as const;
+
+export type FinalStageApprovalOutcome =
+  | { kind: "close"; status: "done" }
+  | {
+      kind: "hand_back";
+      status: "in_progress" | "todo";
+      returnAssignee: IssueExecutionStagePrincipal | null;
+      assigneePatch: { assigneeAgentId: string | null; assigneeUserId: string | null };
+    };
+
+/**
+ * What approving the last review/approval stage does to the task (fork APP-306).
+ * When the executor explicitly marked the work complete (`completionRequested`)
+ * the approval closes the task. Otherwise the executor only asked for review and
+ * delivery (merge, release, verification, ...) is still theirs: the approval
+ * clears the gate and hands the task back to them. The executor closes it later
+ * with `done`, which a completed state lets through. The issue route and the
+ * native finish path both decide from this function.
+ */
+export function finalStageApprovalOutcome(
+  state: Pick<IssueExecutionState, "completionRequested" | "returnAssignee"> | null | undefined,
+): FinalStageApprovalOutcome {
+  if (state?.completionRequested === true) return { kind: "close", status: "done" };
+  const returnAssignee = state?.returnAssignee ?? null;
+  return {
+    kind: "hand_back",
+    status: returnAssignee ? "in_progress" : "todo",
+    returnAssignee,
+    assigneePatch: patchForPrincipal(returnAssignee),
+  };
+}
+
 function buildCompletedState(previous: IssueExecutionState | null, currentStage: IssueExecutionStage): IssueExecutionState {
   const completedStageIds = Array.from(new Set([...(previous?.completedStageIds ?? []), currentStage.id]));
   const cycleDecisionIds = inheritCycleDecisionIds(previous);
@@ -1440,21 +1474,15 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
         if (!nextStage) {
           patch.executionState = approvedState;
-          if (existingState?.completionRequested === true) {
-            // The executor explicitly marked the work complete and this was the
-            // last gate: the reviewer's approval closes the issue.
+          const outcome = finalStageApprovalOutcome(existingState);
+          if (outcome.kind === "close") {
             if (requestedStatus === undefined) {
               patch.status = "done";
             }
             return { patch, decision };
           }
-          // The executor only asked for review; delivery (merge, release,
-          // verification, ...) is still theirs. Approval clears the gate and
-          // hands the issue back instead of closing it. The executor closes
-          // it later with `done`, which a completed state lets through.
-          const returnAssignee = existingState?.returnAssignee ?? null;
-          patch.status = returnAssignee ? "in_progress" : "todo";
-          Object.assign(patch, patchForPrincipal(returnAssignee));
+          patch.status = outcome.status;
+          Object.assign(patch, outcome.assigneePatch);
           return { patch, decision, workflowControlledAssignment: true };
         }
 
@@ -1987,6 +2015,11 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
 
 /** Status decision reason when verified native work enters a configured review stage. */
 export const COMPLETION_REVIEW_STAGE_REASON = "execution_stage_review_required";
+/**
+ * Status decision reason when a native run's own final-stage approval hands
+ * delivery back to the executor (fork APP-306) instead of closing the task.
+ */
+export const EXECUTION_STAGE_HAND_BACK_REASON = "execution_stage_approved_hand_back";
 /** Status decision reason when the configured review policy refuses the completion, as the route would. */
 export const COMPLETION_REVIEW_STAGE_REJECTED_REASON = "execution_stage_transition_rejected";
 

@@ -416,6 +416,8 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  finalStageApprovalOutcome,
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
   normalizeIssueExecutionPolicy,
@@ -3116,7 +3118,7 @@ function buildExecutionStageWakeup(input: {
   if (
     nextState.status === "completed" &&
     nextState.lastDecisionOutcome === "approved" &&
-    nextState.completionRequested !== true &&
+    finalStageApprovalOutcome(nextState).kind === "hand_back" &&
     previousState?.status === "pending"
   ) {
     const agentId =
@@ -3132,7 +3134,7 @@ function buildExecutionStageWakeup(input: {
         currentStageType: previousState.currentStageType,
       },
       wakeRole: "executor",
-      allowedActions: ["continue_delivery", "mark_done"],
+      allowedActions: [...FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS],
     });
 
     return {
@@ -16065,14 +16067,28 @@ export function issueRoutes(
       Object.assign(updateFields, transition.patch);
       let deferredNativeStageApproval = false;
       if (nativeStageApproval === "defer_final_status") {
-        // Only the final stage's approval is deferred. Anything else this
-        // request would do (an intermediate approval that hands the task to the
-        // next participant, or no decision at all) keeps the ordinary refusal.
-        const finalApproval = transition.decision?.outcome === "approved" && updateFields.status === "done" &&
-          (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
-          transition.patch.assigneeUserId === undefined;
+        // Only the final stage's approval is deferred, whether it closes the
+        // task or (fork APP-306) hands delivery back to the executor. Anything
+        // else this request would do (an intermediate approval that hands the
+        // task to the next participant, or no decision at all) keeps the
+        // ordinary refusal. The run's paperclip_finish report applies the
+        // outcome, re-deriving it with finalStageApprovalOutcome.
+        const approvedState = parseIssueExecutionState(transition.patch.executionState);
+        const outcome = finalStageApprovalOutcome(approvedState);
+        const finalApproval = transition.decision?.outcome === "approved" && approvedState?.status === "completed" && (
+          outcome.kind === "close"
+            ? updateFields.status === "done" &&
+              (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
+              transition.patch.assigneeUserId === undefined
+            : updateFields.status === outcome.status &&
+              transition.patch.assigneeAgentId === outcome.assigneePatch.assigneeAgentId &&
+              transition.patch.assigneeUserId === outcome.assigneePatch.assigneeUserId);
         if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+        // Keep the status and the assignee: either would release this run's
+        // execution lock before it reports, and the task stays in review.
         delete updateFields.status;
+        delete updateFields.assigneeAgentId;
+        delete updateFields.assigneeUserId;
         deferredNativeStageApproval = true;
       }
 
@@ -17726,7 +17742,9 @@ export function issueRoutes(
         existing.executionState,
       );
       const nextExecutionState = parseIssueExecutionState(issue.executionState);
-      const executionStageWakeup = buildExecutionStageWakeup({
+      // A deferred native approval's hand-back wakes the executor when the
+      // run's finish report applies it, not while the task is still in review.
+      const executionStageWakeup = deferredNativeStageApproval ? null : buildExecutionStageWakeup({
         issueId: issue.id,
         previousState: previousExecutionState,
         nextState: nextExecutionState,
