@@ -190,9 +190,39 @@ function resolveDurationSeconds(
   return Math.max(0, Math.round((endMs - startedAtMs) / 1000));
 }
 
+export const HEARTBEAT_RUN_FINISHED_LOG_MESSAGE = "heartbeat run finished";
+
 /**
- * Emits one `agent.task_run` telemetry event for a run that a caller already
- * wrote to a terminal status. The native runtime and the legacy run engine
+ * Writes one structured server log line for a run that reached a terminal
+ * status. Loki alert rules count these lines per company and error code to
+ * catch bursts of failed runs, so keep the message and field names stable.
+ * The line carries identifiers and the error code only: never the error text,
+ * prompt, or model output.
+ */
+export function logHeartbeatRunFinished(run: TelemetryRun): void {
+  try {
+    const durationMs = run.startedAt && run.finishedAt
+      ? Math.max(0, new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime())
+      : null;
+    const fields = {
+      status: run.status,
+      errorCode: run.errorCode ?? null,
+      companyId: run.companyId,
+      agentId: run.agentId,
+      issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+      runId: run.id,
+      durationMs,
+    };
+    if (run.status === "succeeded") logger.info(fields, HEARTBEAT_RUN_FINISHED_LOG_MESSAGE);
+    else logger.warn(fields, HEARTBEAT_RUN_FINISHED_LOG_MESSAGE);
+  } catch {
+    // A diagnostic log line must never fail run settlement.
+  }
+}
+
+/**
+ * Emits one `agent.task_run` telemetry event, and the `heartbeat run finished`
+ * log line, for a run that a caller already wrote to a terminal status. The native runtime and the legacy run engine
  * both call this function beside each terminal status write. Call this
  * function after the run commits.
  *
@@ -207,6 +237,9 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  // Every terminal status write reaches this function, so the run-outcome log
+  // line is written here, independent of whether product telemetry is enabled.
+  logHeartbeatRunFinished(run);
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
