@@ -18,7 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { configuredRunMcpServers } from "../run-mcp-servers.js";
-import { resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
+import { findRunMcpUnavailableError, resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -586,6 +586,23 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
       }
       const nativeMcpServer = nativeMcpServers[0] ?? null;
+      // Operator run-MCP servers (grafana, kubernetes) for an allowlisted
+      // agent (APP-4823). As for legacy adapters, they are reached through
+      // /api/run-mcp with a run JWT and each is proven to answer before any
+      // agent work. Here the server is the MCP client: the JWT stays on the
+      // server and the tools reach the provider through the tool authority.
+      const nativeRunMcpServers = await measureRunPhase("execution.run_mcp_probe", () => resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id),
+        runToken: createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id, run.responsibleUserId, localAgentJwtScope),
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }).catch((error: unknown) => {
+        // A restarted server reattaching a run that already did work does not
+        // fail it here: the run goes on without these tools. Each server was
+        // already logged and counted as unavailable.
+        if (!runOptions.nativeRestartRecovery || !findRunMcpUnavailableError(error)) throw error;
+        return [];
+      }));
       let sessionGoalControl = parseNativeSessionGoalControl(
         context.runnerGoalControl,
       );
@@ -668,6 +685,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               execution: nativeExecution,
               observability,
+              runMcpServers: nativeRunMcpServers,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,

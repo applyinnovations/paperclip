@@ -40,6 +40,7 @@ import { TOOL_CALL_LOOP_HINT, ToolCallLoopError } from "./repeated-tool-failure-
 import { cancelStoppedRunContinuation } from "./native-tool-receipt-limit.js";
 import { PaperclipRunnerSemanticAuthority } from "./runner-semantic-authority.js";
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
+import { createRunMcpTools } from "./run-mcp-tools.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
@@ -1164,6 +1165,93 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(close).not.toHaveBeenCalled();
     authority.close();
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("advertises and relays run-MCP tools (grafana, kubernetes) only while the native run owns its task (APP-4823)", async () => {
+    const tool = { name: "grafana_query_loki_logs", description: "grafana: Query Loki logs", inputSchema: { type: "object" } };
+    const execute = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "synthetic lines" }] });
+    const close = vi.fn();
+    const runMcpTools = { servers: ["grafana"], definitions: () => [tool], onDemandDefinitions: () => [], has: (name: string) => name === tool.name, execute, close };
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, runMcpTools });
+    expect(authority.definitions()).toContainEqual(tool);
+    expect(authority.definitions().map(definition => definition.name)).toContain("read_tool_result");
+    const call = { tool: tool.name, callId: "run-mcp", arguments: { logql: "{app=\"x\"}" } };
+    await expect(authority.execute(call)).resolves.toEqual({ content: [{ type: "text", text: "synthetic lines" }] });
+    expect(execute).toHaveBeenCalledWith(call, "standard");
+    execute.mockClear();
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    try {
+      await expect(authority.execute(call)).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+      expect(execute).not.toHaveBeenCalled();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    }
+    const grok = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, runMcpTools, firstPartyOnly: true });
+    expect(grok.definitions()).not.toContainEqual(tool);
+    authority.close();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a large run-MCP catalog within the Runner budget beside built-in and assigned tools, and its tools stay callable (APP-4823)", async () => {
+    // 255 run-MCP tools alone exceed the 256-operation cap once built-ins are added.
+    const upstream = Array.from({ length: 255 }, (_, i) => ({
+      name: `query_${i}`, description: `Query fixture ${i}`, annotations: { readOnlyHint: i !== 254 },
+      inputSchema: { type: "object", properties: { expr: { type: "string", description: "Expression documentation. ".repeat(40) } } },
+    }));
+    const callTool = vi.fn(async (params: { name: string; arguments: Record<string, unknown> }) =>
+      ({ content: [{ type: "text", text: `ran ${params.name}` }] }));
+    const runMcpTools = (await createRunMcpTools({
+      servers: [{ name: "grafana", url: "http://run-mcp.invalid/api/run-mcp/grafana", token: "run-jwt-synthetic" }],
+      connect: async () => ({ listTools: async () => ({ tools: upstream }), callTool, close: async () => {} }),
+    }))!;
+    const listToolsForNamedGateway = vi.fn().mockResolvedValue(Array.from({ length: 40 }, (_, i) => ({
+      name: `app.lookup_${i}`, displayName: `Lookup ${i}`, description: "Read a fixture",
+      parametersSchema: { type: "object", properties: { query: { type: "string", description: "Lookup field documentation. ".repeat(80) } } }, risk: "read",
+    })));
+    const assignedMcpTools = await createAssignedMcpTools({
+      gateway: { listToolsForNamedGateway } as unknown as ToolGatewayService,
+      gatewayPublicId: "fixture", bearerToken: "fixture-token",
+    });
+    const reservedBytes = 340 * 1024;
+    const binding = { companyId, agentId, issueId, runId, workspaceRoot: "/tmp/fixture-workspace", runAttachReservedBytes: reservedBytes };
+    const baseline = new PaperclipRunnerToolAuthority(db, binding).definitions();
+    expect(runnerCodexDynamicToolsFit([...baseline, ...runMcpTools.definitions()], reservedBytes)).toBe(false);
+    const authority = new PaperclipRunnerToolAuthority(db, { ...binding, runMcpTools, assignedMcpTools });
+    const tools = authority.definitions();
+    const names = tools.map(tool => String(tool.name));
+    expect(runnerCodexDynamicToolsFit(tools, reservedBytes)).toBe(true);
+    expect(tools).toEqual(expect.arrayContaining(baseline));
+    expect(names.filter(name => name.startsWith("grafana_") || name.startsWith("app_"))).toEqual([]);
+    expect(names).toEqual(expect.arrayContaining([
+      "paperclip_search_run_mcp_tools", "paperclip_call_run_mcp_tool",
+      "paperclip_search_assigned_tools", "paperclip_call_assigned_tool", "register_deliverable",
+    ]));
+    // A tool left out of the direct list is still discoverable and callable.
+    await expect(authority.execute({ tool: "paperclip_search_run_mcp_tools", callId: "find", arguments: { query: "fixture 253" } }))
+      .resolves.toMatchObject({ tools: [expect.objectContaining({ name: "grafana_query_253", inputSchema: expect.objectContaining({ type: "object" }) })] });
+    const call = { tool: "paperclip_call_run_mcp_tool", callId: "run", arguments: { name: "grafana_query_253", arguments: { expr: "up" } } };
+    await expect(authority.execute(call)).resolves.toMatchObject({ content: [{ type: "text", text: "ran query_253" }] });
+    expect(callTool).toHaveBeenLastCalledWith({ name: "query_253", arguments: { expr: "up" } });
+    // Work mode still applies per call: the write tool is neither found nor callable in planning.
+    await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
+    try {
+      await expect(authority.execute({ tool: "paperclip_search_run_mcp_tools", callId: "find-write", arguments: { query: "fixture 254" } }))
+        .resolves.toMatchObject({ tools: [] });
+      await expect(authority.execute({ ...call, callId: "write", arguments: { name: "grafana_query_254", arguments: {} } }))
+        .rejects.toThrow("paperclip_runner_tool_mode_denied");
+    } finally {
+      await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, issueId));
+    }
+    // Ownership still applies per call.
+    callTool.mockClear();
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    try {
+      await expect(authority.execute({ ...call, callId: "after-run" })).rejects.toThrow("paperclip_runner_tool_binding_not_authorized");
+      expect(callTool).not.toHaveBeenCalled();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    }
+    authority.close();
   });
 
   it("does not advertise delegation tools during pre-acceptance planning", () => {

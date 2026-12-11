@@ -354,6 +354,19 @@ server is logged as `run MCP unavailable at run start` with `runId`, `agentId`
 and `server`, and counted in `paperclip_run_mcp_unavailable_total{server,
 reason}` on the `PAPERCLIP_METRICS_PORT` listener.
 
+Native `paperclip_runner` runs get the same servers and the same run-start
+check. The provider does not connect to them itself. The Paperclip server
+connects to the same `/api/run-mcp/<name>` URL with a run JWT that stays on the
+server. It lists the tools when the session opens and offers them next to the
+Paperclip tools as `<server>_<tool>` (for example `grafana_query_loki_logs`).
+A server whose tools cannot be listed also fails the run before agent work with
+`run_mcp_unavailable`. Outside standard work mode, a native run gets only the
+tools that declare `readOnlyHint`. When the listed tools would not fit the
+Runner's tool catalog (256 tools, 768 KiB, less the run's reserved attachment
+bytes), or the provider is OpenCode, the run gets
+`paperclip_search_run_mcp_tools` and `paperclip_call_run_mcp_tool` instead.
+Every tool stays reachable through them, with the same checks on each call.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PAPERCLIP_RUN_MCP_SERVERS_FILE` | (unset) | Path to a JSON file: `{"servers":[{"name","url","companyIds","agents","tokenUrl","clientId","clientSecretFile","scope"}]}`. `name` is the MCP server name agents see; `agents` is a required allowlist of agent URL keys (the agent name lowercased with dashes, e.g. `cycle-time-engineer`; renaming an agent changes its key); `tokenUrl` must be HTTPS; every scope in `scope` must be granted. Unknown keys, malformed values, duplicate names, or an unreadable or empty secret file refuse startup |
