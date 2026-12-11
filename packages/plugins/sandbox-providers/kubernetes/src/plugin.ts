@@ -140,6 +140,43 @@ function leasePodUid(metadata: Record<string, unknown> | null | undefined): stri
   return typeof uid === "string" && uid.length > 0 ? uid : null;
 }
 
+/**
+ * Fails unless `podName` is still the pod the lease started on. Runs before
+ * every pod operation, not only the first: readiness is cached per lease, but
+ * the controller can replace the pod under the same name between any two
+ * operations, and a successful exec into the replacement never reveals that.
+ * A terminating pod still held by its preStop hook is the lease's own (the
+ * post-run export reads the workspace back from it) and passes. A gone pod
+ * names its cause (Sandbox expired or deleted). A lease recorded before pod
+ * UIDs were has nothing to compare and passes. Kubernetes API errors
+ * propagate (not a confirmed loss).
+ */
+async function assertLeasePodIdentity(
+  clients: ReturnType<typeof makeKubeClients>,
+  namespace: string,
+  providerLeaseId: string,
+  podName: string,
+  leaseMetadata: Record<string, unknown> | null | undefined,
+): Promise<void> {
+  const knownLost = lostSandboxes.reason(providerLeaseId);
+  if (knownLost) throw new Error(sandboxLostMessage(knownLost).trim());
+  const expectedUid = leasePodUid(leaseMetadata);
+  if (!expectedUid) return;
+  const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
+  if (identity.ok || !isFinalPodLoss(identity)) return;
+  const reason = identity.kind === "gone"
+    ? `${identity.reason} ${await describeGoneSandboxCause({
+      clients,
+      namespace,
+      sandboxName: providerLeaseId,
+      leaseMetadata,
+    })}`
+    : identity.reason;
+  lostSandboxes.mark(providerLeaseId, reason);
+  readySandboxesByLease.delete(providerLeaseId);
+  throw new Error(sandboxLostMessage(reason).trim());
+}
+
 function forgetLeaseState(providerLeaseId: string): void {
   uploadInterceptorsByLease.delete(providerLeaseId);
   readySandboxesByLease.delete(providerLeaseId);
@@ -211,8 +248,7 @@ async function resolveSyncPodExec(
 
   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
-  const firstUse = !readySandboxesByLease.has(lease.providerLeaseId);
-  if (firstUse) {
+  if (!readySandboxesByLease.has(lease.providerLeaseId)) {
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, lease.providerLeaseId, {
       timeoutMs,
       pollMs: 2000,
@@ -230,23 +266,7 @@ async function resolveSyncPodExec(
   // A sync into (or out of) a replacement pod would move an empty workspace.
   // A terminating pod still held by its preStop hook is the lease's own: the
   // post-run export reads the workspace back from it.
-  const expectedUid = leasePodUid(lease.metadata);
-  if (firstUse && expectedUid) {
-    const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
-    if (!identity.ok && isFinalPodLoss(identity)) {
-      const reason = identity.kind === "gone"
-        ? `${identity.reason} ${await describeGoneSandboxCause({
-          clients,
-          namespace,
-          sandboxName: lease.providerLeaseId,
-          leaseMetadata: lease.metadata,
-        })}`
-        : identity.reason;
-      lostSandboxes.mark(lease.providerLeaseId, reason);
-      readySandboxesByLease.delete(lease.providerLeaseId);
-      throw new Error(sandboxLostMessage(reason).trim());
-    }
-  }
+  await assertLeasePodIdentity(clients, namespace, lease.providerLeaseId, podName, lease.metadata);
 
   // Bind the streaming exec: raw tar bytes move over stdin/stdout straight to and
   // from a host file, so neither side buffers the whole payload. The file-sync
@@ -289,6 +309,7 @@ async function createAgentWorkspaceDir(
       ? lease.metadata.podName
       : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
   if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
+  await assertLeasePodIdentity(clients, namespace, providerLeaseId, podName, lease.metadata);
   // Kubelet mounts /workspace (emptyDir) with fsGroup: 1000 (mode 02777), so a
   // plain `mkdir -p` inherits the setgid bit onto every created directory.
   // Clear g-s on the workspace root so subdirectories created inside it keep
@@ -1181,11 +1202,15 @@ const plugin = definePlugin({
         };
       }
 
-      // First exec on this lease in this worker (fresh worker, or the pod was
-      // just observed Ready): make sure it is still the pod the lease started
-      // on, not an empty replacement under the same name. A terminating pod
-      // still held by its preStop hook is the lease's own (workspace export).
-      if (!podAlreadyKnownReady && expectedPodUid) {
+      // Before every exec, not only the first: cached readiness says nothing
+      // about whether the controller has since replaced the pod under the
+      // same name, and a command that succeeds in the empty replacement would
+      // never trip the post-exec loss check. A terminating pod still held by
+      // its preStop hook is the lease's own (workspace export). A pod read
+      // that fails (API error, not a 404) propagates without marking the
+      // lease lost: cached readiness cannot vouch for the pod's current
+      // identity, so an unverified pod is never exec'd into.
+      if (expectedPodUid) {
         const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
         if (!identity.ok && isFinalPodLoss(identity)) {
           const reason = await lossReason(identity);
