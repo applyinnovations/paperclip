@@ -467,6 +467,134 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
     },
   );
 
+  async function createWebhookIngressApp() {
+    const [{ actorMiddleware }, { boardMutationGuard }, { routineRoutes }, { errorHandler }] = await Promise.all([
+      import("../middleware/auth.js"), import("../middleware/board-mutation-guard.js"),
+      import("../routes/routines.js"), import("../middleware/error-handler.js"),
+    ]);
+    const ingress = express();
+    ingress.use(express.json({ verify: (req, _res, buf) => { (req as any).rawBody = buf; } }));
+    ingress.use(actorMiddleware(db, {
+      deploymentMode: "authenticated",
+      resolveSession: async () => { throw new Error("Webhook must not resolve a browser session"); },
+    }));
+    ingress.use("/api", boardMutationGuard(), routineRoutes(db));
+    ingress.use(errorHandler);
+    return ingress;
+  }
+
+  async function createBearerWebhookRoutine(
+    board: express.Express,
+    fixture: { companyId: string; agentId: string; projectId: string },
+    title: string,
+  ) {
+    const created = await request(board).post(`/api/companies/${fixture.companyId}/routines`).send({
+      projectId: fixture.projectId, assigneeAgentId: fixture.agentId, title, concurrencyPolicy: "always_enqueue",
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const configured = await request(board).post(`/api/routines/${created.body.id}/triggers`)
+      .send({ kind: "webhook", signingMode: "bearer" });
+    expect(configured.status, JSON.stringify(configured.body)).toBe(201);
+    return {
+      routineId: created.body.id as string,
+      triggerId: configured.body.trigger.id as string,
+      path: new URL(configured.body.secretMaterial.webhookUrl).pathname,
+      secret: configured.body.secretMaterial.webhookSecret as string,
+    };
+  }
+
+  async function countRunsAndIssues() {
+    return { runs: (await db.select().from(routineRuns)).length, issues: (await db.select().from(issues)).length };
+  }
+
+  it("rejects a bearer webhook delivery without an Authorization header and creates no run", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const fixture = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId: fixture.userId, isInstanceAdmin: true });
+    const hook = await createBearerWebhookRoutine(board, fixture, "Bearer missing header");
+    const ingress = await createWebhookIngressApp();
+    expect(hook.path).toMatch(/^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire$/);
+
+    const before = await countRunsAndIssues();
+    const missing = await request(ingress).post(hook.path).send({ event: "deploy" });
+    expect(missing.status, JSON.stringify(missing.body)).toBe(401);
+    const empty = await request(ingress).post(hook.path).set("Authorization", "Bearer").send({ event: "deploy" });
+    expect(empty.status, JSON.stringify(empty.body)).toBe(401);
+    expect(await countRunsAndIssues()).toEqual(before);
+    expect(before.runs).toBe(0);
+
+    // Control: the same delivery with the trigger's own secret is accepted.
+    const accepted = await request(ingress).post(hook.path)
+      .set("Authorization", `Bearer ${hook.secret}`).send({ event: "deploy" });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(202);
+  });
+
+  it("rejects one bearer trigger's secret on another bearer trigger's fire URL and creates no run", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    const fixture = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId: fixture.userId, isInstanceAdmin: true });
+    const a = await createBearerWebhookRoutine(board, fixture, "Bearer routine A");
+    const b = await createBearerWebhookRoutine(board, fixture, "Bearer routine B");
+    expect(a.secret).not.toBe(b.secret);
+    expect(a.path).not.toBe(b.path);
+    const ingress = await createWebhookIngressApp();
+
+    const before = await countRunsAndIssues();
+    const crossAtoB = await request(ingress).post(b.path).set("Authorization", `Bearer ${a.secret}`).send({ event: "x" });
+    expect(crossAtoB.status, JSON.stringify(crossAtoB.body)).toBe(401);
+    const crossBtoA = await request(ingress).post(a.path).set("Authorization", `Bearer ${b.secret}`).send({ event: "x" });
+    expect(crossBtoA.status, JSON.stringify(crossBtoA.body)).toBe(401);
+    expect(await countRunsAndIssues()).toEqual(before);
+    expect(before.runs).toBe(0);
+
+    // Control: each trigger accepts its own secret, and only for its own routine.
+    const own = await request(ingress).post(b.path).set("Authorization", `Bearer ${b.secret}`).send({ event: "x" });
+    expect(own.status, JSON.stringify(own.body)).toBe(202);
+    const runs = await db.select().from(routineRuns);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ routineId: b.routineId, triggerId: b.triggerId });
+  });
+
+  it("does not accept a routine webhook secret as an API credential on ordinary routes", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
+    const fixture = await seedFixture();
+    const board = await createApp({ type: "board", source: "local_implicit", userId: fixture.userId, isInstanceAdmin: true });
+    const hook = await createBearerWebhookRoutine(board, fixture, "Bearer not an API key");
+
+    // Mount the real agent, issue and routine routers behind the real actor middleware.
+    vi.doUnmock("../services/index.js");
+    const [{ actorMiddleware }, { agentRoutes }, { issueRoutes }, { routineRoutes }, { errorHandler }] = await Promise.all([
+      import("../middleware/auth.js"), import("../routes/agents.js"), import("../routes/issues.js"),
+      import("../routes/routines.js"), import("../middleware/index.js"),
+    ]);
+    const resolveSession = vi.fn(async () => null);
+    const api = express();
+    api.use(express.json());
+    api.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession }));
+    api.use("/api", agentRoutes(db), issueRoutes(db, {} as any), routineRoutes(db));
+    api.use(errorHandler);
+
+    const routes = ["/api/agents/me", `/api/companies/${fixture.companyId}/issues`, `/api/routines/${hook.routineId}`];
+    for (const route of routes) {
+      const response = await request(api).get(route).set("Authorization", `Bearer ${hook.secret}`);
+      expect(response.status, `${route}: ${JSON.stringify(response.body)}`).toBe(401);
+    }
+    expect(resolveSession).not.toHaveBeenCalled();
+
+    // Control: a real agent credential reaches the same routes.
+    const [run] = await db.insert(heartbeatRuns)
+      .values({ companyId: fixture.companyId, agentId: fixture.agentId, status: "running" }).returning();
+    const token = createLocalAgentJwt(fixture.agentId, fixture.companyId, "codex_local", run!.id)!;
+    for (const route of routes) {
+      const response = await request(api).get(route).set("Authorization", `Bearer ${token}`);
+      expect(response.status, `${route}: ${JSON.stringify(response.body)}`).toBe(200);
+    }
+  });
+
   it("uses the normal public webhook for verified caller provenance and routine-wide receipts", async () => {
     vi.stubEnv("PAPERCLIP_API_URL", "http://localhost:3100");
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
