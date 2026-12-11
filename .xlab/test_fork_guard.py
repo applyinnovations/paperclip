@@ -21,8 +21,10 @@ MIG = "packages/db/src/migrations"
 
 
 def patch_file(title, branch="`fix/a` ([#1](https://example.invalid/1))", status="Not yet offered",
-               why="Because."):
-    return f"# {title}\n\n- Branch: {branch}\n- Upstream status: {status}\n\n{why}\n"
+               why="Because.", disposition="keep-minimal"):
+    """A patch record; disposition=None leaves out the Disposition line, as records from before it did."""
+    line = f"- Disposition: {disposition}\n" if disposition is not None else ""
+    return f"# {title}\n\n- Branch: {branch}\n- Upstream status: {status}\n{line}\n{why}\n"
 
 
 def git(cwd, *args):
@@ -64,7 +66,13 @@ class MigratedPatchesTest(unittest.TestCase):
         self.assertTrue(files)
         for file in files:
             path = f".xlab/patches/{file.name}"
-            self.assertEqual(fork_guard.patch_file_problems(path, file.read_text()), [], path)
+            text = file.read_text()
+            problems = fork_guard.patch_file_problems(path, text)
+            if not fork_guard.parse_patch(text)[3]:
+                # Not backfilled yet (APP-1766); fork-guard only requires the
+                # line on records a PR adds or edits.
+                problems = [p for p in problems if "needs exactly one '- Disposition:" not in p]
+            self.assertEqual(problems, [], path)
 
 
 class ForkGuardTest(unittest.TestCase):
@@ -96,7 +104,7 @@ class ForkGuardTest(unittest.TestCase):
         git(self.fork, "checkout", "--quiet", "-b", "xlab")
         self.write(self.fork, ".xlab/fork-guard-denylist.txt",
                    (HERE / "fork-guard-denylist.txt").read_text())
-        self.write(self.fork, ".xlab/patches/existing.md", patch_file("Existing change"))
+        self.write(self.fork, ".xlab/patches/existing.md", patch_file("Existing change", disposition=None))
         self.write(self.fork, ".xlab/README.md", "Runs on xlab.\n")
         self.write(self.fork, "OWNERS", "approvers:\n  - someone-applyinnovations\n")
         self.write(self.fork, "src/fixture.ts", 'export const bot = "paperclip-xlab-now[bot]";\n')
@@ -201,6 +209,56 @@ class ForkGuardTest(unittest.TestCase):
         self.assertIn(".xlab/patches/empty-status.md: needs a non-empty '- Upstream status:' line",
                       result.stdout)
         self.assertIn(".xlab/patches/Bad_Slug.md: not a patch file", result.stdout)
+
+    def test_every_disposition_passes(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        for value in fork_guard.DISPOSITIONS:
+            self.record(f"d-{value}", patch_file(value, disposition=value))
+        self.record("d-backticks", patch_file("Backticks", disposition="`upstream-pr`"))
+        self.record("d-rationale", patch_file("Rationale", disposition="`upstream-pr` — generic; offered upstream"))
+        self.commit(self.fork, "patch")
+        self.assertPasses(self.check())
+
+    def test_missing_disposition_fails(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2", patch_file("A is 2", disposition=None))
+        self.commit(self.fork, "patch")
+        self.assertFails(self.check(), "patch record",
+                         ".xlab/patches/a-is-2.md: needs exactly one '- Disposition: <drop-on-upstream | upstream-pr"
+                         " | decouple-plugin | keep-minimal>' line, has 0")
+
+    def test_edited_record_without_disposition_fails(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("existing", patch_file("Existing change", why="Now also sets a to 2.", disposition=None))
+        self.commit(self.fork, "patch")
+        self.assertFails(self.check(), "patch record", ".xlab/patches/existing.md: needs exactly one '- Disposition:")
+
+    def test_unknown_or_repeated_disposition_fails(self):
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("unknown", patch_file("Unknown", disposition="keep"))
+        self.record("prose", patch_file("Prose", disposition="we keep it minimal"))
+        self.record("unbalanced", patch_file("Unbalanced", disposition="`keep-minimal"))
+        self.record("twice", patch_file("Twice") + "- Disposition: upstream-pr\n")
+        self.commit(self.fork, "patch")
+        result = self.check()
+        self.assertFails(result, "patch record",
+                         ".xlab/patches/unknown.md: Disposition 'keep' is not one of drop-on-upstream, upstream-pr,"
+                         " decouple-plugin, keep-minimal")
+        self.assertIn(".xlab/patches/prose.md: Disposition 'we keep it minimal' is not one of", result.stdout)
+        self.assertIn(".xlab/patches/unbalanced.md: Disposition '`keep-minimal' is not one of", result.stdout)
+        self.assertIn(".xlab/patches/twice.md: needs exactly one '- Disposition:", result.stdout)
+
+    def test_untouched_record_without_disposition_passes(self):
+        # existing.md predates the Disposition line; a PR that does not touch it is not held to it.
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("a-is-2")
+        self.commit(self.fork, "patch")
+        self.assertPasses(self.check())
+
+    def test_deleted_record_without_disposition_passes(self):
+        git(self.fork, "rm", "--quiet", ".xlab/patches/existing.md")
+        self.commit(self.fork, "drop")
+        self.assertPasses(self.check())
 
     def test_title_inside_a_code_fence_is_not_a_title(self):
         self.write(self.fork, "src/app.ts", "export const a = 2;\n")
@@ -402,19 +460,20 @@ class ForkGuardTest(unittest.TestCase):
 
     def test_patches_renders_the_tree(self):
         self.record("pipes", patch_file("Choice `a | b`", branch="`feat/pipes`", status="Fork-only",
-                                        why="First line\nsecond line.\n\nSecond paragraph."))
+                                        why="First line\nsecond line.\n\nSecond paragraph.",
+                                        disposition="`upstream-pr` — offered"))
         self.write(self.fork, ".xlab/patches/broken.md", "no title at all\n")
         self.commit(self.fork, "patches")
         git(self.fork, "merge", "--quiet", "--no-edit", "v1.1.0")
         result = self.run_guard("patches")
         self.assertPasses(result)
         self.assertIn("Base: upstream [`v1.1.0`]", result.stdout)
-        self.assertIn("| Change | Branch | Why we carry it | Upstream status |", result.stdout)
-        self.assertIn("| Existing change | `fix/a` ([#1](https://example.invalid/1)) | Because. | Not yet offered |",
+        self.assertIn("| Change | Branch | Why we carry it | Upstream status | Disposition |", result.stdout)
+        self.assertIn("| Existing change | `fix/a` ([#1](https://example.invalid/1)) | Because. | Not yet offered |  |",
                       result.stdout)
-        self.assertIn("| Choice `a \\| b` | `feat/pipes` | First line second line. Second paragraph. | Fork-only |",
-                      result.stdout)
-        self.assertIn("| broken.md |  | no title at all |  |", result.stdout)
+        self.assertIn("| Choice `a \\| b` | `feat/pipes` | First line second line. Second paragraph. | Fork-only"
+                      " | `upstream-pr` — offered |", result.stdout)
+        self.assertIn("| broken.md |  | no title at all |  |  |", result.stdout)
         self.assertIn("3 carried patches", result.stdout)
 
     def test_usage_error(self):
