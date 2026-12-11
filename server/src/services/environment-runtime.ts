@@ -133,6 +133,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { withoutServerProcessEnv } from "./remote-command-env.js";
 import { getSandboxTransferLimiter } from "./sandbox-transfer-limiter.js";
+import { resolvePluginSandboxSyncDefaultTimeoutMs } from "./plugin-sandbox-sync-deadline.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 // The constant error kind for the durable orphan-cleanup-write-failed log. The
@@ -1654,9 +1655,10 @@ function createSandboxEnvironmentDriver(
       provider: providerKey,
     });
     const sanitizedConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
+    const syncDefaultTimeoutMs = await resolvePluginSandboxSyncDefaultTimeoutMs({ db, pluginId, driverKey: providerKey });
     const rpcTimeoutMs = input.minimumTimeoutMs === undefined
-      ? resolvePluginSandboxRpcTimeoutMs(sanitizedConfig)
-      : Math.max(resolvePluginSandboxRpcTimeoutMs(sanitizedConfig) ?? 0,
+      ? resolvePluginSandboxRpcTimeoutMs(sanitizedConfig, syncDefaultTimeoutMs)
+      : Math.max(resolvePluginSandboxRpcTimeoutMs(sanitizedConfig, syncDefaultTimeoutMs) ?? 0,
         resolvePluginSandboxRpcTimeoutMs({ ...sanitizedConfig, timeoutMs: input.minimumTimeoutMs }) ?? 0);
     return await pluginWorkerManager.call(pluginId, method, {
       driverKey: providerKey,
