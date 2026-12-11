@@ -5,7 +5,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { pluginManifestJson } from "./bundled-plugin-package.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { assertDistributionManifestCapabilities, readDistributionPluginCatalog, type DistributionPlugin } from "./distribution-plugin-catalog.js";
-import { reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
+import { reportBundledPluginCapabilityApproval, reportBundledPluginUpgradePending } from "./bundled-plugin-upgrade-pending.js";
 
 /**
  * Bundled plugin auto-provisioning.
@@ -355,7 +355,10 @@ async function reconcileBundledPluginManifest(
       },
       "reconciled bundled plugin manifest to the shipped bundle version",
     );
-    if (requiresApproval) return "upgrade_pending";
+    if (requiresApproval) {
+      reportBundledPluginCapabilityApproval(deps.logger, install.pluginKey, bundleManifest, existing.manifestJson);
+      return "upgrade_pending";
+    }
   } catch (err) {
     deps.logger.error(
       { err, pluginKey: install.pluginKey },
