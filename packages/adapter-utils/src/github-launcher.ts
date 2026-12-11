@@ -202,6 +202,136 @@ function connectorRepositoryTool(args) {
   if (program !== 'gh' || args[0] !== 'repo' || args.includes('--help') || args.includes('-h')) return null;
   return connectorRepositoryTools.get(args[1]) || null;
 }
+// GitHub API branch writes never report a push attempt the way a managed git push does,
+// so the approval gate records them as unattributed and fails closed on that branch for
+// good. With a connection, refuse them before calling GitHub and point at git instead.
+// The gate stays the security boundary: requests it can't see (stdin bodies) pass.
+const branchUpdateRefusal = "Paperclip: branch updates through the GitHub API are not attributed to this run and would block the PR's approval gate for good. " +
+  'Update the branch with git instead (git fetch, git merge origin/<base> or rebase, then git push).';
+const ghApiValueFlags = new Map([['-X', 'method'], ['--method', 'method'], ['-f', 'raw'], ['--raw-field', 'raw'], ['-F', 'field'], ['--field', 'field'],
+  ['--input', 'input'], ['-H', ''], ['--header', ''], ['-p', ''], ['--preview', ''], ['-q', ''], ['--jq', ''], ['-t', ''], ['--template', ''],
+  ['--cache', ''], ['--hostname', '']]);
+function ghWords(args) {
+  const words = [];
+  for (let index = 0; index < args.length && words.length < 2; index++) {
+    if (args[index] === '-R' || args[index] === '--repo') { index += 1; continue; }
+    if (!args[index].startsWith('-')) words.push({ word: args[index], index });
+  }
+  return words;
+}
+function ghApiRequest(args) {
+  const request = { endpoint: null, method: null, fields: [], input: null };
+  const take = (kind, value) => {
+    if (value === undefined) return;
+    if (kind === 'method') request.method = value;
+    else if (kind === 'raw' || kind === 'field') request.fields.push({ kind, value });
+    else if (kind === 'input') request.input = value;
+  };
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') { if (request.endpoint === null) request.endpoint = args[index + 1] ?? null; break; }
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const name = equals < 0 ? arg : arg.slice(0, equals);
+      if (ghApiValueFlags.has(name)) take(ghApiValueFlags.get(name), equals < 0 ? args[++index] : arg.slice(equals + 1));
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      // Short flags cluster like pflag: -iXPUT, -X=PUT, -X PUT.
+      for (let position = 1; position < arg.length; position++) {
+        const flag = '-' + arg[position];
+        if (!ghApiValueFlags.has(flag)) continue;
+        take(ghApiValueFlags.get(flag), position + 1 < arg.length ? arg.slice(position + 1).replace(/^=/, '') : args[++index]);
+        break;
+      }
+    } else if (request.endpoint === null) request.endpoint = arg;
+  }
+  return request;
+}
+function requestFile(file) {
+  if (file === '-') return null;
+  try { return fs.readFileSync(path.resolve(file), 'utf8'); } catch { return null; }
+}
+function ghApiPath(endpoint) {
+  let value = String(endpoint).trim();
+  if (/^https?:\/\//i.test(value)) {
+    try { value = new URL(value).pathname.replace(/^\/api\/v3(?=\/|$)/i, ''); } catch { return ''; }
+  }
+  value = value.split(/[?#]/)[0];
+  try { value = decodeURIComponent(value); } catch {}
+  return value.replace(/\/+/g, '/').replace(/^\/|\/$/g, '').toLowerCase();
+}
+// Only real mutation field calls count: names inside strings, comments, queries,
+// variables and argument values don't. updateRef takes a node ID, so it always
+// counts; createRef and updateRefs count when a ref value names refs/heads/.
+const branchMutations = new Set(['updatePullRequestBranch', 'mergeBranch', 'createCommitOnBranch', 'updateRef']);
+const refMutations = new Set(['createRef', 'updateRefs']);
+function graphqlBranchMutation(query, values) {
+  const tokens = [];
+  for (const match of query.matchAll(/#[^\n\r]*|"""(?:\\"""|[\s\S])*?"""|"(?:\\[\s\S]|[^"\\\n\r])*"|[_A-Za-z][_0-9A-Za-z]*|[{}()$@:]/g)) {
+    if (match[0][0] !== '#') tokens.push(match[0]);
+  }
+  // kind is set by the first top-level token of each definition ("mutation",
+  // "fragment X on Mutation", anything else, or "{" for shorthand queries), so an
+  // operation named "query" can't reset it and header variable defaults count.
+  let depth = 0, parens = 0, kind = null, refMutation = false;
+  const strings = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token[0] === '"') { if (kind === 'mutation') strings.push(token); continue; }
+    if (token === '(') parens++;
+    else if (token === ')') parens = Math.max(0, parens - 1);
+    else if (token === '{') {
+      if (depth === 0 && parens === 0 && kind === null) kind = 'query';
+      depth++;
+    } else if (token === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0 && parens === 0) kind = null;
+    } else if (depth === 0 && parens === 0) {
+      if (kind === null) kind = token === 'mutation' || (token === 'fragment' && tokens[index + 2] === 'on' && tokens[index + 3] === 'Mutation') ? 'mutation' : 'other';
+    } else if (kind === 'mutation' && depth > 0 && parens === 0 && tokens[index - 1] !== '$' && tokens[index - 1] !== '@' && tokens[index + 1] !== ':') {
+      if (branchMutations.has(token)) return true;
+      if (refMutations.has(token)) refMutation = true;
+    }
+  }
+  return refMutation && [...strings, ...values].some(value => value.includes('refs/heads/'));
+}
+function refusesBranchUpdate(args) {
+  if (program !== 'gh' || args.includes('--help') || args.includes('-h')) return false;
+  const [command, subcommand] = ghWords(args);
+  if (!command) return false;
+  if (subcommand && ((command.word === 'pr' && subcommand.word === 'update-branch') || (command.word === 'repo' && subcommand.word === 'sync'))) return true;
+  if (command.word !== 'api') return false;
+  const request = ghApiRequest(args.slice(command.index + 1));
+  if (request.endpoint === null) return false;
+  const endpoint = ghApiPath(request.endpoint);
+  const method = (request.method || (request.fields.length || request.input !== null ? 'POST' : 'GET')).toUpperCase();
+  const fields = request.fields.map(field => {
+    const equals = field.value.indexOf('=');
+    const value = equals < 0 ? '' : field.value.slice(equals + 1);
+    return { key: equals < 0 ? field.value : field.value.slice(0, equals),
+      value: field.kind === 'field' && value.startsWith('@') ? requestFile(value.slice(1)) : value };
+  });
+  const input = request.input === null ? null : requestFile(request.input);
+  let body = null;
+  try { body = input === null ? null : JSON.parse(input); } catch {}
+  if (endpoint === 'graphql') {
+    const queries = fields.filter(field => field.key === 'query').map(field => field.value);
+    const values = fields.filter(field => field.key !== 'query').map(field => field.value);
+    if (body && typeof body === 'object') { queries.push(body.query); values.push(JSON.stringify(body.variables ?? null)); }
+    return graphqlBranchMutation(queries.filter(value => typeof value === 'string').join('\n'), values.filter(value => typeof value === 'string'));
+  }
+  const repository = /^repos\/[^/]+\/[^/]+\/(.+)$/.exec(endpoint);
+  if (!repository || method === 'GET' || method === 'HEAD') return false;
+  const rest = repository[1];
+  if (/^pulls\/[^/]+\/update-branch$/.test(rest) || rest === 'merges' || rest === 'merge-upstream') return true;
+  if (/^contents\/./.test(rest)) return method === 'PUT' || method === 'DELETE';
+  if (/^git\/refs\/heads\/./.test(rest)) return method !== 'DELETE';
+  if (rest === 'git/refs' && method === 'POST') {
+    const refs = fields.filter(field => field.key === 'ref').map(field => field.value);
+    if (body && typeof body === 'object') refs.push(body.ref);
+    return refs.some(ref => typeof ref === 'string' && ref.startsWith('refs/heads/'));
+  }
+  return false;
+}
 // The local operation that set GIT_ASKPASS serves its password, so one
 // operation asks the broker at most once however many objects Git fetches.
 function askOperation(socketPath) {
@@ -429,6 +559,11 @@ ${options.brokerFile ? String.raw`
     process.stderr.write("Paperclip: use the GitHub connection's " + connectorTool + " tool instead of gh repo " + process.argv[3] +
       ", so the connection's access rules apply. " + (connectorTool === 'fork_repository'
         ? 'Then clone the fork or add it as a git remote.' : 'Then add the repository as a git remote and push.') + '\n');
+    process.exitCode = 1;
+    return;
+  }
+  if (connected && refusesBranchUpdate(process.argv.slice(2))) {
+    process.stderr.write(branchUpdateRefusal + '\n');
     process.exitCode = 1;
     return;
   }
