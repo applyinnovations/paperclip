@@ -1,4 +1,5 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import type { Dirent } from "node:fs";
@@ -210,7 +211,6 @@ async function buildGeminiSkillsDir(
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveGeminiExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -227,7 +227,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (engineSelection.engine === "acp") {
     return executeGeminiAcp(ctx);
   }
+  // A direct CLI run on a sandbox has no host child process and no turn-level
+  // cancel. Stop must release the lease (cancelActiveWork) rather than wait for
+  // the remote command to exit on its own.
+  return executeWithSandboxCancellation(ctx, executeGeminiCli, { cancelledMessage: "Gemini execution was cancelled" });
+}
 
+async function executeGeminiCli(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
   const executionTarget = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
