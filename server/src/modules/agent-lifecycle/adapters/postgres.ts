@@ -177,6 +177,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
       ? agent.lifecycleState === "preparing" || agent.lifecycleState === "verifying" ? agent.lifecycleState : agent.lifecycleOperation?.resumeState ?? "ready"
       : agent.lifecycleOperation?.resumeState,
   };
+  // The last harness test stays readable after its operation ends (GET /agents/:id/lifecycle).
+  if (agent.lifecycleOperation?.lastHarnessTest) operation.lastHarnessTest = agent.lifecycleOperation.lastHarnessTest;
   if (next === "ready") operation.resumeState = "ready";
   if (next === "pausing") {
     const [company] = await tx.select({ pauseReason: companies.pauseReason }).from(companies)
