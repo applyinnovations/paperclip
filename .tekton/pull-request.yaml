@@ -1,4 +1,5 @@
-# Required check "tekton-xlab / test-affected-" on pull requests into xlab:
+# Required check "tekton-xlab / test-affected-" on ready pull requests into xlab
+# and GitHub merge-queue pushes (gh-readonly-queue/xlab/*):
 # change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
 # Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
 # and skip install/typecheck/build/vitest; code PRs run frozen install, then
@@ -20,8 +21,14 @@ kind: PipelineRun
 metadata:
   generateName: test-affected-
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    # Ready pull requests targeting xlab (plus /retest and /test comments,
+    # which arrive with event "pull_request" and an issue_comment body without
+    # pull_request: has() prevents CEL evaluation failure), and GitHub
+    # merge-queue pushes (gh-readonly-queue/xlab/*, reported as push; each
+    # queue entry has its own branch so cancel-in-progress never cancels a
+    # sibling speculative entry). Direct pushes to xlab are excluded.
+    pipelinesascode.tekton.dev/on-cel-expression: |
+      (target_branch == "xlab" && event == "pull_request" && !(has(body.pull_request) && body.pull_request.draft)) || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
@@ -29,8 +36,6 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
-    - name: target-branch
-      value: "{{ target_branch }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -68,8 +73,6 @@ spec:
     params:
       - name: revision
         type: string
-      - name: target-branch
-        type: string
     workspaces:
       - name: git-auth
     tasks:
@@ -92,8 +95,11 @@ spec:
           # Full history (blobs stay lazy): ci.sh checks which upstream
           # releases the change brings in.
           - { name: DEPTH, value: "0" }
+          # Always fetch xlab explicitly into origin/ci-base: on merge-queue
+          # pushes, PaC sets {{ target_branch }} to gh-readonly-queue/xlab/...,
+          # not xlab.
           - name: ADDITIONAL_REFSPECS
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
           # timeout(1) bounds the run itself (124 when it stops it); the pod's
           # wait for room does not count against it.
           - name: SCRIPT
