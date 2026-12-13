@@ -6,6 +6,7 @@ import { oidcUrl, type OidcConfig } from "./oidc-config.js";
 import { setOidcProviderReady } from "./oidc-status.js";
 import { logger } from "../middleware/logger.js";
 import { describeErrorCause, isTransientNetworkError } from "../startup-dependency-wait.js";
+import { OidcIssuerBindingError } from "./oidc-issuer-binding.js";
 
 const PROVIDER_CREDENTIAL_PATHS = new Set(["/get-access-token", "/refresh-token", "/account-info"]);
 
@@ -130,7 +131,11 @@ function hasProvider(ctx: Pick<AuthInitContext, "socialProviders">, providerId: 
  */
 export function oidcSignIn(
   config: OidcConfig | null,
-  opts: { required?: boolean; retry?: OidcRetryOptions } = {},
+  opts: {
+    required?: boolean;
+    retry?: OidcRetryOptions;
+    assertIssuerBinding?: (config: OidcConfig) => Promise<void>;
+  } = {},
 ): { plugin: BetterAuthPlugin; discoveryRetry: OidcDiscoveryRetry | null } {
   const retry = { ...DEFAULT_RETRY, ...opts.retry };
   setOidcProviderReady(config ? { providerId: config.providerId, ready: false } : null);
@@ -264,11 +269,18 @@ export function oidcSignIn(
     init: async (ctx) => {
       if (!config) return {};
       try {
+        await opts.assertIssuerBinding?.(config);
         const { result } = await buildProvider(ctx, discovery ?? await discover());
         markReady();
         return result;
       } catch (err) {
         setOidcProviderReady({ providerId: config.providerId, ready: false });
+        if (err instanceof OidcIssuerBindingError) {
+          if (opts.required) throw new Error(`${err.message} Password sign-in is disabled, so Paperclip will not start.`);
+          // Better Auth's logger is redacted (oidcAccountOptions); the operator needs this message.
+          logger.error({ component: "oidc", providerId: config.providerId }, `${err.message} Local authentication remains available.`);
+          return {};
+        }
         const cause = describeErrorCause(err);
         if (opts.required && !(err instanceof OidcDiscoveryUnavailableError)) {
           // A configuration error will not fix itself; fail closed instead of starting with no sign-in method.
