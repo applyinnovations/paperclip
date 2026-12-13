@@ -392,6 +392,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     providerResourceDisposition?: ProviderResourceDisposition;
     respectCleanupDeadlines?: boolean;
     trigger?: string;
+    /** Explicit Stop of provider work that has no other stop channel. */
+    cancelActiveWork?: boolean;
     nativeLifecycleTelemetry?: {
       provider: string;
       harness: string;
@@ -518,6 +520,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         failureReason: input.failureReason ?? undefined,
         providerResourceDisposition,
         ...(input.respectCleanupDeadlines ? { respectCleanupDeadlines: true } : {}),
+        ...(input.cancelActiveWork ? { cancelActiveWork: true } : {}),
         nativeLifecycleTelemetry: input.nativeLifecycleTelemetry,
       })
       .catch((err) => {
@@ -599,6 +602,44 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       logger.warn({ runId: input.runId, leaseId: lease.id, reason, attempts, retryAt: deferral.retryAt,
         failingSince: deferral.failingSince }, "deferred environment lease release; a background pass retries it");
+    }
+  }
+
+  /**
+   * Stop remote provider work that this Stop could not reach another way.
+   *
+   * A legacy adapter that never opted into cancellation (no registered
+   * adapter control) and has no host process runs entirely inside one
+   * provider RPC, for example a sandbox plugin's `environmentExecute` on a
+   * mac-lanes Mac. Marking the run cancelled does not interrupt that RPC, so
+   * the executor's own lease release waits for the remote session to finish
+   * and the provider lease keeps its capacity (for example a host
+   * `cold_start_limit`) until then. Releasing the run's remote leases with
+   * `cancelActiveWork` is the Stop for that work: the provider cancels the
+   * lease, the pending RPC fails, and the executor unwinds. A failed release
+   * stays `pending_cleanup` for the cleanup reaper rather than being hidden.
+   */
+  async function stopUnreachableRemoteExecution(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "status" | "runtimeMode">, reason: string) {
+    if (run.runtimeMode === "native" || run.status !== "cancelled") return;
+    try {
+      const [remoteLease] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, run.companyId),
+        eq(environmentLeases.heartbeatRunId, run.id),
+        eq(environmentLeases.status, "active"),
+        isNotNull(environmentLeases.provider),
+        ne(environmentLeases.provider, "local"),
+      )).limit(1);
+      if (!remoteLease) return;
+      await releaseEnvironmentLeasesForRun({
+        runId: run.id,
+        companyId: run.companyId,
+        agentId: run.agentId,
+        status: run.status,
+        failureReason: reason,
+        cancelActiveWork: true,
+      });
+    } catch (err) {
+      logger.warn({ err, runId: run.id }, "failed to stop remote execution for cancelled heartbeat run");
     }
   }
 
@@ -1837,6 +1878,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             status: cancelled.status,
             failureReason: cancelled.error ?? reason,
           });
+        } else if (!control && !running) {
+          // Release the provider capacity before a successor can be promoted.
+          await stopUnreachableRemoteExecution(cancelled, reason);
         }
         await releaseIssueExecutionAndPromote(cancelled, {
           suppressImmediateRecovery: options.suppressImmediateRecovery,
