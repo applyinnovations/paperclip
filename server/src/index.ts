@@ -2,6 +2,7 @@ import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
+import { readShutdownRunDrainTimeoutMs } from "./services/heartbeat/shutdown-run-wait.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
@@ -1442,6 +1443,10 @@ async function startServerWithDatabaseTeardown(
   let drainHeartbeatExecutionFinalizers: (() => Promise<void>) | null = null;
   let handOffNativeRunsForShutdown: ((signal: "SIGINT" | "SIGTERM") => Promise<string[]>) | null = null;
   let releaseSettledNativeProcessesForShutdown: (() => Promise<ShutdownSettledProcessRelease>) | null = null;
+  let waitForHeartbeatRunsToFinish: ((input: {
+    signal: "SIGINT" | "SIGTERM";
+    timeoutMs: number;
+  }) => Promise<unknown>) | null = null;
   let prepareHotRestartShutdown: ((signal: "SIGINT" | "SIGTERM", now?: Date, abort?: AbortSignal) => Promise<{
     skipDrain: boolean;
     drainRunIds?: string[];
@@ -1802,6 +1807,7 @@ async function startServerWithDatabaseTeardown(
       heartbeat.drainActiveRunExecutions();
     handOffNativeRunsForShutdown = signal => heartbeat.handOffNativeRunsForShutdown(signal);
     releaseSettledNativeProcessesForShutdown = () => releaseOwnedSettledNativeRunProcessesAtShutdown(db as any);
+    waitForHeartbeatRunsToFinish = heartbeat.waitForRunningRunsToFinishForShutdown;
     prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
     const routines = routineService(db as any, { pluginWorkerManager });
     const statusCardEvaluation = statusCardEvaluationService(db as any, heartbeat);
@@ -2537,6 +2543,19 @@ async function startServerWithDatabaseTeardown(
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
     eventLoopStallMonitor.stop();
+    // Opt-in bounded wait (PAPERCLIP_SHUTDOWN_RUN_DRAIN_TIMEOUT_SEC): close run
+    // admission and let in-flight runs finish while everything they need (HTTP,
+    // health/readiness, workers, database) still runs. Runs left at the deadline
+    // go through the unchanged graceful drain below.
+    const runDrainTimeoutMs = readShutdownRunDrainTimeoutMs(process.env);
+    if (runDrainTimeoutMs > 0 && waitForHeartbeatRunsToFinish) {
+      closeProcessRunAdmission();
+      try {
+        await waitForHeartbeatRunsToFinish({ signal, timeoutMs: runDrainTimeoutMs });
+      } catch (err) {
+        logger.error({ err, signal }, "shutdown run drain wait failed; continuing shutdown");
+      }
+    }
     const nativeHandOffStartedAt = Date.now();
     const nativeHandOff = runStartHandover && handOffNativeRunsForShutdown
       ? handOffNativeRunsForShutdown(signal).then(runIds => {

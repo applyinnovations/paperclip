@@ -7,6 +7,7 @@ import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js"
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
+import { createShutdownRunWait } from "./heartbeat/shutdown-run-wait.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
@@ -4844,6 +4845,11 @@ export function heartbeatService(
     handOffNativeRunsForShutdown,
     drainActiveRunExecutions,
     scheduleNativeSessionResumeDispatch,
+    waitForRunningRunsToFinishForShutdown: createShutdownRunWait(db, {
+      listLiveRunIds: () => [...new Set([...activeRunExecutions, ...runningProcesses.keys()])],
+      listExecutionPromises: () => activeRunExecutionPromises,
+      log: logger,
+    }),
     startTaskDrain,
     stopTaskDrain,
     getTaskDrainStatus,
