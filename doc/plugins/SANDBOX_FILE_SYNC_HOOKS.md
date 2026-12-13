@@ -173,6 +173,17 @@ memory. A native provider MUST keep an equivalent bound — stream or chunk larg
 transfers rather than buffering unboundedly, and fail closed on an oversized
 inline payload rather than silently removing the cap.
 
+## Deadlines
+
+The host waits for a sync RPC as follows. When the sandbox config sets
+`timeoutMs`, the host uses it. Otherwise the host uses the driver's
+`defaultAcquireTimeoutMs`, with a floor of 5 minutes. A sync can first wait for
+the provider to resume a parked sandbox, so it gets the same budget as an
+acquire. When a large transfer needs more time, the caller sends
+`minimumTimeoutMs`, and the host waits at least that long. The host does not
+tell the worker when it stops waiting. A provider must not keep large state
+alive for a sync that the host already gave up on.
+
 ## Shell safety (native providers that shell out)
 
 If your native transfer builds shell command strings (for example a pod-exec
