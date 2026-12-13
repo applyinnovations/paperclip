@@ -2,6 +2,7 @@
 
 - Branch: `APP-2371-paperclip-keeps-every-run-forever-heartbeat_runs-is-823-mb-85-kb-run-of-excerpt-context-snapshot-add-retention-` ([#242](https://github.com/applyinnovations/paperclip/pull/242))
 - Upstream status: Not yet offered
+- Disposition: upstream-pr
 
 Upstream keeps every `heartbeat_runs` row whole forever: a 32 KB
 `stdout_excerpt` (already in the run log store), the rendered wake/task

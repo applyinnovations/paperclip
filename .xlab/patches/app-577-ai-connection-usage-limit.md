@@ -1,11 +1,8 @@
 # APP-577: Hold every agent on a limited AI connection until reset and fail over
 
-- Disposition: upstreamable
-- Upstream PR: none yet
-- Internal PR: #155
-- Issue: APP-577
-
-## Summary
+- Branch: `APP-577-subscription-usage-limit-is-retried-as-transient-50-failed-runs-in-30-min-agents-in-error` ([#155](https://github.com/applyinnovations/paperclip/pull/155))
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr
 
 Scopes provider usage-limit evidence to the shared AI connection so one limited
 run holds every agent bound to that connection until the reset window instead of
