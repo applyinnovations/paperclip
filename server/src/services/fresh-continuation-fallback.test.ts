@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import * as hotRestart from "./hot-restart.js";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
@@ -847,6 +849,15 @@ suite("fresh-continuation fallback", () => {
 
   // The recorded process identity (host, PID space, start time) of this process.
   const liveIdentity = async () => {
+    // A non-root Nix shell provides getconf on PATH only. Supply the actual
+    // clock rate to the Linux reader and still read each PID from /proc.
+    if (process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")) {
+      const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+      const read = hotRestart.readProcessStartedAt;
+      const probe = vi.spyOn(hotRestart, "readProcessStartedAt").mockImplementation(pid =>
+        read(pid, { linuxProcessStart: { clockTicksPerSecond } }));
+      onTestFinished(() => { probe.mockRestore(); });
+    }
     const startedAt = await observedProcessStartedAt(process.pid);
     if (startedAt === null) throw new Error("This host cannot report this process's start time");
     return { processPid: process.pid, processHostHash: currentProcessSpaceHash(), processStartedAt: new Date(startedAt) };
