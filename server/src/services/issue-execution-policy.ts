@@ -1584,7 +1584,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             if (requestedStatus === undefined) {
               patch.status = "done";
             }
-            if (!existingState.returnAssignee) {
+            if (!existingState?.returnAssignee) {
               // No executor to hand back to: don't leave the closed issue
               // assigned to the final reviewer.
               Object.assign(patch, patchForPrincipal(null));
@@ -1664,8 +1664,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         // APP-3503: a null return assignee falls back to the issue creator.
         // APP-651: if there is still no return assignee (e.g. legacy or integration-opened
         // review issue with no executor or creator), allow request_changes and move to unassigned todo.
-        const changesState = withChangesReturnAssignee(existingState, input.issue);
-        const returnAssignee = changesState?.returnAssignee ?? existingState.returnAssignee ?? null;
+        const changesState = withChangesReturnAssignee(existingState, input.issue) ?? existingState;
+        const returnAssignee = changesState.returnAssignee ?? null;
         const decision = {
           stageId: activeStage.id,
           stageType: activeStage.type,
@@ -1677,7 +1677,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (changesState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
-          const manager = reviewEscalationManager(input, actor, changesState.returnAssignee);
+          const manager = returnAssignee ? reviewEscalationManager(input, actor, returnAssignee) : null;
           if (manager) {
             // Rounds exhausted: hand the issue to the implementer's manager
             // rather than the Board. The stage stays in changes_requested

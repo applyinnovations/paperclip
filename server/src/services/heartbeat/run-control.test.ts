@@ -226,7 +226,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     const deps = callbacks(db);
     deps.activeRunExecutions.add(run.id);
     const order: string[] = [];
-    deps.envOrchestrator.releaseForRun.mockImplementation(async () => { order.push("release"); return { released: [], errors: [] }; });
+    vi.mocked(deps.envOrchestrator.releaseForRun).mockImplementation(async () => { order.push("release"); return { released: [], errors: [] }; });
     deps.wakeQueue.releaseIssueExecution = vi.fn(async () => { order.push("promote"); return { outcome: { kind: "released" }, postCommitEffects: [] }; }) as never;
 
     expect(await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop"))

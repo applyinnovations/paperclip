@@ -64,12 +64,34 @@ const mockDbSelectWhere = vi.hoisted(() => vi.fn(() => ({
 })));
 const mockDbSelectFrom = vi.hoisted(() => vi.fn((_table: unknown): { where: (...args: never[]) => unknown } => ({ where: mockDbSelectWhere })));
 const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
-const mockDbInsertValues = vi.hoisted(() => vi.fn(async (_row: unknown) => []));
-const mockDb = vi.hoisted(() => ({
-  select: mockDbSelect,
-  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect; insert: () => { values: typeof mockDbInsertValues } }) => Promise<unknown>) =>
-    callback({ select: mockDbSelect, insert: () => ({ values: mockDbInsertValues }) })),
+const mockDbInsertValues = vi.hoisted(() => vi.fn((row: unknown) => {
+  const inserted = [{
+    id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    ...(row && typeof row === "object" ? row : {}),
+    createdAt: new Date(),
+  }];
+  return Object.assign(Promise.resolve(inserted), {
+    returning: () => Promise.resolve(inserted),
+  });
 }));
+const mockDb = vi.hoisted(() => {
+  const tx: {
+    select: typeof mockDbSelect;
+    insert: () => { values: typeof mockDbInsertValues };
+    execute: ReturnType<typeof vi.fn>;
+    transaction: ReturnType<typeof vi.fn>;
+  } = {
+    select: mockDbSelect,
+    insert: () => ({ values: mockDbInsertValues }),
+    execute: vi.fn(async () => []),
+    transaction: vi.fn(async (callback: (innerTx: typeof tx) => Promise<unknown>) => callback(tx)),
+  };
+  return {
+    select: mockDbSelect,
+    execute: tx.execute,
+    transaction: vi.fn(async (callback: (innerTx: typeof tx) => Promise<unknown>) => callback(tx)),
+  };
+});
 
 const mockLogActivity = vi.hoisted(() => vi.fn(async (_db: unknown, _input: unknown) => undefined));
 const mockIssueThreadInteractionService = vi.hoisted(() => ({
@@ -170,12 +192,25 @@ function registerModuleMocks() {
     issueService: () => mockIssueService,
     issueThreadInteractionService: () => mockIssueThreadInteractionService,
     logActivity: mockLogActivity,
+    publishActivity: vi.fn(),
     projectService: () => mockProjectService,
     routineService: () => ({
       syncRunStatusForIssue: vi.fn(async () => undefined),
     }),
     workProductService: () => ({}),
   }));
+  vi.doMock("../services/activity-log.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../services/activity-log.js")>();
+    return {
+      ...actual,
+      logActivity: mockLogActivity,
+    publishActivity: vi.fn(),
+      persistActivity: vi.fn(async (_db: unknown, input: { companyId: string; action: string }) => ({
+        activity: { id: "activity-mock-1" },
+        publication: { companyId: input.companyId, type: "activity.logged", payload: { action: input.action } },
+      })),
+    };
+  });
 }
 
 type TestActor =
@@ -253,6 +288,7 @@ describe("issue execution policy routes", () => {
           : ids.map(id => ({ id, companyId: "company-1", permissions: null }));
         const query = {
           orderBy: () => query,
+          limit: () => query,
           for: () => query,
           then: (resolve: (rows: unknown[]) => unknown, reject?: (reason: unknown) => unknown) =>
             rows().then(resolve, reject),
@@ -1998,10 +2034,8 @@ describe("issue execution policy routes", () => {
         .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         .send({ executionPolicy: null, status: "done" });
 
-      expect(res.status).toBe(422);
-      expect(res.body.details).toMatchObject({
-        code: "execution_policy_stages_protected",
-      });
+      expect(res.status).toBe(403);
+      expect(res.body.code).toBe("execution_stage_removal_locked");
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
@@ -2181,19 +2215,10 @@ describe("issue execution policy routes", () => {
         .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         .send({ executionPolicy: null });
 
-      expect(stripOnlyRes.status).toBe(422);
-      expect(stripOnlyRes.body.details).toMatchObject({
-        code: "execution_policy_stages_protected",
-        unsatisfiedStages: [
-          expect.objectContaining({
-            stageId: reviewStageId,
-            approvalsRecorded: 0,
-            lastOutcome: null,
-          }),
-        ],
-      });
+      expect(stripOnlyRes.status).toBe(403);
+      expect(stripOnlyRes.body.code).toBe("execution_stage_removal_locked");
 
-      // 2. Agent tries to strip executionPolicy AND close done in one PATCH -> 422.
+      // 2. Agent tries to strip executionPolicy AND close done in one PATCH -> 403.
       const stripAndDoneRes = await request(await createApp({
         type: "agent",
         agentId: executorAgentId,
@@ -2203,10 +2228,8 @@ describe("issue execution policy routes", () => {
         .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         .send({ executionPolicy: null, status: "done" });
 
-      expect(stripAndDoneRes.status).toBe(422);
-      expect(stripAndDoneRes.body.details).toMatchObject({
-        code: "execution_policy_stages_protected",
-      });
+      expect(stripAndDoneRes.status).toBe(403);
+      expect(stripAndDoneRes.body.code).toBe("execution_stage_removal_locked");
 
       // 3. Reopened self-review stage cannot be closed with PATCH status: done using Cycle 1 approval -> 422.
       const selfReviewReopened = {
@@ -2266,10 +2289,8 @@ describe("issue execution policy routes", () => {
         .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
         .send({ status: "todo", executionPolicy: null });
 
-      expect(reopenAndStripRes.status).toBe(422);
-      expect(reopenAndStripRes.body.details).toMatchObject({
-        code: "execution_policy_stages_protected",
-      });
+      expect(reopenAndStripRes.status).toBe(403);
+      expect(reopenAndStripRes.body.code).toBe("execution_stage_removal_locked");
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
   });

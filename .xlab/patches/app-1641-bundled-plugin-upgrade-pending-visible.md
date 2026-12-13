@@ -10,7 +10,6 @@ On 2026-12-01 a GitHub plugin bundle added a capability, so `reconcileBundledPlu
 
 - Branch: `APP-1552-paperclip-server-warn-with-the-new-capability-list-when-a-bundled-plugin-goes-to-upgrade_pending` ([#230](https://github.com/applyinnovations/paperclip/pull/230))
 - Upstream status: Not yet offered; unlike the metric half, this part is generic and can be offered upstream on its own
-- Disposition: keep-minimal
 
 The error line above says a plugin is down; it does not say why. On 2026-12-01 the only line naming the cause was an `info` one that left out the capability. When reconcile moves a bundled plugin to `upgrade_pending` because its shipped bundle adds capabilities beyond the approved set, the server now also logs at `warn` with a stable message (`BUNDLED_PLUGIN_CAPABILITY_APPROVAL_MESSAGE`) and `{ pluginKey, version, addedCapabilities }`, so a Loki rule can match on it. It covers every distribution-bundled plugin. The approval decision and the single atomic status/manifest write are unchanged.
 
