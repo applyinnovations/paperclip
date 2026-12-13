@@ -48,7 +48,7 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
+import { agents, companySecrets, companySecretVersions, environmentLeases, heartbeatRuns } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentLease,
@@ -60,7 +60,7 @@ import type {
   SandboxEnvironmentConfig,
   SandboxProviderCapabilities,
 } from "@paperclipai/shared";
-import { resolveDeclaredSandboxCapabilities } from "@paperclipai/shared";
+import { agentHarnessName, isUuidLike, resolveDeclaredSandboxCapabilities } from "@paperclipai/shared";
 import type { EffectiveExecutionCapabilities } from "@paperclipai/adapter-utils/execution-target";
 import { MAX_SANDBOX_SYNC_TIMEOUT_MS } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
@@ -508,6 +508,8 @@ export interface EnvironmentDriverAcquireInput {
    * configured default adapter.
    */
   adapterType: string | null;
+  /** Optional agent adapterConfig used to resolve harness-specific sandbox adapter keys for paperclip_runner. */
+  adapterConfig?: Record<string, unknown> | null;
   /** Resolve an immutable provider snapshot identity for an explicit platform probe. */
   resolveSnapshotIdentity?: boolean;
   /**
@@ -669,6 +671,72 @@ export interface EnvironmentDriverRunnerIngressInput
   extends EnvironmentDriverLeaseInput {
   port: number;
   path: string;
+}
+
+const PAPERCLIP_RUNNER_SANDBOX_ADAPTER_KEYS: Readonly<Record<string, string>> = {
+  codex_local: "paperclip_runner_codex",
+  claude_local: "paperclip_runner_claude",
+  antigravity_runtime: "paperclip_runner_antigravity",
+  opencode_local: "paperclip_runner_opencode",
+  cursor: "paperclip_runner_cursor",
+  grok_local: "paperclip_runner_grok",
+  pi_local: "paperclip_runner_pi",
+  kimi_local: "paperclip_runner_kimi",
+  copilot_runtime: "paperclip_runner_copilot",
+};
+
+/**
+ * Resolve the sandbox provider adapter key for a run. For `paperclip_runner`,
+ * map the configured harness (codex, claude, antigravity, etc.) to a
+ * harness-specific key (e.g. `paperclip_runner_codex`) so mixed-harness
+ * Kubernetes environments can pick the matching runtime image and egress rules.
+ * Providers fall back to `paperclip_runner` when a harness-specific key is not
+ * configured.
+ */
+export function resolveSandboxAdapterType(
+  adapterType: string | null | undefined,
+  adapterConfig?: Record<string, unknown> | null,
+): string | null {
+  const normalized = typeof adapterType === "string" ? adapterType.trim() : "";
+  if (!normalized) return null;
+  if (normalized !== "paperclip_runner") return normalized;
+  if (!adapterConfig) return normalized;
+  const harness = agentHarnessName(normalized, adapterConfig);
+  return PAPERCLIP_RUNNER_SANDBOX_ADAPTER_KEYS[harness] ?? normalized;
+}
+
+async function resolveEffectiveSandboxAdapterType(
+  db: Db,
+  input: {
+    companyId: string;
+    agentId?: string | null;
+    adapterType?: string | null;
+    adapterConfig?: Record<string, unknown> | null;
+  },
+): Promise<string | null> {
+  const normalized = typeof input.adapterType === "string" ? input.adapterType.trim() : "";
+  if (!normalized) return null;
+  if (normalized !== "paperclip_runner") return normalized;
+  if (input.adapterConfig != null) {
+    return resolveSandboxAdapterType(normalized, input.adapterConfig);
+  }
+  if (!input.agentId || !isUuidLike(input.agentId)) {
+    return normalized;
+  }
+  try {
+    const [agent] = await db
+      .select({ adapterConfig: agents.adapterConfig })
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+      .limit(1);
+    const config =
+      agent?.adapterConfig && typeof agent.adapterConfig === "object" && !Array.isArray(agent.adapterConfig)
+        ? (agent.adapterConfig as Record<string, unknown>)
+        : null;
+    return resolveSandboxAdapterType(normalized, config);
+  } catch {
+    return normalized;
+  }
 }
 
 export interface EnvironmentRuntimeDriver {
@@ -2107,7 +2175,7 @@ function createSandboxEnvironmentDriver(
                 // path. Omitting adapterType here silently falls back to the
                 // environment's default adapter image (a pi agent then runs in the
                 // opencode image and the harness binary is missing at exec time).
-                adapterType: input.adapterType ?? undefined,
+                adapterType: (await resolveEffectiveSandboxAdapterType(db, input)) ?? undefined,
                 ...(input.resolveSnapshotIdentity ? { resolveSnapshotIdentity: true } : {}),
                 // Forward a caller deadline so the provider configures a provider-side
                 // expiry at or before it and returns the real provider expiry.
@@ -3671,7 +3739,14 @@ function createPluginEnvironmentDriver(
         driver.warmTaskVersion === 1 && !!input.issueId && !!input.agentId && !!input.heartbeatRunId &&
         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
       const lifecyclePolicy = warm ? { mode: "warm", idleTimeoutMs: parsed.config.runnerIdleTimeoutMs ?? 300_000 } : { mode: "per_turn", idleTimeoutMs: null };
-      const fingerprint = createHash("sha256").update(JSON.stringify([parsed.config, input.agentId, input.runnerTaskProjectIds ?? [], ...(input.purpose ? [input.purpose, input.loginCommandKey] : [])])).digest("hex");
+      const sandboxAdapterType = await resolveEffectiveSandboxAdapterType(db, input);
+      const fingerprint = createHash("sha256").update(JSON.stringify([
+        parsed.config,
+        input.agentId,
+        input.runnerTaskProjectIds ?? [],
+        ...(sandboxAdapterType && sandboxAdapterType !== input.adapterType ? [sandboxAdapterType] : []),
+        ...(input.purpose ? [input.purpose, input.loginCommandKey] : []),
+      ])).digest("hex");
       if (driver.sessionHandoffVersion === 1 && input.adapterType === "paperclip_runner" && input.heartbeatRunId && input.purpose !== "login") {
         // The run lease already records the placement to replay after a lost preparation reply.
         const active = await db.select().from(environmentLeases).where(and(
@@ -3747,7 +3822,7 @@ function createPluginEnvironmentDriver(
         workspaceMode: input.executionWorkspaceMode ?? undefined,
         agentId: input.agentId ?? undefined,
         executionWorkspaceId: input.executionWorkspaceId ?? undefined,
-        adapterType: input.adapterType ?? undefined,
+        adapterType: sandboxAdapterType ?? undefined,
         executionWorkspaceSettings: input.executionWorkspaceSettings,
         ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
         // Forward a caller deadline so the provider configures a provider-side
@@ -4199,6 +4274,8 @@ export function environmentRuntimeService(
       replacementWorkspaceCreation?: string;
       /** The agent's adapter type for this run (mixed-harness environments). */
       adapterType?: string | null;
+      /** Optional agent adapterConfig for harness-aware sandbox adapter resolution. */
+      adapterConfig?: Record<string, unknown> | null;
       resolveSnapshotIdentity?: boolean;
       /**
        * Force applying the active custom-image template even for ad-hoc (no
@@ -4247,6 +4324,7 @@ export function environmentRuntimeService(
         purpose: input.purpose,
         loginCommandKey: input.loginCommandKey,
         adapterType: input.adapterType ?? null,
+        ...(input.adapterConfig !== undefined ? { adapterConfig: input.adapterConfig } : {}),
         resolveSnapshotIdentity: input.resolveSnapshotIdentity,
         applyCustomImageTemplate: input.applyCustomImageTemplate ?? false,
         requestedExpiresAt: input.requestedExpiresAt ?? null,
