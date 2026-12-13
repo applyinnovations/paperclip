@@ -522,7 +522,7 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
         )
         _write(
             self.repo / ".xlab/patches/test-change.md",
-            "# Test change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nTest fixture.\n",
+            "# Test change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nTest fixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: add multi-bucket tests")
@@ -716,7 +716,7 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
             )
             _write(
                 repo / ".xlab/patches/worktree-script.md",
-                "# Worktree script\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+                "# Worktree script\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
             )
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "fix: worktree script and node test")
@@ -819,7 +819,7 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
                 _write(repo / source, "// updated\n", executable=source.endswith(".sh"))
                 _write(
                     repo / ".xlab/patches/source-only-script.md",
-                    "# Source-only script\n\n- Branch: `feat/source-only-script`\n- Upstream status: Not yet offered\n\nFixture.\n",
+                    "# Source-only script\n\n- Branch: `feat/source-only-script`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
                 )
                 _git(repo, "add", ".")
                 _git(repo, "commit", "-m", "fix: source-only script edit")
@@ -1016,7 +1016,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/shared/src/lib.test.ts", "export {};\n")
         _write(
             self.repo / ".xlab/patches/shared-change.md",
-            "# Shared change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Shared change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: shared change with test")
@@ -1045,7 +1045,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/shared/src/only-src.ts", "export const y = 2;\n")
         _write(
             self.repo / ".xlab/patches/src-only.md",
-            "# Src-only change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Src-only change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: shared src without tests")
@@ -1091,7 +1091,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "server/src/index.ts", "export const ok = true;\n")
         _write(
             self.repo / ".xlab/patches/server-fast.md",
-            "# Server fast build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Server fast build\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: server change")
@@ -1127,7 +1127,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/plugins/sandbox-providers/custom/src/index.ts", "export const a = 1;\n")
         _write(
             self.repo / ".xlab/patches/standalone-build.md",
-            "# Standalone build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Standalone build\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: standalone change")
@@ -1207,6 +1207,10 @@ class RootNodeTestRoutingTest(unittest.TestCase):
                 'import test from "node:test";\ntest("ok", () => {});\n',
             )
             _write(
+                repo / "tools/__tests__/root-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
                 repo / "scripts/__tests__/root-vitest.test.ts",
                 'import { test } from "vitest";\ntest("ok", () => {});\n',
             )
@@ -1218,12 +1222,14 @@ class RootNodeTestRoutingTest(unittest.TestCase):
             routed = dev_loop.route_tests(
                 [
                     "scripts/__tests__/root-node.test.mjs",
+                    "tools/__tests__/root-node.test.mjs",
                     "scripts/__tests__/root-vitest.test.ts",
                     "packages/shared/src/pkg-node.test.mjs",
                 ],
                 repo_root=repo,
             )
-            self.assertEqual(routed["root_node"], ["scripts/__tests__/root-node.test.mjs"])
+            self.assertEqual(routed["script_node"], ["scripts/__tests__/root-node.test.mjs"])
+            self.assertEqual(routed["root_node"], ["tools/__tests__/root-node.test.mjs"])
             self.assertEqual(
                 routed["workspace"],
                 [
@@ -1266,6 +1272,10 @@ class RootNodeTestRoutingTest(unittest.TestCase):
                 root / "scripts/__tests__/provision.test.mjs",
                 'import test from "node:test";\ntest("ok", () => {});\n',
             )
+            _write(
+                root / "tools/__tests__/root-check.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
             _write(root / "packages/shared/package.json", '{"name":"@paperclipai/shared"}\n')
             _write(
                 root / "packages/shared/src/pkg-node.test.mjs",
@@ -1306,19 +1316,21 @@ class RootNodeTestRoutingTest(unittest.TestCase):
                 declare -A standalone_installed=()
                 declare -A standalone_tests=()
                 {fns}
-                tests=("scripts/__tests__/provision.test.mjs" "packages/shared/src/pkg-node.test.mjs")
+                tests=("scripts/__tests__/provision.test.mjs" "tools/__tests__/root-check.test.mjs" "packages/shared/src/pkg-node.test.mjs")
 
-                # Shard 1/2 keeps root_node_tests.
+                # Shard 1/2 keeps script_node_tests and root_node_tests.
                 shard_total=2
                 shard_index=1
                 partition_changed_tests
+                printf "SHARD1_SCRIPT=%s\\n" "${{script_node_tests[*]}}"
                 printf "SHARD1_ROOT=%s\\n" "${{root_node_tests[*]}}"
                 printf "SHARD1_WS=%s\\n" "${{other_workspace_tests[*]}}"
 
-                # Shard 2/2 clears root_node_tests so they only run once.
+                # Shard 2/2 clears script_node_tests and root_node_tests so they only run once.
                 shard_total=2
                 shard_index=2
                 partition_changed_tests
+                printf "SHARD2_SCRIPT=%s\\n" "${{script_node_tests[*]}}"
                 printf "SHARD2_ROOT=%s\\n" "${{root_node_tests[*]}}"
 
                 # Single-shard execution runs node scripts/ci-profile/node-test.mjs and propagates failures.
@@ -1329,8 +1341,19 @@ class RootNodeTestRoutingTest(unittest.TestCase):
                 FAKE_NODE_EXIT=0 run_changed_vitest_suites
                 rc=0
                 FAKE_NODE_EXIT=17 run_changed_vitest_suites || rc=$?
-                printf "FAIL_RC=%s\\n" "$rc"
-                printf "FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
+                printf "SCRIPT_FAIL_RC=%s\\n" "$rc"
+                printf "SCRIPT_FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
+
+                ci_failed_logs=()
+                tests=("tools/__tests__/root-check.test.mjs")
+                shard_total=1
+                shard_index=1
+                partition_changed_tests
+                FAKE_NODE_EXIT=0 run_changed_vitest_suites
+                rc=0
+                FAKE_NODE_EXIT=19 run_changed_vitest_suites || rc=$?
+                printf "ROOT_FAIL_RC=%s\\n" "$rc"
+                printf "ROOT_FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
             """)
             res = subprocess.run(
                 ["bash", "-c", harness],
@@ -1339,12 +1362,17 @@ class RootNodeTestRoutingTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            self.assertIn("SHARD1_ROOT=scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("SHARD1_SCRIPT=scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("SHARD1_ROOT=tools/__tests__/root-check.test.mjs", res.stdout)
             self.assertIn("SHARD1_WS=packages/shared/src/pkg-node.test.mjs", res.stdout)
+            self.assertIn("SHARD2_SCRIPT=\n", res.stdout)
             self.assertIn("SHARD2_ROOT=\n", res.stdout)
             self.assertIn("NODE:scripts/ci-profile/node-test.mjs scripts/__tests__/provision.test.mjs", res.stdout)
-            self.assertIn("FAIL_RC=17", res.stdout)
-            self.assertIn(f"FAIL_LOGS={digest_dir}/changed-root-node.log", res.stdout)
+            self.assertIn("SCRIPT_FAIL_RC=17", res.stdout)
+            self.assertIn(f"SCRIPT_FAIL_LOGS={digest_dir}/changed-scripts-node.log", res.stdout)
+            self.assertIn("NODE:scripts/ci-profile/node-test.mjs tools/__tests__/root-check.test.mjs", res.stdout)
+            self.assertIn("ROOT_FAIL_RC=19", res.stdout)
+            self.assertIn(f"ROOT_FAIL_LOGS={digest_dir}/changed-root-node.log", res.stdout)
 
 
 if __name__ == "__main__":

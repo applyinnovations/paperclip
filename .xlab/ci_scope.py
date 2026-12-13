@@ -440,7 +440,7 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
             "needs_runner_rust": True,
         }
 
-    if not direct_packages and not standalone_dirs and not selected_tests:
+    if not direct_packages and not standalone_dirs and not selected_tests and not install_paths:
         return {
             "mode": "skip",
             "reason": "only standalone scripts or test harnesses changed with no selected tests",

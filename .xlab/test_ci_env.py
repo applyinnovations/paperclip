@@ -75,7 +75,7 @@ class CiEnvHygieneTests(unittest.TestCase):
                 "GIT_CONFIG_GLOBAL": os.devnull,
             }
             subprocess.run([real_git, "init", "--quiet", "-b", "xlab", str(repo)], check=True, env=git_env)
-            for fname in ("ci.sh", "ci_scope.py", "ci_test_map.py", "ci_failure_digest.py"):
+            for fname in ("ci.sh", "ci_scope.py", "ci_test_map.py", "ci_failure_digest.py", "pnpm_install.sh"):
                 shutil.copy2(HERE / fname, xlab / fname)
             (xlab / "ci-test-map.txt").write_text("", encoding="utf-8")
             (xlab / "test_ok.py").write_text(
