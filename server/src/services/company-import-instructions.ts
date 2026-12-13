@@ -4,6 +4,7 @@ import { HttpError } from "../errors.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import { hasUnsettledLocalInstructionCopies } from "./agent-instruction-copy-preservation.js";
 import { agentInstructionsBundleMode, agentInstructionsService, deriveBundleState } from "./agent-instructions.js";
+import { restoreInstructionsBundleBinding } from "./import-instructions-binding.js";
 import type { AuthorizationActor } from "./authorization.js";
 
 export type { AuthorizationActor as ImportInstructionActor };
@@ -155,7 +156,12 @@ export async function importUpdatedAgentInstructions<A extends ImportedAgent>(
   } catch (err) {
     if (!isInstructionRevisionRequired(err)) {
       warnings.push(`Failed to materialize instructions bundle for ${slug}: ${err instanceof Error ? err.message : String(err)}`);
-      return { agent: input.agent };
+      const restored = await restoreInstructionsBundleBinding(
+        { update: deps.updateAgent },
+        input.agent,
+        input.existing?.adapterConfig,
+      );
+      return { agent: restored };
     }
   }
   // A versioned or locally changed entry cannot be replaced unversioned.
