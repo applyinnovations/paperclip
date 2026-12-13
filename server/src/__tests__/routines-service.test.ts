@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createHmac, randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -336,6 +336,37 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const children = await db.select({ id: issues.id }).from(issues).where(eq(issues.parentId, parent!.id));
     expect(children).toEqual([]);
     expect(f.wakeups).toEqual([]);
+  }, 30_000);
+
+  it("removes the run issue when the dispatch transaction aborts after create, so a retried webhook adds no duplicate", async () => {
+    // APP-3841: create commits the issue on its own connection; a Postgres error later in the dispatch transaction
+    // rolls back the run row, and the in-transaction cleanup cannot run on the aborted transaction.
+    const f = await seedFixture();
+    const { trigger } = await f.svc.createTrigger(f.routine.id,
+      { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { userId: "board-user" });
+    await db.update(routineTriggers).set({ setupPending: false }).where(eq(routineTriggers.id, trigger.id));
+    await db.execute(sql.raw(`
+      create or replace function app3841_fail_finalize() returns trigger language plpgsql as $$
+      begin
+        if new.status = 'issue_created' then raise exception 'APP-3841 injected finalize failure'; end if;
+        return new;
+      end $$;
+      create trigger app3841_fail_finalize before update on routine_runs
+        for each row execute function app3841_fail_finalize();`));
+    const fire = () => f.svc.firePublicTrigger(trigger.publicId!, { payload: { receiver: "paperclip-interim" } });
+    try {
+      await expect(fire()).rejects.toThrow();
+    } finally {
+      await db.execute(sql.raw(`drop trigger app3841_fail_finalize on routine_runs;
+        drop function app3841_fail_finalize();`));
+    }
+    const routineIssues = () => db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.originKind, "routine_execution"), eq(issues.originId, f.routine.id)));
+    expect(await routineIssues()).toEqual([]);
+
+    const retried = dispatchedRun(await fire());
+    expect(retried.status).toBe("issue_created");
+    expect(await routineIssues()).toEqual([{ id: retried.linkedIssueId }]);
   }, 30_000);
 
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
