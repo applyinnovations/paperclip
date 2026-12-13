@@ -197,6 +197,32 @@ function blankExecutionState(): IssueExecutionState {
   };
 }
 
+/**
+ * Starts a new review cycle on top of a completed execution state: no stage is
+ * completed, no decision belongs to the new cycle and the round counter
+ * resets, while the executor (return assignee), the last recorded decision and
+ * any monitor carry over.
+ */
+function buildFreshReviewCycleState(
+  previous: IssueExecutionState,
+  currentAssignee: IssueExecutionStagePrincipal | null,
+): IssueExecutionState {
+  return {
+    ...previous,
+    status: "idle",
+    currentStageId: null,
+    currentStageIndex: null,
+    currentStageType: null,
+    currentParticipant: null,
+    returnAssignee: previous.returnAssignee ?? currentAssignee,
+    reviewRequest: null,
+    completedStageIds: [],
+    changesRequestedCount: 0,
+    completionRequested: false,
+    cycleDecisionIds: [],
+  };
+}
+
 function inheritCycleDecisionIds(previous: IssueExecutionState | null): string[] | undefined {
   if (!previous || previous.status === "idle") return [];
   if (previous.cycleDecisionIds !== undefined) return [...previous.cycleDecisionIds];
@@ -1311,8 +1337,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  const issueClosed = input.issue.status === "done" || input.issue.status === "cancelled";
+  // Reopening a closed issue straight into review (e.g. its PR gained a new
+  // head after the earlier approval) starts a fresh review cycle below instead
+  // of dropping the stage state and leaving nobody to review it (APP-1401).
+  const reopeningClosedIssueForReview = issueClosed && requestedStatus === "in_review";
   if (
-    (input.issue.status === "done" || input.issue.status === "cancelled") &&
+    issueClosed &&
+    !reopeningClosedIssueForReview &&
     requestedStatus &&
     requestedStatus !== "done" &&
     requestedStatus !== "cancelled"
@@ -1755,10 +1787,24 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  // Asking for review again after the chain already completed (typically the
+  // executor pushed a new PR head after approval and needs a fresh exact-SHA
+  // review) starts a new review cycle from the first stage. Without this, every
+  // stage still reads as completed, no reviewer is assigned, and an agent's
+  // `in_review` hand-off is rejected for having no review path (APP-1401).
+  const freshCycleState =
+    requestedStatus === "in_review" &&
+    (reopeningClosedIssueForReview ||
+      (existingState?.status === COMPLETED_STATUS &&
+        nextPendingStage(input.policy, existingState) === null))
+      ? buildFreshReviewCycleState(existingState ?? blankExecutionState(), currentAssignee)
+      : null;
+  const cycleState = freshCycleState ?? existingState;
+
   let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
+    cycleState?.status === CHANGES_REQUESTED_STATUS && currentStage
       ? currentStage
-      : nextPendingStage(input.policy, existingState);
+      : nextPendingStage(input.policy, cycleState);
   if (!pendingStage) return { patch };
 
   // APP-3503: a missing return assignee falls back to the current assignee, then the actor.
@@ -1767,34 +1813,34 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // work. Keeping the previous executor would exclude the wrong principal and can leave
   // a later stage unreachable (e.g. a Board submitter who is also the only approver).
   const reassignedAfterChangesRequested =
-    existingState?.status === CHANGES_REQUESTED_STATUS &&
+    cycleState?.status === CHANGES_REQUESTED_STATUS &&
     currentAssignee !== null &&
-    !principalsEqual(currentAssignee, existingState.returnAssignee);
+    !principalsEqual(currentAssignee, cycleState.returnAssignee);
   const returnAssignee = reassignedAfterChangesRequested
     ? currentAssignee
-    : existingState?.returnAssignee ?? currentAssignee ?? actor;
-  const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
+    : cycleState?.returnAssignee ?? currentAssignee ?? actor;
+  const skippedStageIds = [...(cycleState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
     preferred:
-      existingState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? existingState.currentParticipant ?? null
+      cycleState?.status === CHANGES_REQUESTED_STATUS
+        ? explicitAssignee ?? cycleState.currentParticipant ?? null
         : explicitAssignee,
     exclude: returnAssignee,
   });
-  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState })) {
+  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState: cycleState })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(
       input.policy,
       buildStateWithCompletedStages({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       }),
     );
     if (!pendingStage) {
       patch.executionState = buildSkippedStageCompletedState({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       });
@@ -1803,8 +1849,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     participant = selectStageParticipant(pendingStage, {
       ...participantLoadOptions(input),
       preferred:
-        existingState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? existingState.currentParticipant ?? null
+        cycleState?.status === CHANGES_REQUESTED_STATUS
+          ? explicitAssignee ?? cycleState.currentParticipant ?? null
           : explicitAssignee,
       exclude: returnAssignee,
     });
@@ -1825,10 +1871,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   buildPendingStagePatch({
     patch,
     previous:
-      skippedStageIds.length === (existingState?.completedStageIds ?? []).length
-        ? existingState
+      skippedStageIds.length === (cycleState?.completedStageIds ?? []).length
+        ? cycleState
         : buildStateWithCompletedStages({
-            previous: existingState,
+            previous: cycleState,
             completedStageIds: skippedStageIds,
             returnAssignee,
           }),
