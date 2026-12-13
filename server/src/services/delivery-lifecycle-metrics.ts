@@ -34,11 +34,21 @@
  * `dead_tree`, `self_blocked`), blocker tree liveness, and whether all blocking
  * relations point to closed issues; `paperclip_issues_open_age_seconds_quantile`
  * tracks per-company open backlog p50 and p90 age.
+ * Approval telemetry (`paperclip_approvals_*`) covers two approval kinds with
+ * strictly bounded labels (no issue, approval, PR, or user IDs):
+ * - `board_stage`: human (Board) participants on issue execution review/approval
+ *   stages, derived from `issues.execution_state` and `issue_execution_decisions`.
+ * - `governance`: rows in the `approvals` table (hire, strategy, budget, ...),
+ *   with decisions derived from append-only `approval.*` activity events.
+ * Waits are measured from when the item *entered* the pending approval stage
+ * (stage entry recorded in `activity_log`, or governance creation/resubmission),
+ * never from issue creation.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { Counter, Gauge, type Registry } from "@prometheus-io/client";
 import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
+import { executionIssueCondition } from "./issue-visibility.js";
 
 export interface IssuePhaseRow {
   company_id: string;
@@ -106,6 +116,31 @@ export interface OpenIssueAgeQuantileRow {
   p90_age_seconds: number;
 }
 
+export type ApprovalKind = "board_stage" | "governance";
+
+export interface ApprovalPendingRow {
+  company_id: string;
+  company: string;
+  kind: ApprovalKind;
+  priority: string;
+  cnt: number;
+  oldest_waiting_seconds: number;
+}
+
+export interface ApprovalDecisionRow {
+  company_id: string;
+  company: string;
+  kind: ApprovalKind;
+  outcome: string;
+  /** Monotonic count of decisions. */
+  cnt: number;
+  /** Decisions with a known stage-entry time (observed by the wait histogram). */
+  wait_count: number;
+  wait_sum_seconds: number;
+  /** Cumulative counts aligned with `APPROVAL_WAIT_BUCKETS` (`le` semantics). */
+  wait_buckets: number[];
+}
+
 export interface DeliveryLifecycleSnapshot {
   issuePhases: IssuePhaseRow[];
   issueThroughput: IssueThroughputRow[];
@@ -117,6 +152,8 @@ export interface DeliveryLifecycleSnapshot {
   blockedAttention?: IssueBlockedAttentionRow[];
   /** Per-company open issue age quantiles (p50/p90). Optional for older snapshot sources. */
   openIssueAgeQuantiles?: OpenIssueAgeQuantileRow[];
+  approvalsPending?: ApprovalPendingRow[];
+  approvalDecisions?: ApprovalDecisionRow[];
 }
 
 export interface DeliveryLifecycleMetricsOptions {
@@ -132,6 +169,17 @@ const QUEUED_RUN_STATUSES = new Set(["queued", "scheduled_retry"]);
 const ZERO_FILLED_RUN_STATUSES = ["queued", "running"] as const;
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const BLOCKED_ATTENTION_STATES: ReadonlySet<string> = new Set(["zombie", "covered", "dead_tree", "self_blocked"]);
+
+/** Histogram upper bounds (seconds) for Board approval turnaround: 5m, 15m, 1h, 4h, 12h, 1d, 3d. */
+export const APPROVAL_WAIT_BUCKETS = [300, 900, 3600, 14400, 43200, 86400, 259200] as const;
+export const APPROVAL_KINDS: readonly ApprovalKind[] = ["board_stage", "governance"];
+export const APPROVAL_PRIORITIES = ["critical", "high", "medium", "low", "none"] as const;
+export const APPROVAL_OUTCOMES = ["approved", "changes_requested", "rejected"] as const;
+
+function boundedLabel(value: unknown, allowed: readonly string[], fallback: string): string {
+  const str = typeof value === "string" ? value : String(value ?? "");
+  return allowed.includes(str) ? str : fallback;
+}
 
 function extractRows<T>(result: unknown): T[] {
   if (Array.isArray(result)) return result as T[];
@@ -285,85 +333,316 @@ function effectiveMaxConcurrentRunsFor(row: AgentPolicyRow, now: Date): number {
   ).maxConcurrentRuns;
 }
 
+/**
+ * Stage-entry lookup for an issue execution stage, evaluated before `$before`.
+ *
+ * `issue.updated` activity details carry the new `executionState` whenever an
+ * execution-policy transition happens. The stage was entered at the earliest
+ * event that set `{ currentStageId: stage, status: "pending" }` after the most
+ * recent event that moved the issue to any other stage/state. This handles
+ * re-entry of the same stage after a changes-requested round.
+ */
+function stageEnteredAtSql(issueIdExpr: ReturnType<typeof sql.raw>, stageIdExpr: ReturnType<typeof sql.raw>, beforeExpr: ReturnType<typeof sql.raw>) {
+  return sql`(
+    SELECT min(entry.created_at)
+    FROM activity_log entry
+    WHERE entry.entity_type = 'issue'
+      AND entry.entity_id = ${issueIdExpr}::text
+      AND entry.created_at < ${beforeExpr}
+      AND entry.details->'executionState'->>'currentStageId' = ${stageIdExpr}
+      AND entry.details->'executionState'->>'status' = 'pending'
+      AND entry.created_at > coalesce((
+        SELECT max(boundary.created_at)
+        FROM activity_log boundary
+        WHERE boundary.entity_type = 'issue'
+          AND boundary.entity_id = ${issueIdExpr}::text
+          AND boundary.created_at < ${beforeExpr}
+          AND boundary.details ? 'executionState'
+          AND (
+            coalesce(boundary.details->'executionState'->>'currentStageId', '') <> ${stageIdExpr}
+            OR coalesce(boundary.details->'executionState'->>'status', '') <> 'pending'
+          )
+      ), '-infinity'::timestamptz)
+  )`;
+}
+
+function waitBucketColumnsSql(waitExpr: ReturnType<typeof sql.raw>) {
+  return sql.join(
+    APPROVAL_WAIT_BUCKETS.map(
+      (le) => sql`count(*) FILTER (WHERE ${waitExpr} IS NOT NULL AND ${waitExpr} <= ${sql.raw(String(le))})::int AS ${sql.raw(`le_${le}`)}`,
+    ),
+    sql`, `,
+  );
+}
+
+/**
+ * Currently pending approvals by kind and priority, with the age of the oldest
+ * measured from entry into the pending approval stage.
+ *
+ * `board_stage` mirrors `isPendingHumanExecutionStage` + `executionIssueCondition`
+ * (`in_review`, pending review/approval stage with a user participant), the same
+ * predicate the Approvals queue uses to project Board stage approvals.
+ */
+export const APPROVALS_PENDING_QUERY = sql`
+  WITH board_stage AS (
+    SELECT
+      issues.company_id,
+      coalesce(issues.priority, 'none') AS priority,
+      coalesce(
+        ${stageEnteredAtSql(sql.raw("issues.id"), sql.raw("(issues.execution_state->>'currentStageId')"), sql.raw("now()"))},
+        (
+          SELECT max(d.created_at)
+          FROM issue_execution_decisions d
+          WHERE d.issue_id = issues.id
+        ),
+        issues.updated_at
+      ) AS entered_at
+    FROM issues
+    WHERE issues.status = 'in_review'
+      AND ${executionIssueCondition()}
+      AND issues.execution_state->>'status' = 'pending'
+      AND issues.execution_state->>'currentStageId' IS NOT NULL
+      AND issues.execution_state->>'currentStageType' IN ('approval', 'review')
+      AND issues.execution_state->'currentParticipant'->>'type' = 'user'
+      AND coalesce(issues.execution_state->'currentParticipant'->>'userId', '') <> ''
+  ),
+  governance AS (
+    SELECT
+      a.company_id,
+      coalesce((
+        SELECT CASE min(CASE li.priority
+            WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 END)
+          WHEN 1 THEN 'critical' WHEN 2 THEN 'high' WHEN 3 THEN 'medium' WHEN 4 THEN 'low' END
+        FROM issue_approvals ia
+        JOIN issues li ON li.id = ia.issue_id
+        WHERE ia.approval_id = a.id
+      ), 'none') AS priority,
+      greatest(
+        a.created_at,
+        coalesce((
+          SELECT max(r.created_at)
+          FROM activity_log r
+          WHERE r.company_id = a.company_id
+            AND r.entity_type = 'approval'
+            AND r.entity_id = a.id::text
+            AND r.action = 'approval.resubmitted'
+        ), a.created_at)
+      ) AS entered_at
+    FROM approvals a
+    WHERE a.status = 'pending'
+      AND a.type <> 'issue_execution_stage'
+  ),
+  combined AS (
+    SELECT company_id, 'board_stage' AS kind, priority, entered_at FROM board_stage
+    UNION ALL
+    SELECT company_id, 'governance' AS kind, priority, entered_at FROM governance
+  )
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    combined.kind,
+    combined.priority,
+    count(*)::int AS cnt,
+    coalesce(max(greatest(extract(epoch FROM now() - combined.entered_at), 0)), 0)::float8 AS oldest_waiting_seconds
+  FROM combined
+  JOIN companies c ON c.id = combined.company_id
+  GROUP BY 1, 2, 3, 4
+`;
+
+/**
+ * Monotonic approval decisions with turnaround histogram aggregates.
+ *
+ * - `board_stage`: human (`actor_user_id`) decisions in the append-only
+ *   `issue_execution_decisions` table; wait measured from stage entry
+ *   (activity_log), falling back to the previous decision on the issue.
+ * - `governance`: append-only `approval.approved|rejected|revision_requested`
+ *   activity events; wait measured from creation or latest resubmission.
+ */
+export const APPROVAL_DECISIONS_QUERY = sql`
+  WITH board_stage AS (
+    SELECT
+      d.company_id,
+      d.outcome,
+      extract(epoch FROM d.created_at - coalesce(
+        ${stageEnteredAtSql(sql.raw("d.issue_id"), sql.raw("d.stage_id::text"), sql.raw("d.created_at"))},
+        (
+          SELECT max(prev.created_at)
+          FROM issue_execution_decisions prev
+          WHERE prev.issue_id = d.issue_id
+            AND prev.created_at < d.created_at
+        )
+      ))::float8 AS wait_seconds
+    FROM issue_execution_decisions d
+    WHERE d.actor_user_id IS NOT NULL
+  ),
+  governance AS (
+    SELECT
+      al.company_id,
+      CASE al.action
+        WHEN 'approval.approved' THEN 'approved'
+        WHEN 'approval.rejected' THEN 'rejected'
+        ELSE 'changes_requested'
+      END AS outcome,
+      extract(epoch FROM al.created_at - coalesce(
+        (
+          SELECT max(r.created_at)
+          FROM activity_log r
+          WHERE r.company_id = al.company_id
+            AND r.entity_type = 'approval'
+            AND r.entity_id = al.entity_id
+            AND r.action = 'approval.resubmitted'
+            AND r.created_at < al.created_at
+        ),
+        a.created_at
+      ))::float8 AS wait_seconds
+    FROM activity_log al
+    LEFT JOIN approvals a ON a.id::text = al.entity_id
+    WHERE al.entity_type = 'approval'
+      AND al.action IN ('approval.approved', 'approval.rejected', 'approval.revision_requested')
+      AND al.entity_id NOT LIKE 'issue-stage:%'
+  ),
+  combined AS (
+    SELECT company_id, 'board_stage' AS kind, outcome,
+      CASE WHEN wait_seconds IS NULL THEN NULL ELSE greatest(wait_seconds, 0) END AS wait_seconds
+    FROM board_stage
+    UNION ALL
+    SELECT company_id, 'governance' AS kind, outcome,
+      CASE WHEN wait_seconds IS NULL THEN NULL ELSE greatest(wait_seconds, 0) END AS wait_seconds
+    FROM governance
+  )
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    combined.kind,
+    combined.outcome,
+    count(*)::int AS cnt,
+    count(combined.wait_seconds)::int AS wait_count,
+    coalesce(sum(combined.wait_seconds), 0)::float8 AS wait_sum_seconds,
+    ${waitBucketColumnsSql(sql.raw("combined.wait_seconds"))}
+  FROM combined
+  JOIN companies c ON c.id = combined.company_id
+  GROUP BY 1, 2, 3, 4
+`;
+
+function normalizeApprovalPendingRows(rows: Record<string, unknown>[]): ApprovalPendingRow[] {
+  return rows.map((r) => ({
+    company_id: String(r.company_id),
+    company: String(r.company),
+    kind: boundedLabel(r.kind, APPROVAL_KINDS, "governance") as ApprovalKind,
+    priority: boundedLabel(r.priority, APPROVAL_PRIORITIES, "none"),
+    cnt: Number(r.cnt) || 0,
+    oldest_waiting_seconds: Number(r.oldest_waiting_seconds) || 0,
+  }));
+}
+
+function normalizeApprovalDecisionRows(rows: Record<string, unknown>[]): ApprovalDecisionRow[] {
+  // Unknown kinds/outcomes are dropped rather than coerced so they never inflate
+  // a real outcome series (e.g. counting an unrecognized decision as approved).
+  return rows.filter(
+    (r) => APPROVAL_KINDS.includes(String(r.kind) as ApprovalKind)
+      && (APPROVAL_OUTCOMES as readonly string[]).includes(String(r.outcome)),
+  ).map((r) => ({
+    company_id: String(r.company_id),
+    company: String(r.company),
+    kind: boundedLabel(r.kind, APPROVAL_KINDS, "governance") as ApprovalKind,
+    outcome: boundedLabel(r.outcome, APPROVAL_OUTCOMES, "approved"),
+    cnt: Number(r.cnt) || 0,
+    wait_count: Number(r.wait_count) || 0,
+    wait_sum_seconds: Number(r.wait_sum_seconds) || 0,
+    wait_buckets: APPROVAL_WAIT_BUCKETS.map((le) => Number(r[`le_${le}`]) || 0),
+  }));
+}
+
 export async function queryDeliveryLifecycleSnapshot(
   db: Db,
   now: () => Date = () => new Date(),
 ): Promise<DeliveryLifecycleSnapshot> {
-  const [phaseRes, throughputRes, assigneeRes, runRes, agentRes, blockedAttentionRes, openAgeQuantilesRes] =
-    await Promise.all([
-      db.execute(sql`
-        SELECT
-          c.id::text AS company_id,
-          c.name AS company,
-          coalesce(p.name, 'unassigned') AS project,
-          i.status AS status,
-          coalesce(i.execution_state->>'currentStageType', 'none') AS stage_type,
-          count(*)::int AS cnt,
-          coalesce(max(CASE WHEN i.status NOT IN ('done', 'cancelled')
-            THEN greatest(extract(epoch FROM now() - i.created_at), 0) END), 0)::float8 AS oldest_age_seconds
-        FROM issues i
-        JOIN companies c ON c.id = i.company_id
-        LEFT JOIN projects p ON p.id = i.project_id
-        WHERE i.hidden_at IS NULL
-        GROUP BY 1, 2, 3, 4, 5
-      `),
-      db.execute(ISSUE_THROUGHPUT_QUERY),
-      db.execute(sql`
-        SELECT
-          c.id::text AS company_id,
-          c.name AS company,
-          CASE
-            WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.role, 'agent')
-            WHEN i.assignee_user_id IS NOT NULL THEN 'board'
-            ELSE 'unassigned'
-          END AS role,
-          CASE
-            WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.name, 'unknown')
-            WHEN i.assignee_user_id IS NOT NULL THEN 'Board'
-            ELSE 'Unassigned'
-          END AS assignee,
-          i.status AS status,
-          count(*)::int AS cnt,
-          coalesce(max(greatest(extract(epoch FROM now() - i.updated_at), 0)), 0)::float8 AS oldest_stale_seconds
-        FROM issues i
-        JOIN companies c ON c.id = i.company_id
-        LEFT JOIN agents a ON a.id = i.assignee_agent_id
-        WHERE i.hidden_at IS NULL
-          AND i.status NOT IN ('done', 'cancelled')
-        GROUP BY 1, 2, 3, 4, 5
-      `),
-      db.execute(sql`
-        SELECT
-          c.id::text AS company_id,
-          c.name AS company,
-          coalesce(a.role, 'agent') AS role,
-          coalesce(a.name, 'unknown') AS agent,
-          r.status AS status,
-          count(*)::int AS cnt,
-          coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
-            FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
-        FROM heartbeat_runs r
-        JOIN companies c ON c.id = r.company_id
-        LEFT JOIN agents a ON a.id = r.agent_id
-        GROUP BY 1, 2, 3, 4, 5
-      `),
-      db.execute(sql`
-        SELECT
-          c.id::text AS company_id,
-          c.name AS company,
-          a.role AS role,
-          a.name AS agent,
-          a.status AS status,
-          a.adapter_type AS adapter_type,
-          a.adapter_config AS adapter_config,
-          a.runtime_config AS runtime_config
-        FROM agents a
-        JOIN companies c ON c.id = a.company_id
-        WHERE a.status <> 'terminated'
-      `),
-      db.execute(ISSUE_BLOCKED_ATTENTION_QUERY),
-      db.execute(ISSUE_OPEN_AGE_QUANTILES_QUERY),
-    ]);
+  const [
+    phaseRes,
+    throughputRes,
+    assigneeRes,
+    runRes,
+    agentRes,
+    blockedAttentionRes,
+    openAgeQuantilesRes,
+    approvalsPendingRes,
+    approvalDecisionsRes,
+  ] = await Promise.all([
+    db.execute(sql`
+      SELECT
+        c.id::text AS company_id,
+        c.name AS company,
+        coalesce(p.name, 'unassigned') AS project,
+        i.status AS status,
+        coalesce(i.execution_state->>'currentStageType', 'none') AS stage_type,
+        count(*)::int AS cnt,
+        coalesce(max(CASE WHEN i.status NOT IN ('done', 'cancelled')
+          THEN greatest(extract(epoch FROM now() - i.created_at), 0) END), 0)::float8 AS oldest_age_seconds
+      FROM issues i
+      JOIN companies c ON c.id = i.company_id
+      LEFT JOIN projects p ON p.id = i.project_id
+      WHERE i.hidden_at IS NULL
+      GROUP BY 1, 2, 3, 4, 5
+    `),
+    db.execute(ISSUE_THROUGHPUT_QUERY),
+    db.execute(sql`
+      SELECT
+        c.id::text AS company_id,
+        c.name AS company,
+        CASE
+          WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.role, 'agent')
+          WHEN i.assignee_user_id IS NOT NULL THEN 'board'
+          ELSE 'unassigned'
+        END AS role,
+        CASE
+          WHEN i.assignee_agent_id IS NOT NULL THEN coalesce(a.name, 'unknown')
+          WHEN i.assignee_user_id IS NOT NULL THEN 'Board'
+          ELSE 'Unassigned'
+        END AS assignee,
+        i.status AS status,
+        count(*)::int AS cnt,
+        coalesce(max(greatest(extract(epoch FROM now() - i.updated_at), 0)), 0)::float8 AS oldest_stale_seconds
+      FROM issues i
+      JOIN companies c ON c.id = i.company_id
+      LEFT JOIN agents a ON a.id = i.assignee_agent_id
+      WHERE i.hidden_at IS NULL
+        AND i.status NOT IN ('done', 'cancelled')
+      GROUP BY 1, 2, 3, 4, 5
+    `),
+    db.execute(sql`
+      SELECT
+        c.id::text AS company_id,
+        c.name AS company,
+        coalesce(a.role, 'agent') AS role,
+        coalesce(a.name, 'unknown') AS agent,
+        r.status AS status,
+        count(*)::int AS cnt,
+        coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
+          FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
+      FROM heartbeat_runs r
+      JOIN companies c ON c.id = r.company_id
+      LEFT JOIN agents a ON a.id = r.agent_id
+      GROUP BY 1, 2, 3, 4, 5
+    `),
+    db.execute(sql`
+      SELECT
+        c.id::text AS company_id,
+        c.name AS company,
+        a.role AS role,
+        a.name AS agent,
+        a.status AS status,
+        a.adapter_type AS adapter_type,
+        a.adapter_config AS adapter_config,
+        a.runtime_config AS runtime_config
+      FROM agents a
+      JOIN companies c ON c.id = a.company_id
+      WHERE a.status <> 'terminated'
+    `),
+    db.execute(ISSUE_BLOCKED_ATTENTION_QUERY),
+    db.execute(ISSUE_OPEN_AGE_QUANTILES_QUERY),
+    db.execute(APPROVALS_PENDING_QUERY),
+    db.execute(APPROVAL_DECISIONS_QUERY),
+  ]);
   const policyNow = now();
 
   return {
@@ -428,6 +707,8 @@ export async function queryDeliveryLifecycleSnapshot(
       p50_age_seconds: Number(r.p50_age_seconds) || 0,
       p90_age_seconds: Number(r.p90_age_seconds) || 0,
     })),
+    approvalsPending: normalizeApprovalPendingRows(extractRows<Record<string, unknown>>(approvalsPendingRes)),
+    approvalDecisions: normalizeApprovalDecisionRows(extractRows<Record<string, unknown>>(approvalDecisionsRes)),
   };
 }
 
@@ -835,6 +1116,8 @@ export function registerDeliveryLifecycleMetrics(
 
   void snapshotTimestamp;
   void agents;
+  registerApprovalMetrics(registry, getSnapshot);
+
   void issuesByPhase;
   void oldestOpenAge;
   void issuesCreatedTotal;
@@ -848,4 +1131,140 @@ export function registerDeliveryLifecycleMetrics(
   void agentRunsQueued;
   void issuesBlockedByAttention;
   void issuesOpenAgeQuantile;
+}
+
+const APPROVAL_PENDING_LABELS = ["company_id", "company", "kind", "priority"] as const;
+const APPROVAL_DECISION_LABELS = ["company_id", "company", "kind", "outcome"] as const;
+
+export const APPROVAL_METRIC_NAMES = [
+  "paperclip_approvals_pending",
+  "paperclip_approvals_oldest_waiting_seconds",
+  "paperclip_approvals_decisions_total",
+  "paperclip_approvals_wait_duration_seconds",
+] as const;
+
+/**
+ * Histogram whose buckets are materialized from a cached DB aggregate instead
+ * of in-process `observe()` calls, so turnaround history survives restarts and
+ * stays consistent across server replicas. Renders standard `_bucket`/`_sum`/
+ * `_count` series with `# TYPE histogram`.
+ */
+class SnapshotHistogram {
+  readonly type = "histogram";
+  readonly aggregator = "sum";
+
+  constructor(
+    readonly name: string,
+    readonly help: string,
+    readonly labelNames: readonly string[],
+    private readonly load: () => Promise<
+      Array<{ labels: Record<string, string>; buckets: number[]; sum: number; count: number }>
+    >,
+    private readonly upperBounds: readonly number[],
+  ) {}
+
+  async get() {
+    const series = await this.load();
+    const values: Array<{ metricName: string; labels: Record<string, string | number>; value: number }> = [];
+    for (const entry of series) {
+      this.upperBounds.forEach((le, index) => {
+        values.push({
+          metricName: `${this.name}_bucket`,
+          labels: { ...entry.labels, le },
+          value: entry.buckets[index] ?? 0,
+        });
+      });
+      values.push({ metricName: `${this.name}_bucket`, labels: { ...entry.labels, le: "+Inf" }, value: entry.count });
+      values.push({ metricName: `${this.name}_sum`, labels: entry.labels, value: entry.sum });
+      values.push({ metricName: `${this.name}_count`, labels: entry.labels, value: entry.count });
+    }
+    return { name: this.name, help: this.help, type: this.type, values, aggregator: this.aggregator };
+  }
+
+  reset(): void {}
+}
+
+function registerApprovalMetrics(
+  registry: Registry,
+  getSnapshot: () => Promise<DeliveryLifecycleSnapshot | null>,
+): void {
+  const pendingLabels = (row: ApprovalPendingRow) => ({
+    company_id: row.company_id,
+    company: row.company,
+    kind: row.kind,
+    priority: row.priority,
+  });
+  const decisionLabels = (row: ApprovalDecisionRow) => ({
+    company_id: row.company_id,
+    company: row.company,
+    kind: row.kind,
+    outcome: row.outcome,
+  });
+
+  new Gauge({
+    name: "paperclip_approvals_pending",
+    help: "Current pending approvals by company, kind (board_stage|governance), and priority (critical|high|medium|low|none).",
+    labelNames: [...APPROVAL_PENDING_LABELS],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      for (const row of snap.approvalsPending ?? []) {
+        if (row.cnt <= 0) continue;
+        this.set(pendingLabels(row), row.cnt);
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_approvals_oldest_waiting_seconds",
+    help: "Seconds since the oldest pending approval entered the pending approval stage, by company, kind, and priority.",
+    labelNames: [...APPROVAL_PENDING_LABELS],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      for (const row of snap.approvalsPending ?? []) {
+        if (row.cnt <= 0) continue;
+        this.set(pendingLabels(row), row.oldest_waiting_seconds);
+      }
+    },
+  });
+
+  new Counter({
+    name: "paperclip_approvals_decisions_total",
+    help: "Monotonic approval decisions by company, kind (board_stage|governance), and outcome (approved|changes_requested|rejected).",
+    labelNames: [...APPROVAL_DECISION_LABELS],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap) return;
+      for (const row of snap.approvalDecisions ?? []) {
+        this.inc(decisionLabels(row), row.cnt);
+      }
+    },
+  });
+
+  registry.registerMetric(
+    new SnapshotHistogram(
+      "paperclip_approvals_wait_duration_seconds",
+      "Approval turnaround in seconds from entering the pending approval stage to decision, by company, kind, and outcome.",
+      APPROVAL_DECISION_LABELS,
+      async () => {
+        const snap = await getSnapshot();
+        return (snap?.approvalDecisions ?? [])
+          .filter((row) => row.wait_count > 0)
+          .map((row) => ({
+            labels: decisionLabels(row),
+            buckets: row.wait_buckets,
+            sum: row.wait_sum_seconds,
+            count: row.wait_count,
+          }));
+      },
+      APPROVAL_WAIT_BUCKETS,
+    ) as unknown as Parameters<Registry["registerMetric"]>[0],
+  );
 }
