@@ -1,7 +1,7 @@
 # Static OIDC sign-in with explicit account linking
 
 - Branch: `feat/configurable-oidc-xlab` ([#7](https://github.com/applyinnovations/paperclip/pull/7)), `fix/oidc-link-return-path` ([#11](https://github.com/applyinnovations/paperclip/pull/11)), `fix/APP-2689-oidc-discovery-retry` ([#259](https://github.com/applyinnovations/paperclip/pull/259))
-- Upstream status: Candidate prepared as `feat/static-oidc-upstream`; upstream #3040 and #10411 overlap
+- Upstream status: Candidate prepared as `feat/static-oidc-upstream`; upstream #3040 and #10411 are both `CLOSED` without merge
 - Disposition: keep-minimal
 
 Why it stays and can't move out: sign-in providers live inside Better Auth's in-process plugin list and its startup context. Paperclip plugins run as workers with no hook into authentication, so no plugin seam exists. The code is already kept apart from upstream: it sits in our own files (`server/src/auth/oidc.ts`, `oidc-config.ts`, `oidc-status.ts`, `oidc-discovery-work.ts`, `password-login.ts`, `ui/src/components/OidcSignIn.tsx`). Upstream files only carry the plugin entries in `better-auth.ts`, the retry registration and stop in `index.ts`, one `DELIVERY_QUEUES` entry, and the UI mount. Upstream #3040 is closed unmerged. Upstream #10411 (open) adds a Paperclip ID-specific OIDC provider. If it lands with a configurable issuer, switch this record to `drop-on-upstream` and move our config onto it. That switch needs sign-off from Security Watch and the CTO.
@@ -47,3 +47,7 @@ Regression tests: the `oidc.integration.test.ts` "issuer binding" block. It cove
 - an account that records another issuer.
 
 Seam: a new module, an optional `assertIssuerBinding` hook on `oidcPlugin`, and three call sites in `createBetterAuthInstance` (init check, account-create hook, `validateUserInfo` wrapper). No migration (the fork never authors one). If upstream changes the `verification` table or drops `account.issuer`, the binding needs another home (plugin storage). It goes upstream with the rest of the static OIDC candidate.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Upstream `#3040` and `#10411` are both `CLOSED` without merge (`mergedAt: null`). Dec 7 auth/OAuth PRs (`#23405`, `#23883`, `#23929`, `#23519`, `#23422`) cover connectors, MCP OAuth, SSH secret refs, and managed provider credential homes rather than static OIDC user sign-in. Keeping `keep-minimal`; no security replacement.
