@@ -10,15 +10,15 @@ import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import redirect_stdout
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import intake_plan  # noqa: E402
+from gitfixture import fixture_dir, git_env  # noqa: E402
 
-ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-       "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+# Set in os.environ for each test: intake_plan runs git with the inherited env.
+ENV = {k: v for k, v in git_env(os.environ).items() if os.environ.get(k) != v}
 MIG = "packages/db/src/migrations"
 # Monday 2026-12-07 01:00 in Brisbane.
 NOW = datetime.datetime(2026, 12, 6, 15, 0, tzinfo=datetime.timezone.utc)
@@ -41,9 +41,7 @@ class PlanTest(unittest.TestCase):
         os.environ.update(ENV)
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in saved.items()])
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.dir = pathlib.Path(tmp.name)
+        self.dir = fixture_dir(self)
         # Upstream master: base, then a checkpoint bringing a migration and
         # touching app.ts and ui.ts, then a newer commit.
         self.up = self.dir / "upstream"
