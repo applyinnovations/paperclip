@@ -17,7 +17,7 @@ import {
   issueExecutionStateSchema,
   parseReviewedSha,
 } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 import {
   restoreAgentReturnAssigneePatch,
@@ -115,14 +115,26 @@ type TransitionResult = {
   patch: Record<string, unknown>;
   decision?: Pick<IssueExecutionDecision, "stageId" | "stageType" | "outcome" | "body">;
   workflowControlledAssignment?: boolean;
+  /**
+   * The patch blocks the issue and names its unblock owner itself (an
+   * exhausted review loop with no agent manager). Callers accept that
+   * `unblockDescriptor` without the requester-identity checks a caller-supplied
+   * descriptor gets.
+   */
+  workflowBlocked?: true;
 };
+
+/** Unblock action recorded when an exhausted review loop blocks on a human. */
+export const REVIEW_LOOP_UNBLOCK_ACTION =
+  "Agent review rounds ran out with changes still requested. Re-scope the issue, " +
+  "reassign it to the implementer to resubmit (review rounds restart), or cancel it.";
 
 /**
  * Consecutive agent-initiated changes-requested rounds tolerated on one stage
  * before the review loop escalates: to the return assignee's agent manager
- * when one can be woken, otherwise to the responsible human. Policies can
- * override via `maxReviewRounds`; human decisions and manager escalations
- * reset the counter.
+ * when one can be woken, otherwise the issue is blocked on the responsible
+ * human. Policies can override via `maxReviewRounds`; human decisions and
+ * escalations reset the counter.
  */
 export const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 
@@ -183,6 +195,7 @@ function blankExecutionState(): IssueExecutionState {
   return {
     status: "idle",
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -192,6 +205,32 @@ function blankExecutionState(): IssueExecutionState {
     lastDecisionId: null,
     lastDecisionOutcome: null,
     monitor: null,
+    cycleDecisionIds: [],
+  };
+}
+
+/**
+ * Starts a new review cycle on top of a completed execution state: no stage is
+ * completed, no decision belongs to the new cycle and the round counter
+ * resets, while the executor (return assignee), the last recorded decision and
+ * any monitor carry over.
+ */
+function buildFreshReviewCycleState(
+  previous: IssueExecutionState,
+  currentAssignee: IssueExecutionStagePrincipal | null,
+): IssueExecutionState {
+  return {
+    ...previous,
+    status: "idle",
+    currentStageId: null,
+    currentStageIndex: null,
+    currentStageType: null,
+    currentParticipant: null,
+    returnAssignee: previous.returnAssignee ?? currentAssignee,
+    reviewRequest: null,
+    completedStageIds: [],
+    changesRequestedCount: 0,
+    completionRequested: false,
     cycleDecisionIds: [],
   };
 }
@@ -612,9 +651,9 @@ function resolveMaxReviewRounds(policy: IssueExecutionPolicy | null): number {
 }
 
 /**
- * The human a review stage escalates to when agents exhaust their
- * changes-requested rounds. Without one the loop keeps handing back to the
- * return assignee (pre-existing behavior) rather than stalling the stage.
+ * The human an issue is blocked on when agents exhaust their changes-requested
+ * rounds and no agent manager can take it. Without one the loop keeps handing
+ * back to the return assignee (pre-existing behavior) rather than stalling.
  */
 function reviewEscalationUserId(issue: IssueLike): string | null {
   const responsible = issue.responsibleUserId?.trim();
@@ -860,12 +899,47 @@ function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
     : { assigneeAgentId: null, assigneeUserId: principal.userId ?? null };
 }
 
+/** Actions an executor may take after a final approval handed delivery back to it. */
+export const FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS = ["continue_delivery", "mark_done"] as const;
+
+export type FinalStageApprovalOutcome =
+  | { kind: "close"; status: "done" }
+  | {
+      kind: "hand_back";
+      status: "in_progress" | "todo";
+      returnAssignee: IssueExecutionStagePrincipal | null;
+      assigneePatch: { assigneeAgentId: string | null; assigneeUserId: string | null };
+    };
+
+/**
+ * What approving the last review/approval stage does to the task (fork APP-306).
+ * When the executor explicitly marked the work complete (`completionRequested`)
+ * the approval closes the task. Otherwise the executor only asked for review and
+ * delivery (merge, release, verification, ...) is still theirs: the approval
+ * clears the gate and hands the task back to them. The executor closes it later
+ * with `done`, which a completed state lets through. The issue route and the
+ * native finish path both decide from this function.
+ */
+export function finalStageApprovalOutcome(
+  state: Pick<IssueExecutionState, "completionRequested" | "returnAssignee"> | null | undefined,
+): FinalStageApprovalOutcome {
+  if (state?.completionRequested === true) return { kind: "close", status: "done" };
+  const returnAssignee = state?.returnAssignee ?? null;
+  return {
+    kind: "hand_back",
+    status: returnAssignee ? "in_progress" : "todo",
+    returnAssignee,
+    assigneePatch: patchForPrincipal(returnAssignee),
+  };
+}
+
 function buildCompletedState(previous: IssueExecutionState | null, currentStage: IssueExecutionStage): IssueExecutionState {
   const completedStageIds = Array.from(new Set([...(previous?.completedStageIds ?? []), currentStage.id]));
   const cycleDecisionIds = inheritCycleDecisionIds(previous);
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -890,6 +964,7 @@ function buildStateWithCompletedStages(input: {
   return {
     status: input.previous?.status ?? PENDING_STATUS,
     currentStageId: input.previous?.currentStageId ?? null,
+    currentStageAttemptId: input.previous?.currentStageAttemptId ?? null,
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
@@ -912,6 +987,7 @@ function buildSkippedStageCompletedState(input: {
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -934,12 +1010,21 @@ function buildPendingState(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   completionRequested?: boolean;
+  preserveAttemptId?: boolean;
 }): IssueExecutionState {
   const completionRequested = input.completionRequested ?? input.previous?.completionRequested;
   const cycleDecisionIds = inheritCycleDecisionIds(input.previous);
+  const preserveAttemptId =
+    input.preserveAttemptId === true &&
+    input.previous?.status === PENDING_STATUS &&
+    input.previous.currentStageId === input.stage.id &&
+    principalsEqual(input.previous.currentParticipant, input.participant);
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
+    currentStageAttemptId: preserveAttemptId
+      ? (input.previous?.currentStageAttemptId ?? null)
+      : randomUUID(),
     currentStageIndex: input.stageIndex,
     currentStageType: input.stage.type,
     currentParticipant: input.participant,
@@ -965,6 +1050,7 @@ function buildChangesRequestedState(
     ...previous,
     status: CHANGES_REQUESTED_STATUS,
     currentStageId: currentStage.id,
+    currentStageAttemptId: null,
     currentStageType: currentStage.type,
     reviewRequest: null,
     lastDecisionOutcome: "changes_requested",
@@ -983,6 +1069,7 @@ function buildPendingStagePatch(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   completionRequested?: boolean;
+  preserveAttemptId?: boolean;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -995,6 +1082,7 @@ function buildPendingStagePatch(input: {
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
     completionRequested: input.completionRequested,
+    preserveAttemptId: input.preserveAttemptId,
   });
 }
 
@@ -1195,6 +1283,43 @@ function canAutoSkipPendingStage(input: {
     input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
 }
 
+export function assertExpectedExecutionStageMatch(input: {
+  executionState: unknown;
+  expectedStageId: string;
+  expectedStageAttemptId?: string | null;
+  actor: ActorLike;
+}): void {
+  const state = parseIssueExecutionState(input.executionState);
+  const currentStageAttemptId = state?.currentStageAttemptId ?? null;
+  if (
+    !state ||
+    state.status !== PENDING_STATUS ||
+    state.currentStageId !== input.expectedStageId ||
+    (input.expectedStageAttemptId !== undefined && currentStageAttemptId !== input.expectedStageAttemptId)
+  ) {
+    throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+      code: "execution_stage_changed",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+      currentStageId: state?.currentStageId ?? null,
+      currentStageAttemptId,
+      currentStageStatus: state?.status ?? null,
+    });
+  }
+  const actor = actorPrincipal(input.actor);
+  if (!state.currentParticipant || !principalsEqual(state.currentParticipant, actor)) {
+    throw conflict("You are no longer the active reviewer or approver for this stage.", {
+      code: "execution_stage_participant_mismatch",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+    });
+  }
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);
@@ -1258,8 +1383,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  const issueClosed = input.issue.status === "done" || input.issue.status === "cancelled";
+  // Reopening a closed issue straight into review (e.g. its PR gained a new
+  // head after the earlier approval) starts a fresh review cycle below instead
+  // of dropping the stage state and leaving nobody to review it (APP-1401).
+  const reopeningClosedIssueForReview = issueClosed && requestedStatus === "in_review";
   if (
-    (input.issue.status === "done" || input.issue.status === "cancelled") &&
+    issueClosed &&
+    !reopeningClosedIssueForReview &&
     requestedStatus &&
     requestedStatus !== "done" &&
     requestedStatus !== "cancelled"
@@ -1307,6 +1438,13 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   }
 
   if (activeStage) {
+    // While a stage is active the issue is held by a stage participant, so
+    // the current assignee and the actor are reviewers/approvers, never the
+    // executor. Every re-pend or stage advance in this block therefore keeps
+    // the stored returnAssignee as-is — including null, for issues created
+    // directly in review — instead of falling back to `currentAssignee` or
+    // `actor`, which would record a reviewer as the executor and hand the
+    // issue back to (and wake) them on final approval.
     const currentParticipant =
       existingState?.currentParticipant ??
       selectStageParticipant(activeStage, {
@@ -1325,7 +1463,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy!,
         stage: activeStage,
         completedStageIds: existingState?.completedStageIds ?? [],
-        executor: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        executor: existingState?.returnAssignee ?? null,
         action: "Cannot re-open this review",
       });
     };
@@ -1365,6 +1503,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: currentParticipant,
           returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
+          preserveAttemptId: true,
         });
       }
       return { patch };
@@ -1392,7 +1531,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy,
         stage: activeStage,
         participant,
-        returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        returnAssignee: existingState?.returnAssignee ?? null,
         reviewRequest: effectiveReviewRequest,
       });
       return {
@@ -1440,21 +1579,21 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
 
         if (!nextStage) {
           patch.executionState = approvedState;
-          if (existingState?.completionRequested === true) {
-            // The executor explicitly marked the work complete and this was the
-            // last gate: the reviewer's approval closes the issue.
+          const outcome = finalStageApprovalOutcome(existingState);
+          if (outcome.kind === "close") {
             if (requestedStatus === undefined) {
               patch.status = "done";
             }
+            if (!existingState?.returnAssignee) {
+              // No executor to hand back to: don't leave the closed issue
+              // assigned to the final reviewer.
+              Object.assign(patch, patchForPrincipal(null));
+              return { patch, decision, workflowControlledAssignment: true };
+            }
             return { patch, decision };
           }
-          // The executor only asked for review; delivery (merge, release,
-          // verification, ...) is still theirs. Approval clears the gate and
-          // hands the issue back instead of closing it. The executor closes
-          // it later with `done`, which a completed state lets through.
-          const returnAssignee = existingState?.returnAssignee ?? null;
-          patch.status = returnAssignee ? "in_progress" : "todo";
-          Object.assign(patch, patchForPrincipal(returnAssignee));
+          patch.status = outcome.status;
+          Object.assign(patch, outcome.assigneePatch);
           return { patch, decision, workflowControlledAssignment: true };
         }
 
@@ -1473,7 +1612,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           policy: input.policy,
           stage: nextStage,
           participant,
-          returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+          returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: input.reviewRequest ?? null,
         });
         return {
@@ -1519,11 +1658,14 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
             { code: "structured_review_decision_required", stageId: activeStage.id, stageType: activeStage.type },
           );
         }
-        // APP-3503: a null return assignee falls back to the issue creator.
-        const changesState = withChangesReturnAssignee(existingState, input.issue);
-        if (!changesState) {
-          throw unprocessable("This execution stage has no return assignee");
+        if (!existingState) {
+          throw unprocessable("This execution stage has no execution state to request changes on");
         }
+        // APP-3503: a null return assignee falls back to the issue creator.
+        // APP-651: if there is still no return assignee (e.g. legacy or integration-opened
+        // review issue with no executor or creator), allow request_changes and move to unassigned todo.
+        const changesState = withChangesReturnAssignee(existingState, input.issue) ?? existingState;
+        const returnAssignee = changesState.returnAssignee ?? null;
         const decision = {
           stageId: activeStage.id,
           stageType: activeStage.type,
@@ -1535,7 +1677,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         const actorIsHuman = actor?.type === "user";
         const nextRounds = actorIsHuman ? 0 : (changesState.changesRequestedCount ?? 0) + 1;
         if (!actorIsHuman && nextRounds >= resolveMaxReviewRounds(input.policy)) {
-          const manager = reviewEscalationManager(input, actor, changesState.returnAssignee);
+          const manager = returnAssignee ? reviewEscalationManager(input, actor, returnAssignee) : null;
           if (manager) {
             // Rounds exhausted: hand the issue to the implementer's manager
             // rather than the Board. The stage stays in changes_requested
@@ -1554,34 +1696,30 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           }
           const escalationUserId = reviewEscalationUserId(input.issue);
           if (escalationUserId) {
-            // Rounds exhausted: keep the stage pending but hand it to the
-            // responsible human instead of bouncing back to the implementer.
-            // The recorded changes-requested decision carries the reviewer's
-            // reasoning; the human approves, requests changes (resetting the
-            // counter), or re-scopes.
-            buildPendingStagePatch({
-              patch,
-              previous: {
-                ...changesState,
-                lastDecisionOutcome: "changes_requested",
-              },
-              policy: input.policy,
-              stage: activeStage,
-              participant: { type: "user", agentId: null, userId: escalationUserId },
-              returnAssignee: changesState.returnAssignee,
-              reviewRequest: effectiveReviewRequest,
-              changesRequestedCount: nextRounds,
-            });
+            // Rounds exhausted and no agent manager: block the issue on the
+            // responsible human, mirroring the manager hand-off. The stage
+            // stays in changes_requested (not pending), so no approve card or
+            // action exists until the reviewer approves a resubmission. The
+            // human re-scopes, reassigns to the implementer (whose
+            // resubmission re-pends the review with full rounds), or cancels.
+            patch.status = "blocked";
+            Object.assign(patch, patchForPrincipal({ type: "user", agentId: null, userId: escalationUserId }));
+            patch.executionState = buildChangesRequestedState(changesState ?? existingState, activeStage, 0);
+            patch.unblockDescriptor = {
+              owner: { userId: escalationUserId },
+              action: REVIEW_LOOP_UNBLOCK_ACTION,
+            };
             return {
               patch,
               decision,
               workflowControlledAssignment: true,
+              workflowBlocked: true,
             };
           }
         }
-        patch.status = "in_progress";
-        Object.assign(patch, patchForPrincipal(changesState.returnAssignee));
-        patch.executionState = buildChangesRequestedState(changesState, activeStage, nextRounds);
+        patch.status = returnAssignee ? "in_progress" : "todo";
+        Object.assign(patch, patchForPrincipal(returnAssignee));
+        patch.executionState = buildChangesRequestedState(changesState ?? existingState, activeStage, nextRounds);
         return {
           patch,
           decision,
@@ -1626,7 +1764,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           policy: input.policy,
           stage: activeStage,
           participant: explicitAssignee,
-          returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+          returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
         });
         return { patch };
@@ -1653,8 +1791,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         policy: input.policy,
         stage: activeStage,
         participant: currentParticipant,
-        returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
+        returnAssignee: existingState?.returnAssignee ?? null,
         reviewRequest: effectiveReviewRequest,
+        preserveAttemptId: true,
       });
       return {
         patch,
@@ -1684,10 +1823,24 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     return { patch };
   }
 
+  // Asking for review again after the chain already completed (typically the
+  // executor pushed a new PR head after approval and needs a fresh exact-SHA
+  // review) starts a new review cycle from the first stage. Without this, every
+  // stage still reads as completed, no reviewer is assigned, and an agent's
+  // `in_review` hand-off is rejected for having no review path (APP-1401).
+  const freshCycleState =
+    requestedStatus === "in_review" &&
+    (reopeningClosedIssueForReview ||
+      (existingState?.status === COMPLETED_STATUS &&
+        nextPendingStage(input.policy, existingState) === null))
+      ? buildFreshReviewCycleState(existingState ?? blankExecutionState(), currentAssignee)
+      : null;
+  const cycleState = freshCycleState ?? existingState;
+
   let pendingStage =
-    existingState?.status === CHANGES_REQUESTED_STATUS && currentStage
+    cycleState?.status === CHANGES_REQUESTED_STATUS && currentStage
       ? currentStage
-      : nextPendingStage(input.policy, existingState);
+      : nextPendingStage(input.policy, cycleState);
   if (!pendingStage) return { patch };
 
   // APP-3503: a missing return assignee falls back to the current assignee, then the actor.
@@ -1696,34 +1849,34 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   // work. Keeping the previous executor would exclude the wrong principal and can leave
   // a later stage unreachable (e.g. a Board submitter who is also the only approver).
   const reassignedAfterChangesRequested =
-    existingState?.status === CHANGES_REQUESTED_STATUS &&
+    cycleState?.status === CHANGES_REQUESTED_STATUS &&
     currentAssignee !== null &&
-    !principalsEqual(currentAssignee, existingState.returnAssignee);
+    !principalsEqual(currentAssignee, cycleState.returnAssignee);
   const returnAssignee = reassignedAfterChangesRequested
     ? currentAssignee
-    : existingState?.returnAssignee ?? currentAssignee ?? actor;
-  const skippedStageIds = [...(existingState?.completedStageIds ?? [])];
+    : cycleState?.returnAssignee ?? currentAssignee ?? actor;
+  const skippedStageIds = [...(cycleState?.completedStageIds ?? [])];
   let participant = selectStageParticipant(pendingStage, {
     ...participantLoadOptions(input),
     preferred:
-      existingState?.status === CHANGES_REQUESTED_STATUS
-        ? explicitAssignee ?? existingState.currentParticipant ?? null
+      cycleState?.status === CHANGES_REQUESTED_STATUS
+        ? explicitAssignee ?? cycleState.currentParticipant ?? null
         : explicitAssignee,
     exclude: returnAssignee,
   });
-  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState })) {
+  while (!participant && canAutoSkipPendingStage({ stage: pendingStage, returnAssignee, requestedStatus, existingState: cycleState })) {
     skippedStageIds.push(pendingStage.id);
     pendingStage = nextPendingStage(
       input.policy,
       buildStateWithCompletedStages({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       }),
     );
     if (!pendingStage) {
       patch.executionState = buildSkippedStageCompletedState({
-        previous: existingState,
+        previous: cycleState,
         completedStageIds: skippedStageIds,
         returnAssignee,
       });
@@ -1732,8 +1885,8 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
     participant = selectStageParticipant(pendingStage, {
       ...participantLoadOptions(input),
       preferred:
-        existingState?.status === CHANGES_REQUESTED_STATUS
-          ? explicitAssignee ?? existingState.currentParticipant ?? null
+        cycleState?.status === CHANGES_REQUESTED_STATUS
+          ? explicitAssignee ?? cycleState.currentParticipant ?? null
           : explicitAssignee,
       exclude: returnAssignee,
     });
@@ -1754,10 +1907,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   buildPendingStagePatch({
     patch,
     previous:
-      skippedStageIds.length === (existingState?.completedStageIds ?? []).length
-        ? existingState
+      skippedStageIds.length === (cycleState?.completedStageIds ?? []).length
+        ? cycleState
         : buildStateWithCompletedStages({
-            previous: existingState,
+            previous: cycleState,
             completedStageIds: skippedStageIds,
             returnAssignee,
           }),
@@ -1987,6 +2140,11 @@ export function applyIssueExecutionPolicyTransition(input: TransitionInput): Tra
 
 /** Status decision reason when verified native work enters a configured review stage. */
 export const COMPLETION_REVIEW_STAGE_REASON = "execution_stage_review_required";
+/**
+ * Status decision reason when a native run's own final-stage approval hands
+ * delivery back to the executor (fork APP-306) instead of closing the task.
+ */
+export const EXECUTION_STAGE_HAND_BACK_REASON = "execution_stage_approved_hand_back";
 /** Status decision reason when the configured review policy refuses the completion, as the route would. */
 export const COMPLETION_REVIEW_STAGE_REJECTED_REASON = "execution_stage_transition_rejected";
 

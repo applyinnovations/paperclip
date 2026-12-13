@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
+  REVIEW_LOOP_UNBLOCK_ACTION,
   evaluateExecutionPolicyStageSatisfaction,
   findUnreachableExecutionStageForIssue,
   hasRemovedRequiredExecutionStages,
@@ -1830,38 +1832,439 @@ describe("issue execution policy transitions", () => {
       // No rewind to the first stage — the caller's done is allowed through.
       expect(result.patch).toEqual({});
     });
+
+    it("reopening a done issue straight into review starts a fresh review cycle (APP-1401)", () => {
+      const policy = reviewOnlyPolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "done",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [policy.stages[0].id],
+            lastDecisionId: null,
+            lastDecisionOutcome: "approved",
+          },
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "New PR head after the merge-blocking fix; needs a fresh exact-SHA review",
+      });
+
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeAgentId).toBe(qaAgentId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        completedStageIds: [],
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+      });
+    });
+
+    it("reopening a done issue with no stored state into review still starts the review (APP-1401)", () => {
+      const policy = reviewOnlyPolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "done",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: null,
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "Reopened for review",
+      });
+
+      expect(result.patch.assigneeAgentId).toBe(qaAgentId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+      });
+    });
+
+    it("in_review after a completed review starts a fresh review cycle for the new head (APP-1401)", () => {
+      const policy = reviewOnlyPolicy();
+      const reviewStageId = policy.stages[0].id;
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            reviewRequest: null,
+            completedStageIds: [reviewStageId],
+            lastDecisionId: "44444444-4444-4444-8444-444444444444",
+            lastDecisionOutcome: "approved",
+            cycleDecisionIds: ["44444444-4444-4444-8444-444444444444"],
+            changesRequestedCount: 1,
+            completionRequested: true,
+          },
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "Submitting for the fresh exact-SHA review at 71e4653f",
+      });
+
+      expect(result.workflowControlledAssignment).toBe(true);
+      expect(result.patch).toMatchObject({
+        status: "in_review",
+        assigneeAgentId: qaAgentId,
+        assigneeUserId: null,
+      });
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: qaAgentId },
+        returnAssignee: { type: "agent", agentId: coderAgentId },
+        completedStageIds: [],
+        cycleDecisionIds: [],
+        changesRequestedCount: 0,
+        completionRequested: false,
+      });
+    });
+
+    it("in_review after a completed multi-stage chain restarts from the first stage", () => {
+      const policy = twoStagePolicy();
+      const result = applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_progress",
+          assigneeAgentId: coderAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "completed",
+            currentStageId: null,
+            currentStageIndex: null,
+            currentStageType: null,
+            currentParticipant: null,
+            returnAssignee: { type: "agent", agentId: coderAgentId },
+            completedStageIds: [policy.stages[0].id, policy.stages[1].id],
+            lastDecisionId: null,
+            lastDecisionOutcome: "approved",
+          },
+        },
+        policy,
+        requestedStatus: "in_review",
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+        commentBody: "New head pushed",
+      });
+
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        currentParticipant: { type: "agent", agentId: qaAgentId },
+        completedStageIds: [],
+      });
+    });
   });
 
   describe("changes requested with no return assignee", () => {
-    it("throws when requesting changes with no return assignee", () => {
-      const policy = twoStagePolicy();
+    // Integrations (e.g. the GitHub plugin's unlinked-PR review issues) can
+    // create an issue directly in review with no executor to bounce back to.
+    function directReviewIssue(stateOverrides: Partial<IssueExecutionState> = {}, issueOverrides: Record<string, unknown> = {}) {
+      const policy = reviewOnlyPolicy();
       const reviewStageId = policy.stages[0].id;
+      return {
+        policy,
+        reviewStageId,
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStageId,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: null,
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+            ...stateOverrides,
+          },
+          ...issueOverrides,
+        },
+      };
+    }
+
+    it("records the decision and returns the issue to unassigned todo", () => {
+      const { policy, reviewStageId, issue } = directReviewIssue();
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        decision: "request_changes",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Changes needed",
+      });
+
+      expect(result.decision).toEqual({
+        stageId: reviewStageId,
+        stageType: "review",
+        outcome: "changes_requested",
+        body: "Changes needed",
+      });
+      expect(result.patch.status).toBe("todo");
+      expect(result.patch.assigneeAgentId).toBeNull();
+      expect(result.patch.assigneeUserId).toBeNull();
+      expect(result.patch.executionState).toMatchObject({
+        status: "changes_requested",
+        currentStageId: reviewStageId,
+        currentStageType: "review",
+        returnAssignee: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 1,
+      });
+      expect(result.workflowControlledAssignment).toBe(true);
+    });
+
+    it("increments an existing round count", () => {
+      const { policy, issue } = directReviewIssue({ changesRequestedCount: 1 });
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        requestedStatus: "in_progress",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Still needs work",
+      });
+
+      expect(result.patch.status).toBe("todo");
+      expect(result.patch.assigneeAgentId).toBeNull();
+      expect(result.patch.executionState).toMatchObject({
+        status: "changes_requested",
+        changesRequestedCount: 2,
+      });
+    });
+
+    it("still requires a comment", () => {
+      const { policy, issue } = directReviewIssue();
       expect(() =>
         applyIssueExecutionPolicyTransition({
-          issue: {
-            status: "in_review",
-            assigneeAgentId: qaAgentId,
-            assigneeUserId: null,
-            executionPolicy: policy,
-            executionState: {
-              status: "pending",
-              currentStageId: reviewStageId,
-              currentStageIndex: 0,
-              currentStageType: "review",
-              currentParticipant: { type: "agent", agentId: qaAgentId },
-              returnAssignee: null,
-              completedStageIds: [],
-              lastDecisionId: null,
-              lastDecisionOutcome: null,
-            },
-          },
+          issue,
           policy,
-          requestedStatus: "in_progress",
+          decision: "request_changes",
           requestedAssigneePatch: {},
           actor: { agentId: qaAgentId },
-          commentBody: "Changes needed",
+          commentBody: "  ",
         }),
-      ).toThrow("no return assignee");
+      ).toThrow("Requesting changes requires a comment");
+    });
+
+    it("escalates to the responsible human at the round cap", () => {
+      const { policy, reviewStageId, issue } = directReviewIssue(
+        { changesRequestedCount: 2 },
+        { responsibleUserId: boardUserId },
+      );
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        decision: "request_changes",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Round three — not converging",
+      });
+
+      expect(result.decision).toMatchObject({ outcome: "changes_requested" });
+      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.assigneeAgentId).toBeNull();
+      expect(result.patch.assigneeUserId).toBe(boardUserId);
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: reviewStageId,
+        currentParticipant: { type: "user", userId: boardUserId },
+        returnAssignee: null,
+        changesRequestedCount: 3,
+      });
+    });
+
+    it("falls back to unassigned todo at the round cap when no human can take the hold", () => {
+      const { policy, issue } = directReviewIssue({ changesRequestedCount: 2 });
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        decision: "request_changes",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Round three",
+      });
+
+      expect(result.patch.status).toBe("todo");
+      expect(result.patch.assigneeAgentId).toBeNull();
+      expect(result.patch.assigneeUserId).toBeNull();
+      expect(result.patch.executionState).toMatchObject({
+        status: "changes_requested",
+        changesRequestedCount: 3,
+      });
+    });
+  });
+
+  describe("multi-stage review with no return assignee", () => {
+    // A two-stage review created directly in review (no executor). The stage
+    // participants must never be recorded as the return assignee.
+    function directTwoStageIssue(stateOverrides: Partial<IssueExecutionState> = {}, issueOverrides: Record<string, unknown> = {}) {
+      const policy = twoStagePolicy();
+      const [reviewStage, approvalStage] = policy.stages;
+      return {
+        policy,
+        reviewStageId: reviewStage.id,
+        approvalStageId: approvalStage.id,
+        issue: {
+          status: "in_review",
+          assigneeAgentId: qaAgentId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: {
+            status: "pending",
+            currentStageId: reviewStage.id,
+            currentStageIndex: 0,
+            currentStageType: "review",
+            currentParticipant: { type: "agent", agentId: qaAgentId },
+            returnAssignee: null,
+            completedStageIds: [],
+            lastDecisionId: null,
+            lastDecisionOutcome: null,
+            ...stateOverrides,
+          },
+          ...issueOverrides,
+        },
+      };
+    }
+
+    function approveBothStages(stateOverrides: Partial<IssueExecutionState> = {}) {
+      const { policy, reviewStageId, approvalStageId, issue } = directTwoStageIssue(stateOverrides);
+      const stage1 = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        decision: "approve",
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+        commentBody: "Review looks good",
+      });
+      const afterStage1 = { ...issue, ...stage1.patch } as typeof issue;
+      const stage2 = applyIssueExecutionPolicyTransition({
+        issue: afterStage1,
+        policy,
+        decision: "approve",
+        requestedAssigneePatch: {},
+        actor: { userId: ctoUserId },
+        commentBody: "Approved",
+      });
+      return { reviewStageId, approvalStageId, stage1, stage2 };
+    }
+
+    it("keeps returnAssignee null when Stage 1 approval advances to Stage 2", () => {
+      const { reviewStageId, approvalStageId, stage1 } = approveBothStages();
+
+      expect(stage1.patch).toMatchObject({ status: "in_review", assigneeAgentId: null, assigneeUserId: ctoUserId });
+      expect(stage1.patch.executionState).toMatchObject({
+        status: "pending",
+        currentStageId: approvalStageId,
+        currentParticipant: { type: "user", userId: ctoUserId },
+        returnAssignee: null,
+        completedStageIds: [reviewStageId],
+      });
+    });
+
+    it("hands the issue to unassigned todo on final approval instead of the Stage 1 reviewer", () => {
+      const { reviewStageId, approvalStageId, stage2 } = approveBothStages();
+
+      expect(stage2.decision).toMatchObject({ stageId: approvalStageId, outcome: "approved" });
+      expect(stage2.patch).toMatchObject({ status: "todo", assigneeAgentId: null, assigneeUserId: null });
+      expect(stage2.patch.executionState).toMatchObject({
+        status: "completed",
+        returnAssignee: null,
+        completedStageIds: [reviewStageId, approvalStageId],
+      });
+    });
+
+    it("closes the issue unassigned on final approval when completion was requested", () => {
+      const { stage2 } = approveBothStages({ completionRequested: true });
+
+      expect(stage2.patch).toMatchObject({ status: "done", assigneeAgentId: null, assigneeUserId: null });
+      expect(stage2.patch.executionState).toMatchObject({ status: "completed", returnAssignee: null });
+      expect(stage2.workflowControlledAssignment).toBe(true);
+    });
+
+    it("keeps returnAssignee null when a drifted assignee is re-pended onto the stage", () => {
+      const { policy, issue } = directTwoStageIssue({}, { assigneeAgentId: coderAgentId });
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        requestedAssigneePatch: {},
+        actor: { agentId: coderAgentId },
+      });
+
+      expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+      expect(result.patch.executionState).toMatchObject({ status: "pending", returnAssignee: null });
+    });
+
+    it("keeps returnAssignee null when a stored non-participant is replaced", () => {
+      const { policy, issue } = directTwoStageIssue({ currentParticipant: { type: "agent", agentId: ctoAgentId } });
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        requestedAssigneePatch: {},
+        actor: { agentId: qaAgentId },
+      });
+
+      expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId });
+      expect(result.patch.executionState).toMatchObject({
+        currentParticipant: { type: "agent", agentId: qaAgentId },
+        returnAssignee: null,
+      });
+    });
+
+    it("keeps returnAssignee null on a board reassignment to a stage participant", () => {
+      const policy = makePolicy([
+        { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: ctoAgentId }] },
+      ]);
+      const { issue } = directTwoStageIssue({ currentStageId: policy.stages[0].id }, { executionPolicy: policy });
+      const result = applyIssueExecutionPolicyTransition({
+        issue,
+        policy,
+        requestedAssigneePatch: { assigneeAgentId: ctoAgentId, assigneeUserId: null },
+        actor: { userId: boardUserId },
+        allowBoardOverride: true,
+      });
+
+      expect(result.patch.executionState).toMatchObject({
+        status: "pending",
+        currentParticipant: { type: "agent", agentId: ctoAgentId },
+        returnAssignee: null,
+      });
+    });
+
+    it("still preserves a real return assignee through a stage advance", () => {
+      const { stage1, stage2 } = approveBothStages({ returnAssignee: { type: "agent", agentId: coderAgentId } });
+
+      expect(stage1.patch.executionState).toMatchObject({ returnAssignee: { type: "agent", agentId: coderAgentId } });
+      expect(stage2.patch).toMatchObject({ status: "in_progress", assigneeAgentId: coderAgentId });
     });
   });
 
@@ -2476,7 +2879,7 @@ describe("review round circuit breaker", () => {
     });
   });
 
-  it("escalates the pending stage to the responsible human at the round cap", () => {
+  it("blocks the issue on the responsible human at the round cap", () => {
     const result = applyIssueExecutionPolicyTransition({
       issue: reviewPendingIssue({}, { changesRequestedCount: 2 }),
       policy,
@@ -2486,17 +2889,24 @@ describe("review round circuit breaker", () => {
       commentBody: "Round three feedback — still not converging",
     });
 
-    // The decision is still recorded, but the stage stays pending with the
-    // responsible human as participant instead of bouncing to the executor.
+    // The decision is still recorded; the issue blocks on the responsible
+    // human with no pending stage (so nothing can offer an approve action)
+    // instead of bouncing to the executor.
     expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-    expect(result.patch.status).toBe("in_review");
+    expect(result.workflowBlocked).toBe(true);
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeAgentId).toBeNull();
     expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.unblockDescriptor).toEqual({
+      owner: { userId: boardUserId },
+      action: REVIEW_LOOP_UNBLOCK_ACTION,
+    });
     expect(result.patch.executionState).toMatchObject({
-      status: "pending",
+      status: "changes_requested",
       currentStageId: reviewStageId,
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 3,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      lastDecisionOutcome: "changes_requested",
+      changesRequestedCount: 0,
     });
   });
 
@@ -2678,11 +3088,11 @@ describe("review round circuit breaker", () => {
       commentBody: "First and only agent round",
     });
 
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeUserId).toBe(boardUserId);
     expect(result.patch.executionState).toMatchObject({
-      status: "pending",
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 1,
+      status: "changes_requested",
+      changesRequestedCount: 0,
       lastDecisionOutcome: "changes_requested",
     });
   });
@@ -2815,16 +3225,68 @@ describe("review loop escalation to the return assignee's manager", () => {
     ["the caller did not resolve a manager", undefined],
     ["the manager is the reviewer", { type: "agent" as const, agentId: qaAgentId, userId: null }],
     ["the manager is the return assignee", { type: "agent" as const, agentId: coderAgentId, userId: null }],
-  ])("falls back to the responsible human when %s", (_label, reviewEscalationManager) => {
+  ])("blocks on the responsible human when %s", (_label, reviewEscalationManager) => {
     const result = requestChangesAtCap(reviewEscalationManager as typeof manager | null | undefined);
 
-    expect(result.patch.status).toBe("in_review");
+    expect(result.decision).toMatchObject({ outcome: "changes_requested" });
+    expect(result.workflowControlledAssignment).toBe(true);
+    expect(result.workflowBlocked).toBe(true);
+    expect(result.patch.status).toBe("blocked");
     expect(result.patch.assigneeAgentId).toBeNull();
     expect(result.patch.assigneeUserId).toBe(boardUserId);
+    expect(result.patch.unblockDescriptor).toEqual({
+      owner: { userId: boardUserId },
+      action: REVIEW_LOOP_UNBLOCK_ACTION,
+    });
+    // Not pending: no human review stage exists to approve.
     expect(result.patch.executionState).toMatchObject({
+      status: "changes_requested",
+      currentStageId: reviewStageId,
+      returnAssignee: { type: "agent", agentId: coderAgentId },
+      changesRequestedCount: 0,
+    });
+  });
+
+  it("does not block when the manager escalation applies", () => {
+    const result = requestChangesAtCap(manager);
+    expect(result.workflowBlocked).toBeUndefined();
+    expect(result.patch.unblockDescriptor).toBeUndefined();
+  });
+
+  it("lets the blocking human hand the loop back with full rounds", () => {
+    const blocked = requestChangesAtCap(null);
+    const blockedIssue = {
+      status: "blocked",
+      assigneeAgentId: null,
+      assigneeUserId: boardUserId,
+      responsibleUserId: boardUserId,
+      executionPolicy: policy,
+      executionState: blocked.patch.executionState as Record<string, unknown>,
+    };
+    // Reassigning to the implementer: no stage is active, so nothing
+    // re-pends or re-asserts a hold.
+    const handBack = applyIssueExecutionPolicyTransition({
+      issue: blockedIssue,
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: { assigneeAgentId: coderAgentId, assigneeUserId: null },
+      actor: { userId: boardUserId },
+    });
+    expect(handBack.patch).toEqual({});
+
+    const resubmitted = applyIssueExecutionPolicyTransition({
+      issue: { ...blockedIssue, status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect(resubmitted.patch.status).toBe("in_review");
+    expect(resubmitted.patch.assigneeAgentId).toBe(qaAgentId);
+    expect(resubmitted.patch.executionState).toMatchObject({
       status: "pending",
-      currentParticipant: { type: "user", userId: boardUserId },
-      changesRequestedCount: 3,
+      currentParticipant: { type: "agent", agentId: qaAgentId },
+      changesRequestedCount: 0,
     });
   });
 
@@ -3548,6 +4010,27 @@ describe("executor is the only participant of a later stage", () => {
     expect(error.details).toMatchObject({ code: "execution_stage_unreachable", stageType: "approval" });
   });
 
+  it("re-pends a review with no executor when the re-pending actor is the only later approver", () => {
+    // Created directly in review (returnAssignee null): nobody is excluded
+    // from a later stage, so the actor must not be treated as the executor.
+    const policy = boardApprovalPolicy();
+    const result = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: null,
+        assigneeUserId: null,
+        executionPolicy: policy,
+        executionState: pendingReviewState(policy, null),
+      },
+      policy,
+      requestedStatus: "in_review",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+    });
+    expect(result.patch).toMatchObject({ status: "in_review", assigneeAgentId: qaAgentId, assigneeUserId: null });
+    expect(result.patch.executionState).toMatchObject({ status: "pending", returnAssignee: null });
+  });
+
   it("rejects a board assignee override that would re-pend a review whose executor is the only approver", () => {
     const policy = makePolicy([
       { type: "review", participants: [{ type: "agent", agentId: qaAgentId }, { type: "agent", agentId: ctoAgentId }] },
@@ -3827,5 +4310,168 @@ describe("executor is the only participant of a later stage", () => {
       });
       expect(result.patch.executionState).toMatchObject({ status: "completed" });
     });
+  });
+
+  it("validates expectedExecutionStageId and expectedExecutionStageAttemptId against the pending stage, round, and active participant", () => {
+    const stage1Id = "11111111-1111-4111-8111-111111111111";
+    const stage2Id = "22222222-2222-4222-8222-222222222222";
+    const attempt1Id = "33333333-3333-4333-8333-333333333333";
+    const attempt2Id = "44444444-4444-4444-8444-444444444444";
+    const pendingState = {
+      status: "pending",
+      currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval",
+      currentParticipant: { type: "user", agentId: null, userId: boardUserId },
+      returnAssignee: { type: "agent", agentId: coderAgentId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: attempt1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: { ...pendingState, currentStageAttemptId: undefined },
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: null,
+        actor: { userId: boardUserId },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: attempt2Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        expectedStageAttemptId: null,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage2Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: { ...pendingState, status: "completed" },
+        expectedStageId: stage1Id,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: pendingState,
+        expectedStageId: stage1Id,
+        actor: { userId: ctoUserId },
+      }),
+    ).toThrow(/no longer the active reviewer or approver/i);
+  });
+
+  it("rotates currentStageAttemptId when a stage is resubmitted after requesting changes", () => {
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          type: "approval",
+          participants: [{ type: "user", userId: boardUserId }],
+        },
+      ],
+    })!;
+
+    const round1 = applyIssueExecutionPolicyTransition({
+      issue: { status: "in_progress", assigneeAgentId: coderAgentId, assigneeUserId: null },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    const round1State = round1.patch.executionState as IssueExecutionState;
+    expect(round1State.currentStageAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
+
+    const requestedChanges = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionState: round1State,
+      },
+      policy,
+      requestedStatus: "in_progress",
+      requestedAssigneePatch: {},
+      actor: { userId: boardUserId },
+      commentBody: "Please update copy.",
+    });
+    const changesState = requestedChanges.patch.executionState as IssueExecutionState;
+    expect(changesState.status).toBe("changes_requested");
+    expect(changesState.currentStageAttemptId).toBeNull();
+
+    const round2 = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: coderAgentId,
+        assigneeUserId: null,
+        executionState: changesState,
+      },
+      policy,
+      requestedStatus: "done",
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    const round2State = round2.patch.executionState as IssueExecutionState;
+    expect(round2State.status).toBe("pending");
+    expect(round2State.currentStageId).toBe(round1State.currentStageId);
+    expect(round2State.currentStageAttemptId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(round2State.currentStageAttemptId).not.toBe(round1State.currentStageAttemptId);
+
+    // A stale tab holding Round 1's attempt token must be rejected on Round 2.
+    expect(() =>
+      assertExpectedExecutionStageMatch({
+        executionState: round2State,
+        expectedStageId: round1State.currentStageId!,
+        expectedStageAttemptId: round1State.currentStageAttemptId,
+        actor: { userId: boardUserId },
+      }),
+    ).toThrow(/stage has changed/i);
+
+    // Drift repair on the same pending round preserves the active attempt token.
+    const driftRepair = applyIssueExecutionPolicyTransition({
+      issue: {
+        status: "in_progress",
+        assigneeAgentId: null,
+        assigneeUserId: boardUserId,
+        executionState: round2State,
+      },
+      policy,
+      requestedAssigneePatch: {},
+      actor: { agentId: coderAgentId },
+    });
+    expect((driftRepair.patch.executionState as IssueExecutionState).currentStageAttemptId).toBe(
+      round2State.currentStageAttemptId,
+    );
   });
 });

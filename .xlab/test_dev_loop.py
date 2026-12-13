@@ -23,6 +23,7 @@ from xlab_test_git import real_git  # noqa: E402
 
 REAL_GIT = real_git()
 DEV_SH = HERE / "dev.sh"
+PNPM_INSTALL_SH = HERE / "pnpm_install.sh"
 DEV_LOOP_PY = HERE / "dev_loop.py"
 PRE_PUSH_HOOK = HERE / "pre-push-hook.sh"
 CI_SCOPE = HERE / "ci_scope.py"
@@ -64,7 +65,7 @@ def _create_sandbox_repo(root):
     # Copy the real .xlab scripts into the temp repo.
     xlab = root / ".xlab"
     xlab.mkdir(parents=True, exist_ok=True)
-    for src in (DEV_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
+    for src in (DEV_SH, PNPM_INSTALL_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, CI_SCOPE, CI_TEST_MAP, FORK_GUARD, DENYLIST):
         dst = xlab / src.name
         shutil.copy2(src, dst)
         if src in (DEV_SH, DEV_LOOP_PY, PRE_PUSH_HOOK, FORK_GUARD):
@@ -521,7 +522,7 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
         )
         _write(
             self.repo / ".xlab/patches/test-change.md",
-            "# Test change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nTest fixture.\n",
+            "# Test change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nTest fixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: add multi-bucket tests")
@@ -698,6 +699,158 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
             ],
         )
 
+    def test_scripts_node_test_runs_scoped_without_workspace_builds_and_supports_retry(self):
+        # Fresh repo with only a scripts/ helper and its node:test suite changed.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+            bin_dir = pathlib.Path(tmp) / "bin"
+            log_file = pathlib.Path(tmp) / "calls.jsonl"
+            state_file = pathlib.Path(tmp) / "state.json"
+            _install_mock_toolchain(bin_dir, log_file, state_file)
+            env = _base_env(bin_dir)
+
+            _write(repo / "scripts/setup-paperclip-worktree.sh", "#!/usr/bin/env bash\nexit 0\n", executable=True)
+            _write(
+                repo / "scripts/__tests__/provision-worktree-self-heal.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / ".xlab/patches/worktree-script.md",
+                "# Worktree script\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "fix: worktree script and node test")
+
+            state_file.write_text(
+                json.dumps({"failing_files": ["scripts/__tests__/provision-worktree-self-heal.test.mjs"]}),
+                encoding="utf-8",
+            )
+            fail_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "pr-check"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(fail_res.returncode, 1, fail_res.stderr)
+            self.assertIn("mode=scoped", fail_res.stderr)
+            self.assertIn("typecheck=0/", fail_res.stderr)
+            self.assertIn("build=0/", fail_res.stderr)
+            self.assertIn("runner_rust=no", fail_res.stderr)
+
+            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertFalse(any(c["tool"] == "pnpm" and "typecheck" in c["args"] for c in calls))
+            self.assertFalse(any(c["tool"] == "pnpm" and "build" in c["args"] for c in calls))
+            self.assertFalse(any(c["tool"] == "pnpm" and "vitest" in c["args"] for c in calls))
+            node_test_calls = [
+                c["args"] for c in calls
+                if c["tool"] == "node" and c["args"][:1] == ["scripts/ci-profile/node-test.mjs"]
+            ]
+            self.assertEqual(
+                node_test_calls,
+                [["scripts/ci-profile/node-test.mjs", "scripts/__tests__/provision-worktree-self-heal.test.mjs"]],
+            )
+            failed_txt = (repo / ".xlab/.cache/failed-tests.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(failed_txt, ["scripts/__tests__/provision-worktree-self-heal.test.mjs"])
+
+            # Clear failure and confirm retry-failed and clean pr-check pass.
+            state_file.write_text(json.dumps({"failing_files": []}), encoding="utf-8")
+            retry_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "retry-failed"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
+            ok_res = subprocess.run(
+                [str(repo / ".xlab/dev.sh"), "pr-check"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertTrue((repo / ".xlab/.cache/pr-check.passed").is_file())
+
+    def test_source_only_mapped_scripts_select_and_route_node_tests_without_builds(self):
+        # Commit source scripts, their node:test suites, and ci-test-map.txt on
+        # the base branch so feature branches touch ONLY the source file.
+        for source, mapped_tests, map_rule in (
+            (
+                "scripts/ci/vitest-selection-graph.mjs",
+                [
+                    "scripts/ci/test-selection-inputs.test.mjs",
+                    "scripts/ci/test-selection.integration.test.mjs",
+                ],
+                "scripts/ci/vitest-selection-graph.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs\n",
+            ),
+            (
+                "scripts/ci/select-tests.mjs",
+                ["scripts/ci/test-selection.integration.test.mjs"],
+                "scripts/ci/select-tests.mjs -> scripts/ci/test-selection.integration.test.mjs\n",
+            ),
+            (
+                "scripts/setup-paperclip-worktree.sh",
+                ["scripts/__tests__/provision-worktree-self-heal.test.mjs"],
+                "scripts/setup-paperclip-worktree.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs\n",
+            ),
+        ):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+                bin_dir = pathlib.Path(tmp) / "bin"
+                log_file = pathlib.Path(tmp) / "calls.jsonl"
+                state_file = pathlib.Path(tmp) / "state.json"
+                _install_mock_toolchain(bin_dir, log_file, state_file)
+                env = _base_env(bin_dir)
+
+                # Seed source + tests + map on base branch `xlab`.
+                _git(repo, "checkout", "xlab")
+                _write(repo / source, "// initial\n", executable=source.endswith(".sh"))
+                for test_path in mapped_tests:
+                    _write(repo / test_path, 'import test from "node:test";\ntest("ok", () => {});\n')
+                _write(repo / ".xlab/ci-test-map.txt", map_rule)
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "chore: seed script and mapped node tests")
+                _git(repo, "update-ref", "refs/remotes/origin/xlab", "HEAD")
+
+                # Feature branch edits ONLY the source file (no test file edits).
+                _git(repo, "checkout", "-B", "feat/source-only-script")
+                _write(repo / source, "// updated\n", executable=source.endswith(".sh"))
+                _write(
+                    repo / ".xlab/patches/source-only-script.md",
+                    "# Source-only script\n\n- Branch: `feat/source-only-script`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
+                )
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-m", "fix: source-only script edit")
+
+                res = subprocess.run(
+                    [str(repo / ".xlab/dev.sh"), "pr-check"],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("mode=scoped", res.stderr)
+                self.assertIn("typecheck=0/", res.stderr)
+                self.assertIn("build=0/", res.stderr)
+                self.assertIn("runner_rust=no", res.stderr)
+
+                calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertFalse(any(c["tool"] == "pnpm" and "typecheck" in c["args"] for c in calls))
+                self.assertFalse(any(c["tool"] == "pnpm" and "build" in c["args"] for c in calls))
+                self.assertFalse(any(c["tool"] == "pnpm" and "vitest" in c["args"] for c in calls))
+                node_test_calls = [
+                    c["args"] for c in calls
+                    if c["tool"] == "node" and c["args"][:1] == ["scripts/ci-profile/node-test.mjs"]
+                ]
+                self.assertEqual(
+                    node_test_calls,
+                    [["scripts/ci-profile/node-test.mjs", t] for t in sorted(mapped_tests)],
+                )
+                self.assertTrue((repo / ".xlab/.cache/pr-check.passed").is_file())
+
 
 class PrePushHookAndInstallTest(unittest.TestCase):
     def setUp(self):
@@ -863,7 +1016,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/shared/src/lib.test.ts", "export {};\n")
         _write(
             self.repo / ".xlab/patches/shared-change.md",
-            "# Shared change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Shared change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: shared change with test")
@@ -892,7 +1045,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/shared/src/only-src.ts", "export const y = 2;\n")
         _write(
             self.repo / ".xlab/patches/src-only.md",
-            "# Src-only change\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Src-only change\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: shared src without tests")
@@ -938,7 +1091,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "server/src/index.ts", "export const ok = true;\n")
         _write(
             self.repo / ".xlab/patches/server-fast.md",
-            "# Server fast build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Server fast build\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: server change")
@@ -974,7 +1127,7 @@ class PlannedBuildGateTest(unittest.TestCase):
         _write(self.repo / "packages/plugins/sandbox-providers/custom/src/index.ts", "export const a = 1;\n")
         _write(
             self.repo / ".xlab/patches/standalone-build.md",
-            "# Standalone build\n\n- Branch: `feat/test-branch`\n- Upstream status: Not yet offered\n\nFixture.\n",
+            "# Standalone build\n\n- Branch: `feat/test-branch`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
         )
         _git(self.repo, "add", ".")
         _git(self.repo, "commit", "-m", "feat: standalone change")
@@ -1041,6 +1194,185 @@ class TmpdirPreservationTest(unittest.TestCase):
             self.assertIn("retry-failed", res.stdout)
             self.assertIn("install-hooks", res.stdout)
             self.assertFalse(nix_tmp.exists(), "empty per-call nix TMPDIR should be removed")
+
+
+class RootNodeTestRoutingTest(unittest.TestCase):
+    def test_dev_loop_routes_root_node_tests_separately_from_workspace(self):
+        import dev_loop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+            _write(
+                repo / "scripts/__tests__/root-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / "tools/__tests__/root-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / "scripts/__tests__/root-vitest.test.ts",
+                'import { test } from "vitest";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / "packages/shared/src/pkg-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+
+            routed = dev_loop.route_tests(
+                [
+                    "scripts/__tests__/root-node.test.mjs",
+                    "tools/__tests__/root-node.test.mjs",
+                    "scripts/__tests__/root-vitest.test.ts",
+                    "packages/shared/src/pkg-node.test.mjs",
+                ],
+                repo_root=repo,
+            )
+            self.assertEqual(routed["script_node"], ["scripts/__tests__/root-node.test.mjs"])
+            self.assertEqual(routed["root_node"], ["tools/__tests__/root-node.test.mjs"])
+            self.assertEqual(
+                routed["workspace"],
+                [
+                    "scripts/__tests__/root-vitest.test.ts",
+                    "packages/shared/src/pkg-node.test.mjs",
+                ],
+            )
+            self.assertEqual(routed["server"], [])
+
+    def test_ci_sh_partitions_shards_and_propagates_root_node_test_failures(self):
+        ci_sh = (HERE / "ci.sh").read_text(encoding="utf-8")
+
+        def extract_fn(name):
+            marker = f"{name}() {{"
+            start = ci_sh.index(marker)
+            depth = 0
+            for idx in range(start, len(ci_sh)):
+                ch = ci_sh[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return ci_sh[start : idx + 1]
+            raise AssertionError(f"unterminated function {name}")
+
+        fns = "\n\n".join(
+            extract_fn(fn)
+            for fn in (
+                "run_step_logged",
+                "shard_array",
+                "partition_changed_tests",
+                "run_changed_vitest_suites",
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _write(
+                root / "scripts/__tests__/provision.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                root / "tools/__tests__/root-check.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(root / "packages/shared/package.json", '{"name":"@paperclipai/shared"}\n')
+            _write(
+                root / "packages/shared/src/pkg-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            digest_dir = root / "digest"
+            digest_dir.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _write(
+                fake_bin / "pnpm",
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = "m" ] && [ "$2" = "ls" ]; then\n'
+                '  printf \'[{"path":"%s/packages/shared"}]\\n\' "$PWD"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+                executable=True,
+            )
+            _write(
+                fake_bin / "node",
+                '#!/usr/bin/env bash\n'
+                'printf "NODE:%s\\n" "$*"\n'
+                'exit "${FAKE_NODE_EXIT:-0}"\n',
+                executable=True,
+            )
+            harness = textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export PATH="{fake_bin}:$PATH"
+                digest_dir="{digest_dir}"
+                as_test_user=()
+                vitest_retry=()
+                ci_current_step=""
+                ci_failed_step=""
+                ci_failed_code=0
+                ci_failed_logs=()
+                declare -A standalone_installed=()
+                declare -A standalone_tests=()
+                {fns}
+                tests=("scripts/__tests__/provision.test.mjs" "tools/__tests__/root-check.test.mjs" "packages/shared/src/pkg-node.test.mjs")
+
+                # Shard 1/2 keeps script_node_tests and root_node_tests.
+                shard_total=2
+                shard_index=1
+                partition_changed_tests
+                printf "SHARD1_SCRIPT=%s\\n" "${{script_node_tests[*]}}"
+                printf "SHARD1_ROOT=%s\\n" "${{root_node_tests[*]}}"
+                printf "SHARD1_WS=%s\\n" "${{other_workspace_tests[*]}}"
+
+                # Shard 2/2 clears script_node_tests and root_node_tests so they only run once.
+                shard_total=2
+                shard_index=2
+                partition_changed_tests
+                printf "SHARD2_SCRIPT=%s\\n" "${{script_node_tests[*]}}"
+                printf "SHARD2_ROOT=%s\\n" "${{root_node_tests[*]}}"
+
+                # Single-shard execution runs node scripts/ci-profile/node-test.mjs and propagates failures.
+                tests=("scripts/__tests__/provision.test.mjs")
+                shard_total=1
+                shard_index=1
+                partition_changed_tests
+                FAKE_NODE_EXIT=0 run_changed_vitest_suites
+                rc=0
+                FAKE_NODE_EXIT=17 run_changed_vitest_suites || rc=$?
+                printf "SCRIPT_FAIL_RC=%s\\n" "$rc"
+                printf "SCRIPT_FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
+
+                ci_failed_logs=()
+                tests=("tools/__tests__/root-check.test.mjs")
+                shard_total=1
+                shard_index=1
+                partition_changed_tests
+                FAKE_NODE_EXIT=0 run_changed_vitest_suites
+                rc=0
+                FAKE_NODE_EXIT=19 run_changed_vitest_suites || rc=$?
+                printf "ROOT_FAIL_RC=%s\\n" "$rc"
+                printf "ROOT_FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
+            """)
+            res = subprocess.run(
+                ["bash", "-c", harness],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("SHARD1_SCRIPT=scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("SHARD1_ROOT=tools/__tests__/root-check.test.mjs", res.stdout)
+            self.assertIn("SHARD1_WS=packages/shared/src/pkg-node.test.mjs", res.stdout)
+            self.assertIn("SHARD2_SCRIPT=\n", res.stdout)
+            self.assertIn("SHARD2_ROOT=\n", res.stdout)
+            self.assertIn("NODE:scripts/ci-profile/node-test.mjs scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("SCRIPT_FAIL_RC=17", res.stdout)
+            self.assertIn(f"SCRIPT_FAIL_LOGS={digest_dir}/changed-scripts-node.log", res.stdout)
+            self.assertIn("NODE:scripts/ci-profile/node-test.mjs tools/__tests__/root-check.test.mjs", res.stdout)
+            self.assertIn("ROOT_FAIL_RC=19", res.stdout)
+            self.assertIn(f"ROOT_FAIL_LOGS={digest_dir}/changed-root-node.log", res.stdout)
 
 
 if __name__ == "__main__":

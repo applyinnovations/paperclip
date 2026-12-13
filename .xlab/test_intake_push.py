@@ -6,15 +6,16 @@ python3 -m unittest discover -s .xlab -p 'test_*.py'
 import os
 import pathlib
 import subprocess
-import tempfile
+import sys
 import unittest
 
-SCRIPT = pathlib.Path(__file__).resolve().parent / "intake-push.sh"
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from gitfixture import fixture_dir, git_env  # noqa: E402
+
+SCRIPT = HERE / "intake-push.sh"
 BRANCH = "intake/checkpoint-20261207"
-
-
-ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-       "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+ENV = git_env(os.environ)
 
 
 def git(cwd, *args):
@@ -24,9 +25,7 @@ def git(cwd, *args):
 
 class IntakePushTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.dir = pathlib.Path(tmp.name)
+        self.dir = fixture_dir(self)
         # Upstream: master with a green checkpoint commit and a later one.
         self.up = self.dir / "upstream"
         git(self.dir, "init", "--quiet", "-b", "master", str(self.up))

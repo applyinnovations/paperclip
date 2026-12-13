@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
-import type { QuotaWindow } from "@paperclipai/adapter-utils";
 
 // Pure utility functions — import directly from adapter source
 import {
@@ -504,7 +503,7 @@ describe("readCodexToken", () => {
 });
 
 // ---------------------------------------------------------------------------
-// fetchClaudeQuota — response parsing
+// fetchClaudeQuota — active OAuth HTTP probing disabled (passive telemetry only)
 // ---------------------------------------------------------------------------
 
 describe("fetchClaudeQuota", () => {
@@ -516,131 +515,9 @@ describe("fetchClaudeQuota", () => {
     vi.unstubAllGlobals();
   });
 
-  function mockFetch(body: unknown, ok = true, status = 200) {
-    (fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok,
-      status,
-      text: async () => JSON.stringify(body),
-      json: async () => body,
-    } as Response);
-  }
-
-  it("throws when the API returns a non-200 status", async () => {
-    mockFetch({}, false, 401);
-    await expect(fetchClaudeQuota("token")).rejects.toThrow("anthropic usage api returned 401");
-  });
-
-  it("returns an empty array when all window fields are absent", async () => {
-    mockFetch({});
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toEqual([]);
-  });
-
-  it("parses five_hour window with percentage-range utilization", async () => {
-    mockFetch({ five_hour: { utilization: 34.0, resets_at: "2026-01-01T00:00:00Z" } });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({
-      label: "Current session",
-      usedPercent: 34,
-      resetsAt: "2026-01-01T00:00:00Z",
-    });
-  });
-
-  it("parses seven_day window with percentage-range utilization", async () => {
-    mockFetch({ seven_day: { utilization: 91.0, resets_at: null } });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({
-      label: "Current week (all models)",
-      usedPercent: 91,
-      resetsAt: null,
-    });
-  });
-
-  it("still handles legacy 0-1 fraction utilization", async () => {
-    mockFetch({ five_hour: { utilization: 0.4, resets_at: null } });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows[0]).toMatchObject({
-      label: "Current session",
-      usedPercent: 40,
-    });
-  });
-
-  it("parses seven_day_sonnet and seven_day_opus windows", async () => {
-    mockFetch({
-      seven_day_sonnet: { utilization: 23.0, resets_at: null },
-      seven_day_opus: { utilization: 85.0, resets_at: null },
-    });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toHaveLength(2);
-    expect(windows[0]!.label).toBe("Current week (Sonnet only)");
-    expect(windows[0]!.usedPercent).toBe(23);
-    expect(windows[1]!.label).toBe("Current week (Opus only)");
-    expect(windows[1]!.usedPercent).toBe(85);
-  });
-
-  it("sets usedPercent to null when utilization is absent", async () => {
-    mockFetch({ five_hour: { resets_at: null } });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows[0]!.usedPercent).toBe(null);
-  });
-
-  it("includes all four windows when all are present", async () => {
-    mockFetch({
-      five_hour: { utilization: 10.0, resets_at: null },
-      seven_day: { utilization: 20.0, resets_at: null },
-      seven_day_sonnet: { utilization: 30.0, resets_at: null },
-      seven_day_opus: { utilization: 40.0, resets_at: null },
-    });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toHaveLength(4);
-    const labels = windows.map((w: QuotaWindow) => w.label);
-    expect(labels).toEqual([
-      "Current session",
-      "Current week (all models)",
-      "Current week (Sonnet only)",
-      "Current week (Opus only)",
-    ]);
-    expect(windows.map((w: QuotaWindow) => w.usedPercent)).toEqual([10, 20, 30, 40]);
-  });
-
-  it("parses extra usage when the OAuth response includes it", async () => {
-    mockFetch({
-      extra_usage: {
-        is_enabled: false,
-        utilization: null,
-      },
-    });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toEqual([
-      {
-        label: "Extra usage",
-        usedPercent: null,
-        resetsAt: null,
-        valueLabel: "Not enabled",
-        detail: "Extra usage not enabled",
-      },
-    ]);
-  });
-
-  it("formats extra usage credits from cents to dollars", async () => {
-    mockFetch({
-      extra_usage: {
-        is_enabled: true,
-        monthly_limit: 14000,
-        used_credits: 6793,
-        utilization: 48.52,
-      },
-    });
-    const windows = await fetchClaudeQuota("token");
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({
-      label: "Extra usage",
-      usedPercent: 49,
-      valueLabel: "$67.93 / $140.00",
-      detail: "Monthly extra usage pool",
-    });
+  it("rejects without making any outbound HTTP request", async () => {
+    await expect(fetchClaudeQuota("token")).rejects.toThrow("passive");
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -833,7 +710,6 @@ describe("managed quota cancellation", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it.each([
-    ["Claude", (signal: AbortSignal) => fetchClaudeQuota("token", signal)],
     ["Codex", (signal: AbortSignal) => fetchCodexQuota("token", "account", signal)],
   ] as const)("forwards cancellation to the %s provider", async (_provider, read) => {
     const controller = new AbortController();

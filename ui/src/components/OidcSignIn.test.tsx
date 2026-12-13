@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OidcSignIn } from "./OidcSignIn";
 
 const mocks = vi.hoisted(() => ({ getProvider: vi.fn(), begin: vi.fn() }));
-vi.mock("@/api/oidc", () => ({ oidcApi: mocks }));
+vi.mock("@/api/oidc", () => ({ oidcApi: mocks, OIDC_UNAVAILABLE_MESSAGE: "Single sign-on is temporarily unavailable." }));
 
 describe("OIDC sign-in and explicit account linking", () => {
   let container: HTMLDivElement;
@@ -49,6 +49,12 @@ describe("OIDC sign-in and explicit account linking", () => {
     mocks.getProvider.mockResolvedValue(null);
     await mount();
     expect(container.querySelector("button")).toBeNull();
+  });
+  it("says single sign-on is temporarily unavailable while the provider is down", async () => {
+    mocks.getProvider.mockResolvedValue("unavailable");
+    await mount();
+    expect(container.querySelector("button")).toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toBe("Single sign-on is temporarily unavailable.");
   });
   it("returns the signed-in user to the invitation", async () => {
     await mount();

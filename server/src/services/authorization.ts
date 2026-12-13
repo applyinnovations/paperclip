@@ -1,5 +1,5 @@
 import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
-import { readOncePerRequest } from "./authorization-read-scope.js";
+import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
@@ -357,6 +357,8 @@ type IssueAuthorizationRow = {
   parentId: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  conversationAgentId: string | null;
+  conversationUserId: string | null;
   checkoutRunId: string | null;
   status: string;
   executionPolicy: unknown;
@@ -508,6 +510,14 @@ async function scopeAllows(
         : null;
   const requestedProjectId = typeof requestedScope.projectId === "string" ? requestedScope.projectId : null;
   const requestedUserId = typeof requestedScope.userId === "string" ? requestedScope.userId : null;
+  // APP-816: agent/subtree keys confine which agent a task may be assigned
+  // to. An assignment to a user names no agent target, so those keys neither
+  // match nor deny it; the user-assignee rules and the responsible-user
+  // ceiling decide that case.
+  const targetsUserAssignee =
+    !targetAssigneeAgentId &&
+    typeof requestedScope.assigneeUserId === "string" &&
+    requestedScope.assigneeUserId.length > 0;
   let constrained = false;
 
   for (const key of ["connection", "profile", "gateway", "provider", "purpose", "operation"] as const) {
@@ -543,7 +553,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "agent:"),
   ];
-  if (targetAgentIds.length > 0) {
+  if (targetAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!scopeIncludesId(targetAgentIds, targetAssigneeAgentId)) return false;
   }
@@ -567,7 +577,7 @@ async function scopeAllows(
     ]),
     ...prefixedScopeValues(grantScope, "subtree:"),
   ];
-  if (subtreeRootAgentIds.length > 0) {
+  if (subtreeRootAgentIds.length > 0 && !targetsUserAssignee) {
     constrained = true;
     if (!targetAssigneeAgentId) return false;
     const agentsById = await loadCompanyAgentHierarchy(db, companyId);
@@ -663,6 +673,25 @@ export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: 
     .limit(1).then(rows => rows.length > 0);
 }
 
+type IssuePrivacyPrincipal = NonNullable<ReturnType<typeof issuePrivacyPrincipal>>;
+
+function implicitIssueOwnerCondition(
+  columns: {
+    responsibleUserId: SQL;
+    createdByUserId: SQL;
+    assigneeUserId: SQL;
+    assigneeAgentId: SQL;
+  },
+  principal: IssuePrivacyPrincipal | null,
+): SQL<boolean> {
+  if (!principal) return sql<boolean>`false`;
+  const match = principal.type === "agent"
+    ? sql`${columns.assigneeAgentId} = ${principal.id}`
+    : sql`(${columns.responsibleUserId} = ${principal.id} or ${columns.createdByUserId} = ${principal.id} or ${columns.assigneeUserId} = ${principal.id})`;
+  // Strictly true or false: callers like approvalReadSqlCondition negate this predicate.
+  return sql<boolean>`coalesce(${match}, false)`;
+}
+
 /** One predicate for direct reads and SQL pushdown. Grants flow only from a task
  * to its privacy descendants, never from a child to its ancestors or siblings.
  * UNION bounds traversal even if historical data contains a cycle. */
@@ -682,11 +711,12 @@ export function issueOpenToCompanySqlCondition(): SQL<boolean> {
 }
 
 function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrincipal>): SQL<boolean> {
-  const implicit = principal?.type === "agent"
-    ? sql`n.assignee_agent_id = ${principal.id}`
-    : principal?.type === "user"
-      ? sql`(n.responsible_user_id = ${principal.id} or n.created_by_user_id = ${principal.id} or n.assignee_user_id = ${principal.id})`
-      : sql`false`;
+  const implicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`n.responsible_user_id`,
+    createdByUserId: sql`n.created_by_user_id`,
+    assigneeUserId: sql`n.assignee_user_id`,
+    assigneeAgentId: sql`n.assignee_agent_id`,
+  }, principal);
   const grant = principal ? sql`exists (
     select 1 from ${issueAccessGrants} g where g.issue_id = n.id
       and g.subject_type = ${principal.type} and g.subject_id = ${principal.id}
@@ -713,12 +743,25 @@ function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrinc
     select 1 from ${channels} ch
     where ch.id = ${issues.channelId} and ch.company_id = ${issues.companyId} and ch.visibility = 'private'
   ) or ${issueChannelMember})`;
-  // A standalone open task without a project or private channel has no restricted ancestor.
-  // Keep the recursive predicate for every other shape, including inherited
-  // privacy and delegated principals. This avoids one recursive walk per row
-  // in large readable-child aggregates.
-  return sql<boolean>`(${channelPrivacyGate} and ((${issues.visibility} = 'open'
-    and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null) or exists (
+  // A task with no private ancestor (open, no privacy parent, and either no
+  // project or a non-private project) — or one where this principal already
+  // holds implicit access directly on the row — satisfies the privacy check
+  // without running the recursive ancestor walk per row. Private channel gates
+  // stay outside this OR so channel privacy is always enforced, and every branch
+  // is strictly two-valued so `NOT (readable)` never collapses to NULL.
+  const directImplicit = implicitIssueOwnerCondition({
+    responsibleUserId: sql`${issues.responsibleUserId}`,
+    createdByUserId: sql`${issues.createdByUserId}`,
+    assigneeUserId: sql`${issues.assigneeUserId}`,
+    assigneeAgentId: sql`${issues.assigneeAgentId}`,
+  }, principal);
+  const openUnrestricted = sql<boolean>`coalesce(${issues.visibility} = 'open'
+    and ${issues.privacyParentIssueId} is null
+    and (${issues.projectId} is null or not exists (
+      select 1 from ${projects} pp
+      where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
+    )), false)`;
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -753,7 +796,7 @@ function issuePrivacyConditionFor(principal: ReturnType<typeof issuePrivacyPrinc
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  )))`;
+  )), false)`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
@@ -939,7 +982,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     for (let offset = 0; offset < issueIds.length; offset += 500) {
       const rows = await db.select({
         id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
-        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+        checkoutRunId: issues.checkoutRunId,
         status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
@@ -1075,7 +1120,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     principalId: string,
     permissionKey: PermissionKey,
   ) {
-    return db
+    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () => db
       .select()
       .from(principalPermissionGrants)
       .where(
@@ -1086,7 +1131,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           eq(principalPermissionGrants.permissionKey, permissionKey),
         ),
       )
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows[0] ?? null));
   }
 
   async function decidePrincipalGrant(input: {
@@ -1199,6 +1244,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         parentId: issues.parentId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
         checkoutRunId: issues.checkoutRunId,
         status: issues.status,
         executionPolicy: issues.executionPolicy,
@@ -1500,6 +1547,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           input.resource.issueId === input.resolution.humanDirectedIssueId) {
         return lowTrustAllow("Allowed on the exact task directed by an authenticated human.");
       }
+      if (input.resource.issueId) {
+        const targetIssue = await loadIssue(input.resource.issueId);
+        if (
+          targetIssue &&
+          targetIssue.companyId === boundary.companyId &&
+          targetIssue.conversationAgentId === input.actorAgentId &&
+          Boolean(targetIssue.conversationUserId) &&
+          (!input.actor.onBehalfOfUserId || targetIssue.conversationUserId === input.actor.onBehalfOfUserId)
+        ) {
+          return lowTrustAllow("Allowed on the actor's own agent conversation.");
+        }
+      }
       if (input.action === "issue:comment" && input.directParentReportTarget) {
         if (
           input.resource.issueId &&
@@ -1534,7 +1593,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return lowTrustDeny("Issue is outside this low-trust boundary.");
     }
 
-    if (input.action === "tasks:assign" || input.action === "project:write_workspace") {
+    if (input.action === "project:write_workspace") {
+      return lowTrustDeny("Low-trust agents cannot modify project workspaces.");
+    }
+
+    if (input.action === "tasks:assign") {
       if (input.resource.type !== "issue") {
         return lowTrustDeny("Low-trust task assignment is missing an issue resource.");
       }
@@ -1542,7 +1605,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return lowTrustDeny("Task target is outside this low-trust boundary.");
       }
       if (input.resource.assigneeUserId) {
-        return lowTrustDeny("Low-trust agents cannot assign work to board users.");
+        return lowTrustDeny("Low-trust agents cannot assign work to users.");
       }
       if (
         input.resource.assigneeAgentId &&
@@ -1656,7 +1719,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return denyBridge("Task bridge key is outside its approved parent or project boundary.");
       }
       if (input.resource.assigneeUserId) {
-        return denyBridge("Task bridge keys cannot assign work to board users.");
+        return denyBridge("Task bridge keys cannot assign work to users.");
       }
       const allowedAssigneeAgentIds = input.scope.allowedAssigneeAgentIds ?? [];
       if (
@@ -1996,6 +2059,68 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return broadDecision;
     }
 
+    /**
+     * Assignment authority for a standard agent comes from its grants, for
+     * every target, protected or not:
+     * - tasks:assign: no extra confinement (the caller's normal rules apply);
+     * - tasks:assign_scope only: confined to that scope (APP-738);
+     * - neither: a standard-trust agent is denied (APP-786). Removing its last
+     *   assignment grant revokes assignment; it never falls back to the
+     *   default-open rule. Non-standard trust (a low-trust boundary) keeps its
+     *   own confinement and the existing bounded rule.
+     * There is no self-assignment exception: an agent that claims or creates
+     * work for itself needs a grant covering itself (new agents get
+     * tasks:assign_scope rooted at themselves). Checking out an issue already
+     * assigned to the agent does not reach this decision.
+     * Creating a new task that names no assignee is not an assignment
+     * (APP-816): the grants are not consulted, and the caller's project/parent
+     * policy, visibility and responsible-user rules still apply. Changing an
+     * existing issue's assignee (including unassigning it) stays gated.
+     * project:write_workspace uses the same rule (APP-794): the request scope
+     * is { projectId, assigneeAgentId: actor }, so a scope-only agent writes
+     * workspaces only for projects its scope covers.
+     * Returns a denial, or null when the grants allow the target.
+     */
+    async function denyAssignmentOutsideAgentGrants(
+      agentId: string,
+      options: { requireGrant: boolean },
+    ): Promise<AuthorizationDecision | null> {
+      if (
+        input.resource.type === "issue" &&
+        !input.resource.issueId &&
+        !input.resource.assigneeAgentId &&
+        !input.resource.assigneeUserId
+      ) return null;
+      if (await findGrant(companyId, "agent", agentId, "tasks:assign")) return null;
+      if (!(await findGrant(companyId, "agent", agentId, "tasks:assign_scope"))) {
+        if (!options.requireGrant) return null;
+        return deny({
+          action: input.action,
+          reason: "deny_missing_grant",
+          explanation: input.action === "project:write_workspace"
+            ? "Workspace write denied: this agent holds neither tasks:assign nor tasks:assign_scope, so it cannot change project workspaces."
+            : "Assignment denied: this agent holds neither tasks:assign nor tasks:assign_scope, so it cannot assign tasks.",
+        });
+      }
+      const scoped = await decidePrincipalGrant({
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        action: input.action,
+        permissionKey: "tasks:assign_scope",
+        scope: input.scope,
+      });
+      if (scoped.allowed) return null;
+      return deny({
+        action: input.action,
+        reason: scoped.reason === "deny_missing_membership" ? scoped.reason : "deny_scope",
+        explanation: input.action === "project:write_workspace"
+          ? "Workspace write denied: this agent holds only tasks:assign_scope, and this project is outside that scope."
+          : "Assignment denied: this agent holds only tasks:assign_scope, and the target assignee is outside that scope.",
+        grant: scoped.grant,
+      });
+    }
+
     async function decideWithAgentConfigReadGrant(
       principalType: PrincipalType,
       principalId: string,
@@ -2120,7 +2245,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return allow({
           action: input.action,
           reason: "allow_local_board",
-          explanation: "Allowed because the actor is the local implicit board.",
+          explanation: "Allowed because the actor is the local user account.",
         });
       }
       // MCP grants always use their explicitly consented company membership,
@@ -2202,7 +2327,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "deny_unauthenticated",
-          explanation: "Board user id is required.",
+          explanation: "User id is required.",
         });
       }
       if (isConnectionManagementAction(input.action) && input.resource.type === "connection_management") {
@@ -2287,7 +2412,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             return deny({
               action: input.action,
               reason: "deny_unsupported_action",
-              explanation: `No board permission mapping exists for ${input.action}.`,
+              explanation: `No user permission mapping exists for ${input.action}.`,
             });
           }
           const membership = await getActiveMembership(companyId, "user", input.actor.userId);
@@ -2356,7 +2481,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         return deny({
           action: input.action,
           reason: "deny_unsupported_action",
-          explanation: `No board permission mapping exists for ${input.action}.`,
+          explanation: `No user permission mapping exists for ${input.action}.`,
         });
       }
       if (taskAssignmentAction) {
@@ -2700,6 +2825,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         if (grantDecision.allowed) return grantDecision;
         return denyRestrictedAssignmentPolicy(policyEffect);
       }
+      // project:write_workspace is authorised by tasks:assign (see
+      // permissionForAction), so it shares the same grant confinement:
+      // revoking both assignment grants revokes workspace writes, and a
+      // scope-only agent may write only inside its scope (APP-794).
+      const grantDeny = await denyAssignmentOutsideAgentGrants(actorAgentId, {
+        requireGrant: trustResolution.kind === "standard",
+      });
+      if (grantDeny) return grantDeny;
       if (trustResolution.kind === "standard") return decideVisibleIssueWrite();
       return allow({
         action: input.action,
@@ -3166,14 +3299,16 @@ export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: Au
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (
-        select 1 from ${issues} where ${issues.id}::text = claimed.id and ${issues.companyId} = ${approvals.companyId})
+        select 1 from ${issues}
+          where ${issues.id} = ${canonicalExecutionUuid(sql`claimed.id`)}
+            and ${issues.companyId} = ${approvals.companyId}
+            and ${readable})
   ) and not exists (
-    select 1 from ${issues} where ${issues.companyId} = ${approvals.companyId}
-      and (${issues.id}::text = ${approvals.payload}->>'issueId'
-        or ${issues.id}::text = ${approvals.payload}->>'sourceIssueId'
-        or exists (select 1 from ${issueApprovals} ia where ia.approval_id = ${approvals.id}
-          and ia.company_id = ${approvals.companyId} and ia.issue_id = ${issues.id}))
-      and not (${readable})
+    select 1 from ${issueApprovals} ia
+      inner join ${issues} on ${issues.id} = ia.issue_id and ${issues.companyId} = ${approvals.companyId}
+      where ia.approval_id = ${approvals.id}
+        and ia.company_id = ${approvals.companyId}
+        and not coalesce(${readable}, false)
   )`;
 }
 
@@ -3206,7 +3341,7 @@ export async function canPublishIssueToChatAudience(
       if (!conversation?.isDirectMessage) return false;
       const recipients = await tx.selectDistinct({ principalId: chatDeliveries.principalId }).from(chatDeliveries)
         .where(and(eq(chatDeliveries.conversationId, conversation.id), eq(chatDeliveries.companyId, publication.companyId),
-          inArray(chatDeliveries.eventKind, ["message", "mention"])));
+          inArray(chatDeliveries.eventKind, ["message", "mention", "direct_message"])));
       if (!recipients.length || recipients.some(recipient => !recipient.principalId)) return false;
       for (const recipient of recipients) {
         const [link] = await tx.select().from(chatIdentityLinks).where(and(

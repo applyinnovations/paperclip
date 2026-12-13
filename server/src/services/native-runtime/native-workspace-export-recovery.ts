@@ -126,7 +126,10 @@ async function recoverCandidate(db: Db, candidate: { runId: string; companyId: s
   });
 }
 
-function findOwedUnsafeExports(db: Db, scope?: UnsafeWorkspaceExportScope, after?: string, runId?: string) {
+const UNSAFE_EXPORT_DISCOVERY_PAGE_SIZE = 100;
+
+function findOwedUnsafeExports(db: Db, scope?: UnsafeWorkspaceExportScope, after?: string, runId?: string,
+  pageSize = UNSAFE_EXPORT_DISCOVERY_PAGE_SIZE) {
   const action = alias(issueRecoveryActions, "unsafe_export_action");
   const otherRun = alias(heartbeatRuns, "unsafe_export_other_run");
   const contract = alias(completionContracts, "unsafe_export_contract");
@@ -172,18 +175,20 @@ function findOwedUnsafeExports(db: Db, scope?: UnsafeWorkspaceExportScope, after
         or(isNull(issues.executionRunId), eq(issues.executionRunId, heartbeatRuns.id)),
         or(isNull(issues.checkoutRunId), eq(issues.checkoutRunId, heartbeatRuns.id)),
       )),
-    )).orderBy(asc(nativeRunFinalizations.runId)).limit(100);
+    )).orderBy(asc(nativeRunFinalizations.runId)).limit(pageSize);
 }
 
-export function registerUnsafeWorkspaceExportWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
+export function registerUnsafeWorkspaceExportWork(db: Db, coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean,
+  options: { discoveryPageSize?: number } = {}) {
+  const pageSize = options.discoveryPageSize ?? UNSAFE_EXPORT_DISCOVERY_PAGE_SIZE;
   type Entry = UnsafeWorkspaceExportScope & { id: string; dueAt: number };
   async function load(scope?: UnsafeWorkspaceExportScope, signal?: AbortSignal): Promise<Entry[]> {
     const entries: Entry[] = [];
     let after: string | undefined;
     while (canRun() && !signal?.aborted) {
-      const rows = await findOwedUnsafeExports(db, scope, after);
+      const rows = await findOwedUnsafeExports(db, scope, after, undefined, pageSize);
       for (const row of rows) entries.push({ id: row.runId, companyId: row.companyId, issueId: row.issueId, dueAt: 0 });
-      if (rows.length < 100) return entries;
+      if (rows.length < pageSize) return entries;
       after = rows[rows.length - 1].runId;
     }
     throw new Error("Unsafe export recovery discovery stopped");

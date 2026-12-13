@@ -369,6 +369,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -394,6 +395,7 @@ export async function preflightLowTrustWorkspaceIsolation(input: {
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
     selectedEnvironmentDriver,
+    adapterType: input.adapterType,
     issue: input.issue,
   });
 
@@ -407,6 +409,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
   trustPreset: TrustPresetResolution;
   isolatedWorkspacesEnabled: boolean;
   effectiveExecutionWorkspaceMode: string | null | undefined;
+  adapterType?: string | null;
   issue: {
     companyId: string;
     id?: string | null;
@@ -423,6 +426,7 @@ export async function resolveWorkspaceAfterLowTrustPreflight<
     trustPreset: input.trustPreset,
     isolatedWorkspacesEnabled: input.isolatedWorkspacesEnabled,
     effectiveExecutionWorkspaceMode: input.effectiveExecutionWorkspaceMode,
+    adapterType: input.adapterType,
     issue: input.issue,
     resolveSelectedEnvironmentDriver: input.resolveSelectedEnvironmentDriver,
   });
@@ -830,9 +834,8 @@ export function fingerprintFinalizeWorkspaceBranchValidation(input: {
 async function hasGitMetadata(cwd: string | null | undefined) {
   const normalized = readNonEmptyString(cwd);
   if (!normalized) return false;
-  return fs
-    .lstat(path.resolve(normalized, ".git"))
-    .then((entry) => entry.isDirectory() || entry.isFile())
+  return execFile("git", ["-C", path.resolve(normalized), "rev-parse", "--is-inside-work-tree"])
+    .then((result) => result.stdout.trim() === "true")
     .catch(() => false);
 }
 
@@ -1278,7 +1281,7 @@ export async function assertGitSensitiveAdapterWorkspaceValid(input: {
   ) {
     fail(
       "missing_git_metadata",
-      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" has no .git metadata.`,
+      `Issue ${issue.identifier ?? issue.id} expected a git workspace for ${input.adapterType}, but "${effectiveCwd}" is not inside a git worktree.`,
     );
   }
 
@@ -2280,6 +2283,90 @@ export function resolveExecutionWorkspaceReuseRequestForIssue(input: {
   };
 }
 
+export interface InheritedExecutionWorkspaceFallback {
+  previousExecutionWorkspaceId: string;
+  previousStatus: "archived" | "missing" | "unrestorable";
+  restorationFailure?: string;
+}
+
+/**
+ * APP-3029: an issue's own `reuse_existing` binding to a workspace that is
+ * archived, gone or failed to rebuild cannot be restored, and every retry fails
+ * the same way. When the binding came from the issue itself (not an admitted
+ * native execution, a retained Retry workspace or a fresh attempt, which must
+ * restore exactly what they saved), the run falls back to a fresh workspace from
+ * the issue's project workspace selection; preparation then rebinds the issue.
+ */
+export function resolveInheritedExecutionWorkspaceFallback(input: {
+  reuseRequest: ExecutionWorkspaceReuseRequestForIssue;
+  issueExecutionWorkspaceId: string | null | undefined;
+  issueExecutionWorkspacePreference: string | null | undefined;
+  existingExecutionWorkspaceStatus: string | null | undefined;
+  /** The issue-owned workspace's reopen returned `rebuild_failed` with this message. */
+  restorationFailure?: string | null;
+  bindingPinnedByRun: boolean;
+}): InheritedExecutionWorkspaceFallback | null {
+  const { reuseRequest } = input;
+  if (input.bindingPinnedByRun) return null;
+  if (input.issueExecutionWorkspacePreference !== "reuse_existing") return null;
+  if (!reuseRequest.requestedShouldReuseExisting) return null;
+  const previousExecutionWorkspaceId = reuseRequest.requestedExecutionWorkspaceId;
+  if (!previousExecutionWorkspaceId || previousExecutionWorkspaceId !== readNonEmptyString(input.issueExecutionWorkspaceId)) {
+    return null;
+  }
+  const restorationFailure = readNonEmptyString(input.restorationFailure);
+  if (restorationFailure) return { previousExecutionWorkspaceId, previousStatus: "unrestorable", restorationFailure };
+  if (reuseRequest.existingExecutionWorkspaceAvailable) return null;
+  const status = input.existingExecutionWorkspaceStatus ?? null;
+  if (status !== null && status !== "archived") return null;
+  return { previousExecutionWorkspaceId, previousStatus: status === null ? "missing" : "archived" };
+}
+
+export function formatInheritedExecutionWorkspaceFallbackComment(
+  fallback: InheritedExecutionWorkspaceFallback,
+  freshExecutionWorkspaceId: string,
+) {
+  const state = fallback.previousStatus === "archived" ? "is archived"
+    : fallback.previousStatus === "missing" ? "no longer exists"
+    : `could not be restored (${fallback.restorationFailure ?? "rebuild failed"})`;
+  return `This issue was bound to execution workspace \`${fallback.previousExecutionWorkspaceId}\`, which ${state} and cannot be reused. ` +
+    `Paperclip started this run in a fresh workspace \`${freshExecutionWorkspaceId}\` from the issue's project workspace selection and rebound the issue to it. ` +
+    "Work committed only in the old workspace is not carried over; recover it from its branch if needed.";
+}
+
+/**
+ * Posts the fallback notice once the issue's binding to the fresh workspace is
+ * durable. A failed notice is logged; it never fails a prepared run.
+ */
+export async function publishInheritedExecutionWorkspaceFallbackNotice(db: Db, input: {
+  fallback: InheritedExecutionWorkspaceFallback | null | undefined;
+  companyId: string;
+  issueId: string | null;
+  runId: string;
+  persistedExecutionWorkspaceId: string | null | undefined;
+  issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
+}): Promise<boolean> {
+  const { fallback, issueId } = input;
+  const freshId = input.persistedExecutionWorkspaceId ?? null;
+  if (!fallback || !issueId || !freshId || freshId === fallback.previousExecutionWorkspaceId) return false;
+  try {
+    const [bound] = await db.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
+    if (bound?.executionWorkspaceId !== freshId) return false;
+    await input.issuesSvc.addComment(issueId, formatInheritedExecutionWorkspaceFallbackComment(fallback, freshId),
+      { runId: input.runId }, {
+        authorType: "system",
+        presentation: { kind: "system_notice", tone: "warning", title: "Started in a fresh workspace",
+          density: "compact", detailsDefaultOpen: false },
+      });
+    return true;
+  } catch (error) {
+    logger.warn({ err: error, runId: input.runId, issueId, ...fallback },
+      "failed to publish the fresh workspace fallback notice");
+    return false;
+  }
+}
+
 export function resolveExecutionWorkspaceReuseProvisioningPolicy(input: {
   requestedShouldReuseExisting: boolean;
   workspaceConfigFreshness: ExecutionWorkspaceConfigFreshnessDecision;
@@ -2378,10 +2465,12 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   if (reuseFailure) throw new Error(reuseFailure);
   if (!restored) {
-    // Nothing to restore (the workspace is archived, closed or gone): every
-    // retry fails the same way until someone repairs the workspace or changes
-    // the issue's binding, so it is a validation failure, not a transient
-    // `setup_failed` for retries and stall wakes to repeat.
+    // Nothing to restore (the workspace is archived, closed or gone). An
+    // issue-owned binding already fell back to a fresh workspace during
+    // environment selection (resolveInheritedExecutionWorkspaceFallback), so
+    // this is a binding the run pinned. Every retry fails the same way until
+    // someone repairs the workspace or changes the binding, so it is a
+    // validation failure, not a transient `setup_failed` to repeat.
     throw new WorkspaceValidationFailure(
       formatInheritedExecutionWorkspaceReuseFailure({
         reason: "inherited_workspace_reuse_unavailable",
@@ -3446,6 +3535,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           resolveGitAuth: createGitRemoteAuthProvider(db, agent.companyId, {
             issueId: input.issueId, heartbeatRunId: input.runId, agentId: agent.id,
             responsibleUserId: input.responsibleUserId,
+            purpose: "workspace_prepare",
           }),
         });
         return original.cwd;
@@ -3488,6 +3578,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         readNonEmptyString(context.responsibleUserId) ??
         readNonEmptyString(context.responsible_user_id),
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const contextProjectId = readNonEmptyString(context.projectId);
     const contextProjectWorkspaceId = readNonEmptyString(
@@ -3800,6 +3891,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       heartbeatRunId: readNonEmptyString(context.executionIdentityRunId),
       responsibleUserId,
       agentId: agent.id,
+      purpose: "workspace_prepare",
     });
     const { additionalWorkspaces, warnings, failures } =
       await resolveAdditionalRunWorkspaces(issueId, anchor.projectId, {

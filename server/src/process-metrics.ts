@@ -20,6 +20,10 @@
  *   (APP-2077; the V8 heap cap does not bound external or array buffers).
  * - `paperclip_sandbox_transfers_*`, the transfer limiter's active and queued
  *   counts and its cap.
+ * - `paperclip_environment_provider_unavailable_total`, environment provider
+ *   refusals before any agent work, by outcome (`requeued`/`exhausted`) and a
+ *   closed reason, so a provider outage (such as a Kubernetes API server
+ *   restart) is visible and alertable while it lasts.
  * - `paperclip_plugin_status`, 1 for each installed plugin labelled by its key,
  *   its registry status and whether it ships as a bundled plugin. A bundled
  *   plugin held in `upgrade_pending` after a deploy has no worker, jobs or
@@ -33,21 +37,33 @@
  *   answered 502, by plugin, endpoint and reason (rpc_timeout, worker_error...).
  * - `paperclip_run_mcp_unavailable_total`, run-MCP servers found unavailable
  *   when a run started, by server name and reason (APP-2382).
+ * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
+ *   registered and 0 while discovery keeps failing (the server starts anyway
+ *   and retries), so alerting catches a provider that stays down.
+ * - `paperclip_ai_usage_*`, unified AI provider quota utilization, reset time,
+ *   freshness, check failure counts/state, and burn-rate projections labelled
+ *   by `provider`, opaque `account_id` (never email), `company_slug`, and
+ *   `window_id` (APP-6361).
  *
- * Metrics are process-level only. No label carries company, user, or issue
- * data; plugin workers are labelled by their plugin id.
+ * Process metrics avoid PII (no emails, user names, or issue titles); delivery
+ * lifecycle and AI usage metrics carry low-cardinality company identifiers
+ * (`company`/`company_slug`) and opaque account IDs.
  */
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
+import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
+import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
+import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
+import type { AiUsageStore } from "./services/ai-usage-store.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
@@ -78,6 +94,8 @@ export interface ProcessMetricsSources {
   bundledPluginKeys?: () => readonly string[];
   /** Diagnostics of the started plugin job scheduler, or null before it starts. */
   pluginJobScheduler?: () => SchedulerDiagnostics | null;
+  /** Optional override for the unified AI usage store (defaults to the process-wide store). */
+  aiUsageStore?: AiUsageStore;
 }
 
 export interface PluginStatusInfo {
@@ -214,9 +232,24 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
     gauge("paperclip_sandbox_transfers_limit", "Maximum native sandbox file transfers that run at once.", (s) => s.concurrency);
   }
 
+  new Counter({
+    name: "paperclip_environment_provider_unavailable_total",
+    help: "Environment provider refusals before any agent work started, by retry outcome and errno or HTTP status.",
+    labelNames: ["outcome", "reason"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const entry of environmentProviderWaitCounts()) {
+        this.inc({ outcome: entry.outcome, reason: entry.reason }, entry.count);
+      }
+    },
+  });
+
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
+  registerAuthOidcMetrics(registry);
+  registerAiUsageMetrics(registry, sources.aiUsageStore);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

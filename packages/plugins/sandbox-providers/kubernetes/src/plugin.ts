@@ -36,15 +36,18 @@ import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
 import { jobOrchestrator, JobTimeoutError } from "./job-orchestrator.js";
 import {
+  patchSandboxShutdownTime,
   sandboxCrOrchestrator,
   SandboxCrTimeoutError,
 } from "./sandbox-cr-orchestrator.js";
+import { createShutdownRenewer } from "./shutdown-renewal.js";
 import { describeExecError, execInPod, execInPodStreaming, openPodPty, wrapCommandWithEnv } from "./pod-exec.js";
 import { kubernetesApiUnavailableResult } from "./kubernetes-api-unavailable.js";
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
+import { isKubeApiUnavailableError, logKubeApiAvailability } from "./kube-api-availability.js";
 import {
   checkPodIdentity,
   isExecWithoutExitCode,
@@ -130,6 +133,29 @@ function getOrCreateUploadInterceptor(leaseId: string): FastUploadInterceptor {
 // lease then re-confirms readiness from scratch.
 const readySandboxesByLease = new Set<string>();
 
+// Sandbox leases whose shutdown time follows their activity (see
+// shutdown-renewal.ts). A lease with a caller deadline (a sign-in lease) is
+// never renewed: its attested expiry must hold.
+const shutdownRenewer = createShutdownRenewer();
+
+function holdShutdownRenewal(input: {
+  leaseId: string;
+  metadata: Record<string, unknown> | undefined;
+  config: ReturnType<typeof kubernetesProviderConfigSchema.parse>;
+  clients: ReturnType<typeof makeKubeClients>;
+  namespace: string;
+  shutdownMs?: number;
+}): boolean {
+  if (input.metadata?.backend !== "sandbox-cr" || input.metadata?.renewShutdownTime !== true) return false;
+  shutdownRenewer.hold(input.leaseId, {
+    ttlMs: input.config.podActivityDeadlineSec * 1000,
+    shutdownMs: input.shutdownMs,
+    patchShutdownTime: (shutdownTime) =>
+      patchSandboxShutdownTime(input.clients, input.namespace, input.leaseId, shutdownTime),
+  });
+  return true;
+}
+
 // Leases whose Sandbox pod was deleted, replaced or is terminating, observed
 // during this worker's lifetime. Never exec into such a lease again: the
 // controller may already have recreated an empty pod under the same name.
@@ -140,10 +166,48 @@ function leasePodUid(metadata: Record<string, unknown> | null | undefined): stri
   return typeof uid === "string" && uid.length > 0 ? uid : null;
 }
 
+/**
+ * Fails unless `podName` is still the pod the lease started on. Runs before
+ * every pod operation, not only the first: readiness is cached per lease, but
+ * the controller can replace the pod under the same name between any two
+ * operations, and a successful exec into the replacement never reveals that.
+ * A terminating pod still held by its preStop hook is the lease's own (the
+ * post-run export reads the workspace back from it) and passes. A gone pod
+ * names its cause (Sandbox expired or deleted). A lease recorded before pod
+ * UIDs were has nothing to compare and passes. Kubernetes API errors
+ * propagate (not a confirmed loss).
+ */
+async function assertLeasePodIdentity(
+  clients: ReturnType<typeof makeKubeClients>,
+  namespace: string,
+  providerLeaseId: string,
+  podName: string,
+  leaseMetadata: Record<string, unknown> | null | undefined,
+): Promise<void> {
+  const knownLost = lostSandboxes.reason(providerLeaseId);
+  if (knownLost) throw new Error(sandboxLostMessage(knownLost).trim());
+  const expectedUid = leasePodUid(leaseMetadata);
+  if (!expectedUid) return;
+  const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
+  if (identity.ok || !isFinalPodLoss(identity)) return;
+  const reason = identity.kind === "gone"
+    ? `${identity.reason} ${await describeGoneSandboxCause({
+      clients,
+      namespace,
+      sandboxName: providerLeaseId,
+      leaseMetadata,
+    })}`
+    : identity.reason;
+  lostSandboxes.mark(providerLeaseId, reason);
+  readySandboxesByLease.delete(providerLeaseId);
+  throw new Error(sandboxLostMessage(reason).trim());
+}
+
 function forgetLeaseState(providerLeaseId: string): void {
   uploadInterceptorsByLease.delete(providerLeaseId);
   readySandboxesByLease.delete(providerLeaseId);
   lostSandboxes.forget(providerLeaseId);
+  shutdownRenewer.forget(providerLeaseId);
 }
 
 // How long onEnvironmentResumeLease waits for an existing Sandbox pod to
@@ -211,8 +275,7 @@ async function resolveSyncPodExec(
 
   // Ensure the Sandbox pod is Ready (wait only the first time for this lease),
   // then resolve the pod name — mirrors the onEnvironmentExecute resolution.
-  const firstUse = !readySandboxesByLease.has(lease.providerLeaseId);
-  if (firstUse) {
+  if (!readySandboxesByLease.has(lease.providerLeaseId)) {
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, lease.providerLeaseId, {
       timeoutMs,
       pollMs: 2000,
@@ -230,33 +293,23 @@ async function resolveSyncPodExec(
   // A sync into (or out of) a replacement pod would move an empty workspace.
   // A terminating pod still held by its preStop hook is the lease's own: the
   // post-run export reads the workspace back from it.
-  const expectedUid = leasePodUid(lease.metadata);
-  if (firstUse && expectedUid) {
-    const identity = await checkPodIdentity(clients, namespace, podName, expectedUid);
-    if (!identity.ok && isFinalPodLoss(identity)) {
-      const reason = identity.kind === "gone"
-        ? `${identity.reason} ${await describeGoneSandboxCause({
-          clients,
-          namespace,
-          sandboxName: lease.providerLeaseId,
-          leaseMetadata: lease.metadata,
-        })}`
-        : identity.reason;
-      lostSandboxes.mark(lease.providerLeaseId, reason);
-      readySandboxesByLease.delete(lease.providerLeaseId);
-      throw new Error(sandboxLostMessage(reason).trim());
-    }
-  }
+  await assertLeasePodIdentity(clients, namespace, lease.providerLeaseId, podName, lease.metadata);
 
   // Bind the streaming exec: raw tar bytes move over stdin/stdout straight to and
   // from a host file, so neither side buffers the whole payload. The file-sync
   // module bounds the untrusted pod's stdout with its own streamed-bytes disk
   // guard and passes the stderr cap through `io`.
+  const providerLeaseId = lease.providerLeaseId;
+  if (!shutdownRenewer.isHeld(providerLeaseId)) {
+    holdShutdownRenewal({ leaseId: providerLeaseId, metadata: lease.metadata, config, clients, namespace });
+  }
   const exec: PodStreamExec = (command, io) =>
-    execInPodStreaming(kc, namespace, podName, "agent", command, {
-      ...io,
-      timeoutMs: io.timeoutMs ?? timeoutMs,
-    });
+    shutdownRenewer.track(providerLeaseId, () =>
+      execInPodStreaming(kc, namespace, podName, "agent", command, {
+        ...io,
+        timeoutMs: io.timeoutMs ?? timeoutMs,
+      }),
+    );
   return { exec, timeoutMs };
 }
 
@@ -281,6 +334,7 @@ async function createAgentWorkspaceDir(
     await sandboxCrOrchestrator.waitForCompletion(clients, namespace, providerLeaseId, {
       timeoutMs: config.podStartTimeoutSec * 1000,
       pollMs: 1000,
+      onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, undefined, namespace, providerLeaseId, event),
     });
     readySandboxesByLease.add(providerLeaseId);
   }
@@ -289,6 +343,7 @@ async function createAgentWorkspaceDir(
       ? lease.metadata.podName
       : await sandboxCrOrchestrator.findPod(clients, namespace, providerLeaseId);
   if (!podName) throw new Error("Kubernetes workspace setup could not resolve the Sandbox pod name.");
+  await assertLeasePodIdentity(clients, namespace, providerLeaseId, podName, lease.metadata);
   // Kubelet mounts /workspace (emptyDir) with fsGroup: 1000 (mode 02777), so a
   // plain `mkdir -p` inherits the setgid bit onto every created directory.
   // Clear g-s on the workspace root so subdirectories created inside it keep
@@ -551,11 +606,9 @@ const plugin = definePlugin({
     const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
-    // TODO: use params.runId as stand-in for agentId in labels; future
-    // versions will have a dedicated agentId on AcquireLeaseParams.
     const labels = paperclipLabels({
       runId: params.runId,
-      agentId: params.runId,
+      agentId: params.agentId,
       companyId: params.companyId,
       adapterType: effectiveAdapterType,
     });
@@ -669,14 +722,22 @@ const plugin = definePlugin({
         await sandboxCrOrchestrator.waitForCompletion(clients, namespace, jobName, {
           timeoutMs: config.podStartTimeoutSec * 1000,
           pollMs: 1000,
+          onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, params.runId, namespace, jobName, event),
         });
       } catch (readyError) {
         try {
           await orchestrator.release(clients, namespace, jobName);
         } catch (releaseError) {
+          // The host classifies an acquisition failure by the errno or status
+          // on the error's cause chain (environmentAcquireErrorData). Point the
+          // cause at whichever error shows the API server was unreachable, so a
+          // control-plane restart is re-queued as provider-unavailable rather
+          // than failing the run as an opaque setup failure.
+          const cause = [readyError, releaseError].find(isKubeApiUnavailableError) ?? readyError;
           throw new AggregateError(
             [readyError, releaseError],
             "Sandbox did not become Ready and could not be released",
+            { cause },
           );
         }
         throw readyError;
@@ -709,7 +770,17 @@ const plugin = definePlugin({
       // rather than routing its sync to a hook that would reject immediately.
       nativeFileSyncUnsupported: config.backend !== "sandbox-cr",
       shutdownAt: new Date(shutdown.shutdownMs).toISOString(),
+      // A Sandbox without a caller deadline lives as long as it is in use.
+      renewShutdownTime: isSandboxCrBackend && !shutdown.requested,
     };
+    holdShutdownRenewal({
+      leaseId: jobName,
+      metadata: leaseMetadata as unknown as Record<string, unknown>,
+      config,
+      clients,
+      namespace,
+      shutdownMs: shutdown.shutdownMs,
+    });
 
     // Only the Sandbox shutdown time is an absolute, controller-enforced
     // deadline. A Job's activeDeadlineSeconds counts from when it starts, so a
@@ -824,7 +895,20 @@ const plugin = definePlugin({
       ...(typeof params.leaseMetadata?.shutdownAt === "string"
         ? { shutdownAt: params.leaseMetadata.shutdownAt }
         : {}),
+      renewShutdownTime: leaseBackend === "sandbox-cr" && params.leaseMetadata?.renewShutdownTime === true,
     };
+    // A resumed lease is in use again: give it a full deadline from now.
+    if (
+      holdShutdownRenewal({
+        leaseId: params.providerLeaseId,
+        metadata: leaseMetadata as unknown as Record<string, unknown>,
+        config,
+        clients,
+        namespace,
+      })
+    ) {
+      await shutdownRenewer.touch(params.providerLeaseId);
+    }
 
     return {
       providerLeaseId: params.providerLeaseId,
@@ -1053,6 +1137,12 @@ const plugin = definePlugin({
       // declaration for rationale.
       const podAlreadyKnownReady = readySandboxesByLease.has(lease.providerLeaseId);
 
+      // A worker that restarted mid-lease no longer holds it; pick it up again.
+      if (!shutdownRenewer.isHeld(lease.providerLeaseId)) {
+        holdShutdownRenewal({ leaseId: lease.providerLeaseId, metadata: lease.metadata, config, clients, namespace });
+      }
+      const providerLeaseId = lease.providerLeaseId;
+
       // The caller's timeout is a budget for the WHOLE execute call: readiness
       // wait + exec must share it, or the first exec on a fresh lease could
       // block for up to twice the requested timeout.
@@ -1181,11 +1271,15 @@ const plugin = definePlugin({
         };
       }
 
-      // First exec on this lease in this worker (fresh worker, or the pod was
-      // just observed Ready): make sure it is still the pod the lease started
-      // on, not an empty replacement under the same name. A terminating pod
-      // still held by its preStop hook is the lease's own (workspace export).
-      if (!podAlreadyKnownReady && expectedPodUid) {
+      // Before every exec, not only the first: cached readiness says nothing
+      // about whether the controller has since replaced the pod under the
+      // same name, and a command that succeeds in the empty replacement would
+      // never trip the post-exec loss check. A terminating pod still held by
+      // its preStop hook is the lease's own (workspace export). A pod read
+      // that fails (API error, not a 404) propagates without marking the
+      // lease lost: cached readiness cannot vouch for the pod's current
+      // identity, so an unverified pod is never exec'd into.
+      if (expectedPodUid) {
         const identity = await checkPodIdentity(clients, namespace, podName, expectedPodUid);
         if (!identity.ok && isFinalPodLoss(identity)) {
           const reason = await lossReason(identity);
@@ -1251,14 +1345,16 @@ const plugin = definePlugin({
           );
           let flushResult: { exitCode: number; stdout: string; stderr: string };
           try {
-            flushResult = await execInPod(
-              kc,
-              namespace,
-              podName,
-              "agent",
-              ["/bin/sh", "-c", script],
-              base64Body,
-              flushTimeoutMs,
+            flushResult = await shutdownRenewer.track(providerLeaseId, () =>
+              execInPod(
+                kc,
+                namespace,
+                podName,
+                "agent",
+                ["/bin/sh", "-c", script],
+                base64Body,
+                flushTimeoutMs,
+              ),
             );
           } catch (err) {
             const loss = await confirmSandboxLost(podName, err);
@@ -1328,14 +1424,18 @@ const plugin = definePlugin({
 
       let execResult: { exitCode: number; stdout: string; stderr: string };
       try {
-        execResult = await execInPod(
-          kc,
-          namespace,
-          podName,
-          "agent",
-          execWithEnv.command,
-          execWithEnv.stdin,
-          remainingTimeoutMs,
+        // A command can run for longer than the Sandbox deadline (the agent's
+        // own run is one command); keep the deadline ahead while it runs.
+        execResult = await shutdownRenewer.track(providerLeaseId, () =>
+          execInPod(
+            kc,
+            namespace,
+            podName,
+            "agent",
+            execWithEnv.command,
+            execWithEnv.stdin,
+            remainingTimeoutMs,
+          ),
         );
       } catch (err) {
         // The WebSocket may have dropped because the pod went away.

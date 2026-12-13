@@ -11,6 +11,7 @@ const contextRequests = [
   { method: "POST", path: "/api/companies/company-1/slack/tasks/task-1/tools" },
   { method: "GET", path: "/api/issues/task-1/diagnostics/wakes" },
   { method: "POST", path: "/api/issues/task-1/monitor/check-now" },
+  { method: "POST", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha" },
 ];
 
 const deniedRequests = [
@@ -29,6 +30,9 @@ const deniedRequests = [
   { method: "GET", path: "/api/issues/task-1/monitor/check-now" },
   { method: "POST", path: "/api/issues/task-1/monitor/check-now/extra" },
   { method: "POST", path: "/api/issues/task-1/recovery-actions/resolve" },
+  { method: "GET", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha" },
+  { method: "POST", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha/extra" },
+  { method: "GET", path: "/api/issues/task-1/execution-decisions" },
 ];
 
 describe.each([

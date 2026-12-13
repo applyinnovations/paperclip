@@ -18,9 +18,10 @@ import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   agentWakeupRequests,
   agents,
   budgetReservations,
@@ -129,6 +130,7 @@ type LoadStalenessFactsInput = {
   issueId: string;
   contextSnapshot: Record<string, unknown>;
   scheduledRetryReason: string | null;
+  runCreatedAt?: Date | null;
 };
 type CancelSuppressedRetryInput = {
   runId: string;
@@ -181,7 +183,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null): RetryReasonKind {
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
-  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait")) return "ai_connection_wait";
+  if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
     "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
@@ -191,14 +193,15 @@ function buildReviewParticipantFacts(input: {
   isInReview: boolean;
   executionState: ReturnType<typeof parseIssueExecutionState>;
 }): ReviewParticipantFacts {
-  const currentParticipant = input.executionState?.currentParticipant ?? null;
+  const isPending = input.executionState?.status === "pending";
+  const currentParticipant = isPending ? (input.executionState?.currentParticipant ?? null) : null;
   return {
     isInReview: input.isInReview,
     hasParticipant: currentParticipant !== null,
     participantIsAgent: currentParticipant?.type === "agent",
     participantAgentId:
       currentParticipant?.type === "agent" ? (currentParticipant.agentId ?? null) : null,
-    currentStageType: input.executionState?.currentStageType ?? null,
+    currentStageType: isPending ? (input.executionState?.currentStageType ?? null) : null,
     currentParticipant: currentParticipant as Record<string, unknown> | null,
   };
 }
@@ -428,6 +431,7 @@ export function createPostgresRunDispatchAdapter(
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionPolicy: issues.executionPolicy,
@@ -625,6 +629,35 @@ export function createPostgresRunDispatchAdapter(
     }));
   }
 
+  /**
+   * When the issue entered backlog, done or cancelled. Done and cancelled
+   * stamp their own column; backlog has none, so read the latest audited
+   * move into backlog. Unknown stays null and the deferral rule does not fire.
+   */
+  async function readIssueStatusEnteredAt(
+    dbOrTx: Db,
+    companyId: string,
+    issue: { id: string; status: string; completedAt: Date | null; cancelledAt: Date | null },
+  ): Promise<Date | null> {
+    if (issue.status === "done") return issue.completedAt;
+    if (issue.status === "cancelled") return issue.cancelledAt;
+    if (issue.status !== "backlog") return null;
+    const [row] = await dbOrTx
+      .select({ createdAt: activityLog.createdAt })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issue.id),
+        eq(activityLog.action, "issue.updated"),
+        sql`${activityLog.details}->>'status' = 'backlog'`,
+        sql`coalesce(${activityLog.details}->'_previous'->>'status', '') <> 'backlog'`,
+      ))
+      .orderBy(desc(activityLog.createdAt))
+      .limit(1);
+    return row?.createdAt ?? null;
+  }
+
   async function loadStalenessFacts(
     input: LoadStalenessFactsInput,
     _now: Date,
@@ -640,17 +673,21 @@ export function createPostgresRunDispatchAdapter(
         companyId: issues.companyId,
         projectId: issues.projectId,
         assigneeUserId: issues.assigneeUserId,
+        responsibleUserId: issues.responsibleUserId,
         status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionState: issues.executionState,
+        completedAt: issues.completedAt,
+        cancelledAt: issues.cancelledAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
     const issue = await (tx ? issueQuery.for("update") : issueQuery).then(
       (rows) => rows[0] ?? null,
     );
+    const issueStatusEnteredAt = issue ? await readIssueStatusEnteredAt(dbOrTx, input.companyId, issue) : null;
 
     const wakeCommentId = deriveCommentId(context);
     const isInteractionWake = allowsIssueInteractionWake(
@@ -765,6 +802,8 @@ export function createPostgresRunDispatchAdapter(
       continuationSummaryBody,
       wakeReason,
       retryReason,
+      runQueuedAt: input.runCreatedAt ?? null,
+      issueStatusEnteredAt,
       reviewParticipant: issue
         ? await readNativeReviewParticipantFacts(dbOrTx, {
             companyId: input.companyId, issueId, agentId: input.agentId,
@@ -1351,6 +1390,7 @@ export function createPostgresRunDispatchAdapter(
         issueId,
         contextSnapshot,
         scheduledRetryReason: run.scheduledRetryReason,
+        runCreatedAt: run.createdAt,
       },
       now,
       tx,
@@ -1600,7 +1640,7 @@ export function createPostgresRunDispatchAdapter(
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
             responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
+            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason, runCreatedAt: run.createdAt }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
           const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,

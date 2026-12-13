@@ -77,6 +77,38 @@ function attachErrorContext(
   }
 }
 
+/**
+ * Structured reason for a 4xx response, read by the HTTP logger so a rejected
+ * request can be diagnosed from logs alone (e.g. which guard returned a 422).
+ * Kept apart from `__errorContext`, which marks a server fault. Secret-sensitive
+ * routes record only the status family.
+ */
+export interface ClientErrorReason {
+  message?: string;
+  code?: string;
+  details?: unknown;
+}
+
+function attachClientErrorReason(
+  req: Request,
+  res: Response,
+  err: HttpError,
+  sanitizedDetails: unknown,
+) {
+  if (isSecretSensitiveHttpRequest(req.method, req.originalUrl)) return;
+  const details =
+    err.details && typeof err.details === "object" && !Array.isArray(err.details)
+      ? (err.details as Record<string, unknown>)
+      : null;
+  (res as any).__clientErrorReason = {
+    message: sanitizeSecretSensitiveResponse(req, err.message) as string,
+    ...(typeof details?.code === "string" ? { code: details.code } : {}),
+    ...(sanitizedDetails !== undefined && sanitizedDetails !== null
+      ? { details: sanitizedDetails }
+      : {}),
+  } satisfies ClientErrorReason;
+}
+
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
   const routeFamily = secretSensitiveRouteFamily(req.method, req.originalUrl);
   if (!routeFamily) return error;
@@ -203,6 +235,9 @@ export function errorHandler(
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
     recordResponsibleUserDenialFromHttpError(req, details);
+    if (err.status >= 400 && err.status < 500) {
+      attachClientErrorReason(req, res, err, responseDetailsValue);
+    }
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(
@@ -305,13 +340,40 @@ export function errorHandler(
   // mobile network, cancelled upload): Node surfaces it as `Error: aborted`
   // with ECONNRESET. There is no server fault to report and nobody left to
   // answer, so skip the error sinks and just close out the response.
+  const errorCode = (rootError as NodeJS.ErrnoException).code;
+  const isAbortedBodyRead =
+    errorCode === "ECONNABORTED" &&
+    "type" in rootError && rootError.type === "request.aborted" &&
+    "status" in rootError && rootError.status === 400;
   if (
-    rootError.message === "aborted" &&
-    (rootError as NodeJS.ErrnoException).code === "ECONNRESET" &&
+    (isAbortedBodyRead || (rootError.message === "aborted" && errorCode === "ECONNRESET")) &&
     !isStorageUnavailableError(rootError)
   ) {
     if (!res.headersSent) res.status(499);
     res.end();
+    return;
+  }
+
+  // multer (multipart uploads) rejects with a plain `Error: Request aborted` or
+  // `Error: Request closed` when the client drops the connection before the
+  // body ends. Treat it as a disconnect only when the request stream really
+  // stopped early, so the same text from a connected request is still reported.
+  if (isMultipartClientDisconnect(rootError, req)) {
+    if (!res.headersSent) res.status(499);
+    res.end();
+    return;
+  }
+
+  if (isMalformedMultipartBody(rootError, req)) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, contentLength: req.headers["content-length"], reason: rootError.message },
+      "Rejected a malformed multipart request body",
+    );
+    if (!res.headersSent) {
+      res.status(400).json({ error: "Malformed multipart body" });
+    } else {
+      res.end();
+    }
     return;
   }
 
@@ -401,6 +463,34 @@ export function errorHandler(
       ? { message: rootError.message }
       : {}),
   });
+}
+
+const MULTIPART_CLIENT_DISCONNECT_MESSAGES = new Set(["Request aborted", "Request closed"]);
+
+function isMultipartClientDisconnect(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MULTIPART_CLIENT_DISCONNECT_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    req.readableAborted === true
+  );
+}
+
+const MALFORMED_MULTIPART_BODY_MESSAGES = new Set([
+  "Unexpected end of form",
+  "Unexpected end of file",
+  "Malformed part header",
+  "Multipart: Boundary not found",
+  "Malformed content type",
+]);
+
+function isMalformedMultipartBody(error: Error, req: Request) {
+  return (
+    error.name === "Error" &&
+    MALFORMED_MULTIPART_BODY_MESSAGES.has(error.message) &&
+    (error as NodeJS.ErrnoException).code === undefined &&
+    /^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")
+  );
 }
 
 function shouldExposeTrustedCloudTenantImportError(req: Request) {

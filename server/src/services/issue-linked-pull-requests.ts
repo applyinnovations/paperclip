@@ -11,6 +11,88 @@ import { REVIEWED_TARGET_NO_PR, parseReviewedSha, parseReviewedTarget } from "@p
 import { extractLinkedPullRequestUrls } from "./reviewed-target-no-pr.js";
 
 /**
+ * Text-derived external object mention sources. A pull request URL typed into
+ * an issue's text is a reference, not ownership: `findIssueOwnedPullRequests`
+ * ignores these, `findIssueLinkedPullRequests` counts them.
+ */
+const TEXT_MENTION_SOURCE_KINDS = new Set(["title", "description", "comment", "document"]);
+
+type PullRequestLinks = Map<string, string>;
+
+function newPullRequestLinks(): PullRequestLinks {
+  return new Map();
+}
+
+/** Keyed case-insensitively so one PR linked in several places is listed once. */
+function addPullRequestLink(links: PullRequestLinks, url: string) {
+  const key = url.replace(/\/+$/, "").toLowerCase();
+  if (!links.has(key)) links.set(key, url);
+}
+
+/**
+ * The pull requests an issue owns through structured records: `pull_request`
+ * work products, pull-request external object mentions and issue-scoped plugin
+ * entities (e.g. `paperclip-plugin-github` link records). With
+ * `includeTextMentions: false`, mentions derived from the issue's title,
+ * description, comments or documents are skipped.
+ */
+async function addStructuredPullRequestLinks(
+  db: Pick<Db, "select">,
+  input: { companyId: string; issueId: string },
+  links: PullRequestLinks,
+  options: { includeTextMentions: boolean },
+): Promise<void> {
+  const [workProducts, mentions, entities] = await Promise.all([
+    selectPullRequestWorkProducts(db, input),
+    db
+      .select({
+        id: externalObjectMentions.id,
+        objectType: externalObjectMentions.objectType,
+        sourceKind: externalObjectMentions.sourceKind,
+        url: externalObjectMentions.sanitizedDisplayUrl,
+      })
+      .from(externalObjectMentions)
+      .where(
+        and(
+          eq(externalObjectMentions.companyId, input.companyId),
+          eq(externalObjectMentions.sourceIssueId, input.issueId),
+        ),
+      ),
+    selectPullRequestPluginEntities(db, input),
+  ]);
+
+  for (const product of workProducts) {
+    addPullRequestLink(links, product.url?.trim() || `work-product:${product.id}`);
+  }
+  for (const mention of mentions) {
+    if (!options.includeTextMentions && TEXT_MENTION_SOURCE_KINDS.has(mention.sourceKind)) continue;
+    const [url] = extractLinkedPullRequestUrls([mention.url]);
+    if (url) addPullRequestLink(links, url);
+    else if (mention.objectType === "pull_request") {
+      addPullRequestLink(links, mention.url?.trim() || `external-object-mention:${mention.id}`);
+    }
+  }
+  for (const entity of entities) {
+    const [url] = extractLinkedPullRequestUrls([entity.externalId, entity.title]);
+    addPullRequestLink(links, url ?? `plugin-entity:${entity.id}`);
+  }
+}
+
+/**
+ * The pull requests an issue owns (APP-3751): structured links only, never PR
+ * URLs written in its text. A manager relaxing `requireReviewedSha` states the
+ * issue is not a PR build, which this must not contradict.
+ */
+export async function findIssueOwnedPullRequests(
+  db: Pick<Db, "select">,
+  input: { companyId: string; issueId: string },
+): Promise<string[]> {
+  const links = newPullRequestLinks();
+  await addStructuredPullRequestLinks(db, input, links, { includeTextMentions: false });
+  return [...links.values()];
+}
+
+/**
  * Every pull request linked to an issue: its `pull_request` work products, any
  * pull-request external object mention or issue-scoped plugin entity (e.g.
  * `paperclip-plugin-github` link records), and any GitHub PR reference
@@ -30,8 +112,9 @@ export async function findIssueLinkedPullRequests(
     pendingComment?: string | null;
   },
 ): Promise<string[]> {
-  const [workProducts, comments, decisions, mentions, entities] = await Promise.all([
-    selectPullRequestWorkProducts(db, input),
+  const links = newPullRequestLinks();
+  const [, comments, decisions] = await Promise.all([
+    addStructuredPullRequestLinks(db, input, links, { includeTextMentions: true }),
     db
       .select({ body: issueComments.body })
       .from(issueComments)
@@ -45,35 +128,7 @@ export async function findIssueLinkedPullRequests(
           eq(issueExecutionDecisions.issueId, input.issueId),
         ),
       ),
-    db
-      .select({
-        id: externalObjectMentions.id,
-        objectType: externalObjectMentions.objectType,
-        url: externalObjectMentions.sanitizedDisplayUrl,
-      })
-      .from(externalObjectMentions)
-      .where(
-        and(
-          eq(externalObjectMentions.companyId, input.companyId),
-          eq(externalObjectMentions.sourceIssueId, input.issueId),
-        ),
-      ),
-    selectPullRequestPluginEntities(db, input),
   ]);
-
-  // Keyed case-insensitively so one PR linked in several places is listed once.
-  const linked = new Map<string, string>();
-  const add = (url: string) => {
-    const key = url.replace(/\/+$/, "").toLowerCase();
-    if (!linked.has(key)) linked.set(key, url);
-  };
-  for (const ref of attachedPullRequestRefs(workProducts, [])) add(ref);
-  for (const mention of mentions) {
-    const [url] = extractLinkedPullRequestUrls([mention.url]);
-    if (url) add(url);
-    else if (mention.objectType === "pull_request") add(mention.url?.trim() || `external-object-mention:${mention.id}`);
-  }
-  for (const ref of attachedPullRequestRefs([], entities)) add(ref);
   for (const url of extractLinkedPullRequestUrls([
     input.title,
     input.description,
@@ -81,9 +136,9 @@ export async function findIssueLinkedPullRequests(
     ...comments.map((row) => row.body),
     ...decisions.map((row) => row.body),
   ])) {
-    add(url);
+    addPullRequestLink(links, url);
   }
-  return [...linked.values()];
+  return [...links.values()];
 }
 
 type IssueRef = { companyId: string; issueId: string };

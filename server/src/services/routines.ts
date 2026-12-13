@@ -1,3 +1,4 @@
+import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -992,43 +993,13 @@ export function routineService(
     await assertAgentInteraction(executor, { companyId: routine.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId,
       operation: "assign", targetAgentId: routine.assigneeAgentId, parentIssueId: routine.parentIssueId, lock: true });
     const snapshot = await buildRoutineRevisionSnapshot(executor, routine);
-    const nextRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber + 1 : 1;
-    const now = new Date();
-    const [revision] = await executor
-      .insert(routineRevisions)
-      .values({
-        companyId: routine.companyId,
-        routineId: routine.id,
-        revisionNumber: nextRevisionNumber,
-        title: snapshot.routine.title,
-        description: snapshot.routine.description,
-        snapshot,
-        changeSummary: options.changeSummary ?? null,
-        restoredFromRevisionId: options.restoredFromRevisionId ?? null,
-        createdByAgentId: actor.agentId ?? null,
-        createdByUserId: actor.userId ?? null,
-        createdByRunId: actor.runId ?? null,
-        responsibleUserId: snapshot.routine.responsibleUserId ?? null,
-        createdAt: now,
-      })
-      .returning();
-
-    const [updatedRoutine] = await executor
-      .update(routines)
-      .set({
-        latestRevisionId: revision.id,
-        latestRevisionNumber: nextRevisionNumber,
-        updatedAt: now,
-      })
-      .where(eq(routines.id, routine.id))
-      .returning();
-
-    const routineForDocument = updatedRoutine ?? {
-      ...routine,
-      latestRevisionId: revision.id,
-      latestRevisionNumber: nextRevisionNumber,
-      updatedAt: now,
-    };
+    const { revision, routine: routineForDocument } = await persistRoutineRevision(executor, routine, snapshot, {
+      changeSummary: options.changeSummary ?? null,
+      restoredFromRevisionId: options.restoredFromRevisionId ?? null,
+      createdByAgentId: actor.agentId ?? null,
+      createdByUserId: actor.userId ?? null,
+      createdByRunId: actor.runId ?? null,
+    });
     await upsertRoutineDescriptionDocument(executor, routineForDocument, actor, {
       changeSummary: options.changeSummary ?? null,
     });
@@ -1485,6 +1456,17 @@ export function routineService(
               and own_issue.origin_kind = 'routine_execution'
               and own_issue.origin_id = ${routine.id}
           )`,
+          sql`not (
+            ${activityLog.actorType} = 'system'
+            and exists (
+              select 1
+              from ${issues} own_source_issue
+              where own_source_issue.company_id = ${routine.companyId}
+                and own_source_issue.id::text = ${activityLog.details} ->> 'sourceIssueId'
+                and own_source_issue.origin_kind = 'routine_execution'
+                and own_source_issue.origin_id = ${routine.id}
+            )
+          )`,
           projectScopeCondition,
         ),
       )
@@ -1875,6 +1857,9 @@ export function routineService(
     let reusedExistingRun = false;
     let keptRefusal: RoutineDispatchRefusal | null = null;
     let dispatchFailureDetails: unknown = null;
+    // APP-3841: issueSvc.create commits on its own connection, so a rollback of this transaction leaves the
+    // issue behind with no run row. Remember it so the catch below can remove it after the rollback.
+    let issueCommittedOutsideDispatch: { id: string; companyId: string } | null = null;
     const run = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await tx.execute(
@@ -1896,10 +1881,7 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true,
-        // APP-3747: issueSvc.create runs on another pool connection while this transaction stays open, and the
-        // child's parent_id key-share (and its own locked policy recheck) would wait on this lock forever.
-        lockTasks: false });
+        texts: [title, description ?? ""], lock: false });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);
@@ -2053,6 +2035,7 @@ export function routineService(
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
           });
+          issueCommittedOutsideDispatch = { id: createdIssue.id, companyId: createdIssue.companyId };
         } catch (error) {
           const isOpenExecutionConflict =
             !!error &&
@@ -2146,11 +2129,35 @@ export function routineService(
         }, txDb);
         return failed ?? createdRun;
       }
+    }).catch(async (error: unknown) => {
+      // APP-3841: the in-transaction cleanup above rolled back with everything else (or never ran on the
+      // aborted transaction). Remove the committed issue so the caller's retry does not add a second one.
+      const orphan = issueCommittedOutsideDispatch;
+      if (orphan) {
+        try {
+          await db.transaction(async (tx) => {
+            const txDb = tx as unknown as Db;
+            await notifyApprovalWork(txDb, orphan.companyId);
+            await notifyDecisionTargetIssueRemoval(txDb, orphan.id);
+            await notifyStatusCardIssueChange(txDb, orphan.companyId);
+            await txDb.delete(issues).where(eq(issues.id, orphan.id));
+          });
+        } catch (cleanupError) {
+          logger.error({ err: cleanupError, routineId: input.routine.id, issueId: orphan.id },
+            "failed to remove a routine run issue after its dispatch transaction rolled back");
+        }
+      }
+      throw error;
     });
 
     if (!reusedExistingRun) {
-      await reportRoutineDispatchOutcome(db, { routine: input.routine, run, assigneeAgentId, refusal: keptRefusal,
-        failureDetails: dispatchFailureDetails });
+      // The run is committed; a failure to surface its outcome must not fail the trigger that started it.
+      try {
+        await reportRoutineDispatchOutcome(db, { routine: input.routine, run, assigneeAgentId, refusal: keptRefusal,
+          failureDetails: dispatchFailureDetails });
+      } catch (err) {
+        logger.warn({ err, routineId: input.routine.id, runId: run.id }, "failed to report routine dispatch outcome");
+      }
     }
 
     if (!reusedExistingRun && (input.source === "schedule" || input.source === "webhook")) {
@@ -2609,7 +2616,7 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       const nextEnv = patch.env === undefined
-        ? existing.env
+        ? undefined
         : patch.env === null
           ? null
           : await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, patch.env, {
@@ -2722,7 +2729,7 @@ export function routineService(
           activityGatePolicy: patch.activityGatePolicy ?? locked.activityGatePolicy,
           activityGateScope: patch.activityGateScope ?? locked.activityGateScope,
           variables: nextVariables,
-          env: nextEnv,
+          env: nextEnv === undefined ? locked.env : nextEnv,
           responsibleUserId: patch.responsibleUserId ?? locked.responsibleUserId ?? responsibleUserId,
           updatedByAgentId: actor.agentId ?? null,
           updatedByUserId: actor.userId ?? null,

@@ -12,6 +12,7 @@ import type {
 import { forbidden, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import type { GitHubAppWebhookVerification } from "./github-app-webhooks.js";
+import { GITHUB_DELIVERY_RETENTION_MS } from "./github-webhook-redelivery.js";
 
 /**
  * Push provenance: which authenticated run updated a GitHub ref.
@@ -486,6 +487,7 @@ export async function listBranchUpdates(
   db: Db,
   companyId: string,
   input: { repository: string; ref: string; afterSha?: string | null; cursor?: string | null; limit?: number | null },
+  now: Date = new Date(),
 ): Promise<PluginBranchUpdatePage> {
   const repository = canonicalGitHubRepository(input.repository);
   const ref = canonicalGitRef(input.ref);
@@ -580,6 +582,9 @@ export async function listBranchUpdates(
       githubReceivedAt: row.lastResolvedAt?.toISOString() ?? null,
       githubSenderLogin: evidenced ? details.githubSenderLogin : null,
       githubSenderType: evidenced ? details.githubSenderType : null,
+      // GitHub keeps a delivery for three days; until then the host can still have it redelivered.
+      githubEvidenceRecovery: evidenced ? null
+        : now.getTime() - row.createdAt.getTime() < GITHUB_DELIVERY_RETENTION_MS ? "pending" : "expired",
     };
   });
   const last = page.at(-1);

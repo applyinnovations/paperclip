@@ -1,5 +1,5 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
-import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
+import { antigravityModelRefusalMessage, providerRateLimitSnapshotFromNotice, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
@@ -42,6 +42,31 @@ export function nativeProviderUsageLimitFromEvent(
   // Context, turn and configured budget limits stay ordinary terminals.
   const category = readProviderFailure(error.providerFailure)?.category;
   return category === "quota_exhausted" || category === "rate_limit";
+}
+
+/**
+ * The provider failure a failed attempt records, and the message it shows.
+ *
+ * A turn can fail with a typed usage limit and the attempt then end on a later
+ * error, such as a busy agent-directory checkpoint after the turn. That error
+ * carries no provider failure, so the limit the stream already reported stays
+ * the run's failure and explanation; the later error stays in the stderr tail.
+ */
+export function nativeAttemptProviderFailure(input: {
+  sourceFailureCode: string;
+  errorFailure: ProviderFailure | null;
+  observedUsageLimit: ProviderFailure | null;
+  errorMessage: string;
+}): { providerFailure: ProviderFailure | null; message: string } {
+  if (input.errorFailure) return { providerFailure: input.errorFailure, message: input.errorMessage };
+  if (input.sourceFailureCode !== "native_provider_usage_limit" || !input.observedUsageLimit) {
+    return { providerFailure: null, message: input.errorMessage };
+  }
+  const observedMessage = input.observedUsageLimit.message.trim();
+  return {
+    providerFailure: input.observedUsageLimit,
+    message: observedMessage || input.errorMessage,
+  };
 }
 
 /** An API-key Codex turn whose configured model the Responses API answers with 404. */
@@ -312,6 +337,50 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
 }
 
 const TRANSIENT_PROVIDER_REFUSALS: ReadonlySet<string> = new Set<ProviderFailure["category"]>(["overloaded", "rate_limit"]);
+const PROVIDER_LIMIT_FAILURE_CATEGORIES: ReadonlySet<string> = new Set(["rate_limit", "quota_exhausted"]);
+
+function providerRateLimitResetAt(snapshot: ProviderRateLimitSnapshot): number | null {
+  const observedAt = Date.parse(snapshot.observedAt);
+  const resets: number[] = [];
+  const push = (value: string | null) => {
+    const at = value ? Date.parse(value) : Number.NaN;
+    if (Number.isFinite(at) && at > observedAt) resets.push(at);
+  };
+  const reached = snapshot.limitReached;
+  if (reached) {
+    push(reached.resetsAt);
+    if (reached.resetsAt === null) {
+      push(snapshot.windows.find((window) => window.id === reached.windowId)?.resetsAt ?? null);
+    }
+  }
+  for (const window of snapshot.windows) {
+    if (window.status === "rejected" || (window.usedPercent ?? 0) >= 100) push(window.resetsAt);
+  }
+  return resets.length ? Math.max(...resets) : null;
+}
+
+export function createNativeRateLimitResetTracker() {
+  const bound = new Map<string, { resetAt: number | null; observedAt: number }>();
+  let unbound: { resetAt: number | null; observedAt: number } | null = null;
+  return {
+    observe(event: PrpEvent) {
+      const snapshot = providerRateLimitSnapshotFromNotice(event.eventType, record(event.payload));
+      const observedAt = snapshot ? Date.parse(snapshot.observedAt) : Number.NaN;
+      if (!snapshot || !Number.isFinite(observedAt)) return;
+      const entry = { resetAt: providerRateLimitResetAt(snapshot), observedAt };
+      if (event.turnId) {
+        const prior = bound.get(event.turnId);
+        if (!prior || observedAt >= prior.observedAt) bound.set(event.turnId, entry);
+      } else if (!unbound || observedAt >= unbound.observedAt) {
+        unbound = entry;
+      }
+    },
+    resetFor(turnId: string | null) {
+      const turnBound = turnId ? bound.get(turnId) : undefined;
+      return (turnBound && unbound && unbound.observedAt > turnBound.observedAt ? unbound : turnBound ?? unbound) ?? null;
+    },
+  };
+}
 
 /** An accepted done report outlives a later transient provider refusal in the same turn. */
 export function nativeAcceptedResultOutlivesProviderFailure(input: {
@@ -341,6 +410,9 @@ export function createNativeProviderFailureObservation(
   let overloadedTurnId: string | null = null;
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
+  /** The first typed usage limit a failed turn reported in this attempt. */
+  let usageLimitFailure: ProviderFailure | null = null;
+  const rateLimitResets = createNativeRateLimitResetTracker();
   /** A driver-classified, action-required model rejection; `forTerminal` classifies it, so it is not "unclassified". */
   const modelUnavailableTurn = (turnId: string) => {
     const failure = providerFailures.get(turnId);
@@ -352,12 +424,16 @@ export function createNativeProviderFailureObservation(
         && event.payload.status === "failed") {
         const failure = readProviderFailure(record(event.payload.error).providerFailure);
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
+        if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
+          usageLimitFailure = failure;
+        }
         // Antigravity's owned patch types Google's 503 as a transient overload:
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
           overloadedTurnId = event.turnId;
         }
       }
+      if (event.eventType === "provider.notice.recorded") rateLimitResets.observe(event);
       if ((provider.kind !== "codex" && provider.kind !== "opencode") ||
           event.sourceKind !== "runner" || event.eventType !== "turn.failed" || !event.turnId) return;
       const payload = record(event.payload);
@@ -401,9 +477,17 @@ export function createNativeProviderFailureObservation(
           error.message !== `The '${provider.model}' model is not supported when using Codex with a ChatGPT account.`) return;
       rejectedTurnId = event.turnId;
     },
+    /** The typed usage limit a failed turn reported, for an attempt that ends on a later error. */
+    usageLimitFailure(): ProviderFailure | null {
+      return usageLimitFailure;
+    },
     providerFailureForTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
-      return providerFailures.get(turnId) ?? null;
+      const failure = providerFailures.get(turnId);
+      if (!failure) return null;
+      if (failure.retryAt || !PROVIDER_LIMIT_FAILURE_CATEGORIES.has(failure.category)) return failure;
+      const evidence = rateLimitResets.resetFor(turnId);
+      return evidence?.resetAt != null ? { ...failure, retryAt: new Date(evidence.resetAt).toISOString() } : failure;
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;

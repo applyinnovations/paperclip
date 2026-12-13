@@ -1,2 +1,16 @@
+# Who may issue Pipelines-as-Code comment commands (/retest, /test,
+# /ok-to-test, /cancel) on pull requests. PaC reads this file from the
+# default branch (xlab); approvers and reviewers are treated the same.
+#
+# The agent bot is listed so agents can re-run a stuck or failed check on the
+# same commit without pushing an empty commit, which would void reviewed-SHA
+# and board approvals (APP-1978). This repository is public and can be
+# forked, so /ok-to-test from the bot must not run a fork pull request:
+# tekton-pac-no-fork-runs on xlab denies every PaC run of another
+# repository's code (applyinnovations/deployments,
+# clusters/xlab/manifests/tekton/README.md "Who may trigger runs").
+# Remove the bot before that policy is narrowed for this repository.
 approvers:
   - alexander-applyinnovations
+reviewers:
+  - "paperclip-applyinnovations[bot]"

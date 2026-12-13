@@ -45,7 +45,11 @@ export default defineConfig({
     // which also lets fire-and-forget wakes leak into the next test. Match
     // hookTimeout/teardownTimeout at 30s so cold module loading never flakes
     // while genuinely hung tests still fail well inside the 20 minute job limit.
-    testTimeout: 30000,
+    // Nightly test-full lanes share one node, where a real-database test that
+    // takes ~5s idle (heartbeat-stale-queue-invalidation's serialized issue
+    // claims) can cross 30s; the lane runner raises it there through
+    // PAPERCLIP_VITEST_TEST_TIMEOUT_MS, like the hook timeout above.
+    testTimeout: Number(process.env.PAPERCLIP_VITEST_TEST_TIMEOUT_MS) || 30000,
     // Server suites transitively import ~1,800 workspace TypeScript modules.
     // Persisting transformed modules across runs avoids re-transforming the
     // server graph on every invocation while preserving full fork isolation.

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { oidcApi } from "@/api/oidc";
+import { OIDC_UNAVAILABLE_MESSAGE, oidcApi } from "@/api/oidc";
 import { useLocation } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,14 +11,24 @@ export function OidcSignIn({ callbackURL, link = false }: { callbackURL?: string
   const location = useLocation();
   const returnTo = callbackURL ?? `${location.pathname}${location.search}`;
   const [password, setPassword] = useState("");
-  const provider = useQuery({ queryKey: ["auth", "oidc-provider"], queryFn: oidcApi.getProvider, retry: false });
+  const provider = useQuery({
+    queryKey: ["auth", "oidc-provider"],
+    queryFn: oidcApi.getProvider,
+    retry: false,
+    // Poll only while the provider is down, so the button appears once it recovers.
+    refetchInterval: (query) => query.state.data === "unavailable" ? 15_000 : false,
+  });
+  const ready = provider.data && provider.data !== "unavailable" ? provider.data : null;
   const mutation = useMutation({
     mutationFn: async () => {
-      if (provider.data) await oidcApi.begin(provider.data.providerId, returnTo, link ? password : undefined);
+      if (ready) await oidcApi.begin(ready.providerId, returnTo, link ? password : undefined);
     },
     onSettled: () => setPassword(""),
   });
-  if (!provider.data) return null;
+  if (provider.data === "unavailable") {
+    return <p role="status" className="mt-4 text-sm text-muted-foreground">{OIDC_UNAVAILABLE_MESSAGE}</p>;
+  }
+  if (!ready) return null;
   return (
     <div className="mt-4 space-y-3">
       {link && <>
@@ -28,7 +38,7 @@ export function OidcSignIn({ callbackURL, link = false }: { callbackURL?: string
         <Input id="oidc-link-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
       </>}
       <Button type="button" variant="outline" className="w-full" disabled={mutation.isPending || (link && !password)} onClick={() => mutation.mutate()}>
-        {mutation.isPending ? "Connecting…" : `${link ? "Link" : "Continue with"} ${provider.data.displayName}`}
+        {mutation.isPending ? "Connecting…" : `${link ? "Link" : "Continue with"} ${ready.displayName}`}
       </Button>
       {mutation.error && <p role="alert" className="text-sm text-destructive">{mutation.error.message}</p>}
     </div>

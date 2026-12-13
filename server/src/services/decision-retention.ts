@@ -1,5 +1,5 @@
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
-import { recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { recoveryActionAttentionCondition, requiresReviewAttention, terminalBlockerRequiresAttention, ATTENTION_AGENT_ERROR_STATUS, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
@@ -140,10 +140,24 @@ export function decisionRetentionService(
   async function syncItems(companyId: string, items: readonly RetentionSource[]) {
     if (items.length === 0) return new Map<string, DecisionRetentionState>();
     const unique = [...new Map(items.map(item => [itemSourceKey(item), item])).values()];
+    const sourceIds = unique.map(item => item.subject.id);
+    // Read-only fast path: in the steady state where every item already has a
+    // matching retention row with the same activity timestamp, avoid opening a
+    // write transaction on every read.
+    const initialRows = await db.select().from(decisionRetention).where(and(
+      eq(decisionRetention.companyId, companyId),
+      inArray(decisionRetention.sourceId, sourceIds),
+    ));
+    const initialByKey = new Map(initialRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
+    const needsSync = unique.some((item) => {
+      const row = initialByKey.get(itemSourceKey(item));
+      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime();
+    });
+    if (!needsSync) return initialByKey;
     return db.transaction(async tx => {
       const select = () => tx.select().from(decisionRetention).where(and(
         eq(decisionRetention.companyId, companyId),
-        inArray(decisionRetention.sourceId, unique.map(item => item.subject.id)),
+        inArray(decisionRetention.sourceId, sourceIds),
       ));
       let rows = await select();
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
@@ -193,7 +207,7 @@ export function decisionRetentionService(
       approval: "approvals", join_request: "join_requests", decision: "decisions",
       issue_thread_interaction: "issue_thread_interactions", recovery_action: "issue_recovery_actions",
       failed_run: "heartbeat_runs", productivity_review: "issues", blocker_attention: "issues", review: "issues",
-      budget_alert: "budget_incidents", agent_error_alert: "agents",
+      budget_alert: "budget_incidents", agent_error_alert: "agents", ai_connection_limit: "heartbeat_runs",
     };
     const existingState = () => database.select({ id: decisionRetention.id }).from(decisionRetention).where(and(
       eq(decisionRetention.companyId, input.companyId), eq(decisionRetention.sourceKind, input.sourceKind),
@@ -258,8 +272,9 @@ export function decisionRetentionService(
           const attention = (await issueService(database).listBlockerAttention(input.companyId, [source])).get(source.id);
           const terminalIssueId = attention?.terminalBlockerIssueId ?? source.id;
           const autoWake = (await loadTerminalBlockerAutoWakeStates(database, input.companyId, [terminalIssueId])).get(terminalIssueId);
+          const routing = (await loadTerminalBlockerRouting(database, input.companyId, [terminalIssueId])).get(terminalIssueId);
           eligible = Boolean(ownsDescriptor && isProspectiveBlockedTransition(source))
-            || (terminalBlockerRequiresAttention(attention, autoWake) && terminalIssueId === source.id);
+            || (terminalBlockerRequiresAttention(attention, autoWake, routing) && terminalIssueId === source.id);
         }
         if (!eligible) throw notFound("Attention source not found");
       }

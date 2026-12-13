@@ -105,6 +105,50 @@ describe("getAdapterDefaults", () => {
     expect(d.allowFqdns).toEqual([]);
     expect(d.probeCommand).toEqual([]);
   });
+
+  it("selects harness-specific paperclip_runner_<harness> entries when configured", () => {
+    const registry: AdapterRegistryEntry[] = [
+      { adapterType: "paperclip_runner", enabled: true, runtimeImage: "img-default", allowFqdns: ["default.example"] },
+      { adapterType: "paperclip_runner_codex", enabled: true, runtimeImage: "img-codex", allowFqdns: ["api.openai.com"], probeCommand: ["codex", "--version"] },
+      { adapterType: "paperclip_runner_claude", enabled: true, runtimeImage: "img-claude", allowFqdns: ["api.anthropic.com"], probeCommand: ["claude", "--version"] },
+      { adapterType: "paperclip_runner_antigravity", enabled: true, runtimeImage: "img-agy", allowFqdns: ["oauth2.googleapis.com"], probeCommand: ["agy", "--version"] },
+    ];
+    expect(getAdapterDefaults("paperclip_runner_codex", registry)).toMatchObject({
+      runtimeImage: "img-codex",
+      allowFqdns: ["api.openai.com"],
+      probeCommand: ["codex", "--version"],
+    });
+    expect(getAdapterDefaults("paperclip_runner_claude", registry)).toMatchObject({
+      runtimeImage: "img-claude",
+      allowFqdns: ["api.anthropic.com"],
+      probeCommand: ["claude", "--version"],
+    });
+    expect(getAdapterDefaults("paperclip_runner_antigravity", registry)).toMatchObject({
+      runtimeImage: "img-agy",
+      allowFqdns: ["oauth2.googleapis.com"],
+      probeCommand: ["agy", "--version"],
+    });
+  });
+
+  it("falls back to paperclip_runner when a harness-specific key is absent from the registry", () => {
+    const registry: AdapterRegistryEntry[] = [
+      { adapterType: "paperclip_runner", enabled: true, runtimeImage: "img-unified", allowFqdns: ["api.openai.com", "api.anthropic.com"] },
+    ];
+    expect(getAdapterDefaults("paperclip_runner_codex", registry).runtimeImage).toBe("img-unified");
+    expect(getAdapterDefaults("paperclip_runner_claude", registry).runtimeImage).toBe("img-unified");
+    expect(getAdapterDefaults("paperclip_runner_antigravity", registry).runtimeImage).toBe("img-unified");
+    // Non-paperclip_runner adapters still must be explicitly present.
+    expect(() => getAdapterDefaults("codex_local", registry)).toThrow(/not in the configured adapter registry/);
+  });
+
+  it("throws when neither paperclip_runner_<harness> nor paperclip_runner is configured", () => {
+    const registry: AdapterRegistryEntry[] = [
+      { adapterType: "codex_local", enabled: true, runtimeImage: "img-codex" },
+    ];
+    expect(() => getAdapterDefaults("paperclip_runner_codex", registry)).toThrow(
+      /not in the configured adapter registry/,
+    );
+  });
 });
 
 describe("buildAdapterEnv", () => {

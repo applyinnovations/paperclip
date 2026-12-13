@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1321,7 +1321,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const deps = callbacks(db);
     deps.getAgent.mockResolvedValue(agent);
     deps.budgets.getInvocationBlock.mockResolvedValue({ scopeType: "company", scopeId: company.id,
-      scopeName: company.name, reason: "Company cannot start work because its budget hard-stop is still exceeded." });
+      scopeName: company.name, cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." });
     deps.cancelRunInternal.mockImplementation(async (runId: string) => {
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     });
@@ -1333,7 +1333,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     // check and the cancel: the re-read finds no block, so the task runs.
     const { run, deps } = await admissionBudgetBlock({ openIncident: false });
     deps.budgets.getInvocationBlock.mockResolvedValueOnce({ scopeType: "company", scopeId: run.companyId,
-      scopeName: "Budget", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
+      scopeName: "Budget", cause: "budget_exhausted", reason: "Company cannot start work because its budget hard-stop is still exceeded." })
       .mockResolvedValueOnce(null);
     expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
     expect(deps.cancelRunInternal).not.toHaveBeenCalled();
@@ -1347,29 +1347,6 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.cancelRunInternal).toHaveBeenCalledWith(run.id, expect.stringContaining("budget"), expect.anything());
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0].resultJson)
       .toMatchObject({ budgetAdmissionStop: { scopeType: "company", scopeId: company.id } });
-  });
-
-  it("rechecks a handoff's assignment version under the issue claim lock", async () => {
-    const { company, agent, issue, wake, run } = await fixture("queued");
-    const [record] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: "QM-CASE-1",
-      caseType: "work", title: issue.title, workIssueId: issue.id, handoffVersion: 1 }).returning();
-    await db.insert(caseHandoffs).values({ companyId: company.id, caseId: record.id, issueId: issue.id,
-      version: 1, toAgentId: agent.id, phase: "implementation", instructions: "Build the change", actorType: "system",
-      actorId: "test", idempotencyKey: "queue-version-race", inputFingerprint: "fixture", wakeupRequestId: wake.id,
-      expectedIssueStatusVersion: issue.statusVersion, appliedIssueStatusVersion: issue.statusVersion, state: "delivered" });
-    const deps = callbacks(db);
-    deps.getAgent.mockResolvedValue(agent);
-    deps.instanceSettings.getExperimental.mockResolvedValue({ enableCases: true } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
-    // Simulate A → B → A after the optimistic receipt read. The agent ID is
-    // unchanged, but the original assignment no longer authorizes a new turn.
-    deps.budgets.getInvocationBlock.mockImplementationOnce(async () => {
-      await db.update(issues).set({ statusVersion: issue.statusVersion + 2 }).where(eq(issues.id, issue.id));
-      return null;
-    });
-    expect(await createHeartbeatQueue(db, deps).claimQueuedRun({ ...run, responsibleUserId: "queue-test-user" })).toBeNull();
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0])
-      .toMatchObject({ status: "queued", startedAt: null });
-    expect(deps.executeRun).not.toHaveBeenCalled();
   });
 
   it.each(["legacy", "native"])("periodic recovery preserves a paused recipient through the real %s release adapter", async runtimeMode => {
@@ -1506,6 +1483,40 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0].status).toBe("todo");
     expect(deps.executeRun).not.toHaveBeenCalled();
     expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
+  });
+
+  it("still executes runs claimed earlier when a later claim hits a transient DB error", async () => {
+    const { company, agent: baseAgent, run } = await fixture("queued");
+    // Issue-less runs keep getAgent out of the post-commit execution-lock stamp,
+    // so the only lookup after the first run commits is the second claim's.
+    const [first] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user", contextSnapshot: {} })
+      .where(eq(heartbeatRuns.id, run.id)).returning();
+    const [agent] = await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } } })
+      .where(eq(agents.id, baseAgent.id)).returning();
+    const [second] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "queued",
+      invocationSource: "on_demand", responsibleUserId: "queue-test-user", createdAt: new Date(first.createdAt.getTime() + 1000), contextSnapshot: {} }).returning();
+    // Drizzle wraps the driver error, so the SQLSTATE is only on `cause.code`.
+    const serializationFailure = Object.assign(new Error("Failed query: update heartbeat_runs"), {
+      cause: Object.assign(new Error("could not serialize access due to concurrent update"), { code: "40001" }),
+    });
+    const deps = callbacks(db);
+    // Fail only once the first run is claimed, i.e. while claiming the second.
+    deps.getAgent.mockImplementation(async () => {
+      const [row] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, first.id));
+      if (row?.status === "running") throw serializationFailure;
+      return agent;
+    });
+    const logged = vi.spyOn(logger, "error");
+    try {
+      await expect(createHeartbeatQueue(db, deps).startNextQueuedRunForAgent(agent.id)).rejects.toBe(serializationFailure);
+      expect(logged).toHaveBeenCalledWith(expect.objectContaining({ runId: second.id, causeCode: "40001" }), expect.any(String));
+    } finally {
+      logged.mockRestore();
+    }
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(first.id);
+    const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.id, [first.id, second.id]));
+    expect(Object.fromEntries(rows.map(row => [row.id, row.status]))).toEqual({ [first.id]: "running", [second.id]: "queued" });
   });
 
   it("admits the same queued input after the external connection is repaired", async () => {

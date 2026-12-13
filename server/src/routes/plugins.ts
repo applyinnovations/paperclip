@@ -107,6 +107,7 @@ import {
 import type { PluginConfigFileManagedCheck } from "../services/plugin-config-file.js";
 import { recordPluginWebhookFailure } from "../services/plugin-webhook-failures.js";
 import { pluginWebhookResponseStatus } from "./plugin-webhook-response-status.js";
+import { noteGitHubDeliveryFailure } from "../services/github-webhook-redelivery.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -497,6 +498,15 @@ interface PluginToolExecuteRequest {
   runContext: Omit<ToolRunContext, "projectId"> & { projectId?: string | null };
 }
 
+export function pluginWebhookJsonbValue<T>(value: T): T {
+  const json = JSON.stringify(value);
+  if (json === undefined || !/\\u(?:0000|d[89a-f])/i.test(json)) return value;
+  return JSON.parse(json.replace(
+    /(?<!\\)((?:\\\\)*)\\u(0000|d[89a-f][0-9a-f]{2})/gi,
+    (_match, backslashes: string, code: string) => `${backslashes}${code === "0000" ? "" : "\\ufffd"}`,
+  )) as T;
+}
+
 /**
  * Create Express router for plugin management API.
  *
@@ -677,7 +687,7 @@ export function pluginRoutes(
     }
     assertAuthenticated(req);
     if (req.actor.type !== "board" && req.actor.type !== "agent") {
-      throw forbidden("Board or agent access required");
+      throw forbidden("User or agent access required");
     }
   }
 
@@ -2826,11 +2836,12 @@ export function pluginRoutes(
         pluginId: plugin.id,
         webhookKey: endpointKey,
         status: "pending",
-        payload,
-        headers: rawHeaders,
+        payload: pluginWebhookJsonbValue(payload),
+        headers: pluginWebhookJsonbValue(rawHeaders),
         startedAt,
       })
-      .returning({ id: pluginWebhookDeliveries.id });
+      .returning({ id: pluginWebhookDeliveries.id })
+      .catch((err: unknown) => { noteGitHubDeliveryFailure(req.headers); throw err; });
 
     // Step 7: Dispatch to the worker via handleWebhook RPC
     try {
@@ -2863,6 +2874,7 @@ export function pluginRoutes(
       });
     } catch (err) {
       // Step 8 (error): Update delivery record to failed
+      noteGitHubDeliveryFailure(req.headers);
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       const errorMessage = err instanceof Error ? err.message : String(err);

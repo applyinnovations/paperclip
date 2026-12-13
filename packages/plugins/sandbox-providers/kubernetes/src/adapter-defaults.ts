@@ -92,7 +92,11 @@ export function getAdapterDefaults(
   registry?: readonly AdapterRegistryEntry[],
 ): AdapterDefaults {
   if (registry && registry.length > 0) {
-    const entry = registry.find((e) => e.adapterType === adapterType);
+    const entry =
+      registry.find((e) => e.adapterType === adapterType) ??
+      (adapterType.startsWith("paperclip_runner_")
+        ? registry.find((e) => e.adapterType === "paperclip_runner")
+        : undefined);
     if (!entry) {
       throw new Error(`Adapter "${adapterType}" is not in the configured adapter registry`);
     }

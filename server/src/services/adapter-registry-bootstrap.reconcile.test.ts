@@ -2,13 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 
 const setAdapterDisabled = vi.fn();
 
-vi.mock("../adapters/registry.js", async (orig) => ({
-  ...(await orig()),
-  listServerAdapters: () => [
+const installedAdapters = vi.hoisted(() => ({
+  list: [
     { type: "claude_local" },
     { type: "opencode_local" },
     { type: "pi_local" },
-  ],
+  ] as Array<{ type: string }>,
+}));
+
+vi.mock("../adapters/registry.js", async (orig) => ({
+  ...(await orig()),
+  listServerAdapters: () => installedAdapters.list,
 }));
 
 vi.mock("./adapter-plugin-store.js", () => ({
@@ -40,5 +44,40 @@ describe("reconcileAdapterAvailability", () => {
     expect(() =>
       reconcileAdapterAvailability([{ adapterType: "ghost_adapter", enabled: true }]),
     ).toThrow(/no installed adapter: ghost_adapter/);
+  });
+
+  it("accepts harness-specific paperclip_runner_<harness> keys when paperclip_runner is installed", () => {
+    setAdapterDisabled.mockReset();
+    const prev = installedAdapters.list;
+    installedAdapters.list = [...prev, { type: "paperclip_runner" }];
+    try {
+      const result = reconcileAdapterAvailability([
+        { adapterType: "paperclip_runner", enabled: true },
+        { adapterType: "paperclip_runner_codex", enabled: true },
+        { adapterType: "paperclip_runner_claude", enabled: true },
+        { adapterType: "paperclip_runner_antigravity", enabled: true },
+      ]);
+      expect(result.enabled).toEqual(["paperclip_runner"]);
+      expect(result.disabled.sort()).toEqual(["claude_local", "opencode_local", "pi_local"]);
+
+      // Unknown non-runner adapters still fail startup validation.
+      expect(() =>
+        reconcileAdapterAvailability([
+          { adapterType: "paperclip_runner_codex", enabled: true },
+          { adapterType: "ghost_adapter", enabled: true },
+        ]),
+      ).toThrow(/no installed adapter: ghost_adapter/);
+    } finally {
+      installedAdapters.list = prev;
+    }
+  });
+
+  it("rejects paperclip_runner_<harness> keys when paperclip_runner itself is not installed", () => {
+    setAdapterDisabled.mockReset();
+    expect(() =>
+      reconcileAdapterAvailability([
+        { adapterType: "paperclip_runner_codex", enabled: true },
+      ]),
+    ).toThrow(/no installed adapter: paperclip_runner_codex/);
   });
 });

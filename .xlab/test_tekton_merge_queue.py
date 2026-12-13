@@ -3,9 +3,10 @@
 Verifies `.tekton/pull-request.yaml` (`test-affected-`) and
 `.tekton/fork-guard.yaml` (`fork-guard-`):
   1. Both manifests declare the exact PaC-verified `on-cel-expression` trigger
-     (ready PRs into `xlab`, `/retest`/`/test` comments via `has(body.pull_request)`,
-     and `gh-readonly-queue/xlab/*` merge-queue pushes) and drop legacy
-     `on-event` / `on-target-branch` annotations.
+     (ready PRs targeting any branch including stacked PRs, `/retest`/`/test`
+     comments via `has(body.pull_request)`, and `gh-readonly-queue/xlab/*`
+     merge-queue pushes) and drop legacy `on-event` / `on-target-branch`
+     annotations.
   2. Both manifests preserve PaC & cluster admission invariants
      (`cancel-in-progress: "true"`, `target-namespace: tekton-buildkit`, zero
      PVCs, central `tekton-buildkit/nix-v1` with `git-auth` only in
@@ -52,7 +53,7 @@ REQUIRED_CHECK_MANIFESTS = (
 )
 
 EXPECTED_ON_CEL_EXPRESSION = (
-    '(target_branch == "xlab" && event == "pull_request"'
+    '(event == "pull_request"'
     " && !(has(body.pull_request) && body.pull_request.draft))"
     ' || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))'
 )
@@ -201,6 +202,7 @@ class MergeQueueBaseRefResolutionTest(unittest.TestCase):
             self.seed,
             ".xlab/patches/good-change.md",
             "# Good change\n\n- Branch: `fix/good-change` ([#42](https://example.invalid/42))\n"
+            "- Disposition: keep-minimal\n"
             "- Upstream status: Not yet offered\n\nGeneric fix.\n",
         )
         run_git(self.seed, "add", "-A")

@@ -55,18 +55,26 @@ follow-up to offer it.
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
-   `.xlab/tekton/test-full.yaml` runs it nightly on `xlab`, as upstream's CI
-   shards packed into the lanes of
+   [tekton/test-full.yaml](tekton/test-full.yaml) runs it nightly on `xlab`,
+   as upstream's CI shards packed into the lanes of
    [full-test-lanes.txt](full-test-lanes.txt) (one pod each, at most 3 at
    once; run one with
-   `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
-   shipping. Run the
+   `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`). It is not a Pipelines-as-Code
+   pipeline: deployments' `paperclip-test-full-trigger` CronJob creates its
+   run for `xlab`'s HEAD, so it never holds one of this repository's PaC
+   slots, and CI check pods (priority class `ci-check`) may evict its lanes
+   (`ci-background`) when they need the room. Its run is the `test-full-*`
+   PipelineRun in `tekton-buildkit` labelled `ci.xlab.now/revision=<sha>`;
+   a failure raises `PaperclipFullTestsFailed`. Check it before shipping
+   (see [One promotion pipeline](#one-promotion-pipeline)). Run the
    PR checks locally with
    `CI_TEST_SCOPE=changed CI_BASE_REF=origin/xlab nix develop ./.xlab --command .xlab/ci.sh`.
    In Tekton, `ci.sh` first makes the nixos/nix image look like upstream's
    Ubuntu runner (FHS loader, the toolchain in `/usr/bin`, an unprivileged
    test user under a child reaper) rather than editing upstream's tests.
    When a test fails only in our CI, fix that environment first.
+   A PR stacked on another PR's branch gets both checks too, run against
+   `xlab`: it is tested as the whole stack it would bring in.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
@@ -79,10 +87,16 @@ follow-up to offer it.
 
    - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
    - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
+   - Disposition: <drop-on-upstream | upstream-pr | decouple-plugin | keep-minimal>
 
    <Why we carry it, as prose. Name related changes by their file, e.g.
    "Extends `per-company-github-apps.md`".>
    ```
+
+   The *Disposition* is what we do with the patch (paperclip-bootstrap
+   `docs/FORK.md`): exactly one of the four values, optionally in backticks
+   and optionally followed by a short rationale on the same line
+   (`` - Disposition: `upstream-pr` — generic, offered upstream ``).
 
    `tekton-xlab / fork-guard-` (below) fails a PR that changes anything
    outside `.xlab/`, `.tekton/` and `OWNERS` without adding, editing or
@@ -99,11 +113,11 @@ follow-up to offer it.
 Every carried patch must be something upstream could merge: generic,
 upstream-quality, and knowing nothing about this deployment. A system checks
 that, not a reviewer's memory: `.tekton/fork-guard.yaml` runs
-`.xlab/fork_guard.py check` on every pull request into `xlab` as
+`.xlab/fork_guard.py check` on every pull request as
 `tekton-xlab / fork-guard-`. The script and its deny-list come from a
-separate checkout of the target branch, never the pull request's, so a pull
-request cannot loosen the check it is held to; a change to either applies
-from the PR after the one that merges it.
+separate checkout of `xlab`, never the pull request's or the branch it
+targets, so a pull request cannot loosen the check it is held to; a change to
+either applies from the PR after the one that merges it.
 
 Relative to the PR's merge base with `xlab`, it fails when the PR:
 
@@ -137,9 +151,14 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    brings upstream's changes, and the intake PR is reviewed by its labels.
    Every PR, intake or not, also fails when an added or edited file under
    `.xlab/patches/` is not `<slug>.md` with a `[a-z0-9-]+` slug, does not have
-   exactly one `# ` title, or lacks a non-empty `Branch:` or
-   `Upstream status:` line, and when it brings back the retired
-   `.xlab/PATCHES.md` (see the recipe below). Patch files are read with
+   exactly one `# ` title, lacks a non-empty `Branch:` or
+   `Upstream status:` line, or does not have exactly one `Disposition:` line
+   whose value is `drop-on-upstream`, `upstream-pr`, `decouple-plugin` or
+   `keep-minimal` (optionally in backticks, optionally followed by a
+   rationale), and when it brings back the retired
+   `.xlab/PATCHES.md` (see the recipe below). Records the PR does not add or
+   edit are not checked, so a record from before the `Disposition:` line
+   needs one only when a PR next edits it. Patch files are read with
    `git show` as data and never executed.
 
 Run it locally before opening the PR (it fetches upstream's tags and `master`
@@ -177,7 +196,8 @@ merges `xlab`. Resolve it this way:
 
 1. Take the deletion: `git rm .xlab/PATCHES.md`.
 2. Move your row into `.xlab/patches/<slug>.md` in the format above (*Change*
-   becomes the title, *Branch* and *Upstream status* become the two lines,
+   becomes the title, *Branch* and *Upstream status* become two of the lines,
+   plus a *Disposition* line,
    *Why we carry it* becomes the prose). If your row changed an existing row,
    edit that change's file instead.
 3. Commit the merge and run

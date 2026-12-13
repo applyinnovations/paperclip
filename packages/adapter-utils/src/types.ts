@@ -197,6 +197,8 @@ export interface AdapterRuntimeMcpServer {
   url: string;
   token: string;
   connectionId: string;
+  /** How long the client should allow the server to start (MCP initialize and tool listing); client default if unset. */
+  startupTimeoutSec?: number;
 }
 
 export interface AdapterRuntimeMcpAccess {
@@ -672,7 +674,7 @@ export interface PaperclipQuestion {
   /** Editable starting text, never an implicit or submitted answer. Text mode only. */
   initialText?: string;
   options?: PaperclipQuestionOption[];
-  customAnswer?: { enabled: true; label?: string; placeholder?: string };
+  customAnswer?: { enabled: boolean; label?: string; placeholder?: string };
   textValidation?: {
     minLength?: number;
     maxLength?: number;

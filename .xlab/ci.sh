@@ -168,13 +168,13 @@ EOF
   for dir in "${path_dirs[@]}"; do
     case $dir in /nix/store/*) ;; *) continue ;; esac
     for bin in "$dir"/*; do
-      name=${bin##*/}
+      bin_name=${bin##*/}
       if [ -x "$bin" ] && [ ! -d "$bin" ]; then
-        if [ ! -e "/usr/bin/$name" ] && [ ! -L "/usr/bin/$name" ]; then
-          ln -s "$bin" "/usr/bin/$name"
+        if [ ! -e "/usr/bin/$bin_name" ] && [ ! -L "/usr/bin/$bin_name" ]; then
+          ln -s "$bin" "/usr/bin/$bin_name"
         fi
-        if $link_bin && [ ! -e "/bin/$name" ] && [ ! -L "/bin/$name" ]; then
-          ln -s "$bin" "/bin/$name"
+        if $link_bin && [ ! -e "/bin/$bin_name" ] && [ ! -L "/bin/$bin_name" ]; then
+          ln -s "$bin" "/bin/$bin_name"
         fi
       fi
     done
@@ -187,18 +187,21 @@ fi
 
 # Runs and times a command, returning its status: under set -e a failed step
 # still ends the script, and `step ... || ...` can carry on past it.
+# Not `local name`: nix develop exports name=nix-shell-env, and a local of an
+# exported name stays exported, so every step's command saw name=test and
+# the run-failure redactor masked "test" in file names (APP-1694).
 step() {
-  local name=$1; shift
+  local step_name=$1; shift
   local start=$SECONDS status=0
-  ci_current_step=$name
-  echo "::: ${name}"
+  ci_current_step=$step_name
+  echo "::: ${step_name}"
   "$@" || status=$?
   if [ "$status" = 0 ]; then
-    echo "::: ${name} done in $((SECONDS - start))s"
+    echo "::: ${step_name} done in $((SECONDS - start))s"
     ci_current_step=""
   else
-    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
-    ci_failed_step=$name
+    echo "::: ${step_name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$step_name
     ci_failed_code=$status
   fi
   return "$status"
@@ -207,18 +210,20 @@ step() {
 # Like step(), but also tees stdout+stderr to a log file so the failure digest
 # can parse Vitest terminal output and crash excerpts even when no JSON report
 # was written (e.g., lane shards, full-suite runs, or early runner crashes).
+# Same reason as step(): avoid `local name` so an exported Nix `name` variable
+# is never overwritten and leaked into test commands (APP-1694).
 run_step_logged() {
-  local name=$1 log_file=$2; shift 2
+  local step_name=$1 log_file=$2; shift 2
   local start=$SECONDS status=0
-  ci_current_step=$name
-  echo "::: ${name}"
+  ci_current_step=$step_name
+  echo "::: ${step_name}"
   "$@" 2>&1 | tee "$log_file" || status=$?
   if [ "$status" = 0 ]; then
-    echo "::: ${name} done in $((SECONDS - start))s"
+    echo "::: ${step_name} done in $((SECONDS - start))s"
     ci_current_step=""
   else
-    echo "::: ${name} failed with exit code ${status} after $((SECONDS - start))s"
-    ci_failed_step=$name
+    echo "::: ${step_name} failed with exit code ${status} after $((SECONDS - start))s"
+    ci_failed_step=$step_name
     ci_failed_code=$status
   fi
   return "$status"
@@ -286,6 +291,16 @@ prepare_test_user() {
     return 0
   fi
   test_user_prepared=true
+  # Nix stdenv and CI-wrapper variables whose short values (name=nix-shell-env,
+  # outputs=out, IN_NIX_SHELL=impure, NIX_BUILD_CORES=<node cores>,
+  # XLAB_DEV_SHELL=full/js, CI_TEST_SCOPE, CI_TEST_LANE, ...) are redacted as
+  # whole tokens by collectHostEnvironmentTokenSecrets (APP-1694).
+  local ci_env_unsets=(
+    -u name -u outputs -u IN_NIX_SHELL -u NIX_BUILD_CORES
+    -u XLAB_DEV_SHELL -u CI_TEST_SCOPE -u CI_TEST_LANE
+    -u CI_TEST_SHARD_TOTAL -u CI_TEST_SHARD_INDEX -u CI_WORKSPACE_CONCURRENCY
+    -u CI_BASE_REF
+  )
   if $fhs_ci; then
     # Embedded Postgres' bundled ICU needs the distribution's libstdc++; its
     # binaries search their own lib directory ($ORIGIN/../lib) first.
@@ -321,7 +336,13 @@ prepare_test_user() {
     # step does, and some tests wait for a killed child to disappear. The
     # tests also run without the compiler variables the Nix shell exports
     # (AR=ar, CC=gcc, ...): Ubuntu sets none, and the redactor masks their
-    # short values inside unrelated strings.
+    # short values inside unrelated strings. The same goes for the stdenv and
+    # CI-wrapper variables (name=nix-shell-env, outputs=out,
+    # IN_NIX_SHELL=impure, NIX_BUILD_CORES=<the node's cores>,
+    # XLAB_DEV_SHELL=full/js, CI_TEST_SCOPE, CI_TEST_LANE, ...): the redactor
+    # masks short host values as whole tokens, so on rigel NIX_BUILD_CORES=24
+    # turned "@types+node@24.13.3" into "@types+node@***REDACTED***.13.3"
+    # (APP-1694).
     # nix-v1 mounts its scratch volume at /tmp, so the tests' temporary
     # directories sit on a different filesystem from /. Git then stops its
     # repository search at /tmp and reports "not a git repository (or any
@@ -331,13 +352,16 @@ prepare_test_user() {
     # as it would there.
     as_test_user=(env -u AR -u AS -u CC -u CXX -u LD -u NM -u OBJCOPY -u OBJDUMP
       -u RANLIB -u READELF -u SIZE -u STRINGS -u STRIP
+      "${ci_env_unsets[@]}"
       HOME="$test_root/home" TMPDIR="$test_root/tmp" GIT_DISCOVERY_ACROSS_FILESYSTEM=1
       "${postgres_tmpfs[@]}"
       setpriv --reuid=1000 --regid=1000 --clear-groups -- tini -s --)
   else
     if shm_fits_test_postgres; then
       echo "::: using /dev/shm for embedded Postgres test clusters"
-      as_test_user=(env PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+      as_test_user=(env "${ci_env_unsets[@]}" PAPERCLIP_TEST_POSTGRES_TMPFS=1 GIT_DISCOVERY_ACROSS_FILESYSTEM=1)
+    else
+      as_test_user=(env "${ci_env_unsets[@]}")
     fi
   fi
 }
@@ -446,6 +470,13 @@ sys.exit(0 if any(not ci_scope.is_non_code_path(p) for p in paths) else 1)
   needs_runner_rust=$(jq -r '.needs_runner_rust' <<<"$scope_json")
 fi
 
+# Restore the pnpm store published to niks3 and install the way
+# `.xlab/dev.sh install` does (.xlab/pnpm_install.sh): after an exact restore
+# pnpm installs offline without lifecycle scripts and
+# .xlab/postinstall_fast.mjs runs them in parallel; on a partial restore or a
+# miss it is the plain frozen-lockfile install (APP-3537).
+# shellcheck source=pnpm_install.sh
+. .xlab/pnpm_install.sh
 if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
   # In Tekton (nix-v1) the checkout is a 10Gi emptyDir and /tmp is the 20Gi
   # scratch volume. A PR that changes pnpm-lock.yaml restores the old store
@@ -459,14 +490,39 @@ if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
     default_store_dir=$PWD/.xlab/.cache/pnpm-store
   fi
   export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"
-  if ! step pnpm-cache .xlab/pnpm_cache.sh restore --fallback-ok "$npm_config_store_dir"; then
+  # xlab_pnpm_restore logs and returns 0 on a miss or error; the guard keeps a
+  # restore problem from ever being reported as the CI failure.
+  if ! step pnpm-cache xlab_pnpm_restore "$npm_config_store_dir"; then
     ci_current_step=""
     ci_failed_step=""
     ci_failed_code=0
     echo "::: pnpm-cache: restore failed; continuing with plain pnpm install" >&2
   fi
 fi
-step install pnpm install --frozen-lockfile --prefer-offline
+step install xlab_pnpm_install
+
+# Disk and memory the restored store costs the pod (APP-3537): the store and
+# what node_modules adds on top of it (copied rather than hard-linked when the
+# store is on /tmp scratch in Tekton), free space on the checkout's volume, and
+# the cgroup's peak memory so far.
+report_install_resources() {
+  local store=${npm_config_store_dir:-} store_mib="-" nm_mib="-" free_mib="-" peak_mib="-" peak bytes
+  # One du over both: node_modules files hard-linked from the store count
+  # once, under the store, as they do on disk.
+  if [ -n "$store" ] && [ -d "$store" ] && [ -d node_modules ]; then
+    { read -r store_mib _; read -r nm_mib _; } < <(du -sm "$store" node_modules 2>/dev/null || true)
+  fi
+  free_mib=$(df -Pm . 2>/dev/null | awk 'NR==2 {print $4}' || true)
+  for peak in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
+    bytes=$(cat "$peak" 2>/dev/null || true)
+    if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+      peak_mib=$((bytes / 1048576))
+      break
+    fi
+  done
+  echo "::: install resources: restore=${XLAB_PNPM_RESTORE_STATUS:-none} store=${store_mib:--}MiB node_modules_extra=${nm_mib:--}MiB volume_free=${free_mib:--}MiB memory_peak=${peak_mib}MiB"
+}
+report_install_resources || true
 step preflight pnpm run preflight:workspace-links
 
 declare -A standalone_installed=()
@@ -478,6 +534,8 @@ other_workspace_tests=()
 runner_pkg_tests=()
 runner_e2e_tests=()
 runner_e2e_node_tests=()
+root_node_tests=()
+script_node_tests=()
 declare -A standalone_tests=()
 partition_changed_tests() {
   local members file dir
@@ -487,11 +545,14 @@ partition_changed_tests() {
   runner_pkg_tests=()
   runner_e2e_tests=()
   runner_e2e_node_tests=()
+  root_node_tests=()
+  script_node_tests=()
   standalone_tests=()
   for file in "${tests[@]}"; do
-    # tests/runner-e2e and packages/paperclip-runner are not root vitest
-    # projects (vitest.config.ts omits them), so the root run drops their
-    # files (APP-1274 / APP-4152). Run each under its own config.
+    # tests/runner-e2e, packages/paperclip-runner, and scripts/ are not root
+    # vitest projects (vitest.config.ts omits them), so the root run drops
+    # their files (APP-1274 / APP-4152 / APP-4906). Run each under its own
+    # runner.
     case $file in
       packages/paperclip-runner/*)
         runner_pkg_tests+=("${file#packages/paperclip-runner/}")
@@ -505,10 +566,22 @@ partition_changed_tests() {
         fi
         continue
         ;;
+      scripts/*)
+        if grep -qE "from ['\"]node:test['\"]" "$file"; then
+          script_node_tests+=("$file")
+          continue
+        fi
+        ;;
     esac
     dir=$(dirname "$file")
     while [ "$dir" != . ] && [ ! -f "$dir/package.json" ]; do dir=$(dirname "$dir"); done
-    if [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
+    # node:test files outside every package (scripts/__tests__ and the like)
+    # belong to no vitest project: vitest given only those exits "No test
+    # files found" (APP-3300). They run under node, as test:release-registry
+    # runs them.
+    if [ "$dir" = . ] && grep -qE "from ['\"]node:test['\"]" "$file"; then
+      root_node_tests+=("$file")
+    elif [ "$dir" != . ] && ! printf '%s\n' "${members[@]}" | grep -qxF "$PWD/$dir"; then
       standalone_tests[$dir]+="${file#"$dir"/}"$'\n'
     elif [[ "$file" == server/* ]]; then
       server_tests+=("$file")
@@ -523,6 +596,8 @@ partition_changed_tests() {
       runner_pkg_tests=()
       runner_e2e_tests=()
       runner_e2e_node_tests=()
+      root_node_tests=()
+      script_node_tests=()
       standalone_tests=()
     fi
     echo "::: test shard ${shard_index}/${shard_total}: server=${#server_tests[@]} workspaces=${#other_workspace_tests[@]}"
@@ -601,6 +676,26 @@ run_changed_vitest_suites() {
       return "$rc"
     fi
   fi
+  if [ ${#root_node_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-root-node.log"
+    rc=0
+    run_step_logged "test root node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${root_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#script_node_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-scripts-node.log"
+    rc=0
+    run_step_logged "test scripts node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${script_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
   if [ ${#standalone_tests[@]} -gt 0 ]; then
     local dir safe_dir
     local -a files=()
@@ -646,9 +741,9 @@ run_scoped_static_and_build() {
   local rc=0
 
   record_static_failure() {
-    local name=$1 code=$2
+    local step_name=$1 code=$2
     if [ -n "$step_file" ]; then
-      printf '%s\n' "$name" >"$step_file"
+      printf '%s\n' "$step_name" >"$step_file"
     fi
     return "$code"
   }
@@ -879,6 +974,10 @@ elif [ "$scope" = lane ]; then
   # graph cold can cross the 30s hookTimeout on a shared node. Read by
   # server/vitest.config.ts.
   export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-60000}"
+  # Same for a test: heartbeat-stale-queue-invalidation's serialized issue
+  # claims take ~5s idle and 9-15s loaded, and cross 30s on the shared node
+  # (pr-test-full-l65ds). Lanes only; local and PR runs keep 30s.
+  export PAPERCLIP_VITEST_TEST_TIMEOUT_MS="${PAPERCLIP_VITEST_TEST_TIMEOUT_MS:-60000}"
   # Upstream's dot-runner.test.ts builds release paperclip-runnerd in its
   # beforeAll, with a 300s limit. The build step above compiled it as root;
   # the shards run as the test user, with their own HOME (cargo registry) and

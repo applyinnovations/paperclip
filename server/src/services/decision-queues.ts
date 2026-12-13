@@ -84,7 +84,7 @@ export const DECISION_QUEUE_SEEDS: readonly SeedDefinition[] = [
   {
     key: "questions",
     title: "Questions",
-    description: "Structured questions waiting for a board response.",
+    description: "Structured questions waiting for a user response.",
     rules: [{
       key: "ask-user-questions",
       signal: "ask_user_questions",
@@ -280,6 +280,14 @@ async function sourceIssueId(
       const row = await db.select({ id: joinRequests.id })
         .from(joinRequests)
         .where(and(eq(joinRequests.companyId, companyId), eq(joinRequests.id, sourceId)))
+        .then((rows) => rows[0] ?? null);
+      return { exists: Boolean(row), issueId: null };
+    }
+    // A connection-wide notice: board-only, never scoped to the source run's issue.
+    case "ai_connection_limit": {
+      const row = await db.select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceId)))
         .then((rows) => rows[0] ?? null);
       return { exists: Boolean(row), issueId: null };
     }
