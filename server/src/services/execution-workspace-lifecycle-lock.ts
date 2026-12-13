@@ -52,7 +52,7 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
         Number(rows[0]?.idle_timeout_ms),
         () => work(tx),
       );
-    }),
+    }), { applicationName: "paperclip-workspace-lifecycle-lock" }
   );
   return (projectIds.length || issueIds.length) && source
     ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle)

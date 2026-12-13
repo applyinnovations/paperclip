@@ -304,6 +304,11 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // A long advisory-lock transaction must not borrow the normal pool that its
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
+/** Default `application_name` for a dedicated connection whose caller did not
+ * name its subsystem. Callers should pass their own so `pg_stat_activity`
+ * shows which subsystem holds a lock connection. */
+export const DEFAULT_DEDICATED_DB_APPLICATION_NAME = "paperclip-dedicated-lock";
+const DEDICATED_APPLICATION_NAME_PATTERN = /^paperclip-[a-z0-9-]{1,53}$/;
 const ownedDatabaseListenerFactories = new WeakMap<object, () => Db>();
 
 export const DEDICATED_CONNECTION_IDLE_MAX = 4;
@@ -495,12 +500,18 @@ export function createOwnedDatabaseListener(db: Db): OwnedDatabaseListener {
   };
 }
 
-export type DedicatedDbConnectionOptions = { admitWithoutWaiting?: boolean };
+export type DedicatedDbConnectionOptions = {
+  admitWithoutWaiting?: boolean;
+  /** `application_name` for the connection, `paperclip-<subsystem>`. */
+  applicationName?: string;
+};
 
 export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>,
   options: DedicatedDbConnectionOptions = {}): Promise<T> {
   const set = dedicatedConnectionSets.get(db);
   if (!set) throw new Error("dedicated_connection_requires_create_db");
+  const applicationName = options.applicationName ?? DEFAULT_DEDICATED_DB_APPLICATION_NAME;
+  if (!DEDICATED_APPLICATION_NAME_PATTERN.test(applicationName)) throw new Error("dedicated_connection_invalid_application_name");
   await admitDedicatedConnection(set, options.admitWithoutWaiting === true || holdsLiveDedicatedOrTransaction(set));
   const hold: DedicatedConnectionHold = { set, active: true };
   let dedicated: Db | undefined;
