@@ -14,14 +14,15 @@ kind: PipelineRun
 metadata:
   generateName: fork-guard-
   annotations:
-    # Ready pull requests targeting xlab (plus /retest and /test comments,
-    # which arrive with event "pull_request" and an issue_comment body without
-    # pull_request: has() prevents CEL evaluation failure), and GitHub
-    # merge-queue pushes (gh-readonly-queue/xlab/*, reported as push; each
-    # queue entry has its own branch so cancel-in-progress never cancels a
-    # sibling speculative entry). Direct pushes to xlab are excluded.
+    # Ready pull requests targeting any branch (including stacked PRs, always
+    # checked against xlab; plus /retest and /test comments, which arrive with
+    # event "pull_request" and an issue_comment body without pull_request: has()
+    # prevents CEL evaluation failure), and GitHub merge-queue pushes
+    # (gh-readonly-queue/xlab/*, reported as push; each queue entry has its own
+    # branch so cancel-in-progress never cancels a sibling speculative entry).
+    # Direct pushes to xlab are excluded.
     pipelinesascode.tekton.dev/on-cel-expression: |
-      (target_branch == "xlab" && event == "pull_request" && !(has(body.pull_request) && body.pull_request.draft)) || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))
+      (event == "pull_request" && !(has(body.pull_request) && body.pull_request.draft)) || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
