@@ -217,6 +217,7 @@ import {
   buildReferencedProjectRunObservability,
   assertGitSensitiveAdapterWorkspaceValid,
   createHeartbeatWorkspaceResolver,
+  publishInheritedExecutionWorkspaceFallbackNotice,
 } from "./heartbeat/workspaces.js";
 export {
   WorkspaceValidationFailure,
@@ -3140,6 +3141,7 @@ export function heartbeatService(
         existingExecutionWorkspace,
         nativeRecoveryExecutionWorkspaceId,
         workspaceReuseRequest,
+        inheritedWorkspaceFallback,
         requestedShouldReuseExisting,
         reusableExistingExecutionWorkspace,
         requestedReusableExecutionWorkspaceConfig,
@@ -3180,6 +3182,8 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      await publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: inheritedWorkspaceFallback, companyId: agent.companyId,
+        issueId, runId: run.id, persistedExecutionWorkspaceId: persistedExecutionWorkspace?.id, issuesSvc });
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,

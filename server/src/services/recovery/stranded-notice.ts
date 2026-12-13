@@ -99,6 +99,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: "Preparing the task's files was stopped, so no agent work started. Press Retry to start it again." },
 };
 
+const PRE_START_FAILURE_CODES = new Set(["setup_failed", "workspace_validation_failed"]);
+
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
@@ -463,7 +465,15 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
   const fallbackBody = input.fallbackBody?.trim();
   const honest = (text: string) => input.retryOffered === false ? withoutRetryInstruction(text) : text;
-  const body = honest(seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY));
+  const baseBody = seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY);
+  // APP-3029: a run that failed before the agent started carries its cause and
+  // remediation in its error. Put it in the body so the block explains itself.
+  const preStartFailure = !workspaceScan && !SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""]
+    && PRE_START_FAILURE_CODES.has(input.sourceRun?.errorCode?.trim() ?? "")
+    ? input.sourceRun?.errorSummary?.trim() : null;
+  const body = honest(preStartFailure
+    ? `${baseBody}\n\nThe latest run failed before the agent started: ${preStartFailure}`
+    : baseBody);
   const title =
     STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[input.sourceRun?.errorCode?.trim() ?? ""] ??
     seed?.title ??
