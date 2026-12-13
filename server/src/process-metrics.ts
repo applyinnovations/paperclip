@@ -40,9 +40,14 @@
  * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
  *   registered and 0 while discovery keeps failing (the server starts anyway
  *   and retries), so alerting catches a provider that stays down.
+ * - `paperclip_ai_usage_*`, unified AI provider quota utilization, reset time,
+ *   freshness, check failure counts/state, and burn-rate projections labelled
+ *   by `provider`, opaque `account_id` (never email), `company_slug`, and
+ *   `window_id` (APP-6361).
  *
- * Metrics are process-level only. No label carries company, user, or issue
- * data; plugin workers are labelled by their plugin id.
+ * Process metrics avoid PII (no emails, user names, or issue titles); delivery
+ * lifecycle and AI usage metrics carry low-cardinality company identifiers
+ * (`company`/`company_slug`) and opaque account IDs.
  */
 import { readFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -57,6 +62,8 @@ import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
+import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
+import type { AiUsageStore } from "./services/ai-usage-store.js";
 
 export interface PluginWorkerProcessInfo {
   pluginId: string;
@@ -87,6 +94,8 @@ export interface ProcessMetricsSources {
   bundledPluginKeys?: () => readonly string[];
   /** Diagnostics of the started plugin job scheduler, or null before it starts. */
   pluginJobScheduler?: () => SchedulerDiagnostics | null;
+  /** Optional override for the unified AI usage store (defaults to the process-wide store). */
+  aiUsageStore?: AiUsageStore;
 }
 
 export interface PluginStatusInfo {
@@ -240,6 +249,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerPluginWebhookFailureMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
   registerAuthOidcMetrics(registry);
+  registerAiUsageMetrics(registry, sources.aiUsageStore);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

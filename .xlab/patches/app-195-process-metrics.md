@@ -9,3 +9,7 @@ The server sent no app metrics, so a memory step showed only as container RSS, w
 ## Checkpoint `f91e05406d0c` (APP-1766)
 
 Upstream split `doc/DEVELOPING.md` into focused docs (#21670). The env-var notes now live in a new "Sandbox transfers and process metrics" section of `doc/observability.md`.
+
+## AI Usage Metrics Label Rule Update (APP-6361)
+
+The original `/metrics` "no company labels" rule is relaxed for unified AI provider usage metrics (`paperclip_ai_usage_*`), which carry low-cardinality `company_slug` and opaque `account_id` (never email addresses or user PII) labels so per-company quota alerting and dashboards work on `/metrics`. See `.xlab/patches/app-6361-ai-usage-prometheus-metrics.md`.
