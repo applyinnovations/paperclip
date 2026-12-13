@@ -365,6 +365,10 @@ import {
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
+  mergeSandboxToolCacheConfiguredEnv,
+  prepareSandboxToolCaches,
+} from "./heartbeat/sandbox-tool-caches.js";
+import {
   cleanupGitHubOperationLaunchers,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
@@ -3023,10 +3027,11 @@ export function heartbeatService(
       if (!executionConfiguration.prepared) return;
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-        resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
+        resolvedConfig, secretKeys, secretManifest,
         runtimeSkillEntries, nativeRunnerPreparationSpans, agentIdentity, observability,
       } = executionConfiguration;
-      let { runtimeConfig } = executionConfiguration;
+      let { runtimeConfig, configuredTaskEnvironment } = executionConfiguration;
+      let sandboxTargetXdgCacheHome: string | undefined;
       const resolvedFailureSecrets = readFailureReportSecrets();
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
@@ -3351,6 +3356,21 @@ export function heartbeatService(
         }
       } else {
         delete context.paperclipScratch;
+        const toolCaches = await timePreparation("sandbox_tool_caches", () => prepareSandboxToolCaches({
+          runId: run.id, target: executionTarget, env: parseObject(runtimeConfig.env),
+        }));
+        runtimeConfig = { ...runtimeConfig, env: toolCaches.env };
+        if (toolCaches.applied) {
+          context.paperclipSandboxToolCaches = { type: "workspace_volume", env: toolCaches.appliedEnv };
+          configuredTaskEnvironment = mergeSandboxToolCacheConfiguredEnv(configuredTaskEnvironment, toolCaches.appliedEnv);
+          sandboxTargetXdgCacheHome = toolCaches.targetXdgCacheHome;
+        } else {
+          delete context.paperclipSandboxToolCaches;
+          sandboxTargetXdgCacheHome = undefined;
+        }
+        if (!toolCaches.applied && toolCaches.reason === "mkdir_failed") {
+          logger.warn({ runId: run.id, detail: toolCaches.detail }, "could not create sandbox tool cache directories; caches stay on /tmp");
+        }
       }
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
@@ -3828,6 +3848,7 @@ export function heartbeatService(
             resolvedConfig,
             resolvedInstanceSettings,
             configuredTaskEnvironment,
+            sandboxTargetXdgCacheHome,
             secretKeys,
             adapterEnv,
             agentIdentity,
