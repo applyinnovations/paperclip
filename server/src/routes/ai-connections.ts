@@ -271,6 +271,16 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     } satisfies AiConnectionList);
   });
   router.get(
+    "/companies/:companyId/ai-connections/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/usage", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoardOrAgent(req);
+      assertCompanyAccess(req, companyId);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ accounts: await service.usageSummary(companyId, responsibleUserForAiRequest(req)!) });
+    },
+  );
+  router.get(
     "/companies/:companyId/ai-connections/:connectionId/usage", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/usage", { personal: true }),
     async (req, res) => {
       const companyId = req.params.companyId as string;

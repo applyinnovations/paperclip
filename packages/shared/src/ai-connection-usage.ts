@@ -74,8 +74,49 @@ export interface AiConnectionUsage {
   lastGood?: AiConnectionUsageLastGood;
 }
 
+export type AiUsageObservationSource = "check" | "run";
+export type AiUsageWindowStatus = "ok" | "stale" | "unavailable";
+
+export interface AiUsageWindowForecast {
+  burnRatePercentPerHour1h: number | null;
+  burnRatePercentPerHour6h: number | null;
+  projectedUsedPercentAtReset: number | null;
+  projectedRunoutAt: string | null;
+  headroomPercent: number | null;
+}
+
+export interface AiUnifiedUsageWindowRecord {
+  provider: AiProvider;
+  /** Opaque stable account identifier (never an email address). */
+  accountId: string;
+  companySlug: string;
+  windowId: string;
+  windowLabel: string;
+  /** 0..100+ when known; null when unknown/unavailable (never coerced to 0). */
+  usedPercent: number | null;
+  resetAt: string | null;
+  observedAt: string;
+  source: AiUsageObservationSource;
+  status: AiUsageWindowStatus;
+  unavailableReason: string | null;
+  forecast: AiUsageWindowForecast;
+}
+
+export interface AiUnifiedAccountUsageSummary {
+  provider: AiProvider;
+  accountId: string;
+  companySlug: string;
+  status: AiUsageWindowStatus;
+  unavailableReason: string | null;
+  lastObservedAt: string | null;
+  lastCheckAt: string | null;
+  lastCheckFailed: boolean;
+  checkFailureCount: number;
+  windows: AiUnifiedUsageWindowRecord[];
+}
+
 export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMethod): boolean {
   return method === "subscription"
-    ? provider === "openai" || provider === "anthropic" || provider === "xai"
+    ? provider === "openai" || provider === "anthropic" || provider === "xai" || provider === "google"
     : provider === "openrouter";
 }

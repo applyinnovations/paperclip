@@ -56,7 +56,7 @@ describe("connection usage probes", () => {
     expect(result.limits[3].scope).toBe("seven_day_oauth_apps");
     expect(result.overage).toMatchObject({ enabled: true, available: null, remaining: 4000, unit: "cents" });
     expect(request).toHaveBeenCalledWith("https://api.anthropic.com/api/oauth/usage", expect.objectContaining({
-      headers: { Authorization: "Bearer claude-selected-secret", "anthropic-beta": "oauth-2025-04-20" },
+      headers: { Authorization: "Bearer claude-selected-secret", "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code" },
     }));
   });
 
@@ -243,5 +243,113 @@ describe("connection usage probes", () => {
   it("bounds provider response bytes", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(" ".repeat(256 * 1024 + 1)));
     expect(await probeAiConnectionUsage({ provider: "anthropic", method: "subscription" }, "token", { request })).toMatchObject({ status: "error", errorCode: "invalid_response" });
+  });
+
+  it("refreshes Google OAuth token and parses Antigravity quota buckets", async () => {
+    const googleCred = JSON.stringify({
+      client_id: "google-client-id",
+      client_secret: "google-client-secret",
+      refresh_token: "google-refresh-secret",
+      token_uri: "https://oauth2.googleapis.com/token",
+      project_id: "stored-proj",
+    });
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      const target = String(url);
+      if (target === "https://oauth2.googleapis.com/token") {
+        expect(init?.method).toBe("POST");
+        expect(String(init?.body)).toContain("grant_type=refresh_token");
+        expect(String(init?.body)).toContain("refresh_token=google-refresh-secret");
+        return new Response(JSON.stringify({ access_token: "fresh-google-access" }), { status: 200 });
+      }
+      if (target === "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist") {
+        expect(init?.headers).toMatchObject({
+          Authorization: "Bearer fresh-google-access",
+          "User-Agent": "antigravity",
+        });
+        return new Response(JSON.stringify({ paidTier: { name: "g1-pro-tier" }, cloudaicompanionProject: "live-proj" }), { status: 200 });
+      }
+      if (target === "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary") {
+        expect(init?.headers).toMatchObject({
+          Authorization: "Bearer fresh-google-access",
+          "User-Agent": "antigravity",
+        });
+        expect(init?.body).toBe(JSON.stringify({ project: "live-proj" }));
+        return new Response(JSON.stringify({
+          groups: [
+            {
+              buckets: [
+                { bucketId: "gemini-2.5-pro", remainingFraction: 0.725, resetTime: "2026-12-14T00:00:00Z" },
+                { bucketId: "gemini-2.5-flash", remainingFraction: 0.1, resetTime: "2026-12-14T06:00:00Z" },
+              ],
+            },
+          ],
+        }), { status: 200 });
+      }
+      throw new Error(`unexpected URL ${target}`);
+    });
+
+    const result = await probeAiConnectionUsage({ provider: "google", method: "subscription" }, googleCred, { request });
+    expect(result.status).toBe("ok");
+    expect(result.source).toBe("google_cloudcode_antigravity");
+    expect(result.planType).toBe("g1-pro-tier");
+    expect(result.limits).toHaveLength(2);
+    expect(result.limits[0]).toMatchObject({
+      id: "gemini-2.5-pro",
+      usedPercent: 27.5,
+      remainingPercent: 72.5,
+      resetsAt: "2026-12-14T00:00:00.000Z",
+    });
+    expect(result.limits[1]).toMatchObject({
+      id: "gemini-2.5-flash",
+      usedPercent: 90,
+      remainingPercent: 10,
+      resetsAt: "2026-12-14T06:00:00.000Z",
+    });
+    expect(JSON.stringify(result)).not.toContain("google-refresh-secret");
+    expect(JSON.stringify(result)).not.toContain("fresh-google-access");
+  });
+
+  it("falls back to cloudcode-pa.googleapis.com when daily-cloudcode-pa is unavailable", async () => {
+    const googleCred = JSON.stringify({
+      client_id: "cid",
+      refresh_token: "rtok",
+    });
+    const request = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: "atok" }), { status: 200 });
+      }
+      if (target.startsWith("https://daily-cloudcode-pa.googleapis.com/")) {
+        return new Response("{}", { status: 503 });
+      }
+      if (target === "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist") {
+        return new Response("{}", { status: 500 });
+      }
+      if (target === "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary") {
+        return new Response(JSON.stringify({
+          groups: [{ buckets: [{ bucketId: "gemini-pro", remainingFraction: 0.5, resetTime: "2026-12-14T00:00:00Z" }] }],
+        }), { status: 200 });
+      }
+      throw new Error(`unexpected URL ${target}`);
+    });
+
+    const result = await probeAiConnectionUsage({ provider: "google", method: "subscription" }, googleCred, { request });
+    expect(result.status).toBe("ok");
+    expect(result.limits).toHaveLength(1);
+    expect(result.limits[0]).toMatchObject({ id: "gemini-pro", usedPercent: 50 });
+  });
+
+  it("fails closed (never 0%) when Google returns empty or malformed buckets", async () => {
+    const googleCred = JSON.stringify({ client_id: "cid", refresh_token: "rtok" });
+    const request = vi.fn<typeof fetch>(async (url) => {
+      const target = String(url);
+      if (target === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: "atok" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ groups: [{ buckets: [] }] }), { status: 200 });
+    });
+
+    const result = await probeAiConnectionUsage({ provider: "google", method: "subscription" }, googleCred, { request });
+    expect(result).toMatchObject({ status: "error", errorCode: "invalid_response", limits: [], overage: null });
   });
 });

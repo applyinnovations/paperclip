@@ -13,6 +13,7 @@ import {
   adapterAuthSessions,
   aiProviderDefaults,
   agents,
+  companies,
   heartbeatRuns,
   companyMemberships,
   companySecrets,
@@ -38,6 +39,7 @@ import {
   type AiManagedConnectionSummary,
   type AiConnectionAccountIdentity,
   type AiConnectionUsage,
+  type AiUnifiedAccountUsageSummary,
   type CreateAiConnection,
   type AiConnectionLoginIntent,
 } from "@paperclipai/shared";
@@ -50,6 +52,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { aiConnectionUsageCache, aiConnectionUsageCacheKey, probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
+import { aiUsageStore, normalizeCompanySlug, unifiedAccountToLastGood } from "./ai-usage-store.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
@@ -255,6 +258,13 @@ export function aiConnectionService(db: Db) {
     const [grant] = await db.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, grantId)));
     return grant ? aiConnectionUsageCache.peek(await usageCacheKey(companyId, grant)) : undefined;
   }
+  async function companySlugFor(companyId: string): Promise<string> {
+    const [company] = await db
+      .select({ issuePrefix: companies.issuePrefix, name: companies.name })
+      .from(companies)
+      .where(eq(companies.id, companyId));
+    return normalizeCompanySlug(company ? { ...company, id: companyId } : { id: companyId });
+  }
   /**
    * On-demand account observation for either runner; never probes ambient CLI auth.
    * Reads through the shared usage cache, so callers share provider calls and backoff.
@@ -270,14 +280,35 @@ export function aiConnectionService(db: Db) {
     if (!supportsAiConnectionUsage(metadata.provider, metadata.method)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
+    const companySlug = await companySlugFor(companyId);
     // Authorization above runs on every call; only the provider check is shared.
-    return aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
+    const result = await aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
       const value = await credential(row);
       // The credential wait may outlast the check's deadline; never probe after it.
       signal.throwIfAborted();
       const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
-      return { usage: { ...identity, ...usage }, retryAfterMs };
+      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
+      aiUsageStore.recordCheckObservation({
+        provider: metadata.provider,
+        accountId: row.connection.id,
+        companySlug,
+        usage: fullUsage,
+      });
+      return { usage: fullUsage, retryAfterMs };
     });
+    if (result.status !== "ok" && !result.lastGood) {
+      const fallbackLastGood = unifiedAccountToLastGood(
+        aiUsageStore.getAccount(metadata.provider, row.connection.id, companySlug),
+      );
+      if (fallbackLastGood) return { ...result, lastGood: fallbackLastGood };
+    }
+    return result;
+  }
+  /** Unified account + window usage summary (merging on-demand checks and runner run reports). */
+  async function usageSummary(companyId: string, userId: string): Promise<AiUnifiedAccountUsageSummary[]> {
+    if (!(await membership(companyId, userId))) throw forbidden("An active company member is required");
+    const companySlug = await companySlugFor(companyId);
+    return aiUsageStore.listAccounts({ companySlug });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
     audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
@@ -1518,5 +1549,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

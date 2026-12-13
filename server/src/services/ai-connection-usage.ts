@@ -73,18 +73,7 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
   return Number.isFinite(date) ? Math.max(0, date - now) : null;
 }
 
-export async function readUsage(url: string, headers: Record<string, string>, request: typeof fetch): Promise<ObjectValue> {
-  // Fixed origins, no redirects, and a deadline covering headers AND response bytes.
-  const response = await request(url, {
-    headers, redirect: "error", signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    // 429 throttles this check only; it says nothing about the account's own limits.
-    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
-    throw new ProbeFailure(response.status === 401 ? "authentication_required"
-      : response.status === 403 ? "permission_denied" : "provider_unavailable");
-  }
+async function readJsonBody(response: Response): Promise<ObjectValue> {
   // Provider errors and raw responses must never be returned to the caller.
   const reader = response.body?.getReader();
   if (!reader) throw new ProbeFailure("invalid_response");
@@ -107,6 +96,46 @@ export async function readUsage(url: string, headers: Record<string, string>, re
   } finally {
     reader.releaseLock();
   }
+}
+
+export async function readUsage(url: string, headers: Record<string, string>, request: typeof fetch): Promise<ObjectValue> {
+  // Fixed origins, no redirects, and a deadline covering headers AND response bytes.
+  const response = await request(url, {
+    headers, redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    // 429 throttles this check only; it says nothing about the account's own limits.
+    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
+    throw new ProbeFailure(response.status === 401 ? "authentication_required"
+      : response.status === 403 ? "permission_denied" : "provider_unavailable");
+  }
+  return readJsonBody(response);
+}
+
+async function postUsage(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  request: typeof fetch,
+  options: { map400ToAuth?: boolean } = {},
+): Promise<ObjectValue> {
+  const response = await request(url, {
+    method: "POST",
+    headers,
+    body,
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
+    if (response.status === 401 || (options.map400ToAuth && response.status === 400)) {
+      throw new ProbeFailure("authentication_required");
+    }
+    throw new ProbeFailure(response.status === 403 ? "permission_denied" : "provider_unavailable");
+  }
+  return readJsonBody(response);
 }
 
 function parseCredential(credential: string): ObjectValue {
@@ -181,7 +210,9 @@ async function codex(credential: string, request: typeof fetch): Promise<Observa
 
 async function claude(credential: string, request: typeof fetch): Promise<Observation> {
   const body = await readUsage("https://api.anthropic.com/api/oauth/usage", {
-    Authorization: `Bearer ${requireToken(credential)}`, "anthropic-beta": "oauth-2025-04-20",
+    Authorization: `Bearer ${requireToken(credential)}`,
+    "anthropic-beta": "oauth-2025-04-20",
+    "User-Agent": "claude-code",
   }, request);
   const limits: AiConnectionUsageLimit[] = [];
   const labels: Record<string, string> = {
@@ -326,7 +357,146 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
-const probes = { openai: codex, anthropic: claude, xai: grok, openrouter };
+const GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
+const GOOGLE_CLOUDCODE_HOSTS = [
+  "https://daily-cloudcode-pa.googleapis.com",
+  "https://cloudcode-pa.googleapis.com",
+] as const;
+
+function resolveGoogleTokenUri(raw: unknown): string {
+  const value = string(raw);
+  if (!value) return GOOGLE_TOKEN_URI;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "https:" && parsed.hostname === "oauth2.googleapis.com") {
+      return parsed.toString();
+    }
+  } catch {
+    // Fall through to reject non-Google token URIs.
+  }
+  throw new ProbeFailure("authentication_required");
+}
+
+function formatGoogleBucketLabel(bucketId: string): string {
+  const cleaned = bucketId.replace(/[_-]+/g, " ").trim();
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : bucketId;
+}
+
+async function google(credential: string, request: typeof fetch): Promise<Observation> {
+  const auth = parseCredential(credential);
+  const refreshToken = requireToken(auth.refresh_token);
+  const clientId = requireToken(auth.client_id);
+  const clientSecret = string(auth.client_secret);
+  const tokenUri = resolveGoogleTokenUri(auth.token_uri);
+  const storedProjectId = string(auth.project_id);
+
+  const form = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+    client_id: clientId,
+  });
+  if (clientSecret) form.set("client_secret", clientSecret);
+
+  const tokenBody = await postUsage(
+    tokenUri,
+    { "Content-Type": "application/x-www-form-urlencoded" },
+    form.toString(),
+    request,
+    { map400ToAuth: true },
+  );
+  const accessToken = requireToken(tokenBody.access_token);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+    "User-Agent": "antigravity",
+  };
+
+  let summaryBody: ObjectValue | null = null;
+  let planType: string | null = null;
+  let lastError: unknown = null;
+
+  for (let i = 0; i < GOOGLE_CLOUDCODE_HOSTS.length; i++) {
+    const host = GOOGLE_CLOUDCODE_HOSTS[i]!;
+    let projectId = storedProjectId;
+    try {
+      const loadBody = await postUsage(
+        `${host}/v1internal:loadCodeAssist`,
+        headers,
+        JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+        request,
+      );
+      const paidTier = object(loadBody.paidTier);
+      planType = string(paidTier.name) ?? string(paidTier.id) ?? string(loadBody.paidTier) ?? planType;
+      projectId = string(loadBody.cloudaicompanionProject) ?? projectId;
+    } catch (error) {
+      if (error instanceof ProbeFailure && (
+        error.code === "authentication_required" || error.code === "permission_denied" || error.code === "rate_limited"
+      )) {
+        throw error;
+      }
+      // loadCodeAssist is optional; continue to retrieveUserQuotaSummary with stored project_id or {}.
+    }
+
+    try {
+      summaryBody = await postUsage(
+        `${host}/v1internal:retrieveUserQuotaSummary`,
+        headers,
+        JSON.stringify(projectId ? { project: projectId } : {}),
+        request,
+      );
+      break;
+    } catch (error) {
+      lastError = error;
+      if (error instanceof ProbeFailure && (
+        error.code === "authentication_required" || error.code === "permission_denied" || error.code === "rate_limited"
+      )) {
+        throw error;
+      }
+      if (i === GOOGLE_CLOUDCODE_HOSTS.length - 1) throw error;
+    }
+  }
+
+  if (!summaryBody) {
+    throw lastError instanceof ProbeFailure ? lastError : new ProbeFailure("provider_unavailable");
+  }
+
+  const limits: AiConnectionUsageLimit[] = [];
+  const seen = new Set<string>();
+  const groups = Array.isArray(summaryBody.groups) ? summaryBody.groups : [];
+  for (const rawGroup of groups) {
+    const group = object(rawGroup);
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const rawBucket of buckets) {
+      const bucket = object(rawBucket);
+      const bucketId = string(bucket.bucketId);
+      if (!bucketId || seen.has(bucketId)) continue;
+      const remainingFraction = number(bucket.remainingFraction);
+      const usedPercent = remainingFraction != null && remainingFraction <= 1
+        ? Math.round((1 - remainingFraction) * 1000) / 10
+        : null;
+      const resetsAt = timestamp(bucket.resetTime);
+      if (usedPercent == null && resetsAt == null) continue;
+      seen.add(bucketId);
+      limits.push(limit({
+        id: bucketId,
+        label: formatGoogleBucketLabel(bucketId),
+        scope: bucketId,
+        usedPercent,
+        resetsAt,
+        unit: "percent",
+      }));
+    }
+  }
+
+  // Never coerce missing or empty Google buckets into 0% usage.
+  if (!limits.some((entry) => entry.usedPercent != null)) {
+    throw new ProbeFailure("invalid_response");
+  }
+
+  return { source: "google_cloudcode_antigravity", planType, limits, overage: null };
+}
+
+const probes = { openai: codex, anthropic: claude, xai: grok, openrouter, google };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
   connection_unavailable: "Reconnect or enable this AI connection before checking usage.",
@@ -355,7 +525,7 @@ export async function probeAiConnectionUsageDetailed(
   options: { request?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<{ usage: ProbeResult; retryAfterMs: number | null }> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-  if (metadata.provider === "google" || metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+  if (metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
     return { usage: { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported }, retryAfterMs: null };
   }
   const { signal } = options;
