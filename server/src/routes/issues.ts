@@ -18539,6 +18539,7 @@ export function issueRoutes(
               issueAtCommentStart: existing,
               reopened,
               currentStatus: issue.status,
+              previousStatus: existing.status,
             });
 
           if (
