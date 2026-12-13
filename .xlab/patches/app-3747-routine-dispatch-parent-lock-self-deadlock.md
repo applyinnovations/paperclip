@@ -1,8 +1,8 @@
 # Don't row-lock the parent task in the routine dispatch transaction (`lockTasks: false`)
 
 - Branch: `APP-3747-fix-routines-ts-cross-connection-self-deadlock-hanging-companies-lock-after-d2d37532` ([#309](https://github.com/applyinnovations/paperclip/pull/309))
-- Upstream status: Not yet offered; generic bug fix, upstream candidate (upstream `runRoutine` has the same shape)
-- Disposition: keep-minimal
+- Upstream status: Superseded in `routines.ts` at checkpoint `83655e086ff5` (upstream switched `runRoutine` to `lock: false`); `interactionActor` check in `issues.ts` + regression tests remain carried
+- Disposition: drop-on-upstream
 
 `runRoutine` opens a dispatch transaction, locks the routine, and checks the agent interaction policy with `assertAgentInteraction(tx, { ..., parentIssueId, lock: true })`. That check took `FOR UPDATE` on the routine's parent task. While the transaction is still open, `issueSvc.create(...)` runs on a different pool connection. Inserting the child task needs `FOR KEY SHARE` on the parent (the `parent_id` foreign key), and when the creator is an agent, create's own locked policy recheck needs `FOR UPDATE` on it as well. Both waited on the dispatch transaction. The dispatch transaction was waiting on create's promise, so it sat `idle in transaction` with no end. PostgreSQL can't see a deadlock that spans two connections and the application, so every later company-scoped request queued behind it (production, 2026-12-05 after promoting `d2d37532`; the `Alert intake` routine). This only happened for routines with a parent task and an agent actor (the routine author, revision author, source run or manual runner). With no actor, the check returns before taking any lock.
 
