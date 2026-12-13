@@ -331,6 +331,7 @@ import {
 } from "./issue-review-attention.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 import { DEFERRED_OR_CLOSED_ISSUE_STATUSES } from "../modules/run-dispatch/domain/policy.js";
+import { isInAgentChainOfCommand } from "./agent-chain-of-command.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -9435,10 +9436,15 @@ export function issueService(db: Db) {
      * chain regardless of depth; `UNION` (not `UNION ALL`) deduplicates
      * revisited rows, so a parent graph corrupted into a loop terminates
      * instead of recursing forever.
+     *
+     * A manager planning work down to its report (`delegatingAgentId` in
+     * `agentId`'s chain of command) is not a cycle; see
+     * `agent-chain-of-command.ts`.
      */
     findOpenAncestorCreatedByAgent: async (
       parentIssueId: string,
       agentId: string,
+      options: { delegatingAgentId?: string | null } = {},
     ): Promise<{
       id: string;
       identifier: string | null;
@@ -9446,6 +9452,7 @@ export function issueService(db: Db) {
       createdByAgentId: string | null;
       status: string;
     } | null> => {
+      if (await isInAgentChainOfCommand(db, agentId, options.delegatingAgentId)) return null;
       const rows = await db.execute(sql`
         WITH RECURSIVE ancestors(id, parent_id) AS (
           SELECT id, parent_id FROM issues WHERE id = ${parentIssueId}
