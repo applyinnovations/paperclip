@@ -129,6 +129,7 @@ import {
 import { createComputerFileUploadService } from "./services/computer-file-upload.js";
 import { agentInteractionPermissionRoutes } from "./routes/agent-interaction-permissions.js";
 import { agentPermissionGrantRoutes } from "./routes/agent-permission-grants.js";
+import { auditedAgentPermissionGrantRoutes } from "./services/audited-agent-permission-grant-routes.js";
 import { resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
 import type { SetupTokenSessionService } from "./services/setup-token-session.js";
 import {
@@ -941,6 +942,7 @@ export async function createApp(
       publicBaseUrl: liveAuthPublicBaseUrl,
     }),
   );
+  api.use(auditedAgentPermissionGrantRoutes(db));
   api.use(agentPermissionGrantRoutes(db));
   api.use(agentInteractionPermissionRoutes(db));
   api.use(assetRoutes(db, opts.storageService));
