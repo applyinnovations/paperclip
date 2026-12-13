@@ -10,7 +10,7 @@ import {
   connectionsSearchInputSchema,
   declineConnectionIntentSchema,
 } from "@paperclipai/shared";
-import { forbidden, unauthorized } from "../errors.js";
+import { HttpError, forbidden, unauthorized } from "../errors.js";
 import { verifyRuntimeToolsToken } from "../runtime-tools-token.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { logActivity } from "../services/activity-log.js";
@@ -19,6 +19,7 @@ import type { heartbeatService } from "../services/heartbeat.js";
 import { assertBoard, assertCompanyAccess } from "./authz.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { recordPushAttempts } from "../services/github-push-provenance.js";
+import { requestGitHubWebhookRecovery } from "../services/github-webhook-redelivery.js";
 
 function bearer(req: Request) {
   const value = req.header("authorization") ?? "";
@@ -67,9 +68,18 @@ export function runtimeConnectionIntentRoutes(db: Db) {
       ? req.headers["x-paperclip-github-capability"] : bearer(req), "github_credentials");
     if (!claims) throw unauthorized("Invalid GitHub runtime capability");
     res.setHeader("Cache-Control", "no-store");
-    res.json(await recordPushAttempts(db, {
-      companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id,
-    }, req.body));
+    let recorded: Awaited<ReturnType<typeof recordPushAttempts>>;
+    try {
+      recorded = await recordPushAttempts(db, {
+        companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id,
+      }, req.body);
+    } catch (err) {
+      // The launcher retries this report itself, but GitHub's `push` delivery for the same
+      // push most likely failed too and GitHub never retries it (APP-3026).
+      if (!(err instanceof HttpError) || err.status >= 500) requestGitHubWebhookRecovery();
+      throw err;
+    }
+    res.json(recorded);
   });
 
   router.get("/mcp/runtime-tools", async (req, res) => {
