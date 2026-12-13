@@ -6,13 +6,14 @@ import {
   normalizeCompanySlug,
   sanitizeOpaqueAccountId,
   unifiedAccountToLastGood,
+  unifiedAccountToPassiveUsage,
 } from "./ai-usage-store.js";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 function runSnapshot(input: {
-  provider: "anthropic" | "openai";
+  provider: "anthropic" | "openai" | "google";
   observedAt: string;
   windows: Array<{ id: string; label: string; usedPercent: number | null; resetsAt?: string | null }>;
 }): ProviderRateLimitSnapshot {
@@ -236,5 +237,33 @@ describe("ai-usage-store", () => {
     expect(win.forecast.projectedUsedPercentAtReset).toBeCloseTo(29.6, 1);
     expect(win.forecast.projectedRunoutAt).toBeNull();
     expect(win.forecast.headroomPercent).toBeGreaterThan(69);
+  });
+
+  it("adapts passive Google and Anthropic run-reported windows for GET .../usage without active probing", () => {
+    const t0 = Date.parse("2026-12-13T00:00:00Z");
+    const store = createAiUsageStore({ now: () => t0 + 2 * MINUTE });
+    const identity = { connectionId: "conn-google", grantId: "grant-g", provider: "google" as const, method: "subscription" as const };
+
+    // Before any run telemetry arrives, adapter returns null (never 0%).
+    expect(unifiedAccountToPassiveUsage(identity, store.getAccount("google", "conn-google", "app"))).toBeNull();
+
+    // Passive runner telemetry populates Google windows.
+    store.recordRunObservation({
+      provider: "google",
+      accountId: "conn-google",
+      companySlug: "app",
+      snapshot: runSnapshot({
+        provider: "google",
+        observedAt: new Date(t0 + MINUTE).toISOString(),
+        windows: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", usedPercent: 35, resetsAt: new Date(t0 + 4 * HOUR).toISOString() }],
+      }),
+    });
+
+    const adapted = unifiedAccountToPassiveUsage(identity, store.getAccount("google", "conn-google", "app"));
+    expect(adapted).toMatchObject({
+      status: "ok",
+      source: "runner_rate_limits",
+      limits: [{ id: "gemini-2.5-pro", usedPercent: 35, remainingPercent: 65 }],
+    });
   });
 });

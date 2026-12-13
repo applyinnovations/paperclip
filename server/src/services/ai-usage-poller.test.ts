@@ -14,8 +14,8 @@ function target(overrides: Partial<AiUsagePollTarget> = {}): AiUsagePollTarget {
     companySlug: "app",
     connectionId: "conn-1",
     grantId: "grant-1",
-    provider: "google",
-    method: "subscription",
+    provider: "openrouter",
+    method: "api_key",
     enabled: true,
     status: "active",
     healthStatus: "ok",
@@ -80,12 +80,15 @@ describe("ai-usage-poller", () => {
     expect(probeTarget).toHaveBeenCalledTimes(3);
   });
 
-  it("skips unsupported providers/methods and disconnected or unhealthy connections", async () => {
+  it("only polls documented public APIs (openrouter api_key) and skips consumer OAuth and disconnected connections", async () => {
     const polled: string[] = [];
     const poller = createAiUsagePoller({
       loadTargets: async () => [
-        target({ connectionId: "ok-google", provider: "google", method: "subscription" }),
         target({ connectionId: "ok-openrouter", provider: "openrouter", method: "api_key" }),
+        target({ connectionId: "skip-google-oauth", provider: "google", method: "subscription" }),
+        target({ connectionId: "skip-anthropic-oauth", provider: "anthropic", method: "subscription" }),
+        target({ connectionId: "skip-openai-oauth", provider: "openai", method: "subscription" }),
+        target({ connectionId: "skip-xai-oauth", provider: "xai", method: "subscription" }),
         target({ connectionId: "skip-github", provider: "github", method: "api_key" }),
         target({ connectionId: "skip-openai-key", provider: "openai", method: "api_key" }),
         target({ connectionId: "skip-disabled", enabled: false }),
@@ -98,7 +101,7 @@ describe("ai-usage-poller", () => {
     });
 
     await expect(poller.pollOnce()).resolves.toBe(true);
-    expect(polled).toEqual(["ok-google", "ok-openrouter"]);
+    expect(polled).toEqual(["ok-openrouter"]);
   });
 
   it("prevents overlapping poll ticks via re-entrancy guard", async () => {
@@ -138,8 +141,8 @@ describe("ai-usage-poller", () => {
       now: () => t0,
       onError,
       loadTargets: async () => [
-        target({ connectionId: "conn-broken", provider: "google", companySlug: "app" }),
-        target({ connectionId: "conn-healthy", provider: "openai", companySlug: "app" }),
+        target({ connectionId: "conn-broken", provider: "openrouter", method: "api_key", companySlug: "app" }),
+        target({ connectionId: "conn-healthy", provider: "openrouter", method: "api_key", companySlug: "app" }),
       ],
       probeTarget: async (t) => {
         if (t.connectionId === "conn-broken") {
@@ -153,7 +156,7 @@ describe("ai-usage-poller", () => {
     expect(succeeded).toEqual(["conn-healthy"]);
     expect(onError).toHaveBeenCalledTimes(1);
 
-    const failedAccount = store.getAccount("google", "conn-broken", "app");
+    const failedAccount = store.getAccount("openrouter", "conn-broken", "app");
     expect(failedAccount).toMatchObject({
       status: "unavailable",
       lastCheckFailed: true,

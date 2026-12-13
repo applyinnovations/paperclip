@@ -1,4 +1,5 @@
 import {
+  isPassiveOnlyAiUsageProvider,
   supportsAiConnectionUsage,
   type AiConnectionMetadata,
   type AiConnectionUsage,
@@ -113,31 +114,6 @@ export async function readUsage(url: string, headers: Record<string, string>, re
   return readJsonBody(response);
 }
 
-async function postUsage(
-  url: string,
-  headers: Record<string, string>,
-  body: string,
-  request: typeof fetch,
-  options: { map400ToAuth?: boolean } = {},
-): Promise<ObjectValue> {
-  const response = await request(url, {
-    method: "POST",
-    headers,
-    body,
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
-    if (response.status === 401 || (options.map400ToAuth && response.status === 400)) {
-      throw new ProbeFailure("authentication_required");
-    }
-    throw new ProbeFailure(response.status === 403 ? "permission_denied" : "provider_unavailable");
-  }
-  return readJsonBody(response);
-}
-
 function parseCredential(credential: string): ObjectValue {
   try { return object(JSON.parse(credential)); }
   catch { throw new ProbeFailure("authentication_required"); }
@@ -208,98 +184,6 @@ async function codex(credential: string, request: typeof fetch): Promise<Observa
   };
 }
 
-async function claude(credential: string, request: typeof fetch): Promise<Observation> {
-  const body = await readUsage("https://api.anthropic.com/api/oauth/usage", {
-    Authorization: `Bearer ${requireToken(credential)}`,
-    "anthropic-beta": "oauth-2025-04-20",
-    "User-Agent": "claude-code",
-  }, request);
-  const limits: AiConnectionUsageLimit[] = [];
-  const labels: Record<string, string> = {
-    five_hour: "5 hour limit", seven_day: "Weekly limit", seven_day_sonnet: "Sonnet weekly limit",
-    seven_day_opus: "Opus weekly limit", seven_day_oauth_apps: "OAuth apps weekly limit",
-  };
-  for (const [id, value] of Object.entries(body)) {
-    const window = object(value);
-    if (id === "extra_usage" || !("utilization" in window || "resets_at" in window)) continue;
-    limits.push(limit({
-      id, label: labels[id] ?? id.replaceAll("_", " "),
-      scope: id === "five_hour" || id === "seven_day" ? null : id,
-      windowDurationSeconds: id === "five_hour" ? 18000 : id.startsWith("seven_day") ? 604800 : null,
-      resetsAt: timestamp(window.resets_at), usedPercent: number(window.utilization), unit: "percent",
-    }));
-  }
-  if (Array.isArray(body.limits)) {
-    const seen = new Set<string>();
-    body.limits.forEach((value, index) => {
-      const window = object(value);
-      const kind = string(window.kind);
-      if (!kind || !("percent" in window || "resets_at" in window)) return;
-      const rawScope = object(window.scope);
-      const group = string(window.group);
-      const model = object(rawScope.model);
-      const modelName = string(model.id) ?? string(model.display_name);
-      const surface = string(rawScope.surface) ?? string(object(rawScope.surface).id)
-        ?? string(object(rawScope.surface).display_name);
-      const knownModel = !surface && modelName?.match(/\b(sonnet|opus)\b/i)?.[1].toLowerCase();
-      const legacyId = kind === "session" ? "five_hour" : kind === "weekly_all" ? "seven_day"
-        : kind === "weekly_scoped" && knownModel ? `seven_day_${knownModel}` : `${kind}.${index}`;
-      const scopeParts = [group && `group:${group}`, modelName && `model:${modelName}`, surface && `surface:${surface}`].filter(Boolean);
-      // A named group is its own allowance, even for session/weekly_all kinds.
-      // Merge a legacy alias only when the structured window has the same scope.
-      const baseId = group || ((kind === "session" || kind === "weekly_all") && scopeParts.length)
-        ? `${legacyId}.scope.${encodeURIComponent(scopeParts.join("|"))}` : legacyId;
-      const id = seen.has(baseId) ? `${baseId}.${index}` : baseId;
-      seen.add(baseId);
-      const scope = scopeParts.join(" · ") || (kind === "session" || kind === "weekly_all" ? null : id);
-      const previousIndex = limits.findIndex((entry) => entry.id === id);
-      const previous = limits[previousIndex];
-      const entry = limit({ id, label: `${labels[legacyId] ?? kind.replaceAll("_", " ")}${group ? ` · ${group}` : ""}${modelName && (!labels[legacyId] || legacyId === "five_hour" || legacyId === "seven_day") ? ` · ${modelName}` : ""}${surface ? ` · ${surface}` : ""}`,
-        scope, windowDurationSeconds: kind === "session" ? 18000 : kind.startsWith("weekly_") ? 604800 : null,
-        usedPercent: number(window.percent) ?? previous?.usedPercent,
-        resetsAt: timestamp(window.resets_at) ?? previous?.resetsAt ?? null, unit: "percent",
-        // is_active selects the dashboard's current meter, not admission.
-      });
-      if (previousIndex < 0) limits.push(entry);
-      else limits[previousIndex] = entry;
-    });
-  }
-  const extra = object(body.extra_usage);
-  const spend = object(body.spend);
-  const money = (value: unknown) => {
-    const raw = object(value);
-    const minor = number(raw.amount_minor);
-    const exponent = number(raw.exponent);
-    const currency = string(raw.currency);
-    return minor != null && exponent != null && Number.isInteger(exponent) && exponent <= 10 && currency
-      ? { value: minor / 10 ** exponent, currency } : null;
-  };
-  const spendLimit = money(spend.limit);
-  const spendUsed = money(spend.used);
-  const spendBalance = money(spend.balance);
-  const legacyExtra = body.extra_usage != null;
-  const unit = legacyExtra ? "cents" : spendLimit?.currency ?? spendUsed?.currency ?? spendBalance?.currency ?? null;
-  const enabled = legacyExtra ? bool(extra.is_enabled) : bool(spend.enabled);
-  const cap = legacyExtra ? number(extra.monthly_limit) : spendLimit?.value ?? null;
-  const used = legacyExtra ? number(extra.used_credits) : spendUsed?.currency === unit ? spendUsed.value : null;
-  const prepaidBalance = spendBalance?.currency === unit ? spendBalance.value : null;
-  const remaining = cap == null || used == null ? null : Math.max(0, cap - used);
-  const hasExtra = legacyExtra || body.spend != null;
-  if (hasExtra) {
-    limits.push(limit({ id: "extra_usage", label: "Monthly extra usage", scope: "overage",
-      usedPercent: number(legacyExtra ? extra.utilization : spend.percent), used, limit: cap, remaining, unit,
-      allowed: enabled === false ? false : null,
-    }));
-  }
-  return {
-    source: "anthropic_oauth", planType: null, limits,
-    overage: !hasExtra ? null : overage({
-      enabled, available: enabled === false || remaining === 0 ? false : null,
-      used, limit: cap, remaining, balance: prepaidBalance, unit,
-    }),
-  };
-}
-
 async function grok(credential: string, request: typeof fetch): Promise<Observation> {
   const payload = parseGrokAuthPayload(parseCredential(credential));
   const body = await readUsage("https://cli-chat-proxy.grok.com/v1/billing?format=credits", {
@@ -357,146 +241,7 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
-const GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
-const GOOGLE_CLOUDCODE_HOSTS = [
-  "https://daily-cloudcode-pa.googleapis.com",
-  "https://cloudcode-pa.googleapis.com",
-] as const;
-
-function resolveGoogleTokenUri(raw: unknown): string {
-  const value = string(raw);
-  if (!value) return GOOGLE_TOKEN_URI;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol === "https:" && parsed.hostname === "oauth2.googleapis.com") {
-      return parsed.toString();
-    }
-  } catch {
-    // Fall through to reject non-Google token URIs.
-  }
-  throw new ProbeFailure("authentication_required");
-}
-
-function formatGoogleBucketLabel(bucketId: string): string {
-  const cleaned = bucketId.replace(/[_-]+/g, " ").trim();
-  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : bucketId;
-}
-
-async function google(credential: string, request: typeof fetch): Promise<Observation> {
-  const auth = parseCredential(credential);
-  const refreshToken = requireToken(auth.refresh_token);
-  const clientId = requireToken(auth.client_id);
-  const clientSecret = string(auth.client_secret);
-  const tokenUri = resolveGoogleTokenUri(auth.token_uri);
-  const storedProjectId = string(auth.project_id);
-
-  const form = new URLSearchParams({
-    grant_type: "refresh_token",
-    refresh_token: refreshToken,
-    client_id: clientId,
-  });
-  if (clientSecret) form.set("client_secret", clientSecret);
-
-  const tokenBody = await postUsage(
-    tokenUri,
-    { "Content-Type": "application/x-www-form-urlencoded" },
-    form.toString(),
-    request,
-    { map400ToAuth: true },
-  );
-  const accessToken = requireToken(tokenBody.access_token);
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-    "Content-Type": "application/json",
-    "User-Agent": "antigravity",
-  };
-
-  let summaryBody: ObjectValue | null = null;
-  let planType: string | null = null;
-  let lastError: unknown = null;
-
-  for (let i = 0; i < GOOGLE_CLOUDCODE_HOSTS.length; i++) {
-    const host = GOOGLE_CLOUDCODE_HOSTS[i]!;
-    let projectId = storedProjectId;
-    try {
-      const loadBody = await postUsage(
-        `${host}/v1internal:loadCodeAssist`,
-        headers,
-        JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
-        request,
-      );
-      const paidTier = object(loadBody.paidTier);
-      planType = string(paidTier.name) ?? string(paidTier.id) ?? string(loadBody.paidTier) ?? planType;
-      projectId = string(loadBody.cloudaicompanionProject) ?? projectId;
-    } catch (error) {
-      if (error instanceof ProbeFailure && (
-        error.code === "authentication_required" || error.code === "permission_denied" || error.code === "rate_limited"
-      )) {
-        throw error;
-      }
-      // loadCodeAssist is optional; continue to retrieveUserQuotaSummary with stored project_id or {}.
-    }
-
-    try {
-      summaryBody = await postUsage(
-        `${host}/v1internal:retrieveUserQuotaSummary`,
-        headers,
-        JSON.stringify(projectId ? { project: projectId } : {}),
-        request,
-      );
-      break;
-    } catch (error) {
-      lastError = error;
-      if (error instanceof ProbeFailure && (
-        error.code === "authentication_required" || error.code === "permission_denied" || error.code === "rate_limited"
-      )) {
-        throw error;
-      }
-      if (i === GOOGLE_CLOUDCODE_HOSTS.length - 1) throw error;
-    }
-  }
-
-  if (!summaryBody) {
-    throw lastError instanceof ProbeFailure ? lastError : new ProbeFailure("provider_unavailable");
-  }
-
-  const limits: AiConnectionUsageLimit[] = [];
-  const seen = new Set<string>();
-  const groups = Array.isArray(summaryBody.groups) ? summaryBody.groups : [];
-  for (const rawGroup of groups) {
-    const group = object(rawGroup);
-    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
-    for (const rawBucket of buckets) {
-      const bucket = object(rawBucket);
-      const bucketId = string(bucket.bucketId);
-      if (!bucketId || seen.has(bucketId)) continue;
-      const remainingFraction = number(bucket.remainingFraction);
-      const usedPercent = remainingFraction != null && remainingFraction <= 1
-        ? Math.round((1 - remainingFraction) * 1000) / 10
-        : null;
-      const resetsAt = timestamp(bucket.resetTime);
-      if (usedPercent == null && resetsAt == null) continue;
-      seen.add(bucketId);
-      limits.push(limit({
-        id: bucketId,
-        label: formatGoogleBucketLabel(bucketId),
-        scope: bucketId,
-        usedPercent,
-        resetsAt,
-        unit: "percent",
-      }));
-    }
-  }
-
-  // Never coerce missing or empty Google buckets into 0% usage.
-  if (!limits.some((entry) => entry.usedPercent != null)) {
-    throw new ProbeFailure("invalid_response");
-  }
-
-  return { source: "google_cloudcode_antigravity", planType, limits, overage: null };
-}
-
-const probes = { openai: codex, anthropic: claude, xai: grok, openrouter, google };
+const probes = { openai: codex, xai: grok, openrouter };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
   connection_unavailable: "Reconnect or enable this AI connection before checking usage.",
@@ -506,6 +251,7 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   rate_limited: "The provider's usage endpoint throttled this check. This does not mean the account is out of usage or signed out.",
   provider_unavailable: "Could not read provider usage. Try again later.",
   invalid_response: "The provider did not return usable limit data. Try again later.",
+  passive_telemetry_only: "Usage for this provider is collected passively from active agent runs; active usage probing is disabled.",
 };
 
 type ProbeResult = Omit<AiConnectionUsage, "connectionId" | "grantId">;
@@ -528,6 +274,12 @@ export async function probeAiConnectionUsageDetailed(
   if (metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
     return { usage: { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported }, retryAfterMs: null };
   }
+  if (isPassiveOnlyAiUsageProvider(metadata.provider, metadata.method)) {
+    return {
+      usage: { ...base, status: "unavailable", errorCode: "passive_telemetry_only", message: messages.passive_telemetry_only },
+      retryAfterMs: null,
+    };
+  }
   const { signal } = options;
   const baseRequest = options.request ?? fetch;
   // An abandoned check (its caller's deadline passed) must never reach the provider.
@@ -536,7 +288,11 @@ export async function probeAiConnectionUsageDetailed(
     : baseRequest;
   try {
     signal?.throwIfAborted();
-    const observation = await probes[metadata.provider](credential, request);
+    const probe = probes[metadata.provider as keyof typeof probes];
+    if (!probe) {
+      return { usage: { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported }, retryAfterMs: null };
+    }
+    const observation = await probe(credential, request);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { usage: { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() }, retryAfterMs: null };
@@ -618,8 +374,8 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
       store(key, { value: usage, expires: Math.min(at + OK_TTL, ...resets), failures: 0, lastGood });
       return usage;
     }
-    // Unsupported results never reached the provider; there is nothing to back off.
-    if (usage.status === "unsupported" || usage.errorCode === "connection_unavailable") return usage;
+    // Unsupported or passive-only results never reached the provider; there is nothing to back off.
+    if (usage.status === "unsupported" || usage.errorCode === "connection_unavailable" || usage.errorCode === "passive_telemetry_only") return usage;
     const failures = (previous?.failures ?? 0) + 1;
     const expires = at + usageRetryDelay(usage.errorCode, failures, retryAfterMs);
     const lastGood = previous?.lastGood;

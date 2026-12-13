@@ -32,7 +32,9 @@ import {
   aiConnectionMetadataSchema,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
+  isPassiveOnlyAiUsageProvider,
   supportsAiConnectionUsage,
+  supportsBackgroundAiUsagePolling,
   type AiConnectionBinding,
   type AiConnectionAttribution,
   type AiConnectionMetadata,
@@ -52,7 +54,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { aiConnectionUsageCache, aiConnectionUsageCacheKey, probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
-import { aiUsageStore, normalizeCompanySlug, unifiedAccountToLastGood } from "./ai-usage-store.js";
+import { aiUsageStore, normalizeCompanySlug, unifiedAccountToLastGood, unifiedAccountToPassiveUsage } from "./ai-usage-store.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 
@@ -281,6 +283,19 @@ export function aiConnectionService(db: Db) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const companySlug = await companySlugFor(companyId);
+    if (isPassiveOnlyAiUsageProvider(metadata.provider, metadata.method)) {
+      const passive = unifiedAccountToPassiveUsage(
+        identity,
+        aiUsageStore.getAccount(metadata.provider, row.connection.id, companySlug),
+      );
+      if (passive) return passive;
+      return {
+        ...empty,
+        status: "unavailable",
+        errorCode: "passive_telemetry_only",
+        message: "Usage for this provider is collected passively from active agent runs; no recent run telemetry is available yet.",
+      };
+    }
     // Authorization above runs on every call; only the provider check is shared.
     const result = await aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
       const value = await credential(row);
@@ -348,7 +363,7 @@ export function aiConnectionService(db: Db) {
       if (aiSubscriptionNeedsIsolatedLogin(entry.connection.config)) continue;
       const parsed = aiConnectionMetadataSchema.safeParse(entry.connection.config.ai);
       if (!parsed.success) continue;
-      if (!supportsAiConnectionUsage(parsed.data.provider, parsed.data.method)) continue;
+      if (!supportsBackgroundAiUsagePolling(parsed.data.provider, parsed.data.method)) continue;
       targets.push({
         companyId: entry.grant.companyId,
         companySlug: normalizeCompanySlug({
@@ -1365,7 +1380,7 @@ export function aiConnectionService(db: Db) {
     ));
     if (!connection) return true;
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
-    if (!metadata.success || !supportsAiConnectionUsage(metadata.data.provider, metadata.data.method)) return true;
+    if (!metadata.success || !supportsAiConnectionUsage(metadata.data.provider, metadata.data.method) || isPassiveOnlyAiUsageProvider(metadata.data.provider, metadata.data.method)) return true;
     let probe: Awaited<ReturnType<typeof probeAiConnectionUsage>>;
     try {
       const value = await credential({ connection, grant });

@@ -1,12 +1,13 @@
 /**
- * Periodic background poller for active AI provider connections (APP-6360).
+ * Periodic background poller for documented public API AI provider connections
+ * (e.g. OpenRouter `/api/v1/key`) (APP-6360).
  *
- * Keeps `aiUsageStore` (and therefore `/metrics` + Grafana) populated even when
- * accounts are idle between agent runs, while sharing the `#21098` usage cache
- * and backoff so providers are never hammered.
+ * Consumer OAuth / undocumented endpoints (`openai`, `anthropic`, `google`,
+ * `xai`) are never background-polled. Their usage is populated via passive
+ * Paperclip Runner telemetry (and manual on-demand checks for OpenAI).
  */
 import type { Db } from "@paperclipai/db";
-import { supportsAiConnectionUsage, type AiAuthMethod, type AiProvider } from "@paperclipai/shared";
+import { supportsBackgroundAiUsagePolling, type AiAuthMethod, type AiProvider } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { aiUsageStore, type AiUsageStore } from "./ai-usage-store.js";
@@ -78,7 +79,7 @@ function isTargetPollable(target: AiUsagePollTarget): boolean {
   if (target.enabled === false) return false;
   if (target.status !== undefined && target.status !== "active") return false;
   if (target.healthStatus !== undefined && target.healthStatus !== "ok") return false;
-  return supportsAiConnectionUsage(target.provider, target.method);
+  return supportsBackgroundAiUsagePolling(target.provider, target.method);
 }
 
 export function createAiUsagePoller<T extends AiUsagePollTarget = AiUsagePollTarget>(

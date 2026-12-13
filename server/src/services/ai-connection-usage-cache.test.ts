@@ -9,9 +9,9 @@ import {
 } from "./ai-connection-usage.js";
 
 const MINUTE = 60_000, HOUR = 3_600_000;
-const metadata = { provider: "anthropic", method: "subscription" } as const;
+const metadata = { provider: "openrouter", method: "api_key" } as const;
 const identity = { connectionId: "connection", grantId: "grant" };
-const ok = () => new Response(JSON.stringify({ five_hour: { utilization: 42 } }));
+const ok = () => new Response(JSON.stringify({ data: { limit: 100, limit_remaining: 58 } }));
 const status = (code: number, headers: Record<string, string> = {}) => new Response("{}", { status: code, headers });
 
 /** A cache on a controllable clock, plus a probe that runs the real parser on a mocked fetch. */
@@ -107,8 +107,8 @@ describe("shared usage cache", () => {
     expect(failed.checkedAt).toBe(new Date(h.now()).toISOString());
     // The failed result reports nothing as current usage.
     expect(failed).toMatchObject({ status: "error", errorCode: "rate_limited", limits: [], overage: null });
-    expect(failed.lastGood).toEqual({ stale: true, checkedAt: good.checkedAt, source: "anthropic_oauth", planType: null, limits: good.limits, overage: good.overage });
-    expect(failed.lastGood!.limits[0]).toMatchObject({ id: "five_hour", usedPercent: 42 });
+    expect(failed.lastGood).toEqual({ stale: true, checkedAt: good.checkedAt, source: "openrouter_key", planType: null, limits: good.limits, overage: good.overage });
+    expect(failed.lastGood!.limits[0]).toMatchObject({ id: "key_credits", usedPercent: 42 });
     expect(failed.message).toContain("stale");
     h.advance(MINUTE);
     expect((await h.observe()).lastGood?.checkedAt).toBe(good.checkedAt);

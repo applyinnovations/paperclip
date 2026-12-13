@@ -12,7 +12,7 @@ export const PROVIDER_RATE_LIMITS_NOTICE_DETAIL = "rateLimits";
 export const PROVIDER_RATE_LIMITS_STATE_KEY = "providerRateLimits";
 export const PROVIDER_RATE_LIMIT_WARN_PERCENT = 80;
 
-export type ProviderRateLimitProvider = "openai" | "anthropic";
+export type ProviderRateLimitProvider = "openai" | "anthropic" | "google";
 
 export interface ProviderRateLimitWindow {
   id: string;
@@ -52,7 +52,7 @@ const bool = (value: unknown): boolean | null => (typeof value === "boolean" ? v
 export function parseProviderRateLimitSnapshot(value: unknown): ProviderRateLimitSnapshot | null {
   const raw = obj(value);
   if (!raw || raw.schema !== PROVIDER_RATE_LIMITS_SCHEMA) return null;
-  if (raw.provider !== "openai" && raw.provider !== "anthropic") return null;
+  if (raw.provider !== "openai" && raw.provider !== "anthropic" && raw.provider !== "google") return null;
   const observedAt = iso(raw.observedAt);
   if (!observedAt || !Array.isArray(raw.windows)) return null;
   const windows: ProviderRateLimitWindow[] = [];

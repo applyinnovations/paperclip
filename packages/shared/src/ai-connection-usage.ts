@@ -59,7 +59,7 @@ export interface AiConnectionUsage {
   planType: string | null;
   limits: AiConnectionUsageLimit[];
   overage: AiConnectionUsageOverage | null;
-  errorCode?: "unsupported" | "connection_unavailable" | "authentication_required" | "permission_denied" | "rate_limited" | "provider_unavailable" | "invalid_response";
+  errorCode?: "unsupported" | "connection_unavailable" | "authentication_required" | "permission_denied" | "rate_limited" | "provider_unavailable" | "invalid_response" | "passive_telemetry_only";
   message?: string;
   /**
    * Set on a failed check that is backed off: Paperclip sends no new provider
@@ -119,4 +119,20 @@ export function supportsAiConnectionUsage(provider: AiProvider, method: AiAuthMe
   return method === "subscription"
     ? provider === "openai" || provider === "anthropic" || provider === "xai" || provider === "google"
     : provider === "openrouter";
+}
+
+/**
+ * Only documented public APIs are eligible for automated periodic background
+ * polling. Consumer OAuth / undocumented endpoints are never background-polled.
+ */
+export function supportsBackgroundAiUsagePolling(provider: AiProvider, method: AiAuthMethod): boolean {
+  return provider === "openrouter" && method === "api_key";
+}
+
+/**
+ * Providers whose subscription usage is collected strictly via passive
+ * runner telemetry (never active HTTP probing or spoofed User-Agent headers).
+ */
+export function isPassiveOnlyAiUsageProvider(provider: AiProvider, method: AiAuthMethod): boolean {
+  return method === "subscription" && (provider === "google" || provider === "anthropic");
 }

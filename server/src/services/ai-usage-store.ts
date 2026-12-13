@@ -480,5 +480,43 @@ export function unifiedAccountToLastGood(summary: AiUnifiedAccountUsageSummary |
   };
 }
 
+/**
+ * Adapts passive run-observed windows from the unified store into a full
+ * `AiConnectionUsage` response for passive-only providers (Google, Anthropic).
+ * Returns null when no usable run-observed windows exist yet (caller returns
+ * `status: "unavailable", errorCode: "passive_telemetry_only"` — never 0%).
+ */
+export function unifiedAccountToPassiveUsage(
+  identity: Pick<AiConnectionUsage, "connectionId" | "grantId" | "provider" | "method">,
+  summary: AiUnifiedAccountUsageSummary | null,
+): AiConnectionUsage | null {
+  if (!summary || !summary.lastObservedAt) return null;
+  const usable = summary.windows.filter((window) => window.usedPercent != null);
+  if (usable.length === 0) return null;
+  return {
+    ...identity,
+    status: "ok",
+    checkedAt: summary.lastObservedAt,
+    source: "runner_rate_limits",
+    planType: null,
+    limits: usable.map((window) => ({
+      id: window.windowId,
+      label: window.windowLabel,
+      scope: null,
+      windowDurationSeconds: null,
+      resetsAt: window.resetAt,
+      usedPercent: window.usedPercent,
+      remainingPercent: window.usedPercent == null ? null : Math.max(0, 100 - window.usedPercent),
+      used: null,
+      limit: null,
+      remaining: null,
+      unit: "percent",
+      limitReached: window.usedPercent == null ? null : window.usedPercent >= 100,
+      allowed: null,
+    })),
+    overage: null,
+  };
+}
+
 /** Process-wide unified AI usage store shared by usage checks, run reports, and `/metrics`. */
 export const aiUsageStore = createAiUsageStore();
