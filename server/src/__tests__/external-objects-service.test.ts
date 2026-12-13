@@ -482,6 +482,7 @@ describe("GitHub external object provider", () => {
       rules: null,
     });
     expect(none).toMatchObject({ state: "none", requiredContexts: null, approvalGate: "pending", approvalGateRequired: false });
+  });
 
   it("resolves a queued pull request snapshot when GraphQL reports a merge queue entry", async () => {
     const fetch = vi.fn(async (url: string) => {

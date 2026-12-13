@@ -3446,7 +3446,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Setup delays execution, but must not discard work accepted by a caller.
     const invokability = await getAgentInvokability(isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
     if (!invokability.invokable) {
-      if (caseRequest) return null;
       // A pause defers every issue-scoped wake, from anyone, as one intent per
       // task that resuming the agent delivers once (pause-wake-intents.ts). A
       // pending approval still fails a promoted wake, so it is not saved here.

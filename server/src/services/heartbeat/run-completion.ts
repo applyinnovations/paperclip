@@ -1572,12 +1572,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           );
         }
         await measureRunPhase("completion.summary", () => refreshContinuationSummaryForRun(livenessRun, agent));
-        if (await pendingCaseHandoffForRun(db, livenessRun.id, livenessRun.companyId)) {
-          await settleStorageWaitMessage(livenessRun, null, err);
-          await releaseIssueExecutionAndPromote(livenessRun, { suppressImmediateRecovery: true });
-          await settleAgent();
-          return;
-        }
         if (
           !isWorkspaceValidationFailedRun(livenessRun) &&
           !isConfigurationIncompleteFailedRun(livenessRun)

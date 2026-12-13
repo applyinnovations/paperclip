@@ -548,8 +548,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       if (providerWait) opts = { ...providerWait, ...opts };
     }
     opts = withSandboxLostRetry(run, opts);
-    if (await hasCaseHandoffForRun(run)) return { outcome: "not_scheduled" as const,
-      reason: "The durable case handoff owns successor work.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };

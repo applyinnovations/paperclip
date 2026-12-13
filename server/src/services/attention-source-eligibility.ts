@@ -233,7 +233,7 @@ export function terminalBlockerIsStranded<T extends { state?: string; blockingTr
  */
 export function terminalBlockerRequiresAttention<T extends { state?: string; blockingTreeLive?: boolean }>(
   attention: T | null | undefined,
-  autoWake: TerminalBlockerAutoWakeState | null | undefined,
+  autoWake?: TerminalBlockerAutoWakeState | null,
 ): attention is T & { state: "stalled" | "needs_attention" } {
   return terminalBlockerIsStranded(attention) && !terminalBlockerAutoWakeHoldsCard(autoWake);
 }

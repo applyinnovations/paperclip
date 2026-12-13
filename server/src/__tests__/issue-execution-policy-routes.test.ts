@@ -1304,6 +1304,8 @@ describe("issue execution policy routes", () => {
     expect(res.status).toBe(422);
     expect(res.body.error).toContain("unblockDescriptor requires blocked status");
     expect(res.body.error).toContain("executionPolicy.monitor");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
 
   async function approveReviewStage(replyQueued: boolean) {
     const policy = normalizeIssueExecutionPolicy({
@@ -2643,8 +2645,6 @@ describe("issue execution policy routes", () => {
       expect(res.status).toBe(422);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockIssueService.addComment).not.toHaveBeenCalled();
-    });
-  });
     });
   });
 });

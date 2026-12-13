@@ -476,6 +476,7 @@ export function summarizePullRequestChecks(input: {
     approvalGate,
     approvalGateRequired,
   };
+}
 
 const PULL_REQUEST_MERGE_QUEUE_QUERY = `
 query ($owner: String!, $repo: String!, $number: Int!) {
@@ -820,6 +821,7 @@ export function createGitHubExternalObjectProvider(
       rules,
       approvalGateContexts,
     });
+  }
 
   const mergeQueueTimeoutMs = opts.mergeQueueTimeoutMs ?? DEFAULT_MERGE_QUEUE_TIMEOUT_MS;
   const mergeQueueCacheTtlMs = opts.mergeQueueCacheTtlMs ?? DEFAULT_MERGE_QUEUE_CACHE_TTL_MS;
