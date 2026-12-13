@@ -2687,6 +2687,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const slots = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
+      // An unexpected error on a later claim (e.g. a serialization failure,
+      // SQLSTATE 40001, that outlived its retries) must not prevent claiming
+      // remaining eligible runs in this pass. Leave the failed run queued,
+      // keep claiming, and rethrow after the loop so the caller retries.
+      let unexpectedClaimError: { err: unknown } | null = null;
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || slots.full || isRunAdmissionClosed() || signal.aborted) break;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
@@ -2715,7 +2720,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             rejectedClaims.push({ run: queuedRun, err });
             continue;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
+          if (!isDeferrableClaimRejection(err)) {
+            logger.error(
+              {
+                err,
+                runId: queuedRun.id,
+                agentId: queuedRun.agentId,
+                companyId: queuedRun.companyId,
+              },
+              "queued heartbeat run claim failed; leaving it queued and continuing with the rest of the queue",
+            );
+            unexpectedClaimError ??= { err };
+            continue;
+          }
           logger.warn(
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
@@ -2740,6 +2757,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed);
       }
+      if (unexpectedClaimError) throw unexpectedClaimError.err;
       return claimedRuns;
     }
 
