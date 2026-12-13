@@ -198,7 +198,7 @@ async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedR
   const newerRunExists = (match: SQL) => sql`exists (
     select 1 from ${heartbeatRuns}
     where ${heartbeatRuns.companyId} = ${companyId}
-      and ${heartbeatRuns.agentId} = failed.agent_id
+      and (${heartbeatRuns.agentId} = failed.agent_id or ${heartbeatRuns.status} = 'succeeded')
       and ${heartbeatRuns.createdAt} >= failed.newer_from
       and ${match}
   )`;
