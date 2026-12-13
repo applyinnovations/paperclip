@@ -54,3 +54,7 @@ scripts/setup-paperclip-worktree.sh scripts/provision-worktree-runtime.sh -> scr
 # routes agents call through the 10 s sandbox bridge against a production-sized
 # company (APP-2256: JIT compiles made them time out). One file, about 2 minutes.
 server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client.ts -> server/src/__tests__/issue-routes-large-fixture-cost.test.ts
+
+# A deploy can restore the OpenCode placeholder even when postinstall ran in
+# the workspace. Exercise the staged launcher on packaging and pin changes.
+packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/scripts/materialize-opencode-binary.mjs packages/paperclip-runner/scripts/provider-pack-*.mjs packages/paperclip-runner/package.json pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc Dockerfile scripts/create-provider-pack-archive.mjs -> scripts/__tests__/runner-provider-pack-opencode.test.mjs
