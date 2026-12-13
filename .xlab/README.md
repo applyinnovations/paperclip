@@ -79,10 +79,16 @@ follow-up to offer it.
 
    - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
    - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
+   - Disposition: <drop-on-upstream | upstream-pr | decouple-plugin | keep-minimal>
 
    <Why we carry it, as prose. Name related changes by their file, e.g.
    "Extends `per-company-github-apps.md`".>
    ```
+
+   The *Disposition* is what we do with the patch (paperclip-bootstrap
+   `docs/FORK.md`): exactly one of the four values, optionally in backticks
+   and optionally followed by a short rationale on the same line
+   (`` - Disposition: `upstream-pr` — generic, offered upstream ``).
 
    `tekton-xlab / fork-guard-` (below) fails a PR that changes anything
    outside `.xlab/`, `.tekton/` and `OWNERS` without adding, editing or
@@ -137,9 +143,14 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    brings upstream's changes, and the intake PR is reviewed by its labels.
    Every PR, intake or not, also fails when an added or edited file under
    `.xlab/patches/` is not `<slug>.md` with a `[a-z0-9-]+` slug, does not have
-   exactly one `# ` title, or lacks a non-empty `Branch:` or
-   `Upstream status:` line, and when it brings back the retired
-   `.xlab/PATCHES.md` (see the recipe below). Patch files are read with
+   exactly one `# ` title, lacks a non-empty `Branch:` or
+   `Upstream status:` line, or does not have exactly one `Disposition:` line
+   whose value is `drop-on-upstream`, `upstream-pr`, `decouple-plugin` or
+   `keep-minimal` (optionally in backticks, optionally followed by a
+   rationale), and when it brings back the retired
+   `.xlab/PATCHES.md` (see the recipe below). Records the PR does not add or
+   edit are not checked, so a record from before the `Disposition:` line
+   needs one only when a PR next edits it. Patch files are read with
    `git show` as data and never executed.
 
 Run it locally before opening the PR (it fetches upstream's tags and `master`
@@ -177,7 +188,8 @@ merges `xlab`. Resolve it this way:
 
 1. Take the deletion: `git rm .xlab/PATCHES.md`.
 2. Move your row into `.xlab/patches/<slug>.md` in the format above (*Change*
-   becomes the title, *Branch* and *Upstream status* become the two lines,
+   becomes the title, *Branch* and *Upstream status* become two of the lines,
+   plus a *Disposition* line,
    *Why we carry it* becomes the prose). If your row changed an existing row,
    edit that change's file instead.
 3. Commit the merge and run
