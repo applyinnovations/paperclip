@@ -45,6 +45,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableEr
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { findEnvironmentLeaseAcquireFailure } from "../environment-run-orchestrator.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
@@ -1878,6 +1879,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    // The environment refused the lease (for example a sandbox that never
+    // became Ready) before any adapter or provider work started. That is a
+    // platform failure, not evidence the agent is unhealthy: keep the agent
+    // invokable so recovery can re-wake its work once leases succeed again.
+    // A configuration gap still needs an operator and keeps its error status.
+    const environmentLeaseAcquireFailed = !providerDispatchStarted
+      && setupFailureErrorCode !== CONFIGURATION_INCOMPLETE_FAILURE_CODE
+      && findEnvironmentLeaseAcquireFailure(outerErr) !== null;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
@@ -2139,7 +2148,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled || environmentLeaseAcquireFailed,
       }).catch(() => undefined);
     }
   }
