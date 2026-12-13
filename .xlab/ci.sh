@@ -535,6 +535,7 @@ runner_pkg_tests=()
 runner_e2e_tests=()
 runner_e2e_node_tests=()
 root_node_tests=()
+script_node_tests=()
 declare -A standalone_tests=()
 partition_changed_tests() {
   local members file dir
@@ -545,11 +546,13 @@ partition_changed_tests() {
   runner_e2e_tests=()
   runner_e2e_node_tests=()
   root_node_tests=()
+  script_node_tests=()
   standalone_tests=()
   for file in "${tests[@]}"; do
-    # tests/runner-e2e and packages/paperclip-runner are not root vitest
-    # projects (vitest.config.ts omits them), so the root run drops their
-    # files (APP-1274 / APP-4152). Run each under its own config.
+    # tests/runner-e2e, packages/paperclip-runner, and scripts/ are not root
+    # vitest projects (vitest.config.ts omits them), so the root run drops
+    # their files (APP-1274 / APP-4152 / APP-4906). Run each under its own
+    # runner.
     case $file in
       packages/paperclip-runner/*)
         runner_pkg_tests+=("${file#packages/paperclip-runner/}")
@@ -562,6 +565,12 @@ partition_changed_tests() {
           runner_e2e_tests+=("$file")
         fi
         continue
+        ;;
+      scripts/*)
+        if grep -qE "from ['\"]node:test['\"]" "$file"; then
+          script_node_tests+=("$file")
+          continue
+        fi
         ;;
     esac
     dir=$(dirname "$file")
@@ -588,6 +597,7 @@ partition_changed_tests() {
       runner_e2e_tests=()
       runner_e2e_node_tests=()
       root_node_tests=()
+      script_node_tests=()
       standalone_tests=()
     fi
     echo "::: test shard ${shard_index}/${shard_total}: server=${#server_tests[@]} workspaces=${#other_workspace_tests[@]}"
@@ -671,6 +681,16 @@ run_changed_vitest_suites() {
     rc=0
     run_step_logged "test root node" "$log_file" "${as_test_user[@]}" \
       node scripts/ci-profile/node-test.mjs "${root_node_tests[@]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ci_failed_logs+=("$log_file")
+      return "$rc"
+    fi
+  fi
+  if [ ${#script_node_tests[@]} -gt 0 ]; then
+    log_file="$digest_dir/changed-scripts-node.log"
+    rc=0
+    run_step_logged "test scripts node" "$log_file" "${as_test_user[@]}" \
+      node scripts/ci-profile/node-test.mjs "${script_node_tests[@]}" || rc=$?
     if [ "$rc" -ne 0 ]; then
       ci_failed_logs+=("$log_file")
       return "$rc"
