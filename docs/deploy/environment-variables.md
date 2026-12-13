@@ -20,7 +20,7 @@ OIDC requires `authenticated` deployment mode and an explicit
 | `PAPERCLIP_AUTH_OIDC_DISPLAY_NAME` | `OpenID Connect` | Public sign-in button label. |
 | `PAPERCLIP_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
 | `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN` | `false` | `true` makes OIDC the only sign-in method: the server refuses all email/password sign-in, sign-up, reset, change and verify endpoints. Requires OIDC; startup fails without it. Link administrator accounts first. |
-| `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` | `300000` | How long startup retries an unreachable external PostgreSQL and OIDC discovery when password sign-in is disabled, before it exits. One allowance covers both waits together, including the last attempt, so keep it well under the startup probe budget. Each attempt logs `Paperclip server waiting for startup dependency`. `0` exits on the first failure. |
+| `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` | `300000` | How long startup retries an unreachable external PostgreSQL before it exits, including the last attempt, so keep it well under the startup probe budget. An unreachable OIDC provider does not delay startup; discovery retries in the background. Each attempt logs `Paperclip server waiting for startup dependency`. `0` exits on the first failure. |
 
 Restart after changes. OIDC follows `PAPERCLIP_AUTH_DISABLE_SIGN_UP`, including
 for invitees. Existing accounts require password-confirmed linking in Profile

@@ -172,6 +172,7 @@ export const DELIVERY_QUEUES = {
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",
   reloadableEnv: "reloadable-env",
+  oidcDiscovery: "oidc-discovery",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

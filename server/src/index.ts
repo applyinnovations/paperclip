@@ -79,6 +79,8 @@ import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
+import type { OidcDiscoveryRetry } from "./auth/oidc.js";
+import { registerOidcDiscoveryWork } from "./auth/oidc-discovery-work.js";
 import { assertEphemeralServerConfig, assertEphemeralServerData } from "./services/ephemeral-server-contract.js";
 import { claimVolumeFreeControllerState } from "./services/native-runtime/volume-free-controller-state.js";
 import { deploymentNotifications } from "./services/deployment-notifications.js";
@@ -603,7 +605,7 @@ async function startServerWithDatabaseTeardown(
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
     // A database that is restarting refuses connections for a while; wait
     // for it instead of exiting. The migration check opens the first connection.
-    // The wait shares one startup deadline with the OIDC discovery wait, and
+    // The wait is bounded by PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS and
     // reserves the postgres.js default connect timeout (30 s) per attempt.
     migrationSummary = await waitForStartupDependency("database", () => ensureMigrations(migrationUrl, "PostgreSQL"), {
       attemptTimeoutMs: 30_000,
@@ -932,6 +934,7 @@ async function startServerWithDatabaseTeardown(
   }
   
   let authReady = config.deploymentMode === "local_trusted";
+  let oidcDiscoveryRetry: OidcDiscoveryRetry | null = null;
   let betterAuthHandler: RequestHandler | undefined;
   let resolveSession:
     | ((req: ExpressRequest) => Promise<BetterAuthSessionResult | null>)
@@ -988,11 +991,14 @@ async function startServerWithDatabaseTeardown(
     );
     const auth = createBetterAuthInstance(db as any, config, effectiveTrustedOrigins);
     if (config.authDisablePasswordLogin) {
-      // Await OIDC discovery now: with password sign-in disabled, a provider that
-      // cannot initialize must stop startup rather than leave no sign-in method.
+      // Wait for the first OIDC discovery attempt only. A provider outage must not
+      // stop the server: discovery retries on the delivery work coordinator and browser
+      // sign-in answers 503 until it succeeds (`paperclip_auth_oidc_ready`). A
+      // configuration error (invalid discovery document) still rejects and stops startup.
       await auth.ready();
       logger.info("Password sign-in is disabled; OIDC is the only interactive sign-in method");
     }
+    oidcDiscoveryRetry = auth.oidcDiscoveryRetry ?? null;
     betterAuthHandler = createBetterAuthHandler(auth);
     resolveSession = (req) => resolveBetterAuthSession(auth, req);
     resolveSessionFromHeaders = (headers) => resolveBetterAuthSessionFromHeaders(auth, headers);
@@ -1561,6 +1567,8 @@ async function startServerWithDatabaseTeardown(
     }));
   });
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
+  const oidcDiscoveryWork = oidcDiscoveryRetry ? registerOidcDiscoveryWork(deliveryWork, oidcDiscoveryRetry) : null;
+  server.on("close", () => { void oidcDiscoveryWork?.stop(); });
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
     () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(), { storageProvider: config.storageProvider });
   if (runEvidenceMigrationWork) trackHeartbeatSchedulerWork(runEvidenceMigrationWork.ready);
@@ -2549,6 +2557,7 @@ async function startServerWithDatabaseTeardown(
     heartbeatSchedulerStopped = true;
     skillVersionRetentionWorker?.unsubscribe();
     await preDrain.run("task_drain_expiry_stop", () => taskDrainExpiryWork.stop());
+    await preDrain.run("oidc_discovery_stop", async () => { await oidcDiscoveryWork?.stop(); });
     nativeRunnerEvidenceRetentionWorker?.unsubscribe();
     await preDrain.run("skill_source_sync_stop", () => skillSourceSync.stop());
     unsubscribeChatCompletions();

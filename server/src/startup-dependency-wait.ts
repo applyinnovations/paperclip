@@ -1,20 +1,20 @@
 import { logger as defaultLogger } from "./middleware/logger.js";
 
 /**
- * Startup waits for a dependency (the identity provider, PostgreSQL) that is
- * briefly unreachable instead of exiting: a restart costs a crash back-off on
- * top of the outage and repeats the whole boot. Only transient network
- * failures are retried; a configuration error still fails at once.
+ * Startup waits for a dependency (PostgreSQL) that is briefly unreachable
+ * instead of exiting: a restart costs a crash back-off on top of the outage
+ * and repeats the whole boot. Only transient network failures are retried; a
+ * configuration error still fails at once.
  */
 export const STARTUP_DEPENDENCY_WAIT_MESSAGE = "Paperclip server waiting for startup dependency";
 
 export type StartupDependency = "oidc" | "database";
 
 /**
- * One allowance shared by every dependency wait in a process start. The
- * database wait and the later OIDC wait draw from the same deadline, so their
+ * One allowance shared by every dependency wait in a process start, so their
  * sum stays inside `maxWaitMs` and the startup probe keeps headroom for the
- * rest of the boot.
+ * rest of the boot. An unreachable OIDC provider does not wait here: the server
+ * starts without it and retries discovery in the background (`oidcSignIn`).
  */
 export type StartupDeadline = {
   readonly maxWaitMs: number;
