@@ -179,6 +179,12 @@ export interface DatabaseClientOptions {
   statementTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
+  /**
+   * PostgreSQL `jit` for this pool's sessions, sent as a startup parameter.
+   * `false` sends `jit=off`, `true` sends `jit=on`, unset leaves the server
+   * setting.
+   */
+  jit?: boolean;
 }
 
 /**
@@ -201,6 +207,17 @@ export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
  * answer a retransmitted SYN.
  */
 export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
+
+/**
+ * PostgreSQL JIT stays off for Paperclip's sessions unless `DATABASE_JIT=true`.
+ * Paperclip's list and detail queries are wide, with many correlated
+ * sub-queries, so their planner cost passes the JIT thresholds even when they
+ * read a few thousand rows. The server then compiles each one with LLVM on
+ * every call: on a 3,400-issue company the default issue list took about 5 s
+ * with JIT and 0.25 s without (APP-2256). Short OLTP queries gain nothing from
+ * JIT in return.
+ */
+export const DEFAULT_DATABASE_JIT = false;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -263,6 +280,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
   const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
   if (dedicatedConnectionWaitMs !== undefined) options.dedicatedConnectionWaitMs = dedicatedConnectionWaitMs;
+  const jit = envBoolean(env, "DATABASE_JIT");
+  if (jit !== undefined) options.jit = jit;
   return options;
 }
 
@@ -270,8 +289,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
  * Fills in Paperclip's defaults for the options the caller left unset: idle
  * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each
  * address of the database host gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`,
- * and the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`.
- * Everything else stays at the driver default. An explicit value (including
+ * the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`, and JIT is
+ * `DEFAULT_DATABASE_JIT`. Everything else stays at the driver default. An explicit value (including
  * `idleTimeoutSeconds: 0`) always wins over the default.
  */
 export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
@@ -280,6 +299,7 @@ export function resolveDatabaseClientOptions(options: DatabaseClientOptions): Da
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
     connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
+    jit: options.jit ?? DEFAULT_DATABASE_JIT,
   };
 }
 
@@ -297,6 +317,7 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
+  if (options.jit !== undefined) connection.jit = options.jit ? "on" : "off";
   if (Object.keys(connection).length) driverOptions.connection = connection;
   return driverOptions;
 }

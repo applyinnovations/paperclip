@@ -49,3 +49,8 @@ scripts/ci/select-projects.mjs -> scripts/ci/test-selection-projects.integration
 # full scope so source-only edits still run their focused node:test suite with
 # zero workspace builds and no Rust).
 scripts/setup-paperclip-worktree.sh scripts/provision-worktree-runtime.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs
+# The issue list, free-text search and issue detail queries, and the database
+# session settings they run with (JIT). The large-fixture test checks the three
+# routes agents call through the 10 s sandbox bridge against a production-sized
+# company (APP-2256: JIT compiles made them time out). One file, about 2 minutes.
+server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client.ts -> server/src/__tests__/issue-routes-large-fixture-cost.test.ts
