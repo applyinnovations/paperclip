@@ -7,6 +7,23 @@ import {
   type AgentProviderLimitCooldown,
 } from "./native-runtime/native-startup-retry.js";
 import { logger } from "../middleware/logger.js";
+import { quotaHoldNoticeKey } from "./ai-quota-policy.js";
+
+export interface ActivePreemptiveQuotaHold {
+  connectionId: string | null;
+  connectionName: string;
+  accountId: string;
+  provider: string;
+  windowId: string;
+  windowLabel: string;
+  usedPercent: number | null;
+  projectedUsedPercentAtReset: number | null;
+  reason: string | null;
+  resetAt: Date;
+  resetReported: boolean;
+  sourceRunId: string;
+  observedAt: Date;
+}
 
 /**
  * A subscription allowance belongs to an AI connection. These helpers read the
@@ -62,6 +79,90 @@ export async function listActiveAiConnectionLimits(db: Db, companyId: string, no
     const observedAt = sources.find(row => row.id === limit.sourceRunId)?.observedAt ?? now;
     return [{ ...limit, connectionName: connection.name, observedAt }];
   }).sort((a, b) => a.connectionId.localeCompare(b.connectionId));
+}
+
+/**
+ * Every active pre-emptive quota hold in the company whose reset is in the
+ * future, deduplicated to exactly one entry per `(accountId, windowId, resetAt)`
+ * tuple across all agents sharing the connection (APP-6362 / APP-1003).
+ */
+export async function listActivePreemptiveQuotaHolds(
+  db: Db,
+  companyId: string,
+  now: Date,
+): Promise<ActivePreemptiveQuotaHold[]> {
+  const rows = await db
+    .select({
+      runId: heartbeatRuns.id,
+      observedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`.mapWith(heartbeatRuns.updatedAt),
+      connectionId: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,connectionId}'`,
+      accountId: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,accountId}'`,
+      provider: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,provider}'`,
+      windowId: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,windowId}'`,
+      windowLabel: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,windowLabel}'`,
+      usedPercent: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,usedPercent}'`,
+      projectedUsedPercentAtReset: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,projectedUsedPercentAtReset}'`,
+      reason: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,preemptiveReason}'`,
+      resetAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,resetAt}'`,
+      resetReported: sql<string | null>`${heartbeatRuns.resultJson} #>> '{providerLimitWait,resetReported}'`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.errorCode, "provider_limit_wait"),
+      gte(heartbeatRuns.createdAt, new Date(now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      sql`${heartbeatRuns.resultJson} #>> '{providerLimitWait,preemptive}' = 'true'`,
+    ))
+    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+
+  const deduped = new Map<string, Omit<ActivePreemptiveQuotaHold, "connectionName">>();
+  const connectionIds = new Set<string>();
+  for (const row of rows) {
+    if (!row.resetAt) continue;
+    const resetMs = Date.parse(row.resetAt);
+    if (!Number.isFinite(resetMs) || resetMs <= now.getTime()) continue;
+    const accountId = row.accountId ?? row.connectionId;
+    if (!accountId) continue;
+    const windowId = row.windowId ?? "default";
+    const resetDate = new Date(resetMs);
+    const key = quotaHoldNoticeKey({ accountId, windowId, resetAt: resetDate });
+    if (deduped.has(key)) continue;
+    if (row.connectionId) connectionIds.add(row.connectionId);
+    const usedPercent = row.usedPercent != null && Number.isFinite(Number(row.usedPercent)) ? Number(row.usedPercent) : null;
+    const projected = row.projectedUsedPercentAtReset != null && Number.isFinite(Number(row.projectedUsedPercentAtReset))
+      ? Number(row.projectedUsedPercentAtReset)
+      : null;
+    deduped.set(key, {
+      connectionId: row.connectionId,
+      accountId,
+      provider: row.provider ?? "ai",
+      windowId,
+      windowLabel: row.windowLabel ?? windowId,
+      usedPercent,
+      projectedUsedPercentAtReset: projected,
+      reason: row.reason,
+      resetAt: resetDate,
+      resetReported: row.resetReported !== "false",
+      sourceRunId: row.runId,
+      observedAt: row.observedAt ?? now,
+    });
+  }
+
+  if (!deduped.size) return [];
+  const connections = connectionIds.size
+    ? await db
+      .select({ id: toolConnections.id, name: toolConnections.name })
+      .from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, [...connectionIds])))
+    : [];
+  const nameById = new Map(connections.map((c) => [c.id, c.name]));
+
+  return [...deduped.values()]
+    .map((entry) => ({
+      ...entry,
+      connectionName: (entry.connectionId ? nameById.get(entry.connectionId) : null) ?? `${entry.provider} account`,
+    }))
+    .sort((a, b) => `${a.accountId}:${a.windowId}`.localeCompare(`${b.accountId}:${b.windowId}`));
 }
 
 async function sharedConnectionRows(db: Db, companyId: string) {

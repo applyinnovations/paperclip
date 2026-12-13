@@ -70,7 +70,8 @@ import { presentReviewQuestion } from "./question-interaction-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
-import { listActiveAiConnectionLimits } from "./ai-connection-limits.js";
+import { listActiveAiConnectionLimits, listActivePreemptiveQuotaHolds } from "./ai-connection-limits.js";
+import { quotaHoldNoticeKey } from "./ai-quota-policy.js";
 import {
   decisionRetentionService,
   DEFAULT_DECISION_SHELF_DAYS,
@@ -2334,9 +2335,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // One notice per AI connection and limit window, from the run that
       // recorded the limit. It leaves the feed by itself after the reset.
+      const reactiveLimitKeys = new Set<string>();
       for (const limit of await listActiveAiConnectionLimits(readDb, companyId, new Date(now))) {
         if (!limit.sourceRunId) continue;
         const resetAt = limit.resetAt.toISOString();
+        reactiveLimitKeys.add(`${limit.connectionId}:${resetAt}`);
         add(createItem({
           companyId,
           sourceKind: "ai_connection_limit",
@@ -2369,6 +2372,61 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }), { issueId: null, companyScoped: true }, {
           content: { resetAt, resetReported: limit.resetReported },
           since: limit.observedAt,
+        });
+      }
+
+      // One notice per (accountId, windowId, resetAt) for active pre-emptive
+      // quota holds on low-priority work (APP-6362 / APP-1003).
+      for (const hold of await listActivePreemptiveQuotaHolds(readDb, companyId, new Date(now))) {
+        const resetAt = hold.resetAt.toISOString();
+        if (hold.connectionId && reactiveLimitKeys.has(`${hold.connectionId}:${resetAt}`)) continue;
+        const noticeKey = quotaHoldNoticeKey({ accountId: hold.accountId, windowId: hold.windowId, resetAt });
+        const detailSummary = hold.reason === "projected_runout" && hold.projectedUsedPercentAtReset != null
+          ? `${hold.windowLabel} quota is projected to reach ${hold.projectedUsedPercentAtReset}% before reset at ${resetAt}.`
+          : hold.usedPercent != null
+          ? `${hold.windowLabel} quota is at ${hold.usedPercent}% and resets at ${resetAt}.`
+          : `${hold.windowLabel} quota resets at ${resetAt}.`;
+        add(createItem({
+          companyId,
+          sourceKind: "ai_connection_limit",
+          subject: {
+            kind: "run",
+            id: hold.sourceRunId,
+            companyId,
+            title: `${hold.connectionName} is near its ${hold.windowLabel} quota limit`,
+            identifier: null,
+            status: "limited",
+            href: hold.connectionId ? `/${prefix}/apps/${hold.connectionId}/permissions` : `/${prefix}/apps`,
+            metadata: {
+              connectionId: hold.connectionId,
+              accountId: hold.accountId,
+              windowId: hold.windowId,
+              windowLabel: hold.windowLabel,
+              usedPercent: hold.usedPercent,
+              projectedUsedPercentAtReset: hold.projectedUsedPercentAtReset,
+              preemptive: true,
+              resetAt,
+              resetReported: hold.resetReported,
+            },
+          },
+          whyNow: `${hold.connectionName} is holding low-priority runs until ${resetAt} to preserve remaining ${hold.windowLabel} quota; high and critical runs continue.`,
+          decisionVerbs: decisionVerbs(
+            { id: "inspect", label: "Inspect", description: "Open the AI connection." },
+            { id: "dismiss", label: "Dismiss", description: "Dismiss this notice." },
+          ),
+          inlineResolvable: true,
+          entryRule: "A bound AI connection crossed the pre-emptive quota hold threshold or projected runout before reset.",
+          exitRule: "The window reset passes or the notice is dismissed.",
+          dedupKey: `ai_connection_limit:${noticeKey}`,
+          severity: "medium",
+          activityAt: toIso(hold.observedAt),
+          createdAt: toIso(hold.observedAt),
+          updatedAt: toIso(hold.observedAt),
+          relatedIssue: null,
+          detail: { kind: "generic", summaryExcerpt: detailSummary, images: [] },
+        }), { issueId: null, companyScoped: true }, {
+          content: { resetAt, windowId: hold.windowId, preemptive: true },
+          since: hold.observedAt,
         });
       }
 

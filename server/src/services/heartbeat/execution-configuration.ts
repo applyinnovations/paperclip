@@ -6,8 +6,10 @@ import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
-import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
+import { companies, heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
+import { aiUsageStore, normalizeCompanySlug } from "../ai-usage-store.js";
+import { formatAiQuotaContextLine } from "../ai-quota-policy.js";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
   writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
@@ -297,7 +299,41 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
-    await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    let aiQuotaSummary: string | null = null;
+    try {
+      const [company] = await db
+        .select({ issuePrefix: companies.issuePrefix, name: companies.name })
+        .from(companies)
+        .where(eq(companies.id, agent.companyId));
+      const companySlug = normalizeCompanySlug(company ? { ...company, id: agent.companyId } : { id: agent.companyId });
+      const usageSummary =
+        aiUsageStore.getAccount(managedAiRuntime.attribution.provider, managedAiRuntime.attribution.connectionId, companySlug)
+        ?? aiUsageStore.getAccount(managedAiRuntime.attribution.provider, `agent:${agent.id}`, companySlug);
+      aiQuotaSummary = formatAiQuotaContextLine(usageSummary);
+      if (aiQuotaSummary) {
+        context.aiQuotaSummary = aiQuotaSummary;
+        const markdownKeys = [
+          "paperclipTaskMarkdown",
+          "paperclipTaskMarkdownCompact",
+          "paperclipTaskMarkdownAssignment",
+          "paperclipTaskMarkdownAssignmentCompact",
+        ] as const;
+        let appendedToMarkdown = false;
+        for (const key of markdownKeys) {
+          const current = context[key];
+          if (typeof current === "string" && current.trim().length > 0 && !current.includes(aiQuotaSummary)) {
+            context[key] = `${current}\n\n${aiQuotaSummary}`;
+            appendedToMarkdown = true;
+          }
+        }
+        if (!appendedToMarkdown) {
+          context.paperclipTaskMarkdown = aiQuotaSummary;
+        }
+      }
+    } catch {
+      // Quota summary enrichment is advisory and must never block run startup.
+    }
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ aiConnection: context.aiConnection, ...(aiQuotaSummary ? { aiQuotaSummary } : {}), ...(context.aiRouterTaskKey ? { aiRouterTaskKey: context.aiRouterTaskKey } : {}), ...(context.aiRouterSelection ? { aiRouterSelection: context.aiRouterSelection } : {}) })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
   } else if (isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
     const cloudTrialRuntime = await time("configuration_ai_runtime", () =>
       getDefaultCloudTrialInferenceController().prepareCloudTrialRuntime(db, {
