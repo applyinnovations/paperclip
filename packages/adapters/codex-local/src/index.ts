@@ -42,6 +42,7 @@ export function resolveCodexLocalCliPolicy(config: unknown, options: { networkAc
 }
 
 export const CODEX_LOCAL_FAST_MODE_SUPPORTED_MODELS = [
+  "gpt-6.3-astra",
   "gpt-6.2-sol",
   "gpt-6.2-astra",
   "gpt-6-astra",
@@ -88,9 +89,14 @@ const CODEX_LOCAL_ULTRA_REASONING_EFFORTS = [
   "ultra",
 ] as const;
 
+const CODEX_LOCAL_PERSISTENT_REASONING_EFFORTS = [
+  ...CODEX_LOCAL_ULTRA_REASONING_EFFORTS,
+  "persistent",
+] as const;
+
 export type CodexLocalReasoningEffort =
   | (typeof CODEX_LOCAL_DEFAULT_REASONING_EFFORTS)[number]
-  | (typeof CODEX_LOCAL_ULTRA_REASONING_EFFORTS)[number];
+  | (typeof CODEX_LOCAL_PERSISTENT_REASONING_EFFORTS)[number];
 
 export function normalizeCodexModel(model: string | null | undefined): string {
   const normalizedModel = normalizeModelId(model);
@@ -102,6 +108,8 @@ export function codexLocalReasoningEffortsForModel(
 ): readonly CodexLocalReasoningEffort[] {
   const normalizedModel = normalizeCodexModel(model);
   switch (normalizedModel) {
+    case "gpt-6.3-astra":
+      return CODEX_LOCAL_PERSISTENT_REASONING_EFFORTS;
     case "gpt-6.2-sol":
     case "gpt-6.2-astra":
     case "gpt-6-astra":
@@ -126,6 +134,8 @@ export function codexLocalReasoningEffortsForModel(
 // Test and the remote runner can name the actual gap. Omit models with no verified floor. A floor
 // above the runner's install pin keeps the model usable only where a newer CLI is installed.
 const CODEX_LOCAL_MODEL_MINIMUM_CLI_VERSIONS: Readonly<Record<string, string>> = {
+  // 0.177.3 ships GPT-6.3-Astra in its bundled catalog with persistent reasoning effort.
+  "gpt-6.3-astra": "0.177.3",
   // 0.169.1 is the first release whose bundled catalog lists GPT-6.2 (0.169.0 does not), though
   // the catalog entry declares minimal_client_version 0.166.0. The runner pin is still older, so
   // remote runs fall back to gpt-6.1-sol / gpt-6-astra with a visible message until it moves.
@@ -230,6 +240,7 @@ export function isCodexLocalFastModeSupported(model: string | null | undefined):
 // then by decreasing capability inside each version, older models at the end. The server
 // returns this list as written and the model dropdown keeps its order.
 export const models = [
+  { id: "gpt-6.3-astra", label: "gpt-6.3-astra" },
   { id: "gpt-6.2-sol", label: "gpt-6.2-sol" },
   { id: "gpt-6.2-astra", label: "gpt-6.2-astra" },
   { id: "gpt-6.1-sol", label: "gpt-6.1-sol" },

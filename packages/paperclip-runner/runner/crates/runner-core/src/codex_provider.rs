@@ -2123,7 +2123,16 @@ impl CodexProvider {
         if effort.is_some_and(|value| {
             !matches!(
                 value.as_str(),
-                Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra")
+                Some(
+                    "minimal"
+                        | "low"
+                        | "medium"
+                        | "high"
+                        | "xhigh"
+                        | "max"
+                        | "ultra"
+                        | "persistent"
+                )
             )
         }) {
             return Err(LocalRunnerError::invalid(

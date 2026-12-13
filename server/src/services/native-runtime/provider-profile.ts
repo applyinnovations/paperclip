@@ -963,11 +963,11 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     };
   }
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort;
-  const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+  const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
   if (effort !== undefined && effort !== null && effort !== "" && (
     typeof effort !== "string" || !allowedEfforts.includes(effort)
     || (profile.model && isCodexLocalKnownModel(profile.model)
-      && !codexLocalReasoningEffortsForModel(profile.model).includes(effort as "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+      && !codexLocalReasoningEffortsForModel(profile.model).includes(effort as "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"))
   )) {
     throw new PaperclipRunnerProviderProfileError(
       "paperclip_runner_codex_effort_invalid",
