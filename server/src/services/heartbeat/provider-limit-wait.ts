@@ -6,8 +6,10 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope,
+  type AgentProviderLimitCooldown, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
+import { sameProviderConnectionIds } from "../ai-connection-limits.js";
 
 /** Plain words for the work a scoped quota serves. */
 function quotaScopeLabel(scope: string): string {
@@ -52,6 +54,16 @@ export interface ProviderLimitWaitDependencies {
 /** How an SSH environment signs the harness in; null when no SSH environment applies. */
 export type SshAuthentication = "host" | "managed" | null;
 
+export type ProviderLimitHold = {
+  cooldown: AgentProviderLimitCooldown;
+  /** The bound connection whose allowance is out, when the binding names one. */
+  connectionId: string | null;
+  /** A company-shared binding may move to another connection of its provider. */
+  failover: boolean;
+  /** The quota scope checked for this hold, or null for the default quota. */
+  quotaScope: string | null;
+};
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -66,7 +78,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
    * recovering run, a conversation turn, and pool routing (which selects
    * another account) still start, so an operator can always test a repair.
    */
-  async function deferRunForProviderLimit(
+  async function providerLimitHold(
     run: HeartbeatRun,
     agent: Agent,
     options: {
@@ -74,17 +86,21 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
     },
-  ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
-    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
-    if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+  ): Promise<ProviderLimitHold | null> {
+    if (options.resumingAdmittedRun || options.conversation) return null;
+    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return null;
+    const binding = parseObject(parseObject(agent.runtimeConfig).aiConnection);
+    if (binding.mode === "router") return null;
+    // A shared or delegated binding names its connection; its limit holds every agent on it.
+    const connectionId = (binding.mode === "shared" || binding.mode === "delegated") && typeof binding.connectionId === "string"
+      ? binding.connectionId : null;
     const now = new Date();
     // The limit belongs to the credential it was reported on. A run that would
     // use another account, or whose limited account was revoked, is not held.
     // Most agents have no live limit, so resolving the account waits for one.
     let quotaScope: string | null = null;
     const cooldown = await agentHasProviderLimitEvidence(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+      companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
     }).then(async limited => {
       if (!limited) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
@@ -93,7 +109,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       // Dispatch checks again once the environment, and so the account, is known.
       if (ssh === "undecided") return null;
       return agentProviderLimitCooldown(db, {
-        companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+        companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
         credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
         quotaScope,
       });
@@ -102,7 +118,37 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
       return null;
     });
-    if (!cooldown) return false;
+    return cooldown ? { cooldown, connectionId, failover: binding.mode === "shared" && connectionId !== null, quotaScope } : null;
+  }
+
+  /**
+   * Holds the wake when its agent's provider allowance is out. A shared
+   * binding whose company has another connection for the provider is not
+   * held here: dispatch tries that connection once the responsible user is
+   * known and calls `deferRunUntilReset` itself if none is usable.
+   */
+  async function deferRunForProviderLimit(
+    run: HeartbeatRun,
+    agent: Agent,
+    options: {
+      resumingAdmittedRun: boolean; conversation: boolean;
+      /** Set once dispatch has chosen the run's environment. */
+      sshAuthentication?: SshAuthentication;
+    },
+  ): Promise<boolean | { failover: ProviderLimitHold }> {
+    const hold = await providerLimitHold(run, agent, options);
+    if (!hold) return false;
+    if (hold.failover && hold.connectionId && await hasFailoverCandidate(run.companyId, hold.connectionId)) return { failover: hold };
+    return deferRunUntilReset(run, agent, hold);
+  }
+
+  async function hasFailoverCandidate(companyId: string, connectionId: string) {
+    return (await sameProviderConnectionIds(db, { companyId, connectionId }).catch(() => [])).length > 0;
+  }
+
+  async function deferRunUntilReset(run: HeartbeatRun, agent: Agent, hold: ProviderLimitHold): Promise<true> {
+    const { cooldown, connectionId, quotaScope } = hold;
+    const now = new Date();
     const resetAt = cooldown.resetAt.toISOString();
     const message = quotaScope !== null
       // A limit on a separate quota (such as Google's Antigravity CLI for swarms) holds only that kind of work.
@@ -116,7 +162,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
         providerLimitWait: {
           resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
-          sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, actionUrl: `/agents/${agent.id}/runtime`,
+          sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, ...(connectionId ? { connectionId } : {}), actionUrl: `/agents/${agent.id}/runtime`,
           ...(quotaScope !== null ? { quotaScope } : {}),
         },
         cancellation: {
@@ -152,7 +198,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         message: scheduled
           ? `Waiting to recheck the provider usage limit after ${resetAt} before starting work`
           : "Waiting for provider availability; this wake could not schedule its recheck and released the task",
-        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
+        payload: {
+          resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId,
+          ...(connectionId ? { connectionId } : {}), retryScheduled: scheduled,
+        },
       }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the provider limit wait"));
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message })
         .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to settle the provider limit wakeup"));
@@ -166,7 +215,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     return true;
   }
 
-  return { deferRunForProviderLimit };
+  return { deferRunForProviderLimit, deferRunUntilReset };
 }
 
 /**

@@ -65,6 +65,10 @@ describe("provider failure boundary", () => {
       provider: "anthropic", phase: "turn", category: "quota_exhausted", retryability: "requires_action",
       message: `${generic}\nYou've hit your session limit · resets 2am (UTC)` } } });
     expect(terminal("The Claude account has no available quota.")).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
+    // A named window such as "5-hour" or "Opus weekly" is the same exhausted allowance.
+    for (const title of ["You've hit your 5-hour limit · resets 3:50pm (UTC)", "You've hit your Opus weekly limit · resets 9am (UTC)"]) {
+      expect(terminal(title)).toMatchObject({ error: { providerFailure: { category: "quota_exhausted" } } });
+    }
     expect(terminal("Claude is temporarily rate limited.")).toMatchObject({ error: { providerFailure: { category: "rate_limit" } } });
     // Context, turn and configured budget limits are not an account allowance.
     for (const title of ["This Claude turn reached its configured limit.", "This Claude session reached its configured budget.", "Context window limit exceeded"]) {
