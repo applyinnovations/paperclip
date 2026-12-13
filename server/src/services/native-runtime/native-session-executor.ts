@@ -315,6 +315,8 @@ import {
   dispatchToolCallback, recoverToolCallback, toolCallbackOwnedByThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { createRunMcpTools, type RunMcpToolServer } from "./run-mcp-tools.js";
+import { findRunMcpUnavailableError } from "../run-mcp-availability.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -11215,6 +11217,8 @@ export async function executePaperclipNativeSession(input: {
   dotWorkspaceRoot?: string;
   observability?: ProviderObservabilityLaunch;
   runnerEnvironment?: NodeJS.ProcessEnv;
+  /** Operator run-MCP servers for this run, already proven to answer (APP-4823). The server is their MCP client; tokens never reach the runner. */
+  runMcpServers?: readonly RunMcpToolServer[];
   outputSecrets?: readonly string[];
   /** Private grant materialization; never a user-configured host path. */
   managedAiCredentialHome?: string;
@@ -17334,6 +17338,7 @@ export async function createRunnerdBackend(input: {
   observability?: ProviderObservabilityLaunch;
   runnerEnvironment?: NodeJS.ProcessEnv;
   prepareRunnerEnvironment?: () => Promise<NodeJS.ProcessEnv | undefined>;
+  runMcpServers?: readonly RunMcpToolServer[];
   /** Private grant materialization; never a user-configured host path. */
   managedAiCredentialHome?: string;
   managedAiCredentialIdentity?: string;
@@ -17637,7 +17642,7 @@ async function createRunnerdBackendWithinSessionClaim(
     && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
     : undefined;
-  const [preparedEnvironment, preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
+  const [preparedEnvironment, preparedAssignedMcp, preparedPluginTaskOwner, preparedRunMcp] = await Promise.allSettled([
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
     Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
       ? timeController("assigned_mcp", () => createAssignedMcpTools({
@@ -17650,10 +17655,23 @@ async function createRunnerdBackendWithinSessionClaim(
       }))
       : undefined),
     earlyPluginTaskOwner,
+    Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && input.runMcpServers?.length
+      ? timeController("run_mcp", () => createRunMcpTools({
+        servers: input.runMcpServers!,
+        workMode: input.execution.task.workMode,
+        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+      }))
+        // Reattaching a run that already did work: go on without these tools.
+        .catch((error: unknown) => { if (input.restartRecovery && findRunMcpUnavailableError(error)) return undefined; throw error; })
+      : undefined),
   ]);
+  if ([preparedEnvironment, preparedAssignedMcp, preparedPluginTaskOwner].some(result => result.status === "rejected")
+    && preparedRunMcp.status === "fulfilled") preparedRunMcp.value?.close();
   if (preparedEnvironment.status === "rejected") throw preparedEnvironment.reason;
   if (preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
   if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
+  if (preparedRunMcp.status === "rejected") throw preparedRunMcp.reason;
+  const runMcpTools = preparedRunMcp.value;
   const runnerEnvironment = preparedEnvironment.value;
   const assignedMcpTools = preparedAssignedMcp.value;
   const dotAttachmentActor = input.execution.schema === "paperclip.native-execution-input.v6"
@@ -17670,6 +17688,7 @@ async function createRunnerdBackendWithinSessionClaim(
     assignedMcpTools,
     assignedToolResultPresentation: input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"
       ? "claude" : undefined,
+    runMcpTools,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,

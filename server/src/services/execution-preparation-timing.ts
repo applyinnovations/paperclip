@@ -37,7 +37,7 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "workspace_project_repositories"
   | "workspace_recovery_root"
   | "github_access" | "wake_binding" | "backend_setup" | "connector_assignments"
-  | "assigned_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
+  | "assigned_mcp" | "run_mcp" | "tool_authority" | "companion_selection" | "runner_binary"
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration";
@@ -120,7 +120,7 @@ export type ExecutionPhase =
   | "execution.workspace_ownership_wait" | "execution.realtime"
   | "execution.usage" | "execution.native_finalize"
   | "execution.plugin_dispatch" | "execution.plugin_prepare" | "execution.plugin_project_auth" | "execution.plugin_submit" | "execution.plugin_connection"
-  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.dispatch_admission" | "execution.budget_reservation"
+  | "execution.usage_startup" | "execution.mcp_handoff" | "execution.run_mcp_probe" | "execution.dispatch_admission" | "execution.budget_reservation"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
   | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
