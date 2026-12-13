@@ -310,6 +310,87 @@ export function aiConnectionService(db: Db) {
     const companySlug = await companySlugFor(companyId);
     return aiUsageStore.listAccounts({ companySlug });
   }
+  /**
+   * Lists active, healthy AI connections across all companies whose provider
+   * supports usage checks. Used by the background usage poller.
+   */
+  async function listPollableUsageTargets() {
+    const joined = await db
+      .select({
+        grant: connectionGrants,
+        connection: toolConnections,
+        companyIssuePrefix: companies.issuePrefix,
+        companyName: companies.name,
+      })
+      .from(connectionGrants)
+      .innerJoin(toolConnections, eq(toolConnections.id, connectionGrants.connectionId))
+      .innerJoin(companies, eq(companies.id, connectionGrants.companyId))
+      .where(
+        and(
+          eq(toolConnections.connectionPurpose, "ai"),
+          eq(toolConnections.enabled, true),
+          eq(toolConnections.status, "active"),
+          eq(toolConnections.healthStatus, "ok"),
+          eq(connectionGrants.status, "active"),
+        ),
+      );
+
+    const targets: Array<{
+      companyId: string;
+      companySlug: string;
+      connectionId: string;
+      grantId: string;
+      metadata: AiConnectionMetadata;
+      row: { grant: typeof connectionGrants.$inferSelect; connection: typeof toolConnections.$inferSelect };
+    }> = [];
+
+    for (const entry of joined) {
+      if (aiSubscriptionNeedsIsolatedLogin(entry.connection.config)) continue;
+      const parsed = aiConnectionMetadataSchema.safeParse(entry.connection.config.ai);
+      if (!parsed.success) continue;
+      if (!supportsAiConnectionUsage(parsed.data.provider, parsed.data.method)) continue;
+      targets.push({
+        companyId: entry.grant.companyId,
+        companySlug: normalizeCompanySlug({
+          issuePrefix: entry.companyIssuePrefix,
+          name: entry.companyName,
+          id: entry.grant.companyId,
+        }),
+        connectionId: entry.connection.id,
+        grantId: entry.grant.id,
+        metadata: parsed.data,
+        row: { grant: entry.grant, connection: entry.connection },
+      });
+    }
+    return targets;
+  }
+  /**
+   * Probes one active connection grant for the background usage poller.
+   * Shares the #21098 cache/backoff and feeds `aiUsageStore`.
+   */
+  async function probeBackgroundUsageTarget(target: {
+    companyId: string;
+    companySlug: string;
+    connectionId: string;
+    grantId: string;
+    metadata: AiConnectionMetadata;
+    row: { grant: typeof connectionGrants.$inferSelect; connection: typeof toolConnections.$inferSelect };
+  }): Promise<AiConnectionUsage> {
+    const identity = { connectionId: target.connectionId, grantId: target.grantId, ...target.metadata };
+    return aiConnectionUsageCache.observe(await usageCacheKey(target.companyId, target.row.grant), async (signal) => {
+      const value = await credential(target.row);
+      signal.throwIfAborted();
+      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(target.metadata, value, { signal });
+      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
+      aiUsageStore.recordCheckObservation({
+        provider: target.metadata.provider,
+        accountId: target.connectionId,
+        companySlug: target.companySlug,
+        usage: fullUsage,
+      });
+      return { usage: fullUsage, retryAfterMs };
+    });
+  }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
     audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
@@ -1549,5 +1630,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, listPollableUsageTargets, probeBackgroundUsageTarget, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

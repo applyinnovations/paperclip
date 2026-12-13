@@ -165,6 +165,7 @@ import { loadReloadableEnvAtStartup, registerWorkspaceRetentionReload, startRelo
 import { logger } from "./middleware/logger.js";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
+import { startConfiguredAiUsagePoller } from "./services/ai-usage-poller.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
@@ -1095,6 +1096,7 @@ async function startServerWithDatabaseTeardown(
   // list; until then every plugin is reported as bundled="false".
   let bundledPluginKeys: readonly string[] = [];
   await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
+  const aiUsagePoller = startConfiguredAiUsagePoller(db as any);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -2753,6 +2755,7 @@ async function startServerWithDatabaseTeardown(
     await finalizeServerShutdown({
       signal,
       shutdownAppServices: async () => {
+        try { await aiUsagePoller?.stop(); } catch { /* ignore */ }
         try { await appShutdown?.(); } finally {
           await runStartHandover?.stop().catch(() => {});
           registerRunStartHandover(null);
