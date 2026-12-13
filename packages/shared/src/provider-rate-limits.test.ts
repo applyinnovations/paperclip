@@ -57,7 +57,8 @@ describe("provider rate limits", () => {
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", payload)).toEqual(base);
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", { ...payload, category: "warning" })).toBeNull();
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", { ...payload, details: [{ name: "rateLimits", value: "{" }] })).toBeNull();
-    expect(parseProviderRateLimitSnapshot({ ...base, provider: "google" })).toBeNull();
+    expect(parseProviderRateLimitSnapshot({ ...base, provider: "google" })?.provider).toBe("google");
+    expect(parseProviderRateLimitSnapshot({ ...base, provider: "unknown" })).toBeNull();
   });
 
   it("keeps known fields and another window's current rejection when merging", () => {
