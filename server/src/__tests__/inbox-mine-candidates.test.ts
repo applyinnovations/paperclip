@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import {
-  activityLog, agents, chatConversations, chatEndpoints, companies, createDb, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
+  activityLog, agents, approvals, issueApprovals, chatConversations, chatEndpoints, companies, createDb, documents, heartbeatRuns, issueComments, issueDocuments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, projectAccessMembers, projects, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
 import { expect, it } from "vitest";
@@ -249,6 +249,13 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const archivedDoneBeforeCompleted = await add("archived done before completedAt", {
       status: "done", completedAt: at(90), updatedAt: at(33),
     });
+    // Keep both terminal rows eligible so only archive timing distinguishes them.
+    const [pending] = await ctx.db.insert(approvals).values({
+      companyId, type: "request_board_approval", payload: {}, status: "pending",
+    }).returning();
+    await ctx.db.insert(issueApprovals).values([archivedDoneAfterCompleted, archivedDoneBeforeCompleted].map(issueId => ({
+      companyId, issueId, approvalId: pending!.id,
+    })));
     const archivedMentioned = await add("archived mentioned by agent", { updatedAt: at(34) });
     const archivedOtherHumanComment = await add("archived other human comment", { updatedAt: at(35) });
     const archivedOwnCommentOnly = await add("archived own comment only", { updatedAt: at(36) });
@@ -1175,7 +1182,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       id: randomUUID(),
       companyId,
       title: `bounded-${index}`,
-      status: index % 5 === 0 ? "done" : "in_progress",
+      status: index % 5 === 0 ? "todo" : "in_progress",
       createdByUserId: userId,
       createdAt: at(0),
       updatedAt: at(100 + index),

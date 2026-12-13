@@ -8,6 +8,7 @@ import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, INBOX_MINE_ISSUE_STATUS_FILTER, 
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentRoutes } from "../routes/agents.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueRoutes } from "../routes/issues.js";
 import * as issueServices from "../services/issues.js";
@@ -161,6 +162,7 @@ describeEmbeddedPostgres("Mine inbox snapshot routes", () => {
     await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request1!.id));
     await ctx.db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: at(4) }).where(eq(issueThreadInteractions.id, request2!.id));
     await ctx.db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+    publishLiveEvent({ companyId: f.companyId, type: "activity.logged", payload: { entityType: "approval", action: "approval.approved" } });
     expect(await mineIds()).toEqual([]);
     expect(await unreadIds()).toEqual([]);
     expect(await agentMineIds()).toEqual([]);
