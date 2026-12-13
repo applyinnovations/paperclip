@@ -325,6 +325,9 @@ suite("fresh-continuation fallback", () => {
     const weekOld = await heldBacklog("native_restart_recovery_blocked", 3 * 24 * HOUR);
     const monthOld = await heldBacklog("native_session_interrupted", 28 * 24 * HOUR);
     const providerFailure = await heldBacklog("runner_remote_provider_artifact_incompatible", 2 * HOUR);
+    // A failed recovery run also has a previousRunId. That must not restart a permanent pack failure.
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: providerFailure.issueId, previousRunId: randomUUID() } })
+      .where(eq(heartbeatRuns.id, providerFailure.runId));
     const adapterFailure = await heldBacklog("adapter_failed", 2 * HOUR);
     const untouched = [weekOld, monthOld, providerFailure, adapterFailure];
     const before = await Promise.all(untouched.map(f => evidenceOf(f.actionId!)));

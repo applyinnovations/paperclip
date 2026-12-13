@@ -1,6 +1,10 @@
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agents, agentWakeupRequests, companies, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runningProcesses } from "../../adapters/index.js";
@@ -924,6 +928,37 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       runId: unleasedRunId,
       reason: "terminal heartbeat run destroyed its environment lease",
     });
+  });
+
+  it("destroys the unused bootstrap sandbox and removes only its own fresh attempt", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "bootstrap-release-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    try {
+      const { company, agent } = await fixture();
+      const companyId = company.id, issueId = randomUUID(), runId = randomUUID(), workspaceId = randomUUID();
+      const cwd = await materializeIsolatedTaskDirectory({ companyId, issueId, attemptId: runId });
+      const previous = await materializeIsolatedTaskDirectory({ companyId, issueId, attemptId: randomUUID() });
+      await writeFile(path.join(cwd, "copy"), "bootstrap");
+      await db.insert(issues).values({ id: issueId, companyId, title: "Failed bootstrap", status: "blocked" });
+      await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, name: "Attempt",
+        mode: "isolated_workspace", strategyType: "project_primary", providerType: "local_fs", cwd });
+      await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, issueId));
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent.id, nativeIssueId: issueId,
+        status: "failed", runtimeMode: "native", nativePhase: "terminal_failure", finishedAt: new Date(),
+        errorCode: "runner_remote_provider_artifact_incompatible",
+        runnerProfileJson: { nativeWorkspaceSyncReleasedUnchanged: { state: "prepared", workspaceId } } });
+      const deps = callbacks(db);
+      await createHeartbeatRunControl(db, deps).releaseEnvironmentLeasesForRun({ runId, companyId,
+        agentId: agent.id, status: "failed", providerResourceDisposition: "stop_and_retain" });
+      expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+        heartbeatRunId: runId, providerResourceDisposition: "destroy" }));
+      await expect(stat(cwd)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(previous)).isDirectory()).toBe(true);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionWorkspaceId).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   it("stops and retains a launched cancelled run's sandbox when no file retention is owed", async () => {
