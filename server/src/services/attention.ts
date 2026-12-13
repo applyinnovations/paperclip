@@ -1,5 +1,5 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -2017,11 +2017,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         // An agent-owned terminal blocker is auto-woken before the board sees it
-        // (APP-761); its card waits until a human is needed or attempts run out.
-        const terminalAutoWake = await loadTerminalBlockerAutoWakeStates(db, companyId, [...terminalCandidates.keys()]);
+        // (APP-761) and routes to its owner's manager when reachable (APP-2066);
+        // its card waits until a human is needed or attempts run out.
+        const terminalIds = [...terminalCandidates.keys()];
+        const [terminalAutoWake, terminalRouting] = await Promise.all([
+          loadTerminalBlockerAutoWakeStates(db, companyId, terminalIds),
+          loadTerminalBlockerRouting(db, companyId, terminalIds),
+        ]);
         for (const [terminalIssueId, candidate] of terminalCandidates) {
           const autoWake = terminalAutoWake.get(terminalIssueId);
-          if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake)) continue;
+          if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake, terminalRouting.get(terminalIssueId))) continue;
           const dedupKey = `blocker:${terminalIssueId}`;
           const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake);
           if (!summaryOnly) {
