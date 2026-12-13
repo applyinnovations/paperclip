@@ -2361,7 +2361,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           updatedAt: toIso(limit.observedAt),
           relatedIssue: null,
           detail: { kind: "generic", summaryExcerpt: `Usage resets at ${resetAt}.`, images: [] },
-        }), { issueId: null, companyScoped: true });
+        }), { issueId: null, companyScoped: true }, {
+          content: { resetAt, resetReported: limit.resetReported },
+          since: limit.observedAt,
+        });
       }
 
       const providerTasks = new Set(collected.flatMap(item => item.providerLimit && item.relatedIssue ? [item.relatedIssue.id] : []));
