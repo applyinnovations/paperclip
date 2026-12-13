@@ -1043,5 +1043,156 @@ class TmpdirPreservationTest(unittest.TestCase):
             self.assertFalse(nix_tmp.exists(), "empty per-call nix TMPDIR should be removed")
 
 
+class RootNodeTestRoutingTest(unittest.TestCase):
+    def test_dev_loop_routes_root_node_tests_separately_from_workspace(self):
+        import dev_loop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _create_sandbox_repo(pathlib.Path(tmp) / "repo")
+            _write(
+                repo / "scripts/__tests__/root-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / "scripts/__tests__/root-vitest.test.ts",
+                'import { test } from "vitest";\ntest("ok", () => {});\n',
+            )
+            _write(
+                repo / "packages/shared/src/pkg-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+
+            routed = dev_loop.route_tests(
+                [
+                    "scripts/__tests__/root-node.test.mjs",
+                    "scripts/__tests__/root-vitest.test.ts",
+                    "packages/shared/src/pkg-node.test.mjs",
+                ],
+                repo_root=repo,
+            )
+            self.assertEqual(routed["root_node"], ["scripts/__tests__/root-node.test.mjs"])
+            self.assertEqual(
+                routed["workspace"],
+                [
+                    "scripts/__tests__/root-vitest.test.ts",
+                    "packages/shared/src/pkg-node.test.mjs",
+                ],
+            )
+            self.assertEqual(routed["server"], [])
+
+    def test_ci_sh_partitions_shards_and_propagates_root_node_test_failures(self):
+        ci_sh = (HERE / "ci.sh").read_text(encoding="utf-8")
+
+        def extract_fn(name):
+            marker = f"{name}() {{"
+            start = ci_sh.index(marker)
+            depth = 0
+            for idx in range(start, len(ci_sh)):
+                ch = ci_sh[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return ci_sh[start : idx + 1]
+            raise AssertionError(f"unterminated function {name}")
+
+        fns = "\n\n".join(
+            extract_fn(fn)
+            for fn in (
+                "run_step_logged",
+                "shard_array",
+                "partition_changed_tests",
+                "run_changed_vitest_suites",
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _write(
+                root / "scripts/__tests__/provision.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            _write(root / "packages/shared/package.json", '{"name":"@paperclipai/shared"}\n')
+            _write(
+                root / "packages/shared/src/pkg-node.test.mjs",
+                'import test from "node:test";\ntest("ok", () => {});\n',
+            )
+            digest_dir = root / "digest"
+            digest_dir.mkdir()
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _write(
+                fake_bin / "pnpm",
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = "m" ] && [ "$2" = "ls" ]; then\n'
+                '  printf \'[{"path":"%s/packages/shared"}]\\n\' "$PWD"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 0\n',
+                executable=True,
+            )
+            _write(
+                fake_bin / "node",
+                '#!/usr/bin/env bash\n'
+                'printf "NODE:%s\\n" "$*"\n'
+                'exit "${FAKE_NODE_EXIT:-0}"\n',
+                executable=True,
+            )
+            harness = textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                export PATH="{fake_bin}:$PATH"
+                digest_dir="{digest_dir}"
+                as_test_user=()
+                vitest_retry=()
+                ci_current_step=""
+                ci_failed_step=""
+                ci_failed_code=0
+                ci_failed_logs=()
+                declare -A standalone_installed=()
+                declare -A standalone_tests=()
+                {fns}
+                tests=("scripts/__tests__/provision.test.mjs" "packages/shared/src/pkg-node.test.mjs")
+
+                # Shard 1/2 keeps root_node_tests.
+                shard_total=2
+                shard_index=1
+                partition_changed_tests
+                printf "SHARD1_ROOT=%s\\n" "${{root_node_tests[*]}}"
+                printf "SHARD1_WS=%s\\n" "${{other_workspace_tests[*]}}"
+
+                # Shard 2/2 clears root_node_tests so they only run once.
+                shard_total=2
+                shard_index=2
+                partition_changed_tests
+                printf "SHARD2_ROOT=%s\\n" "${{root_node_tests[*]}}"
+
+                # Single-shard execution runs node scripts/ci-profile/node-test.mjs and propagates failures.
+                tests=("scripts/__tests__/provision.test.mjs")
+                shard_total=1
+                shard_index=1
+                partition_changed_tests
+                FAKE_NODE_EXIT=0 run_changed_vitest_suites
+                rc=0
+                FAKE_NODE_EXIT=17 run_changed_vitest_suites || rc=$?
+                printf "FAIL_RC=%s\\n" "$rc"
+                printf "FAIL_LOGS=%s\\n" "${{ci_failed_logs[*]}}"
+            """)
+            res = subprocess.run(
+                ["bash", "-c", harness],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("SHARD1_ROOT=scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("SHARD1_WS=packages/shared/src/pkg-node.test.mjs", res.stdout)
+            self.assertIn("SHARD2_ROOT=\n", res.stdout)
+            self.assertIn("NODE:scripts/ci-profile/node-test.mjs scripts/__tests__/provision.test.mjs", res.stdout)
+            self.assertIn("FAIL_RC=17", res.stdout)
+            self.assertIn(f"FAIL_LOGS={digest_dir}/changed-root-node.log", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
