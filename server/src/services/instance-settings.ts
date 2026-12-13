@@ -235,6 +235,10 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       ...(parsed.data.allowedSandboxProviders?.length
         ? { allowedSandboxProviders: parsed.data.allowedSandboxProviders }
         : {}),
+      // Absent => the default patterns; an explicit empty list turns the guard off.
+      ...(parsed.data.agentHandoffDenyPatterns
+        ? { agentHandoffDenyPatterns: parsed.data.agentHandoffDenyPatterns }
+        : {}),
     };
   }
   return {
