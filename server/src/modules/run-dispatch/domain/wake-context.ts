@@ -29,8 +29,10 @@ export const SANDBOX_LOST_WAIT_RETRY_REASON = "sandbox_lost_wait";
 /** Waits for an agent computer that refused new workspaces while it updates. */
 export const RUNTIME_UPDATE_WAIT_RETRY_REASON = "runtime_update_wait";
 export const AGENT_DIRECTORY_BUSY_RETRY_REASON = "agent_directory_busy";
+// The environment provider wait lane (services/environment-provider-wait.ts).
+export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
 export const PREPARATION_WAIT_RETRY_REASONS: ReadonlySet<string> = new Set([
-  RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SANDBOX_LOST_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON,
+  RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SANDBOX_LOST_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
 ]);
 export function isPreparationWaitRetryReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && PREPARATION_WAIT_RETRY_REASONS.has(reason);

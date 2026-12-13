@@ -1,4 +1,5 @@
 import type { KubeClients } from "./kube-client.js";
+import type { KubeApiAvailabilityEvent } from "./kube-api-availability.js";
 
 export interface SandboxStatus {
   phase: "Pending" | "Running" | "Succeeded" | "Failed";
@@ -55,7 +56,12 @@ export interface SandboxOrchestrator {
     clients: KubeClients,
     namespace: string,
     name: string,
-    opts: { timeoutMs: number; pollMs?: number },
+    opts: {
+      timeoutMs: number;
+      pollMs?: number;
+      /** Told when the Kubernetes API stops or resumes answering the wait's polls. */
+      onApiAvailability?: (event: KubeApiAvailabilityEvent) => void;
+    },
   ): Promise<SandboxStatus>;
 
   // Optional warm-pool / Kata-FC extension slots. Job-backed implementation
