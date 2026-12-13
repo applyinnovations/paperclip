@@ -1166,7 +1166,9 @@ describePostgres("unified execution-stage approvals", () => {
       ]) {
         await db.delete(issues).where(eq(issues.id, id));
       }
-=======
+    }
+  });
+
   it("never projects a review loop blocked on a human as an approval card", async () => {
     const reviewStageId = randomUUID();
     const policy: IssueExecutionPolicy = {
