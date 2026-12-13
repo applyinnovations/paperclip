@@ -224,51 +224,16 @@ install_inputs() {
 }
 stamp=node_modules/.xlab-dev-install
 plugin_deps_built=false
+# shellcheck source=pnpm_install.sh
+. "$root/.xlab/pnpm_install.sh"
 ensure_install() {
   local want
   want=$(install_inputs)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then return; fi
-  local start=$SECONDS restore_status="" status_file=""
-  if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/pnpm_cache.sh" ]; then
-    status_file=$(mktemp "${TMPDIR:-/tmp}/xlab-pnpm-status.XXXXXX" 2>/dev/null || true)
-    XLAB_PNPM_RESTORE_STATUS_FILE="$status_file" \
-      "$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}" || \
-      log "pnpm-cache restore failed; falling back to plain pnpm install"
-    if [ -n "$status_file" ] && [ -f "$status_file" ]; then
-      restore_status=$(cat "$status_file" 2>/dev/null || true)
-      rm -f "$status_file" 2>/dev/null || true
-    fi
-  fi
-  if [ "$restore_status" = exact ] && [ "${XLAB_FAST_INSTALL:-1}" != "0" ] && [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
-    log "pnpm install (exact niks3 store restored; offline fast-path)"
-    pnpm install --frozen-lockfile --offline --no-verify-store-integrity --ignore-scripts
-    # Run dependency/workspace postinstalls + workspace symlink repair in
-    # parallel with building @paperclipai/shared + @paperclipai/plugin-sdk dist/.
-    node "$root/.xlab/postinstall_fast.mjs" &
-    local post_pid=$!
-    local plugin_pid=""
-    if [ -f "$root/scripts/ensure-plugin-build-deps.mjs" ]; then
-      node "$root/scripts/ensure-plugin-build-deps.mjs" &
-      plugin_pid=$!
-    fi
-    local post_rc=0 plugin_rc=0
-    wait "$post_pid" || post_rc=$?
-    if [ -n "$plugin_pid" ]; then
-      wait "$plugin_pid" || plugin_rc=$?
-    fi
-    if [ "$post_rc" -ne 0 ]; then return "$post_rc"; fi
-    if [ "$plugin_rc" -ne 0 ]; then return "$plugin_rc"; fi
-    [ -n "$plugin_pid" ] && plugin_deps_built=true
-  else
-    log "pnpm install (lockfile or manifests changed)"
-    pnpm install --frozen-lockfile --prefer-offline
-    # Upstream's test:run checks the workspace symlinks before vitest.
-    if [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
-      node "$root/.xlab/postinstall_fast.mjs" --links-only
-    else
-      node cli/node_modules/tsx/dist/cli.mjs scripts/ensure-workspace-package-links.ts
-    fi
-  fi
+  local start=$SECONDS
+  xlab_pnpm_restore "${npm_config_store_dir:-}"
+  xlab_pnpm_install --plugin-build-deps
+  plugin_deps_built=$XLAB_PNPM_PLUGIN_DEPS_BUILT
   mkdir -p node_modules
   echo "$want" >"$stamp"
   log "pnpm install done in $((SECONDS - start))s"
