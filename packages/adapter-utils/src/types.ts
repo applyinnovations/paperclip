@@ -197,6 +197,8 @@ export interface AdapterRuntimeMcpServer {
   url: string;
   token: string;
   connectionId: string;
+  /** How long the client should allow the server to start (MCP initialize and tool listing); client default if unset. */
+  startupTimeoutSec?: number;
 }
 
 export interface AdapterRuntimeMcpAccess {
