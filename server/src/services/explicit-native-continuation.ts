@@ -43,6 +43,7 @@ import { isServerReplacementInterruption } from "./server-replacement-interrupti
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
 import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
+import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "createdAt" |
@@ -322,9 +323,8 @@ export async function admitExplicitNativeContinuation(input: {
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)))
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     if (latest?.status === "succeeded") {
-      const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, latest.id),
-      )).for("update");
+      const { busy, coordinator } = await lockSourceCoordinator(db, companyId, latest.id);
+      if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
       const [completed] = await db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
         runtimeMode: heartbeatRuns.runtimeMode, finishedAt: heartbeatRuns.finishedAt,
         nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, contextSnapshot: continuationContext,
@@ -349,9 +349,8 @@ export async function admitExplicitNativeContinuation(input: {
     }
   }
   if (taskRetry && !sourceChecks.some(source => (source.evidence.runId ?? source.evidence.sourceRunId) === taskRetry.sourceRunId)) {
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, taskRetry.sourceRunId),
-    )).for("update");
+    const { busy, coordinator } = await lockSourceCoordinator(db, companyId, taskRetry.sourceRunId);
+    if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
     const [source] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, taskRetry.sourceRunId), eq(heartbeatRuns.agentId, agentId),
     )).for("update");
@@ -392,9 +391,8 @@ export async function admitExplicitNativeContinuation(input: {
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= userStopBoundaryAt(run)!) return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
     if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id),
-    )).for("update");
+    const { busy, coordinator } = await lockSourceCoordinator(db, companyId, run.id);
+    if (busy) return blocked("controller_settling", COORDINATOR_BUSY_MESSAGE);
     const [lockedRun] = await db.select(continuationRunFields).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id),
     )).for("update");

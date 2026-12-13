@@ -83,7 +83,7 @@ export async function assertCanManageIssueMonitor(
   }
   if (isAssignee) return;
   throw forbidden(
-    "Only the assignee agent or a board user can manage issue monitors",
+    "Only the assignee agent or a user can manage issue monitors",
   );
 }
 

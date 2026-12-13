@@ -14,6 +14,7 @@ import { resolveAcpxQualification } from "./acpx-qualification.js";
 import { antigravityConnectionRefusal } from "./antigravity-connection-policy.js";
 import { antigravityReleasePending } from "./antigravity-release.js";
 import { antigravityAdmissionReceiptMismatch, pluginRunnerProbeFailure, pluginRunnerProbeProgress } from "./plugin-runner-probe-failure.js";
+import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult } from "../runner-revision-mismatch.js";
 
 /** Core verifies a real Runner; providers only implement their task API. */
 export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTestContext,

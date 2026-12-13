@@ -17,7 +17,7 @@ import {
   issueExecutionStateSchema,
   parseReviewedSha,
 } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { conflict, unprocessable } from "../errors.js";
 import { REVIEWED_TARGET_NO_PR_HINT, waivesReviewedShaWithoutPullRequest } from "./reviewed-target-no-pr.js";
 import {
   restoreAgentReturnAssigneePatch,
@@ -183,6 +183,7 @@ function blankExecutionState(): IssueExecutionState {
   return {
     status: "idle",
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -866,6 +867,7 @@ function buildCompletedState(previous: IssueExecutionState | null, currentStage:
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -890,6 +892,7 @@ function buildStateWithCompletedStages(input: {
   return {
     status: input.previous?.status ?? PENDING_STATUS,
     currentStageId: input.previous?.currentStageId ?? null,
+    currentStageAttemptId: input.previous?.currentStageAttemptId ?? null,
     currentStageIndex: input.previous?.currentStageIndex ?? null,
     currentStageType: input.previous?.currentStageType ?? null,
     currentParticipant: input.previous?.currentParticipant ?? null,
@@ -912,6 +915,7 @@ function buildSkippedStageCompletedState(input: {
   return {
     status: COMPLETED_STATUS,
     currentStageId: null,
+    currentStageAttemptId: null,
     currentStageIndex: null,
     currentStageType: null,
     currentParticipant: null,
@@ -934,12 +938,21 @@ function buildPendingState(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   completionRequested?: boolean;
+  preserveAttemptId?: boolean;
 }): IssueExecutionState {
   const completionRequested = input.completionRequested ?? input.previous?.completionRequested;
   const cycleDecisionIds = inheritCycleDecisionIds(input.previous);
+  const preserveAttemptId =
+    input.preserveAttemptId === true &&
+    input.previous?.status === PENDING_STATUS &&
+    input.previous.currentStageId === input.stage.id &&
+    principalsEqual(input.previous.currentParticipant, input.participant);
   return {
     status: PENDING_STATUS,
     currentStageId: input.stage.id,
+    currentStageAttemptId: preserveAttemptId
+      ? (input.previous?.currentStageAttemptId ?? null)
+      : randomUUID(),
     currentStageIndex: input.stageIndex,
     currentStageType: input.stage.type,
     currentParticipant: input.participant,
@@ -965,6 +978,7 @@ function buildChangesRequestedState(
     ...previous,
     status: CHANGES_REQUESTED_STATUS,
     currentStageId: currentStage.id,
+    currentStageAttemptId: null,
     currentStageType: currentStage.type,
     reviewRequest: null,
     lastDecisionOutcome: "changes_requested",
@@ -983,6 +997,7 @@ function buildPendingStagePatch(input: {
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   changesRequestedCount?: number;
   completionRequested?: boolean;
+  preserveAttemptId?: boolean;
 }) {
   input.patch.status = "in_review";
   Object.assign(input.patch, patchForPrincipal(input.participant));
@@ -995,6 +1010,7 @@ function buildPendingStagePatch(input: {
     reviewRequest: input.reviewRequest,
     changesRequestedCount: input.changesRequestedCount,
     completionRequested: input.completionRequested,
+    preserveAttemptId: input.preserveAttemptId,
   });
 }
 
@@ -1195,6 +1211,43 @@ function canAutoSkipPendingStage(input: {
     input.stage.participants.every((participant) => principalsEqual(participant, input.returnAssignee));
 }
 
+export function assertExpectedExecutionStageMatch(input: {
+  executionState: unknown;
+  expectedStageId: string;
+  expectedStageAttemptId?: string | null;
+  actor: ActorLike;
+}): void {
+  const state = parseIssueExecutionState(input.executionState);
+  const currentStageAttemptId = state?.currentStageAttemptId ?? null;
+  if (
+    !state ||
+    state.status !== PENDING_STATUS ||
+    state.currentStageId !== input.expectedStageId ||
+    (input.expectedStageAttemptId !== undefined && currentStageAttemptId !== input.expectedStageAttemptId)
+  ) {
+    throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+      code: "execution_stage_changed",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+      currentStageId: state?.currentStageId ?? null,
+      currentStageAttemptId,
+      currentStageStatus: state?.status ?? null,
+    });
+  }
+  const actor = actorPrincipal(input.actor);
+  if (!state.currentParticipant || !principalsEqual(state.currentParticipant, actor)) {
+    throw conflict("You are no longer the active reviewer or approver for this stage.", {
+      code: "execution_stage_participant_mismatch",
+      expectedExecutionStageId: input.expectedStageId,
+      ...(input.expectedStageAttemptId !== undefined
+        ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+        : {}),
+    });
+  }
+}
+
 function applyIssueExecutionStageTransition(input: TransitionInput): TransitionResult {
   const patch: Record<string, unknown> = {};
   const existingState = parseIssueExecutionState(input.issue.executionState);
@@ -1365,6 +1418,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           participant: currentParticipant,
           returnAssignee: existingState?.returnAssignee ?? null,
           reviewRequest: effectiveReviewRequest,
+          preserveAttemptId: true,
         });
       }
       return { patch };
@@ -1655,6 +1709,7 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         participant: currentParticipant,
         returnAssignee: existingState?.returnAssignee ?? currentAssignee ?? actor,
         reviewRequest: effectiveReviewRequest,
+        preserveAttemptId: true,
       });
       return {
         patch,

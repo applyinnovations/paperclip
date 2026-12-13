@@ -244,6 +244,7 @@ export type EmbeddedPostgresTestDatabaseOptions = {
    * false, so the directory is gone before it exits, as upstream does.
    */
   removeDataDirInBackground?: boolean;
+  localOnly?: boolean;
 };
 
 function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgresTestDatabaseOptions): void {
@@ -692,8 +693,10 @@ async function probeEmbeddedPostgresSupport(): Promise<EmbeddedPostgresTestSuppo
   }
 }
 
-export async function getEmbeddedPostgresTestSupport(): Promise<EmbeddedPostgresTestSupport> {
-  const adminUrl = testPostgresAdminUrl();
+export async function getEmbeddedPostgresTestSupport(
+  { localOnly }: Pick<EmbeddedPostgresTestDatabaseOptions, "localOnly"> = {},
+): Promise<EmbeddedPostgresTestSupport> {
+  const adminUrl = localOnly ? undefined : testPostgresAdminUrl();
   if (adminUrl) {
     await checkTestPostgresAdmin(adminUrl);
     return { supported: true };
@@ -741,7 +744,7 @@ export async function startEmbeddedPostgresTestDatabase(
   tempDirPrefix: string,
   options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<EmbeddedPostgresTestDatabase> {
-  const adminUrl = testPostgresAdminUrl();
+  const adminUrl = options?.localOnly ? undefined : testPostgresAdminUrl();
   if (adminUrl) return startTestPostgresDatabase(adminUrl);
   const { port, dataDir, instance, mode } = await startEmbeddedPostgresClusterForSuite(tempDirPrefix, options);
   lastStartMode = mode;
