@@ -4,14 +4,28 @@ import { listServerAdapters } from "../adapters/registry.js";
 import { logger } from "../middleware/logger.js";
 import { createHash } from "node:crypto";
 import { eq, inArray, and } from "drizzle-orm";
-import { companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
+import { companies, companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
 import { fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
-import { fetchClaudeQuota } from "@paperclipai/adapter-claude-local/server";
 import { aiConnectionService } from "./ai-connections.js";
+import { aiUsageStore, normalizeCompanySlug } from "./ai-usage-store.js";
 import { trackIdleWork } from "./task-admission.js";
 
 const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
+const passiveTelemetryMessage =
+  "Usage for this provider is collected passively from active agent runs; no recent run telemetry is available yet.";
+
+async function resolveCompanySlug(db: Db, companyId: string): Promise<string> {
+  try {
+    const [company] = await db
+      .select({ issuePrefix: companies.issuePrefix, name: companies.name })
+      .from(companies)
+      .where(eq(companies.id, companyId));
+    return normalizeCompanySlug(company ? { ...company, id: companyId } : { id: companyId });
+  } catch {
+    return normalizeCompanySlug({ id: companyId });
+  }
+}
 
 /** Managed connections use their own credentials regardless of where agents run.
  * Never silently substitute the control-plane host's login for a remote account. */
@@ -48,6 +62,33 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     if (row.summary.status !== "connected" || definitionUnavailable) {
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
+    if (base.provider !== "openai") {
+      const companySlug = await resolveCompanySlug(db, companyId);
+      const summary = aiUsageStore.getAccount(base.provider as "anthropic", row.connection.id, companySlug);
+      const usable = summary?.windows.filter((window) => window.usedPercent != null) ?? [];
+      if (summary?.lastObservedAt && usable.length > 0) {
+        return {
+          ...base,
+          source: "runner_rate_limits",
+          ok: true,
+          capturedAt: summary.lastObservedAt,
+          windows: usable.map((window) => ({
+            label: window.windowLabel,
+            usedPercent: window.usedPercent,
+            resetsAt: window.resetAt,
+            valueLabel: null,
+            detail: null,
+          })),
+        };
+      }
+      return {
+        ...base,
+        ok: false,
+        errorFamily: "passive_telemetry_only",
+        error: passiveTelemetryMessage,
+        windows: [],
+      };
+    }
     const key = `${userId}:${accountKey}`;
     let pending = accountRequests.get(key);
     if (!pending || pending.expires <= Date.now()) {
@@ -60,41 +101,37 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
           const value = await service.credential(row);
           controller.signal.throwIfAborted();
           credentialResolved = true;
+          let auth;
+          try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
+          const token = auth.tokens?.access_token ?? auth.accessToken;
+          if (typeof token !== "string" || !token) {
+            return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
+          }
+          const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
+            fetchCodexQuota(auth.tokens?.access_token ?? auth.accessToken!, auth.tokens?.account_id ?? auth.accountId ?? null, controller.signal);
           let windows;
-          if (base.provider === "openai") {
-            let auth;
-            try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
-            const token = auth.tokens?.access_token ?? auth.accessToken;
-            if (typeof token !== "string" || !token) {
-              return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
-            }
-            const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
-              fetchCodexQuota(auth.tokens?.access_token ?? auth.accessToken!, auth.tokens?.account_id ?? auth.accountId ?? null, controller.signal);
-            try { windows = await read(auth); }
-            catch (error) {
-              if (!(error instanceof Error) || !/\b401\b/.test(error.message)) throw error;
-              auth = JSON.parse(await service.refreshQuotaCredential(row, value, controller.signal));
-              // Rotation changes both the grant and secret revision. Return and
-              // cache the observation under the identity the next poll will see.
-              const refreshed = (await service.quotaAccounts(companyId, userId)).find(candidate =>
-                candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
-              if (!refreshed || refreshed.summary.status !== "connected") throw new Error("credentials_unavailable");
-              base = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
-              // A reconnect can race the completed refresh. Bind the value and
-              // cache identity to one revision, rather than label old quota with
-              // a newer account's key. A concurrent change defers this poll.
-              const refreshedValue = await service.credential(refreshed);
-              const verified = (await service.quotaAccounts(companyId, userId)).find(candidate =>
-                candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
-              if (!verified || verified.summary.status !== "connected") throw new Error("credentials_unavailable");
-              const verifiedIdentity = identity(verified, await readRevisions(verified.grant.credentialSecretRefs.map(ref => ref.secretId)));
-              if (verifiedIdentity.accountKey !== base.accountKey) throw new Error("provider_unavailable");
-              auth = JSON.parse(refreshedValue);
-              controller.signal.throwIfAborted();
-              windows = await read(auth);
-            }
-          } else {
-            windows = await fetchClaudeQuota(value, controller.signal);
+          try { windows = await read(auth); }
+          catch (error) {
+            if (!(error instanceof Error) || !/\b401\b/.test(error.message)) throw error;
+            auth = JSON.parse(await service.refreshQuotaCredential(row, value, controller.signal));
+            // Rotation changes both the grant and secret revision. Return and
+            // cache the observation under the identity the next poll will see.
+            const refreshed = (await service.quotaAccounts(companyId, userId)).find(candidate =>
+              candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
+            if (!refreshed || refreshed.summary.status !== "connected") throw new Error("credentials_unavailable");
+            base = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
+            // A reconnect can race the completed refresh. Bind the value and
+            // cache identity to one revision, rather than label old quota with
+            // a newer account's key. A concurrent change defers this poll.
+            const refreshedValue = await service.credential(refreshed);
+            const verified = (await service.quotaAccounts(companyId, userId)).find(candidate =>
+              candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
+            if (!verified || verified.summary.status !== "connected") throw new Error("credentials_unavailable");
+            const verifiedIdentity = identity(verified, await readRevisions(verified.grant.credentialSecretRefs.map(ref => ref.secretId)));
+            if (verifiedIdentity.accountKey !== base.accountKey) throw new Error("provider_unavailable");
+            auth = JSON.parse(refreshedValue);
+            controller.signal.throwIfAborted();
+            windows = await read(auth);
           }
           return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
         } catch (error) {

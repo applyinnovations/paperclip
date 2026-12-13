@@ -8,7 +8,6 @@ import type { ProviderQuotaResult, QuotaWindow } from "@paperclipai/adapter-util
 
 const execFileAsync = promisify(execFile);
 
-const CLAUDE_USAGE_SOURCE_OAUTH = "anthropic-oauth";
 const CLAUDE_USAGE_SOURCE_CLI = "claude-cli";
 
 export function claudeConfigDir(): string {
@@ -208,51 +207,6 @@ export async function readClaudeToken(options: { allowKeychain?: boolean } = {})
   return null;
 }
 
-interface AnthropicUsageWindow {
-  utilization?: number | null;
-  resets_at?: string | null;
-}
-
-interface AnthropicExtraUsage {
-  is_enabled?: boolean | null;
-  monthly_limit?: number | null;
-  used_credits?: number | null;
-  utilization?: number | null;
-  currency?: string | null;
-}
-
-interface AnthropicUsageResponse {
-  five_hour?: AnthropicUsageWindow | null;
-  seven_day?: AnthropicUsageWindow | null;
-  seven_day_sonnet?: AnthropicUsageWindow | null;
-  seven_day_opus?: AnthropicUsageWindow | null;
-  extra_usage?: AnthropicExtraUsage | null;
-}
-
-function formatCurrencyAmount(value: number, currency: string | null | undefined): string {
-  const code = typeof currency === "string" && currency.trim().length > 0 ? currency.trim().toUpperCase() : "USD";
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: code,
-    maximumFractionDigits: 2,
-  }).format(value);
-}
-
-function formatExtraUsageLabel(extraUsage: AnthropicExtraUsage): string | null {
-  const monthlyLimit = extraUsage.monthly_limit;
-  const usedCredits = extraUsage.used_credits;
-  if (
-    typeof monthlyLimit !== "number" ||
-    !Number.isFinite(monthlyLimit) ||
-    typeof usedCredits !== "number" ||
-    !Number.isFinite(usedCredits)
-  ) {
-    return null;
-  }
-  // API returns values in cents — convert to dollars for display
-  return `${formatCurrencyAmount(usedCredits / 100, extraUsage.currency)} / ${formatCurrencyAmount(monthlyLimit / 100, extraUsage.currency)}`;
-}
-
 /** Convert a utilization value to a 0-100 integer percent. Returns null for null/undefined input.
  *  Handles both 0-1 fractions (legacy) and 0-100 percentages (current API). */
 export function toPercent(utilization: number | null | undefined): number | null {
@@ -271,70 +225,12 @@ export async function fetchWithTimeout(url: string, init: RequestInit, ms = 8000
   }
 }
 
-export async function fetchClaudeQuota(token: string, signal?: AbortSignal): Promise<QuotaWindow[]> {
-  const resp = await fetchWithTimeout("https://api.anthropic.com/api/oauth/usage", {
-    signal,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "anthropic-beta": "oauth-2025-04-20",
-    },
-  });
-  if (!resp.ok) throw new Error(`anthropic usage api returned ${resp.status}`);
-  const body = (await resp.json()) as AnthropicUsageResponse;
-  const windows: QuotaWindow[] = [];
-
-  if (body.five_hour != null) {
-    windows.push({
-      label: "Current session",
-      usedPercent: toPercent(body.five_hour.utilization),
-      resetsAt: body.five_hour.resets_at ?? null,
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (body.seven_day != null) {
-    windows.push({
-      label: "Current week (all models)",
-      usedPercent: toPercent(body.seven_day.utilization),
-      resetsAt: body.seven_day.resets_at ?? null,
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (body.seven_day_sonnet != null) {
-    windows.push({
-      label: "Current week (Sonnet only)",
-      usedPercent: toPercent(body.seven_day_sonnet.utilization),
-      resetsAt: body.seven_day_sonnet.resets_at ?? null,
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (body.seven_day_opus != null) {
-    windows.push({
-      label: "Current week (Opus only)",
-      usedPercent: toPercent(body.seven_day_opus.utilization),
-      resetsAt: body.seven_day_opus.resets_at ?? null,
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (body.extra_usage != null) {
-    windows.push({
-      label: "Extra usage",
-      usedPercent: body.extra_usage.is_enabled === false ? null : toPercent(body.extra_usage.utilization),
-      resetsAt: null,
-      valueLabel:
-        body.extra_usage.is_enabled === false
-          ? "Not enabled"
-          : formatExtraUsageLabel(body.extra_usage),
-      detail:
-        body.extra_usage.is_enabled === false
-          ? "Extra usage not enabled"
-          : "Monthly extra usage pool",
-    });
-  }
-  return windows;
+/**
+ * Active Anthropic OAuth usage HTTP probing is disabled for ToS compliance.
+ * Anthropic subscription usage is collected passively from active agent runs.
+ */
+export async function fetchClaudeQuota(_token: string, _signal?: AbortSignal): Promise<QuotaWindow[]> {
+  throw new Error("Anthropic subscription quota probing is disabled; usage is collected passively from agent runs.");
 }
 
 function usageOutputLooksRelevant(text: string): boolean {
@@ -552,18 +448,8 @@ export async function getQuotaWindows(): Promise<ProviderQuotaResult> {
 
   const authStatus = await readClaudeAuthStatus();
   const authDescription = describeClaudeSubscriptionAuth(authStatus);
-  const token = await readClaudeToken();
 
   const errors: string[] = [];
-
-  if (token) {
-    try {
-      const windows = await fetchClaudeQuota(token);
-      return { provider: "anthropic", source: CLAUDE_USAGE_SOURCE_OAUTH, ok: true, windows };
-    } catch (error) {
-      errors.push(formatProviderError("Anthropic OAuth usage", error));
-    }
-  }
 
   try {
     const windows = await fetchClaudeCliQuota();

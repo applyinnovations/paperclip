@@ -806,11 +806,13 @@ describe("managed AI connections", () => {
   it("caches quota after a real secret read but invalidates credential rotation and revocation", async () => {
     const owner = "quota-cache-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const account = await service.save(companyId, owner, { provider: "anthropic", method: "subscription", ownership: "personal", name: "Quota cache account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "quota-cache-original");
+    const originalCred = JSON.stringify({ tokens: { access_token: "quota-cache-original", account_id: "quota-cache-acct" } });
+    const rotatedCred = JSON.stringify({ tokens: { access_token: "quota-cache-rotated", account_id: "quota-cache-acct" } });
+    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Quota cache account", loginSessionId: "fixture", agentIds: [], allAgents: true }, originalCred);
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
     const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
     const [before] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 42 } })));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 } } })));
     try {
       const first = await fetchCompanyQuotaWindows(db, companyId, owner);
       const [after] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
@@ -821,7 +823,7 @@ describe("managed AI connections", () => {
       expect(first[0].ok).toBe(true);
       expect(await fetchCompanyQuotaWindows(db, companyId, owner)).toEqual(first);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
-      await secretService(db).rotate(secretId, { value: "quota-cache-rotated" });
+      await secretService(db).rotate(secretId, { value: rotatedCred });
       const rotated = await fetchCompanyQuotaWindows(db, companyId, owner);
       expect(rotated[0].ok).toBe(true);
       expect(rotated[0].accountKey).not.toBe(first[0].accountKey);
@@ -1625,8 +1627,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   it("probes only the requested authorized grant using its vaulted subscription token", async () => {
     const owner = "usage-probe-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const account = await service.save(companyId, owner, { provider: "anthropic", method: "subscription", ownership: "personal", name: "Usage probe account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "usage-selected-secret");
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 42 }, seven_day: { utilization: 15 } })));
+    const openaiCred = JSON.stringify({ tokens: { access_token: "usage-selected-secret", account_id: "usage-selected-acct" } });
+    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Usage probe account", loginSessionId: "fixture", agentIds: [], allAgents: true }, openaiCred);
+    const anthropicAccount = await service.save(companyId, owner, { provider: "anthropic", method: "subscription", ownership: "personal", name: "Anthropic passive account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "anthropic-passive-secret");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 }, secondary_window: { used_percent: 15 } } })));
     const app = express();
     app.use((req, _res, next) => {
       req.actor = req.header("x-agent")
@@ -1637,14 +1641,20 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     app.use("/api", aiConnectionRoutes(db));
     app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => { res.status(error.status ?? 500).json({ error: error.message }); });
     const url = `/api/companies/${companyId}/ai-connections/${account.connectionId}/usage?grantId=${account.grantId}`;
+    const anthropicUrl = `/api/companies/${companyId}/ai-connections/${anthropicAccount.connectionId}/usage?grantId=${anthropicAccount.grantId}`;
     try {
       const result = await request(app).get(url);
       expect(result.status).toBe(200);
       expect(result.headers["cache-control"]).toBe("no-store");
-      expect(result.body).toMatchObject({ ...account, status: "ok", provider: "anthropic", limits: [{ usedPercent: 42 }, { usedPercent: 15 }] });
-      expect(fetchSpy).toHaveBeenLastCalledWith("https://api.anthropic.com/api/oauth/usage", expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer usage-selected-secret" }) }));
+      expect(result.body).toMatchObject({ ...account, status: "ok", provider: "openai", limits: [{ usedPercent: 42 }, { usedPercent: 15 }] });
+      expect(fetchSpy).toHaveBeenLastCalledWith("https://chatgpt.com/backend-api/wham/usage", expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer usage-selected-secret" }) }));
       expect(JSON.stringify(result.body)).not.toContain("usage-selected-secret");
       fetchSpy.mockClear();
+      // Anthropic subscriptions are passive-telemetry-only and never make outbound HTTP probes.
+      const passiveResult = await request(app).get(anthropicUrl);
+      expect(passiveResult.status).toBe(200);
+      expect(passiveResult.body).toMatchObject({ ...anthropicAccount, status: "unavailable", errorCode: "passive_telemetry_only", limits: [] });
+      expect(fetchSpy).not.toHaveBeenCalled();
       expect((await request(app).get(url).set("x-test-user", "bob")).status).toBe(404);
       expect((await request(app).get(url.replace(companyId, otherCompanyId))).status).toBe(403);
       expect((await request(app).get(url.replace(account.grantId, randomUUID()))).status).toBe(404);
@@ -1701,19 +1711,25 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   });
 
   it("uses the same usage probe for shared accounts across legacy and native runner selections", async () => {
-    const account = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared usage account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "shared-usage-secret");
-    const selected = { provider: "anthropic", method: "subscription", mode: "shared", ...account } as const;
+    const openaiCred = JSON.stringify({ tokens: { access_token: "shared-usage-secret", account_id: "shared-usage-acct" } });
+    const account = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared", name: "Shared usage account", loginSessionId: "fixture", agentIds: [], allAgents: true }, openaiCred);
+    const selected = { provider: "openai", method: "subscription", mode: "shared", ...account } as const;
     const tools = toolAccessService(db);
     await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["alice"], { actorType: "user", actorId: "alice" });
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 100 }, extra_usage: { is_enabled: false } })));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { allowed: false, primary_window: { used_percent: 100 } }, credits: { has_credits: false, unlimited: false } })));
     try {
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
       expect(fetchSpy).not.toHaveBeenCalled();
       await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["bob"], { actorType: "user", actorId: "alice" });
-      for (const config of [{ adapterType: "claude_local" }, { adapterType: "paperclip_runner", runnerProvider: "acpx", acpxAgent: "claude" }]) {
+      for (const config of [{ adapterType: "codex_local" }, { adapterType: "paperclip_runner", runnerProvider: "codex" }]) {
         const row = await service.select({ companyId, userId: "bob", agentId, binding: selected, ...config });
-        expect(await service.probeUsage(companyId, "bob", row.connection.id, row.grant.id)).toMatchObject({ status: "ok", overage: { available: false }, limits: [{ limitReached: true }, { allowed: false }] });
+        expect(await service.probeUsage(companyId, "bob", row.connection.id, row.grant.id)).toMatchObject({ status: "ok", overage: { available: false }, limits: [{ limitReached: true, allowed: false }] });
       }
+      // Passive-only providers (Anthropic subscription) never make outbound HTTP probes.
+      const passiveAccount = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared passive Anthropic", loginSessionId: "fixture", agentIds: [], allAgents: true }, "shared-passive-secret");
+      fetchSpy.mockClear();
+      expect(await service.probeUsage(companyId, "alice", passiveAccount.connectionId, passiveAccount.grantId)).toMatchObject({ status: "unavailable", errorCode: "passive_telemetry_only", limits: [] });
+      expect(fetchSpy).not.toHaveBeenCalled();
       // Unsupported methods do not resolve or send secrets.
       const owner = "usage-api-owner";
       await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -1725,21 +1741,21 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
   });
 
   it("revokes a shared grant after a failed run only when the provider also rejects the credential (APP-199)", async () => {
-    const secret = "shared-revoke-check-secret";
-    const account = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, secret);
+    const secret = JSON.stringify({ tokens: { access_token: "shared-revoke-check-secret", account_id: "shared-revoke-acct" } });
+    const account = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared", name: "Shared revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, secret);
     const generation = createHash("sha256").update(secret).digest("hex").slice(0, 16);
     const fail = () => service.markAuthenticationFailed({ companyId, agentId, runStartedAt: new Date(), attribution: {
-      provider: "anthropic", method: "subscription", connectionId: account.connectionId, grantId: account.grantId,
+      provider: "openai", method: "subscription", connectionId: account.connectionId, grantId: account.grantId,
       mode: "shared", responsibleUserId: null, identity: `${account.grantId}:shared:${generation}`,
     } as never });
     const status = async () => (await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0].status;
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     try {
       // The credential still works: one failed run must not take the company offline.
-      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 42 } })));
+      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 } } })));
       await fail();
       expect(await status()).toBe("active");
-      expect(fetchSpy).toHaveBeenCalledWith("https://api.anthropic.com/api/oauth/usage", expect.anything());
+      expect(fetchSpy).toHaveBeenCalledWith("https://chatgpt.com/backend-api/wham/usage", expect.anything());
       // The provider is unreachable: the failure is unconfirmed, so keep the grant.
       fetchSpy.mockImplementation(async () => new Response("unavailable", { status: 503 }));
       await fail();
@@ -1748,6 +1764,17 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       fetchSpy.mockImplementation(async () => new Response("unauthorized", { status: 401 }));
       await fail();
       expect(await status()).toBe("needs_reauthorization");
+      // Passive-only Anthropic subscriptions revoke directly without making an outbound HTTP probe.
+      fetchSpy.mockClear();
+      const anthropicSecret = "shared-anthropic-revoke-secret";
+      const anthropicAccount = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared passive revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, anthropicSecret);
+      const anthropicGeneration = createHash("sha256").update(anthropicSecret).digest("hex").slice(0, 16);
+      await service.markAuthenticationFailed({ companyId, agentId, runStartedAt: new Date(), attribution: {
+        provider: "anthropic", method: "subscription", connectionId: anthropicAccount.connectionId, grantId: anthropicAccount.grantId,
+        mode: "shared", responsibleUserId: null, identity: `${anthropicAccount.grantId}:shared:${anthropicGeneration}`,
+      } as never });
+      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, anthropicAccount.grantId)))[0].status).toBe("needs_reauthorization");
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally { fetchSpy.mockRestore(); }
   });
 

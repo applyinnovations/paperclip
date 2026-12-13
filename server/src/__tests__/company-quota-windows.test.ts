@@ -5,7 +5,6 @@ const mocks = vi.hoisted(() => ({
   credential: vi.fn(),
   refresh: vi.fn(),
   codex: vi.fn(),
-  claude: vi.fn(),
   adapters: vi.fn(),
 }));
 vi.mock("../services/ai-connections.js", () => ({
@@ -21,9 +20,7 @@ vi.mock("../adapters/registry.js", () => ({
 vi.mock("@paperclipai/adapter-codex-local/server", () => ({
   fetchCodexQuota: mocks.codex,
 }));
-vi.mock("@paperclipai/adapter-claude-local/server", () => ({
-  fetchClaudeQuota: mocks.claude,
-}));
+import { aiUsageStore } from "../services/ai-usage-store.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 
@@ -58,6 +55,7 @@ const account = (id: string, provider = "openai", status = "connected") => ({
 describe("connected account quotas", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    aiUsageStore.clear();
     revision = 1;
     mocks.refresh.mockRejectedValue(new Error("authentication_required"));
     mocks.credential.mockResolvedValue(
@@ -69,7 +67,10 @@ describe("connected account quotas", () => {
       { label: "5h", usedPercent: 0.5, resetsAt: null, valueLabel: null },
     ]);
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    aiUsageStore.clear();
+    vi.useRealTimers();
+  });
   it("uses the selected account without invoking a local CLI or fallback login", async () => {
     mocks.accounts.mockResolvedValue([account("remote-codex")]);
     const result = await fetchCompanyQuotaWindows(db, "company-1", "user-1");
@@ -125,15 +126,49 @@ describe("connected account quotas", () => {
     ).toBe(true);
     expect(mocks.adapters).not.toHaveBeenCalled();
   });
-  it("uses a managed Claude OAuth credential and keeps failed reads private", async () => {
+  it("uses passive telemetry for managed Claude accounts without reading credentials and keeps failed reads private", async () => {
     mocks.accounts.mockResolvedValue([account("claude-account", "anthropic")]);
-    mocks.credential.mockResolvedValue("claude-private-oauth");
-    mocks.claude.mockResolvedValue([
-      { label: "Weekly", usedPercent: 12, resetsAt: null, valueLabel: null },
-    ]);
-    const [result] = await fetchCompanyQuotaWindows(db, "company-6", "user-6");
-    expect(result.ok).toBe(true);
-    expect(mocks.claude).toHaveBeenCalledWith("claude-private-oauth", expect.any(AbortSignal));
+    const [unavailable] = await fetchCompanyQuotaWindows(db, "company-6", "user-6");
+    expect(unavailable).toMatchObject({
+      ok: false,
+      provider: "anthropic",
+      errorFamily: "passive_telemetry_only",
+      windows: [],
+    });
+    expect(mocks.credential).not.toHaveBeenCalled();
+
+    aiUsageStore.recordRunObservation({
+      provider: "anthropic",
+      accountId: "claude-account",
+      companySlug: "company-6",
+      snapshot: {
+        schema: "paperclip.provider.rate_limits.v1",
+        provider: "anthropic",
+        observedAt: "2026-12-13T00:00:00.000Z",
+        credits: null,
+        limitReached: null,
+        windows: [
+          {
+            id: "seven_day",
+            label: "Weekly",
+            shortLabel: "7d",
+            windowMinutes: 10080,
+            usedPercent: 12,
+            resetsAt: "2026-12-20T00:00:00.000Z",
+            status: "allowed",
+          },
+        ],
+      },
+    });
+    const [passive] = await fetchCompanyQuotaWindows(db, "company-6", "user-6");
+    expect(passive).toMatchObject({
+      ok: true,
+      provider: "anthropic",
+      source: "runner_rate_limits",
+      windows: [{ label: "Weekly", usedPercent: 12, resetsAt: "2026-12-20T00:00:00.000Z", valueLabel: null, detail: null }],
+    });
+    expect(mocks.credential).not.toHaveBeenCalled();
+
     mocks.accounts.mockResolvedValue([account("secret-failure")]);
     mocks.credential.mockRejectedValue(
       new Error("private credential store failure"),
