@@ -1335,6 +1335,42 @@ describe("Durable lifecycle inbox RPC", () => {
   });
 });
 
+describe("worker ctx.http.fetch", () => {
+  it.each([204, 205, 304])("returns a Response with an empty body for a %i host answer", async (status) => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const plugin = definePlugin({ async setup(ctx) {
+      ctx.data.register("fetch", async () => {
+        const response = await ctx.http.fetch("https://example.test/resource");
+        return { status: response.status, body: await response.text(), etag: response.headers.get("etag") };
+      });
+    } });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: JsonRpcResponse) => void>();
+    reader.on("line", line => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message)) {
+        pending.get(String(message.id))?.(message);
+        pending.delete(String(message.id));
+      } else if (isJsonRpcRequest(message)) {
+        input.write(serializeMessage(createSuccessResponse(message.id, { status, statusText: "", headers: { etag: "\"abc\"" }, body: "" })));
+      }
+    });
+    const call = (method: string, params: unknown) => new Promise<JsonRpcResponse>(resolve => {
+      const id = String(++sequence);
+      pending.set(id, resolve);
+      input.write(serializeMessage(createRequest(method, params, id)));
+    });
+    try {
+      await call("initialize", { manifest: { id: "fixture.http", apiVersion: 1, version: "1.0.0", displayName: "Http", description: "Fixture", author: "Tests", categories: ["automation"], capabilities: ["http.outbound"], entrypoints: {} }, config: {}, databaseNamespace: null });
+      const reply = await call("getData", { key: "fetch", companyId: "company-a", params: {} }) as { result?: unknown; error?: unknown };
+      expect(reply.error).toBeUndefined();
+      expect(reply.result).toEqual({ status, body: "", etag: "\"abc\"" });
+    } finally { worker.stop(); reader.close(); input.destroy(); output.destroy(); }
+  });
+});
+
 describe("worker invocation stamp lifetime", () => {
   type StampedCall = { label: string; invocationId?: string };
 
