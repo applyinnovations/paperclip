@@ -1096,7 +1096,7 @@ async function startServerWithDatabaseTeardown(
   // list; until then every plugin is reported as bundled="false".
   let bundledPluginKeys: readonly string[] = [];
   await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
-  const aiUsagePoller = startConfiguredAiUsagePoller(db as any);
+  const aiUsagePoller = await startConfiguredAiUsagePoller(db as any);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;

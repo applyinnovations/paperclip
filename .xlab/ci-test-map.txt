@@ -16,6 +16,10 @@
 # Keep a rule to the suites that exercise the decision and mind the cost:
 # the rule below adds 37 files, about 4 minutes (upstream timings).
 
+# Manual checks and passive runner events share a durable quota history.
+server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
+server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts
+
 # Authorization decisions and the grants they read.
 server/src/services/authorization.ts server/src/services/access.ts -> server/src/**/*authoriz*.test.ts server/src/**/*authz*.test.ts server/src/**/*permission*.test.ts server/src/**/*access-grant*.test.ts server/src/**/*assign*-routes.test.ts server/src/__tests__/heartbeat-refused-assignment-wake.test.ts server/src/__tests__/muse-control.test.ts
 
