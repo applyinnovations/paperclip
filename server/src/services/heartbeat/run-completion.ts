@@ -1,3 +1,4 @@
+import { recordIdleCleanupNotice } from "./idle-after-result-cleanup-notice.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -166,6 +167,8 @@ interface RunCompletionInput {
 }
 
 export interface CompleteHeartbeatRunInput extends RunCompletionInput {
+  destroySandbox?: boolean;
+  afterLeaseRelease?: (notice: () => Promise<void>) => void;
   adapterResult: AdapterExecutionResult;
   sessionCodec: ReturnType<typeof getAdapterSessionCodec>;
   taskSessionForRun: TaskSession;
@@ -1040,6 +1043,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
+      }
+      const notice = await recordIdleCleanupNotice(db, {
+        run: finalizedRun, issueId, resultJson: persistedResultJson, appendRunEvent, issuesSvc,
+        sandboxDisposition: input.destroySandbox ? "destroy" : "stop_and_retain",
+      });
+      if (notice) {
+        if (input.afterLeaseRelease) input.afterLeaseRelease(notice);
+        else await notice();
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);

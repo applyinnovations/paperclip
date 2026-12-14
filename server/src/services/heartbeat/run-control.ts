@@ -229,7 +229,10 @@ export function leaseReleaseStatusForRunStatus(
 export function providerResourceDispositionForTerminalRun(
   desired: ProviderResourceDisposition | undefined,
   status: string | null | undefined,
+  resultJson?: Record<string, unknown> | null,
 ): ProviderResourceDisposition | undefined {
+  // Legacy sandbox adapters can leave the disposition unspecified.
+  if (desired !== "destroy" && parseObject(resultJson?.idleAfterResult).cleanupConfirmed === false) return "stop_and_retain";
   if (desired !== "keep_running") return desired;
   return status === "succeeded" ? desired : "stop_and_retain";
 }
@@ -413,6 +416,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     let providerResourceDisposition = providerResourceDispositionForTerminalRun(
       input.providerResourceDisposition,
       status,
+      leaseOwnerRun?.resultJson,
     );
     const [unused] = leaseOwnerRun?.runtimeMode === "native" && status === "failed"
       ? await db.select({ issueId: heartbeatRuns.nativeIssueId,

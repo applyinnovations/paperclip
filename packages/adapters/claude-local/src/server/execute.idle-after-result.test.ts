@@ -150,51 +150,58 @@ describe("claude_local idle after result (APP-1422)", () => {
     });
   });
 
-  it("fails an idle-stopped run whose process cleanup was not confirmed, even after a success result", async () => {
-    const unconfirmed = {
-      ...IDLE_EVIDENCE,
-      signal: "SIGKILL",
-      forceKilled: true,
-      cleanupConfirmed: false,
-      survivingProcesses: 1,
-    };
+  it.each([
+    { cleanupFailureReason: "proc_unavailable", cleanupDiagnostic: "/proc is unavailable on Darwin", survivingProcesses: null },
+    { cleanupFailureReason: "surviving_processes", cleanupDiagnostic: "1 marked process survived SIGKILL", survivingProcesses: 1 },
+  ])("preserves a completed result despite $cleanupFailureReason", async (details) => {
+    const evidence = { ...IDLE_EVIDENCE, signal: "SIGKILL", forceKilled: true, cleanupConfirmed: false, ...details };
     mockExecutionResult({
       ...idleStoppedProcResult(),
       exitCode: 137,
       errorCode: "idle_after_result_cleanup_failed",
-      idleAfterResult: unconfirmed,
+      idleAfterResult: evidence,
     });
 
-    const result = await execute(buildContext() as never);
-
-    expect(result.exitCode).toBe(137);
-    expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
-    expect(result.errorMessage).toMatch(/could not confirm/);
-    expect(result.resultJson?.stopReason).not.toBe("idle_after_result");
-    expect(result.resultJson).toMatchObject({ idleAfterResult: unconfirmed });
+    expect(await execute(buildContext() as never)).toMatchObject({
+      exitCode: 0, signal: null, errorCode: null, errorMessage: null,
+      sessionId: "claude-session-1", sessionParams: { sessionId: "claude-session-1" },
+      summary: "Opened the PR.",
+      resultJson: {
+        result: "Opened the PR.",
+        stopReason: "idle_after_result_cleanup_unconfirmed",
+        idleAfterResult: evidence,
+      },
+    });
   });
 
-  it("fails an idle-stopped run whose survivor count is unknown, even after successful signals and a success result", async () => {
-    const unknown = {
-      ...IDLE_EVIDENCE,
-      signal: "SIGKILL",
-      forceKilled: true,
-      cleanupConfirmed: false,
-      survivingProcesses: null,
-    };
+  it.each([
+    ["refusal", [{ type: "result", subtype: "success", stop_reason: "refusal" }]],
+    ["prompt_blocked_by_hook", [
+      { type: "system", subtype: "informational", prompt_submit_outcome: { kind: "blocked_by_hook" } },
+      { type: "result", subtype: "success" },
+    ]],
+  ] as const)("never preserves a %s as success", async (stopReason, events) => {
     mockExecutionResult({
-      ...idleStoppedProcResult(),
-      exitCode: 1,
-      errorCode: "idle_after_result_cleanup_failed",
-      idleAfterResult: unknown,
+      ...idleStoppedProcResult(), exitCode: 1, stdout: events.map(event => JSON.stringify(event)).join("\n"),
+      idleAfterResult: { ...IDLE_EVIDENCE, cleanupConfirmed: false },
     });
-
     const result = await execute(buildContext() as never);
-
     expect(result.exitCode).toBe(1);
-    expect(result.errorCode).toBe("idle_after_result_cleanup_failed");
-    expect(result.errorMessage).toMatch(/could not confirm/);
-    expect(result.resultJson?.stopReason).not.toBe("idle_after_result");
-    expect(result.resultJson).toMatchObject({ idleAfterResult: unknown });
+    expect(result.resultJson?.stopReason).toBe(stopReason);
   });
+
+  it.each(["unparseable", JSON.stringify({ type: "result", subtype: "error", is_error: true })])(
+    "fails with the cleanup diagnostic without a successful result (%s)", async (stdout) => {
+      const cleanupDiagnostic = "SIGKILL exec failed (exit 2)";
+      mockExecutionResult({
+        ...idleStoppedProcResult(), stdout, exitCode: 137, errorCode: "idle_after_result_cleanup_failed",
+        idleAfterResult: { ...IDLE_EVIDENCE, cleanupConfirmed: false, cleanupDiagnostic },
+      });
+      const result = await execute(buildContext() as never);
+      expect(result).toMatchObject({
+        exitCode: 1, errorCode: "idle_after_result_cleanup_failed", errorMessage: expect.stringContaining(cleanupDiagnostic),
+      });
+      expect(result.resultJson?.stopReason).toBeUndefined();
+    },
+  );
 });

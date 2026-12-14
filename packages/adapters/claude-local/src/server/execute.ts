@@ -114,7 +114,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
-import { IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE, idleAfterResultJsonFields, isIdleAfterResultCleanupFailure, resolveIdleAfterResultMs } from "@paperclipai/adapter-utils/sandbox-idle-after-result";
+import { IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE, IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE, idleAfterResultJsonFields, isIdleAfterResultCleanupFailure, resolveIdleAfterResultMs } from "@paperclipai/adapter-utils/sandbox-idle-after-result";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -1103,9 +1103,14 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
         };
       }
 
+      const cleanupUnconfirmed = isIdleAfterResultCleanupFailure(proc);
+      const cleanupError = cleanupUnconfirmed
+        ? proc.idleAfterResult?.cleanupDiagnostic || IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE
+        : null;
       if (!parsed) {
-        const fallbackErrorMessage = parseFallbackErrorMessage(proc);
+        const fallbackErrorMessage = cleanupError ?? parseFallbackErrorMessage(proc);
         const providerQuota =
+          !cleanupUnconfirmed &&
           !loginMeta.requiresLogin &&
           (proc.exitCode ?? 0) !== 0 &&
           isClaudeProviderQuotaError({
@@ -1115,6 +1120,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
             errorMessage: fallbackErrorMessage,
           });
         const transientUpstream =
+          !cleanupUnconfirmed &&
           !loginMeta.requiresLogin &&
           !providerQuota &&
           (proc.exitCode ?? 0) !== 0 &&
@@ -1154,7 +1160,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
           : null;
         const errorFamily = providerQuota ? "provider_quota" : transientUpstream ? "transient_upstream" : null;
         return {
-          exitCode: proc.exitCode,
+          exitCode: cleanupUnconfirmed ? 1 : proc.exitCode,
           signal: proc.signal,
           timedOut: false,
           usageComplete: parsedStream.resultJson !== null,
@@ -1167,7 +1173,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
           billingType,
           costUsd: parsedStream.costUsd,
           errorMessage: fallbackErrorMessage,
-          errorCode,
+          errorCode: cleanupUnconfirmed ? IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE : errorCode,
           errorFamily,
           retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
           errorMeta,
@@ -1185,7 +1191,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
               ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
               : {}),
             ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-            ...idleAfterResultJsonFields(proc, true),
+            ...idleAfterResultJsonFields(proc, false),
           },
           clearSession: Boolean(opts.clearSessionOnMissingSession),
         };
@@ -1222,7 +1228,8 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
       const parsedIsError = asBoolean(parsed.is_error, false);
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
-      const failed = isIdleAfterResultCleanupFailure(proc) || (!parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError));
+      const preserveResult = cleanupUnconfirmed && parsedSucceeded && !claudeRefusal && !promptBlockedReason;
+      const failed = cleanupUnconfirmed ? !preserveResult : !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
       // session id; if the last entry contains a non-`msg_`-prefixed
@@ -1249,13 +1256,13 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
           ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
         } as Record<string, unknown>)
         : null;
-      const errorMessage = isIdleAfterResultCleanupFailure(proc) ? IDLE_AFTER_RESULT_CLEANUP_FAILED_MESSAGE : promptBlockedReason
+      const errorMessage = cleanupUnconfirmed && failed ? cleanupError : promptBlockedReason
         ? `Claude prompt was blocked by a UserPromptSubmit hook: ${promptBlockedReason}`
         : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
         : null;
       const providerQuota =
-        failed &&
+        failed && !cleanupUnconfirmed &&
         !loginMeta.requiresLogin &&
         !clearSessionForMaxTurns &&
         !poisonedPreviousMessageId &&
@@ -1266,7 +1273,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
           errorMessage,
         });
       const transientUpstream =
-        failed &&
+        failed && !cleanupUnconfirmed &&
         !loginMeta.requiresLogin &&
         !clearSessionForMaxTurns &&
         !poisonedPreviousMessageId &&
@@ -1339,16 +1346,16 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
         ...(transientRetryNotBefore ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(providerQuota && transientRetryNotBefore ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() } : {}),
         ...(proc.terminalResultCleanup ? { unmanagedBackgroundTask: proc.terminalResultCleanup } : {}),
-        ...idleAfterResultJsonFields(proc, !failed && !claudeRefusal),
+        ...idleAfterResultJsonFields(proc, !failed && !claudeRefusal && !promptBlockedReason),
       };
 
       return {
-        exitCode: proc.exitCode,
-        signal: proc.signal,
+        exitCode: cleanupUnconfirmed ? (preserveResult ? 0 : 1) : proc.exitCode,
+        signal: preserveResult ? null : proc.signal,
         timedOut: false,
         usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
         errorMessage,
-        errorCode: resolvedErrorCode,
+        errorCode: cleanupUnconfirmed ? (preserveResult ? null : IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE) : resolvedErrorCode,
         errorFamily,
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
         errorMeta,
@@ -1469,6 +1476,7 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
     const sessionErrorKind =
       sessionId &&
       !initial.proc.timedOut &&
+      !isIdleAfterResultCleanupFailure(initial.proc) &&
       (initial.proc.exitCode ?? 0) !== 0 &&
       initial.parsed
         ? isClaudeUnknownSessionError(initial.parsed)

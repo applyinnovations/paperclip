@@ -1,3 +1,4 @@
+import { IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE } from "@paperclipai/adapter-utils/sandbox-idle-after-result";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeStrandedTerminalBlocker, type TerminalBlockerAutoWakeup } from "./terminal-blocker-auto-wake.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -656,6 +657,7 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
 ]);
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
+  IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE,
   INTERACTION_DELIVERY_DENIED,
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,

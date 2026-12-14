@@ -2228,6 +2228,7 @@ export function heartbeatService(
       ReturnType<typeof prepareNativeWorkspaceSync>
     > = null;
     let requiredWorkspaceRestoreEvidence: Record<string, unknown> | null = null;
+    let idleCleanupNotice: (() => Promise<void>) | undefined;
     let providerResourceDispositionForRun:
       ProviderResourceDisposition | undefined;
     const preserveNativeWorkspaceOnFailure = async () => {
@@ -3974,6 +3975,8 @@ export function heartbeatService(
           adapterResult, runtimeServices,
         });
         await measureRunPhase("completion.run", () => runCompletion.completeRun({
+          destroySandbox: providerResourceDispositionForRun === "destroy",
+          afterLeaseRelease: notice => { idleCleanupNotice = notice; },
           run, agent, issueId, issueRef, signal: executionControl.controller.signal,
           output: runOutput,
           session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },
@@ -4336,6 +4339,7 @@ export function heartbeatService(
           providerResourceDispositionForTerminalRun(
             providerResourceDispositionForRun,
             latestRun?.status,
+            latestRun?.resultJson,
           );
         if (
           !nativeSessionResumeScheduled &&
@@ -4523,6 +4527,7 @@ export function heartbeatService(
         }
       } finally {
         controllerLease.stop();
+        await idleCleanupNotice?.();
         unregisterPreparationAbort();
         activeRunExecutions.delete(run.id);
         try { finishRunStartupStages(run.id); } catch { /* Status display never blocks settlement. */ }
