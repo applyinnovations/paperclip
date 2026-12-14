@@ -1,9 +1,9 @@
-import { PgDialect } from "drizzle-orm/pg-core";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
-import { agents, companies, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
 import {
   ISSUE_BLOCKED_ATTENTION_QUERY,
   ISSUE_OPEN_AGE_QUANTILES_QUERY,
@@ -158,9 +158,18 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
   ],
 };
 
-const dialect = new PgDialect();
-function sqlText(query: Parameters<PgDialect["sqlToQuery"]>[0]) {
-  return dialect.sqlToQuery(query).sql;
+function sqlText(query: { queryChunks: unknown[] }): string {
+  return query.queryChunks
+    .map((chunk) => {
+      if (typeof chunk === "object" && chunk !== null && "value" in chunk && Array.isArray(chunk.value)) {
+        return chunk.value.join("");
+      }
+      if (typeof chunk === "object" && chunk !== null && "queryChunks" in chunk) {
+        return sqlText(chunk as { queryChunks: unknown[] });
+      }
+      return "";
+    })
+    .join("");
 }
 
 describe("delivery lifecycle metrics", () => {
@@ -243,9 +252,8 @@ describe("delivery lifecycle metrics", () => {
 
   it("derives each agent's cap from parseHeartbeatPolicy, including concurrency windows and provider overrides", async () => {
     const fakeDb = {
-      execute: vi.fn(async (q: Parameters<typeof sqlText>[0]) => {
-        const text = sqlText(q);
-        if (!text.includes("runtime_config")) return [];
+      execute: vi.fn(async (q: { queryChunks: unknown[] }) => {
+        if (!sqlText(q).includes("runtime_config")) return [];
         return [
           {
             company_id: "c1", company: "Acme Corp", role: "engineer", agent: "Engineer", status: "idle",
@@ -365,17 +373,7 @@ describe("delivery lifecycle metrics", () => {
     expect(after).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
   });
 
-  it("throughput SQL includes genuine issue.child_created events and excludes reused children", async () => {
-    // Extract the actual Drizzle SQL string executed by queryDeliveryLifecycleSnapshot.
-    const sqlText = ISSUE_THROUGHPUT_QUERY.queryChunks
-      .map((chunk) => (typeof chunk === "object" && chunk !== null && "value" in chunk ? (chunk as { value: string[] }).value.join("") : ""))
-      .join("");
-    expect(sqlText).toContain("al.action = 'issue.created'");
-    expect(sqlText).toContain("al.action = 'issue.child_created'");
-    expect(sqlText).toContain("coalesce(al.details->>'createdByRequest', 'true') <> 'false'");
-    expect(sqlText).toContain("al.action IN ('issue.created', 'issue.child_created', 'issue.updated')");
-
-    // Verify queryDeliveryLifecycleSnapshot wires all seven SQL queries, including ISSUE_THROUGHPUT_QUERY and the two approval queries.
+  it("loads throughput and lifecycle queries into the delivery snapshot", async () => {
     const executed: unknown[] = [];
     const fakeDb = {
       execute: vi.fn(async (q: unknown) => {
@@ -571,8 +569,10 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(issueRelations);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -580,6 +580,82 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("counts completion events across writers while live phases follow reopen, hide and project moves", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const targetId = randomUUID();
+    const rest = randomUUID();
+    const native = randomUUID();
+    const plugin = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: "ACM" });
+    await db.insert(projects).values([
+      { id: projectId, companyId, name: "Web" },
+      { id: targetId, companyId, name: "Mobile" },
+    ]);
+    await db.insert(issues).values([rest, native, plugin].map((id) => ({
+      id, companyId, projectId, title: id, status: "done",
+    })));
+
+    const event = { companyId, actorId: "test", entityType: "issue" };
+    const update = (entityId: string, details: Record<string, unknown>) => ({
+      ...event, entityId, action: "issue.updated", details,
+    });
+    await db.insert(activityLog).values([
+      { ...event, entityId: rest, action: "issue.created" },
+      { ...event, entityId: native, action: "issue.child_created", details: { createdByRequest: true } },
+      { ...event, entityId: plugin, action: "issue.child_created", details: {} },
+      { ...event, entityId: native, action: "issue.child_created", details: { createdByRequest: false } },
+      update(rest, { status: "done", _previous: { status: "in_progress" } }),
+      update(native, { source: "native_status_decision", fromStatus: "in_progress", toStatus: "done" }),
+      update(plugin, { patch: { status: "done" }, _previous: { status: "in_progress" } }),
+    ]);
+    expect(await db.execute(ISSUE_THROUGHPUT_QUERY)).toMatchObject([
+      { company_id: companyId, created_events: 3, completed_events: 3 },
+    ]);
+
+    const server = await startProcessMetricsServer({
+      config: { port: 0, host: "127.0.0.1" },
+      sources: { db, deliveryLifecycle: { refreshIntervalMs: 0 }, pluginMetrics: new PluginMetricsBridge() },
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const labels = `company_id="${companyId}",company="Acme"`;
+      const phase = (project: string, status: string, count: number) =>
+        `paperclip_issues_by_phase{${labels},project="${project}",status="${status}",stage_type="none"} ${count}`;
+      const checkScrape = async (completed: number, phases: string[]) => {
+        const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        assertValidPrometheusExposition(body);
+        const lines = body.split("\n");
+        expect(lines).toContain(`paperclip_issues_created_total{${labels}} 3`);
+        expect(lines).toContain(`paperclip_issues_completed_total{${labels}} ${completed}`);
+        expect(lines.filter((line) => line.startsWith("paperclip_issues_by_phase{")).sort()).toEqual(phases.sort());
+      };
+      await checkScrape(3, [phase("Web", "done", 3)]);
+
+      await db.insert(activityLog).values([
+        update(rest, { status: "done", _previous: { status: "done" } }),
+        update(rest, { status: "done", previousStatus: "done" }),
+        update(native, { fromStatus: "done", toStatus: "done" }),
+        update(plugin, { patch: { status: "done" }, _previous: { status: "done" } }),
+        update(rest, { status: "in_progress", _previous: { status: "done" } }),
+      ]);
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, rest));
+      await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, native));
+      await db.update(issues).set({ projectId: targetId }).where(eq(issues.id, plugin));
+      await checkScrape(3, [phase("Web", "in_progress", 1), phase("Mobile", "done", 1)]);
+
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, rest));
+      await db.insert(activityLog).values(update(rest, {
+        status: "done", previousStatus: "in_progress", toStatus: "done", fromStatus: "in_progress",
+      }));
+      await checkScrape(4, [phase("Web", "done", 1), phase("Mobile", "done", 1)]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("ages queued runs from when they became runnable, counting a promoted retry from scheduled_retry_at", async () => {
