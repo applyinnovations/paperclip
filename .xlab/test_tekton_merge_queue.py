@@ -81,6 +81,17 @@ def run_git(cwd, *args):
 
 
 class TektonMergeQueueContractTest(unittest.TestCase):
+    def test_fork_guard_has_room_for_its_queue_and_script_budgets(self):
+        text = (TEKTON / "fork-guard.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: guard\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "guard would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
+
     def test_required_check_manifests_use_merge_queue_cel_and_contracts(self):
         expressions = {}
         for filename in REQUIRED_CHECK_MANIFESTS:
