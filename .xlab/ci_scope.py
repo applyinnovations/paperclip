@@ -198,7 +198,8 @@ UI_SHARED_WITH_SERVER_FILES = frozenset({
 
 # Test path patterns that require the compiled native paperclip-runnerd binary.
 RUNNER_BINARY_TEST_RE = re.compile(
-    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd)"
+    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd"
+    r"|/runner-api\.integration\.test\.ts$)"
 )
 
 

@@ -318,6 +318,21 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         mapped, _ = ci_test_map.select(rules, changed, tracked)
         return sorted(set(changed_tests) | set(mapped))
 
+    def test_runner_api_receipts_require_native_binary_for_direct_and_mapped_changes(self):
+        suite = "server/src/services/native-runtime/runner-api.integration.test.ts"
+        for path in (
+            suite,
+            "server/src/__tests__/helpers/runner-api-server.ts",
+            "server/src/services/native-runtime/paperclip-runner-tool-authority.ts",
+            "packages/paperclip-runner/src/live/runnerd-codex-transport.ts",
+            "packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts",
+        ):
+            with self.subTest(path=path):
+                selected = self._select_via_committed_map([path])
+                self.assertIn(suite, selected)
+                plan = ci_scope.plan_scope([path], self.packages, selected_tests=selected)
+                self.assertTrue(plan["needs_runner_rust"])
+
     def test_nightly_only_suites_module_and_manifest_each_trigger_full_and_select_tests(self):
         for path in (
             "scripts/ci/nightly-only-suites.mjs",
