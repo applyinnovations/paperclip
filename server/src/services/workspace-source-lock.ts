@@ -465,7 +465,9 @@ export async function retainCurrentWorkspaceSource(cwd: string): Promise<void> {
   const scope = heldScope();
   if (!scope) return;
   const identities = await workspaceSourceIdentities(scope.companyId, cwd);
-  await withWorkspaceSourceLocks(scope.db, { companyId: scope.companyId, ...identities }, async () => undefined, true);
+  // Foreground preparation can wait for its first project while holding the
+  // issue lock. The lock manager keeps sweeps and reverse ordering nonblocking.
+  await withWorkspaceSourceLocks(scope.db, { companyId: scope.companyId, ...identities }, async () => undefined);
 }
 
 export async function assertCurrentWorkspaceSourceHeld(cwd: string): Promise<void> {

@@ -31,3 +31,8 @@ Upstream's `list` now builds its page in two phases: an optional id-only candida
 ## Checkpoint `83655e086ff5` review (APP-5370)
 
 Assessed against upstream `#23943`, `#24007`, and fork `app-2256-postgres-jit-off.md`. Upstream search optimizations (`#23943`) and Top-K pruning (`#24007`) do not disable PostgreSQL JIT on `taskSearchCtes`. This patch remains complementary to `app-2256-postgres-jit-off.md`'s pool startup parameter (`jit=off`) by enforcing per-transaction `SET LOCAL jit = off` when `DATABASE_JIT=true` or behind transaction-mode poolers. Keeping `keep-minimal`.
+
+The ordered search path now runs its own candidate-page statement in
+`issue-list-candidates.ts`. Apply the same transaction-local setting there
+as on the final full-row query. The search test observes both transaction
+clients through the PostgreSQL debug callback.

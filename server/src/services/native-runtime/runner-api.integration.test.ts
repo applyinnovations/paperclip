@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
@@ -1732,6 +1733,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
 
   it("creates child tasks after seeding and preserves company numbering", async () => {
     const fixture = await server.fixture();
+    await grantTaskAssignment(server.db, fixture.companyId, fixture.agentId);
     await expect(fixture.authority.execute({ tool: "create_task", callId: "child", arguments: { title: "Verify release notes", description: "Check before shipping.", assigneeActorId: null, idempotencyKey: "child" } })).resolves.toBeDefined();
     const children = (await fixture.snapshot()).issues.filter(issue => issue.parentId === fixture.issueId);
     expect(children).toHaveLength(1);

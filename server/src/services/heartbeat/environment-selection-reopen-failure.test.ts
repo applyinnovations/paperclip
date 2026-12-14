@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,8 +66,12 @@ describe.skipIf(!support.supported)("heartbeat environment selection reopen fail
     return { input, svc };
   }
 
-  it("names the failed reopen step and kind in the run's setup error", async () => {
+  it("reports the failed reopen step when the run pins the saved workspace", async () => {
     const { input, svc } = await closedWorkspaceFixture();
+    input.task.freshWorkspace = {
+      mode: "reuse_issue_workspace", retryIntentId: randomUUID(), sourceRunId: randomUUID(),
+      workspaceId: input.task.issueRef!.executionWorkspaceId!, cwd: home,
+    };
     const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({ ok: false, code: "rebuild_failed",
       message: "Failed to rebuild the execution workspace", diagnostic: { step: "workspace_rebuild", kind: "unknown" } });
     const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);

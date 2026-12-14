@@ -798,12 +798,13 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
       outcome: "changes_requested",
     });
 
-    // 2. Executor attempts to strip executionPolicy to bypass re-review -> 422.
+    // 2. Executor attempts to strip executionPolicy to bypass re-review -> 403.
     const implRunId = await seedRun(seeded.companyId, seeded.implementerAgentId, issueId);
     const stripRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRunId)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(stripRes.status, JSON.stringify(stripRes.body)).toBe(422);
+    expect(stripRes.status, JSON.stringify(stripRes.body)).toBe(403);
+    expect(stripRes.body.code).toBe("execution_stage_removal_locked");
 
     // 3. Executor re-submits issue to in_review -> returns to pending on reviewer.
     const resubmitRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRunId)))
@@ -926,14 +927,14 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     const stripOnlyRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null });
-    expect(stripOnlyRes.status, JSON.stringify(stripOnlyRes.body)).toBe(422);
-    expect(stripOnlyRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+    expect(stripOnlyRes.status, JSON.stringify(stripOnlyRes.body)).toBe(403);
+    expect(stripOnlyRes.body.code).toBe("execution_stage_removal_locked");
 
     const stripAndDoneRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(stripAndDoneRes.status, JSON.stringify(stripAndDoneRes.body)).toBe(422);
-    expect(stripAndDoneRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+    expect(stripAndDoneRes.status, JSON.stringify(stripAndDoneRes.body)).toBe(403);
+    expect(stripAndDoneRes.body.code).toBe("execution_stage_removal_locked");
 
     // Even if the agent moves to done directly, the issue routes into a fresh pending review stage (never closes).
     const submitCycle2Res = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
@@ -954,7 +955,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     const stripWhilePendingRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(stripWhilePendingRes.status, JSON.stringify(stripWhilePendingRes.body)).toBe(422);
+    expect(stripWhilePendingRes.status, JSON.stringify(stripWhilePendingRes.body)).toBe(403);
+    expect(stripWhilePendingRes.body.code).toBe("execution_stage_removal_locked");
 
     // Cycle 2: Reviewer submits a fresh structured approval -> closes issue and records a 2nd approved row.
     const reviewerRun2 = await seedRun(seeded.companyId, seeded.reviewerAgentId, issueId);
@@ -995,8 +997,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     const cycle3BypassRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun3)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(cycle3BypassRes.status, JSON.stringify(cycle3BypassRes.body)).toBe(422);
-    expect(cycle3BypassRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+    expect(cycle3BypassRes.status, JSON.stringify(cycle3BypassRes.body)).toBe(403);
+    expect(cycle3BypassRes.body.code).toBe("execution_stage_removal_locked");
   });
 
   it("requires 2 fresh approvals for approvalsNeeded: 2 after reopen without mixing prior-cycle approvals", async () => {
@@ -1258,8 +1260,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     const stripRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun1)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(stripRes.status, JSON.stringify(stripRes.body)).toBe(422);
-    expect(stripRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+    expect(stripRes.status, JSON.stringify(stripRes.body)).toBe(403);
+    expect(stripRes.body.code).toBe("execution_stage_removal_locked");
 
     // 4. Approver approves stage 2 -> issue completes directly to `done` without replaying stage 1!
     const approverRun2 = await seedRun(seeded.companyId, approverAgentId, issueId);
@@ -1306,8 +1308,8 @@ describeEmbeddedPostgres("issue.execution_decision.recorded", () => {
     const postReopenStripRes = await request(app(agentActor(seeded.companyId, seeded.implementerAgentId, implRun2)))
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, status: "done" });
-    expect(postReopenStripRes.status, JSON.stringify(postReopenStripRes.body)).toBe(422);
-    expect(postReopenStripRes.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
+    expect(postReopenStripRes.status, JSON.stringify(postReopenStripRes.body)).toBe(403);
+    expect(postReopenStripRes.body.code).toBe("execution_stage_removal_locked");
   });
 
   it("lets a reviewer request changes on a direct review issue with no return assignee, then re-pends it on a plugin head-SHA sync", async () => {

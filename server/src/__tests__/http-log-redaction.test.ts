@@ -436,7 +436,9 @@ describe("HTTP logger redaction", () => {
     const log = JSON.parse(chunks.join("").trim());
     expect(log.res.statusCode).toBe(422);
     expect(log.routePath).toBe("/api/issues/:id");
-    expect(log.reqBody).toEqual({ status: "in_review", comment: "fresh review" });
+    expect(log.reqBody).toBeUndefined();
+    expect(log.reqBodyKeys).toEqual(["status", "comment"]);
+    expect(chunks.join("")).not.toContain("fresh review");
     expect(log.errorReason).toEqual({
       message: "Agent in_review needs a review path",
       code: "invalid_issue_disposition",

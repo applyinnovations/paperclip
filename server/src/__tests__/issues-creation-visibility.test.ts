@@ -309,9 +309,9 @@ describeEmbeddedPostgres("issue creation visibility", () => {
     const path = `/api/companies/${companyId}/issues`;
     for (const filter of ["touchedByUserId=me", "unreadForUserId=me", "includeAgentCreatedTasks=false&includeParticipatedTasks=true"]) {
       const result = await request(app).get(`${path}?${filter}`).expect(200);
-      expect(result.body.map((row: { id: string }) => row.id).sort()).toEqual([ids.current, ids.authorization].sort());
+      expect(result.body.map((row: { id: string }) => row.id).sort()).toEqual([ids.current, ids.authorization, ids.done, ids.cancelled].sort());
     }
-    expect(await issueService(ctx.db).countUnreadTouchedByUser(companyId, userId)).toBe(2);
+    expect(await issueService(ctx.db).countUnreadTouchedByUser(companyId, userId)).toBe(4);
   });
 
 });

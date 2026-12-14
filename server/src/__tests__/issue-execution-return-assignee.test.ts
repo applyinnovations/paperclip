@@ -140,11 +140,14 @@ describe("request changes on a stage stuck with a null return assignee (APP-3503
     });
   });
 
-  it("still rejects when the issue has no creator", () => {
+  it("returns a creatorless review to unassigned work instead of stranding it", () => {
     const policy = reviewOnlyPolicy();
-    expect(() => requestChanges(policy, stuckState(policy))).toThrow(
-      "This execution stage has no return assignee",
-    );
+    const result = requestChanges(policy, stuckState(policy));
+    expect(result.decision?.outcome).toBe("changes_requested");
+    expect(result.patch).toMatchObject({
+      status: "todo", assigneeAgentId: null, assigneeUserId: null,
+      executionState: { status: "changes_requested", returnAssignee: null },
+    });
   });
 });
 

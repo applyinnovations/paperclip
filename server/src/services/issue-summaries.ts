@@ -158,8 +158,7 @@ export async function listIssueNavigationState(
       union
       select issues.id
       from non_direct_candidates as issues
-      where issues.status not in ('done', 'cancelled')
-        and ${pendingUserRequestCondition(companyId, userId)}
+      where ${pendingUserRequestCondition(companyId, userId)}
     ), participant_reads as materialized (
       select issues.id,
         issues.status,
@@ -192,8 +191,7 @@ export async function listIssueNavigationState(
       union
       select pr.id
       from participant_reads pr
-      where pr.status not in ('done', 'cancelled')
-        and exists (
+      where exists (
           select 1 from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId}
             and ${issueThreadInteractions.issueId} = pr.id

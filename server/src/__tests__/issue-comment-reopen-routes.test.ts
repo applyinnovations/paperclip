@@ -3498,6 +3498,7 @@ describe("issue comment reopen routes", () => {
       executionPolicy: policy,
       executionState: {
         status: "pending",
+        completionRequested: true,
         currentStageId: policy.stages[0].id,
         currentStageIndex: 0,
         currentStageType: "review",
@@ -3605,6 +3606,7 @@ describe("issue comment reopen routes", () => {
       executionPolicy: policy,
       executionState: {
         status: "pending",
+        completionRequested: true,
         currentStageId: policy.stages[0].id,
         currentStageIndex: 0,
         currentStageType: "review",

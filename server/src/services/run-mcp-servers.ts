@@ -359,23 +359,29 @@ export function createRunMcpTokenCache(deps: RunMcpTokenCacheDeps = {}) {
   const servers = new Map<string, RunMcpServerConfig>();
   let stopped = false;
 
+  // A live run can outlast a config reload. Keep tokens, retries and
+  // scheduled renewals isolated by the actual upstream and OAuth grant.
+  const cacheKey = (server: RunMcpServerConfig) => JSON.stringify([
+    server.name, server.url, server.tokenUrl, server.clientId, server.clientSecretFile, server.scopes,
+  ]);
   const stateOf = (server: RunMcpServerConfig) => {
-    servers.set(server.name, server);
-    let state = states.get(server.name);
+    const key = cacheKey(server);
+    servers.set(key, server);
+    let state = states.get(key);
     if (!state) {
       state = { token: null, nextAttemptAt: 0, failures: 0, lastFailure: null, pending: null, runs: new Set(), deadline: null };
-      states.set(server.name, state);
+      states.set(key, state);
     }
     return state;
   };
-  const deadlineKey = (name: string) => `run-mcp-token:${name}`;
+  const deadlineKey = (server: RunMcpServerConfig) => `run-mcp-token:${cacheKey(server)}`;
   const usable = (state: TokenState) => (state.token && now() < state.token.usableUntil ? state.token : null);
   const served = (token: NonNullable<TokenState["token"]>): RunMcpTokenResult =>
     ({ token: token.value, expiresInSeconds: (token.usableUntil - now()) / 1000 });
   const disarm = (server: RunMcpServerConfig, state: TokenState) => {
     if (state.deadline === null) return;
     state.deadline = null;
-    scheduler.cancel(deadlineKey(server.name));
+    scheduler.cancel(deadlineKey(server));
   };
   /** Register the next renewal or retry, but only while a live run is owed one. */
   const arm = (server: RunMcpServerConfig, state: TokenState) => {
@@ -384,7 +390,7 @@ export function createRunMcpTokenCache(deps: RunMcpTokenCacheDeps = {}) {
     const at = Math.max(state.token ? state.token.refreshAt : now(), state.nextAttemptAt);
     if (state.deadline === at) return;
     state.deadline = at;
-    scheduler.schedule(deadlineKey(server.name), at, () => {
+    scheduler.schedule(deadlineKey(server), at, () => {
       if (state.deadline !== at) return;
       state.deadline = null;
       void due(server, state);
@@ -469,21 +475,21 @@ export function createRunMcpTokenCache(deps: RunMcpTokenCacheDeps = {}) {
     },
     /** Drop a token the upstream rejected; the next request obtains a new one. */
     invalidate(server: RunMcpServerConfig, token: string) {
-      const state = states.get(server.name);
+      const state = states.get(cacheKey(server));
       if (state?.token?.value === token) state.token = null;
     },
     /** A run ended: servers no live run uses stop renewing and retrying. */
     release(runId: string) {
-      for (const [name, state] of states) {
-        if (state.runs.delete(runId) && state.runs.size === 0) disarm(servers.get(name)!, state);
+      for (const [key, state] of states) {
+        if (state.runs.delete(runId) && state.runs.size === 0) disarm(servers.get(key)!, state);
       }
     },
     /** Shutdown: cancel every renewal and retry deadline. */
     stop() {
       stopped = true;
-      for (const [name, state] of states) {
+      for (const [key, state] of states) {
         state.runs.clear();
-        disarm(servers.get(name)!, state);
+        disarm(servers.get(key)!, state);
       }
       scheduler.stop();
     },

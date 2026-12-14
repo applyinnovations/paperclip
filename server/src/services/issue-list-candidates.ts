@@ -1,3 +1,4 @@
+import { runTaskSearchStatement } from "./task-search-jit.js";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -162,7 +163,7 @@ export async function selectIssueListCandidatePage(
   }
 
   if (hasSearch) {
-    return measure(() => selectSearchCandidatePage(db, {
+    return measure(() => runTaskSearchStatement(db, true, tx => selectSearchCandidatePage(tx, {
       companyId,
       taskSearch,
       baseConditions,
@@ -171,7 +172,7 @@ export async function selectIssueListCandidatePage(
       sortDir: filters?.sortDir,
       limit,
       offset,
-    }));
+    })));
   }
 
   if (filters?.issueIds) {

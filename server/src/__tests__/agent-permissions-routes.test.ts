@@ -2502,7 +2502,7 @@ describe("agent permission routes", () => {
       readCondition: expect.anything(),
       touchedByUserId: "board-user",
       inboxArchivedByUserId: "board-user",
-      status: "backlog,todo,in_progress,in_review,blocked,done",
+      status: "backlog,todo,in_progress,in_review,blocked,done,cancelled",
       limit: 500,
     });
   });

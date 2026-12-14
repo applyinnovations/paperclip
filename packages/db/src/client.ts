@@ -548,8 +548,15 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
     }
     dedicated ??= set.create();
     const connection = dedicated;
+    // One pool serves multiple subsystems. Label the physical session for
+    // this checkout only, including time spent waiting for advisory locks.
+    const named = applicationName !== DEFAULT_DEDICATED_DB_APPLICATION_NAME;
+    if (named) await connection.$client`select set_config('application_name', ${applicationName}, false)`;
     const result = await heldDedicatedConnections.run([...(heldDedicatedConnections.getStore() ?? []), hold], () => action(connection));
-    completed = true;
+    // An action may already have committed. Retire a session that cannot
+    // be reset without turning a successful action into a retryable failure.
+    completed = !named || (!set.ended.has(connection) && await connection.$client`reset application_name`
+      .then(() => true, () => false));
     return result;
   } finally {
     hold.active = false;
@@ -711,7 +718,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
     const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+      ...resolved, maxConnections: 1, applicationName: DEFAULT_DEDICATED_DB_APPLICATION_NAME,
     }, db, set), resolved);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
