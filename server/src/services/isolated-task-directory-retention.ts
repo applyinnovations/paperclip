@@ -806,6 +806,47 @@ async function supersededAttemptConsumer(
   return rows[0]?.reason ?? null;
 }
 
+/** Retire only this failed run's fresh directory, after the environment
+ * lease settles. A retry can own the issue by now, or reuse this workspace. */
+export async function removeUnusedBootstrapAttempt(db: Db, companyId: string, issueId: string, runId: string, workspaceId: string) {
+  if (![companyId, issueId, runId, workspaceId].every(id => UUID.test(id))) return;
+  const root = await isolatedWorkspaceAttemptsRoot();
+  if (!root) return;
+  const folder = path.join(root, companyId, issueId, runId);
+  if (await directoryState(folder) !== "present") return;
+  await withIsolatedRepositorySourceLock(db, companyId, issueId, async () => {
+    const newest = await newestTaskDirectoryMtime(folder);
+    const retired = await db.transaction(async tx => {
+      const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${"execution_workspace_lifecycle:" + workspaceId}, 0)) as acquired`);
+      if (!lock?.acquired) return false;
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+        .for("update", { skipLocked: true });
+      if (!task || task.executionRunId || task.checkoutRunId || task.workspacePendingSelection) return false;
+      const rows = await folderRows(tx, folder);
+      const row = rows[0];
+      if (rows.length !== 1 || row.id !== workspaceId || row.sourceIssueId !== issueId || row.companyId !== companyId
+        || row.cwd !== folder || row.mode !== "isolated_workspace" || row.strategyType !== "project_primary"
+        || row.providerType !== "local_fs" || row.metadata?.remoteWorkspace || row.metadata?.reopenPendingConsumption
+        || hasPendingTaskDirectoryRetention(row)) return false;
+      const [failed] = await tx.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.status, "failed"), sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSyncReleasedUnchanged,workspaceId}' = ${workspaceId}`));
+      if (!failed?.finishedAt || newest > failed.finishedAt.getTime()
+        || await supersededAttemptConsumer(tx, companyId, runId, folder, [workspaceId])) return false;
+      if (task.executionWorkspaceId === workspaceId) {
+        await tx.update(issues).set({ executionWorkspaceId: null, executionWorkspacePreference: null,
+          workspaceBindingRevision: task.workspaceBindingRevision + 1 }).where(eq(issues.id, issueId));
+      }
+      if (await hasSelectedOrBoundIssue(tx, companyId, [workspaceId])) throw new Error("bound_workspace");
+      const now = new Date();
+      await tx.update(executionWorkspaces).set({ status: "archived", closedAt: now, cleanupEligibleAt: now,
+        cleanupReason: "unused_bootstrap_attempt", updatedAt: now }).where(eq(executionWorkspaces.id, workspaceId));
+      return true;
+    });
+    if (retired && await directoryState(folder) === "present") await removeTaskDirectoryTree(folder);
+  }, true);
+}
+
 /**
  * Remove settled `isolated-workspace-attempts/<companyId>/<issueId>/<attemptId>`
  * directories directly without creating staging files so it works even at ENOSPC:

@@ -3260,6 +3260,29 @@ describe("agent issue mutation checkout ownership", () => {
       mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
     });
 
+    const ordinaryGuidance =
+      "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
+      "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+      "Use paperclip_block for a blocker. Paperclip sets the task status from that report.";
+
+    it.each(["in_review", "done"])("explains how to start configured review on a refused %s patch", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ executionRunId: ownerRunId,
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [{
+          id: randomUUID(), type: "review", approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: peerAgentId }],
+        }] },
+      }));
+      const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
+      expect(res.body.error).toContain('Do not use "needs_review"');
+      expect(res.body.error).toContain('reportedWorkDisposition: "done"');
+      expect(res.body.error).toContain("attentionRequests: []");
+      expect(res.body.error).toContain("monitor");
+      expect(res.body.error).toContain("paperclip_block");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["in_review", {}],
       ["in_review", { assigneeAgentId: ownerAgentId }],
@@ -3272,7 +3295,7 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
-      expect(res.body.error).toContain("paperclip_finish");
+      expect(res.body.error).toBe(ordinaryGuidance);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });
@@ -3337,6 +3360,7 @@ describe("agent issue mutation checkout ownership", () => {
 
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish" });
+        expect(res.body.error).toBe(ordinaryGuidance);
         expect(mockIssueService.update).not.toHaveBeenCalled();
       });
 

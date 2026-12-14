@@ -119,6 +119,25 @@ describe("reconstruction after confirmed native workspace loss", () => {
     await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored" }).where(eq(issueRecoveryActions.id, repair.id));
     return { runId, leaseId, actionId: repair.id };
   }
+  it("releases the unused bootstrap sync without creating a stop-only export hold", async () => {
+    const f = await seed();
+    const { runId, leaseId } = await interveningCancelledRun(f, false);
+    const errorCode = "runner_remote_provider_artifact_incompatible";
+    const [run] = await db.update(heartbeatRuns).set({ status: "failed", errorCode, resultJson: null })
+      .where(eq(heartbeatRuns.id, runId)).returning();
+    await db.update(nativeRunFinalizations).set({ failureCode: errorCode, failureDetail: {
+      recoveryMode: "bootstrap_retry", providerSessionEstablished: false, providerEventsExist: false, checkpointExists: false,
+    } }).where(eq(nativeRunFinalizations.runId, runId));
+    await preserveNativeFailedWorkspace(db, run);
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(after.runnerProfileJson?.nativeWorkspaceSync).toBeUndefined();
+    expect(after.runnerProfileJson?.nativeWorkspaceSyncReleasedUnchanged).toEqual(run.runnerProfileJson?.nativeWorkspaceSync);
+    expect(after.resultJson?.workspaceRestoreRecovery).toBeUndefined();
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(lease.status).toBe("active");
+    expect(lease.metadata?.nativeWorkspaceExportResume).toBeUndefined();
+  });
+
   it.each(["blocked", "in_progress"] as const)("reconstructs an inactive %s task after an intervening cancelled run was stopped and its files reconciled", async status => {
     const f = await seed();
     const [current] = await db.update(issues).set({ status }).where(eq(issues.id, f.issueId)).returning();

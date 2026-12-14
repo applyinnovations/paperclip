@@ -6,6 +6,7 @@ import { logger } from "../middleware/logger.js";
 import type { StorageService } from "../storage/types.js";
 import { agentGitHubTokenProfile, createIssueGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
 import { expireReconstructableGitWorkspace, isGitWorkspaceExpirationEligible, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
+import { withWorkspaceSweep, workspaceSweepSkip } from "./workspace-source-lock.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findRegenerableWorkspaceDirs, isLinkedGitWorktree, removeWorkspaceDirsUnderPressure } from "./workspace-compaction.js";
 import { persistWorkspaceWip, type WorkspaceWipReason, type WorkspaceWipResult } from "./workspace-wip-persistence.js";
@@ -265,7 +266,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
    * idle since `idleCutoff`.
    */
   async function persistCandidateWip(candidate: WatermarkCandidate, reason: WorkspaceWipReason, idleCutoff: Date,
-    signal?: AbortSignal): Promise<WorkspaceWipResult | null> {
+    signal?: AbortSignal, onSkip?: (reason: string) => void): Promise<WorkspaceWipResult | null> {
     const snapshot = await loadWorkspace(candidate.id);
     if (!snapshot?.cwd || !snapshot.repoUrl || !snapshot.branchName) return null;
     if (!await fs.lstat(snapshot.cwd).then(stat => stat.isDirectory(), () => false)) return null;
@@ -279,13 +280,18 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         eq(executionWorkspaces.companyId, snapshot.companyId)));
       if (!fresh || fresh.updatedAt.getTime() !== snapshot.updatedAt.getTime()
         || !["active", "idle", "in_review"].includes(fresh.status)) return null;
-      if (!await isGitWorkspaceExpirationEligible(tx, fresh, now(), idleCutoff)) return null;
+      if (!await isGitWorkspaceExpirationEligible(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true })) return null;
       return persistWip({
         cwd: fresh.cwd!, repoUrl: fresh.repoUrl!, branchName: fresh.branchName!, baseRef: fresh.baseRef,
         issueIdentifier: candidate.issueIdentifier, tokenProfile, reason, resolveGitAuth: resolveGitAuth(fresh), signal,
       });
     }).catch((error: unknown) => {
       signal?.throwIfAborted();
+      const skip = workspaceSweepSkip(error);
+      if (skip) {
+        onSkip?.(skip);
+        return null;
+      }
       logger.warn({ err: error, executionWorkspaceId: candidate.id }, "worktree WIP persistence failed; a later sweep retries");
       return null;
     });
@@ -306,7 +312,12 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   async function evict(candidate: WatermarkCandidate, reason: "watermark_eviction" | "idle_eviction", idleCutoff: Date,
     result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal): Promise<{ expired: boolean; wip: WorkspaceWipResult | null }> {
     result.inspected += 1;
-    const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal);
+    let skipped: string | undefined;
+    const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal, reason => { skipped = reason; });
+    if (skipped) {
+      result.skipped[skipped] = (result.skipped[skipped] ?? 0) + 1;
+      return { expired: false, wip };
+    }
     if (wip && !["already_on_remote", "pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipSkipped += 1;
     else if (wip && wip.outcome !== "already_on_remote") result.wipPersisted += 1;
     const workspace = await loadWorkspace(candidate.id);
@@ -531,7 +542,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   }
 
   return {
-    sweep,
+    sweep: (signal?: AbortSignal) => withWorkspaceSweep(() => sweep(signal)),
     listCandidates,
     /** A producer changed a workspace or issue: inspect the table again (fairly, from the start). */
     workChanged() {

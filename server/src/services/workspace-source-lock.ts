@@ -38,6 +38,23 @@ const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
 // `withIndependentWorkspaceSourceLocks` stepped out of. Waiting on a key that
 // one of these owns is waiting on our own caller, which may be awaiting us.
 const sourceLockAncestry = new AsyncLocalStorage<readonly SourceLockScope[]>();
+// A sweep can start from a notification inside an unrelated company's lock.
+// Keep the ancestry fence, but never borrow that transaction or wait on a writer.
+const sweepScope = new AsyncLocalStorage<{ busy: Set<string>; active: boolean }>();
+export function withWorkspaceSweep<T>(work: () => Promise<T>): Promise<T> {
+  const scope = { busy: new Set<string>(), active: true };
+  return sourceLocks.exit(() => sweepScope.run(scope, async () => {
+    try { return await work(); } finally { scope.active = false; }
+  }));
+}
+
+export function workspaceSweepSkip(error: unknown) {
+  return error instanceof Error && ["workspace_source_busy", "workspace_source_company_mismatch", "lifecycle_busy"].includes(error.message)
+    ? error.message : null;
+}
+
+export function inWorkspaceSweep() { return sweepScope.getStore()?.active === true; }
+
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
@@ -234,13 +251,19 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     busyAt: startedAt + (wait ? wait.waitMs : workspaceSourceLockWaitMs()),
     reentrantAt: startedAt + workspaceSourceReentrantWaitMs(),
   };
-  const busy = () => new IsolatedRepositorySourceBusy("workspace_source_busy");
+  const skipped = inWorkspaceSweep() ? sweepScope.getStore()?.busy : undefined;
+  if (skipped && !wait) tryOnly = true;
+  const busy = (key?: string) => {
+    if (key) skipped?.add(key);
+    return new IsolatedRepositorySourceBusy("workspace_source_busy");
+  };
+  if (skipped && keys.some(key => skipped.has(key))) throw busy();
   let reportedSlowWait = false;
   // Claims every missing key in process first, without a connection.
   const gate = async (scope: SourceLockScope, nonblocking: boolean) => {
     for (const key of keys) {
       if (scope.keys.has(key)) continue;
-      if (nonblocking) { if (tryClaimGate(scope, key)) throw busy(); }
+      if (nonblocking) { if (tryClaimGate(scope, key)) throw busy(key); }
       else await claimGate(scope, key, deadline);
     }
   };
@@ -249,7 +272,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
       if (scope.keys.has(key)) continue;
       if (nonblocking) {
         const rows = await transaction.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as acquired`);
-        if (!rows[0]?.acquired) throw busy();
+        if (!rows[0]?.acquired) throw busy(key);
       } else {
         // Another process can still hold the key. Bound the wait so a wedged
         // holder cannot pin this connection forever.
@@ -300,7 +323,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     if (held.companyId !== input.companyId) throw new Error("workspace_source_company_mismatch");
     const onlyProjectKeys = keys.filter(key => !held.keys.has(key)).every(key => key.startsWith("managed_project_source:"));
     const alreadyHasProject = [...held.keys].some(key => key.startsWith("managed_project_source:"));
-    const nonblocking = !onlyProjectKeys || alreadyHasProject;
+    const nonblocking = tryOnly || !onlyProjectKeys || alreadyHasProject;
     const transaction = held.transaction;
     await waited(async () => { await gate(held, nonblocking); await acquire(held, transaction, nonblocking); });
     return action(transaction);

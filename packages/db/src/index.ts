@@ -38,6 +38,7 @@ export {
   type MigrationBootstrapResult,
   type Db,
   afterTransactionCommit,
+  isInOpenTransaction,
 } from "./client.js";
 export {
   getEmbeddedPostgresTestSupport,

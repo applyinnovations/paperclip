@@ -406,6 +406,10 @@ async function admitDedicatedConnection(set: DedicatedConnectionSet, nested: boo
   });
 }
 
+export function isInOpenTransaction(): boolean {
+  return Boolean(openTransactions.getStore()?.active);
+}
+
 export function afterTransactionCommit(callback: () => void): void {
   const open = openTransactions.getStore();
   if (open?.active) open.afterCommit.push(callback);

@@ -11,12 +11,13 @@ import { resolveNativeBlockerOwner } from "./blocker-owner.js";
 import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
-import { completionReviewStageEntry } from "../issue-execution-policy.js";
+import { configuredReviewGuidance } from "./configured-review-guidance.js";
+import { completionReviewStageEntry, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { assertCurrentWakeCommentsRead, NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ, NATIVE_CURRENT_WAKE_COMMENTS_UNREAD, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray } from "drizzle-orm";
 import {
   approvals,
   agents,
@@ -25,6 +26,7 @@ import {
   completionContracts,
   issueApprovals,
   issueThreadInteractions,
+  issueWorkProducts,
   issues,
   type Db,
 } from "@paperclipai/db";
@@ -43,7 +45,8 @@ const repositoryYieldCorrection = 'This task has a saved repository preparation 
 // Paperclip calls instead of resting the task blocked on a past stall.
 const paperclipServiceRecheckCorrection = "Paperclip answered this report, so its control plane is reachable now. Paperclip tool calls that did not return earlier were most likely delayed by a Paperclip restart or pause, and their results may have arrived since. Do not report this as a blocker. Re-read the current Paperclip state (for example read_document) before writing again; when a write is still needed, repeat it with the same idempotencyKey so it cannot apply twice. Then continue the task and report its real outcome. Report blocked only if a fresh Paperclip call fails now.";
 const configuredReviewStageCorrection =
-  "This task has a configured review stage with its own reviewer. Do not request a separate review. Report done once the work is complete and verified, without listing that review as remaining work or an attention request; Paperclip then starts the configured review, and the task stays in review until that reviewer decides.";
+  "This task has a configured review stage with its own reviewer. Do not request a separate review. Report done once the work is complete and verified, without listing that review as remaining work or an attention request. " +
+  configuredReviewGuidance;
 const PAPERCLIP_SERVICE_RECHECK_LIMIT = 1_000;
 const paperclipServiceRechecked = new Set<string>();
 
@@ -198,17 +201,38 @@ export async function nativeCompletionFeedback(
     }
   }
   const signals = normalizePrpResultSignals(result);
+  const reviewStageEntry = issue.executionState?.status !== "pending" && !isConversation(issue)
+    ? completionReviewStageEntry(issue, run.agentId) : { kind: "none" as const };
+  const reviewStage = reviewStageEntry.kind === "starts";
+  const workFinished = result.completionClaim.objectiveSatisfied &&
+    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
+  const hasFailedVerification = signals.verification.some(entry => entry.status === "failed");
+
+  const belongsToConfiguredReview = async () => {
+    if (!reviewStage) return false;
+    if (workFinished) return true;
+    const { currentStageId, currentParticipant } = reviewStageEntry.state;
+    const targetStage = normalizeIssueExecutionPolicy(issue.executionPolicy)?.stages.find(stage => stage.id === currentStageId);
+    if (targetStage?.requireReviewedSha || result.artifacts.some(artifact => artifact.kind === "pull_request")) return true;
+    const configuredStageAgentIds = new Set<string>();
+    for (const participant of [...(targetStage?.participants ?? []), currentParticipant]) {
+      if (participant?.type === "agent" && participant.agentId) configuredStageAgentIds.add(participant.agentId);
+    }
+    if (signals.actionableAttentionRequests.some(request => request.kind === "review" &&
+        request.ownerClass === "agent" && typeof request.targetAgentId === "string" &&
+        configuredStageAgentIds.has(request.targetAgentId))) return true;
+
+    const [pr] = await db.select({ id: issueWorkProducts.id }).from(issueWorkProducts).where(and(
+      eq(issueWorkProducts.companyId, run.companyId), eq(issueWorkProducts.issueId, issue.id),
+      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"),
+    )).limit(1);
+    return Boolean(pr);
+  };
+
   if (
     result.reportedWorkDisposition === "done" &&
-    (!result.completionClaim.objectiveSatisfied ||
-      result.completionClaim.criteria.some(
-        (entry) => entry.status !== "satisfied",
-      ) ||
-      result.completionClaim.remainingWork.some(
-        (entry) => entry.blocksCompletion,
-      ) ||
-      signals.verification.some((entry) => entry.status === "failed") ||
-      signals.actionableAttentionRequests.length > 0)
+    (!workFinished || result.completionClaim.remainingWork.some(entry => entry.blocksCompletion) ||
+      hasFailedVerification || signals.actionableAttentionRequests.length > 0)
   ) {
     const toolAction = record(run.contextSnapshot?.toolAction);
     const failedActionChat = isConversation(issue) && issue.conversationAgentId === run.agentId &&
@@ -218,15 +242,11 @@ export async function nativeCompletionFeedback(
       !result.completionClaim.objectiveSatisfied && "completionClaim.objectiveSatisfied.false",
       result.completionClaim.criteria.some((entry) => entry.status !== "satisfied") && "completionClaim.criteria.unsatisfied",
       result.completionClaim.remainingWork.some((entry) => entry.blocksCompletion) && "completionClaim.remainingWork.blocksCompletion",
-      signals.verification.some((entry) => entry.status === "failed") && "verification.failed",
+      hasFailedVerification && "verification.failed",
       signals.actionableAttentionRequests.length > 0 && "attentionRequests.actionable",
     ].filter(Boolean).join(", ") : "";
-    if (result.completionClaim.objectiveSatisfied &&
-        result.completionClaim.criteria.every(entry => entry.status === "satisfied") &&
-        !signals.verification.some(entry => entry.status === "failed") &&
-        signals.actionableAttentionRequests.every(request => request.kind === "review") &&
-        issue.executionState?.status !== "pending" && !isConversation(issue) &&
-        completionReviewStageEntry(issue, run.agentId).kind === "starts") {
+    if (!hasFailedVerification && signals.actionableAttentionRequests.every(request => request.kind === "review") &&
+        await belongsToConfiguredReview()) {
       throw new Error(configuredReviewStageCorrection);
     }
     throw new Error(
@@ -261,7 +281,7 @@ export async function nativeCompletionFeedback(
     ? continuation.objective : [issue.title, issue.description].filter(Boolean).join("\n");
   await validateNativeDeliverableEvidence(db, { companyId: run.companyId, issueId: issue.id, runId,
     objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
-    enteringConfiguredReview: !isConversation(issue) && completionReviewStageEntry(issue, run.agentId).kind === "starts" }, result);
+    enteringConfiguredReview: reviewStage }, result);
   if (result.reportedWorkDisposition === "done") {
     const quality = await readRequiredQualityReview(db, issue);
     if (!quality.satisfied) throw new Error(`Required human quality review is incomplete: ${JSON.stringify(quality.missing)}. Read each existing review and preserve approved unchanged outputs. For missing or revised outputs call request_human_input with a concise confirmation payload.qualityReview:{key} (or item_verdicts items with qualityReview:{key}), payload.target with the exact current output, top-level resolverPolicy:human_only and continuationPolicy:wake_assignee, and payload.supersedeOnUserComment:false. Do not omit payload or its bindings after a validation error. Wait for its recorded response; do not report done, create a generic completion review, or treat plan acceptance/file presence as quality approval.`);
@@ -433,18 +453,11 @@ export async function nativeCompletionFeedback(
   }
   // An approval request can be a governed action card, so only a review
   // request duplicates the configured stage.
-  const reviewStage = issue.executionState?.status !== "pending" && !isConversation(issue) &&
-    completionReviewStageEntry(issue, run.agentId).kind === "starts";
-  // Only a review of finished work belongs to the configured stage; a review
-  // needed before the work can continue keeps its own request path.
-  const workFinished = result.completionClaim.objectiveSatisfied &&
-    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
-  if (reviewStage && workFinished && result.reportedWorkDisposition === "needs_review" &&
+  if (result.reportedWorkDisposition === "needs_review" &&
       (signals.actionableAttentionRequests.length === 0 ||
-        signals.actionableAttentionRequests.some(request => request.kind === "review"))) {
-    throw new Error(
-      configuredReviewStageCorrection,
-    );
+        signals.actionableAttentionRequests.some(request => request.kind === "review")) &&
+      await belongsToConfiguredReview()) {
+    throw new Error(configuredReviewStageCorrection);
   }
   if (
     result.reportedWorkDisposition === "needs_review" &&
