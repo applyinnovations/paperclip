@@ -1,3 +1,6 @@
+import { artifactWaitDecision, PreTurnArtifactError, PROVIDER_ARTIFACT_INCOMPATIBLE_CODE,
+  PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON, PROVIDER_ARTIFACT_WAIT_WAKE_REASON } from "../provider-artifact-wait.js";
+import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -1455,6 +1458,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const stopSnapshot = stoppedDuringFailure ? await getRun(run.id) : null;
     const failureOutcome = stoppedDuringFailure ? "cancelled" : "failed";
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
+    const artifact = !stoppedDuringFailure && failureErrorCode === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE
+      && err instanceof PreTurnArtifactError ? err : null;
+    let artifactScheduled = false;
     const deferRunnerRevisionReport = !stoppedDuringFailure && failureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
@@ -1469,6 +1475,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         errorMessage: thrownMessage,
         resultJson: {
           ...parseObject(stopSnapshot?.resultJson),
+          ...(artifact ? { providerArtifactFailure: { ...artifact.identity, failureCheck: artifact.failureCheck,
+            failedAt: new Date().toISOString() } } : {}),
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
           ...(pluginTaskError ? { pluginTaskError } : {}),
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
@@ -1536,7 +1544,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     };
     const settleAgent = () => finalizeAgentStatus(agent.id, "failed", message, {
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
-      keepIdleOnFailure:
+      ...(artifact && !artifactScheduled ? { providerArtifactError: { ...artifact.identity, runId, recordedAt: new Date().toISOString() } } : {}),
+      keepIdleOnFailure: artifact ? artifactScheduled :
         Boolean(nonRetryablePreflightFailureCode(err)) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
@@ -1579,6 +1588,26 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         ) {
           await finalizeIssueCommentPolicy(livenessRun, agent);
         }
+        if (artifact) {
+          const now = new Date();
+          const decision = artifactWaitDecision(artifact.identity, run.contextSnapshot?.[PROVIDER_ARTIFACT_WAIT_KEY], now);
+          if (!decision.reason) {
+            const retry = await scheduleBoundedRetryForRun(livenessRun, agent, {
+              now, retryReason: PROVIDER_ARTIFACT_WAIT_RETRY_REASON, wakeReason: PROVIDER_ARTIFACT_WAIT_WAKE_REASON,
+              providerArtifactWait: decision.wait, delayMs: decision.delayMs,
+              // Time and digest changes bound the wait, including early verification wakes.
+              maxAttempts: executionRetryAttemptCount(livenessRun, PROVIDER_ARTIFACT_WAIT_RETRY_REASON) + 1,
+            }).catch(error => {
+              logger.warn({ err: error, runId }, "Provider artifact retry scheduling failed");
+              return null;
+            });
+            artifactScheduled = retry?.outcome === "scheduled";
+          }
+          if (!artifactScheduled) {
+            const { escalateArtifactHold } = await import("../provider-artifact-recovery.js");
+            await escalateArtifactHold(db, livenessRun, issueId ?? run.nativeIssueId, decision.wait, decision.reason ?? "not_scheduled");
+          }
+        }
         const storageWait = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE && nativeTerminalFailureCode === null
           ? await scheduleBoundedRetryForRun(livenessRun, agent, STORAGE_UNAVAILABLE_RETRY).catch((retryError) => {
             logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a storage wait after a storage outage");
@@ -1612,7 +1641,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // A lost Kubernetes API connection is retried like a lost process.
         const kubernetesApiRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
           : await scheduleKubernetesApiUnavailableRetry(db, livenessRun, () => scheduleBoundedRetryForRun(livenessRun, agent));
-        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null || kubernetesApiRetry !== null ? null
+        const nativePreDispatchRetry = artifact || storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null || kubernetesApiRetry !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
@@ -1623,7 +1652,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
         // The predecessor fallback already asked the interaction continuation retry once.
-        if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
+        if (!artifact && storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
           && kubernetesApiRetry === null && !isSandboxLostRun(livenessRun)
@@ -1698,7 +1727,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     await settleAgent();
     if (
       failureOutcome === "failed" &&
-      failedRun?.runtimeMode === "native" &&
+      failedRun?.runtimeMode === "native" && !artifact &&
       nativeTerminalFailureCode !== null &&
       !(
         nativeTerminalFailureCode === RUNNER_REVISION_MISMATCH_CODE &&

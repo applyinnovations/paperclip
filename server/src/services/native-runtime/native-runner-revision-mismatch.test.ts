@@ -105,7 +105,7 @@ describe("pre-turn native runner_revision_mismatch coordinator cleanup and retry
     await temporary?.cleanup();
   }, 60_000);
 
-  it("settles the pre-turn coordinator claim so the scheduled runner_revision_wait retry is runnable", async () => {
+  it.each(["revision", "artifact"])("settles the pre-turn coordinator claim for %s waits", async kind => {
     const issueId = randomUUID();
     await db.insert(issues).values({
       id: issueId,
@@ -163,7 +163,8 @@ describe("pre-turn native runner_revision_mismatch coordinator cleanup and retry
     };
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
 
-    const mismatch = executeEnvironmentTaskMismatch();
+    const mismatch = kind === "revision" ? executeEnvironmentTaskMismatch()
+      : Object.assign(new Error("runner_remote_provider_artifact_incompatible: invalid manifest"), { failureCheck: "pack" });
     provider.execute.mockReset().mockRejectedValue(mismatch);
 
     await expect(
@@ -180,18 +181,19 @@ describe("pre-turn native runner_revision_mismatch coordinator cleanup and retry
           },
         },
       }),
-    ).rejects.toBe(mismatch);
+    ).rejects.toEqual(kind === "revision" ? mismatch : expect.objectContaining({ failureCheck: "pack", identity: expect.any(Object) }));
 
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(coordinator).toMatchObject({
       phase: "terminal_failure",
-      failureCode: RUNNER_REVISION_MISMATCH_CODE,
+      failureCode: kind === "revision" ? RUNNER_REVISION_MISMATCH_CODE : "runner_remote_provider_artifact_incompatible",
       leaseOwner: null,
       nextAttemptAt: null,
       resultId: null,
     });
     expect(await hasPendingRunCleanup(db, companyId, runId)).toBe(false);
 
+    if (kind === "artifact") return;
     // Mark the failed run as failRun does and schedule the real runner_revision_wait retry via heartbeatService.
     await db
       .update(heartbeatRuns)

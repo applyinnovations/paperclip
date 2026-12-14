@@ -1,3 +1,8 @@
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { companyMemberships, environments } from "@paperclipai/db";
+import { environmentService } from "../environments.js";
+import { recoverProviderArtifacts } from "../provider-artifact-recovery.js";
+import { artifactWaitDecision, PreTurnArtifactError } from "../provider-artifact-wait.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
@@ -1749,6 +1754,86 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(failed.resultJson).toMatchObject({ executionRecovery: { kind: "bootstrap", providerWorkStarted: false } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, RUNNER_REVISION_MISMATCH_RETRY);
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each(["wait", "window", "second", "legacy", "refused", "verified"])("handles provider artifact %s and rollout recovery", async scenario => {
+    const f = await fixture({ runtimeMode: "native" }, randomUUID().slice(0, 7));
+    const { companyId, agentId, id: runId } = f.run;
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "board-user",
+      status: "active", membershipRole: "member" });
+    const config = (runtimeImage: string) => ({ provider: "kubernetes", adapters: [{ adapterType: "paperclip_runner", runtimeImage }] });
+    const [env] = await db.insert(environments).values({ name: randomUUID(), driver: "sandbox", config: config("runner:v1") }).returning();
+    const identity = { environmentId: env.id, environmentName: env.name, sandboxAdapterType: "paperclip_runner",
+      providerPackDigest: scenario === "verified" ? "pack" : null, runtimeImageDigest: "runner:v1" };
+    const code = "runner_remote_provider_artifact_incompatible";
+    const [issue] = await db.insert(issues).values({ companyId, title: "Wait for provider", responsibleUserId: "board-user", assigneeAgentId: agentId,
+      status: scenario === "second" ? "in_review" : "in_progress", executionRunId: runId }).returning();
+    const previous = scenario === "second" || scenario === "window"
+      ? artifactWaitDecision({ ...identity, runtimeImageDigest: scenario === "second" ? "runner:v0" : "runner:v1" },
+          null, new Date(Date.now() - (scenario === "window" ? 3600000 : 1))).wait : undefined;
+    const [run] = await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, issueId: issue.id,
+      contextSnapshot: { issueId: issue.id, paperclipEnvironment: { id: env.id }, providerArtifactWait: previous } })
+      .where(eq(heartbeatRuns.id, runId)).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue.id, runId, phase: "terminal_failure", failureCode: code });
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    f.deps.finalizeAgentStatus.mockImplementation(createHeartbeatAgentStatus(db).finalizeAgentStatus);
+    f.deps.scheduleBoundedRetryForRun.mockImplementation(async (source, _, options) => {
+      if (scenario !== "wait") return { outcome: "not_scheduled", reason: "Unavailable", issueId: issue.id };
+      const result = await heartbeat.scheduleBoundedRetry(source.id, options);
+      if (result.outcome === "missing_run" || result.outcome === "missing_agent") throw new Error(result.outcome);
+      return result;
+    });
+    const error = new PreTurnArtifactError(new Error(code), identity, "pack");
+    await f.completion.failRun({ ...f.failure(error), run, issueId: issue.id, requiredWorkspaceRestoreEvidence: {} });
+    expect(await read(runId)).toMatchObject({ resultJson: { providerArtifactFailure: { ...identity, failureCheck: "pack" } } });
+    const readAgent = () => db.select().from(agents).where(eq(agents.id, agentId)).then(rows => rows[0]!);
+    const readIssue = () => db.select().from(issues).where(eq(issues.id, issue.id)).then(rows => rows[0]!);
+    const hold = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id)).then(rows => rows[0]);
+    if (scenario === "wait") {
+      expect(await readAgent()).toMatchObject({ status: "idle" });
+      expect(await hold()).toBeUndefined();
+      expect((await readIssue()).status).toBe("in_progress");
+      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+      expect(retry).toMatchObject({ scheduledRetryReason: "provider_artifact_wait", contextSnapshot: {
+        providerArtifactWait: identity, executionRetryAccounting: { failureRetries: 0, providerArtifactWaits: 1 } } });
+      expect(retry.scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 500000);
+      await environmentService(db).update(env.id, { config: config("runner:v2") });
+      expect((await read(retry.id)).scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+      return;
+    }
+    expect(await readAgent()).toMatchObject({ status: "error", metadata: { providerArtifactError: { ...identity, runId } } });
+    const action = await hold();
+    expect(action).toMatchObject({ cause: code, ownerType: "board", status: "active", evidence: { providerArtifact: {
+      ...identity, escalatedReason: scenario === "window" ? "alert_window" : scenario === "second" ? "distinct_digests" : "not_scheduled" } } });
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issue.id));
+    expect((await readIssue()).status).toBe("blocked");
+    expect(await recoverProviderArtifacts(db, { companyId })).toMatchObject({ restored: 0, cleared: 0 });
+    if (scenario === "verified") {
+      expect(await recoverProviderArtifacts(db, { companyId, environmentId: env.id, verifiedAgentId: agentId, verifiedDigest: "pack" }))
+        .toMatchObject({ restored: 1, cleared: 1 });
+    } else if (scenario === "legacy") {
+      await db.update(issueRecoveryActions).set({ evidence: { runId, nativeFailureBlock: action!.evidence.nativeFailureBlock } })
+        .where(eq(issueRecoveryActions.id, action!.id));
+      await db.update(agents).set({ metadata: null }).where(eq(agents.id, agentId));
+      expect(await recoverProviderArtifacts(db)).toMatchObject({ restored: 1, cleared: 1 });
+    } else {
+      await environmentService(db).update(env.id, { config: config("runner:v2") });
+    }
+    expect(await readAgent()).toMatchObject({ status: "idle", errorReason: null });
+    expect((await readAgent()).metadata?.providerArtifactError).toBeUndefined();
+    expect((await readIssue()).status).toBe(scenario === "second" ? "in_review" : "todo");
+    expect(await hold()).toMatchObject({ status: "resolved", outcome: "restored",
+      evidence: { continuationDelivery: "pending", providerArtifactAutoRecovery: { attemptedDigest: expect.any(String) } } });
+    expect(await recoverProviderArtifacts(db, { companyId })).toMatchObject({ restored: 0, cleared: 0 });
+    if (scenario === "window") {
+      const wake = vi.fn(heartbeat.wakeup);
+      await deliverReconciledExecutions(db, wake);
+      expect(wake).toHaveBeenCalledWith(agentId, expect.objectContaining({ reason: "provider_artifact_digest_changed",
+        idempotencyKey: expect.stringContaining(issue.id) }));
+      expect((await hold())?.evidence.continuationDelivery).toBe("delivered");
+      await deliverReconciledExecutions(db, wake);
+      expect(wake.mock.calls.filter(([target]) => target === agentId)).toHaveLength(1);
+    }
   });
 
   it("waits for the Runner update on an answered interaction instead of its two-attempt continuation retry", async () => {
