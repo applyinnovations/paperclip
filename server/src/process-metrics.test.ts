@@ -100,6 +100,14 @@ describe("process metrics", () => {
     // A scrape reports the running total, never a delta.
     expect(await registry.metrics()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 3');
     expect(environmentProviderWaitReason({ httpStatus: null, errorCode: "free text" })).toBe("unknown");
+    for (const reason of ["admission_denied", "crash_loop", "image_pull", "unschedulable", "not_ready"] as const) {
+      expect(environmentProviderWaitReason({ httpStatus: null, errorCode: null, notReadyReason: reason })).toBe(reason);
+      recordEnvironmentProviderWait("requeued", reason);
+    }
+    expect(environmentProviderWaitReason({ httpStatus: null, errorCode: null, notReadyReason: "unbounded text" })).toBe("unknown");
+    const withNotReady = await registry.metrics();
+    expect(withNotReady).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="admission_denied"} 1');
+    expect(withNotReady).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="crash_loop"} 1');
     resetEnvironmentProviderWaitCounts();
   });
 
