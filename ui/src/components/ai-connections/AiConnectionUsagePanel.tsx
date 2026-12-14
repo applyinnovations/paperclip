@@ -23,11 +23,14 @@ function limitLabel(window: AiConnectionUsageLimit) {
 }
 
 function limitValue(window: AiConnectionUsageLimit) {
+  if (window.disabled) return "Disabled";
   if (window.used === 0 && window.limit === 0) return `${amount(window.limit, window.unit)} cap`;
   if (window.used != null && window.limit != null) return `${amount(window.used, window.unit)} / ${amount(window.limit, window.unit)} used`;
   if (window.usedPercent != null) return `${usageNumber(window.usedPercent)}% used`;
   if (window.used != null) return `${amount(window.used, window.unit)} used`;
   if (window.remainingPercent != null) return `${usageNumber(window.remainingPercent)}% left`;
+  if (window.remaining != null) return `${amount(window.remaining, window.unit)} left`;
+  if (window.resetsAt) return "Reset reported · percentage unavailable";
   return "Not reported";
 }
 
@@ -37,11 +40,12 @@ function limitDetails(window: AiConnectionUsageLimit) {
   else if (window.limitReached === true) details.push("Limit reached");
   if (window.allowed === true && (window.limitReached === true || window.usedPercent == null)) details.push("Usage allowed");
   if (window.used == null || window.limit == null) {
-    if (window.remaining != null) details.push(`${amount(window.remaining, window.unit)} left`);
+    if (window.remaining != null && (window.used != null || window.usedPercent != null || window.remainingPercent != null)) details.push(`${amount(window.remaining, window.unit)} left`);
     if (window.limit != null) details.push(`${amount(window.limit, window.unit)} cap`);
   }
   if (window.resetsAt) details.push(`Resets ${formatDateTime(window.resetsAt, { includeYear: false })}`);
   else if (window.resetInterval) details.push(`Resets ${window.resetInterval}`);
+  if (window.observedAt) details.push(`Observed ${formatDateTime(window.observedAt, { includeYear: false })}`);
   return details.join(" · ");
 }
 

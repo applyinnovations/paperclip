@@ -50,6 +50,22 @@ function checkUsage(input: Partial<AiConnectionUsage> & { status: AiConnectionUs
 }
 
 describe("ai-usage-store", () => {
+  it("does not refresh retained values or forecast a stale or unbounded window", () => {
+    const now = Date.parse("2026-12-13T10:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const snapshot = runSnapshot({
+      provider: "anthropic", observedAt: new Date(now).toISOString(),
+      windows: [{ id: "weekly", label: "Weekly", usedPercent: 100 }, { id: "daily", label: "Daily", usedPercent: 4 }],
+    });
+    const old = new Date(now - HOUR).toISOString();
+    snapshot.windows[0]!.observedAt = old;
+    const input = { provider: "anthropic" as const, accountId: "conn", companySlug: "app", snapshot };
+    store.recordRunObservation(input);
+    const { windows } = store.recordRunObservation(input);
+    expect(windows[0]).toMatchObject({ status: "stale", observedAt: old, forecast: { projectedRunoutAt: null } });
+    expect(windows[1]).toMatchObject({ status: "ok", forecast: { projectedUsedPercentAtReset: null, headroomPercent: null } });
+  });
+
   it("never leaks email addresses in opaque accountId", () => {
     const email = "alice.engineer@example.com";
     const sanitized = sanitizeOpaqueAccountId(email);
@@ -228,7 +244,7 @@ describe("ai-usage-store", () => {
     expect(win.forecast.burnRatePercentPerHour6h).toBeNull();
     expect(win.forecast.projectedUsedPercentAtReset).toBeNull();
     expect(win.forecast.projectedRunoutAt).toBeNull();
-    expect(win.forecast.headroomPercent).toBe(95);
+    expect(win.forecast.headroomPercent).toBeNull(); // One sample cannot establish headroom at reset.
 
     // Slow burn in new window: +5% over 1h -> 5%/hr, 4h remaining -> projected 30% at reset, no runout before reset.
     record(6 * HOUR + 5 * MINUTE, 10, nextResetAt);

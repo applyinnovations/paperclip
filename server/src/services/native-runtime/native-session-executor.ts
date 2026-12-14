@@ -382,6 +382,7 @@ import { createNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
+import { registerSubscriptionReader } from "../runner-subscription-reads.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -12976,6 +12977,11 @@ async function executePaperclipNativeSessionAttempt(
   );
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
+  let releaseSubscriptionReader: (() => void) | undefined;
+  const unregisterSubscriptionReader = () => {
+    releaseSubscriptionReader?.();
+    releaseSubscriptionReader = undefined;
+  };
   let releaseGoalController: (() => void) | null = null;
   const releaseRegisteredGoalController = () => {
     // The controller is assigned from the asynchronous onSession callback.
@@ -13608,6 +13614,17 @@ async function executePaperclipNativeSessionAttempt(
                 && input.runnerExecutionTarget.transport === "sandbox" && input.runnerExecutionTarget.runnerTask))) {
                 const bound = runnerdBackend?.bindManagedSession(session, input.managedAiCredentialHome ? undefined : { releaseResumeOnly: true }) ?? session;
                 if (input.managedAiCredentialHome) managedCredentialSession = bound;
+              }
+              unregisterSubscriptionReader();
+              const provider = input.billingIdentity?.provider;
+              if (session && input.managedAiAccountIdentity && input.managedAiCredentialWriteback
+                && input.billingIdentity?.billingType === "subscription_included"
+                && (provider === "google" || provider === "openai")) {
+                releaseSubscriptionReader = registerSubscriptionReader({
+                  companyId: input.execution.binding.companyId,
+                  provider,
+                  accountIdentity: input.managedAiAccountIdentity,
+                }, session);
               }
               releaseRegisteredGoalController();
               liveQuestions.close();
@@ -14781,6 +14798,8 @@ async function executePaperclipNativeSessionAttempt(
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {
+    // A retained warm process no longer belongs to this run's subscription reader.
+    unregisterSubscriptionReader();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.

@@ -1,47 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 
-const auth = JSON.stringify({ tokens: { access_token: "selected-access-secret", account_id: "selected-account" } });
 function fixture(body: unknown, status = 200) {
   return vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(body), { status }));
 }
 
 describe("connection usage probes", () => {
-  it("reads every Codex window, preserves percentages and separates model restrictions", async () => {
-    const request = fixture({ plan_type: "pro", rate_limit: {
-      allowed: true, limit_reached: false,
-      primary_window: { used_percent: 0.4, limit_window_seconds: 14400, reset_at: 1800000000 },
-      secondary_window: { used_percent: 99.99, limit_window_seconds: 604800 },
-    }, additional_rate_limits: [{ limit_name: "Spark", metered_feature: "spark", rate_limit: {
-      allowed: false, limit_reached: true, primary_window: { used_percent: 101.2, limit_window_seconds: 7200 },
-    } }], credits: { has_credits: true, unlimited: false, balance: "25.5" } });
-    const result = await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, { request });
-    expect(result.status).toBe("ok");
-    expect(result.limits).toHaveLength(3);
-    expect(result.limits[0]).toMatchObject({ scope: null, usedPercent: 0.4, remainingPercent: 99.6, windowDurationSeconds: 14400, resetsAt: new Date(1800000000000).toISOString() });
-    expect(result.limits[1]).toMatchObject({ usedPercent: 99.99, limitReached: false, resetsAt: null });
-    expect(result.limits[2]).toMatchObject({ scope: "spark", usedPercent: 101.2, remainingPercent: 0, limitReached: true, allowed: false });
-    expect(result.overage).toMatchObject({ enabled: null, available: true, balance: 25.5, unit: "credits" });
-    expect(request).toHaveBeenCalledWith("https://chatgpt.com/backend-api/wham/usage", expect.objectContaining({
-      redirect: "error", signal: expect.any(AbortSignal),
-      headers: { Authorization: "Bearer selected-access-secret", "ChatGPT-Account-Id": "selected-account" },
-    }));
-    expect(JSON.stringify(result)).not.toContain("selected-access-secret");
-  });
-
-  it("keeps group denial without pretending every Codex window is exhausted", async () => {
-    const result = await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, { request: fixture({
-      rate_limit: { allowed: false, limit_reached: true, primary_window: { used_percent: 100 }, secondary_window: { used_percent: 25 } },
-      code_review_rate_limit: { allowed: false, limit_reached: true },
-      spend_control: { reached: true }, credits: { has_credits: false, unlimited: false, balance: "0" },
-    }) });
-    expect(result.limits).toHaveLength(4);
-    expect(result.limits[1]).toMatchObject({ limitReached: false, allowed: false });
-    expect(result.limits[2]).toMatchObject({ scope: "code_review", limitReached: true });
-    expect(result.overage?.available).toBe(false);
-  });
-
-  it.each(["google", "anthropic"] as const)(
+  it.each(["google", "anthropic", "openai"] as const)(
     "disables active HTTP probing for %s subscriptions (passive telemetry only, never 0%%)",
     async (provider) => {
       const request = fixture({});
@@ -136,25 +101,25 @@ describe("connection usage probes", () => {
     [401, "unavailable", "authentication_required"], [403, "unavailable", "permission_denied"],
     [429, "error", "rate_limited"], [503, "error", "provider_unavailable"],
   ])("does not misreport HTTP %s as exhausted subscription capacity", async (status, expected, code) => {
-    const result = await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, {
+    const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, {
       request: fixture({ error: "echoed-credential-secret" }, status as number),
     });
     expect(result).toMatchObject({ status: expected, errorCode: code, limits: [], overage: null });
     expect(JSON.stringify(result)).not.toContain("echoed-credential-secret");
   });
-  it.each([{}, [], { rate_limit: { primary_window: { used_percent: -1 } } }, { rate_limit: { primary_window: { used_percent: "100" } } }])("fails closed on missing or malformed limits: %j", async body => {
-    expect(await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, { request: fixture(body) })).toMatchObject({ status: "error", errorCode: "invalid_response" });
+  it.each([{}, [], { config: { creditUsagePercent: -1 } }, { config: { creditUsagePercent: "100" } }])("fails closed on missing or malformed limits: %j", async body => {
+    expect(await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, { request: fixture(body) })).toMatchObject({ status: "error", errorCode: "invalid_response" });
   });
   it("sanitizes network exceptions and refuses malformed credentials without a request", async () => {
     const request = vi.fn<typeof fetch>().mockRejectedValue(new Error("Authorization: secret"));
-    expect(await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, "not-json", { request })).toMatchObject({ status: "unavailable" });
+    expect(await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, "not-json", { request })).toMatchObject({ status: "unavailable" });
     expect(request).not.toHaveBeenCalled();
-    const result = await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, { request });
+    const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, { request });
     expect(result.status).toBe("error");
     expect(JSON.stringify(result)).not.toContain("Authorization: secret");
   });
   it("bounds provider response bytes", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(new Response(" ".repeat(256 * 1024 + 1)));
-    expect(await probeAiConnectionUsage({ provider: "openai", method: "subscription" }, auth, { request })).toMatchObject({ status: "error", errorCode: "invalid_response" });
+    expect(await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, { request })).toMatchObject({ status: "error", errorCode: "invalid_response" });
   });
 });

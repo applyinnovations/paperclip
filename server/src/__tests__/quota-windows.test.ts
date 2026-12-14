@@ -15,8 +15,6 @@ import {
 import {
   secondsToWindowLabel,
   readCodexAuthInfo,
-  readCodexToken,
-  fetchCodexQuota,
   mapCodexRpcQuota,
   codexHomeDir,
 } from "@paperclipai/adapter-codex-local/server";
@@ -81,144 +79,15 @@ describe("secondsToWindowLabel", () => {
     expect(secondsToWindowLabel(undefined, "Secondary")).toBe("Secondary");
   });
 
-  it("labels windows under 6 hours as '5h'", () => {
-    expect(secondsToWindowLabel(3600, "fallback")).toBe("5h");   // 1h
-    expect(secondsToWindowLabel(18000, "fallback")).toBe("5h");  // 5h exactly
+  it.each([[3600, "1h"], [18_000, "5h"], [21_600, "6h"], [86_400, "1d"], [86_401, "86401s"], [604_800, "7d"], [5_400, "90m"]] as const)("keeps the actual %s second duration", (seconds, label) => {
+    expect(secondsToWindowLabel(seconds, "fallback")).toBe(label);
   });
-
-  it("labels windows up to 24 hours as '24h'", () => {
-    expect(secondsToWindowLabel(21600, "fallback")).toBe("24h"); // 6h (≥6h boundary)
-    expect(secondsToWindowLabel(86400, "fallback")).toBe("24h"); // 24h exactly
-  });
-
-  it("labels windows up to 7 days as '7d'", () => {
-    expect(secondsToWindowLabel(86401, "fallback")).toBe("7d");   // just over 24h
-    expect(secondsToWindowLabel(604800, "fallback")).toBe("7d"); // 7d exactly
-  });
-
-  it("labels windows beyond 7 days with actual day count", () => {
-    expect(secondsToWindowLabel(1209600, "fallback")).toBe("14d"); // 14d
-    expect(secondsToWindowLabel(2592000, "fallback")).toBe("30d"); // 30d
+  it.each([[0, 0], [0.5, 0.5], [1, 1], [105, 105], [-1, null], [null, null]] as const)("preserves valid percentage points (%s)", (value, expected) => {
+    expect(mapCodexRpcQuota({ rateLimits: { primary: { usedPercent: value } } }).windows[0]).toMatchObject({
+      label: "primary limit", usedPercent: expected,
+    });
   });
 });
-
-// ---------------------------------------------------------------------------
-// WHAM used_percent normalization (codex / openai)
-// ---------------------------------------------------------------------------
-
-describe("WHAM used_percent normalization via fetchCodexQuota", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  function mockFetch(body: unknown) {
-    (fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => body,
-    } as Response);
-  }
-
-  it("treats values >= 1 as already-percentage (50 → 50%)", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          used_percent: 50,
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(50);
-  });
-
-  it("preserves fractional percentage points (0.5 → 0.5%)", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          used_percent: 0.5,
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(0.5);
-  });
-
-  it("treats value exactly 1.0 as 1%", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          used_percent: 1.0,
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(1);
-  });
-
-  it.each([
-    [0.01, 0.01], [0.99, 0.99], [1.01, 1.01], [-1, 0],
-    [Number.NaN, null], [Number.POSITIVE_INFINITY, null], [undefined, null],
-  ])("handles percentage boundary %s consistently in RPC and WHAM", async (raw, expected) => {
-    mockFetch({ rate_limit: { primary_window: { used_percent: raw } } });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0].usedPercent).toBe(expected);
-    expect(mapCodexRpcQuota({ rateLimits: { primary: { usedPercent: raw } } }).windows[0].usedPercent).toBe(expected);
-  });
-
-  it("treats value 0 as 0%", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          used_percent: 0,
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(0);
-  });
-
-  it("clamps 100% to 100 (no overshoot)", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          used_percent: 105,
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(100);
-  });
-
-  it("sets usedPercent to null when used_percent is absent", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: {
-          limit_window_seconds: 18000,
-          reset_at: null,
-        },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.usedPercent).toBe(null);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// readClaudeToken — filesystem paths
-// ---------------------------------------------------------------------------
 
 describe("readClaudeToken", () => {
   const savedEnv = process.env.CLAUDE_CONFIG_DIR;
@@ -368,7 +237,7 @@ describe("parseClaudeCliUsageText", () => {
 });
 
 // ---------------------------------------------------------------------------
-// readCodexAuthInfo / readCodexToken — filesystem paths
+// readCodexAuthInfo — filesystem paths
 // ---------------------------------------------------------------------------
 
 describe("readCodexAuthInfo", () => {
@@ -472,40 +341,6 @@ describe("readCodexAuthInfo", () => {
   });
 });
 
-describe("readCodexToken", () => {
-  const savedEnv = process.env.CODEX_HOME;
-
-  afterEach(() => {
-    if (savedEnv === undefined) {
-      delete process.env.CODEX_HOME;
-    } else {
-      process.env.CODEX_HOME = savedEnv;
-    }
-  });
-
-  it("returns token and accountId from the nested auth shape", async () => {
-    const tmpDir = path.join(os.tmpdir(), `paperclip-test-codex-${Date.now()}`);
-    await import("node:fs/promises").then((fs) =>
-      fs.mkdir(tmpDir, { recursive: true }).then(() =>
-        fs.writeFile(path.join(tmpDir, "auth.json"), JSON.stringify({
-          tokens: {
-            access_token: "nested-token",
-            account_id: "acc-nested",
-          },
-        })),
-      ),
-    );
-    process.env.CODEX_HOME = tmpDir;
-    const result = await readCodexToken();
-    expect(result).toEqual({ token: "nested-token", accountId: "acc-nested" });
-    await import("node:fs/promises").then((fs) => fs.rm(tmpDir, { recursive: true }));
-  });
-});
-
-// ---------------------------------------------------------------------------
-// fetchClaudeQuota — active OAuth HTTP probing disabled (passive telemetry only)
-// ---------------------------------------------------------------------------
-
 describe("fetchClaudeQuota", () => {
   beforeEach(() => {
     vi.stubGlobal("fetch", vi.fn());
@@ -522,101 +357,8 @@ describe("fetchClaudeQuota", () => {
 });
 
 // ---------------------------------------------------------------------------
-// fetchCodexQuota — response parsing (credits, windows)
+// mapCodexRpcQuota — response parsing (credits, windows)
 // ---------------------------------------------------------------------------
-
-describe("fetchCodexQuota", () => {
-  beforeEach(() => {
-    vi.stubGlobal("fetch", vi.fn());
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  function mockFetch(body: unknown, ok = true, status = 200) {
-    (fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok,
-      status,
-      text: async () => JSON.stringify(body),
-      json: async () => body,
-    } as Response);
-  }
-
-  it("throws when the WHAM API returns a non-200 status", async () => {
-    mockFetch({}, false, 403);
-    await expect(fetchCodexQuota("token", null)).rejects.toThrow("chatgpt wham api returned 403");
-  });
-
-  it("passes ChatGPT-Account-Id header when accountId is provided", async () => {
-    mockFetch({});
-    await fetchCodexQuota("token", "acc-xyz");
-    const callInit = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][1] as RequestInit;
-    expect((callInit.headers as Record<string, string>)["ChatGPT-Account-Id"]).toBe("acc-xyz");
-  });
-
-  it("omits ChatGPT-Account-Id header when accountId is null", async () => {
-    mockFetch({});
-    await fetchCodexQuota("token", null);
-    const callInit = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][1] as RequestInit;
-    expect((callInit.headers as Record<string, string>)["ChatGPT-Account-Id"]).toBeUndefined();
-  });
-
-  it("returns empty array when response body is empty", async () => {
-    mockFetch({});
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows).toEqual([]);
-  });
-
-  it("normalizes numeric reset timestamps from WHAM", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: { used_percent: 30, limit_window_seconds: 86400, reset_at: 1_767_312_000 },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({ label: "5h limit", usedPercent: 30, resetsAt: "2026-01-02T00:00:00.000Z" });
-  });
-
-  it("parses secondary_window alongside primary_window", async () => {
-    mockFetch({
-      rate_limit: {
-        primary_window: { used_percent: 10, limit_window_seconds: 18000 },
-        secondary_window: { used_percent: 60, limit_window_seconds: 604800 },
-      },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows).toHaveLength(2);
-    expect(windows[0]!.label).toBe("5h limit");
-    expect(windows[1]!.label).toBe("Weekly limit");
-  });
-
-  it("includes Credits window when credits present and not unlimited", async () => {
-    mockFetch({
-      credits: { balance: 420, unlimited: false },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows).toHaveLength(1);
-    expect(windows[0]).toMatchObject({ label: "Credits", valueLabel: "$4.20 remaining", usedPercent: null });
-  });
-
-  it("omits Credits window when unlimited is true", async () => {
-    mockFetch({
-      credits: { balance: 9999, unlimited: true },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows).toEqual([]);
-  });
-
-  it("shows 'N/A' valueLabel when credits balance is null", async () => {
-    mockFetch({
-      credits: { balance: null, unlimited: false },
-    });
-    const windows = await fetchCodexQuota("token", null);
-    expect(windows[0]!.valueLabel).toBe("N/A");
-  });
-});
 
 describe("mapCodexRpcQuota", () => {
   it("maps account and model-specific Codex limits into quota windows", () => {
@@ -656,7 +398,7 @@ describe("mapCodexRpcQuota", () => {
         detail: null,
       },
       {
-        label: "Weekly limit",
+        label: "7d limit",
         usedPercent: 27,
         resetsAt: null,
         valueLabel: null,
@@ -670,7 +412,7 @@ describe("mapCodexRpcQuota", () => {
         detail: null,
       },
       {
-        label: "GPT-5.3-Codex-Spark · Weekly limit",
+        label: "GPT-5.3-Codex-Spark · 7d limit",
         usedPercent: 20,
         resetsAt: null,
         valueLabel: null,
@@ -705,28 +447,6 @@ describe("mapCodexRpcQuota", () => {
 // ---------------------------------------------------------------------------
 // fetchWithTimeout — abort on timeout
 // ---------------------------------------------------------------------------
-
-describe("managed quota cancellation", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it.each([
-    ["Codex", (signal: AbortSignal) => fetchCodexQuota("token", "account", signal)],
-  ] as const)("forwards cancellation to the %s provider", async (_provider, read) => {
-    const controller = new AbortController();
-    let requestSignal!: AbortSignal;
-    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
-      requestSignal = init.signal!;
-      return new Promise<Response>((_resolve, reject) => {
-        requestSignal.addEventListener("abort", () => reject(requestSignal.reason), { once: true });
-      });
-    }));
-    const pending = read(controller.signal);
-    const rejected = expect(pending).rejects.toThrow("account deadline");
-    controller.abort(new Error("account deadline"));
-    await rejected;
-    expect(requestSignal.aborted).toBe(true);
-  });
-});
 
 describe("fetchWithTimeout", () => {
   afterEach(() => {

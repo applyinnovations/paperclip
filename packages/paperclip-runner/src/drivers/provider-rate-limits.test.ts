@@ -93,10 +93,27 @@ describe("claudeRateLimitSnapshot", () => {
     const snapshot = claudeRateLimitSnapshot({ "_claude/rateLimit": {
       status: "rejected", rateLimitType: "five_hour", resetsAt,
     } }, null, T0);
-    expect(snapshot?.windows[0]?.usedPercent).toBe(100);
+    expect(snapshot?.windows[0]?.usedPercent).toBeNull();
     expect(snapshot?.limitReached).toEqual({
       windowId: "claude.five_hour", reason: "rate_limit_reached", resetsAt: "2026-11-05T15:40:00.000Z",
     });
+  });
+
+  it("keeps an unlabelled reset separate and never invents a duration or percentage", () => {
+    const reset = claudeRateLimitSnapshot({ "_claude/rateLimit": { resetsAt } }, null, T0);
+    expect(reset?.windows[0]).toMatchObject({
+      id: "claude.unknown", windowMinutes: null, usedPercent: null, resetsAt: "2026-11-05T15:40:00.000Z",
+    });
+  });
+
+  it("preserves the original clock on status-only events and drops a value at rollover", () => {
+    const report = (info: Record<string, unknown>, at: string, prior: ReturnType<typeof claudeRateLimitSnapshot> = null) =>
+      claudeRateLimitSnapshot({ "_claude/rateLimit": { rateLimitType: "five_hour", ...info } }, prior, at);
+    const measured = report({ resetsAt, utilization: 0 }, T0);
+    const status = report({ status: "allowed" }, "2026-11-05T15:20:00Z", measured);
+    expect(status?.windows[0]).toMatchObject({ observedAt: T0, usedPercent: 0 });
+    expect(report({ resetsAt: resetsAt + 3600 }, "2026-11-05T15:22:00Z", status)?.windows[0]?.usedPercent).toBeNull();
+    expect(report({ status: "rejected" }, "2026-11-05T15:21:00Z", status)?.windows[0]?.usedPercent).toBeNull();
   });
 
   it("ignores usage updates without rate-limit metadata", () => {
@@ -124,7 +141,8 @@ describe("rateLimitNoticeEvent", () => {
     const a = codexRateLimitSnapshot({ rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300, resetsAt } } }, null, T0)!;
     const b = codexRateLimitSnapshot({ rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300, resetsAt } } }, a, "2026-11-05T15:05:00.000Z")!;
     expect(rateLimitSnapshotChanged(a, b)).toBe(false);
-    const c = codexRateLimitSnapshot({ rateLimits: { primary: { usedPercent: 6 } } }, b, T0)!;
+    expect(rateLimitSnapshotChanged(a, { ...b, observedAt: "2026-11-05T15:15:00Z" })).toBe(true);
+    const c = codexRateLimitSnapshot({ rateLimits: { primary: { usedPercent: 6 } } }, b, "2026-11-05T15:06:00.000Z")!;
     expect(rateLimitSnapshotChanged(b, c)).toBe(true);
   });
 });

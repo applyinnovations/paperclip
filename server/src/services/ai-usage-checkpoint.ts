@@ -19,6 +19,8 @@ const accountSchema = z.object({
   unavailableReason: z.string().max(128).nullable(),
   windows: z.array(z.object({
     windowId: z.string().min(1).max(256), windowLabel: z.string().max(512),
+    admission: z.enum(["allowed", "warning", "rejected"]).nullable().optional(),
+    remainingAmount: z.number().finite().nonnegative().nullable().optional(), disabled: z.boolean().optional(),
     usedPercent: percent.nullable(), resetAt: instant.nullable(),
     observedAt: instant, source: z.enum(["run", "check"]), unavailableReason: z.string().max(128).nullable(),
     samples: z.array(z.object({

@@ -1,4 +1,5 @@
 import { providerTurnStartBefore, providerTurnToolCallSourceSeq } from "./provider-turn-tool-order.js";
+import { PROVIDER_RATE_LIMITS_SCHEMA, type ProviderRateLimitSnapshot } from "../drivers/provider-rate-limits.js";
 import type { RunnerAttachmentDownloadGrant } from "../contracts/harness-driver.js";
 import { readProviderFailure } from "../contracts/provider-failure.generated.js";
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
@@ -4614,6 +4615,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   #openingCommandUnanswered(): boolean {
     return this.#openingCommandId !== null && this.#core?.getCommand(this.#openingCommandId)?.status === "pending";
+  }
+
+  /** Explicit request against a live session only. Do not launch a provider or resume a turn. */
+  async readSubscriptionQuota(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null> {
+    signal.throwIfAborted();
+    const provider = (this.options.provider ?? "codex") === "codex" ? "openai"
+      : this.options.provider === "acpx" && this.options.acpxAgent === "antigravity" ? "google" : null;
+    if (!provider || !this.#startupComplete || this.#closed || !this.#threadId || !this.#sessionId
+      || this.#releaseEpisode || this.#sourceRecoveryIdentity || this.#pendingWarmRecoveryCompletion) return null;
+    this.#throwIfFailed();
+    const thread = this.#threadId;
+    const session = this.#sessionId;
+    const snapshot = await this.#commandResult("session.snapshot", { readSubscriptionQuota: true }, this.#waitNow() + 10_000, true);
+    signal.throwIfAborted();
+    if (this.#closed || this.#releaseEpisode || this.#sessionId !== session || this.#threadId !== thread) return null;
+    const identity = resolveRunnerdSessionIdentity(snapshot);
+    if (identity.sessionId !== session || identity.threadId !== thread) return null;
+    this.#confirmCheckpointProviderIdentity(snapshot, "subscription quota snapshot");
+    const value = record(snapshot.subscriptionQuota);
+    // The server validates the complete schema again against the original grant binding.
+    if (value.provider !== provider || value.schema !== PROVIDER_RATE_LIMITS_SCHEMA ||
+        !Array.isArray(value.windows) || value.windows.length === 0 || value.windows.length > 8 ||
+        typeof value.observedAt !== "string" || !Number.isFinite(Date.parse(value.observedAt))) return null;
+    return snapshot.subscriptionQuota as ProviderRateLimitSnapshot;
   }
 
   async request(

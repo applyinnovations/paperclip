@@ -4,8 +4,10 @@
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — exports unified AI provider quota utilization, freshness, check failure state, and burn-rate projections on the opt-in `/metrics` endpoint
 
-Exports nine Prometheus metrics from `server/src/services/ai-usage-metrics.ts` wired into `server/src/process-metrics.ts` (and reserved in `server/src/services/plugin-metrics-bridge.ts`):
+Exports eleven Prometheus metrics from `server/src/services/ai-usage-metrics.ts` wired into `server/src/process-metrics.ts` (and reserved in `server/src/services/plugin-metrics-bridge.ts`):
 - `paperclip_ai_usage_used_percent{provider, account_id, company_slug, window_id}` (Gauge; omitted when `unavailable`, never 0 for unknown)
+- `paperclip_ai_usage_remaining_amount` reports the count supplied by the provider, including zero.
+- `paperclip_ai_usage_window_disabled` is 1 only for disabled windows.
 - `paperclip_ai_usage_reset_timestamp_seconds{provider, account_id, company_slug, window_id}` (Gauge)
 - `paperclip_ai_usage_last_observed_timestamp_seconds{provider, account_id, company_slug}` (Gauge)
 - `paperclip_ai_usage_check_failures_total{provider, account_id, company_slug}` (Counter)
