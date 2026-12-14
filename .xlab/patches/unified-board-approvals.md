@@ -9,6 +9,8 @@ Pending human execution-policy approval/review stages (`currentParticipant.type 
 
 At checkpoint f91e05406d0c (APP-1766): the review card of a pending user-participant stage is `inlineResolvable` (it embeds the `ExecutionStageApprovalCard`), where upstream only marks stalled reviews inline. Upstream's `review-attention-classification-equivalence.test.ts` asserts inline == stalled; its expectation was minimally extended to include the fixture's user-participant stage reviews (variant 7), and its dismissal step picks stalled inline cards only.
 
+APP-6914 reconciles `issue_execution_stage` approvals with upstream #24330's stage fencing: projected payloads include `stageAttemptId`, `ExecutionStageApprovalCard` submits `expectedExecutionStageId` and `expectedExecutionStageAttemptId` to `/api/approvals/:id/(approve|request-revision)`, and `resolveExecutionStageApproval` enforces `assertExpectedExecutionStageMatch` under the row lock (returning HTTP 409 `execution_stage_changed` / `execution_stage_participant_mismatch` on stale rounds, resolved stages, or non-participant submissions).
+
 ## Folded follow-up records
 
 These records extended this change's own carried code and could not ship or drop without it, so they are one logical carried change (APP-6890). Their text is kept as it was; their branches and PRs are on the `Branch:` line above.
@@ -17,7 +19,7 @@ These records extended this change's own carried code and could not ship or drop
 
 Folded from `execution-stage-approval-ui.md` (APP-6890). Former upstream status: Not yet offered; generic, upstream candidate Former disposition: `upstream-pr`.
 
-Issues waiting on a human user in an `executionPolicy` `approval` or `review` stage need a decision recorded with a non-empty comment, but the Issue Detail UI had no way to make one (setting Status to `done` failed with HTTP 422). The issue page now shows a compact `ExecutionStageApprovalBanner` linking to `/approvals/issue-stage:<issueId>:<stageId>`, so Board decisions happen only on the Approvals card (the earlier inline `ExecutionStageDecisionCard` is removed, APP-1355). Issues awaiting human execution-stage approval/review are included in the Inbox `"approvals"` category filter. No schema change
+Issues waiting on a human user in an `executionPolicy` `approval` or `review` stage need a decision recorded with a non-empty comment, but the Issue Detail UI had no way to make one (setting Status to `done` failed with HTTP 422). The issue page now shows a compact `ExecutionStageApprovalBanner` linking to `/approvals/issue-stage:<issueId>:<stageId>`, so Board decisions happen only on the Approvals card (the earlier inline `ExecutionStageDecisionCard` is removed, APP-1355; reconciled after upstream #24330 in APP-6914, which also removes `onFocusExecutionDecision` / `Record decision` plumbing, routes pending-stage status-picker `Done` / `In Progress` transitions straight to Approvals, and guards `ui/src/components/ExecutionStageDecisionCard.tsx` via `.xlab/fork-guard-removed-files.txt`). Issues awaiting human execution-stage approval/review are included in the Inbox `"approvals"` category filter. No schema change
 
 ### Approval decisions answer before their wakeups run, and decided cards collapse out of `/approvals/pending` at once
 

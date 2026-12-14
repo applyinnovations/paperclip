@@ -342,7 +342,9 @@ describe("Approvals page optimistic dismissal", () => {
     await act(async () => {
       approve.click();
     });
-    expect(mockApprove).toHaveBeenCalledWith(stage.id, undefined);
+    expect(mockApprove).toHaveBeenCalledWith(stage.id, undefined, {
+      expectedExecutionStageId: "stage-board",
+    });
     expect(rowFor(container, stage.id)?.dataset.collapsed).toBe("true");
   });
 

@@ -1,0 +1,13 @@
+# Files intentionally removed in the fork that must not be silently re-added
+# by future upstream checkpoint merges or pull requests.
+# Read by .xlab/fork_guard.py from the pull request's target branch (falling
+# back to HEAD when the target branch predates this file), so a pull request
+# or upstream intake cannot bypass the list it is checked against.
+#
+# One repository-relative file path per line; '#' starts a comment.
+
+# APP-1355 / APP-6914: Board execution-stage decisions happen only on the
+# Approvals page via ExecutionStageApprovalCard; the Issue Detail page renders
+# ExecutionStageApprovalBanner linking there, never an inline decision form.
+ui/src/components/ExecutionStageDecisionCard.tsx
+ui/src/components/ExecutionStageDecisionCard.test.tsx

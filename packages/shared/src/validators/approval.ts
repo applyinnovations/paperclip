@@ -13,12 +13,16 @@ export type CreateApproval = z.infer<typeof createApprovalSchema>;
 
 export const resolveApprovalSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
+  expectedExecutionStageId: z.string().guid().optional(),
+  expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
 });
 
 export type ResolveApproval = z.infer<typeof resolveApprovalSchema>;
 
 export const requestApprovalRevisionSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
+  expectedExecutionStageId: z.string().guid().optional(),
+  expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
 });
 
 export type RequestApprovalRevision = z.infer<typeof requestApprovalRevisionSchema>;

@@ -225,23 +225,12 @@ vi.mock("../components/task-side-panel", () => ({
   TaskSidePanel: ({
     issue,
     onRequestClose,
-    onFocusExecutionDecision,
   }: {
     issue: Issue;
     onRequestClose?: () => void;
-    onFocusExecutionDecision?: () => void;
   }) => (
     <div data-testid="task-side-panel-sentinel">
       <span>Side panel for {issue.identifier}</span>
-      {onFocusExecutionDecision ? (
-        <button
-          type="button"
-          data-testid="mock-side-panel-focus-decision"
-          onClick={onFocusExecutionDecision}
-        >
-          Record decision
-        </button>
-      ) : null}
       {onRequestClose ? <button type="button" onClick={onRequestClose}>Close panel</button> : null}
     </div>
   ),
@@ -710,115 +699,62 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(entries[0]?.recordedAt).toBe(new Date(commentCreatedAt).getTime());
   });
 
-  it("renders the human approval decision card on an in-review issue and submits a fenced approval in one PATCH", async () => {
+  it("renders ExecutionStageApprovalBanner linking to Approvals and never renders an inline decision form while a human stage is pending", async () => {
     const stageId = "77777777-7777-4777-8777-777777777777";
     const stageAttemptId = "99999999-9999-4999-8999-999999999999";
-    const approvalIssue: Issue = {
-      ...BASE_ISSUE,
-      status: "in_review",
-      assigneeAgentId: null,
-      assigneeUserId: "user-1",
-      executionState: {
-        status: "pending",
-        currentStageId: stageId,
-        currentStageAttemptId: stageAttemptId,
-        currentStageIndex: 0,
-        currentStageType: "approval",
-        currentParticipant: { type: "user", agentId: null, userId: "user-1" },
-        returnAssignee: { type: "agent", agentId: AGENT.id, userId: null },
-        reviewRequest: null,
-        completedStageIds: [],
-        lastDecisionId: null,
-        lastDecisionOutcome: null,
-      },
-    };
-    testState.issue = approvalIssue;
-    testState.issuesByRef = {
-      [approvalIssue.id]: approvalIssue,
-      [approvalIssue.identifier!]: approvalIssue,
-    };
 
-    const patchPayloads: Array<Record<string, unknown>> = [];
-    testState.onPatchIssue = (_pathname, init) => {
-      const payload = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : {};
-      patchPayloads.push(payload);
-      const updatedIssue: Issue = {
-        ...approvalIssue,
-        status: "done",
+    for (const stageType of ["approval", "review"] as const) {
+      const pendingIssue: Issue = {
+        ...BASE_ISSUE,
+        status: "in_review",
+        assigneeAgentId: null,
+        assigneeUserId: "user-1",
         executionState: {
-          ...approvalIssue.executionState!,
-          status: "completed",
-          currentStageAttemptId: null,
-          completedStageIds: [stageId],
-          lastDecisionOutcome: "approved",
+          status: "pending",
+          currentStageId: stageId,
+          currentStageAttemptId: stageAttemptId,
+          currentStageIndex: 0,
+          currentStageType: stageType,
+          currentParticipant: { type: "user", agentId: null, userId: "user-1" },
+          returnAssignee: { type: "agent", agentId: AGENT.id, userId: null },
+          reviewRequest: null,
+          completedStageIds: [],
+          lastDecisionId: null,
+          lastDecisionOutcome: null,
         },
       };
-      testState.issue = updatedIssue;
-      testState.issuesByRef[approvalIssue.id] = updatedIssue;
-      testState.issuesByRef[approvalIssue.identifier!] = updatedIssue;
-      return new Response(
-        JSON.stringify({
-          ...updatedIssue,
-          changes: { status: { from: "in_review", to: "done" } },
-          comment: {
-            id: "88888888-8888-4888-8888-888888888888",
-            companyId: COMPANY_ID,
-            issueId: approvalIssue.id,
-            authorAgentId: null,
-            authorUserId: "user-1",
-            body: String(payload.comment ?? ""),
-            createdAt: "2026-08-03T12:00:00.000Z",
-            updatedAt: "2026-08-03T12:00:00.000Z",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    };
+      testState.issue = pendingIssue;
+      testState.issuesByRef = {
+        [pendingIssue.id]: pendingIssue,
+        [pendingIssue.identifier!]: pendingIssue,
+      };
 
-    await act(async () => {
-      root.render(
-        <Harness initialEntry="/PAP/issues/PAP-6794">
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Harness>,
-      );
-    });
-    await flush();
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <Routes>
+              <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+            </Routes>
+          </Harness>,
+        );
+      });
+      await flush();
 
-    const card = container.querySelector('[data-testid="execution-stage-decision-card"]');
-    const note = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]');
-    const approveBtn = container.querySelector<HTMLButtonElement>('[data-testid="execution-stage-approve"]');
-    expect(card).not.toBeNull();
-    expect(note).not.toBeNull();
-    expect(approveBtn?.disabled).toBe(true);
+      const banner = container.querySelector('[data-testid="execution-stage-approval-banner"]');
+      const bannerLink = container.querySelector<HTMLAnchorElement>('[data-testid="execution-stage-approval-banner-link"]');
+      expect(banner).not.toBeNull();
+      expect(bannerLink?.getAttribute("href")).toBe(`/approvals/issue-stage:${pendingIssue.id}:${stageId}`);
 
-    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    await act(async () => {
-      setValue?.call(note, "Approved for Cloud rollout.");
-      note!.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await flush();
-    expect(approveBtn?.disabled).toBe(false);
-
-    await act(async () => {
-      approveBtn!.click();
-    });
-    await flush();
-
-    expect(patchPayloads).toEqual([
-      {
-        status: "done",
-        comment: "Approved for Cloud rollout.",
-        expectedExecutionStageId: stageId,
-        expectedExecutionStageAttemptId: stageAttemptId,
-      },
-    ]);
-    expect(container.querySelector('[data-testid="execution-stage-decision-card"]')).toBeNull();
-    expect(container.textContent).toContain("Approved for Cloud rollout.");
+      // Inline decision form and side-panel Record decision button must never appear on Issue Detail.
+      expect(container.querySelector('[data-testid="execution-stage-decision-card"]')).toBeNull();
+      expect(container.querySelector('[data-testid="execution-stage-decision-note"]')).toBeNull();
+      expect(container.querySelector('[data-testid="execution-stage-approve"]')).toBeNull();
+      expect(container.querySelector('[data-testid="execution-stage-request-changes"]')).toBeNull();
+      expect(container.querySelector('[data-testid="issue-properties-execution-decision-action"]')).toBeNull();
+    }
   });
 
-  it("redirects status-picker Done and In Progress selections and the side-panel jump action to the decision note without a comment-less PATCH", async () => {
+  it("routes status-picker Done and In Progress selections to the Approvals page without a comment-less PATCH when a human stage is pending", async () => {
     const stageId = "77777777-7777-4777-8777-777777777777";
     const stageAttemptId = "99999999-9999-4999-8999-999999999999";
     const approvalIssue: Issue = {
@@ -856,70 +792,43 @@ describe("IssueDetail & AgentChat mobile parity", () => {
       );
     };
 
-    await act(async () => {
-      root.render(
-        <Harness initialEntry="/PAP/issues/PAP-6794">
-          <BreadcrumbBar showPropertiesToggle={false} />
-          <Routes>
-            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-          </Routes>
-        </Harness>,
+    for (const optionLabel of ["Done", "In Progress"] as const) {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <BreadcrumbBar showPropertiesToggle={false} />
+            <Routes>
+              <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+              <Route
+                path="/approvals/:approvalId"
+                element={<div data-testid="approvals-destination">Approvals page</div>}
+              />
+            </Routes>
+          </Harness>,
+        );
+      });
+      await flush();
+
+      expect(container.querySelector('[data-testid="execution-stage-decision-card"]')).toBeNull();
+      const statusTrigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Change status"]')!;
+      expect(statusTrigger).not.toBeNull();
+
+      await act(async () => {
+        statusTrigger.click();
+      });
+      await flush();
+      const optionBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+        (btn) => btn.textContent?.trim().endsWith(optionLabel) && btn.closest("[data-radix-popper-content-wrapper]"),
       );
-    });
-    await flush();
+      expect(optionBtn).toBeDefined();
+      await act(async () => {
+        optionBtn!.click();
+      });
+      await flush();
 
-    const note = container.querySelector<HTMLTextAreaElement>('[data-testid="execution-stage-decision-note"]')!;
-    const statusTrigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Change status"]')!;
-    expect(note).not.toBeNull();
-    expect(statusTrigger).not.toBeNull();
-
-    // Selecting Done in the status picker focuses the decision note without issuing a PATCH.
-    await act(async () => {
-      statusTrigger.click();
-    });
-    await flush();
-    const doneOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
-      (btn) => btn.textContent?.trim().endsWith("Done") && btn.closest("[data-radix-popper-content-wrapper]"),
-    );
-    expect(doneOption).toBeDefined();
-    await act(async () => {
-      doneOption!.click();
-    });
-    await flush();
-    expect(patchPayloads).toEqual([]);
-    expect(document.activeElement).toBe(note);
-
-    // Selecting In Progress also routes to the decision note when changes can be requested.
-    note.blur();
-    await act(async () => {
-      statusTrigger.click();
-    });
-    await flush();
-    const inProgressOption = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
-      (btn) => btn.textContent?.trim().endsWith("In Progress") && btn.closest("[data-radix-popper-content-wrapper]"),
-    );
-    expect(inProgressOption).toBeDefined();
-    await act(async () => {
-      inProgressOption!.click();
-    });
-    await flush();
-    expect(patchPayloads).toEqual([]);
-    expect(document.activeElement).toBe(note);
-
-    // Opening Properties and triggering the wired jump action focuses the decision note.
-    note.blur();
-    const mobilePropsBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Properties"]')!;
-    await act(async () => {
-      mobilePropsBtn.click();
-    });
-    await flush();
-    const jumpBtn = document.querySelector<HTMLButtonElement>('[data-testid="mock-side-panel-focus-decision"]')!;
-    expect(jumpBtn).not.toBeNull();
-    await act(async () => {
-      jumpBtn.click();
-    });
-    await flush();
-    expect(document.activeElement).toBe(note);
+      expect(patchPayloads).toEqual([]);
+      expect(container.querySelector('[data-testid="approvals-destination"]')).not.toBeNull();
+    }
   });
 
   it("renders the external connection banner once inside the scrollable thread header on mobile and preserves unsent drafts across breakpoint changes", async () => {

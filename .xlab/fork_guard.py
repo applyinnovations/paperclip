@@ -38,6 +38,10 @@ fails when the pull request:
      optionally followed by a rationale), and the retired shared ledger
      .xlab/PATCHES.md must not come back. Patch files are read with git show,
      as data; nothing in them is executed.
+  4. removed files: leaves any path listed in .xlab/fork-guard-removed-files.txt
+     (read from BASE, falling back to HEAD when BASE predates it) present in
+     HEAD, including on upstream intakes so merges cannot silently re-add
+     intentionally removed fork files.
 
 Upstream's release tags and master are fetched from FORK_GUARD_UPSTREAM_URL
 (default upstream on GitHub) into refs/fork-guard/upstream-tags/ and
@@ -66,6 +70,7 @@ LEGACY_LEDGER = ".xlab/PATCHES.md"
 DISPOSITIONS = ("drop-on-upstream", "upstream-pr", "decouple-plugin", "keep-minimal")
 DISPOSITION_RE = re.compile(r"^(`?)([a-z-]+)\1(?:\s.*)?$")
 DENYLIST = ".xlab/fork-guard-denylist.txt"
+REMOVED_FILES = ".xlab/fork-guard-removed-files.txt"
 
 
 class GitError(Exception):
@@ -146,6 +151,25 @@ def load_denylist(*refs):
         with open(local, encoding="utf-8") as f:
             return parse_denylist(f.read())
     raise GitError(f"{DENYLIST} not found in {' or '.join(refs)}")
+
+
+def parse_removed_files(text):
+    paths = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        while line.startswith("./"):
+            line = line[2:]
+        if line:
+            paths.append(line)
+    return paths
+
+
+def load_removed_files(*refs):
+    for ref in refs:
+        result = git("show", f"{ref}:{REMOVED_FILES}", check=False)
+        if result.returncode == 0:
+            return parse_removed_files(result.stdout.decode(errors="replace"))
+    return []
 
 
 # --- upstream releases -----------------------------------------------------
@@ -398,10 +422,22 @@ def check_patches(merge_base, head, changed, intake):
     return problems
 
 
+def check_removed_files(head, removed_files):
+    problems = []
+    for path in removed_files:
+        if git("cat-file", "-e", f"{head}:{path}", check=False).returncode == 0:
+            problems.append(
+                f"{path}: present in HEAD but listed in {REMOVED_FILES};"
+                f" remove it (or drop it from {REMOVED_FILES} first if keeping it is intentional)"
+            )
+    return problems
+
+
 def cmd_check(base, head):
     merge_base = out("merge-base", base, head)
     changed = changed_paths(merge_base, head)
     patterns = compile_terms(load_denylist(base, head))
+    removed_files = load_removed_files(base, head)
 
     patched = [p for p in changed if not is_fork_path(p)]
     touched_migrations = any(p.startswith(MIGRATIONS) for p in changed)
@@ -428,6 +464,7 @@ def cmd_check(base, head):
         ("migrations", check_migrations(head, reference, changed)),
         ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
         ("patch record", check_patches(merge_base, head, changed, intake)),
+        ("removed files", check_removed_files(head, removed_files)),
     ]
     for rule, problems in rules:
         if problems:
