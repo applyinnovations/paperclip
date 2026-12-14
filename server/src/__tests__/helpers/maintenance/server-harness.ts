@@ -187,6 +187,9 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         ...(configuration?.otelOrigin ? { OTEL_EXPORTER_OTLP_ENDPOINT: configuration.otelOrigin, OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" } : {}),
         HEARTBEAT_SCHEDULER_ENABLED: String(options.enabled ?? true),
         PAPERCLIP_MAINTENANCE_FAKE_CLOCK: String(options.clock ?? false),
+        // An idle fixture has no disk pressure. A busy host above the default
+        // watermark would otherwise trigger a real reclamation pass every minute.
+        ...(options.clock ? { PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "99" } : {}),
         ...(options.suppressed ? { PAPERCLIP_IN_WORKTREE: "true" } : {}),
         ...(options.githubOrigin ? { PAPERCLIP_MAINTENANCE_GITHUB_ORIGIN: options.githubOrigin } : {}),
         ...(options.connector ? {

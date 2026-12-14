@@ -10,7 +10,10 @@ it, and keep the denial cases for scoped and protected targets. Check the
 board-only stage removal lock, the separate delivery hand-back, and one
 notice per failed run on a shared recovery action. Simulate usage probes
 only for active providers. Keep host configuration and shell diagnostics
-out of the sandbox fixtures.
+out of the sandbox fixtures. Wait for dispatch before removing the
+approval fixture. Measure idle windows without scheduled usage and run
+retention scans. Keep disk pressure out of the simulated idle clock. These
+settings apply only to the maintenance test server.
 
 Preserve agent-owned blocker routing from
 `app-2066-route-agent-owned-terminal-blockers-to-the-manager.md`. Restore

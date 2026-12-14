@@ -5,8 +5,10 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   approvals,
+  authUsers,
   companies,
   companyMemberships,
   createDb,
@@ -26,6 +28,8 @@ import {
   type IssueExecutionState,
 } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/error-handler.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionService } from "../services/attention.js";
 import {
@@ -93,7 +97,10 @@ describePostgres("unified execution-stage approvals", () => {
       status: "in_progress",
     });
     await db.insert(agents).values([
-      { id: engineerId, companyId, name: "Backend Engineer", role: "engineer" },
+      {
+        id: engineerId, companyId, name: "Backend Engineer", role: "engineer", adapterType: "process",
+        adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] },
+      },
       { id: reviewerId, companyId, name: "Code Reviewer", role: "qa" },
     ]);
     app = createTestApp(db, companyId);
@@ -530,6 +537,13 @@ describePostgres("unified execution-stage approvals", () => {
   });
 
   it("requesting changes from /api/approvals/:id/request-revision requires a note and returns the issue to in_progress", async () => {
+    const [user] = await db.insert(authUsers).values({
+      id: "board-user-1", name: "Reviewer", email: `${companyId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing().returning();
+    const [actor] = await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: "board-user-1", status: "active", membershipRole: "owner",
+    }).returning();
     const seeded = await seedPendingBoardIssue({
       identifier: "AP-104",
       title: "Request changes from unified queue",
@@ -555,6 +569,20 @@ describePostgres("unified execution-stage approvals", () => {
     const afterList = await request(app).get(`/api/companies/${companyId}/approvals?status=pending`);
     expect(afterList.body.some((item: any) => item.id === seeded.approvalId)).toBe(false);
 
+    // The response precedes dispatch. A concurrent DELETE can hold the
+    // second pool connection while the wake transaction still locks this issue.
+    await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
+    const wakes = await db.select({ payload: agentWakeupRequests.payload })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.agentId, engineerId),
+        eq(agentWakeupRequests.reason, "execution_changes_requested"),
+      ));
+    expect(wakes.map(wake => wake.payload?.issueId)).toEqual([seeded.issueId]);
+
+    await db.delete(companyMemberships).where(eq(companyMemberships.id, actor!.id));
+    if (user) await db.delete(authUsers).where(eq(authUsers.id, user.id));
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
   });
 
