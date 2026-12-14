@@ -59,7 +59,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
-import { toPackProvider } from "./provider-pack-compatibility.js";
+import { providerPackScopeKey, toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 export { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
@@ -15711,6 +15711,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       input.trace,
       "provider_pack.verify",
       async () => { selectedProviderPackManifest = await verifyRemoteProviderPack(stagedRemoteProviderPackRoot, true); },
+      { attributes: { provider: providerPackScopeKey(input.provider) } },
     ),
     usePreinstalled: async (onRejected) => useVerifiedPreinstalledRemoteProviderPack({
       onRejected,
@@ -15720,6 +15721,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
           input.trace,
           "provider_pack.verify_preinstalled",
           () => verifyRemoteProviderPack(preinstalledProviderPack, true),
+          { attributes: { provider: providerPackScopeKey(input.provider) } },
         );
         const escapedSource = preinstalledProviderPack.replaceAll(
           "'",
@@ -15798,7 +15800,10 @@ export async function prepareRemoteProviderPackOnTarget(input: {
               cwd: remoteTarget.remoteCwd,
               packRoot: stagedRemoteProviderPackRoot,
               manifest: expectedProviderPackManifest,
-              provider: { kind: "opencode" },
+              // Core only: the provider's own core without asset trees, so
+              // supplementing an ACPX provider never runs the OpenCode binary.
+              ...(input.provider ? { provider: input.provider } : {}),
+              coreOnly: true,
               ...(seal ? { seal } : {}),
             });
             return true;

@@ -40,6 +40,12 @@
  * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
  *   registered and 0 while discovery keeps failing (the server starts anyway
  *   and retries), so alerting catches a provider that stays down.
+ * - `paperclip_provider_pack_probe_total{scope, provider, outcome, check}`,
+ *   every remote provider pack verification, and
+ *   `paperclip_provider_pack_diagnostic_unhealthy{provider, check}`, 1 for a
+ *   provider an explicit environment probe last found unhealthy (APP-6667).
+ *   A run checks only its own provider, so an unused provider's broken
+ *   binary shows up here instead of failing runs.
  * - `paperclip_ai_usage_*`, unified AI provider quota utilization, reset time,
  *   freshness, check failure counts/state, and burn-rate projections labelled
  *   by `provider`, opaque `account_id` (never email), `company_slug`, and
@@ -63,6 +69,7 @@ import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-f
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
 import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
+import { registerProviderPackMetrics } from "./services/native-runtime/provider-pack-probe-metrics.js";
 import type { AiUsageStore } from "./services/ai-usage-store.js";
 
 export interface PluginWorkerProcessInfo {
@@ -250,6 +257,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerRunMcpUnavailableMetrics(registry);
   registerAuthOidcMetrics(registry);
   registerAiUsageMetrics(registry, sources.aiUsageStore);
+  registerProviderPackMetrics(registry);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

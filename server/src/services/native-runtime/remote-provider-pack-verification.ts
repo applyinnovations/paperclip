@@ -3,8 +3,10 @@ import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
-import { canonicalProviderPackJson, providerPackIncompatible, compatibleProviderPackInstallation, requiredProviderAssetNames,
-  type ProviderPackIdentity, type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+import { canonicalProviderPackJson, providerPackIncompatible, compatibleProviderPackInstallation, providerPackVerificationPlan,
+  type ProviderPackIdentity, type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt,
+  type ProviderPackVerificationPlan } from "./provider-pack-compatibility.js";
+import { providerPackProbeFailure, recordProviderPackProbe, type ProviderPackProbeScope } from "./provider-pack-probe-metrics.js";
 export { canonicalProviderPackJson, providerPackIncompatible, type ProviderPackIdentity,
   type ProviderPackInstallation, type PackProvider, type AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
 
@@ -47,21 +49,31 @@ function sealKeyFor(
   packRoot: string,
   manifest: ProviderPackIdentity,
   acceptProvenance: boolean,
-  requiredAssets: readonly string[] | null,
+  plan: ProviderPackVerificationPlan,
 ): string | null {
   if (!seal?.targetKey) return null;
-  return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, packRoot, manifest, acceptProvenance, requiredAssets])).digest("hex");
+  // The whole plan is part of the key: a seal proves only the checks that ran,
+  // so one provider's seal never satisfies another scope's verification.
+  return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, packRoot, manifest, acceptProvenance,
+    plan.scopeKey, plan.requiredArtifacts, plan.requiredPackages, plan.requiredAssets, plan.verifyOpenCodeBinary])).digest("hex");
 }
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
 
-export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
+type VerifyRemoteProviderPackInput<T extends ProviderPackIdentity> = {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
   packRoot: string;
   manifest: T;
   installation?: ProviderPackInstallation;
+  /**
+   * The provider the run will start. Only its own artifacts, packages and
+   * asset tree are checked, and the OpenCode binary runs only for OpenCode.
+   * Omit it to verify the whole pack (build and install verification).
+   */
   provider?: PackProvider;
+  /** Check only the provider's core, without any asset tree (in-place supplementation). */
+  coreOnly?: boolean;
   requireExactIdentity?: boolean;
   requireCurrentOpenCodeProxy?: boolean;
   acceptProvenance?: boolean;
@@ -72,7 +84,30 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
    * re-check only that identity instead of re-hashing every byte.
    */
   seal?: { targetKey: string };
-}): Promise<T> {
+  /** Metrics scope; defaults to `full` without a provider and `runtime` with one. */
+  probeScope?: ProviderPackProbeScope;
+};
+
+export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>(input: VerifyRemoteProviderPackInput<T>): Promise<T> {
+  const plan = providerPackVerificationPlan(input.provider, input.manifest, { coreOnly: input.coreOnly });
+  const scope = input.probeScope ?? (input.provider || input.coreOnly ? "runtime" : "full");
+  try {
+    const verified = await verifyRemoteProviderPackScope(input, plan);
+    recordProviderPackProbe({ scope, scopeKey: plan.scopeKey, outcome: "ok" });
+    return verified;
+  } catch (error) {
+    if (!(error instanceof Error && error.name === "AbortError")) {
+      recordProviderPackProbe({ scope, scopeKey: plan.scopeKey, ...providerPackProbeFailure(error) });
+    }
+    throw error;
+  }
+}
+
+async function verifyRemoteProviderPackScope<T extends ProviderPackIdentity>(
+  { runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false,
+    acceptProvenance = false, admittedReceipt, seal }: VerifyRemoteProviderPackInput<T>,
+  plan: ProviderPackVerificationPlan,
+): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
     return compatibleProviderPackInstallation(installation, manifest, packRoot, provider, requireExactIdentity, requireCurrentOpenCodeProxy, admittedReceipt);
@@ -81,8 +116,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     packRoot,
     manifest.payload.artifacts.nodeCommand.path,
   );
-  const requiredAssets = requiredProviderAssetNames(provider, manifest);
-  const sealKey = sealKeyFor(seal, packRoot, manifest, acceptProvenance, requiredAssets);
+  const sealKey = sealKeyFor(seal, packRoot, manifest, acceptProvenance, plan);
   const sealed = sealKey ? sealedPacks.get(sealKey) : undefined;
   if (sealKey && sealed) {
     // Any failure or difference falls through to the full verification.
@@ -119,24 +153,22 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     "const hash=(p)=>{try{return 'sha256:'+crypto.createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')}catch{return 'unreadable'}}",
     "const walk=(treeRoot)=>{const digest=crypto.createHash('sha256');const visit=(directory,prefix='')=>{for(const entry of fs.readdirSync(directory,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const relative=prefix?prefix+'/'+entry.name:entry.name;const absolute=path.join(directory,entry.name);if(entry.isDirectory()){digest.update('directory\\0'+relative+'\\n');visit(absolute,relative)}else if(entry.isFile()){digest.update('file\\0'+relative+'\\0'+'sha256:'+crypto.createHash('sha256').update(fs.readFileSync(absolute)).digest('hex')+'\\n')}else if(entry.isSymbolicLink()){digest.update('symlink\\0'+relative+'\\0'+fs.readlinkSync(absolute)+'\\n')}else throw new Error('unsupported dist entry '+relative)}};visit(treeRoot);return 'sha256:'+digest.digest('hex')}",
     "const tree=(treeRoot)=>{try{return walk(treeRoot)}catch{return 'unreadable'}}",
-    "for(const name of ['nodeCommand','productionLock','opencodeCommand','opencodeExecutable','opencodeProxy','acpxSidecar','grokLauncher']){const artifact=manifest.payload.artifacts[name];if(hash(artifact.path)!==artifact.sha256)fail('artifact_digest:'+name,name+' digest mismatch')}",
+    "const scope=JSON.parse(process.argv[4])",
+    "for(const name of scope.artifacts){const artifact=manifest.payload.artifacts?.[name];if(!artifact||hash(artifact.path)!==artifact.sha256)fail('artifact_digest:'+name,name+' digest mismatch')}",
     "if(tree(path.join(root,'dist'))!==manifest.payload.distDigest)fail('dist_digest','dist tree digest mismatch')",
-    "const requiredCandidates=process.argv[4]?JSON.parse(process.argv[4]):null",
-    "for(const [name,candidate] of Object.entries({...manifest.payload.providers,...manifest.payload.candidateProviders})){if(requiredCandidates!==null&&!requiredCandidates.includes(name))continue;if(tree(path.join(root,candidate.path))!==candidate.sha256)fail('candidate_digest','candidate asset tree digest mismatch')}",
+    "for(const [name,candidate] of Object.entries({...manifest.payload.providers,...manifest.payload.candidateProviders})){if(scope.assets!==null&&!scope.assets.includes(name))continue;if(tree(path.join(root,candidate.path))!==candidate.sha256)fail('candidate_digest','candidate asset tree digest mismatch')}",
     "const version=process.versions.node.split('.').map(Number)",
     "const minimum=manifest.payload.pins.nodeMinimum.split('.').map(Number)",
     "if(version[0]<minimum[0]||(version[0]===minimum[0]&&(version[1]<minimum[1]||(version[1]===minimum[1]&&version[2]<minimum[2]))))fail('node_version','Node version incompatible')",
     "if(process.platform!==manifest.payload.target.platform||process.arch!==manifest.payload.target.architecture)fail('target','provider pack target mismatch')",
     "const packageVersion=(pkg)=>{try{return JSON.parse(fs.readFileSync(path.join(root,'node_modules',...pkg.split('/'),'package.json'),'utf8')).version}catch{return null}}",
-    "const expectedPackages={acpx:manifest.payload.pins.acpx,'@agentclientprotocol/claude-agent-acp':manifest.payload.pins.claudeAcp,'@agentclientprotocol/codex-acp':manifest.payload.pins.codexAcp,'opencode-ai':manifest.payload.pins.opencode}",
-    "for(const [pkg,version] of Object.entries(expectedPackages))if(packageVersion(pkg)!==version)fail('package_version:'+pkg,pkg+' version mismatch')",
+    "for(const [pkg,pin] of Object.entries(scope.packages))if(packageVersion(pkg)!==manifest.payload.pins[pin])fail('package_version:'+pkg,pkg+' version mismatch')",
     "if(provenance)process.stdout.write('\\npaperclip-pack-manifest='+Buffer.from(canonical(manifest)).toString('base64')+'\\n')",
     // Seal only when no entry changed while it was being hashed.
     ...(sealKey ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter)process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\n')"] : []),
   ].join(";");
-  const verifyArgs = requiredAssets !== null
-    ? ["-e", verifyScript, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify(requiredAssets)]
-    : ["-e", verifyScript, packRoot, expected, ...(acceptProvenance ? ["provenance"] : [])];
+  const verifyArgs = ["-e", verifyScript, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify({
+    artifacts: plan.requiredArtifacts, packages: plan.requiredPackages, assets: plan.requiredAssets })];
   const verified = await withProviderPackCheck("pack", () => runRemoteProviderVerification(() => runner.execute({
     command: providerNodeCommand,
     args: verifyArgs,
@@ -145,21 +177,25 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     timeoutMs: 30_000,
   }), "provider pack verification"));
   const selected = acceptProvenance ? sameContentManifest(manifest, verified.stdout) : manifest;
-  const opencodeCommand = posix.join(
-    packRoot,
-    manifest.payload.artifacts.opencodeCommand.path,
-  );
-  const opencodeVersion = await withProviderPackCheck("opencode", () => runRemoteProviderVerification(() => runner.execute({
-    command: opencodeCommand,
-    args: ["--version"],
-    cwd: cwd,
-    bypassSession: true,
-    timeoutMs: 30_000,
-  }), "OpenCode version verification"));
-  if (
-    opencodeVersion.stdout.trim() !== manifest.payload.pins.opencode
-  ) {
-    throw providerPackIncompatible("opencode_version", "OpenCode version mismatch");
+  // Only a scope that launches OpenCode runs it: a broken OpenCode binary in
+  // the shared pack must not fail an ACPX run that never invokes it.
+  if (plan.verifyOpenCodeBinary) {
+    const opencodeCommand = posix.join(
+      packRoot,
+      manifest.payload.artifacts.opencodeCommand.path,
+    );
+    const opencodeVersion = await withProviderPackCheck("opencode", () => runRemoteProviderVerification(() => runner.execute({
+      command: opencodeCommand,
+      args: ["--version"],
+      cwd: cwd,
+      bypassSession: true,
+      timeoutMs: 30_000,
+    }), "OpenCode version verification"));
+    if (
+      opencodeVersion.stdout.trim() !== manifest.payload.pins.opencode
+    ) {
+      throw providerPackIncompatible("opencode_version", "OpenCode version mismatch");
+    }
   }
   const identity = sealKey ? reportedIdentity(verified.stdout) : null;
   if (sealKey && identity) {

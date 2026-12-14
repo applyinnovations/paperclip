@@ -11,6 +11,7 @@ import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { providerPackReusePlan } from "./provider-pack-layers.js";
 import { requiredProviderAssetNames, toPackProvider } from "./provider-pack-compatibility.js";
 import { canonicalProviderPackJson, verifyRemoteProviderPack } from "./remote-provider-pack-verification.js";
+import { BROKEN_OPENCODE_PLACEHOLDER, writeProviderPackFixture } from "../../__tests__/helpers/provider-pack-fixture.js";
 // @ts-expect-error Build-time script has no TypeScript declaration.
 import { createProviderPackArchive, createProviderPackLayers } from "../../../../scripts/create-provider-pack-archive.mjs";
 
@@ -837,6 +838,61 @@ it.skipIf(!tar || !hasZstd)("e2e: uploads and verifies a provider-scoped pack, c
   await expect(verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider: cursor, seal })).resolves.toEqual(manifest);
   await expect(verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider: kimi, seal })).resolves.toEqual(manifest);
   await expect(fs.lstat(path.join(targetPath, "provider-assets/pi"))).rejects.toMatchObject({ code: "ENOENT" });
+}, 60_000);
+
+it.skipIf(!tar || !hasZstd)("supplements claude -> cursor -> kimi in place with core-only verification when the pack's opencode binary exits 1", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "provider-core-only-"));
+  roots.push(root);
+  const pack = path.join(root, "pack");
+  await fs.mkdir(pack);
+  const manifest = await writeProviderPackFixture(pack, { opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER,
+    assets: { cursor: Buffer.alloc(1024 * 1024, 11), kimi: Buffer.alloc(1024 * 1024, 22), pi: Buffer.alloc(1024 * 1024, 33) } });
+  await createProviderPackLayers(pack);
+  const remote = await runner(root);
+  const targetPath = path.join(root, "workspace-pack");
+  const seal = { targetKey: "sandbox:env-core-only:lease-1" };
+  const ranOpenCode = () => remote.execute.mock.calls.some(([request]) => request.args?.[0] === "--version");
+  const upload = (provider: { kind: "acpx"; agent: string }, verifyStagedCore?: () => Promise<boolean>) => uploadVerifiedProviderPack({
+    root: pack, sourceDigest: manifest.digest, expectedDigest: manifest.digest, manifest, provider,
+    runner: remote, cwd: root, targetPath, reuseRoots: [],
+    verifyDirectory: () => {}, stageDirectory: async () => { throw Error("unexpected_dir_fallback"); },
+    ...(verifyStagedCore ? { verifyStagedCore } : {}),
+    verifyUploaded: async () => { await verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider, seal }); },
+  });
+  // The executor's verifyStagedCore: the selected provider's core, no asset trees.
+  const coreChecks: boolean[] = [];
+  const verifyStagedCoreFor = (provider: { kind: "acpx"; agent: string }) => async () => {
+    const stat = await fs.lstat(targetPath).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    const ok = await verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider, coreOnly: true, seal })
+      .then(() => true, () => false);
+    coreChecks.push(ok);
+    return ok;
+  };
+
+  await upload({ kind: "acpx", agent: "claude" });
+  const sidecarBefore = (await fs.lstat(path.join(targetPath, "dist/cli/acpx-runtime-sidecar.cjs"))).ino;
+  // The old hardcoded OpenCode core check fails on this pack and would force a full re-stage.
+  await expect(verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider: { kind: "opencode" }, seal }))
+    .rejects.toMatchObject({ failureCheck: "opencode_verifier_failed" });
+  remote.execute.mockClear();
+
+  const cursor = { kind: "acpx" as const, agent: "cursor" };
+  await upload(cursor, verifyStagedCoreFor(cursor));
+  const cursorAgent = path.join(targetPath, `provider-assets/cursor/${process.platform}-${process.arch}`, "agent");
+  const cursorAgentIno = (await fs.lstat(cursorAgent)).ino;
+  const kimi = { kind: "acpx" as const, agent: "kimi" };
+  await upload(kimi, verifyStagedCoreFor(kimi));
+
+  expect(coreChecks).toEqual([true, true]);
+  expect(ranOpenCode()).toBe(false);
+  // Supplemented in place: core files and Cursor's assets kept their inodes.
+  expect((await fs.lstat(path.join(targetPath, "dist/cli/acpx-runtime-sidecar.cjs"))).ino).toBe(sidecarBefore);
+  expect((await fs.lstat(cursorAgent)).ino).toBe(cursorAgentIno);
+  await expect(fs.lstat(path.join(targetPath, "provider-assets/pi"))).rejects.toMatchObject({ code: "ENOENT" });
+  for (const provider of [cursor, kimi, { kind: "acpx" as const, agent: "claude" }]) {
+    await expect(verifyRemoteProviderPack({ runner: remote, cwd: root, packRoot: targetPath, manifest, provider, seal })).resolves.toEqual(manifest);
+  }
 }, 60_000);
 
 it("narrows native execution providers safely and fails open when manifest is absent for an unknown agent", () => {

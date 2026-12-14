@@ -8,6 +8,9 @@ import { readFileSync } from "node:fs";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { describe, expect, it, vi } from "vitest";
 import { canonicalProviderPackJson, clearSealedProviderPacksForTest, PROVIDER_PACK_IDENTITY_FUNCTION, verifyRemoteProviderPack, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { providerPackScopeKey, providerPackVerificationPlan } from "./provider-pack-compatibility.js";
+import { providerPackProbeCounts, resetProviderPackMetricsForTest } from "./provider-pack-probe-metrics.js";
+import { BROKEN_OPENCODE_PLACEHOLDER, localCommandRunner, writeProviderPackFixture } from "../../__tests__/helpers/provider-pack-fixture.js";
 
 const sha = (text: string) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
 const manifest = (revision: string): ProviderPackIdentity => {
@@ -472,4 +475,137 @@ describe("installed provider pack compatibility", () => {
     }
   });
 
+
+  describe("provider-scoped startup probes (APP-6667)", () => {
+    const roots: string[] = [];
+    const pack = async (options: Parameters<typeof writeProviderPackFixture>[1] = {}) => {
+      const root = await mkdtemp(join(tmpdir(), "pack-scoped-probe-"));
+      roots.push(root);
+      const expected = await writeProviderPackFixture(root, options);
+      const runner = localCommandRunner(root);
+      const execute = vi.fn(runner.execute);
+      const verify = (extra: Partial<Parameters<typeof verifyRemoteProviderPack>[0]> = {}) =>
+        verifyRemoteProviderPack({ runner: { execute }, cwd: root, packRoot: root, manifest: expected, ...extra });
+      const ranOpenCode = () => execute.mock.calls.some(([request]) => request.args?.[0] === "--version");
+      return { root, expected, execute, verify, ranOpenCode };
+    };
+    const cleanup = async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); };
+
+    it("plans a single verification scope per provider", () => {
+      expect(providerPackVerificationPlan()).toEqual({ scopeKey: "all",
+        requiredArtifacts: ["nodeCommand", "productionLock", "opencodeCommand", "opencodeExecutable", "opencodeProxy", "acpxSidecar", "grokLauncher"],
+        requiredPackages: { acpx: "acpx", "@agentclientprotocol/claude-agent-acp": "claudeAcp", "@agentclientprotocol/codex-acp": "codexAcp", "opencode-ai": "opencode" },
+        requiredAssets: null, verifyOpenCodeBinary: true });
+      expect(providerPackVerificationPlan({ kind: "opencode" })).toEqual({ scopeKey: "opencode",
+        requiredArtifacts: ["nodeCommand", "productionLock", "opencodeCommand", "opencodeExecutable", "opencodeProxy"],
+        requiredPackages: { "opencode-ai": "opencode" }, requiredAssets: [], verifyOpenCodeBinary: true });
+      expect(providerPackVerificationPlan({ kind: "acpx", agent: "claude" })).toEqual({ scopeKey: "acpx:claude",
+        requiredArtifacts: ["nodeCommand", "productionLock", "acpxSidecar"],
+        requiredPackages: { acpx: "acpx", "@agentclientprotocol/claude-agent-acp": "claudeAcp" }, requiredAssets: [], verifyOpenCodeBinary: false });
+      expect(providerPackVerificationPlan({ kind: "acpx", agent: "codex" }).requiredPackages)
+        .toEqual({ acpx: "acpx", "@agentclientprotocol/codex-acp": "codexAcp" });
+      expect(providerPackVerificationPlan({ kind: "acpx", agent: "grok" }).requiredArtifacts)
+        .toEqual(["nodeCommand", "productionLock", "acpxSidecar", "grokLauncher"]);
+      expect(providerPackVerificationPlan({ kind: "acpx", agent: "cursor" })).toMatchObject({ scopeKey: "acpx:cursor",
+        requiredPackages: { acpx: "acpx" }, requiredAssets: ["cursor"], verifyOpenCodeBinary: false });
+      expect(providerPackVerificationPlan({ kind: "acpx", agent: "cursor" }, undefined, { coreOnly: true }))
+        .toMatchObject({ scopeKey: "core:acpx:cursor", requiredAssets: [], verifyOpenCodeBinary: false });
+      expect(providerPackVerificationPlan({ kind: "opencode" }, undefined, { coreOnly: true }))
+        .toMatchObject({ scopeKey: "core:opencode", requiredAssets: [], verifyOpenCodeBinary: true });
+      expect(providerPackVerificationPlan(undefined, undefined, { coreOnly: true })).toEqual({ scopeKey: "core:all",
+        requiredArtifacts: ["nodeCommand", "productionLock", "acpxSidecar"], requiredPackages: { acpx: "acpx" },
+        requiredAssets: [], verifyOpenCodeBinary: false });
+      expect(providerPackScopeKey({ kind: "acpx", agent: "Bad Agent/../x" })).toBe("acpx:bad_agent____x");
+      expect(providerPackScopeKey({ kind: "acpx", agent: "claude" }, { coreOnly: true })).toBe("core:acpx:claude");
+    });
+
+    it.each(["claude", "antigravity", "codex", "grok", "cursor"])(
+      "starts acpx:%s on a pack whose opencode binary is the broken postinstall placeholder, without running it", async agent => {
+        clearSealedProviderPacksForTest();
+        try {
+          const { expected, verify, ranOpenCode } = await pack({ opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER,
+            assets: { antigravity: "antigravity-v1", cursor: "cursor-v1" } });
+          await expect(verify({ provider: { kind: "acpx", agent }, seal: { targetKey: `sandbox:env:${agent}` } })).resolves.toEqual(expected);
+          expect(ranOpenCode()).toBe(false);
+        } finally { await cleanup(); }
+      });
+
+    it("fails OpenCode fast on the same broken pack, even right after Claude sealed the sandbox", async () => {
+      clearSealedProviderPacksForTest();
+      try {
+        const { expected, verify, execute, ranOpenCode } = await pack({ opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER });
+        const seal = { targetKey: "sandbox:env-1:shared" };
+        await expect(verify({ provider: { kind: "acpx", agent: "claude" }, seal })).resolves.toEqual(expected);
+        // Claude's seal is reused by Claude ...
+        execute.mockClear();
+        await expect(verify({ provider: { kind: "acpx", agent: "claude" }, seal })).resolves.toEqual(expected);
+        expect(execute).toHaveBeenCalledOnce();
+        expect(String(execute.mock.calls[0]![0].args?.[1])).not.toContain("paperclip-pack-check");
+        // ... but never satisfies OpenCode, which runs the full check and its binary.
+        execute.mockClear();
+        await expect(verify({ provider: { kind: "opencode" }, seal })).rejects.toMatchObject({
+          message: expect.stringContaining("runner_remote_provider_artifact_incompatible"), failureCheck: "opencode_verifier_failed" });
+        expect(execute.mock.calls.some(([request]) => String(request.args?.[1]).includes("paperclip-pack-check"))).toBe(true);
+        expect(ranOpenCode()).toBe(true);
+        // Nor does it satisfy another ACPX scope or the whole pack.
+        for (const provider of [{ kind: "acpx" as const, agent: "codex" }, undefined]) {
+          execute.mockClear();
+          await verify({ ...(provider ? { provider } : {}), seal }).catch(() => {});
+          expect(execute.mock.calls.some(([request]) => String(request.args?.[1]).includes("paperclip-pack-check"))).toBe(true);
+        }
+      } finally { await cleanup(); }
+    });
+
+    it("keeps full-pack verification (no provider) running the OpenCode binary and failing on the placeholder", async () => {
+      try {
+        const { verify, ranOpenCode } = await pack({ opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER });
+        await expect(verify()).rejects.toMatchObject({ failureCheck: "opencode_verifier_failed" });
+        expect(ranOpenCode()).toBe(true);
+      } finally { await cleanup(); }
+    });
+
+    it("fails a wrong OpenCode version only for OpenCode and the whole pack", async () => {
+      try {
+        const { expected, verify } = await pack({ opencodeCommand: "#!/bin/sh\necho 0.0.1\n" });
+        await expect(verify({ provider: { kind: "opencode" } })).rejects.toMatchObject({ failureCheck: "opencode_version" });
+        await expect(verify()).rejects.toMatchObject({ failureCheck: "opencode_version" });
+        await expect(verify({ provider: { kind: "acpx", agent: "claude" } })).resolves.toEqual(expected);
+      } finally { await cleanup(); }
+    });
+
+    it("checks each ACPX agent's own package pins only", async () => {
+      try {
+        const claudeBroken = await pack({ packageVersions: { "@agentclientprotocol/claude-agent-acp": "9.9.9" } });
+        await expect(claudeBroken.verify({ provider: { kind: "acpx", agent: "claude" } }))
+          .rejects.toMatchObject({ failureCheck: "package_version:@agentclientprotocol/claude-agent-acp" });
+        await expect(claudeBroken.verify({ provider: { kind: "acpx", agent: "codex" } })).resolves.toEqual(claudeBroken.expected);
+        await expect(claudeBroken.verify({ provider: { kind: "opencode" } })).resolves.toEqual(claudeBroken.expected);
+        const claudeMissing = await pack({ packageVersions: { "@agentclientprotocol/claude-agent-acp": null } });
+        await expect(claudeMissing.verify({ provider: { kind: "acpx", agent: "claude" } }))
+          .rejects.toMatchObject({ failureCheck: "package_version:@agentclientprotocol/claude-agent-acp" });
+        await expect(claudeMissing.verify({ provider: { kind: "acpx", agent: "codex" } })).resolves.toEqual(claudeMissing.expected);
+        const codexBroken = await pack({ packageVersions: { "@agentclientprotocol/codex-acp": null } });
+        await expect(codexBroken.verify({ provider: { kind: "acpx", agent: "codex" } }))
+          .rejects.toMatchObject({ failureCheck: "package_version:@agentclientprotocol/codex-acp" });
+        await expect(codexBroken.verify({ provider: { kind: "acpx", agent: "claude" } })).resolves.toEqual(codexBroken.expected);
+        await expect(codexBroken.verify()).rejects.toMatchObject({ failureCheck: "package_version:@agentclientprotocol/codex-acp" });
+      } finally { await cleanup(); }
+    });
+
+    it("counts each verification outcome by scope, provider and check without changing the error", async () => {
+      resetProviderPackMetricsForTest();
+      try {
+        const { verify } = await pack({ opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER });
+        await verify({ provider: { kind: "acpx", agent: "claude" } });
+        const error = await verify({ provider: { kind: "opencode" } }).catch(failure => failure);
+        expect(error).toMatchObject({ failureCheck: "opencode_verifier_failed" });
+        await verify().catch(() => {});
+        expect(providerPackProbeCounts()).toEqual(expect.arrayContaining([
+          { scope: "runtime", provider: "acpx:claude", outcome: "ok", check: "none", count: 1 },
+          { scope: "runtime", provider: "opencode", outcome: "incompatible", check: "opencode_verifier_failed", count: 1 },
+          { scope: "full", provider: "all", outcome: "incompatible", check: "opencode_verifier_failed", count: 1 },
+        ]));
+      } finally { resetProviderPackMetricsForTest(); await cleanup(); }
+    });
+  });
 });
