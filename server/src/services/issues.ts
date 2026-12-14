@@ -12464,6 +12464,17 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Direct withdrawals (including plugin updates) can bypass the policy
+        // transition. Discard only a pending cycle, never a recorded decision.
+        if (
+          receiptExisting.status === "in_review" &&
+          (patch.status === "in_progress" || patch.status === "todo") &&
+          parseObject(
+            patch.executionState === undefined ? receiptExisting.executionState : patch.executionState,
+          ).status === "pending"
+        ) {
+          patch.executionState = null;
+        }
         if (
           (receiptExisting.status === "done" || receiptExisting.status === "cancelled") &&
           patch.status &&
@@ -13560,6 +13571,15 @@ export function issueService(db: Db) {
         });
       }
 
+      // Both checkout paths write in_progress directly. Test the old row in
+      // the atomic update so a concurrent status change cannot clear a cycle.
+      const reviewWithdrawal = expectedStatuses.includes("in_review")
+        ? {
+            executionState: sql`case
+              when ${issues.status} = 'in_review' and ${issues.executionState}->>'status' = 'pending' then null
+              else ${issues.executionState} end`,
+          }
+        : {};
       const sameRunAssigneeCondition = checkoutRunId
         ? and(
             eq(issues.assigneeAgentId, agentId),
@@ -13598,6 +13618,7 @@ export function issueService(db: Db) {
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
+            ...reviewWithdrawal,
             startedAt: now,
             updatedAt: now,
             ...(expectedStatuses.includes("blocked") ? {
@@ -13726,6 +13747,7 @@ export function issueService(db: Db) {
             executionAgentNameKey: null,
             executionLockedAt: now,
             status: "in_progress",
+            ...reviewWithdrawal,
             updatedAt: now,
           };
           if (current.status !== "in_progress") {
