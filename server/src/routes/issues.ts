@@ -3,6 +3,7 @@ import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
+import { logWakeError } from "../services/deferred-execution-wait.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
@@ -11,7 +12,7 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
+import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
@@ -32,12 +33,17 @@ import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../serv
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import { withConversationReadState } from "../services/agent-chat-read-state.js";
-import { markIssueReadSchema } from "@paperclipai/shared";
+import {
+  DEFAULT_AGENT_HANDOFF_DENY_PATTERNS,
+  agentHandoffDenyMessage,
+  markIssueReadSchema,
+  matchAgentHandoffDenyPattern,
+} from "@paperclipai/shared";
 import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
-import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, isMonitorOnlyExecutionPolicyBody, summarizeIssueMonitor } from "../services/issue-monitors.js";
+import type { IssueExecutionState, IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -76,8 +82,12 @@ import { deliverConversationComments, heldConversationComments, isConversation }
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
+import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
+import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
+import { REVIEWED_SHA_RELAXED_ACTIVITY_ACTION } from "../services/reviewed-sha-relax.js";
 import { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "@paperclipai/shared";
 import {
   validateExecutionReconciliation,
@@ -90,6 +100,8 @@ import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { loadStageParticipantLoads } from "../services/stage-participant-loads.js";
+import { loadReviewEscalationManager } from "../services/review-escalation-manager.js";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
 import {
@@ -111,7 +123,6 @@ import {
   issueAccessGrants,
   issueComments,
   issueDocuments,
-  issueExecutionDecisions,
   issueRelations,
   issueRecoveryActions,
   issueThreadInteractions,
@@ -149,6 +160,7 @@ import {
   resolveIssueRecoveryActionSchema,
   retryWorkspaceExportSchema,
   recoverWorkspaceSchema,
+  attestExecutionDecisionReviewedShaSchema,
   taskRetrySchema,
   resumeWorkspaceFinalizationSchema,
   confirmNativeControllerStoppedSchema,
@@ -409,6 +421,7 @@ import {
 } from "../services/issue-hierarchy.js";
 import {
   authorizationDeniedDetails,
+  type AuthorizationDecision,
   issueReadSqlCondition,
   projectReadSqlCondition,
 } from "../services/authorization.js";
@@ -429,12 +442,28 @@ import {
 } from "../services/company-search-rate-limit.js";
 import {
   applyIssueExecutionPolicyTransition,
+  FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  completionReviewStageEntry,
+  finalStageApprovalOutcome,
+  getRequiredExecutionStages,
+  hasRemovedRequiredExecutionStages,
   assertExpectedExecutionStageMatch,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
+  withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
+import { configuredReviewGuidance } from "../services/native-runtime/configured-review-guidance.js";
+import {
+  assertAgentExecutionPolicyStagesNotRemoved,
+  assertAgentExecutionPolicyStagesSatisfied,
+  loadHydratedLegacyCycleDecisionIds,
+} from "../services/issue-execution-policy-guards.js";
+import {
+  attestIssueExecutionDecisionReviewedSha,
+  recordIssueExecutionDecision,
+} from "../services/issue-execution-decisions.js";
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
@@ -585,7 +614,7 @@ type ActivityExecutionParticipant = Pick<
   "type" | "agentId" | "userId"
 >;
 type ExecutionStageWakeContext = {
-  wakeRole: "reviewer" | "approver" | "executor";
+  wakeRole: "reviewer" | "approver" | "executor" | "manager";
   stageId: string | null;
   stageType: ParsedExecutionState["currentStageType"];
   currentParticipant: ParsedExecutionState["currentParticipant"];
@@ -1505,6 +1534,8 @@ const ISSUE_WAKE_DIAGNOSTIC_KNOWN_REASONS = new Set([
   "issue_assigned",
   "issue_blockers_resolved",
   "issue_blocker_stalled",
+  "issue_blocker_cancelled",
+  "issue_terminal_blocker_stranded",
   "issue_commented",
   "issue_comment_mentioned",
   "issue_dependencies_blocked",
@@ -2885,9 +2916,8 @@ async function queueResolvedInteractionContinuationWakeup(input: {
       },
     })
     .catch((err) =>
-      logger.warn(
+      logWakeError(logger, err,
         {
-          err,
           issueId: input.issue.id,
           interactionId: input.interaction.id,
           agentId: input.issue.assigneeAgentId,
@@ -2991,6 +3021,10 @@ function buildExecutionStageWakeup(input: {
   interruptedRunId: string | null;
   requestedByActorType: "user" | "agent";
   requestedByActorId: string;
+  /** The issue's agent assignee after the update, when there is one. */
+  assigneeAgentId?: string | null;
+  /** The issue's status after the update, when known. */
+  issueStatus?: string;
 }) {
   const { issueId, previousState, nextState, interruptedRunId } = input;
   if (!nextState) return null;
@@ -3047,10 +3081,17 @@ function buildExecutionStageWakeup(input: {
   }
 
   if (nextState.status === "changes_requested") {
-    const agentId =
+    const returnAgentId =
       nextState.returnAssignee?.type === "agent"
         ? (nextState.returnAssignee.agentId ?? null)
         : null;
+    // Exhausted agent review rounds hand the issue to the return assignee's
+    // manager instead of the return assignee (see issue-execution-policy).
+    const escalatedToManager =
+      !!input.assigneeAgentId &&
+      !!returnAgentId &&
+      input.assigneeAgentId !== returnAgentId;
+    const agentId = escalatedToManager ? input.assigneeAgentId! : returnAgentId;
     const becameChangesRequested =
       previousState?.status !== "changes_requested" ||
       previousState?.lastDecisionId !== nextState.lastDecisionId ||
@@ -3058,12 +3099,20 @@ function buildExecutionStageWakeup(input: {
         previousState?.returnAssignee ?? null,
         nextState.returnAssignee ?? null,
       );
+    // An exhausted loop with no agent manager blocks the issue on a human;
+    // the unblock owner acts, not the return assignee.
+    if (input.issueStatus === "blocked") return null;
     if (!agentId || !becameChangesRequested) return null;
 
+    const reason = escalatedToManager
+      ? "execution_review_loop_escalated"
+      : "execution_changes_requested";
     const executionStage = buildExecutionStageWakeContext({
       state: nextState,
-      wakeRole: "executor",
-      allowedActions: ["address_changes", "resubmit"],
+      wakeRole: escalatedToManager ? "manager" : "executor",
+      allowedActions: escalatedToManager
+        ? ["rescope", "reassign_to_return_assignee", "cancel"]
+        : ["address_changes", "resubmit"],
     });
 
     return {
@@ -3071,7 +3120,7 @@ function buildExecutionStageWakeup(input: {
       wakeup: {
         source: "assignment" as const,
         triggerDetail: "system" as const,
-        reason: "execution_changes_requested",
+        reason,
         payload: {
           issueId,
           mutation: "update",
@@ -3083,7 +3132,58 @@ function buildExecutionStageWakeup(input: {
         contextSnapshot: {
           issueId,
           taskId: issueId,
-          wakeReason: "execution_changes_requested",
+          wakeReason: reason,
+          source: "issue.execution_stage",
+          executionStage,
+          ...(interruptedRunId ? { interruptedRunId } : {}),
+        },
+      },
+    };
+  }
+
+  // Final-stage approval of a review the executor requested without marking
+  // the work complete: the issue is handed back so the executor can finish
+  // delivery (merge, release, verification) and close it.
+  if (
+    nextState.status === "completed" &&
+    nextState.lastDecisionOutcome === "approved" &&
+    finalStageApprovalOutcome(nextState).kind === "hand_back" &&
+    previousState?.status === "pending"
+  ) {
+    const agentId =
+      nextState.returnAssignee?.type === "agent"
+        ? (nextState.returnAssignee.agentId ?? null)
+        : null;
+    if (!agentId) return null;
+
+    const executionStage = buildExecutionStageWakeContext({
+      state: {
+        ...nextState,
+        currentStageId: previousState.currentStageId,
+        currentStageType: previousState.currentStageType,
+      },
+      wakeRole: "executor",
+      allowedActions: [...FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS],
+    });
+
+    return {
+      agentId,
+      wakeup: {
+        source: "assignment" as const,
+        triggerDetail: "system" as const,
+        reason: "issue_assigned",
+        payload: {
+          issueId,
+          mutation: "update",
+          executionStage,
+          ...(interruptedRunId ? { interruptedRunId } : {}),
+        },
+        requestedByActorType: input.requestedByActorType,
+        requestedByActorId: input.requestedByActorId,
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          wakeReason: "issue_assigned",
           source: "issue.execution_stage",
           executionStage,
           ...(interruptedRunId ? { interruptedRunId } : {}),
@@ -3839,6 +3939,65 @@ async function agentWakeHeldByWorkspace(db: Db, input: {
 /** How long a Retry answer waits for admission before it reports the saved request as accepted. */
 const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 
+// APP-790/APP-799: one structured security event per denied tasks:assign
+// decision, so Loki can alert on an actor that keeps assigning outside its
+// grants. Field names are shared with authz.project_write_workspace.denied
+// (APP-827) so one LogQL shape covers both; the Loki alert parses them, so do
+// not rename them. Every field is an id or an enum picked explicitly: never the
+// request body, the issue title or description, the assignment scope object or
+// decision.explanation. Allowed decisions log nothing.
+export const TASKS_ASSIGN_DENIED_EVENT = "authz.tasks_assign.denied";
+
+const LOGGABLE_OPAQUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+// Ids in the assignment scope can come from the request (assigneeUserId and
+// some assigneeAgentId inputs are unvalidated strings), and actor.runId is
+// copied verbatim from X-Paperclip-Run-Id for agent keys. Only well-formed ids
+// enter the security event; anything else is logged as null.
+export function loggableUuid(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || value !== value.trim() || !isUuidLike(value)) return null;
+  return value;
+}
+
+export function loggableOpaqueId(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !LOGGABLE_OPAQUE_ID_RE.test(value)) return null;
+  return value;
+}
+
+function logTasksAssignDenied(
+  actor: Request["actor"],
+  companyId: string,
+  scope: {
+    issueId?: string | null;
+    projectId?: string | null;
+    parentIssueId?: string | null;
+    assigneeAgentId?: string | null;
+    assigneeUserId?: string | null;
+  } | undefined,
+  decision: AuthorizationDecision,
+) {
+  const actorAgentId = actor.type === "agent" ? loggableUuid(actor.agentId) : null;
+  const actorUserId = actor.type === "board" ? loggableOpaqueId(actor.userId) : null;
+  logger.warn({
+    event: TASKS_ASSIGN_DENIED_EVENT,
+    action: "tasks:assign",
+    companyId: loggableUuid(companyId),
+    actorType: actor.type,
+    actorId: actorAgentId ?? actorUserId,
+    actorAgentId,
+    actorUserId,
+    runId: loggableUuid(actor.runId),
+    targetAssigneeAgentId: loggableUuid(scope?.assigneeAgentId),
+    targetAssigneeUserId: loggableOpaqueId(scope?.assigneeUserId),
+    issueId: loggableUuid(scope?.issueId),
+    parentIssueId: loggableUuid(scope?.parentIssueId),
+    projectId: loggableUuid(scope?.projectId),
+    reason: decision.reason,
+    code: decision.code ?? null,
+    grantPermissionKey: decision.grant?.permissionKey ?? null,
+  }, "tasks assign denied");
+}
+
 export function issueRoutes(
   db: Db,
   storage: StorageService,
@@ -4328,6 +4487,7 @@ export function issueRoutes(
       const ancestor = await svc.findOpenAncestorCreatedByAgent(
         source.id,
         assigneeAgentId,
+        { delegatingAgentId: req.actor.agentId },
       );
       if (ancestor) return null;
     }
@@ -4914,7 +5074,11 @@ export function issueRoutes(
       outcome: "cancelled",
       resolutionNote,
     });
-    if (!resolved) return activeRecoveryAction;
+    // Another writer (e.g. the terminal-transition settlement) may have
+    // settled it first; report what is active now, not the stale snapshot.
+    if (!resolved) {
+      return recoveryActionsSvc.getActiveForIssue(input.issue.companyId, input.issue.id);
+    }
 
     await logActivity(db, {
       companyId: input.issue.companyId,
@@ -5482,7 +5646,39 @@ export function issueRoutes(
       scope: assignmentScope ?? null,
     });
     if (decision.allowed) return;
+    logTasksAssignDenied(req.actor, companyId, assignmentScope, decision);
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  /**
+   * Refuse an agent's hand-off of a CI rerun or release retry to a user. The
+   * step owner reruns its own checks; the board's inbox holds only steps that
+   * need a human. Board and user actors are never affected. Patterns come from
+   * Instance → General `agentHandoffDenyPatterns` (absent = defaults, [] = off).
+   * An unreadable settings row falls back to the defaults, so the guard stays on.
+   */
+  async function assertAgentHandoffToUserAllowed(
+    req: Request,
+    input: { assigneeUserId: string | null | undefined; title: string | null | undefined; description: string | null | undefined },
+  ) {
+    if (req.actor.type !== "agent" || !input.assigneeUserId) return;
+    let patterns: readonly string[] = DEFAULT_AGENT_HANDOFF_DENY_PATTERNS;
+    try {
+      const configured = (await instanceSettings.getGeneral()).agentHandoffDenyPatterns;
+      if (Array.isArray(configured)) patterns = configured;
+    } catch (error) {
+      logger.warn({ err: error }, "agent hand-off guard: instance settings unreadable; using default patterns");
+    }
+    const match = matchAgentHandoffDenyPattern(input, patterns);
+    if (!match) return;
+    throw unprocessable(agentHandoffDenyMessage(match), {
+      code: "agent_handoff_ci_rerun_refused",
+      field: match.field,
+      matchedText: match.matchedText,
+      pattern: match.pattern,
+      ownerRole: match.ownerRole,
+      howTo: "Re-run a check (board-handoff / delivery-chain skill)",
+    });
   }
 
   async function assertCanReuseCreatedIssue(req: Request, issue: typeof issueRows.$inferSelect) {
@@ -6185,8 +6381,10 @@ export function issueRoutes(
       return false;
     }
     if (req.actor.source === "agent_jwt" && req.actor.runId &&
-        issue.assigneeAgentId === null && issue.assigneeUserId) {
-      const run = await heartbeat.getRun(req.actor.runId);
+        issue.assigneeAgentId !== actorAgentId &&
+        (issue.assigneeAgentId !== null || issue.assigneeUserId)) {
+      // Handoff fences live in the server-owned execution evidence.
+      const run = await heartbeat.getRun(req.actor.runId, { includeExecutionEvidence: true });
       if (run?.agentId === actorAgentId) assertHandedOffRunTaskOwnership(run, issue);
     }
     // Task-watchdog runs receive a scoped *grant* to mutate issues inside the
@@ -7523,7 +7721,16 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: {
+      resumeIntent?: boolean;
+      /**
+       * The transition closes the issue (`done` or `cancelled`). A blocked
+       * issue whose unresolved blockers are all cancelled may be closed: those
+       * blockers never resolve it, and closing is what its owner was asked to
+       * decide (APP-1133). Resuming still needs a re-point or clear first.
+       */
+      closing?: boolean;
+    } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7572,7 +7779,12 @@ export function issueRoutes(
 
     if (issue.status === "blocked") {
       const readiness = await svc.getDependencyReadiness(issue.id);
-      if (readiness.unresolvedBlockerCount > 0) {
+      const cancelledBlockerIds = new Set(readiness.cancelledBlockerIssueIds ?? []);
+      const unresolvedBlockerIds = readiness.unresolvedBlockerIssueIds ?? [];
+      const onlyCancelledBlockersRemain = unresolvedBlockerIds.length > 0
+        && unresolvedBlockerIds.length === readiness.unresolvedBlockerCount
+        && unresolvedBlockerIds.every((blockerId) => cancelledBlockerIds.has(blockerId));
+      if (readiness.unresolvedBlockerCount > 0 && !(options.closing === true && onlyCancelledBlockersRemain)) {
         res.status(409).json({
           error: "Issue follow-up blocked by unresolved blockers",
           details: {
@@ -7778,6 +7990,7 @@ export function issueRoutes(
     recoveryAction: NonNullable<
       Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
     >;
+    sourceIssueStatus?: string | null;
   }) {
     const returnOwnerAgentId = input.recoveryAction.returnOwnerAgentId;
     if (
@@ -7815,7 +8028,8 @@ export function issueRoutes(
       );
     }
     if (
-      parseIssueExecutionState(input.issue.executionState)?.status === "pending"
+      parseIssueExecutionState(input.issue.executionState)?.status === "pending" &&
+      input.sourceIssueStatus !== "in_review"
     ) {
       throw conflict(
         "Safe recovery hand-back cannot bypass a pending execution review or approval stage",
@@ -7973,7 +8187,9 @@ export function issueRoutes(
    * something the other assumed it had, the chain of blocked issues grows,
    * and no one tells the human. Humans are unaffected, and closed ancestors
    * do not count — re-engaging the creator of finished work is normal.
-   * Self-assigned decomposition is not delegation back to another agent.
+   * Self-assigned decomposition is not delegation back to another agent, and
+   * a manager planning work down to its own report (e.g. a report's filed
+   * finding planned back to that report) is not a cycle either.
    */
   async function assertNoAgentDelegationCycle(input: {
     actorType: string;
@@ -7987,6 +8203,7 @@ export function issueRoutes(
     const ancestor = await svc.findOpenAncestorCreatedByAgent(
       input.parentIssueId,
       input.assigneeAgentId,
+      { delegatingAgentId: input.actorAgentId },
     );
     if (!ancestor) return;
     throw conflict(
@@ -9166,7 +9383,7 @@ export function issueRoutes(
     ]));
     const listFilters: IssueFilters = {
       readCondition, touchedByUserId: userId, touchedCandidates: "participation", inboxArchivedByUserId: userId,
-      status: INBOX_MINE_ISSUE_STATUS_FILTER, listProjection: "index",
+      status: INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, listProjection: "index",
       sortField: "updated", sortDir: "desc", limit: 100,
       includeRoutineExecutions: true, includeLiveDescendantSummary: true,
     };
@@ -11103,9 +11320,12 @@ export function issueRoutes(
               // An automatic no-replay disposition is final until new evidence
               // arrives. Keep the supported evidence API usable without a dialog.
               assertBoard(req);
+              const preservesPendingStage =
+                sourceIssueStatus === "in_review" &&
+                parseIssueExecutionState(lockedIssue.executionState)?.status === "pending";
               if (
                 activeRecoveryAction ||
-                sourceIssueStatus !== "todo" ||
+                (sourceIssueStatus !== "todo" && !preservesPendingStage) ||
                 outcome !== "restored"
               ) {
                 throw conflict(
@@ -11147,7 +11367,12 @@ export function issueRoutes(
           && activeRecoveryAction.evidence.reason === "controller_process_space_unverified"
           && (!executionReconciliation?.controllerStopped || !executionReconciliation.controllerAuthorityDigest))
           throw conflict("Confirm the original controller and provider stopped and review their action outcomes before resolving this hold.");
-        const workspaceRetry = outcome === "restored" && sourceIssueStatus === "todo"
+        const hasPendingGovernedStage =
+          parseIssueExecutionState(lockedIssue.executionState)?.status === "pending";
+        const restoresTaskExecution =
+          sourceIssueStatus === "todo" ||
+          (hasPendingGovernedStage && sourceIssueStatus === "in_review");
+        const workspaceRetry = outcome === "restored" && restoresTaskExecution
           ? await prepareRestrictedWorkspaceRetry(tx as unknown as Db, lockedIssue, activeRecoveryAction)
           : null;
         if (workspaceRetry) assertBoard(req);
@@ -11291,7 +11516,7 @@ export function issueRoutes(
             sourceRunId: activeRecoveryAction.evidence.runId, decision: executionReconciliation,
             controllerContainment: { actionId, actorId: actor.actorId } });
         } else if (
-          sourceIssueStatus === "todo" &&
+          restoresTaskExecution &&
           requiresExecutionReconciliation(activeRecoveryAction.cause)
         ) {
           assertBoard(req);
@@ -11405,7 +11630,7 @@ export function issueRoutes(
           });
           const safeHandBack =
             outcome === "restored" &&
-            sourceIssueStatus === "todo" &&
+            restoresTaskExecution &&
             activeRecoveryAction.returnOwnerAgentId != null &&
             lockedIssue.assigneeAgentId ===
               activeRecoveryAction.returnOwnerAgentId;
@@ -11414,6 +11639,7 @@ export function issueRoutes(
               req,
               issue: lockedIssue,
               recoveryAction: activeRecoveryAction,
+              sourceIssueStatus,
             });
           } else {
             await requireRecoverySourceMutationAuthority(req, lockedIssue);
@@ -11456,7 +11682,11 @@ export function issueRoutes(
             const executionPolicy = normalizeIssueExecutionPolicy(
               lockedIssue.executionPolicy ?? null,
             );
+            const lockedExecutionState = parseIssueExecutionState(
+              lockedIssue.executionState,
+            );
             const transition = applyIssueExecutionPolicyTransition({
+              ...(await loadStageParticipantLoads(tx as unknown as Db, lockedIssue.companyId, executionPolicy)),
               issue: lockedIssue,
               policy: executionPolicy,
               previousPolicy: executionPolicy,
@@ -11468,6 +11698,7 @@ export function issueRoutes(
               },
               allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
               commentBody: resolutionNote ?? null,
+              linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(tx as unknown as Db, lockedIssue, resolutionNote),
             });
             Object.assign(updateFields, transition.patch);
             if (transition.decision) {
@@ -11481,22 +11712,32 @@ export function issueRoutes(
                   "Execution policy decision patch is missing executionState",
                 );
               }
-              updateFields.executionState = {
-                ...nextExecutionState,
-                lastDecisionId: decisionId,
-              };
-              await tx.insert(issueExecutionDecisions).values({
+              const typedNextExecutionState = nextExecutionState as IssueExecutionState;
+              const hydratedCycleDecisionIds =
+                typedNextExecutionState.cycleDecisionIds === undefined
+                  ? await loadHydratedLegacyCycleDecisionIds(tx as unknown as Db, {
+                      companyId: lockedIssue.companyId,
+                      issueId: lockedIssue.id,
+                      executionState: lockedExecutionState,
+                      policy: executionPolicy,
+                    })
+                  : undefined;
+              updateFields.executionState = withRecordedExecutionDecision(
+                typedNextExecutionState,
+                decisionId,
+                hydratedCycleDecisionIds,
+              );
+              await recordIssueExecutionDecision(tx as unknown as Db, {
                 id: decisionId,
                 companyId: lockedIssue.companyId,
                 issueId: lockedIssue.id,
+                issueIdentifier: lockedIssue.identifier ?? null,
                 stageId: transition.decision.stageId,
                 stageType: transition.decision.stageType,
-                actorAgentId: actor.agentId ?? null,
-                actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
-                createdByRunId: actor.runId ?? null,
-              });
+                actor,
+              }, postCommitActivityPublications);
             }
           }
 
@@ -11513,6 +11754,8 @@ export function issueRoutes(
                   tx,
                   postCommitActivityPublications,
                   postCommitIssueActions,
+                  // This route records its own outcome for the action below.
+                  { callerResolvesRecoveryActionId: activeRecoveryAction.id },
                 )
               : await svc.update(
                   id,
@@ -11526,7 +11769,7 @@ export function issueRoutes(
 
         const recordedOutcome = controllerContainment ? "restored" :
           outcome === "restored" &&
-          issue.status === "todo" &&
+          (issue.status === "todo" || (hasPendingGovernedStage && issue.status === "in_review")) &&
           activeRecoveryAction.returnOwnerAgentId != null &&
           issue.assigneeAgentId === activeRecoveryAction.returnOwnerAgentId
             ? "handed_back"
@@ -11623,7 +11866,9 @@ export function issueRoutes(
         }
       } else if (
         !executionReconciliation &&
-        sourceIssueStatus === "todo" &&
+        (sourceIssueStatus === "todo" ||
+          (sourceIssueStatus === "in_review" &&
+            parseIssueExecutionState(result.issue.executionState)?.status === "pending")) &&
         result.issue.assigneeAgentId &&
         (existing.status !== result.issue.status ||
           existing.assigneeAgentId !== result.issue.assigneeAgentId)
@@ -11649,9 +11894,8 @@ export function issueRoutes(
             },
           });
         } catch (err) {
-          logger.warn(
+          logWakeError(logger, err,
             {
-              err,
               issueId: result.issue.id,
               agentId: result.issue.assigneeAgentId,
             },
@@ -12459,6 +12703,45 @@ export function issueRoutes(
       });
 
       res.status(result.created ? 201 : 200).json(doc);
+    },
+  );
+
+  // Fill a missing Reviewed-SHA on an approved stage decision. Only the
+  // decision's own actor may attest; there is no board or admin override,
+  // because the attestation speaks for what that reviewer reviewed.
+  router.post(
+    "/issues/:id/execution-decisions/:decisionId/reviewed-sha",
+    validate(attestExecutionDecisionReviewedShaSchema),
+    async (req, res) => {
+      const id = req.params.id as string;
+      const issue = await getAccessibleResource(
+        req,
+        res,
+        svc.getById(id),
+        "Issue not found",
+      );
+      if (!issue) return;
+      // Current issue access policy applies before the original-actor check:
+      // a reviewer whose access was revoked must not attest, nor read the
+      // decision back. The assignee run lock is deliberately not applied, as
+      // the reviewer is normally not the issue's assignee.
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
+      if (!(await assertIssueWriteInfluenceAllowed(req, res, issue))) return;
+      const decisionId = String(req.params.decisionId ?? "");
+      if (!isUuidLike(decisionId)) {
+        res.status(404).json({ error: "Execution decision not found on this issue" });
+        return;
+      }
+      const decision = await attestIssueExecutionDecisionReviewedSha(db, {
+        companyId: issue.companyId,
+        issueId: issue.id,
+        issueIdentifier: issue.identifier ?? null,
+        decisionId,
+        reviewedSha: req.body.reviewedSha,
+        comment: req.body.comment,
+        actor: getActorInfo(req),
+      });
+      res.json(decision);
     },
   );
 
@@ -14069,6 +14352,11 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      await assertAgentHandoffToUserAllowed(req, {
+        assigneeUserId: rawCreateBody.assigneeUserId,
+        title: createBody.title,
+        description: createBody.description,
+      });
       await assertIssueEnvironmentSelection(
         companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14124,6 +14412,8 @@ export function issueRoutes(
         originRunId: createBody.originRunId ?? actor.runId,
         originIdentityContextId: req.actor.identityContextId ?? null,
         executionPolicy,
+        // Only a board user may explicitly opt out of the project's default stages with `executionPolicy: null`.
+        skipProjectDefaultExecutionStages: req.actor.type === "board" && createBody.executionPolicy === null,
         ...(sourceTrust ? { sourceTrust } : {}),
         createdByAgentId: actor.agentId,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -14515,6 +14805,11 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      await assertAgentHandoffToUserAllowed(req, {
+        assigneeUserId: createBody.assigneeUserId as string | null | undefined,
+        title: createBody.title as string | null | undefined,
+        description: createBody.description as string | null | undefined,
+      });
       await assertIssueEnvironmentSelection(
         parent.companyId,
         createBody.executionWorkspaceSettings?.environmentId,
@@ -14562,6 +14857,8 @@ export function issueRoutes(
         ...(taskBridgeOriginForActor(req) ?? {}),
         id: issueId,
         executionPolicy,
+        // Only a board user may explicitly opt out of the project's default stages with `executionPolicy: null`.
+        skipProjectDefaultExecutionStages: req.actor.type === "board" && createBody.executionPolicy === null,
         ...(currentSerializedChild
           ? {
               status: "blocked",
@@ -14764,6 +15061,11 @@ export function issueRoutes(
             assigneeUserId: childBody.assigneeUserId ?? null,
           });
         }
+        await assertAgentHandoffToUserAllowed(req, {
+          assigneeUserId: childBody.assigneeUserId,
+          title: childBody.title,
+          description: childBody.description,
+        });
         await assertIssueEnvironmentSelection(
           sourceIssue.companyId,
           childBody.executionWorkspaceSettings?.environmentId,
@@ -15408,7 +15710,10 @@ export function issueRoutes(
    */
   async function assertNativeRunKeepsOwnExecutionLock(
     req: Request,
-    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
+    issue: Parameters<typeof completionReviewStageEntry>[0] & {
+      companyId: string; parentId: string | null; checkoutRunId: string | null; executionRunId: string | null;
+      conversationAgentId?: string | null; conversationUserId?: string | null;
+    },
     requestedStatus: unknown = req.body.status,
     options: { allowStageApproval?: boolean } = {},
   ): Promise<"defer_final_status" | undefined> {
@@ -15436,13 +15741,17 @@ export function issueRoutes(
         blockedByIssueIds: req.body.blockedByIssueIds, parentIssueId: issue.parentId,
       });
     }
-    throw nativeRunStatusReportedByFinish(requestedStatus);
+    const entersConfiguredReviewStage = parseIssueExecutionState(issue.executionState)?.status !== "pending" &&
+      completionReviewStageEntry(issue, req.actor.agentId).kind === "starts";
+    throw nativeRunStatusReportedByFinish(requestedStatus, { entersConfiguredReviewStage });
   }
 
-  function nativeRunStatusReportedByFinish(requestedStatus: unknown) {
+  function nativeRunStatusReportedByFinish(requestedStatus: unknown, { entersConfiguredReviewStage = false } = {}) {
     return conflict(
       "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
-        "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+        (entersConfiguredReviewStage
+          ? configuredReviewGuidance + ' To wait on a scheduled monitor, report "yielded" with continuation.kind "monitor". '
+          : "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. ") +
         "Use paperclip_block for a blocker. Paperclip sets the task status from that report.",
       { code: "native_run_status_reported_by_finish", requestedStatus },
     );
@@ -15547,6 +15856,23 @@ export function issueRoutes(
       )) {
         throw unprocessable("expectedExecutionPolicy requires a policy-only update");
       }
+      // Administrative close is a board decision; the policy's stages exist to
+      // gate agent completion, so no agent (or delegated MCP client) may skip them.
+      if (req.body.skipExecutionPolicy === true) {
+        if (req.actor.type !== "board" || req.actor.source === "mcp_oauth") {
+          throw forbidden("Only a board user can close a task without its execution policy");
+        }
+        if (req.body.status !== "done" && req.body.status !== "cancelled") {
+          throw unprocessable('skipExecutionPolicy requires status "done" or "cancelled"', {
+            code: "administrative_close_status_required",
+          });
+        }
+        if (typeof req.body.comment !== "string" || !req.body.comment.trim()) {
+          throw unprocessable("skipExecutionPolicy requires a comment explaining the administrative close", {
+            code: "administrative_close_comment_required",
+          });
+        }
+      }
       const id = req.params.id as string;
       const existing = await getAccessibleResource(
         req,
@@ -15557,6 +15883,21 @@ export function issueRoutes(
       if (!existing) return;
       if (!(await assertIssueReadAllowed(req, res, existing))) return;
       const nativeStageApproval = await assertNativeRunKeepsOwnExecutionLock(req, existing, req.body.status, { allowStageApproval: true });
+      // A cancel that names its replacement re-points the issues it blocks.
+      // The service applies the dependency rules (no cycles or self-blocks);
+      // the route checks that the caller may see the replacement at all.
+      if (req.body.replacementIssueId !== undefined) {
+        if (req.body.status !== "cancelled" || existing.status === "cancelled") {
+          throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
+            code: "replacement_requires_cancel",
+          });
+        }
+        const replacement = await svc.getById(req.body.replacementIssueId);
+        if (!replacement || replacement.companyId !== existing.companyId) {
+          throw unprocessable("Replacement issue must belong to the same company");
+        }
+        if (!(await assertIssueReadAllowed(req, res, replacement))) return;
+      }
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
       )) {
@@ -15577,7 +15918,7 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
-        ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
+        ["status", "decision", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
 
       assertNoAgentHostWorkspaceCommandMutation(
@@ -15635,6 +15976,7 @@ export function issueRoutes(
         : null;
       const {
         comment: commentBody,
+        decision: requestedDecision,
         commentClientRequestId,
         commentKvLabels: rawCommentKvLabels,
         commentSchemaBlocks: rawCommentSchemaBlocks,
@@ -15647,6 +15989,7 @@ export function issueRoutes(
         resume: resumeRequested,
         interrupt: interruptRequested,
         deferWakeForGoal,
+        skipExecutionPolicy,
         hiddenAt: hiddenAtRaw,
         expectedExecutionPolicy,
         expectedExecutionStageId,
@@ -15869,12 +16212,15 @@ export function issueRoutes(
         req.body.reviewPolicy !== existing.reviewPolicy;
       const reviewVerdictRequested =
         existing.status === "in_review" &&
-        (updateFields.status === "done" || updateFields.status === "cancelled");
+        (updateFields.status === "done" ||
+          updateFields.status === "cancelled" ||
+          requestedDecision === "approve");
       const mcpReviewSensitiveMutation = mcpParticipationChange;
       const reviewPolicySensitiveMutationRequested =
         mcpReviewSensitiveMutation || req.body.reviewPolicy !== undefined ||
         updateFields.status === "done" ||
-        updateFields.status === "cancelled";
+        updateFields.status === "cancelled" ||
+        requestedDecision === "approve";
       if (
         (reviewVerdictRequested || reviewPolicyChangeRequested) &&
         existing.reviewPolicy != null &&
@@ -15895,7 +16241,8 @@ export function issueRoutes(
       if (
         (reopenRequested === true ||
           resumeRequested === true ||
-          Array.isArray(req.body.blockedByIssueIds)) &&
+          Array.isArray(req.body.blockedByIssueIds) ||
+          req.body.replacementIssueId !== undefined) &&
         (await assertLowTrustControlPlaneDenied(
           req,
           res,
@@ -15937,6 +16284,7 @@ export function issueRoutes(
         reopenRequested || resumeRequested === true;
       const recoveryRelevantSourceMutationRequested =
         req.body.status !== undefined ||
+        req.body.decision !== undefined ||
         normalizedAssigneeAgentId !== undefined ||
         req.body.assigneeUserId !== undefined ||
         Array.isArray(req.body.blockedByIssueIds) ||
@@ -15972,7 +16320,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          closing: isClosedIssueStatus(updateFields.status as string),
+        }))
       ) {
         return;
       }
@@ -16037,11 +16387,13 @@ export function issueRoutes(
         return;
       }
       let interruptedRunId: string | null = null;
+      let ownRunStageHandoff = false;
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(existing);
       const isAgentWorkUpdate =
         req.actor.type === "agent" &&
         (Object.keys(updateFields).length > 0 ||
+          requestedDecision !== undefined ||
           rawChannelPatch !== undefined ||
           rawKvLabelsPatch !== undefined ||
           reviewRequest !== undefined ||
@@ -16153,8 +16505,20 @@ export function issueRoutes(
         }
       }
       if (req.body.executionPolicy !== undefined) {
+        // A body that only carries `monitor` schedules or clears a wait. It
+        // merges onto the stored policy, as the native set_task_monitor tool
+        // does, so a review participant can wait on CI without replacing the
+        // policy and dissolving the review stage it is pending on. A
+        // snapshot-guarded update keeps its full-replacement contract.
+        const monitorOnlyPolicy =
+          expectedExecutionPolicy === undefined &&
+          isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
         updateFields.executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(req.body.executionPolicy),
+          normalizeIssueExecutionPolicy(
+            monitorOnlyPolicy && existing.executionPolicy
+              ? { ...existing.executionPolicy, monitor: req.body.executionPolicy.monitor }
+              : req.body.executionPolicy,
+          ),
           actor.actorType,
         );
       }
@@ -16194,10 +16558,56 @@ export function issueRoutes(
         existing.assigneeAgentId,
         req.body.executionPolicy !== undefined && monitorChanged,
       );
+      const existingExecutionState = parseIssueExecutionState(
+        existing.executionState,
+      );
+      const reopeningFromTerminal =
+        (existing.status === "done" || existing.status === "cancelled") &&
+        typeof updateFields.status === "string" &&
+        updateFields.status !== "done" &&
+        updateFields.status !== "cancelled";
+      const currentCycleExecutionState = reopeningFromTerminal
+        ? null
+        : existingExecutionState;
+      const agentRemovingExecutionPolicyStages =
+        req.actor.type === "agent" &&
+        req.body.executionPolicy !== undefined &&
+        hasRemovedRequiredExecutionStages(
+          previousExecutionPolicy,
+          nextExecutionPolicy,
+        ).length > 0;
+      // APP-3751: a manager may turn requireReviewedSha off on an issue that
+      // owns no PR; the guard decides and returns the relaxed stage ids.
+      let reviewedShaRelaxedStageIds: string[] | null = null;
+      if (req.actor.type === "agent" && req.body.executionPolicy !== undefined) {
+        reviewedShaRelaxedStageIds =
+          (await assertAgentExecutionPolicyStagesNotRemoved(db, {
+            companyId: existing.companyId,
+            issueId: existing.id,
+            previousPolicy: previousExecutionPolicy,
+            nextPolicy: nextExecutionPolicy,
+            executionState: currentCycleExecutionState,
+            stageWaiver: { actorAgentId: actor.agentId, commentBody },
+            reviewedShaRelax: actor.agentId
+              ? {
+                  actorAgentId: actor.agentId,
+                  reason: commentBody,
+                  assigneeAgentId: existing.assigneeAgentId ?? null,
+                  returnAssignee: currentCycleExecutionState?.returnAssignee ?? null,
+                }
+              : undefined,
+          })).relaxedStageIds;
+      }
 
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
         : applyIssueExecutionPolicyTransition({
+        ...(await loadStageParticipantLoads(db, existing.companyId, nextExecutionPolicy)),
+        ...(await loadReviewEscalationManager(db, {
+          companyId: existing.companyId,
+          executionState: existing.executionState,
+          actorAgentId: actor.agentId,
+        })),
         issue: existing,
         policy: nextExecutionPolicy,
         previousPolicy: previousExecutionPolicy,
@@ -16205,6 +16615,7 @@ export function issueRoutes(
           typeof updateFields.status === "string"
             ? updateFields.status
             : undefined,
+        decision: requestedDecision,
         requestedAssigneePatch: {
           assigneeAgentId: normalizedAssigneeAgentId,
           assigneeUserId:
@@ -16218,8 +16629,13 @@ export function issueRoutes(
         },
         allowBoardOverride: req.actor.type === "board" && req.actor.source !== "mcp_oauth",
         commentBody,
+        linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, existing, commentBody, {
+          title: updateFields.title,
+          description: updateFields.description,
+        }),
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated: monitorPresentInBody || monitorChanged,
+        administrativeClose: skipExecutionPolicy === true,
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
@@ -16229,10 +16645,21 @@ export function issueRoutes(
             "Execution policy decision patch is missing executionState",
           );
         }
-        transition.patch.executionState = {
-          ...nextExecutionState,
-          lastDecisionId: decisionId,
-        };
+        const typedNextExecutionState = nextExecutionState as IssueExecutionState;
+        const hydratedCycleDecisionIds =
+          typedNextExecutionState.cycleDecisionIds === undefined
+            ? await loadHydratedLegacyCycleDecisionIds(db, {
+                companyId: existing.companyId,
+                issueId: existing.id,
+                executionState: currentCycleExecutionState,
+                policy: nextExecutionPolicy,
+              })
+            : undefined;
+        transition.patch.executionState = withRecordedExecutionDecision(
+          typedNextExecutionState,
+          decisionId,
+          hydratedCycleDecisionIds,
+        );
       }
       if (expectedExecutionPolicy !== undefined && (
         (transition.patch.status !== undefined && transition.patch.status !== existing.status) ||
@@ -16244,18 +16671,64 @@ export function issueRoutes(
       Object.assign(updateFields, transition.patch);
       let deferredNativeStageApproval = false;
       if (nativeStageApproval === "defer_final_status") {
-        // Only the final stage's approval is deferred. Anything else this
-        // request would do (an intermediate approval that hands the task to the
-        // next participant, or no decision at all) keeps the ordinary refusal.
-        const finalApproval = transition.decision?.outcome === "approved" && updateFields.status === "done" &&
-          (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
-          transition.patch.assigneeUserId === undefined;
-        if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+        // Only the final stage's approval is deferred, whether it closes the
+        // task or (fork APP-306) hands delivery back to the executor. Anything
+        // else this request would do (an intermediate approval that hands the
+        // task to the next participant, or no decision at all) keeps the
+        // ordinary refusal. The run's paperclip_finish report applies the
+        // outcome, re-deriving it with finalStageApprovalOutcome.
+        const approvedState = parseIssueExecutionState(transition.patch.executionState);
+        const outcome = finalStageApprovalOutcome(approvedState);
+        const finalApproval = transition.decision?.outcome === "approved" && approvedState?.status === "completed" && (
+          outcome.kind === "close"
+            ? updateFields.status === "done" &&
+              (transition.patch.assigneeAgentId === undefined || transition.patch.assigneeAgentId === existing.assigneeAgentId) &&
+              transition.patch.assigneeUserId === undefined
+            : updateFields.status === outcome.status &&
+              transition.patch.assigneeAgentId === outcome.assigneePatch.assigneeAgentId &&
+              transition.patch.assigneeUserId === outcome.assigneePatch.assigneeUserId);
+        if (!finalApproval) {
+          if (transition.decision?.outcome === "approved" && approvedState?.status === "pending") {
+            throw conflict(
+              "Another required review or approval stage follows this one, so this approval cannot set the task status. " +
+                "Retry PATCH /api/issues/{id} for this task with {\"decision\":\"approve\",\"comment\":\"<your decision and the evidence you checked>\"} and omit \"status\"; " +
+                "that records your decision and hands the task to the next stage. Then report this run with paperclip_finish.",
+              { code: "native_run_status_reported_by_finish", requestedStatus: req.body.status },
+            );
+          }
+          throw nativeRunStatusReportedByFinish(req.body.status);
+        }
+        // Keep the status and the assignee: either would release this run's
+        // execution lock before it reports, and the task stays in review.
         delete updateFields.status;
+        delete updateFields.assigneeAgentId;
+        delete updateFields.assigneeUserId;
         deferredNativeStageApproval = true;
       }
 
       const nextStatus = updateFields.status ?? existing.status;
+      const plannedNextExecutionState =
+        updateFields.executionState !== undefined
+          ? parseIssueExecutionState(updateFields.executionState)
+          : existingExecutionState;
+      const requiredStagesPolicy =
+        getRequiredExecutionStages(nextExecutionPolicy).length > 0
+          ? nextExecutionPolicy
+          : previousExecutionPolicy;
+      const agentCompletingGatedIssue =
+        req.actor.type === "agent" &&
+        getRequiredExecutionStages(requiredStagesPolicy).length > 0 &&
+        (nextStatus === "done" ||
+          plannedNextExecutionState?.status === "completed");
+      if (agentCompletingGatedIssue) {
+        await assertAgentExecutionPolicyStagesSatisfied(db, {
+          companyId: existing.companyId,
+          issueId: existing.id,
+          policy: requiredStagesPolicy,
+          executionState: currentCycleExecutionState,
+          pendingDecision: transition.decision ?? null,
+        });
+      }
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
       const completesTaskOrFinalStage =
         (updateFields.status === "done" && existing.status !== "done") ||
@@ -16295,10 +16768,23 @@ export function issueRoutes(
             )
           : [];
       if (updateFields.unblockDescriptor && nextStatus !== "blocked") {
-        throw unprocessable("unblockDescriptor requires blocked status");
+        throw unprocessable(
+          nextStatus === "in_review"
+            ? "unblockDescriptor requires blocked status. To wait on an external condition (such as CI) " +
+                "while the task stays in review, keep it in_review and schedule an issue monitor with " +
+                "`executionPolicy.monitor` (send `executionPolicy: { monitor: { nextCheckAt, notes } }`); " +
+                "the monitor wakes the assignee when it is due."
+            : "unblockDescriptor requires blocked status",
+        );
       }
       const descriptor = updateFields.unblockDescriptor ?? null;
-      if (descriptor && typeof descriptor === "object") {
+      // A review loop that exhausts its rounds with no agent manager blocks
+      // the issue on its responsible human; the server built that descriptor,
+      // so the requester-identity checks below do not apply to it.
+      const workflowDescriptor =
+        transition.workflowBlocked === true &&
+        descriptor === transition.patch.unblockDescriptor;
+      if (descriptor && typeof descriptor === "object" && !workflowDescriptor) {
         const owner = descriptor.owner;
         if (
           req.actor.type === "agent" &&
@@ -16354,7 +16840,9 @@ export function issueRoutes(
       }
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
-      if (enteringBlocked) {
+      // The workflow-built descriptor is itself the unblock path; only a
+      // caller-requested block needs evidence that it can be unblocked.
+      if (enteringBlocked && !workflowDescriptor) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -16492,6 +16980,17 @@ export function issueRoutes(
         );
       }
       if (assigneeWillChange && !transition.workflowControlledAssignment) {
+        // Review and approval stages move issues to users through the workflow;
+        // only an agent's own hand-off is checked here.
+        if (nextAssigneeUserId && nextAssigneeUserId !== existing.assigneeUserId) {
+          await assertAgentHandoffToUserAllowed(req, {
+            assigneeUserId: nextAssigneeUserId,
+            title: updateFields.title === undefined ? existing.title : (updateFields.title as string | null),
+            description: updateFields.description === undefined
+              ? existing.description
+              : (updateFields.description as string | null),
+          });
+        }
         if (!isAgentReturningIssueToCreator) {
           await assertCanAssignTasks(req, existing.companyId, {
             issueId: existing.id,
@@ -16588,7 +17087,8 @@ export function issueRoutes(
       }
 
       // Only this request may finish a mutation that intentionally stops its
-      // own run (for example handing work to a signoff reviewer).
+      // own run (for example an agent key reassigning its own task). An
+      // execution-stage handoff from the caller's own run does not stop it.
       const issueMutationStopId = randomUUID();
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
         await stopRunnerGoalForOwnershipChange({
@@ -16598,26 +17098,44 @@ export function issueRoutes(
         });
         const runToStopForReassignment = await resolveActiveIssueRun(existing) ??
           await resolveQueuedOutgoingAssigneeRun(existing);
+        // The run making this request is the current assignee's own run on
+        // this issue, so stopping it would cancel the caller mid-request.
+        const isCallerOwnIssueRun =
+          req.actor.type === "agent" &&
+          req.actor.source === "agent_jwt" &&
+          req.actor.agentId === existing.assigneeAgentId &&
+          !!runToStopForReassignment &&
+          runToStopForReassignment.id === req.actor.runId &&
+          runToStopForReassignment.agentId === req.actor.agentId &&
+          runToStopForReassignment.companyId === existing.companyId &&
+          runToStopForReassignment.contextSnapshot?.issueId === existing.id;
         // The run handing its own task to a person finishes its turn instead of
         // cancelling itself. Native and legacy alike: the reassignment clears
         // the execution lock, the native tool binding and finalizer stop acting
         // for a task the run no longer owns, and later REST mutations from the
         // outgoing run are rejected (assertHandedOffRunTaskOwnership).
         const isHumanSelfHandoff =
-          req.actor.type === "agent" &&
-          req.actor.source === "agent_jwt" &&
+          isCallerOwnIssueRun &&
           nextAssigneeAgentId === null &&
           typeof nextAssigneeUserId === "string" &&
-          req.actor.agentId === existing.assigneeAgentId &&
-          (runToStopForReassignment?.runtimeMode === "legacy" || runToStopForReassignment?.runtimeMode === "native") &&
-          runToStopForReassignment.id === req.actor.runId &&
-          runToStopForReassignment.agentId === req.actor.agentId &&
-          runToStopForReassignment.companyId === existing.companyId &&
-          runToStopForReassignment.contextSnapshot?.issueId === existing.id;
+          (runToStopForReassignment?.runtimeMode === "legacy" || runToStopForReassignment?.runtimeMode === "native");
+        // The execution policy moved ownership to a stage participant (for
+        // example done -> in_review for the reviewer). The handing-off run
+        // finishes its turn instead of being cancelled. The update marks the
+        // run as handed off in the same commit, and assertHandedOffRunTaskOwnership
+        // then refuses its further writes to this issue; a native run's tool
+        // binding also requires current assignment. The participant's wake
+        // defers behind this run and is promoted when the run releases the
+        // issue.
+        const isOwnStageHandoff =
+          isCallerOwnIssueRun &&
+          transition.workflowControlledAssignment === true &&
+          nextAssigneeAgentId !== req.actor.agentId;
+        if (runToStopForReassignment && isOwnStageHandoff) ownRunStageHandoff = true;
         // Record the native hand-off on the run before the task changes, so the
         // run's terminal fence accepts the task it gave away. A failed update
         // leaves the record unused: the fence also requires the person to own it.
-        if (isHumanSelfHandoff && runToStopForReassignment.runtimeMode === "native" &&
+        if (isHumanSelfHandoff && runToStopForReassignment?.runtimeMode === "native" &&
             !await recordNativeHumanSelfHandoff(db, { companyId: existing.companyId, runId: runToStopForReassignment.id,
               agentId: runToStopForReassignment.agentId, issueId: existing.id, assigneeUserId: nextAssigneeUserId as string })) {
           // The run is no longer the running native run of this task: do not
@@ -16627,7 +17145,7 @@ export function issueRoutes(
             runId: runToStopForReassignment.id,
           });
         }
-        if (runToStopForReassignment && !isHumanSelfHandoff) {
+        if (runToStopForReassignment && !isHumanSelfHandoff && !isOwnStageHandoff) {
           let cancelled: Awaited<ReturnType<typeof heartbeat.cancelRun>> = null;
           try {
             cancelled = await heartbeat.cancelRun(
@@ -16844,6 +17362,7 @@ export function issueRoutes(
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
+        actorRunHandsOffIssue: ownRunStageHandoff,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
       };
       const shouldCollectCompletionPublication =
@@ -16989,6 +17508,7 @@ export function issueRoutes(
         transition.decision && decisionId ? transition.decision : null;
       let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
         null;
+      let waivedExecutionPolicyStageIds: string[] = [];
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -17011,7 +17531,9 @@ export function issueRoutes(
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        agentCompletingGatedIssue ||
+        agentRemovingExecutionPolicyStages;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -17030,6 +17552,68 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            if (
+              agentCompletingGatedIssue ||
+              agentRemovingExecutionPolicyStages
+            ) {
+              const lockedIssue = await svc.getByIdForUpdate(id, tx);
+              if (!lockedIssue) return null;
+              const lockedPreviousPolicy = normalizeIssueExecutionPolicy(
+                lockedIssue.executionPolicy ?? null,
+              );
+              const lockedNextPolicy =
+                updateFields.executionPolicy !== undefined
+                  ? normalizeIssueExecutionPolicy(updateFields.executionPolicy)
+                  : lockedPreviousPolicy;
+              const lockedReopeningFromTerminal =
+                (lockedIssue.status === "done" ||
+                  lockedIssue.status === "cancelled") &&
+                typeof updateFields.status === "string" &&
+                updateFields.status !== "done" &&
+                updateFields.status !== "cancelled";
+              const lockedCycleExecutionState = lockedReopeningFromTerminal
+                ? null
+                : parseIssueExecutionState(lockedIssue.executionState);
+              if (agentRemovingExecutionPolicyStages) {
+                const guardResult = await assertAgentExecutionPolicyStagesNotRemoved(
+                  tx as unknown as Db,
+                  {
+                    companyId: lockedIssue.companyId,
+                    issueId: lockedIssue.id,
+                    previousPolicy: lockedPreviousPolicy,
+                    nextPolicy: lockedNextPolicy,
+                    executionState: lockedCycleExecutionState,
+                    stageWaiver: { actorAgentId: actor.agentId, commentBody },
+                    reviewedShaRelax: actor.agentId
+                      ? {
+                          actorAgentId: actor.agentId,
+                          reason: commentBody,
+                          assigneeAgentId: lockedIssue.assigneeAgentId ?? null,
+                          returnAssignee: lockedCycleExecutionState?.returnAssignee ?? null,
+                        }
+                      : undefined,
+                  },
+                );
+                waivedExecutionPolicyStageIds = guardResult.waivedStageIds;
+                reviewedShaRelaxedStageIds = guardResult.relaxedStageIds;
+              }
+              if (agentCompletingGatedIssue) {
+                const lockedRequiredPolicy =
+                  getRequiredExecutionStages(lockedNextPolicy).length > 0
+                    ? lockedNextPolicy
+                    : lockedPreviousPolicy;
+                await assertAgentExecutionPolicyStagesSatisfied(
+                  tx as unknown as Db,
+                  {
+                    companyId: lockedIssue.companyId,
+                    issueId: lockedIssue.id,
+                    policy: lockedRequiredPolicy,
+                    executionState: lockedCycleExecutionState,
+                    pendingDecision: decision ?? null,
+                  },
+                );
+              }
+            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
@@ -17068,18 +17652,17 @@ export function issueRoutes(
             }
 
             if (decision && decisionId) {
-              await tx.insert(issueExecutionDecisions).values({
+              await recordIssueExecutionDecision(tx as unknown as Db, {
                 id: decisionId,
                 companyId: updated.companyId,
                 issueId: updated.id,
+                issueIdentifier: updated.identifier ?? null,
                 stageId: decision.stageId,
                 stageType: decision.stageType,
-                actorAgentId: actor.agentId ?? null,
-                actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: decision.outcome,
                 body: decision.body,
-                createdByRunId: actor.runId ?? null,
-              });
+                actor,
+              }, postCommitActivityPublications);
             }
 
             if (shouldRelayStop) {
@@ -17090,6 +17673,28 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
+            if (waivedExecutionPolicyStageIds.length > 0) {
+              await logActivity(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  actorType: actor.actorType,
+                  actorId: actor.actorId,
+                  agentId: actor.agentId,
+                  runId: actor.runId,
+                  agentApiKeyId: actor.agentApiKeyId,
+                  action: EXECUTION_POLICY_STAGE_WAIVED_ACTION,
+                  entityType: "issue",
+                  entityId: updated.id,
+                  details: {
+                    identifier: updated.identifier,
+                    stageIds: waivedExecutionPolicyStageIds,
+                    commentId: transactionalComment?.id ?? null,
+                  },
+                },
+                postCommitActivityPublications,
+              );
+            }
 
             return updated;
           });
@@ -17345,6 +17950,44 @@ export function issueRoutes(
           ...issueResponse,
           activeRecoveryAction: null,
         };
+      }
+      if (reviewedShaRelaxedStageIds) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: REVIEWED_SHA_RELAXED_ACTIVITY_ACTION,
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            stageIds: reviewedShaRelaxedStageIds,
+            reason: commentBody,
+          },
+        });
+      }
+      if (skipExecutionPolicy === true) {
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.execution_policy_bypassed",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            identifier: issue.identifier,
+            status: issue.status,
+            previousStatus: existing.status,
+            previousExecutionStateStatus: existingExecutionState?.status ?? null,
+            previousStageId: existingExecutionState?.currentStageId ?? null,
+          },
+        });
       }
       if (!persistReviewActivityTransactionally)
         await logActivity(db, {
@@ -17847,17 +18490,28 @@ export function issueRoutes(
         existing.status === "in_review" &&
         issue.status === "todo" &&
         req.body.status !== undefined;
+      const wakeAssigneeLeavingBlocked = shouldWakeAssigneeLeavingBlocked({
+        previousStatus: existing.status,
+        nextStatus: issue.status,
+        statusRequested: req.body.status !== undefined || reopened,
+        actorAgentId: actor.actorType === "agent" ? actor.agentId : null,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+      });
       const previousExecutionState = parseIssueExecutionState(
         existing.executionState,
       );
       const nextExecutionState = parseIssueExecutionState(issue.executionState);
-      const executionStageWakeup = buildExecutionStageWakeup({
+      // A deferred native approval's hand-back wakes the executor when the
+      // run's finish report applies it, not while the task is still in review.
+      const executionStageWakeup = deferredNativeStageApproval ? null : buildExecutionStageWakeup({
         issueId: issue.id,
         previousState: previousExecutionState,
         nextState: nextExecutionState,
         interruptedRunId,
         requestedByActorType: actor.actorType,
         requestedByActorId: actor.actorId,
+        assigneeAgentId: issue.assigneeAgentId ?? null,
+        issueStatus: issue.status,
       });
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
@@ -17996,7 +18650,9 @@ export function issueRoutes(
         if (
           !assigneeChanged &&
           (statusChangedFromBacklog ||
-            statusChangedFromBlockedToTodo ||
+            // A review stage that just started already wakes its participant.
+            (wakeAssigneeLeavingBlocked &&
+              (issue.status === "todo" || !executionStageWakeup)) ||
             statusChangedFromClosedToTodo ||
             userResumedFromReviewToTodo) &&
           issue.assigneeAgentId &&
@@ -18046,6 +18702,7 @@ export function issueRoutes(
               issueAtCommentStart: existing,
               reopened,
               currentStatus: issue.status,
+              previousStatus: existing.status,
             });
 
           if (
@@ -18297,8 +18954,8 @@ export function issueRoutes(
               });
             })
             .catch((err) =>
-              logger.warn(
-                { err, issueId: issue.id, agentId },
+              logWakeError(logger, err,
+                { issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
               ),
             );
@@ -18537,8 +19194,8 @@ export function issueRoutes(
             contextSnapshot: { issueId: issue.id, source: "issue.checkout" },
           })
           .catch((err) =>
-            logger.warn(
-              { err, issueId: issue.id },
+            logWakeError(logger, err,
+              { issueId: issue.id },
               "failed to wake assignee on issue checkout",
             ),
           );
@@ -19274,9 +19931,8 @@ export function issueRoutes(
             },
           })
           .catch((err) =>
-            logger.warn(
+            logWakeError(logger, err,
               {
-                err,
                 issueId: issue.id,
                 interactionId: interaction.id,
                 agentId: interaction.addresseeAgentId,
@@ -21090,6 +21746,7 @@ export function issueRoutes(
       let fastResponseEnqueued = false;
       if (shouldAutoApproveReviewComment) {
         const transition = applyIssueExecutionPolicyTransition({
+          ...(await loadStageParticipantLoads(db, currentIssue.companyId, currentExecutionPolicy)),
           issue: currentIssue,
           policy: currentExecutionPolicy,
           requestedStatus: "done",
@@ -21099,6 +21756,7 @@ export function issueRoutes(
             userId: actor.actorType === "user" ? actor.actorId : null,
           },
           commentBody: req.body.body,
+          linkedPullRequests: await linkedPullRequestsForReviewedShaWaiver(db, currentIssue, req.body.body),
         });
         const decisionId = transition.decision ? randomUUID() : null;
         if (decisionId) {
@@ -21108,10 +21766,21 @@ export function issueRoutes(
               "Execution policy decision patch is missing executionState",
             );
           }
-          transition.patch.executionState = {
-            ...nextExecutionState,
-            lastDecisionId: decisionId,
-          };
+          const typedNextExecutionState = nextExecutionState as IssueExecutionState;
+          const hydratedCycleDecisionIds =
+            typedNextExecutionState.cycleDecisionIds === undefined
+              ? await loadHydratedLegacyCycleDecisionIds(db, {
+                  companyId: currentIssue.companyId,
+                  issueId: currentIssue.id,
+                  executionState: currentExecutionState,
+                  policy: currentExecutionPolicy,
+                })
+              : undefined;
+          transition.patch.executionState = withRecordedExecutionDecision(
+            typedNextExecutionState,
+            decisionId,
+            hydratedCycleDecisionIds,
+          );
         }
 
         issueBeforeCommentDecision = currentIssue;
@@ -21152,6 +21821,26 @@ export function issueRoutes(
         const postCommitIssueActions: IssuePostCommitAction[] = [];
         try {
           txResult = await db.transaction(async (tx) => {
+            const autoApprovalNextState = parseIssueExecutionState(
+              transition.patch.executionState,
+            );
+            if (
+              actor.actorType === "agent" &&
+              getRequiredExecutionStages(currentExecutionPolicy).length > 0 &&
+              (updatePatch.status === "done" ||
+                autoApprovalNextState?.status === "completed")
+            ) {
+              await assertAgentExecutionPolicyStagesSatisfied(
+                tx as unknown as Db,
+                {
+                  companyId: currentIssue.companyId,
+                  issueId: currentIssue.id,
+                  policy: currentExecutionPolicy,
+                  executionState: currentExecutionState,
+                  pendingDecision: transition.decision ?? null,
+                },
+              );
+            }
             const insertedComment = await svc.addComment(
               id,
               req.body.body,
@@ -21194,18 +21883,17 @@ export function issueRoutes(
             if (!updated) throw new AutoApprovalIssueMissingError();
 
             if (transition.decision && decisionId) {
-              await tx.insert(issueExecutionDecisions).values({
+              await recordIssueExecutionDecision(tx as unknown as Db, {
                 id: decisionId,
                 companyId: updated.companyId,
                 issueId: updated.id,
+                issueIdentifier: updated.identifier ?? null,
                 stageId: transition.decision.stageId,
                 stageType: transition.decision.stageType,
-                actorAgentId: actor.agentId ?? null,
-                actorUserId: actor.actorType === "user" ? actor.actorId : null,
                 outcome: transition.decision.outcome,
                 body: transition.decision.body,
-                createdByRunId: actor.runId ?? null,
-              });
+                actor,
+              }, postCommitActivityPublications);
             }
 
             return { comment: insertedComment, issue: updated };
@@ -21758,8 +22446,8 @@ export function issueRoutes(
               });
             })
             .catch((err) =>
-              logger.warn(
-                { err, issueId: currentIssue.id, agentId },
+              logWakeError(logger, err,
+                { issueId: currentIssue.id, agentId },
                 "failed to wake agent on issue comment",
               ),
             );

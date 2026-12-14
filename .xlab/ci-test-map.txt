@@ -1,0 +1,98 @@
+# Extra test files for pull request checks, read by .xlab/ci_test_map.py
+# from .xlab/ci.sh (CI_TEST_SCOPE=changed).
+#
+# Pull requests run the test files they add or change. A few source files
+# decide behaviour that suites far from them depend on, and import-graph
+# selection is no help there: `vitest --related server/src/services/authorization.ts`
+# picks 1,222 of the 1,855 server test files (about 3.9 h). When a pull request
+# changes a source on the left of a rule, the test files on the right run too
+# (APP-818: PR #136 changed authorization.ts and broke muse-control.test.ts,
+# which nothing selected).
+#
+# Rule: `source... -> test...`, paths and git-style globs relative to the
+# repository root (`*` stays within a directory, `**/` spans any number of
+# them). A rule whose source is not in the tree, or whose glob matches no test
+# file, fails the check, so the map cannot quietly go stale after a rename.
+# Keep a rule to the suites that exercise the decision and mind the cost:
+# the rule below adds 37 files, about 4 minutes (upstream timings).
+
+# Manual checks and passive runner events share a durable quota history.
+server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
+server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts
+
+# The four entry points share one fixture. Part 4 also verifies that stale
+# chat and Board receipts do not suppress recovery for paused assignees.
+server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
+server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
+
+# Authorization decisions and the grants they read.
+server/src/services/authorization.ts server/src/services/access.ts -> server/src/**/*authoriz*.test.ts server/src/**/*authz*.test.ts server/src/**/*permission*.test.ts server/src/**/*access-grant*.test.ts server/src/**/*assign*-routes.test.ts server/src/__tests__/heartbeat-refused-assignment-wake.test.ts server/src/__tests__/muse-control.test.ts
+
+# The runner-e2e reporting-lock proof (tests/runner-e2e/report-lock.json) has to
+# admit the committed lockfile. Upstream refreshes it with a GitHub Actions bot
+# that never runs here, so a pull request that changes pnpm-lock.yaml refreshes
+# the proof itself (APP-1240: the v2026.1117.0 intake changed the lock, and the
+# check failed on every nightly afterwards without any PR seeing it). The
+# runner-e2e suite covers the proof's policy (APP-1274: an input = output proof
+# broke its correction-path fixtures, and only the server check was selected).
+# Two files, a few seconds.
+pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/prepare-report-lock.mjs -> server/scripts/reporting-lock-policy.test.mjs tests/runner-e2e/prepare-report-lock.test.ts
+
+# Nightly-only suite exclusion module and manifest (imported by
+# scripts/run-vitest-stable.mjs and scripts/ci/select-tests.mjs). Changing
+# either runs the PR exclusion and manifest invariant suites (APP-4906).
+scripts/ci/nightly-only-suites.mjs scripts/ci/nightly-only-suites.json -> scripts/__tests__/run-vitest-stable-pr-mode.test.mjs scripts/check-test-budget.test.mjs
+
+# Vitest test-selection graph and its file-input/dependency-review helpers
+# (APP-4906: narrowed out of full scope so source-only edits still run their
+# focused node:test suites with zero workspace builds and no Rust).
+scripts/ci/vitest-selection-graph.mjs scripts/ci/repository-file-inputs.mjs scripts/ci/reviewed-test-dependencies.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-regression.integration.test.mjs
+
+# PR test-selection entry point and its direct eligibility/planning/worker
+# helpers (APP-4906).
+scripts/ci/select-tests.mjs scripts/ci/selection-eligibility.mjs -> scripts/ci/test-selection.integration.test.mjs
+scripts/ci/test-selection-plan.mjs -> scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-workflow.test.mjs
+scripts/ci/select-projects.mjs -> scripts/ci/test-selection-projects.integration.test.mjs scripts/ci/test-selection.integration.test.mjs
+
+# Worktree setup and runtime provisioning scripts (APP-4906: narrowed out of
+# full scope so source-only edits still run their focused node:test suite with
+# zero workspace builds and no Rust).
+scripts/setup-paperclip-worktree.sh scripts/provision-worktree-runtime.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs
+# The issue list, free-text search and issue detail queries, and the database
+# session settings they run with (JIT). The large-fixture test checks the three
+# routes agents call through the 10 s sandbox bridge against a production-sized
+# company (APP-2256: JIT compiles made them time out). One file, about 2 minutes.
+server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client.ts -> server/src/__tests__/issue-routes-large-fixture-cost.test.ts
+
+# Usage-aware routing shares observations with the usage API. Check active
+# and passive providers together when either side of that contract changes.
+server/src/services/ai-connection-router.ts server/src/services/ai-connection-usage.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connection-router.test.ts server/src/services/ai-connection-usage-cache.test.ts server/src/services/ai-usage-poller.test.ts
+server/src/services/satisfied-connection-intents.ts -> server/src/__tests__/already-connected-openai-prompt.test.ts
+packages/adapters/claude-local/src/server/execute.ts packages/adapters/claude-local/src/server/parse.ts -> packages/adapters/claude-local/src/server/execute.auth-classification.test.ts
+
+# The feed, badges and paged issue lists must agree about actionable work.
+server/src/services/attention.ts server/src/services/attention-source-eligibility.ts -> server/src/__tests__/execution-stage-approvals.test.ts server/src/__tests__/issue-terminal-blocker-auto-wake.test.ts server/src/__tests__/issue-blocker-cancelled.test.ts server/src/__tests__/review-attention-classification-equivalence.test.ts server/src/__tests__/attention-service-blockers-and-feed.test.ts server/src/__tests__/attention-service-confirmations.test.ts
+server/src/services/issue-participation-candidates.ts server/src/services/issue-summaries.ts server/src/services/issues.ts -> server/src/__tests__/inbox-mine-routes.test.ts server/src/__tests__/inbox-mine-candidates.test.ts server/src/__tests__/issue-summaries-routes.test.ts
+server/src/services/issue-list-candidates.ts server/src/services/issue-search-candidates.ts server/src/services/task-search-jit.ts -> server/src/__tests__/task-search-jit.test.ts
+
+# Exercise connection reuse, including cross-process locks and token renewal.
+packages/db/src/client.ts -> packages/db/src/dedicated-connection-pool.test.ts packages/db/src/dedicated-connection-admission.test.ts server/src/services/remote-workspace-migration.test.ts server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts
+server/src/services/run-mcp-servers.ts -> server/src/__tests__/run-mcp-servers.test.ts
+
+# Foreground preparation waits for its first project. Cleanup skips a busy project.
+server/src/services/workspace-source-lock.ts -> server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts server/src/__tests__/git-workspace-expiration.test.ts
+
+# The maintenance harness controls synthetic time. Only run the expensive
+# idle-window suite when its harness changes.
+server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts
+server/src/routes/openapi.ts server/src/routes/ai-connections.ts -> server/src/__tests__/openapi-routes.test.ts
+server/src/services/heartbeat/queue.ts -> server/src/services/heartbeat/queue.test.ts
+
+# A deploy can restore the OpenCode placeholder even when postinstall ran in
+# the workspace. Exercise the staged launcher on packaging and pin changes.
+packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/scripts/materialize-opencode-binary.mjs packages/paperclip-runner/scripts/provider-pack-*.mjs packages/paperclip-runner/package.json pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc Dockerfile scripts/create-provider-pack-archive.mjs -> scripts/__tests__/runner-provider-pack-opencode.test.mjs
+
+# Exercise the approved client paths and grant protections when their implementations change.
+server/src/services/ai-connection*.ts server/src/services/*subscription*.ts server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/quota-windows.ts packages/adapters/codex-local/src/**/quota*.ts packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts -> server/src/services/subscription-client-boundary.test.ts
+server/src/services/tool-access/connections/grants.ts server/src/services/runner-subscription-reads.ts -> server/src/__tests__/ai-connections.test.ts
+packages/shared/src/provider-rate-limits.ts packages/paperclip-runner/src/drivers/provider-rate-limits.ts packages/paperclip-runner/runner/crates/runner-core/src/provider_rate_limits.rs -> packages/shared/src/provider-rate-limits.test.ts server/src/services/ai-usage-store.test.ts

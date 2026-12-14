@@ -6,9 +6,11 @@ import type { ChatRunProjectionScope } from "./chat-run-publication-policy.js";
 import { loadNativeChatProgressScopes, reconcileNativeChatProgress } from "./chat-native-progress.js";
 
 type Entry = { id: string; companyId: string; issueId: string; dueAt: number };
-const batchSize = 100;
+const BATCH_SIZE = 100;
 
-export function nativeChatProgressWork(db: Db) {
+// `batchSize` exists so tests can cover batch boundaries without hundreds of runs.
+export function nativeChatProgressWork(db: Db, options: { batchSize?: number } = {}) {
+  const batchSize = options.batchSize ?? BATCH_SIZE;
   async function load(scope?: ChatRunProjectionScope, signal?: AbortSignal): Promise<Entry[]> {
     return (await loadNativeChatProgressScopes(db, scope, signal)).map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0,

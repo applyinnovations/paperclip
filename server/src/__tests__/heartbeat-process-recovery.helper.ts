@@ -9919,13 +9919,25 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       });
       let registered = false;
       let registrationAttempted = false;
+      // Signals the test awaits instead of polling the flags against
+      // vi.waitFor's 1 s default, which a loaded CI shard overran.
+      let signalRegistrationAttempted!: () => void;
+      const registrationAttemptedSignal = new Promise<void>((resolve) => {
+        signalRegistrationAttempted = resolve;
+      });
+      let signalRegistered!: () => void;
+      const registeredSignal = new Promise<void>((resolve) => {
+        signalRegistered = resolve;
+      });
       let providerStarts = 0;
       mockAdapterExecute.mockImplementationOnce(async (input) => {
         context = input as typeof context;
         await registrationGate;
         registrationAttempted = true;
+        signalRegistrationAttempted();
         await context.onCancellationReady?.();
         registered = true;
+        signalRegistered();
         // This is the real engine's next permission check, before buildRuntime.
         if (!context.signal?.aborted) providerStarts += 1;
         await adapterGate;
@@ -9999,7 +10011,9 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         },
       );
       try {
-        await vi.waitFor(async () => {
+        // Wait until the Stop blocks on the held row lock. The test's own
+        // timeout bounds this poll; vi.waitFor's 1 s default does not.
+        for (;;) {
           const [row] = await db.execute<{ count: number }>(sql`
           select count(*)::int as count from pg_stat_activity activity
           where datname = current_database() and ${pid} = any(pg_blocking_pids(activity.pid))
@@ -10007,10 +10021,12 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             and exists (select 1 from pg_locks locks where locks.pid = activity.pid
               and locks.relation = 'heartbeat_runs'::regclass)
         `);
-          expect(row!.count).toBeGreaterThan(0);
-        });
+          if (row!.count > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
         releaseRegistration();
-        await vi.waitFor(() => expect(registrationAttempted).toBe(true));
+        await registrationAttemptedSignal;
+        expect(registrationAttempted).toBe(true);
         // Readiness must remain behind the earlier Stop, without publishing a
         // joinable owner that would deadlock a duplicate Stop on this barrier.
         expect(adapterExecutionControls.has(runId)).toBe(false);
@@ -10022,7 +10038,8 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         const result = await stopping;
         expect(result.error).toBeNull();
         expect(result.run).toMatchObject({ status: "cancelled" });
-        await vi.waitFor(() => expect(registered).toBe(true));
+        await registeredSignal;
+        expect(registered).toBe(true);
         expect(context.signal?.aborted).toBe(true);
         expect(providerStarts).toBe(0);
         releaseAdapter();
@@ -16460,6 +16477,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       "reassigned",
       "revoked_destination",
       "malformed_source",
+      "interaction_without_wake",
       "pending_interaction",
       "pending_approval",
     ] as const)(
@@ -16541,24 +16559,26 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             })
             .where(eq(heartbeatRuns.id, f.runId));
         }
-        if (mode === "pending_interaction")
+        const waitId = randomUUID();
+        if (mode === "pending_interaction" || mode === "interaction_without_wake")
           await db
             .insert(issueThreadInteractions)
             .values({
+              id: waitId,
               companyId: f.companyId,
               issueId: f.issueId,
               kind: "request_confirmation",
               status: "pending",
+              continuationPolicy: mode === "pending_interaction" ? "wake_assignee" : "none",
               sourceRunId: f.runId,
               createdByUserId: "responsible-user",
               payload: { version: 1, prompt: "Review before continuing" },
             });
         if (mode === "pending_approval") {
-          const approvalId = randomUUID();
           await db
             .insert(approvals)
             .values({
-              id: approvalId,
+              id: waitId,
               companyId: f.companyId,
               type: "hire_agent",
               status: "pending",
@@ -16567,7 +16587,23 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             });
           await db
             .insert(issueApprovals)
-            .values({ companyId: f.companyId, issueId: f.issueId, approvalId });
+            .values({ companyId: f.companyId, issueId: f.issueId, approvalId: waitId });
+        }
+        if (mode === "pending_approval" || mode === "pending_interaction") {
+          // The separate human decision owns the next wake even if the chat
+          // receipt is stale. Once resolved, the stale receipt cannot protect it.
+          await db.update(issueComments).set({ body: "Updated request", updatedAt: new Date() })
+            .where(eq(issueComments.id, f.commentId));
+          const held = await heartbeatService(db).reconcileStrandedAssignedIssues();
+          expect(held.escalated).toBe(0);
+          expect(held.continuationRequeued).toBe(0);
+          expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
+          if (mode === "pending_approval") {
+            await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, waitId));
+          } else {
+            await db.update(issueThreadInteractions).set({ status: "accepted" })
+              .where(eq(issueThreadInteractions.id, waitId));
+          }
         }
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();

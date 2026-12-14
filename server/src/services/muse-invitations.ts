@@ -86,7 +86,7 @@ export function museInvitationService(db: Db) {
         });
         scheduleAgentLifecycle(db, created.id);
         return describe(created, database);
-      }));
+      }), { applicationName: "paperclip-muse-invitation-lock" });
     },
   };
 }

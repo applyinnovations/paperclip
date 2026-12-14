@@ -11,6 +11,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueApprovals,
   issueComments,
@@ -53,6 +54,7 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
     await db.delete(issueComments);
     await db.delete(issueRecoveryActions);
     await db.delete(activityLog);
+    await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issueInboxArchives);
@@ -283,6 +285,9 @@ describeEmbeddedPostgres("stalled review decision routes", () => {
         completedStageIds: [],
         lastDecisionId: null,
         lastDecisionOutcome: null,
+        // APP-306: final approval closes the issue only when the executor
+        // handed off with `done`; an `in_review` hand-off returns it to them.
+        completionRequested: true,
       },
     }).where(eq(issues.id, issueId));
     const stageRunId = await seedRun(seeded.companyId, seeded.assigneeAgentId, issueId);

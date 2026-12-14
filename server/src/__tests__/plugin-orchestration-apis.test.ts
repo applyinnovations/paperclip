@@ -3,7 +3,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import {
   activityLog,
   agentWakeupRequests,
@@ -35,6 +36,26 @@ import {
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+
+// Lets one test make the host's heartbeat.wakeup throw a real fault; every
+// other test gets the real heartbeat service.
+const heartbeatWakeupFault = vi.hoisted(() => ({ error: null as Error | null }));
+vi.mock("../services/heartbeat.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
+  return {
+    ...actual,
+    heartbeatService: (...args: Parameters<typeof actual.heartbeatService>) => {
+      const service = actual.heartbeatService(...args);
+      return {
+        ...service,
+        wakeup: (...wakeArgs: Parameters<typeof service.wakeup>) => {
+          if (heartbeatWakeupFault.error) return Promise.reject(heartbeatWakeupFault.error);
+          return service.wakeup(...wakeArgs);
+        },
+      };
+    },
+  };
+});
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -459,6 +480,58 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     await expect(fs.readFile(path.join(root, "WIKI.md"), "utf8")).resolves.toBe("# Wiki\n");
   });
 
+  it("refuses a worker-chosen local-folder root that holds an operator secret", async () => {
+    // APP-37 B2: the worker picks params.path and the host then reads files under
+    // it for the worker, so a root over the approvals key would leak it through RPC.
+    const { companyId } = await seedCompanyAndAgent();
+    const keyDir = await makeLocalRoot();
+    const keyFile = path.join(keyDir, "approvals-app.pem");
+    await fs.writeFile(keyFile, "-----BEGIN PRIVATE KEY-----\nfixture\n");
+    const previous = process.env.PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE;
+    process.env.PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE = keyFile;
+    try {
+      const pluginId = randomUUID();
+      const manifest = {
+        id: "paperclip.local-folders",
+        apiVersion: 1 as const,
+        version: "0.1.0",
+        displayName: "Local Folders",
+        description: "Local folder fixture",
+        author: "Paperclip",
+        categories: ["automation" as const],
+        capabilities: ["local.folders" as const],
+        entrypoints: { worker: "./dist/worker.js" },
+        localFolders: [{ folderKey: "content-root", displayName: "Content root", access: "read" as const }],
+      };
+      await db.insert(plugins).values({
+        id: pluginId,
+        pluginKey: manifest.id,
+        packageName: "@paperclip/plugin-local-folders",
+        version: "0.1.0",
+        manifestJson: manifest,
+        status: "ready",
+      });
+      const services = buildHostServices(db, pluginId, manifest.id, createEventBusStub(), undefined, { manifest });
+
+      for (const root of [keyDir, path.dirname(keyDir)]) {
+        await expect(services.localFolders.configure({
+          companyId,
+          folderKey: "content-root",
+          path: root,
+          access: "read",
+        })).rejects.toThrow("protected host path");
+      }
+      await expect(services.localFolders.readText({
+        companyId,
+        folderKey: "content-root",
+        relativePath: "approvals-app.pem",
+      })).rejects.toThrow("Local folder is not configured or readable");
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE;
+      else process.env.PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE = previous;
+    }
+  });
+
   it("rejects worker local-folder access for undeclared manifest keys", async () => {
     const { companyId } = await seedCompanyAndAgent();
     const pluginId = randomUUID();
@@ -708,7 +781,77 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
         companyId,
         reason: "mission_advance",
       }),
-    ).rejects.toThrow("Issue is blocked by unresolved blockers");
+    ).rejects.toMatchObject({
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Issue is blocked by unresolved blockers",
+      data: {
+        kind: "wake_refused",
+        reason: "blocked_by_unresolved_blockers",
+        issueId: blockedIssueId,
+        blockerIssueIds: [blockerIssueId],
+      },
+    });
+  });
+
+  it("refuses plugin wakeups for an issue whose assignee is paused as a typed agent_not_invokable refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Assigned to a paused agent",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const expected = {
+      name: "PluginWakeRefusedError",
+      code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+      message: "Agent is not invokable in its current state",
+      data: {
+        kind: "wake_refused",
+        reason: "agent_not_invokable",
+        issueId,
+        agentId,
+        agentBlockReason: "paused",
+      },
+    };
+    await expect(
+      services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+    await expect(
+      services.issues.requestWakeups({ issueIds: [issueId], companyId, reason: "mission_advance" }),
+    ).rejects.toMatchObject(expected);
+  });
+
+  it("rethrows a real fault from heartbeat.wakeup instead of turning it into a wake refusal", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Wake hits a connection fault",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: agentId,
+    });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    const fault = new Error("Connection terminated unexpectedly");
+    heartbeatWakeupFault.error = fault;
+    try {
+      const err = await services.issues.requestWakeup({ issueId, companyId, reason: "mission_advance" }).then(
+        () => { throw new Error("expected failure"); },
+        (e: unknown) => e,
+      );
+      expect(err).toBe(fault);
+    } finally {
+      heartbeatWakeupFault.error = null;
+    }
   });
 
   it("narrows orchestration cost summaries by subtree and billing code", async () => {

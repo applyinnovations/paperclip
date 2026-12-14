@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
+import { toPullRequestLiveState } from "../services/execution-stage-approvals.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
 import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
@@ -273,6 +274,88 @@ describeEmbeddedPostgres("GitHub connection event delivery", () => {
     currentTime = new Date(currentTime.getTime() + 6_000);
     await expect(service.pollOnce()).resolves.toMatchObject({ leased: 1, processed: 0, failed: 1 });
     expect(connector.acknowledgeEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops the previous head's CI and mergeability when a push advances the PR head", async () => {
+    const companyId = randomUUID();
+    const applicationId = randomUUID();
+    const connectionId = randomUUID();
+    const grantId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "GHS" });
+    await db.insert(toolApplications).values({
+      id: applicationId, companyId, applicationKey: `github-${randomUUID()}`, name: "GitHub", type: "mcp_http", status: "active",
+    });
+    await db.insert(toolConnections).values({
+      id: connectionId, companyId, applicationId, name: "GitHub", uid: `github-${randomUUID()}`,
+      transport: "mcp_remote", authKind: "oauth", credentialPolicy: "per_user", status: "active", enabled: true,
+      config: { sourceTemplateKey: "github", oauth: { connectorProfile: "github.code" } }, transportConfig: {},
+    });
+    await db.insert(connectionGrants).values({
+      id: grantId, companyId, connectionId, kind: "user", subjectUserId: `github-owner-${randomUUID()}`,
+      status: "active", isDefault: false,
+      providerTenant: {
+        oauth: { strategy: "paperclip_cloud_connector", accessTokenExpiresAt: null },
+        github: {
+          userId: "42", login: "octocat", installationCount: 1, repositoryCount: 1, repositorySelection: "selected",
+          installationIds: ["101"], installationOwnerLogins: ["paperclipai"],
+          repositories: [{ id: "99", fullName: "paperclipai/paperclip", installationId: "101" }], webhookHealth: "healthy",
+        },
+      },
+    });
+    const headA = "a".repeat(40);
+    const headB = "c".repeat(40);
+    const greenChecksForA = {
+      headSha: headA, state: "passing", passed: 2, failed: 0, pending: 0, failedNames: [], pendingNames: [],
+      requiredContexts: ["ci / test"], requiredApprovingReviewCount: 0, approvalGate: "failure", approvalGateRequired: true,
+    };
+    const externalObjectId = randomUUID();
+    await db.insert(externalObjects).values({
+      id: externalObjectId, companyId, providerKey: "github", objectType: "pull_request",
+      externalId: "paperclipai/paperclip#pull/124", statusKey: "open", statusCategory: "open", statusTone: "info",
+      data: { provider: "github", headSha: headA, mergeable: true, mergeableState: "blocked", checks: greenChecksForA, additions: 5 },
+    });
+    // Sanity: before the push, head A's green checks project as current.
+    const [before] = await db.select().from(externalObjects).where(eq(externalObjects.id, externalObjectId));
+    expect(toPullRequestLiveState(before!)).toMatchObject({ headChecksStale: false, checks: { state: "passing" } });
+
+    const pushEvent = (id: string, headSha: string) => ({
+      id, provider: "github" as const, event: "pull_request", action: "synchronize", installationId: "101",
+      repositoryId: "99", createdAt: "2026-09-04T12:00:00.000Z", bindingIds: [`${grantId}_101`],
+      payload: {
+        repository: "paperclipai/paperclip", number: 124, state: "open", merged: false,
+        updatedAt: "2026-09-04T11:59:01.000Z", url: "https://github.com/paperclipai/paperclip/pull/124",
+        headRef: "feature", headSha, baseRef: "master", baseSha: "b".repeat(40),
+      },
+    });
+    const connector = {
+      getCapabilities: vi.fn(async () => ["github.code" as const]),
+      startAuthorization: vi.fn(), claim: vi.fn(), refresh: vi.fn(), revoke: vi.fn(),
+      setWebhookBinding: vi.fn(async () => undefined),
+      leaseEvents: vi.fn(async () => null),
+      acknowledgeEvents: vi.fn(async () => 1),
+    } as unknown as PaperclipCloudConnector;
+    let currentTime = new Date("2026-09-04T12:00:05.000Z");
+    const service = githubConnectionEventService(db, { connector, now: () => currentTime });
+
+    // Same-head event (e.g. label/edit) keeps the head's captured CI.
+    vi.mocked(connector.leaseEvents).mockResolvedValueOnce({ leaseId: "same", events: [pushEvent("same-head", headA)], failedEventIds: [] });
+    await expect(service.pollOnce()).resolves.toMatchObject({ processed: 1 });
+    const [sameHead] = await db.select().from(externalObjects).where(eq(externalObjects.id, externalObjectId));
+    expect(sameHead!.data).toMatchObject({ headSha: headA, mergeable: true, mergeableState: "blocked", checks: greenChecksForA });
+
+    // Push head B: head A's green checks and mergeability must not survive.
+    currentTime = new Date(currentTime.getTime() + 6_000);
+    vi.mocked(connector.leaseEvents).mockResolvedValueOnce({ leaseId: "push", events: [pushEvent("push-head-b", headB)], failedEventIds: [] });
+    await expect(service.pollOnce()).resolves.toMatchObject({ processed: 1 });
+    const [afterPush] = await db.select().from(externalObjects).where(eq(externalObjects.id, externalObjectId));
+    expect(afterPush!.data).toMatchObject({ headSha: headB, additions: 5 });
+    expect(afterPush!.data).not.toHaveProperty("checks");
+    expect(afterPush!.data).not.toHaveProperty("mergeable");
+    expect(afterPush!.data).not.toHaveProperty("mergeableState");
+    // Projected for the approvals board: CI unknown until head B's checks refresh.
+    expect(toPullRequestLiveState(afterPush!)).toMatchObject({
+      headSha: headB, checks: null, mergeable: null, mergeableState: null,
+    });
   });
 
   it.each([false, true, "rollback-race"])("applies installation events once without discarding newer verified access (mode: %s)", async (mode) => {

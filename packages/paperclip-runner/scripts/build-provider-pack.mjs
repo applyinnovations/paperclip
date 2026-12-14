@@ -23,7 +23,7 @@ import { parseProviderPackArguments, materializeCandidateProviderPack, providerP
 import { smokeKimiProviderPack } from "./kimi-provider-pack-smoke.mjs";
 import { smokeAntigravityProviderPack } from "./antigravity-provider-pack-smoke.mjs";
 import { buildNodeStartupTimeout } from "./build-node-startup-timeout.mjs";
-import { writePortableExecutableShim, writePortableCopilotShims } from "./provider-pack-executable-shims.mjs";
+import { writePortableExecutableShim, writePortableCopilotShims, writePortableOpenCodeShim } from "./provider-pack-executable-shims.mjs";
 import { providerPackLibc, removeControllerArtifactsFromProviderPack, removeForeignLibcPackagesFromProviderPack, sha256Tree } from "./provider-pack-runtime-tree.mjs";
 import { packContractDigest } from "./contracts/contract-fingerprints.mjs";
 
@@ -93,10 +93,13 @@ try {
     throw new Error(`pnpm deploy failed with exit code ${deployed.status}`);
   }
   removeControllerArtifactsFromProviderPack(temporaryRoot);
-  const foreignLibcPackages = removeForeignLibcPackagesFromProviderPack(temporaryRoot, providerPackLibc());
+  const libc = providerPackLibc();
+  const foreignLibcPackages = removeForeignLibcPackagesFromProviderPack(temporaryRoot, libc);
   if (foreignLibcPackages.length) {
     process.stderr.write(`Removed ${foreignLibcPackages.length} provider-pack packages built for another libc: ${foreignLibcPackages.join(", ")}\n`);
   }
+
+  writePortableOpenCodeShim(temporaryRoot, { libc });
 
   // Fail the image build if a bridge silently brings back an older/private
   // provider CLI. A direct dependency alone does not deduplicate pnpm's graph.
@@ -183,7 +186,6 @@ try {
     relative(realpathSync(join(temporaryRoot, "node_modules")), realpathSync(claudeExecutable)),
   );
   writePortableExecutableShim(temporaryRoot, "node", "node/bin/node");
-  writePortableExecutableShim(temporaryRoot, "opencode", "opencode-ai/bin/opencode.exe");
   writePortableCopilotShims(temporaryRoot);
   writePortableNodeShim("acpx", "acpx/dist/cli.js");
   writePortableNodeShim("paperclip-runner-copilot-metadata-probe", "../dist/cli/copilot-metadata-probe.js");

@@ -112,6 +112,6 @@ describeDatabase("maintenance observer against PostgreSQL", () => {
           expect(proxy.errors).toEqual([]);
         } finally { socket.destroy(); }
       }
-    } finally { await db.$client.end(); await proxy.stop(); }
+    } finally { await db.$client.end({ timeout: 1 }); await proxy.stop(); }
   });
 });

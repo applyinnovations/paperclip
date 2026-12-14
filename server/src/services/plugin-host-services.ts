@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
+import { getPluginMetricsBridge } from "./plugin-metrics-bridge.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
 import { createLiveRunEventRedactor } from "./live-run-event-redaction.js";
 import { projectInstanceSecretService } from "./project-instance-secrets.js";
@@ -44,6 +45,7 @@ import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { listIssueExecutionDecisions } from "./issue-execution-decisions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -63,6 +65,7 @@ import { pluginManagedRoutineService } from "./plugin-managed-routines.js";
 import { pluginManagedSkillService } from "./plugin-managed-skills.js";
 import {
   assertConfiguredLocalFolder,
+  assertPluginLocalFolderRootAllowed,
   assertWritableConfiguredLocalFolder,
   getStoredLocalFolders,
   deletePluginLocalFolderFile,
@@ -75,10 +78,20 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
-import { logActivity } from "./activity-log.js";
+import { PluginWakeRefusedError } from "./plugin-wake-refusal.js";
+import { isAgentInvokabilityBlockReason } from "./agent-invokability.js";
+import { HttpError } from "../errors.js";
+import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
+import { githubAppWebhookVerifier } from "./github-app-webhooks.js";
+import {
+  listBranchUpdates as listGitHubBranchUpdates,
+  recordPushEvidence as recordGitHubPushEvidence,
+} from "./github-push-provenance.js";
+import { githubApprovalsTokenSource } from "./github-approvals-token.js";
+import { isReservedActivityAction, logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { lookup as dnsLookup } from "node:dns/promises";
+import { resolvePluginFetchHost } from "./plugin-fetch-dns-cache.js";
 import type { IncomingMessage, RequestOptions as HttpRequestOptions } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -102,6 +115,7 @@ import {
   SANDBOX_STARTUP_SPAN_ATTRS,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { recordProviderPluginSpan, type ParsedTraceparent } from "../instrumentation.js";
+import { logWakeError } from "./deferred-execution-wait.js";
 
 // ---------------------------------------------------------------------------
 // SSRF protection for plugin HTTP fetch
@@ -180,7 +194,9 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   try {
     parsed = new URL(urlString);
   } catch {
-    throw new Error(`Invalid URL: ${urlString}`);
+    // The URL is plugin input and may carry `user:pass@` or `?token=`; never
+    // echo it into the host log or the JSON-RPC error (APP-335).
+    throw new Error("Invalid URL passed to http.fetch");
   }
 
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
@@ -195,18 +211,8 @@ async function validateAndResolveFetchUrl(urlString: string): Promise<ValidatedF
   const originalHostname = parsed.hostname.replace(/^\[|\]$/g, ""); // strip IPv6 brackets
   const hostHeader = parsed.host; // includes port if non-default
 
-  // Race the DNS lookup against a timeout to prevent indefinite hangs
-  // when DNS is misconfigured or unresponsive.
-  const dnsPromise = dnsLookup(originalHostname, { all: true });
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(
-      () => reject(new Error(`DNS lookup timed out after ${DNS_LOOKUP_TIMEOUT_MS}ms for ${originalHostname}`)),
-      DNS_LOOKUP_TIMEOUT_MS,
-    );
-  });
-
   try {
-    const results = await Promise.race([dnsPromise, timeoutPromise]);
+    const results = await resolvePluginFetchHost(originalHostname, DNS_LOOKUP_TIMEOUT_MS);
     if (results.length === 0) {
       throw new Error(`DNS resolution returned no results for ${originalHostname}`);
     }
@@ -246,7 +252,14 @@ function buildPinnedRequestOptions(
   target: ValidatedFetchTarget,
   init?: RequestInit,
 ): { options: HttpRequestOptions & { servername?: string }; body: string | undefined } {
-  const headers = new Headers(init?.headers);
+  let headers: Headers;
+  try {
+    headers = new Headers(init?.headers);
+  } catch {
+    // Header validation errors can quote the rejected name or value, which is
+    // often a credential; report the problem without the header (APP-335).
+    throw new Error("Invalid request headers passed to http.fetch");
+  }
   const method = init?.method ?? "GET";
   const body = init?.body === undefined || init?.body === null
     ? undefined
@@ -775,6 +788,9 @@ export function buildHostServices(
     pluginWorkerManager?: PluginWorkerManager;
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
+    githubAppTokens?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
+    githubAppWebhooks?: ReturnType<typeof githubAppWebhookVerifier>;
+    githubApprovalsTokens?: Pick<ReturnType<typeof githubApprovalsTokenSource>, "resolve">;
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
@@ -1071,6 +1087,78 @@ export function buildHostServices(
   };
 
   /**
+   * Check a plugin wake request against the host's wake rules and return the
+   * assignee to wake. Each refusal is a typed {@link PluginWakeRefusedError}
+   * (an expected outcome, logged below `error`), not a plain `Error`. Messages
+   * are unchanged, because deployed plugins match on them.
+   */
+  const assertIssueWakeable = async (
+    companyId: string,
+    issue: { id: string; identifier: string | null; status: string; assigneeAgentId: string | null; projectId: string | null },
+  ): Promise<string> => {
+    const refusal = { issueId: issue.id, issueIdentifier: issue.identifier };
+    if (!issue.assigneeAgentId) {
+      throw new PluginWakeRefusedError("Issue has no assigned agent to wake", { ...refusal, reason: "no_assignee" });
+    }
+    if (["backlog", "done", "cancelled"].includes(issue.status)) {
+      throw new PluginWakeRefusedError(`Issue is not wakeable in status: ${issue.status}`, {
+        ...refusal,
+        reason: "not_wakeable_status",
+        status: issue.status,
+      });
+    }
+    const relations = await issues.getRelationSummaries(issue.id);
+    const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
+    if (unresolvedBlockers.length > 0) {
+      throw new PluginWakeRefusedError("Issue is blocked by unresolved blockers", {
+        ...refusal,
+        reason: "blocked_by_unresolved_blockers",
+        blockerIssueIds: unresolvedBlockers.map((blocker) => blocker.id),
+        blockerIdentifiers: unresolvedBlockers.map((blocker) => blocker.identifier ?? null),
+      });
+    }
+    const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
+      issueId: issue.id,
+      projectId: issue.projectId,
+    });
+    if (budgetBlock) {
+      throw new PluginWakeRefusedError(budgetBlock.reason, { ...refusal, reason: "budget_blocked" });
+    }
+    return issue.assigneeAgentId;
+  };
+
+  /**
+   * Wake an issue's assignee for a plugin. When the heartbeat refuses because
+   * the assignee is not invokable (paused, terminated, pending approval, bad
+   * reporting chain), that is an expected outcome, so it becomes a typed
+   * {@link PluginWakeRefusedError}. The match is on the typed invokability
+   * reason the heartbeat attaches, not the message, which stays unchanged.
+   * Any other error (DB, connection) is a fault and is rethrown as is.
+   */
+  const wakeIssueAssigneeForPlugin = async (
+    issue: { id: string; identifier: string | null },
+    assigneeAgentId: string,
+    opts: Parameters<typeof heartbeat.wakeup>[1],
+  ) => {
+    try {
+      return await heartbeat.wakeup(assigneeAgentId, opts);
+    } catch (err) {
+      const details = err instanceof HttpError && err.status === 409 ? err.details : undefined;
+      const blockReason = details && typeof details === "object"
+        ? (details as { reason?: unknown }).reason
+        : undefined;
+      if (!isAgentInvokabilityBlockReason(blockReason)) throw err;
+      throw new PluginWakeRefusedError((err as Error).message, {
+        reason: "agent_not_invokable",
+        issueId: issue.id,
+        issueIdentifier: issue.identifier,
+        agentId: assigneeAgentId,
+        agentBlockReason: blockReason,
+      });
+    }
+  };
+
+  /**
    * Verify `userId` is an active human member of `companyId` before letting a
    * plugin attribute a mutation to them. Mirrors the authorization bar the
    * web app's own board routes apply — a plugin can only ever attribute an
@@ -1196,8 +1284,7 @@ export function buildHostServices(
         wakeReason: "issue_commented",
         source: `plugin:${pluginKey}`,
       },
-    }).catch((err) => logger.warn({
-      err,
+    }).catch((err) => logWakeError(logger, err, {
       issueId: issue.id,
       interactionId: interaction.id,
       agentId: issue.assigneeAgentId,
@@ -1638,6 +1725,9 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const declaration = getLocalFolderDeclaration(params.folderKey);
+        // The worker chooses this path, and the host then reads files under it
+        // for the worker: refuse roots over operator secrets (APP-37).
+        assertPluginLocalFolderRootAllowed(params.path);
         const existing = await registry.getCompanySettings(pluginId, companyId);
         const existingConfig = getStoredLocalFolders(existing?.settingsJson)[params.folderKey] ?? null;
         await preparePluginLocalFolder({
@@ -1812,6 +1902,76 @@ export function buildHostServices(
       },
     },
 
+    githubApp: {
+      async getInstallationToken(params) {
+        // The host client handler has already pinned companyId to the invocation's company.
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const result = await (options.githubAppTokens ?? githubAppInstallationTokenSource()).resolve(companyId);
+        if (result.status === "not_applicable") return null;
+        if (result.status === "unavailable") throw new Error(result.error);
+        return {
+          token: result.credential.token,
+          expiresAt: result.expiresAt,
+          appId: result.appId,
+          installationId: result.installationId,
+          companyId,
+        };
+      },
+      async verifyWebhook(params) {
+        if (typeof params?.rawBody !== "string" || typeof params.headers !== "object" || params.headers === null) {
+          throw new Error("githubApp.verifyWebhook requires headers and rawBody");
+        }
+        return (options.githubAppWebhooks ?? githubAppWebhookVerifier()).verify(params);
+      },
+      async recordPushEvidence(params) {
+        if (typeof params?.rawBody !== "string" || typeof params.headers !== "object" || params.headers === null) {
+          throw new Error("githubApp.recordPushEvidence requires headers and rawBody");
+        }
+        // The company is the verified App's company; the plugin cannot choose it.
+        const verification = await (options.githubAppWebhooks ?? githubAppWebhookVerifier()).verify(params);
+        if (!verification.verified) return { recorded: false, reason: verification.reason };
+        await ensurePluginAvailableForCompany(verification.companyId);
+        return recordGitHubPushEvidence(db, verification, params.rawBody, { pluginId });
+      },
+      async listBranchUpdates(params) {
+        // The host client handler has already pinned companyId to the invocation's company.
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return listGitHubBranchUpdates(db, companyId, params);
+      },
+      async getApprovalsToken(params) {
+        // The host client handler has already pinned companyId to the invocation's company.
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const result = await (options.githubApprovalsTokens ?? githubApprovalsTokenSource()).resolve(
+          companyId,
+          params.repository,
+        );
+        if (result.status === "not_configured") return null;
+        if (result.status !== "available") {
+          await logActivity(db, {
+            companyId,
+            actorType: "plugin",
+            actorId: pluginId,
+            action: "plugin.github_approvals_token.refused",
+            entityType: "plugin",
+            entityId: pluginId,
+            details: { repository: params.repository, reason: result.error },
+          }).catch(() => undefined);
+          throw new Error(result.error);
+        }
+        return {
+          token: result.token,
+          expiresAt: result.expiresAt,
+          appId: result.appId,
+          installationId: result.installationId,
+          repository: result.repository,
+          companyId,
+        };
+      },
+    },
+
     environmentTasks: {
       async reportStartupStage(params) {
         // Display only: the tracker accepts it during this plugin's own task operation.
@@ -1827,6 +1987,9 @@ export function buildHostServices(
       async log(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
+        if (isReservedActivityAction(params.message)) {
+          throw new Error(`Plugin activity may not use the reserved action "${params.message}"`);
+        }
         await logActivity(db, {
           companyId,
           actorType: "plugin",
@@ -1843,6 +2006,11 @@ export function buildHostServices(
       async write(params) {
         const safeName = truncStr(String(params.name ?? ""), MAX_METRIC_NAME_LENGTH);
         logger.debug({ pluginId, name: safeName, value: params.value, tags: params.tags }, "Plugin metric write");
+
+        getPluginMetricsBridge().record(pluginKey, safeName, params.value, params.tags);
+        if (params.tags?._sink === "prometheus") {
+          return;
+        }
 
         // Persist metrics to plugin_logs via the batch buffer (same path as
         // logger.log) so they benefit from batched writes and are flushed
@@ -2443,26 +2611,9 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
-        if (!issue.assigneeAgentId) {
-          throw new Error("Issue has no assigned agent to wake");
-        }
-        if (["backlog", "done", "cancelled"].includes(issue.status)) {
-          throw new Error(`Issue is not wakeable in status: ${issue.status}`);
-        }
-        const relations = await issues.getRelationSummaries(issue.id);
-        const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolvedBlockers.length > 0) {
-          throw new Error("Issue is blocked by unresolved blockers");
-        }
-        const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
-          issueId: issue.id,
-          projectId: issue.projectId,
-        });
-        if (budgetBlock) {
-          throw new Error(budgetBlock.reason);
-        }
+        const assigneeAgentId = await assertIssueWakeable(companyId, issue);
         const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
-        const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+        const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
           source: "assignment",
           triggerDetail: "system",
           reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2497,7 +2648,7 @@ export function buildHostServices(
           },
           details: {
             identifier: issue.identifier,
-            assigneeAgentId: issue.assigneeAgentId,
+            assigneeAgentId,
             runId: run?.id ?? null,
             reason: params.reason ?? "plugin_issue_wakeup_requested",
             contextSource,
@@ -2511,26 +2662,9 @@ export function buildHostServices(
         const results = [];
         for (const issueId of [...new Set(params.issueIds)]) {
           const issue = requireInCompany("Issue", await issues.getById(issueId), companyId);
-          if (!issue.assigneeAgentId) {
-            throw new Error("Issue has no assigned agent to wake");
-          }
-          if (["backlog", "done", "cancelled"].includes(issue.status)) {
-            throw new Error(`Issue is not wakeable in status: ${issue.status}`);
-          }
-          const relations = await issues.getRelationSummaries(issue.id);
-          const unresolvedBlockers = relations.blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolvedBlockers.length > 0) {
-            throw new Error("Issue is blocked by unresolved blockers");
-          }
-          const budgetBlock = await budgets.getInvocationBlock(companyId, issue.assigneeAgentId, {
-            issueId: issue.id,
-            projectId: issue.projectId,
-          });
-          if (budgetBlock) {
-            throw new Error(budgetBlock.reason);
-          }
+          const assigneeAgentId = await assertIssueWakeable(companyId, issue);
           const contextSource = params.contextSource ?? "plugin.issue.requestWakeups";
-          const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+          const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
             source: "assignment",
             triggerDetail: "system",
             reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2565,7 +2699,7 @@ export function buildHostServices(
             },
             details: {
               identifier: issue.identifier,
-              assigneeAgentId: issue.assigneeAgentId,
+              assigneeAgentId,
               runId: run?.id ?? null,
               reason: params.reason ?? "plugin_issue_wakeup_requested",
               contextSource,
@@ -2674,6 +2808,19 @@ export function buildHostServices(
         if (!(await pluginCanReadIssue(issue))) return [];
         return (await issues.listComments(params.issueId)) as IssueComment[];
       },
+      async listExecutionDecisions(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        const issue = await issues.getById(params.issueId);
+        if (!inCompany(issue, companyId)) return [];
+        // Decisions follow the ACL of the issue they were recorded on.
+        if (!(await pluginCanReadIssue(issue))) return [];
+        return listIssueExecutionDecisions(db, {
+          companyId,
+          issueId: issue.id,
+          issueIdentifier: issue.identifier ?? null,
+        });
+      },
       async createComment(params) {
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
@@ -2749,8 +2896,7 @@ export function buildHostServices(
                 wakeReason: "issue_commented",
                 source: `plugin:${pluginKey}`,
               },
-            }).catch((err) => logger.warn({
-              err,
+            }).catch((err) => logWakeError(logger, err, {
               issueId: issue.id,
               commentId: comment.id,
               agentId: postCommentIssue.assigneeAgentId,
@@ -2941,6 +3087,13 @@ export function buildHostServices(
           contentBase64: bytes.toString("base64"),
         };
       },
+      async createAttachment(params) {
+        const { createPluginIssueAttachment } = await import("./plugin-issue-attachment-write.js");
+        return createPluginIssueAttachment({
+          pluginKey, issues, storage: getStorageService(), ensureCompanyId, ensurePluginAvailableForCompany, logPluginActivity,
+          canWriteToIssue: async (issue, companyId) => inCompany(issue, companyId) && (await pluginCanReadIssue(issue)),
+        }, params);
+      },
     },
 
     approvals: {
@@ -3011,8 +3164,7 @@ export function buildHostServices(
               approvalStatus: approval.status,
               wakeReason: params.action === "approve" ? "approval_approved" : "approval_rejected",
             },
-          }).catch((err) => logger.warn({
-            err,
+          }).catch((err) => logWakeError(logger, err, {
             approvalId: approval.id,
             requestedByAgentId: approval.requestedByAgentId,
           }, "failed to wake requester on plugin-relayed approval decision"));

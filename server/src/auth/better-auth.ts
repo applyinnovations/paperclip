@@ -10,7 +10,12 @@ import {
   authUsers,
   authVerifications,
 } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import type { Config } from "../config.js";
+import { readOidcConfig } from "./oidc-config.js";
+import { oidcAccountOptions, oidcSignIn, type OidcDiscoveryRetry, type OidcRetryOptions } from "./oidc.js";
+import { assertOidcIssuerBinding, isOidcIssuerBound, oidcAccountIssuer } from "./oidc-issuer-binding.js";
+import { assertPasswordLoginPolicy, passwordLoginGuardPlugin } from "./password-login.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -44,7 +49,16 @@ type BetterAuthSessionResolver = {
   api?: BetterAuthGetSessionApi;
 };
 
-type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver;
+type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & {
+  /**
+   * Resolves once every Better Auth context has initialized, including the
+   * first OIDC discovery attempt. A failed discovery does not reject: it
+   * leaves a retry in `oidcDiscoveryRetry` (see `oidcSignIn`).
+   */
+  ready: () => Promise<void>;
+  /** Pending OIDC discovery retries; run by `registerOidcDiscoveryWork`. `null` without OIDC. */
+  oidcDiscoveryRetry: OidcDiscoveryRetry | null;
+};
 
 const AUTH_COOKIE_PREFIX_FALLBACK = "default";
 const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
@@ -243,7 +257,28 @@ export function resolveWorkspaceHandoffIdentity(
   };
 }
 
-export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins: string[]): BetterAuthInstance {
+export function createBetterAuthInstance(
+  db: Db,
+  config: Config,
+  trustedOrigins: string[],
+  options: { oidcRetry?: OidcRetryOptions } = {},
+): BetterAuthInstance {
+  const oidc = readOidcConfig(config);
+  const oidcOptions = oidcAccountOptions(oidc);
+  assertPasswordLoginPolicy(config, oidc);
+  const passwordLoginDisabled = Boolean(config.authDisablePasswordLogin);
+  // The guard comes first: plugin before-hooks run in order, and the OIDC
+  // plugin's /link-social hook verifies a password before Better Auth routes it.
+  const oidcIntegration = oidcSignIn(oidc, {
+    required: passwordLoginDisabled,
+    retry: options.oidcRetry,
+    assertIssuerBinding: (config) => assertOidcIssuerBinding(db, config),
+  });
+  const oidcDiscoveryRetry = oidcIntegration.discoveryRetry;
+  const authPlugins = [
+    ...(passwordLoginDisabled && oidc ? [passwordLoginGuardPlugin(oidc)] : []),
+    oidcIntegration.plugin,
+  ];
   const baseUrl = config.authBaseUrlMode === "explicit" ? config.authPublicBaseUrl : undefined;
   const publicUrl = process.env.PAPERCLIP_PUBLIC_URL?.trim() || baseUrl;
   const managedRuntimePublicUrl = process.env.PAPERCLIP_MANAGED_RUNTIME_PUBLIC_URL?.trim() || undefined;
@@ -275,22 +310,50 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         verification: authVerifications,
       },
     }),
+    ...oidcOptions,
+    // Startup durably binds the provider ID to the configured issuer before OIDC is enabled, so no
+    // instance with another issuer can serve it. Every OIDC sign-in, sign-up and link still requires
+    // that binding, and refuses if it is missing or names another issuer (APP-2737).
+    ...(oidc ? { user: {
+      ...oidcOptions.user,
+      validateUserInfo: async (...args: Parameters<NonNullable<NonNullable<typeof oidcOptions.user>["validateUserInfo"]>>) => {
+        const [{ source }] = args;
+        if (oidc && source.oauth?.providerId === oidc.providerId && !await isOidcIssuerBound(db, oidc)) {
+          return { error: "oidc_issuer_binding_mismatch" };
+        }
+        return oidcOptions.user?.validateUserInfo?.(...args);
+      },
+    } } : {}),
+    // Merged, not spread last: replacing `account` would drop the `issuer` field (APP-2737).
     account: {
+      ...oidcOptions.account,
       additionalFields: {
         issuer: { type: "string" as const, required: false, input: false, returned: false },
       },
     },
     databaseHooks: {
+      session: {
+        create: {
+          after: async (session: { userId: string }) => {
+            // Record recovery sign-ins without session IDs, IPs, emails, or credentials.
+            logger.info({ action: "auth.session_created", userId: session.userId }, "User signed in");
+          },
+        },
+      },
       account: {
         create: {
-          before: async (account: { providerId: string; issuer?: unknown }) => ({
-            data: { ...account, issuer: legacyAccountIssuerForCreate(account) },
-          }),
+          before: async (account: { providerId: string; issuer?: unknown }) => {
+            // No account of the OIDC provider ID is created unless it is bound to this issuer (APP-2737).
+            if (oidc && account.providerId === oidc.providerId && !await isOidcIssuerBound(db, oidc)) return false;
+            return { data: { ...account, issuer: legacyAccountIssuerForCreate(account) ?? oidcAccountIssuer(oidc, account) } };
+          },
         },
       },
     },
     emailAndPassword: {
-      enabled: true,
+      // Disabled for OIDC-only sign-in; passwordLoginGuardPlugin also refuses
+      // the password endpoints Better Auth does not gate on this flag.
+      enabled: !passwordLoginDisabled,
       requireEmailVerification: false,
       disableSignUp: config.authDisableSignUp,
     },
@@ -299,13 +362,14 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       deploymentExposure: config.deploymentExposure,
       override: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
     }),
-    advanced: buildBetterAuthAdvancedOptions({ disableSecureCookies }),
+    advanced: { ...buildBetterAuthAdvancedOptions({ disableSecureCookies }),
+      ...(oidc ? { disableCSRFCheck: false, disableOriginCheck: false } : {}) },
     // Registered only for a managed workspace instance: the plugin is what makes
     // `Open workspace` password-independent, and a control-plane instance that
     // was never handed a workspace key must not expose the exchange at all.
     ...(resolveWorkspaceHandoffIdentity(config)
       ? {
-          plugins: [
+          plugins: [...authPlugins,
             workspaceLoginHandoffPlugin({
               db,
               // Re-resolved per exchange so a hot restart cannot keep validating
@@ -321,7 +385,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
             }),
           ],
         }
-      : {}),
+      : { plugins: authPlugins }),
   };
 
   if (!baseUrl) {
@@ -334,14 +398,16 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     isHttpsUrl(publicUrl) &&
     isHttpsUrl(managedRuntimePublicUrl),
   );
-  if (!supportsManagedLoopbackAuth) return defaultAuth;
+  if (!supportsManagedLoopbackAuth) {
+    return Object.assign(defaultAuth, { ready: async () => { await defaultAuth.$context; }, oidcDiscoveryRetry });
+  }
 
   // Better Auth fixes both the Secure attribute and the __Secure- name prefix
   // when an instance is created. Keep the public instance unchanged and route
   // only managed HTTP-loopback requests through a cookie-compatible instance.
   const loopbackAuth = betterAuth({
     ...authConfig,
-    advanced: buildBetterAuthAdvancedOptions({ disableSecureCookies: true }),
+    advanced: { ...authConfig.advanced, ...buildBetterAuthAdvancedOptions({ disableSecureCookies: true }) },
   });
   const cookieSecurityInput = {
     deploymentMode: config.deploymentMode,
@@ -353,6 +419,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
   };
 
   return {
+    ready: async () => { await Promise.all([defaultAuth.$context, loopbackAuth.$context]); },
+    oidcDiscoveryRetry,
     handler: (request) => {
       const auth = shouldDisableSecureAuthCookies({
         ...cookieSecurityInput,

@@ -283,6 +283,14 @@ async function sourceIssueId(
         .then((rows) => rows[0] ?? null);
       return { exists: Boolean(row), issueId: null };
     }
+    // A connection-wide notice: board-only, never scoped to the source run's issue.
+    case "ai_connection_limit": {
+      const row = await db.select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, sourceId)))
+        .then((rows) => rows[0] ?? null);
+      return { exists: Boolean(row), issueId: null };
+    }
     case "budget_alert": {
       const row = await db.select({ id: budgetIncidents.id })
         .from(budgetIncidents)

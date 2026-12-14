@@ -57,7 +57,8 @@ describe("provider rate limits", () => {
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", payload)).toEqual(base);
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", { ...payload, category: "warning" })).toBeNull();
     expect(providerRateLimitSnapshotFromNotice("provider.notice.recorded", { ...payload, details: [{ name: "rateLimits", value: "{" }] })).toBeNull();
-    expect(parseProviderRateLimitSnapshot({ ...base, provider: "google" })).toBeNull();
+    expect(parseProviderRateLimitSnapshot({ ...base, provider: "google" })?.provider).toBe("google");
+    expect(parseProviderRateLimitSnapshot({ ...base, provider: "unknown" })).toBeNull();
   });
 
   it("keeps known fields and another window's current rejection when merging", () => {
@@ -79,6 +80,25 @@ describe("provider rate limits", () => {
     const again = mergeProviderRateLimitSnapshots(merged, sparse);
     expect(again.windows.find((w) => w.id === "claude.five_hour")).toMatchObject({ usedPercent: 100, resetsAt: "2026-11-05T15:40:00.000Z", status: "warning" });
     expect(again.limitReached).toBeNull();
+    expect(again.windows[0]?.observedAt).toBe(base.observedAt);
+    expect(again.windows[1]?.observedAt).toBe(weekly.observedAt);
+  });
+
+  it("keeps disabled, count-only and invalid observations distinct", () => {
+    const entry = base.windows[0]!;
+    const parsed = parseProviderRateLimitSnapshot({ ...base, provider: "google", windows: [
+      { ...entry, id: "a", disabled: true, remainingAmount: 4 },
+      { ...entry, id: "b", usedPercent: null, remainingAmount: 0 },
+      { ...entry, id: "c", usedPercent: -1, remainingAmount: -2 },
+      { ...entry, id: "bad@tenant.test" },
+      { ...entry, id: "future", observedAt: "2030-01-01T00:00:00Z" },
+    ] });
+    expect(parsed?.windows).toHaveLength(3);
+    expect(parsed?.windows[0]).toMatchObject({ disabled: true, usedPercent: null });
+    expect(parsed?.windows[0]?.remainingAmount).toBeUndefined();
+    expect(parsed?.windows[1]).toMatchObject({ remainingAmount: 0, usedPercent: null });
+    expect(parsed?.windows[2]?.remainingAmount).toBeUndefined();
+    expect(parsed?.windows[2]?.usedPercent).toBeNull();
   });
 
   it("merges by window and ignores out-of-order snapshots", () => {

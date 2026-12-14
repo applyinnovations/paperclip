@@ -37,14 +37,21 @@ import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
 import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
+import { findKubernetesApiUnavailableError, KUBERNETES_API_UNAVAILABLE_CODE } from "../kubernetes-api-unavailable-error.js";
+import { findRunMcpUnavailableError, RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
+import { recordSandboxEndpointUnreachableIfApplicable } from "../sandbox-endpoint-unreachable.js";
+import { scheduleKubernetesApiUnavailableRetry } from "./kubernetes-api-retry-guard.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
   WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { findEnvironmentLeaseAcquireFailure } from "../environment-run-orchestrator.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { readPluginTaskError } from "../environment-task-runtime.js";
 import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY, storageUnavailableHeldMessage, storageUnavailableMessage } from "../../storage/storage-unavailable.js";
+import { isAdapterResultSandboxLost, isSandboxLostRun, resolveFailedAdapterResultErrorCode, sandboxLostErrorCode } from "../sandbox-lost.js";
+import { scheduleSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -527,7 +534,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (adapterResult.exitCode ?? 0) === 0 &&
       !adapterResult.errorMessage &&
       !adapterResult.signal &&
-      !processCancellation?.failed
+      !processCancellation?.failed &&
+      !isAdapterResultSandboxLost(adapterResult, output.stderrExcerpt)
     ) {
       outcome = "succeeded";
     } else {
@@ -571,9 +579,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (adapterResult.errorCode ??
-              recordedResponsibleUserDenialCode ??
-              "adapter_failed")
+            ? resolveFailedAdapterResultErrorCode(adapterResult, output.stderrExcerpt, recordedResponsibleUserDenialCode)
             : null;
     // A generic code alone does not say what failed; record a bounded cause.
     const failureCause = outcome === "failed" && runErrorCode && GENERIC_RUN_FAILURE_CODES.has(runErrorCode)
@@ -829,6 +835,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
     if (persistedRun) {
+      recordSandboxEndpointUnreachableIfApplicable({ runId: persistedRun.id, agentId: agent.id, companyId: run.companyId, issueId, outcome, errorCode: runErrorCode, resultJson: persistedRun.resultJson ?? persistedResultJson });
       // Accounting recovery is independent of workspace or issue finalization.
       await measureRunPhase("completion.cost", () => accountRunCost(db, persistedRun!.id, budgetHooks)).catch((err) => {
         logger.error({ err, runId: run.id }, "Run accounting queued for recovery");
@@ -1060,7 +1067,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         }
       } else if (
         outcome === "failed" &&
-        readTransientRecoveryContractFromRun(livenessRun)
+        (readTransientRecoveryContractFromRun(livenessRun) || isSandboxLostRun(livenessRun))
       ) {
         await scheduleBoundedRetryForRun(livenessRun, agent);
       } else if (
@@ -1398,6 +1405,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       workspaceStorageRetryCode ??
       permanentWorkspaceProviderCode ??
       remoteWorkspacePreparationTimeout?.code ??
+      // A sandbox exec lost its connection to the Kubernetes API server. Only
+      // the typed provider failure qualifies; a command that ran and exited
+      // non-zero stays `adapter_failed`.
+      (findKubernetesApiUnavailableError(err) ? KUBERNETES_API_UNAVAILABLE_CODE : null) ??
+      sandboxLostErrorCode(err) ??
       "adapter_failed";
     // Only a `storage_unavailable` run gets a storage wait. Under any other code
     // (for example a native recovery hold that keeps the files without
@@ -1599,10 +1611,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         runtimeUpdateWaitScheduled =
           livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE &&
           workspaceStorageWait?.outcome === "scheduled";
-        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
+        // A lost Kubernetes API connection is retried like a lost process.
+        const kubernetesApiRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
+          : await scheduleKubernetesApiUnavailableRetry(db, livenessRun, () => scheduleBoundedRetryForRun(livenessRun, agent));
+        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null || kubernetesApiRetry !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
+        const sandboxLostRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null || kubernetesApiRetry !== null || nativePreDispatchRetry !== null
+          || nativeTerminalFailureCode !== null || (predecessorRetirementFallback && !stoppedDuringFailure) ? null
+          : await scheduleSandboxLostRetry(livenessRun, () => scheduleBoundedRetryForRun(livenessRun, agent));
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
@@ -1610,6 +1628,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         if (storageWait?.outcome !== "scheduled" && storageWait?.outcome !== "retry_exhausted"
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
+          && kubernetesApiRetry === null && !isSandboxLostRun(livenessRun)
           && nativePreDispatchRetry === null
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
@@ -1628,6 +1647,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
             || runnerRevisionWait?.outcome === "retry_exhausted"
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
+            || kubernetesApiRetry?.outcome === "scheduled" || sandboxLostRetry?.outcome === "scheduled"
+            || sandboxLostRetry?.outcome === "retry_exhausted"
             || nativePreDispatchRetry?.outcome === "scheduled",
         });
         await handleIssueReviewPathDisposition(livenessRun);
@@ -1803,9 +1824,17 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
     const repositoryCatalogUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findRepositoryCatalogUnavailableError(outerErr) : null;
+    // A run-MCP server the run is allowlisted for did not answer through the
+    // run's own URL before the CLI started (APP-2382), for example while this
+    // server was still in startup recovery. Retry before any agent work.
+    const runMcpUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
+      && run.nativeSessionId === null && run.runnerInstanceId === null ? findRunMcpUnavailableError(outerErr) : null;
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ReviewedChatBindingNotReadyError
       ? outerErr : null;
+    // A setup exec (workspace sync, runtime install) could not reach the
+    // Kubernetes API server. Retried with the bounded transient schedule.
+    const kubernetesApiUnavailable = run.runtimeMode === "legacy" ? findKubernetesApiUnavailableError(outerErr) : null;
     const runnerRevisionMismatch = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && isRunnerRevisionMismatch(outerErr);
     const sandboxDiskFull = !storageUnavailable
@@ -1826,7 +1855,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       workspaceStorageRetryCode ??
       environmentProviderUnavailable?.code ??
       repositoryCatalogUnavailable?.code ??
+      runMcpUnavailable?.code ??
       reviewedChatBindingNotReady?.code ??
+      kubernetesApiUnavailable?.code ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceGitScanFailure?.code ??
       workspaceValidationSetupFailure?.code ??
@@ -1838,6 +1869,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       recordedResponsibleUserDenialCode ??
       nonRetryablePreflightCode ??
       (sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL : null) ??
+      sandboxLostErrorCode(outerErr) ??
       "setup_failed";
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(setupFailureErrorCode) ? thrownFailureCause : null;
     // The bounded retry resumes the same lease once the provider recovers, so
@@ -1849,14 +1881,29 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
+    // The environment refused the lease (for example a sandbox that never
+    // became Ready) before any adapter or provider work started. That is a
+    // platform failure, not evidence the agent is unhealthy: keep the agent
+    // invokable so recovery can re-wake its work once leases succeed again.
+    // A configuration gap still needs an operator and keeps its error status.
+    const environmentLeaseAcquireFailed = !providerDispatchStarted
+      && setupFailureErrorCode !== CONFIGURATION_INCOMPLETE_FAILURE_CODE
+      && findEnvironmentLeaseAcquireFailure(outerErr) !== null;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
     const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
     // A wrapped query error hides its driver cause (for example
     // CONNECTION_CLOSED or SQLSTATE 53300). Log the bounded code only.
     const causeCode = outerErr instanceof Error ? (outerErr.cause as { code?: unknown } | undefined)?.code : undefined;
     const setupFailureCauseCode = typeof causeCode === "string" && /^[A-Z0-9_]{1,64}$/.test(causeCode) ? causeCode : null;
+    // The issue and the workspace validation reason let a log alert group
+    // repeated setup failures per issue and per cause.
+    const setupFailureIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId) ?? null;
+    const setupFailureReasonCode = readNonEmptyString(
+      parseObject(parseObject(workspaceValidationSetupFailure?.resultJson).workspaceValidation).reasonCode) ?? null;
     logger.error(
       { err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr), stack: outerErr instanceof Error ? outerErr.stack : undefined }), runId,
+        ...(setupFailureIssueId ? { issueId: setupFailureIssueId } : {}),
+        ...(setupFailureReasonCode ? { reasonCode: setupFailureReasonCode } : {}),
         errorCode: setupFailureErrorCode, failureCause: thrownFailureCause, ...(setupFailureCauseCode ? { causeCode: setupFailureCauseCode } : {}),
         ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}) },
       "heartbeat execution setup failed",
@@ -2032,7 +2079,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
-          const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
+          const interactionOwnsRetry = (isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
+            || livenessRun.errorCode === RUN_MCP_UNAVAILABLE_CODE
+            || livenessRun.errorCode === KUBERNETES_API_UNAVAILABLE_CODE)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
@@ -2108,7 +2157,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled || environmentLeaseAcquireFailed,
       }).catch(() => undefined);
     }
   }

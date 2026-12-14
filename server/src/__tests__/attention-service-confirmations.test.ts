@@ -184,7 +184,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
   });
 
-  it("hides a failed run only after a newer run of the same agent on the same issue or task", async () => {
+  it("hides failures after a same-agent retry or a successful handoff on the same task", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATK");
     const taskIssueId = await insertIssue({ companyId, identifier: "ATK-1", title: "Task-keyed", status: "in_progress" });
     const issueKeyedId = await insertIssue({ companyId, identifier: "ATK-2", title: "Issue-keyed", status: "in_progress" });
@@ -209,7 +209,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
       run(unkeyedKeptFailureId, reviewerId, "failed", {}, failedAt),
       run(randomUUID(), workerId, "succeeded", { taskId: taskIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { wakeReason: "timer" }, laterAt),
-      run(randomUUID(), reviewerId, "succeeded", { issueId: issueKeyedId }, laterAt),
+      run(randomUUID(), reviewerId, "failed", { issueId: issueKeyedId }, laterAt),
       run(randomUUID(), reviewerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId }, laterAt),
       run(randomUUID(), workerId, "succeeded", { issueId: otherIssueId, taskId: issueKeyedId }, laterAt),
@@ -237,6 +237,11 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
 
     expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
       .toEqual([issueKeyedFailureId, unkeyedKeptFailureId].sort());
+
+    await db.insert(heartbeatRuns).values(run(randomUUID(), reviewerId, "succeeded", { issueId: issueKeyedId }, laterAt));
+    const afterHandoff = await attentionService(db).list(companyId, { userId: "board-user" });
+    expect(afterHandoff.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id))
+      .toEqual([unkeyedKeptFailureId]);
   });
 
   it("keeps newer-run response size bounded despite unrelated retained history", async () => {
@@ -320,8 +325,10 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     } finally { capture.flush(); }
     const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
       && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
-    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
-    expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeLessThan(4);
+    // The newer-run probe uses a single batched execute. Feed sections for
+    // provider waits and holds also select heartbeat_runs independently.
+    expect(reads.filter(event => event.operation === "execute")
+      .reduce((sum, event) => sum + Number(event.calls), 0)).toBe(1);
   }, 180_000);
 
   it("checks more failed runs for a newer run than one statement can bind", async () => {
@@ -347,8 +354,8 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
       })));
     }
     await db.insert(heartbeatRuns).values({
-      id: randomUUID(), companyId, agentId: workerId, invocationSource: "automation", status: "succeeded",
-      contextSnapshot: { issueId }, createdAt: laterAt, updatedAt: laterAt, finishedAt: laterAt,
+      id: randomUUID(), companyId, agentId: workerId, invocationSource: "automation", status: "running",
+      contextSnapshot: { issueId }, createdAt: laterAt, updatedAt: laterAt,
     });
 
     // Do not race autovacuum to collect statistics for the 16,400 new rows.

@@ -128,6 +128,8 @@ export interface Agent {
 
 export interface AgentDetail extends Agent {
   chainOfCommand: AgentChainOfCommandEntry[];
+  /** The concurrent-run cap in force now, after `heartbeat.concurrencySchedule`. */
+  effectiveMaxConcurrentRuns?: number;
   access: AgentAccessState;
 }
 

@@ -13,6 +13,7 @@ import {
   sandboxBridgeEnvelopeLimit,
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
+import { createBridgeRequestTiming, reportSlowBridgeRequest, withBridgeRequestTiming, type BridgeRequestTiming } from "./sandbox-callback-bridge-timing.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
 
 import {
@@ -24,6 +25,7 @@ import {
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { isSandboxLostError, isSandboxLostOutput, SANDBOX_LOST_ERROR_CODE } from "./sandbox-lost.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
@@ -127,6 +129,7 @@ export interface SandboxCallbackBridgeRouteRule {
 export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCallbackBridgeRouteRule[] = [
   // Runtime capability authentication is independently checked by the controller.
   { method: "POST", path: /^\/runtime-tools\/github\/credentials$/ },
+  { method: "POST", path: /^\/runtime-tools\/github\/push-attempts$/ },
   // Identity, inbox, agent self-management
   { method: "GET", path: /^\/api\/agents\/me$/ },
   { method: "POST", path: /^\/api\/companies\/[^/]+\/agent-commentary$/ },
@@ -134,8 +137,15 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/agents\/me\/inbox\/mine$/ },
   { method: "GET", path: /^\/api\/agents\/[^/]+$/ },
   { method: "GET", path: /^\/api\/agents\/[^/]+\/skills$/ },
+  // Read-only lifecycle evidence (last harness test). Lifecycle retry and
+  // adapter test-environment stay outside the bridge.
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/lifecycle$/ },
   { method: "POST", path: /^\/api\/agents\/[^/]+\/skills\/sync$/ },
   { method: "PATCH", path: /^\/api\/agents\/[^/]+\/instructions-path$/ },
+  // Read-only instruction bundle access. The controller still enforces same
+  // company, agents:read scope, and responsible-user authority; writes stay denied.
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle$/ },
+  { method: "GET", path: /^\/api\/agents\/[^/]+\/instructions-bundle\/file$/ },
 
   // Read-only schema discovery for validated control-plane requests.
   { method: "GET", path: /^\/api\/openapi\.json$/ },
@@ -176,7 +186,7 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/companies\/[^/]+\/email\/send$/ },
   { method: "POST", path: /^\/api\/companies\/[^/]+\/slack\/tasks\/[^/]+\/tools$/ },
 
-  // Issue lifecycle: read context, checkout, update, comment, document, release
+  // Issue lifecycle: read context, checkout, update, comment, document, release, retry
   { method: "GET", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/heartbeat-context$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/diagnostics\/wakes$/ },
@@ -190,8 +200,11 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "PUT", path: /^\/api\/issues\/[^/]+\/documents\/[^/]+$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/checkout$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/release$/ },
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/retry$/ },
   { method: "PATCH", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/approvals$/ },
+  // Reviewed-SHA attestation; the controller only lets the decision's own actor attest.
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/execution-decisions\/[^/]+\/reviewed-sha$/ },
 
   // Files: the queue encodes binary bodies; HTTP/2 carries the same bytes directly.
   { method: "GET", path: /^\/api\/issues\/[^/]+\/attachments$/ },
@@ -398,6 +411,9 @@ function buildRunnerFailureMessage(action: string, result: RunProcessResult): st
   const stderr = result.stderr.trim();
   const stdout = result.stdout.trim();
   const detail = stderr || stdout;
+  if (isSandboxLostOutput(result.stderr)) {
+    return `${action} failed: the sandbox is gone${detail ? `: ${detail}` : ""}`;
+  }
   if (result.timedOut) {
     return `${action} timed out${detail ? `: ${detail}` : ""}`;
   }
@@ -449,7 +465,10 @@ async function runShell(
 
 function requireSuccessfulResult(action: string, result: RunProcessResult): RunProcessResult {
   if (!result.timedOut && result.exitCode === 0) return result;
-  throw new Error(buildRunnerFailureMessage(action, result));
+  const error = new Error(buildRunnerFailureMessage(action, result));
+  // Tag a lost sandbox so the worker loop stops polling it (APP-1691).
+  if (isSandboxLostOutput(result.stderr)) Object.assign(error, { code: SANDBOX_LOST_ERROR_CODE });
+  throw error;
 }
 
 function base64Chunks(body: string): string[] {
@@ -993,7 +1012,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  const processRequestFile = async (
+    fileName: string,
+    timing: BridgeRequestTiming = createBridgeRequestTiming(),
+  ) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1037,6 +1059,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         return;
       }
       guard.finalized = true;
+      timing.enter("respond");
       // This finalize now owns delivery for the request, so drop a pending
       // backstop timer. The handler settled inside the grace, so the backstop no
       // longer needs to wait; `finalize` delivers the terminal response itself,
@@ -1081,6 +1104,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       await writeAbortedHandlerBackstop(fileName, guard, lastWriteError);
     };
     try {
+      timing.enter("stat");
       // Bound the read and its encoded/parsed copies before allocating. Built-in
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
@@ -1106,6 +1130,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         return;
       }
       let raw: string;
+      timing.enter("read");
       try {
         raw = await input.client.readTextFile(requestPath, readLimit);
       } catch (error) {
@@ -1148,6 +1173,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           completedAt: new Date().toISOString() });
         return;
       }
+      timing.enter("authorize");
       const denialReason = await authorizeRequest(request);
       if (denialReason) {
         await finalize({
@@ -1173,6 +1199,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // claim, so `finalize` writes the real response.
       let response: SandboxCallbackBridgeResponse;
       let handlerReturned = false;
+      timing.enter("forward");
       try {
         const { bodyEncoding, ...forwardRequest } = request;
         const result = await input.handleRequest({ ...forwardRequest,
@@ -1493,6 +1520,20 @@ export async function startSandboxCallbackBridgeWorker(input: {
     console.warn(`[paperclip] ${error.message}`);
   };
 
+  // The sandbox is gone: report it once, fail every queued request (nothing in
+  // the sandbox can read a response any more) and let the loop exit.
+  const stopAfterSandboxLost = async (error: unknown) => {
+    const message = `${buildWorkerFailureMessage(error)} (sandbox lost; bridge worker stopped)`;
+    await surfaceRunError(new Error(message));
+    try {
+      await failPendingRequests(message, { abandonInFlight: true });
+    } catch (failPendingError) {
+      console.warn(
+        `[paperclip] sandbox callback bridge failed to abort queued requests after the sandbox was lost: ${failPendingError instanceof Error ? failPendingError.message : String(failPendingError)}`,
+      );
+    }
+  };
+
   // The timestamp of the last successful loop iteration. The watchdog compares
   // it to the current time. The idle branch and every processed request update
   // it, so steady progress keeps the watchdog re-armed.
@@ -1555,6 +1596,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // successful iteration and fails the queued requests fast, while this loop
       // keeps probing for recovery.
       let consecutivePollFailures = 0;
+      let sandboxLost = false;
       while (true) {
         let fileNames: string[];
         try {
@@ -1566,6 +1608,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
           consecutivePollFailures = 0;
         } catch (error) {
           if (stopping) {
+            break;
+          }
+          if (isSandboxLostError(error)) {
+            // The provider says the sandbox is gone for good (pod deleted or
+            // expired). No later poll can succeed, so end the worker instead of
+            // retrying for the rest of the process's life.
+            await stopAfterSandboxLost(error);
             break;
           }
           consecutivePollFailures += 1;
@@ -1603,6 +1652,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         for (const fileName of actionableFileNames) {
           if (stopping && Date.now() >= stopDeadline) break;
           inFlight += 1;
+          const requestTiming = createBridgeRequestTiming();
           try {
             // A request is run-time work, not startup work. Wrap it in a
             // `sandbox.callbackBridge.relayRequest` span, so its read, write, and
@@ -1616,15 +1666,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, requestTiming),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, requestTiming),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
             );
             lastSuccessfulIterationAt = Date.now();
+            reportSlowBridgeRequest(fileName, requestTiming, iterationTimeoutMs);
           } catch (error) {
             // A single request attempt failed or hung. Run the same recovery
             // pass the loop previously died on — abort the in-flight handler
@@ -1633,8 +1684,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // caller that sees the retry-safe 503 re-queues, and the recovered
             // loop serves the retry; the old terminal catch left every later
             // request to strand instead.
+            if (isSandboxLostError(error)) {
+              await stopAfterSandboxLost(error);
+              sandboxLost = true;
+              break;
+            }
             const message = buildWorkerFailureMessage(error);
-            await surfaceRunError(new Error(message));
+            await surfaceRunError(new Error(withBridgeRequestTiming(message, requestTiming)));
             try {
               await failPendingRequests(message, { abandonInFlight: true });
             } catch (failPendingError) {
@@ -1646,6 +1702,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             inFlight -= 1;
           }
         }
+        if (sandboxLost) break;
         lastSuccessfulIterationAt = Date.now();
         if (stopping && Date.now() >= stopDeadline) {
           break;

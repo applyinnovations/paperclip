@@ -1,4 +1,5 @@
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { wakeStrandedTerminalBlocker, type TerminalBlockerAutoWakeup } from "./terminal-blocker-auto-wake.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -20,9 +21,11 @@ import { boundRunIssueId } from "../run-task-binding.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
+import { RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
+import { SANDBOX_LOST_CODE } from "../sandbox-lost.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
@@ -86,6 +89,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { assigneeHoldOwnsIssue } from "../routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   hasCommittedNativeBoardResponseWait,
@@ -115,6 +119,7 @@ import {
   issueAttachments,
   issueComments,
   issueApprovals,
+  issueExecutionDecisions,
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
@@ -164,6 +169,8 @@ import {
   terminalizeLegacyExecution,
 } from "../legacy-execution-recovery.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
+import { hasUnrestoredRemoteWorkspace } from "../legacy-workspace-restore-recovery.js";
+import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
 import { isExternalChatPresentationContext } from "../heartbeat-run-summary.js";
 import {
   CHAT_CONTROL_RECOVERY_STOP_CODE,
@@ -179,6 +186,7 @@ import {
 import {
   applyIssueMonitorPolicyTransition,
   normalizeIssueExecutionPolicy,
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
 import {
@@ -511,7 +519,7 @@ function isProviderQuotaRecovery(latestRun: LatestIssueRun) {
   if (latestRun?.errorCode === "provider_quota") return true;
   if (readRecoveryRunErrorFamily(latestRun) === "provider_quota") return true;
   if (latestRun?.errorCode !== "adapter_failed") return false;
-  return /(?:usage|rate|quota) limit|you(?:'|’)ve hit your (?:\w+ )?limit|quota (?:exceeded|reset)|try again after/i.test(
+  return /(?:usage|rate|quota) limit|you(?:'|’)ve hit your (?:[\w-]+ ){0,3}limit|quota (?:exceeded|reset)|try again after/i.test(
     currentRunFailureText(latestRun) ?? "",
   );
 }
@@ -685,6 +693,10 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_RUNTIME_UPDATING_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
+  RUN_MCP_UNAVAILABLE_CODE,
+  // The sandbox-loss lane owns its retries while the replacement pod waits
+  // for capacity; generic continuation must not add a second chain.
+  SANDBOX_LOST_CODE,
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -711,6 +723,55 @@ const INTERACTION_CONTINUATION_REQUEUE_MAX_ATTEMPTS = 3;
 // wake has had time to appear.
 const INTERACTION_CONTINUATION_RECOVERY_GRACE_MS = 2 * 60_000;
 const SOURCE_BLOCK_UPDATE_RETRY_MS = 5 * 60_000;
+// APP-1401: a pending review whose reviewer has no run in the current cycle is
+// dispatched by the sweep once the hand-off has had this long to start its own
+// assignment wake.
+export const EXECUTION_REVIEW_DISPATCH_GRACE_MS = 2 * 60_000;
+// After a dispatch for such a review is itself refused (blocked dependencies,
+// budget settling, not invokable, ...), wait this long before asking again so a
+// persistent refusal does not write a skipped wake on every sweep.
+export const EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS = 15 * 60_000;
+// Run cancellations that mean "this issue moved to someone else", not "this
+// run failed". A reviewer run that ended this way belongs to an earlier
+// ownership period, so it is no evidence about the current review cycle.
+const OWNERSHIP_SUPERSEDED_RUN_ERROR_CODES = new Set(["issue_reassigned", "issue_cancelled"]);
+
+/**
+ * True when the reviewer has not run for the current pending review cycle:
+ * either it never ran on the issue, or its latest run was cancelled because
+ * ownership moved and was not itself a review-recovery dispatch (one automatic
+ * dispatch per superseded run keeps this bounded; a dispatch that fails is
+ * escalated by the regular review-recovery failure check), or its latest run
+ * finished before a decision closed an earlier cycle of the stage. The
+ * dispatched run starts after that decision, so it is never classified as an
+ * earlier-cycle run itself and the dispatch stays one per cycle.
+ */
+export function reviewParticipantHasNoRunInCurrentCycle(
+  latestRun: {
+    status: string;
+    errorCode?: string | null;
+    contextSnapshot?: unknown;
+  } | null,
+  opts?: {
+    /**
+     * True when an execution decision was recorded on the issue at or after
+     * this run began. A decision closes the stage it was made for, so a stage
+     * that is pending again belongs to a later cycle (for example the executor
+     * resubmitted a new PR head after changes were requested) and the run,
+     * whatever its status, is not a run for it.
+     */
+    decisionRecordedSinceRun?: boolean;
+  },
+): boolean {
+  if (!latestRun) return true;
+  if (opts?.decisionRecordedSinceRun && TERMINAL_HEARTBEAT_RUN_STATUSES.has(latestRun.status)) return true;
+  if (latestRun.status !== "cancelled") return false;
+  if (!OWNERSHIP_SUPERSEDED_RUN_ERROR_CODES.has(latestRun.errorCode ?? "")) return false;
+  const context = latestRun.contextSnapshot && typeof latestRun.contextSnapshot === "object"
+    ? (latestRun.contextSnapshot as Record<string, unknown>)
+    : {};
+  return context.retryReason !== EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON;
+}
 
 const CONTINUATION_RECOVERY_TRANSIENT_MAX_ATTEMPTS = 3;
 const CONTINUATION_RECOVERY_DEFAULT_MAX_ATTEMPTS = 1;
@@ -720,7 +781,7 @@ export const PROVIDER_QUOTA_RECOVERY_DEFAULT_BACKOFF_MS = PROVIDER_LIMIT_DEFAULT
 export const ISSUE_TERMINAL_MIN_RUN_AGE_MS = 60_000;
 
 const PROVIDER_QUOTA_ERROR_RE =
-  /(?:you(?:'|’)ve hit your (?:\w+ )?limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
+  /(?:you(?:'|’)ve hit your (?:[\w-]+ ){0,3}limit|usage limit(?: reached| exceeded)?|provider quota|quota (?:limit )?exceeded|model (?:is )?at capacity)/i;
 const CONFIGURATION_INCOMPLETE_ERROR_RE =
   /(?:model_not_found|model [^\n]{0,120} not found|missing (?:api )?(?:key|credentials?)|credentials? (?:are |is )?missing|no (?:api )?(?:key|credentials?) (?:was |were )?(?:found|configured|provided)|api key (?:is )?(?:not set|unavailable)|dot must be paired with a verified event subscription|dot(?:'|’)s event subscription expired)/i;
 
@@ -1716,6 +1777,13 @@ export function recoveryService(
       if (activeConversation) return true;
     }
 
+    return hasIssueLevelWait(issue);
+  }
+
+  // A review, approval or blocker can own the next wake independently of any
+  // run. A paused owner must pass the stricter passive receipt checks above
+  // before a Board response or chat thread can count as a wait.
+  async function hasIssueLevelWait(issue: RecoveryIssue) {
     if (issue.status !== "in_review") {
       const rawExecutionState = parseObject(issue.executionState);
       if (
@@ -2099,6 +2167,52 @@ export function recoveryService(
       retryOfRunId: latestRun.id,
     });
     return queued ? "queued" : "skipped";
+  }
+
+  // APP-1401: whether an execution decision was recorded on the issue at or
+  // after `run` began, i.e. the run belongs to an earlier cycle of the review.
+  async function executionDecisionRecordedSinceRun(
+    companyId: string,
+    issueId: string,
+    run: { startedAt?: Date | null; createdAt: Date } | null,
+  ): Promise<boolean> {
+    if (!run) return false;
+    const runBeganAt = run.startedAt ?? run.createdAt;
+    return db
+      .select({ id: issueExecutionDecisions.id })
+      .from(issueExecutionDecisions)
+      .where(
+        and(
+          eq(issueExecutionDecisions.companyId, companyId),
+          eq(issueExecutionDecisions.issueId, issueId),
+          gte(issueExecutionDecisions.createdAt, runBeganAt),
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
+  async function latestSkippedIssueWakeAt(
+    companyId: string,
+    issueId: string,
+    agentId: string,
+    since: Date,
+  ): Promise<Date | null> {
+    return db
+      .select({ finishedAt: agentWakeupRequests.finishedAt })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.status, "skipped"),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          gte(agentWakeupRequests.finishedAt, since),
+        ),
+      )
+      .orderBy(desc(agentWakeupRequests.finishedAt))
+      .limit(1)
+      .then((rows) => rows[0]?.finishedAt ?? null);
   }
 
   async function hasQueuedIssueWake(
@@ -2874,6 +2988,7 @@ export function recoveryService(
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
+    nextActionOverride?: string;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -2922,8 +3037,8 @@ export function recoveryService(
       evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
         ? {}
         : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction:
-        isClaudeCodeVersionFailure(input.latestRun)
+      nextAction: input.nextActionOverride ??
+        (isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
@@ -2974,7 +3089,7 @@ export function recoveryService(
                       : "A secret this agent needs is not set. Add it in the agent's settings, then press Retry."
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION),
       wakePolicy: isProviderQuotaWait
         ? {
             type: "monitor_only",
@@ -4478,6 +4593,9 @@ export function recoveryService(
       latestRun: input.latestRun,
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
+      // A review that can never complete carries its own, cause-specific fix.
+      nextActionOverride:
+        recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined,
     }, tx);
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const retryOffered = !(executionBlocker && executionBlocker.canRetry === false);
@@ -4604,68 +4722,66 @@ export function recoveryService(
         : null,
     });
 
-    const shouldPostEscalationComment =
-      recoveryAction.attemptCount === 1 ||
-      input.recoveryCause === "workspace_validation_failed" ||
-      input.recoveryCause === "configuration_incomplete";
-    if (shouldPostEscalationComment) {
-      const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
+    // APP-3029: every move to `blocked` must leave a notice naming the cause
+    // and the next action. A reused recovery action used to stay silent after
+    // its first attempt, so a later failed run stranded the issue with no
+    // explanation. Dedupe per action and source run instead.
+    const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
+    const noticeSourceRunId = (notice ?? escalationNotice).metadata.sourceRunId ?? null;
 
-      const hasEscalationComment = await tx
-        .select({
-          id: issueComments.id,
-          body: issueComments.body,
-          metadata: issueComments.metadata,
-        })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.issueId, input.issue.id),
-            eq(issueComments.authorType, "system"),
-          ),
-        )
-        .orderBy(desc(issueComments.createdAt))
-        .limit(50)
-        .then((rows) =>
-          rows.some(
-            (row) =>
-              (noticeMetadataReferencesRecoveryAction(
-                row.metadata,
-                recoveryAction.id,
-              ) || (row.body ?? "").includes(escalationCommentMarker))
-              // Task threads attach notices to runs. A reused incident needs
-              // one notice for each failed run so its latest repair stays visible.
-              && (readConfigurationIncompletePayload(input.latestRun)?.reason !== "workspace_base_ref_unresolved"
-                || row.metadata?.sourceRunId === input.latestRun?.id),
-          ),
+    const hasEscalationComment = await tx
+      .select({
+        id: issueComments.id,
+        body: issueComments.body,
+        metadata: issueComments.metadata,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.issueId, input.issue.id),
+          eq(issueComments.authorType, "system"),
+        ),
+      )
+      .orderBy(desc(issueComments.createdAt))
+      .limit(50)
+      .then((rows) =>
+        rows.some(
+          (row) =>
+            (noticeMetadataReferencesRecoveryAction(
+              row.metadata,
+              recoveryAction.id,
+            ) || (row.body ?? "").includes(escalationCommentMarker))
+            // Task threads attach notices to runs. A reused incident needs
+            // one notice for each failed run so its latest repair stays visible.
+            && (noticeSourceRunId === null || row.metadata?.sourceRunId === noticeSourceRunId),
+        ),
+      );
+
+    if (!hasEscalationComment) {
+      if (notice) {
+        await transactionIssuesSvc.addComment(
+          input.issue.id,
+          notice.body,
+          {},
+          {
+            authorType: "system",
+            presentation: notice.presentation,
+            metadata: notice.metadata,
+          },
+          tx,
         );
-
-      if (!hasEscalationComment) {
-        if (notice) {
-          await transactionIssuesSvc.addComment(
-            input.issue.id,
-            notice.body,
-            {},
-            {
-              authorType: "system",
-              presentation: notice.presentation,
-              metadata: notice.metadata,
-            },
-            tx,
-          );
-        } else {
-          await transactionIssuesSvc.addComment(
-            input.issue.id,
-            escalationNotice.body,
-            {},
-            {
-              authorType: "system",
-              presentation: escalationNotice.presentation,
-              metadata: escalationNotice.metadata,
-            },
-            tx,
-          );
-        }
+      } else {
+        await transactionIssuesSvc.addComment(
+          input.issue.id,
+          escalationNotice.body,
+          {},
+          {
+            authorType: "system",
+            presentation: escalationNotice.presentation,
+            metadata: escalationNotice.metadata,
+          },
+          tx,
+        );
       }
     }
 
@@ -5219,13 +5335,26 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // A pause is not a failure. Open work of a person-paused agent waits for
+      // resume whatever its last run did, and a saved wait (monitor, review,
+      // approval, pending wake interaction) still owns a paused owner's next
+      // wake. Escalating either would clear that wait and open a Board action.
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
-        agent.lifecycleHolds.includes("manual") &&
-        (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        issue.status !== "in_review" &&
+        ((agent.lifecycleHolds.includes("manual") &&
+          (issue.status === "todo" || issue.status === "in_progress")) ||
+          Boolean(issue.monitorNextCheckAt) ||
+          (await hasIssueLevelWait(issue)) ||
+          (await hasPendingWakeInteraction(db, issue.companyId, issue.id)))
       ) {
+        result.skipped += 1;
+        continue;
+      }
+      // A pause wake intent or a held routine run owns this task's next run (APP-2772).
+      if (await assigneeHoldOwnsIssue(db, { companyId: issue.companyId, issueId: issue.id, agentId,
+        agentPaused: agent?.status === "paused" && agent.companyId === issue.companyId })) {
         result.skipped += 1;
         continue;
       }
@@ -5336,6 +5465,14 @@ export function recoveryService(
               participantAgentId,
             )
           : null;
+      const participantRunPrecedesCurrentCycle =
+        participantLatestRunForRecovery !== null &&
+        TERMINAL_HEARTBEAT_RUN_STATUSES.has(participantLatestRunForRecovery.status) &&
+        (await executionDecisionRecordedSinceRun(
+          issue.companyId,
+          issue.id,
+          participantLatestRunForRecovery,
+        ));
       const executionRecoverySource =
         issue.status === "in_review"
           ? participantLatestRunForRecovery
@@ -5362,6 +5499,21 @@ export function recoveryService(
         result.operatorCancelExempted += 1;
         continue;
       }
+      // APP-1401: a pending reviewer whose latest run on the issue was
+      // cancelled only because ownership moved (typically its own earlier
+      // decision handing the issue back) has nothing to reconcile for the
+      // current review: the fresh dispatch below does not replay that run.
+      // Holding it for legacy reconciliation instead created a board action
+      // that revalidation immediately dismissed as stale (the issue has a typed
+      // review participant), so the reviewer was never woken again. A run
+      // that still owes workspace recovery keeps the reconciliation path.
+      const reviewerRunSupersededByOwnership =
+        issue.status === "in_review" &&
+        Boolean(participantAgentId) &&
+        executionRecoverySource !== null &&
+        reviewParticipantHasNoRunInCurrentCycle(executionRecoverySource, {
+          decisionRecordedSinceRun: participantRunPrecedesCurrentCycle,
+        });
       if (
         executionRecoverySource &&
         executionRecoverySource.agentId === agentId &&
@@ -5378,7 +5530,15 @@ export function recoveryService(
               eq(heartbeatRuns.id, executionRecoverySource.id),
             ),
           );
-        if (source && await legacyExecutionNeedsReconciliationWithEvidence(db, source)) {
+        if (
+          source &&
+          !(
+            reviewerRunSupersededByOwnership &&
+            !hasRequiredWorkspaceRecovery(source.resultJson) &&
+            !(await hasUnrestoredRemoteWorkspace(db, source))
+          ) &&
+          await legacyExecutionNeedsReconciliationWithEvidence(db, source)
+        ) {
           await terminalizeLegacyExecution({
             db,
             run: source,
@@ -5727,6 +5887,69 @@ export function recoveryService(
         }
         const participantLatestRun = participantLatestRunForRecovery;
 
+        // APP-1401: the reviewer was handed this review but never ran for it
+        // (the assignment wake was lost, or its only run on the issue belongs
+        // to an earlier cycle and was cancelled when ownership moved). Such a
+        // run is not a failure to retry, so `scheduleRecoveryRetry` declines it
+        // and, before this backstop, the review sat with no live path forever
+        // while still reported as covered by its execution participant. The
+        // same holds when its latest run (even a successful one) finished
+        // before a decision closed an earlier cycle: retrying that run would
+        // replay the old cycle instead of reviewing the new head.
+        if (
+          agentInvokable &&
+          reviewParticipantHasNoRunInCurrentCycle(participantLatestRun, {
+            decisionRecordedSinceRun: participantRunPrecedesCurrentCycle,
+          })
+        ) {
+          const dispatchAt =
+            new Date(issue.updatedAt).getTime() + EXECUTION_REVIEW_DISPATCH_GRACE_MS;
+          if (recoveryNow.getTime() < dispatchAt) {
+            opts?.onDeferredDeadline?.(dispatchAt);
+            result.skipped += 1;
+            continue;
+          }
+          if (
+            (await hasQueuedIssueWake(issue.companyId, issue.id, participantAgentId)) ||
+            (await isInvocationBudgetBlocked(issue, participantAgentId))
+          ) {
+            result.skipped += 1;
+            continue;
+          }
+          const refusedAt = await latestSkippedIssueWakeAt(
+            issue.companyId,
+            issue.id,
+            participantAgentId,
+            new Date(recoveryNow.getTime() - EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS),
+          );
+          if (refusedAt) {
+            opts?.onDeferredDeadline?.(refusedAt.getTime() + EXECUTION_REVIEW_DISPATCH_REFUSAL_BACKOFF_MS);
+            result.skipped += 1;
+            continue;
+          }
+          const queued = await enqueueStrandedIssueRecovery({
+            issueId: issue.id,
+            agentId: participantAgentId,
+            reason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            retryReason: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+            source: "issue.execution_review_dispatch_recovery",
+            extraContext: {
+              currentStageId: pendingExecutionState.currentStageId ?? null,
+              currentStageType: pendingExecutionState.currentStageType ?? null,
+              supersededRunId: participantLatestRun?.id ?? null,
+              reviewRecoveryInstruction:
+                "This execution-review stage is pending on you but no review run was started for it. Review the current state (for a PR, its current head SHA) and submit the review decision now, or mark the issue blocked with the exact unblock action.",
+            },
+          });
+          if (queued) {
+            result.reviewParticipantRequeued += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
         if (
           !participantLatestRun ||
           !isTerminalIssueRun(participantLatestRun)
@@ -5736,7 +5959,7 @@ export function recoveryService(
               issue,
               previousStatus: "in_review",
               latestRun: participantLatestRun,
-              notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+              notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
               recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             });
             if (updated) {
@@ -5812,7 +6035,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed(),
+            notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5834,7 +6057,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -5896,7 +6119,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -6861,6 +7084,15 @@ export function recoveryService(
       // Counted with the dependency wakes, so the worker retries a failed one.
       result.enqueueFailed += stalls.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
+      // A stranded agent-owned terminal blocker: wake its owner before the
+      // board card appears (terminal-blocker-auto-wake.ts). Per blocked issue
+      // only, so the pass is bounded by the issues this worker already visits.
+      if (opts?.issueId && opts.companyId) {
+        const autoWake = await wakeStrandedTerminalBlocker(db, deps.enqueueWakeup as TerminalBlockerAutoWakeup,
+          { companyId: opts.companyId, blockedIssueId: opts.issueId });
+        if (autoWake.failed) result.enqueueFailed += 1;
+        if (autoWake.retryAt !== null) opts.onDeferredDeadline?.(autoWake.retryAt);
+      }
     }
     if (opts?.blockerIssueId) {
       try {

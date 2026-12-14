@@ -116,6 +116,18 @@ export class EnvironmentRunError extends Error {
   }
 }
 
+/**
+ * Find a refused environment lease acquisition through error wrappers. The
+ * refusal happens before any adapter or provider work starts, so it is
+ * evidence about the environment, not about the agent.
+ */
+export function findEnvironmentLeaseAcquireFailure(error: unknown): EnvironmentRunError | null {
+  for (let cause = error, depth = 0; cause && depth < 5; cause = (cause as { cause?: unknown }).cause, depth++) {
+    if (cause instanceof EnvironmentRunError && cause.code === "lease_acquire_failed") return cause;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Orchestration result types
 // ---------------------------------------------------------------------------
@@ -754,10 +766,15 @@ export function environmentRunOrchestrator(
       }
     }
 
-    // Step 3: Persist realization metadata on lease and execution workspace
-    if (Object.keys(workspaceRealization).length > 0) {
+    // Step 3: Persist realization metadata on lease and execution workspace.
+    // Native sandbox sync reads remoteCwd directly from the lease, not from the
+    // nested workspace-realization record. Use the provider's realized directory
+    // so fresh and resumed leases both carry the current sync confinement root.
+    const sandboxRemoteCwd = environment.driver === "sandbox" ? realizedWorkspaceCwd : null;
+    if (Object.keys(workspaceRealization).length > 0 || sandboxRemoteCwd) {
       const nextLeaseMetadata = {
         ...(lease.metadata ?? {}),
+        ...(sandboxRemoteCwd ? { remoteCwd: sandboxRemoteCwd } : {}),
         workspaceRealization,
       };
       const updatedLease = await environmentsSvc.updateLeaseMetadata(lease.id, nextLeaseMetadata);

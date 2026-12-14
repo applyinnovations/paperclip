@@ -17,7 +17,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   };
 });
 
-import { fetchCodexQuota, fetchCodexRpcQuota, getQuotaWindows } from "./quota.js";
+import { fetchCodexRpcQuota, getQuotaWindows } from "./quota.js";
 
 function createChildThatErrorsOnMicrotask(err: Error): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
@@ -67,9 +67,6 @@ describe("CodexRpcClient spawn failures", () => {
 
   beforeEach(() => {
     mockSpawn.mockReset();
-    // After the RPC path fails, getQuotaWindows() calls readCodexToken() which
-    // reads $CODEX_HOME/auth.json (default ~/.codex). Point CODEX_HOME at an
-    // empty temp directory so we never hit real host auth or the WHAM network.
     previousCodexHome = process.env.CODEX_HOME;
     isolatedCodexHome = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-codex-spawn-test-"));
     process.env.CODEX_HOME = isolatedCodexHome;
@@ -257,131 +254,39 @@ describe("CodexRpcClient spawn failures", () => {
     expect(result.error).toContain("Codex app-server");
   });
 
-  it("falls back to WHAM after an app-server refresh-token failure", async () => {
-    fs.writeFileSync(
-      path.join(isolatedCodexHome!, "auth.json"),
-      JSON.stringify({
-        tokens: {
-          access_token: "access-token-fixture-secret",
-          refresh_token: "refresh-token-fixture-secret",
-        },
-      }),
-      "utf8",
-    );
-    mockSpawn.mockImplementation(() => createChildThatErrorsOnMicrotask(new Error("OAuth failed: refresh token has expired")));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(
-        JSON.stringify({
-          rate_limit: {
-            primary_window: { used_percent: 0.5, reset_at: 1_711_111_111 },
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      )),
-    );
-
+  it("never reads a bearer or tries HTTP if the authenticated app-server fails", async () => {
+    fs.writeFileSync(path.join(isolatedCodexHome!, "auth.json"), JSON.stringify({ tokens: { access_token: "fixture-secret" } }));
+    mockSpawn.mockImplementation(() => createChildThatErrorsOnMicrotask(new Error("OAuth failed: refresh token has expired fixture-secret")));
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
     const result = await getQuotaWindows();
-
-    expect(result.ok).toBe(true);
-    expect(result.source).toBe("codex-wham");
-    expect(result.errorFamily).toBeUndefined();
-    expect(result.windows).toEqual([
-      expect.objectContaining({
-        label: "5h limit",
-        usedPercent: 0.5,
-        resetsAt: "2024-03-22T12:38:31.000Z",
-      }),
-    ]);
+    expect(result).toMatchObject({ source: "codex-rpc", ok: false, windows: [], errorFamily: "refresh_token_expired" });
+    expect(JSON.stringify(result)).not.toContain("fixture-secret");
+    expect(request).not.toHaveBeenCalled();
   });
 
-  it("classifies WHAM refresh-token response bodies without returning the body text", async () => {
-    fs.writeFileSync(
-      path.join(isolatedCodexHome!, "auth.json"),
-      JSON.stringify({
-        tokens: {
-          access_token: "access-token-fixture-secret",
-          refresh_token: "refresh-token-fixture-secret",
-        },
-      }),
-      "utf8",
-    );
-    mockSpawn.mockImplementation(() => createChildThatErrorsOnMicrotask(new Error("spawn codex ENOENT")));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("OAuth failed: invalid_grant", { status: 401 })),
-    );
-
-    const result = await getQuotaWindows();
-
-    expect(result.ok).toBe(false);
-    expect(result.source).toBe("codex-wham");
-    expect(result.errorFamily).toBe("refresh_token_invalidated");
-    expect(result.error).toContain("chatgpt wham api returned 401");
-    expect(result.error).not.toContain("invalid_grant");
-    expect(JSON.stringify(result)).not.toContain("access-token-fixture-secret");
-    expect(JSON.stringify(result)).not.toContain("refresh-token-fixture-secret");
+  it("checks a managed login only inside the selected home without ambient provider keys", async () => {
+    const probe = createRpcChild(({ method, id }) => ({ id, result: method === "account/read"
+      ? { account: { type: "chatgpt", email: "fixture@example.test" } }
+      : { rateLimits: { primary: { usedPercent: 1 } } } }));
+    mockSpawn.mockReturnValue(probe.child);
+    vi.stubEnv("OPENAI_API_KEY", "ambient-fixture");
+    vi.stubEnv("CODEX_HOME", "/wrong/account");
+    try {
+      await fetchCodexRpcQuota(isolatedCodexHome);
+      const options = mockSpawn.mock.calls[0][2];
+      expect(options.env).toMatchObject({ HOME: isolatedCodexHome, CODEX_HOME: isolatedCodexHome });
+      expect(options.env.OPENAI_API_KEY).toBeUndefined();
+      expect(options.cwd).toBe(isolatedCodexHome);
+      expect(mockSpawn.mock.calls[0][1]).toContain('cli_auth_credentials_store="file"');
+    } finally { vi.unstubAllEnvs(); }
   });
 
-  it("limits WHAM error response buffering before classifying auth failures", async () => {
-    const encoder = new TextEncoder();
-    const totalChunks = 20;
-    let pullCount = 0;
-    let cancelled = false;
-    const body = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        pullCount += 1;
-        if (pullCount > totalChunks) {
-          controller.close();
-          return;
-        }
-        const text =
-          pullCount === 1
-            ? `OAuth failed: invalid_grant ${"x".repeat(1_024)}`
-            : "x".repeat(1_024);
-        controller.enqueue(encoder.encode(text));
-      },
-      cancel() {
-        cancelled = true;
-      },
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(body, { status: 401 })),
-    );
-
-    await expect(fetchCodexQuota("access-token-fixture-secret", null)).rejects.toMatchObject({
-      name: "CodexQuotaAuthError",
-      errorFamily: "refresh_token_invalidated",
-    });
-    expect(pullCount).toBeLessThan(totalChunks);
-    expect(cancelled).toBe(true);
-  });
-
-  it("does not classify bare WHAM 401 quota probe failures or expose token material", async () => {
-    fs.writeFileSync(
-      path.join(isolatedCodexHome!, "auth.json"),
-      JSON.stringify({
-        tokens: {
-          access_token: "access-token-fixture-secret",
-          refresh_token: "refresh-token-fixture-secret",
-        },
-      }),
-      "utf8",
-    );
-    mockSpawn.mockImplementation(() => createChildThatErrorsOnMicrotask(new Error("spawn codex ENOENT")));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("unauthorized", { status: 401 })),
-    );
-
-    const result = await getQuotaWindows();
-
-    expect(result.ok).toBe(false);
-    expect(result.errorFamily).toBeUndefined();
-    expect(result.error).toContain("chatgpt wham api returned 401");
-    expect(JSON.stringify(result)).not.toContain("access-token-fixture-secret");
-    expect(JSON.stringify(result)).not.toContain("refresh-token-fixture-secret");
+  it("rejects a managed login without a ChatGPT account even when an API key is active", async () => {
+    const probe = createRpcChild(({ id }) => ({ id, result: { account: { type: "apiKey" } } }));
+    mockSpawn.mockReturnValue(probe.child);
+    await expect(fetchCodexRpcQuota(isolatedCodexHome)).rejects.toThrow("ChatGPT");
+    expect(probe.stdin.write.mock.calls.map(([line]) => JSON.parse(line).method)).not.toContain("account/rateLimits/read");
   });
 
   it("does not crash the process when codex is missing; getQuotaWindows returns ok: false", async () => {
@@ -398,6 +303,6 @@ describe("CodexRpcClient spawn failures", () => {
     expect(result.ok).toBe(false);
     expect(result.windows).toEqual([]);
     expect(result.error).toContain("Codex app-server");
-    expect(result.error).toContain("spawn codex ENOENT");
+    expect(result.error).not.toContain("ENOENT");
   });
 });

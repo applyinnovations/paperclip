@@ -5,6 +5,30 @@ summary: Full environment variable reference
 
 All environment variables that Paperclip uses for server configuration.
 
+## OpenID Connect sign-in
+
+OIDC requires `authenticated` deployment mode and an explicit
+`PAPERCLIP_AUTH_PUBLIC_BASE_URL`. See [OIDC setup and recovery](https://github.com/paperclipai/paperclip/blob/master/doc/OIDC.md).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PAPERCLIP_AUTH_OIDC_ISSUER` | (unset) | Exact HTTPS provider issuer. Discovery uses its `.well-known/openid-configuration`. |
+| `PAPERCLIP_AUTH_OIDC_CLIENT_ID` | (unset) | Dedicated confidential client ID. |
+| `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET_FILE` | (unset) | Mounted client secret file. Set this or `CLIENT_SECRET`, never both. |
+| `PAPERCLIP_AUTH_OIDC_CLIENT_SECRET` | (unset) | Client secret injected through the environment. |
+| `PAPERCLIP_AUTH_OIDC_PROVIDER_ID` | `oidc` | Stable lowercase provider ID; callback is `/api/auth/callback/<id>`. |
+| `PAPERCLIP_AUTH_OIDC_DISPLAY_NAME` | `OpenID Connect` | Public sign-in button label. |
+| `PAPERCLIP_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
+| `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN` | `false` | `true` makes OIDC the only sign-in method: the server refuses all email/password sign-in, sign-up, reset, change and verify endpoints. Requires OIDC; startup fails without it. Link administrator accounts first. |
+| `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` | `300000` | How long startup retries an unreachable external PostgreSQL before it exits, including the last attempt, so keep it well under the startup probe budget. An unreachable OIDC provider does not delay startup; discovery retries in the background. Each attempt logs `Paperclip server waiting for startup dependency`. `0` exits on the first failure. |
+
+Restart after changes. OIDC follows `PAPERCLIP_AUTH_DISABLE_SIGN_UP`, including
+for invitees. Existing accounts require password-confirmed linking in Profile
+settings; email matching does not link accounts or grant company/admin access.
+Password sign-in remains available unless `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN=true`
+(see [OIDC-only sign-in](https://github.com/paperclipai/paperclip/blob/master/doc/OIDC.md#oidc-only-sign-in)).
+Logout revokes the local session only.
+
 ## Server Configuration
 
 | Variable | Default | Description |
@@ -30,6 +54,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
+| `PAPERCLIP_RELOADABLE_ENV_DIR` | (unset) | Directory of `KEY` files whose allowlisted settings apply without a restart. See [Settings that change without a restart](#settings-that-change-without-a-restart). |
 
 Daytona connectivity for `paperclip_runner` uses authenticated provider
 WebSocket ingress and follows the instance experimental setting
@@ -252,6 +277,111 @@ changed contract, or changed provider profile refuses qualification. Exit code
 unavailable qualification. The JSON result records the manifests, daemon hash
 and provider scope. Qualify the candidate before publishing or deploying it;
 a refusal should leave the current deployment serving.
+
+### Settings that change without a restart
+
+Environment variables are read once, so changing one restarts the server.
+`PAPERCLIP_RELOADABLE_ENV_DIR` names a directory where each file name is a
+variable name and each file's content is its value: the layout of a
+Kubernetes ConfigMap mounted as a volume. Mount the directory itself, never a
+single key with `subPath`, or the kubelet never updates it. The server writes
+the values into its environment at startup and applies each later change
+about a second after the mount changes (the kubelet updates a ConfigMap mount
+within a minute or two of the ConfigMap changing).
+
+Only these keys may appear there, because each applies completely without a
+restart:
+
+| Keys | How a change applies |
+|------|----------------------|
+| `PAPERCLIP_K8S_IN_CLUSTER`, `PAPERCLIP_K8S_BACKEND`, `PAPERCLIP_K8S_EGRESS_MODE`, `PAPERCLIP_K8S_RUNTIME_CLASS_NAME`, `PAPERCLIP_K8S_NAMESPACE_PREFIX`, `PAPERCLIP_K8S_IMAGE_REGISTRY`, `PAPERCLIP_K8S_DEFAULT_RESOURCES`, `PAPERCLIP_K8S_RPC_TIMEOUT_MS`, `PAPERCLIP_K8S_ADAPTER_TYPE`, `PAPERCLIP_K8S_EGRESS_ALLOW_FQDNS`, `PAPERCLIP_K8S_EGRESS_ALLOW_CIDRS`, `PAPERCLIP_EXECUTION_ALLOWED_SANDBOX_PROVIDERS` | The execution-policy bootstrap runs again. Sandboxes leased afterwards use the new values; running ones keep theirs. |
+| `PAPERCLIP_IDLE_AFTER_RESULT_SEC` | Read when each run starts. |
+| `PAPERCLIP_HIDDEN_SETTINGS` | Read on each request. |
+| `PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED`, `PAPERCLIP_GIT_CACHE_EXPIRATION_DRY_RUN`, `PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED`, `PAPERCLIP_ISOLATED_SOURCE_REHOME_ENABLED`, `PAPERCLIP_ISOLATED_SOURCE_REHOME_DRY_RUN`, `PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS`, `PAPERCLIP_GIT_RESTORE_POINTS_ENABLED`, `PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS`, `PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS`, `PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS`, `PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED`, `PAPERCLIP_TASK_DIRECTORY_RETENTION_DRY_RUN`, `PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS` | The workspace reaper reads them at the start of its next sweep and starts a new rotation. |
+
+The whole directory is rejected if it holds any other key, or a key that is
+also set in the environment. At startup the server then refuses to start;
+after startup it keeps the last good values and logs the reason. A value the
+execution-policy parser rejects is not applied either. Removing a file unsets
+the variable. When an accepted change fails to apply (the database is
+unreachable while the execution policy is written, say), the server keeps
+running and retries it every 30 seconds until it applies. Each change is
+recorded as an `instance.reloadable_env.applied` activity, with the old and
+new values, in every company once it has applied, and not before.
+
+`PAPERCLIP_EXECUTION_MODE` and `PAPERCLIP_ADAPTERS` stay restart-only: the mode
+is checked against the managed-config document at startup, and the adapter
+picker is reconciled from `PAPERCLIP_ADAPTERS` at startup.
+
+## GitHub App
+
+See [Operator-owned GitHub App](https://github.com/paperclipai/paperclip/blob/master/doc/connections/GITHUB.md#operator-owned-github-app).
+Use either the file or the single-App variables. Setting both refuses startup.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAPERCLIP_GITHUB_APPS_FILE` | (unset) | Path to a JSON file that maps each company to its own GitHub App: `{"apps":[{"companyId","appId","installationId","privateKeyFile","webhookSecretFile"?,"repositories"?}]}`. Keys and webhook secrets stay in their own files. Any error (duplicate company, App or installation, malformed ID, unreadable or invalid key) refuses startup. May also name one shared `approvalsApp` for merge-gate plugins (`github.approvals.token`); a broken entry only logs a warning (see `doc/connections/GITHUB.md`) |
+| `PAPERCLIP_GITHUB_APP_ID` | (unset) | Single shared App: App ID |
+| `PAPERCLIP_GITHUB_APP_INSTALLATION_ID` | (unset) | Single shared App: installation ID |
+| `PAPERCLIP_GITHUB_APP_PRIVATE_KEY_FILE` | (unset) | Single shared App: path to the private key (PEM) |
+| `PAPERCLIP_GITHUB_APP_COMPANY_IDS` | (unset) | Single shared App: comma-separated company IDs allowed to use it |
+| `PAPERCLIP_GITHUB_APP_REPOSITORIES` | (unset) | Single shared App: optional repository names to scope tokens to |
+
+## Run-scoped MCP servers
+
+Operator-run MCP servers that allowed agents use through this server. A run
+of a listed company whose agent URL key is listed gets an MCP server at
+`/api/run-mcp/<name>`, authenticated with the run's own agent JWT (Claude and
+Codex local adapters). Each request rechecks that the run is active and the
+agent allowed, then goes to the upstream `url` with an access token the
+server obtains with OAuth client credentials. The token is renewed at half its
+lifetime and served until 60 seconds before expiry, so with a 15-minute
+token a token endpoint outage of up to 390 seconds does not reach runs. While
+a run that has used a server is live, the server renews that token without
+waiting for a request; when the last such run ends (or a renewal finds none
+live) it stops renewing and contacts the token endpoint again only on the
+next request. A failed request logs `run MCP upstream token refresh
+failed` and is retried after 1, 2, 4 and 8 seconds, then every 10 seconds,
+while a run that used the server is live; incoming requests do not retry
+sooner. A request with no usable token (a new process, a quiet period, or an
+outage longer than the above) waits up to 90 seconds for the
+token endpoint before answering 503, and Codex runs allow these servers 120
+seconds to start (`startup_timeout_sec`).
+Agents never see the client secret or the upstream token, and access ends
+with the run. Native Paperclip Runner sessions (`paperclip_runner`) do not
+receive these servers.
+
+Before the adapter starts the CLI, the server probes each of the run's
+servers at `/api/run-mcp/<name>/probe` with the run's token, through the same
+API base URL the CLI uses, and retries for up to a minute. The probe makes the
+proxy's checks and obtains the upstream token, but does not contact the
+upstream server. A server that still does not answer (for example while the
+server is in startup recovery and its Service has no ready endpoint) fails the
+run before any agent work with `run_mcp_unavailable`, which is retried
+automatically like other pre-dispatch infrastructure failures. An allowlisted
+run that cannot be given its servers at all fails the same way, without a
+probe: reason `api_url_unconfigured` when `PAPERCLIP_API_URL` is unset, and
+`run_token_unavailable` when the run has no agent JWT. Each such
+server is logged as `run MCP unavailable at run start` with `runId`, `agentId`
+and `server`, and counted in `paperclip_run_mcp_unavailable_total{server,
+reason}` on the `PAPERCLIP_METRICS_PORT` listener.
+
+Native `paperclip_runner` runs get the same servers and the same run-start
+check. The provider does not connect to them itself. The Paperclip server
+connects to the same `/api/run-mcp/<name>` URL with a run JWT that stays on the
+server. It lists the tools when the session opens and offers them next to the
+Paperclip tools as `<server>_<tool>` (for example `grafana_query_loki_logs`).
+A server whose tools cannot be listed also fails the run before agent work with
+`run_mcp_unavailable`. Outside standard work mode, a native run gets only the
+tools that declare `readOnlyHint`. When the listed tools would not fit the
+Runner's tool catalog (256 tools, 768 KiB, less the run's reserved attachment
+bytes), or the provider is OpenCode, the run gets
+`paperclip_search_run_mcp_tools` and `paperclip_call_run_mcp_tool` instead.
+Every tool stays reachable through them, with the same checks on each call.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAPERCLIP_RUN_MCP_SERVERS_FILE` | (unset) | Path to a JSON file: `{"servers":[{"name","url","companyIds","agents","tokenUrl","clientId","clientSecretFile","scope"}]}`. `name` is the MCP server name agents see; `agents` is a required allowlist of agent URL keys (the agent name lowercased with dashes, e.g. `cycle-time-engineer`; renaming an agent changes its key); `tokenUrl` must be HTTPS; every scope in `scope` must be granted. Unknown keys, malformed values, duplicate names, or an unreadable or empty secret file refuse startup |
 
 ## Secrets
 

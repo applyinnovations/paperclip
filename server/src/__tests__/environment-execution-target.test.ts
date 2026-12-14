@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { KubernetesApiUnavailableError } from "../services/kubernetes-api-unavailable-error.js";
 
 const { mockResolveEnvironmentDriverConfigForRuntime } = vi.hoisted(() => ({
   mockResolveEnvironmentDriverConfigForRuntime: vi.fn(),
@@ -565,6 +566,46 @@ describe("resolveEnvironmentExecutionTarget", () => {
     };
     expect(second.forceSession).toBeUndefined();
     expect(second.bypassSession).toBe(true);
+  });
+
+  it("throws the typed failure when the provider could not reach the Kubernetes API, but returns a non-zero exit", async () => {
+    mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
+      driver: "sandbox",
+      config: { provider: "kubernetes", reuseLease: false, timeoutMs: 30_000 },
+    });
+    const environmentRuntime = {
+      execute: vi.fn()
+        .mockResolvedValueOnce({
+          exitCode: null, signal: null, timedOut: true, stdout: "", stderr: "connect ECONNREFUSED 10.96.0.1:443",
+          errorCode: "kubernetes_api_unavailable", metadata: { kubernetesApiUnavailable: { errno: "ECONNREFUSED" } },
+        })
+        .mockResolvedValueOnce({
+          exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "curl: (7) connect ECONNREFUSED 10.96.0.1:443",
+        }),
+      supportsSync: vi.fn().mockReturnValue(false),
+    };
+    const target = await resolveEnvironmentExecutionTarget({
+      db: {} as never,
+      companyId: "company-1",
+      adapterType: "claude_local",
+      environment: { id: "env-1", driver: "sandbox", config: { provider: "kubernetes" } },
+      leaseId: "lease-1",
+      leaseMetadata: { remoteCwd: "/workspace" },
+      lease: { id: "lease-1" } as never,
+      environmentRuntime: environmentRuntime as never,
+    });
+    const runner = (target as { runner?: { execute(input: { command: string; args?: string[]; onLog?: (stream: string, chunk: string) => Promise<void> }): Promise<{ exitCode: number | null }> } }).runner!;
+    const onLog = vi.fn(async () => {});
+
+    const rejected = runner.execute({ command: "sh", args: ["-c", "mkdir -p /workspace/.paperclip-runtime"], onLog });
+    await expect(rejected).rejects.toBeInstanceOf(KubernetesApiUnavailableError);
+    await expect(rejected).rejects.toMatchObject({ code: "kubernetes_api_unavailable", errno: "ECONNREFUSED",
+      message: expect.stringContaining("connect ECONNREFUSED 10.96.0.1:443") });
+    // The transport error stays visible in the run log.
+    expect(onLog).toHaveBeenCalledWith("stderr", "connect ECONNREFUSED 10.96.0.1:443");
+
+    // A command that ran is the caller's result, whatever it printed.
+    await expect(runner.execute({ command: "sh", args: ["-c", "curl https://10.96.0.1"] })).resolves.toMatchObject({ exitCode: 1 });
   });
 
   // A recording tracer that captures each provider-exec span's name, attribute

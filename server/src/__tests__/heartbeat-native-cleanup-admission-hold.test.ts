@@ -19,6 +19,7 @@ import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-wor
 import { registerNativeCleanupReleaseWake } from "../services/native-runtime/native-cleanup-release-wake.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -39,8 +40,7 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
   }, 90_000);
 
   afterAll(async () => {
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
     if (base) await rm(base, { recursive: true, force: true });
   });
 

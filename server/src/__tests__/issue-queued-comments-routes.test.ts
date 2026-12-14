@@ -98,7 +98,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       await request(app(randomUUID(), "queue-owner", undefined, observed))
         .get(`/api/issues/${f.issueId}/queued-comments`).expect(404);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]).toEqual(before);
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it.each(["deferred", "queued"])("reads only queue display inputs from large %s wake payloads", async state => {
@@ -130,7 +130,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       expect(reads.reduce((bytes, event) => bytes + Number(event.responseValueBytes), 0)).toBeLessThan(4096);
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wakeId)))[0]).toEqual(before);
       await request(app(randomUUID(), "queue-owner", undefined, observed)).get(path).expect(404);
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it.each(["deferred", "queued"])("filters unrelated task wakes before reading the %s comment queue", async state => {
@@ -169,7 +169,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
         .where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(85);
       await request(app(randomUUID(), "queue-owner", undefined, observed)).get(path).expect(404);
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it.each(["cancelled", "running"])("rejects a late Done from an interrupted %s task run at the write boundary", async status => {

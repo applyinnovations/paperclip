@@ -7,7 +7,10 @@ import { readRemoteWorkspaceAuthority, type ExecutionWorkspace, type InstanceSet
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
+import {
+  isAllowedAdditionalSandboxEnvironment,
+  isExecutionForcedToKubernetes,
+} from "../execution-allowlist.js";
 import { parseExecutionPolicyBootstrapEnv } from "../execution-policy-bootstrap.js";
 import {
   lowTrustIssueEnvironmentIdForResolution,
@@ -31,12 +34,18 @@ import { readNativeWorkspaceSyncReference } from "../native-runtime/native-works
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
 import type { environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
+import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { WorkspaceBusyDeferral, type createHeartbeatRetries } from "./retries.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
-import { resolveNativeRecoveryExecutionWorkspaceBinding, resolveExecutionWorkspaceReuseRequestForIssue, WorkspaceValidationFailure } from "./workspaces.js";
+import {
+  resolveExecutionWorkspaceReuseRequestForIssue,
+  resolveInheritedExecutionWorkspaceFallback,
+  resolveNativeRecoveryExecutionWorkspaceBinding,
+  WorkspaceValidationFailure,
+} from "./workspaces.js";
 
 type Issue = typeof issues.$inferSelect;
 
@@ -145,6 +154,12 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   let existingExecutionWorkspace = requestedExecutionWorkspaceId
     ? await executionWorkspacesSvc.getStoredById(agent.companyId, requestedExecutionWorkspaceId)
     : null;
+  const retainedDirectory = input.task.freshWorkspace?.mode === "reuse_current_workspace" ? input.task.freshWorkspace : null;
+  const retainedWorkspace = input.task.freshWorkspace?.mode === "resume_stopped_native_workspace"
+    || input.task.freshWorkspace?.mode === "reuse_issue_workspace" ? input.task.freshWorkspace : retainedDirectory;
+  // APP-3029: a binding the run itself pinned must restore exactly what it saved.
+  const bindingPinnedByRun = fresh || Boolean(persistedNativeExecutionWorkspaceId || retainedWorkspace);
+  let restorationFailure: string | null = null;
   if (existingExecutionWorkspace && issueId && !controllerOnly && !fresh
     && existingExecutionWorkspace.id === readNonEmptyString(issueRef?.executionWorkspaceId)
     && (existingExecutionWorkspace.status === "archived" || existingExecutionWorkspace.status === "cleanup_failed")
@@ -163,13 +178,19 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
     });
-    if (!reopened.ok) throw new Error(reopened.message);
-    if (reopened.reopened) {
+    // APP-3029: an issue-owned binding whose rebuild failed falls back to a fresh workspace below.
+    // Refusals (`not_reopenable`) and authorization errors still fail the run.
+    if (!reopened.ok && (reopened.code !== "rebuild_failed" || bindingPinnedByRun
+      || issueRef?.executionWorkspacePreference !== "reuse_existing")) {
+      throw new ExecutionWorkspaceReopenFailure(reopened.message, reopened.diagnostic ?? null);
+    }
+    if (!reopened.ok) restorationFailure = reopened.message;
+    else if (reopened.reopened) {
       await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
         workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,
       });
     }
-    if (!reopened.reopened && reopened.detached) {
+    if (reopened.ok && !reopened.reopened && reopened.detached) {
       const detachedWorkspaceId = existingExecutionWorkspace.id;
       existingExecutionWorkspace = null;
       requestedExecutionWorkspaceId = null;
@@ -184,9 +205,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       existingExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, existingExecutionWorkspace.id);
     }
   }
-  const retainedDirectory = input.task.freshWorkspace?.mode === "reuse_current_workspace" ? input.task.freshWorkspace : null;
-  const retainedWorkspace = input.task.freshWorkspace?.mode === "resume_stopped_native_workspace"
-    || input.task.freshWorkspace?.mode === "reuse_issue_workspace" ? input.task.freshWorkspace : retainedDirectory;
   if (retainedWorkspace && (issueRef?.executionWorkspaceId !== retainedWorkspace.workspaceId ||
       existingExecutionWorkspace?.id !== retainedWorkspace.workspaceId || existingExecutionWorkspace.cwd !== retainedWorkspace.cwd)) {
     throw new WorkspaceValidationFailure("The saved Retry workspace binding changed.", {
@@ -199,7 +217,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       bindingId: persistedNativeExecutionWorkspaceId,
       persistedWorkspaceFound: existingExecutionWorkspace !== null,
     });
-  const workspaceReuseRequest =
+  const issueOwnedReuseRequest =
     resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: requestedExecutionWorkspaceId,
       issueExecutionWorkspacePreference: controllerOnly ? null : nativeRecoveryExecutionWorkspaceId || retainedWorkspace
@@ -208,6 +226,24 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       existingExecutionWorkspaceStatus:
         existingExecutionWorkspace?.status ?? null,
     });
+  const inheritedWorkspaceFallback = controllerOnly || !issueId ? null : resolveInheritedExecutionWorkspaceFallback({
+    reuseRequest: issueOwnedReuseRequest,
+    issueExecutionWorkspaceId: issueRef?.executionWorkspaceId,
+    issueExecutionWorkspacePreference: issueRef?.executionWorkspacePreference,
+    existingExecutionWorkspaceStatus: existingExecutionWorkspace?.status ?? null,
+    restorationFailure,
+    bindingPinnedByRun: bindingPinnedByRun || Boolean(nativeRecoveryExecutionWorkspaceId),
+  });
+  if (inheritedWorkspaceFallback) {
+    // The unavailable row is not a source for this run; preparation creates and binds a fresh one,
+    // and the run publishes the notice once that binding is durable.
+    existingExecutionWorkspace = null;
+    logger.warn({ runId: run.id, issueId, ...inheritedWorkspaceFallback },
+      "inherited execution workspace is unavailable; falling back to a fresh workspace");
+  }
+  const workspaceReuseRequest = inheritedWorkspaceFallback
+    ? { ...issueOwnedReuseRequest, requestedShouldReuseExisting: false }
+    : issueOwnedReuseRequest;
   const requestedShouldReuseExisting =
     workspaceReuseRequest.requestedShouldReuseExisting;
   const reusableExistingExecutionWorkspace =
@@ -274,6 +310,8 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   > = requestedExecutionWorkspaceMode;
   const executionPolicy = {
     executionMode: resolvedInstanceSettings.general.executionMode,
+    allowedSandboxProviders:
+      resolvedInstanceSettings.general.allowedSandboxProviders ?? [],
     // Backstop behind the resolver's local→managed redirect: the run-time
     // allowlist below fails any run that still resolved to a `local`
     // environment under managed-sandbox-only, so no selection path or
@@ -285,7 +323,25 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     isExecutionForcedToKubernetes(executionPolicy);
   if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
   let selectedEnvironmentId = environmentResolution.environmentId;
-  if (executionForcedToKubernetes && !providerApiPlacement) {
+  // Under the forced policy an environment the agent, issue or instance
+  // selected explicitly keeps the run only when it is on a sandbox provider
+  // the policy also allows; everything else goes to Kubernetes.
+  const resolvedEnvironment =
+    executionForcedToKubernetes &&
+    selectedEnvironmentId &&
+    selectedEnvironmentId !== localEnvironment.id
+      ? await environmentsSvc.getById(selectedEnvironmentId)
+      : null;
+  const keepsAllowedSandboxEnvironment =
+    resolvedEnvironment !== null &&
+    isAllowedAdditionalSandboxEnvironment(executionPolicy, {
+      driver: resolvedEnvironment.driver,
+      provider:
+        typeof resolvedEnvironment.config?.provider === "string"
+          ? resolvedEnvironment.config.provider
+          : null,
+    });
+  if (executionForcedToKubernetes && !providerApiPlacement && !keepsAllowedSandboxEnvironment) {
     let kubernetesEnvironment =
       await environmentsSvc.findKubernetesEnvironment(agent.companyId);
     if (!kubernetesEnvironment) {
@@ -597,6 +653,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     existingExecutionWorkspace,
     nativeRecoveryExecutionWorkspaceId,
     workspaceReuseRequest,
+    inheritedWorkspaceFallback,
     requestedShouldReuseExisting,
     reusableExistingExecutionWorkspace,
     requestedReusableExecutionWorkspaceConfig,

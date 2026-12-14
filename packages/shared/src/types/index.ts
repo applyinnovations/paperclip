@@ -416,6 +416,7 @@ export type {
 } from "./document-annotation.js";
 export type {
   Project,
+  ProjectDefaultExecutionPolicy,
   ProjectRepository,
   ProjectRepositoryOptions,
   ProjectEnvironmentOptions,
@@ -798,6 +799,8 @@ export type {
   IssueBlockedInboxState,
   IssueRecoveryAction,
   IssueBlockerStalledWakeContext,
+  IssueTerminalBlockerStrandedWakeContext,
+  IssueBlockerCancelledWakeContext,
   SuccessfulRunHandoffState,
   SuccessfulRunHandoffStateKind,
   IssueScheduledRetry,
@@ -929,6 +932,23 @@ export type {
   IssueTreePreviewWarning,
 } from "./issue-tree-control.js";
 export type { Goal } from "./goal.js";
+export {
+  formatIssueExecutionStageApprovalId,
+  parseIssueExecutionStageApprovalId,
+  isIssueExecutionStageApprovalPayload,
+} from "./approval.js";
+export type {
+  Approval,
+  ApprovalComment,
+  IssueExecutionStageApprovalActor,
+  IssueExecutionStageApprovalPayload,
+  IssueExecutionStageApprovalPullRequest,
+  IssueExecutionStageApprovalPullRequestLive,
+  IssueExecutionStageApprovalPullRequestChecks,
+  IssueExecutionStageApprovalCiVerdict,
+  IssueExecutionStageApprovalGateState,
+  IssueExecutionStageApprovalReviewSummary,
+} from "./approval.js";
 export type {
   Responsibility,
   ResponsibilityLink,
@@ -961,7 +981,6 @@ export type {
   ResponsibilitySummary,
   ResponsibilitySummarySource,
 } from "./responsibility.js";
-export type { Approval, ApprovalComment } from "./approval.js";
 export type {
   BudgetAttemptBreakdown,
   BudgetPolicy,
@@ -1153,6 +1172,7 @@ export type {
   CompanyPortabilityAgentManifestEntry,
   CompanyPortabilitySkillManifestEntry,
   CompanyPortabilityProjectManifestEntry,
+  CompanyPortabilityProjectDefaultExecutionPolicy,
   CompanyPortabilityProjectWorkspaceManifestEntry,
   CompanyPortabilityIssueRoutineTriggerManifestEntry,
   CompanyPortabilityIssueRoutineManifestEntry,
@@ -1194,6 +1214,7 @@ export type {
   PluginManagedSkillDeclaration,
   PluginManagedSkillFileDeclaration,
   PluginLocalFolderDeclaration,
+  PluginSandboxDeclaration,
   PluginManagedAgentResolution,
   PluginManagedProjectResolution,
   PluginManagedRoutineResolution,
@@ -1218,6 +1239,7 @@ export type {
   PluginMigrationRecord,
   PluginStateRecord,
   PluginConfig,
+  PluginConfigManagedWithoutRow,
   PluginCompanySettings,
   PluginEntityRecord,
   PluginEntityQuery,

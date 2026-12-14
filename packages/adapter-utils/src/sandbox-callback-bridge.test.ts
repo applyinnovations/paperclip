@@ -30,6 +30,7 @@ import type { Http2BridgeForwardRequest, Http2BridgeForwardResult } from "./http
 import type { CommandManagedDuplexChannel } from "./command-managed-runtime.js";
 import type { RuntimeSpanRunner } from "./acpx-engine/startup-timing.js";
 import type { RunProcessResult } from "./server-utils.js";
+import { SANDBOX_LOST_MARKER } from "./sandbox-lost.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -806,6 +807,59 @@ describe("sandbox callback bridge", () => {
     expect(JSON.parse(raw)).toMatchObject({ id: requestId, status: 200 });
     expect(seenPaths).toEqual(["/api/agents/me"]);
     expect(listCalls).toBeGreaterThan(3);
+  });
+
+  // APP-1691: after a Sandbox expired, workers kept polling its deleted pod for
+  // over an hour as "transient poll failure N; retrying". A lost sandbox is
+  // terminal: the worker reports it once and stops polling.
+  it("stops polling once the provider reports the sandbox lost", async () => {
+    const lostStderr =
+      `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: Sandbox pod pc-1 no longer exists ` +
+      "(Sandbox expired at 2026-12-01T12:42:10.000Z). Its workspace cannot be recovered from this lease; " +
+      "a new lease is required.\n";
+    const runner = {
+      execute: vi.fn(async (): Promise<RunProcessResult> => ({
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: lostStderr,
+        pid: null,
+        startedAt: new Date().toISOString(),
+      })),
+    };
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((message: unknown) => {
+      warnings.push(String(message));
+    });
+    try {
+      const worker = await startSandboxCallbackBridgeWorker({
+        client: {
+          ...createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: "/workspace", timeoutMs: 5_000 }),
+          makeDir: async () => {},
+          makeDirs: async () => {},
+        },
+        queueDir: "/workspace/.paperclip-runtime/claude/paperclip-bridge/queue",
+        pollIntervalMs: 5,
+        authorizeRequest: async () => null,
+        handleRequest: async () => ({ status: 200, body: "ok" }),
+      });
+      cleanupFns.push(async () => { await worker.stop({ drainTimeoutMs: 10 }); });
+
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const callsAfterLoss = runner.execute.mock.calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      // One list, plus the one listing that fails the queued requests; then nothing.
+      expect(callsAfterLoss).toBeLessThanOrEqual(2);
+      expect(runner.execute.mock.calls.length).toBe(callsAfterLoss);
+      expect(warnings.some((line) => line.includes("sandbox lost; bridge worker stopped"))).toBe(true);
+      expect(warnings.some((line) => line.includes("the sandbox is gone"))).toBe(true);
+      expect(warnings.some((line) => line.includes("transient poll failure"))).toBe(false);
+      expect(warnings.some((line) => line.includes("timed out"))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("keeps the queue-directory setup on the startup step but resets the poll loop store", async () => {
@@ -1612,10 +1666,32 @@ describe("sandbox callback bridge", () => {
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
   });
 
+  it("allows instruction bundle reads but keeps bundle writes and other bundle routes denied", () => {
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle",
+      "/api/agents/agent-1/instructions-bundle/file",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path })).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path }))
+          .toBe(`Route not allowed: ${method} ${path}`);
+      }
+    }
+    for (const path of [
+      "/api/agents/agent-1/instructions-bundle/candidates",
+      "/api/agents/agent-1/instructions-bundle/history",
+      "/api/agents/agent-1/instructions-bundle/file/extra",
+    ]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path }))
+        .toBe(`Route not allowed: GET ${path}`);
+    }
+  });
+
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
     const allowed: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/companies/co-1/agent-commentary" },
       { method: "POST", path: "/runtime-tools/github/credentials" },
+      { method: "POST", path: "/runtime-tools/github/push-attempts" },
       { method: "GET", path: "/api/agents/me" },
       { method: "GET", path: "/api/agents/me/inbox-lite" },
       { method: "GET", path: "/api/agents/me/inbox/mine" },
@@ -1623,6 +1699,8 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/agents/agent-1/skills" },
       { method: "POST", path: "/api/agents/agent-1/skills/sync" },
       { method: "PATCH", path: "/api/agents/agent-1/instructions-path" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle" },
+      { method: "GET", path: "/api/agents/agent-1/instructions-bundle/file" },
       { method: "GET", path: "/api/companies/co-1" },
       { method: "GET", path: "/api/companies/co-1/dashboard" },
       { method: "GET", path: "/api/companies/co-1/agents" },
@@ -1662,6 +1740,7 @@ describe("sandbox callback bridge", () => {
       { method: "PUT", path: "/api/issues/issue-1/documents/plan" },
       { method: "POST", path: "/api/issues/issue-1/checkout" },
       { method: "POST", path: "/api/issues/issue-1/release" },
+      { method: "POST", path: "/api/issues/issue-1/retry" },
       { method: "PATCH", path: "/api/issues/issue-1" },
       { method: "GET", path: "/api/issues/issue-1/approvals" },
       { method: "GET", path: "/api/issues/issue-1/work-products" },
@@ -1740,6 +1819,11 @@ describe("sandbox callback bridge", () => {
       { method: "GET", path: "/api/companies/co-1/summary-slots-extra/project/header" },
       { method: "POST", path: "/api/issues/issue-1/activity" },
       { method: "GET", path: "/api/issues/issue-1/activity/extra" },
+      { method: "GET", path: "/api/issues/issue-1/retry" },
+      { method: "POST", path: "/api/issues/issue-1/retry/extra" },
+      { method: "POST", path: "/api/admin/retry" },
+      { method: "POST", path: "/api/companies/co-1/accounting/retry" },
+      { method: "POST", path: "/api/agents/agent-1/lifecycle/retry" },
       { method: "GET", path: "/api/companies/co-1/activity" },
       { method: "GET", path: "/api/companies/co-1/audit/agent-actions" },
       { method: "GET", path: "/api/companies/co-1/agent-commentary" },

@@ -6,7 +6,7 @@ import { agents, companies, companyMemberships, companySecrets, connectionGrants
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { DAYTONA_API_URL, DAYTONA_TOOLS, daytonaClient, executeDaytonaTool } from "../services/daytona.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const external = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -22,7 +22,7 @@ const credential = "daytona-fixture-secret";
       await applyPendingMigrations(url.toString()); db = createDb(url.toString());
     } else { temp = await startEmbeddedPostgresTestDatabase("daytona-connector-"); db = createDb(temp.connectionString); }
   }, 30000);
-  afterAll(async () => { await db?.$client.end(); await temp?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, temp); });
 
   async function fixture(personal = false) {
     const [company] = await db.insert(companies).values({ name: "Daytona fixture", issuePrefix: `D${randomUUID().slice(0, 6)}` }).returning();

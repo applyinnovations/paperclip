@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createHmac, randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -250,6 +250,124 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id))).toEqual([]);
     expect(f.wakeups).toEqual([]);
   });
+
+  it("dispatches an agent-authored routine under a parent task without a cross-connection self-deadlock", async () => {
+    // APP-3747: dispatch locks the parent task while checking the agent interaction policy. Creating the
+    // child task on another pool connection then waited on that lock forever (FK key-share on parent_id).
+    const f = await seedFixture();
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Alert intake parent",
+      status: "todo" }).returning();
+    const routine = await f.svc.create(f.companyId, createRoutineSchema.parse({ title: "Alert intake",
+      parentIssueId: parent!.id, assigneeAgentId: f.agentId, status: "active" }), { agentId: f.agentId });
+    expect(routine.createdByAgentId).toBe(f.agentId);
+
+    const dispatch = async (source: "api" | "manual", actor: { agentId?: string }) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const hung = new Promise<"hung">((resolve) => { timer = setTimeout(() => resolve("hung"), 10_000); });
+      const outcome = await Promise.race([f.svc.runRoutine(routine.id, { source }, actor), hung]);
+      clearTimeout(timer);
+      if (outcome === "hung") {
+        // Release the stuck transaction so cleanup does not hang behind it.
+        await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+          where datname = current_database() and state = 'idle in transaction' and pid <> pg_backend_pid()`);
+      }
+      return outcome;
+    };
+
+    for (const [source, actor] of [["api", {}], ["manual", { agentId: f.agentId }]] as const) {
+      const run = await dispatch(source, actor);
+      expect(run).not.toBe("hung");
+      if (run === "hung") return;
+      expect(run.status).toBe("issue_created");
+      const [child] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+      expect(child).toMatchObject({ parentId: parent!.id, originRunId: run.id, executionRunId: expect.any(String) });
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, child!.id));
+    }
+  }, 30_000);
+
+  it("re-checks the routine actor against a parent reassigned after dispatch's unlocked policy check", async () => {
+    // APP-3747 review: dispatch reads the parent without a lock, so the binding check must be the one create
+    // runs under the parent lock in the transaction that inserts the child.
+    const f = await seedFixture();
+    const guardedAgentId = randomUUID();
+    await db.insert(agents).values({ id: guardedAgentId, companyId: f.companyId, name: "Guarded", role: "engineer",
+      status: "active", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {},
+      permissions: { interactions: { canReceiveTaskEditsFromAgents: false } } });
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Alert intake parent",
+      status: "todo" }).returning();
+    const routine = await f.svc.create(f.companyId, createRoutineSchema.parse({ title: "Alert intake",
+      parentIssueId: parent!.id, assigneeAgentId: f.agentId, status: "active" }), { agentId: f.agentId });
+    expect(routine.createdByAgentId).toBe(f.agentId);
+
+    // Hold the company row the create transaction locks first. Dispatch has already passed its own policy
+    // check by then; routine_runs' company FK only needs key-share, which this lock does not block.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let holderReady!: (pid: number) => void;
+    const holderPid = new Promise<number>((resolve) => { holderReady = resolve; });
+    const holder = db.transaction(async (tx) => {
+      await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, f.companyId)).for("no key update");
+      const [row] = await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>;
+      holderReady(Number(row!.pid));
+      await released;
+      await tx.update(issues).set({ assigneeAgentId: guardedAgentId }).where(eq(issues.id, parent!.id));
+    });
+    const pid = await holderPid;
+
+    let settled = false;
+    const dispatched = f.svc.runRoutine(routine.id, { source: "api" }).finally(() => { settled = true; });
+    try {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity
+          where ${pid} = any(pg_blocking_pids(pid)) and query ilike '%"companies"%for no key update%'`);
+        if ((waiting as unknown as unknown[]).length > 0) break;
+        if (settled || Date.now() > deadline) throw new Error("dispatch never reached the create transaction");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      release();
+      await holder;
+    }
+
+    const run = await dispatched;
+    expect(run.status).toBe("failed");
+    expect(run.failureReason).toContain("canReceiveTaskEditsFromAgents");
+    const children = await db.select({ id: issues.id }).from(issues).where(eq(issues.parentId, parent!.id));
+    expect(children).toEqual([]);
+    expect(f.wakeups).toEqual([]);
+  }, 30_000);
+
+  it("removes the run issue when the dispatch transaction aborts after create, so a retried webhook adds no duplicate", async () => {
+    // APP-3841: create commits the issue on its own connection; a Postgres error later in the dispatch transaction
+    // rolls back the run row, and the in-transaction cleanup cannot run on the aborted transaction.
+    const f = await seedFixture();
+    const { trigger } = await f.svc.createTrigger(f.routine.id,
+      { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { userId: "board-user" });
+    await db.update(routineTriggers).set({ setupPending: false }).where(eq(routineTriggers.id, trigger.id));
+    await db.execute(sql.raw(`
+      create or replace function app3841_fail_finalize() returns trigger language plpgsql as $$
+      begin
+        if new.status = 'issue_created' then raise exception 'APP-3841 injected finalize failure'; end if;
+        return new;
+      end $$;
+      create trigger app3841_fail_finalize before update on routine_runs
+        for each row execute function app3841_fail_finalize();`));
+    const fire = () => f.svc.firePublicTrigger(trigger.publicId!, { payload: { receiver: "paperclip-interim" } });
+    try {
+      await expect(fire()).rejects.toThrow();
+    } finally {
+      await db.execute(sql.raw(`drop trigger app3841_fail_finalize on routine_runs;
+        drop function app3841_fail_finalize();`));
+    }
+    const routineIssues = () => db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.originKind, "routine_execution"), eq(issues.originId, f.routine.id)));
+    expect(await routineIssues()).toEqual([]);
+
+    const retried = dispatchedRun(await fire());
+    expect(retried.status).toBe("issue_created");
+    expect(await routineIssues()).toEqual([{ id: retried.linkedIssueId }]);
+  }, 30_000);
 
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
@@ -3640,6 +3758,312 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         permission: "canAssignTasksToAgents",
         actorAgentId: authorAgentId,
       }),
+    });
+  });
+
+  describe("coalesce_if_pending concurrency policy", () => {
+    function expectRoutineRun(
+      run: Awaited<ReturnType<ReturnType<typeof routineService>["firePublicTrigger"]>>,
+    ) {
+      expect("id" in run).toBe(true);
+      if (!("id" in run)) {
+        throw new Error(`Expected routine run record, got ${run.status}`);
+      }
+      return run;
+    }
+
+    function lazyWakeup(getCompanyId: () => string) {
+      return async (
+        wakeupAgentId: string,
+        wakeupOpts: {
+          source?: string;
+          triggerDetail?: string;
+          contextSnapshot?: Record<string, unknown>;
+          payload?: Record<string, unknown> | null;
+        },
+      ) => {
+        const issueId =
+          (typeof wakeupOpts.payload?.issueId === "string" && wakeupOpts.payload.issueId) ||
+          (typeof wakeupOpts.contextSnapshot?.issueId === "string" && wakeupOpts.contextSnapshot.issueId) ||
+          null;
+        if (!issueId) return null;
+        const queuedRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: queuedRunId,
+          companyId: getCompanyId(),
+          agentId: wakeupAgentId,
+          scopeKind: "issue",
+          issueId,
+          invocationSource: wakeupOpts.source ?? "assignment",
+          triggerDetail: wakeupOpts.triggerDetail ?? null,
+          status: "queued",
+          contextSnapshot: { ...(wakeupOpts.contextSnapshot ?? {}), issueId },
+        });
+        return { id: queuedRunId };
+      };
+    }
+
+    it("coalesces bursts with different payloads and createdByRunId into one pending issue and preserves each trigger payload", async () => {
+      let seededCompanyId = "";
+      const { companyId, agentId, projectId, svc, wakeups } = await seedFixture({
+        wakeup: lazyWakeup(() => seededCompanyId),
+      });
+      seededCompanyId = companyId;
+      const intake = await svc.create(companyId, {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake",
+        description: "Query Mimir and triage active alerts",
+        assigneeAgentId: agentId,
+        priority: "high",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_pending",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      }, {});
+      const { trigger } = await svc.createTrigger(intake.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, {});
+
+      const first = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, {
+        payload: { groupKey: "alert-a", alerts: [{ name: "HighCPU" }], ts: "2026-12-06T04:30:00Z" },
+      }));
+      const second = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, {
+        payload: { groupKey: "alert-b", alerts: [{ name: "DiskFull" }], ts: "2026-12-06T04:30:10Z" },
+      }));
+      const callerRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: callerRunId,
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        status: "running",
+      });
+      const third = await svc.runRoutine(
+        intake.id,
+        { source: "api", payload: { groupKey: "alert-c", alerts: [{ name: "OOMKilled" }], ts: "2026-12-06T04:30:20Z" } },
+        { agentId, runId: callerRunId },
+      );
+
+      expect(first.status).toBe("issue_created");
+      expect(second.status).toBe("coalesced");
+      expect(third.status).toBe("coalesced");
+      expect(second.linkedIssueId).toBe(first.linkedIssueId);
+      expect(second.coalescedIntoRunId).toBe(first.id);
+      expect(third.linkedIssueId).toBe(first.linkedIssueId);
+      expect(third.coalescedIntoRunId).toBe(first.id);
+      expect(wakeups).toHaveLength(1);
+
+      const routineIssues = await db.select().from(issues).where(eq(issues.originId, intake.id));
+      expect(routineIssues).toHaveLength(1);
+
+      const storedRuns = await db.select().from(routineRuns).where(eq(routineRuns.routineId, intake.id));
+      const payloadsByRunId = new Map(storedRuns.map((run) => [run.id, run.triggerPayload]));
+      expect(payloadsByRunId.get(first.id)).toEqual({ groupKey: "alert-a", alerts: [{ name: "HighCPU" }], ts: "2026-12-06T04:30:00Z" });
+      expect(payloadsByRunId.get(second.id)).toEqual({ groupKey: "alert-b", alerts: [{ name: "DiskFull" }], ts: "2026-12-06T04:30:10Z" });
+      expect(payloadsByRunId.get(third.id)).toEqual({ groupKey: "alert-c", alerts: [{ name: "OOMKilled" }], ts: "2026-12-06T04:30:20Z" });
+    });
+
+    it("creates exactly one pending follow-up while an issue is running and coalesces subsequent triggers into it", async () => {
+      let seededCompanyId = "";
+      const { companyId, agentId, projectId, svc, wakeups } = await seedFixture({
+        wakeup: lazyWakeup(() => seededCompanyId),
+      });
+      seededCompanyId = companyId;
+      const intake = await svc.create(companyId, {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake",
+        description: "Query Mimir and triage active alerts",
+        assigneeAgentId: agentId,
+        priority: "high",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_pending",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      }, {});
+      const { trigger } = await svc.createTrigger(intake.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, {});
+
+      const first = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-1" } }));
+      expect(first.status).toBe("issue_created");
+
+      // Transition the first issue's queued heartbeat run to running (lazy-lock claimed).
+      const [firstHeartbeatRun] = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.issueId, first.linkedIssueId!));
+      expect(firstHeartbeatRun?.status).toBe("queued");
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, firstHeartbeatRun!.id));
+      await db.update(issues).set({
+        status: "in_progress",
+        executionRunId: firstHeartbeatRun!.id,
+        checkoutRunId: firstHeartbeatRun!.id,
+        executionLockedAt: new Date(),
+      }).where(eq(issues.id, first.linkedIssueId!));
+
+      // Trigger arriving while first is running creates exactly one pending follow-up issue.
+      const followUp = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-2" } }));
+      expect(followUp.status).toBe("issue_created");
+      expect(followUp.linkedIssueId).toBeTruthy();
+      expect(followUp.linkedIssueId).not.toBe(first.linkedIssueId);
+
+      // Next triggers coalesce into the pending follow-up rather than creating a third issue.
+      const coalesced = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-3" } }));
+      expect(coalesced.status).toBe("coalesced");
+      expect(coalesced.linkedIssueId).toBe(followUp.linkedIssueId);
+      expect(coalesced.coalescedIntoRunId).toBe(followUp.id);
+      expect(coalesced.triggerPayload).toEqual({ groupKey: "alert-3" });
+
+      // Scheduled retry on the pending issue also absorbs further triggers without another wake.
+      await db.update(heartbeatRuns)
+        .set({ status: "scheduled_retry" })
+        .where(eq(heartbeatRuns.issueId, followUp.linkedIssueId!));
+      const coalescedRetry = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-4" } }));
+      expect(coalescedRetry.status).toBe("coalesced");
+      expect(coalescedRetry.linkedIssueId).toBe(followUp.linkedIssueId);
+
+      const routineIssues = await db.select().from(issues).where(eq(issues.originId, intake.id));
+      expect(routineIssues).toHaveLength(2);
+      expect(wakeups).toHaveLength(2);
+    });
+
+    it("absorbs a trigger into an orphaned todo issue (no live run) and enqueues a wake for its assignee", async () => {
+      let seededCompanyId = "";
+      const { companyId, agentId, projectId, svc, wakeups } = await seedFixture({
+        wakeup: lazyWakeup(() => seededCompanyId),
+      });
+      seededCompanyId = companyId;
+      const intake = await svc.create(companyId, {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake",
+        description: "Query Mimir and triage active alerts",
+        assigneeAgentId: agentId,
+        priority: "high",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_pending",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      }, {});
+      const { trigger } = await svc.createTrigger(intake.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, {});
+
+      const first = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-initial" } }));
+      expect(first.status).toBe("issue_created");
+      expect(wakeups).toHaveLength(1);
+
+      // Simulate board cancelling the queued run, leaving the todo issue orphaned with no live run.
+      await db.update(heartbeatRuns)
+        .set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.issueId, first.linkedIssueId!));
+
+      const absorbed = expectRoutineRun(await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-after-cancel" } }));
+      expect(absorbed.status).toBe("coalesced");
+      expect(absorbed.linkedIssueId).toBe(first.linkedIssueId);
+      expect(absorbed.coalescedIntoRunId).toBe(first.id);
+      expect(absorbed.triggerPayload).toEqual({ groupKey: "alert-after-cancel" });
+      expect(wakeups).toHaveLength(2);
+      expect(wakeups[1]).toMatchObject({
+        agentId,
+        opts: expect.objectContaining({
+          reason: "issue_assigned",
+          payload: expect.objectContaining({ issueId: first.linkedIssueId }),
+        }),
+      });
+
+      // Now that the orphaned issue has a newly queued live run, another trigger coalesces without another wake.
+      const next = await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-third" } });
+      expect(next.status).toBe("coalesced");
+      expect(next.linkedIssueId).toBe(first.linkedIssueId);
+      expect(wakeups).toHaveLength(2);
+
+      const routineIssues = await db.select().from(issues).where(eq(issues.originId, intake.id));
+      expect(routineIssues).toHaveLength(1);
+    });
+
+    it("starts a fresh issue under coalesce_if_pending when the routine brief changes", async () => {
+      let seededCompanyId = "";
+      const { companyId, agentId, projectId, svc } = await seedFixture({
+        wakeup: lazyWakeup(() => seededCompanyId),
+      });
+      seededCompanyId = companyId;
+      const intake = await svc.create(companyId, {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake",
+        description: "Version 1 instructions",
+        assigneeAgentId: agentId,
+        priority: "high",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_pending",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      }, {});
+      const { trigger } = await svc.createTrigger(intake.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, {});
+
+      const first = await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "a" } });
+      expect(first.status).toBe("issue_created");
+
+      await svc.update(intake.id, { description: "Version 2 instructions" }, {});
+
+      const afterEdit = await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "b" } });
+      expect(afterEdit.status).toBe("issue_created");
+      expect(afterEdit.linkedIssueId).not.toBe(first.linkedIssueId);
+    });
+
+    it("keeps coalesce_if_active unchanged for differing webhook payloads", async () => {
+      let seededCompanyId = "";
+      const { companyId, agentId, projectId, svc } = await seedFixture({
+        wakeup: lazyWakeup(() => seededCompanyId),
+      });
+      seededCompanyId = companyId;
+      const intake = await svc.create(companyId, {
+        projectId,
+        goalId: null,
+        parentIssueId: null,
+        title: "Alert intake active policy",
+        description: "Default coalesce_if_active",
+        assigneeAgentId: agentId,
+        priority: "high",
+        status: "active",
+        concurrencyPolicy: "coalesce_if_active",
+        catchUpPolicy: "skip_missed",
+        variables: [],
+      }, {});
+      const { trigger } = await svc.createTrigger(intake.id, {
+        kind: "webhook",
+        enabled: true,
+        signingMode: "none",
+        replayWindowSec: 300,
+      }, {});
+
+      const first = await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-1" } });
+      const second = await svc.firePublicTrigger(trigger.publicId!, { payload: { groupKey: "alert-2" } });
+
+      expect(first.status).toBe("issue_created");
+      expect(second.status).toBe("issue_created");
+      expect(second.linkedIssueId).not.toBe(first.linkedIssueId);
     });
   });
 });

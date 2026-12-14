@@ -20,6 +20,8 @@ import {
   assertSyncOperationsConfined,
   escapeTarExcludeLiteral,
   mirrorDirectory,
+  POST_RUN_RESTORE_COMMAND_TIMEOUT_MS,
+  postRunRestoreCommandTimeoutMs,
   prepareSandboxManagedRuntime,
   REFERENCED_SOURCE_IGNORE_FAILURE_REASONS,
   resolveReferencedSourceIgnore,
@@ -35,6 +37,7 @@ import {
   type CommandManagedRuntimeRunner,
 } from "./command-managed-runtime.js";
 import { SYNC_OPERATION_CONCURRENCY_LIMIT } from "./sync-operation-schedule.js";
+import { SANDBOX_LOST_MARKER } from "./sandbox-lost.js";
 import {
   createRuntimeSpanRunner,
   getActiveStepContext,
@@ -1117,9 +1120,22 @@ describe("sandbox managed runtime", () => {
     await git(remoteWorkspaceDir, ["commit", "-m", "sandbox update"]);
     await writeFile(path.join(remoteWorkspaceDir, "tracked.txt"), "remote dirty\n", "utf8");
     await writeFile(path.join(remoteWorkspaceDir, "remote-only.txt"), "from sandbox\n", "utf8");
+    // Sandbox tool caches (APP-20/APP-21) live on the workspace volume under
+    // `.paperclip-runtime/cache/`. They must never ship back to the host.
+    const remoteCacheRoot = path.join(remoteWorkspaceDir, ".paperclip-runtime", "cache");
+    for (const [relative, body] of [
+      ["pnpm-store/v3/files/00/blob", "store\n"],
+      ["npm/_cacache/index", "npm\n"],
+      ["xdg/tool/cache.bin", "xdg\n"],
+      ["go-mod/cache/mod.zip", "mod\n"],
+    ] as const) {
+      await mkdir(path.dirname(path.join(remoteCacheRoot, relative)), { recursive: true });
+      await writeFile(path.join(remoteCacheRoot, relative), body, "utf8");
+    }
 
     await prepared.restoreWorkspace();
 
+    await expect(lstat(path.join(localWorkspaceDir, ".paperclip-runtime", "cache"))).rejects.toMatchObject({ code: "ENOENT" });
     expect((await lstat(path.join(localWorkspaceDir, ".git"))).isFile()).toBe(true);
     expect(await git(localWorkspaceDir, ["log", "-1", "--pretty=%s"])).toBe("sandbox update");
     await expect(readFile(path.join(localWorkspaceDir, "tracked.txt"), "utf8")).resolves.toBe("remote dirty\n");
@@ -1132,6 +1148,7 @@ describe("sandbox managed runtime", () => {
     const downloadMembers = await listTarMembers(rootDir, "workspace-download-list.tar", downloadedTars[0]!.bytes);
     expect(downloadMembers.some((entry) => entry === ".git" || entry.startsWith(".git/"))).toBe(false);
     expect(downloadMembers.some((entry) => entry === "node_modules" || entry.startsWith("node_modules/"))).toBe(false);
+    expect(downloadMembers.some((entry) => entry.startsWith(".paperclip-runtime"))).toBe(false);
     expect(runtimeStatuses.map((status) => status.phase)).toEqual(expect.arrayContaining([
       "git_sync",
       "config_sync",
@@ -4207,6 +4224,38 @@ describe("sandbox git-bundle export transport", () => {
     } finally { vi.restoreAllMocks(); }
   });
 
+  // APP-1691: an expired or deleted sandbox cannot answer a retry; each
+  // attempt only adds another failed exec against a pod that is gone.
+  it("does not retry a copy-back from a lost sandbox", async () => {
+    const { localWorkspaceDir, remoteWorkspaceDir } = await setupGitBackedWorkspace("paperclip-restore-lost-");
+    const client = makeTransportClient(true, { syncOutOperations: [], readFilePaths: [] });
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(gitSpec(remoteWorkspaceDir), "test-adapter", client, localWorkspaceDir),
+      workspaceRestoreRetryDelaysMs: [0, 0],
+    });
+    await commitInSandbox(remoteWorkspaceDir);
+    // The error a native syncOut actually surfaces: the Kubernetes provider
+    // throws a plain Error carrying the marker, and the plugin RPC rebuilds it
+    // as a JsonRpcCallError with a numeric code. Nothing sets the host's code.
+    class JsonRpcCallError extends Error {
+      override readonly name = "JsonRpcCallError";
+      readonly code = -32000;
+    }
+    const failure = new JsonRpcCallError(
+      `${SANDBOX_LOST_MARKER} The sandbox pod was lost mid-run: Sandbox pod pc-1 no longer exists ` +
+      "(Sandbox expired or was deleted). Its workspace cannot be recovered from this lease; a new lease is required.",
+    );
+    let directoryTransfers = 0;
+    const syncOut = client.syncOut!;
+    client.syncOut = async (operations) => {
+      if (!operations.some((operation) => operation.files.some((file) => file.kind === "directory"))) return syncOut(operations);
+      directoryTransfers++;
+      throw failure;
+    };
+    await expect(prepared.restoreWorkspace()).rejects.toBe(failure);
+    expect(directoryTransfers).toBe(1);
+  });
+
   it("does not retry a non-Git copy-back that failed after writing a host file", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-partial-"));
     cleanupDirs.push(rootDir);
@@ -4242,6 +4291,39 @@ describe("sandbox git-bundle export transport", () => {
       expect(directoryTransfers).toBe(1);
       expect(merge).toHaveBeenCalledTimes(1);
     } finally { vi.restoreAllMocks(); }
+  });
+
+  it("runs the post-run git export under its own bound, not the whole run budget (APP-762)", async () => {
+    const capture: TransportCapture = { syncOutOperations: [], readFilePaths: [] };
+    const { localWorkspaceDir, remoteWorkspaceDir } = await setupGitBackedWorkspace("paperclip-bundle-timeout-");
+    const client = makeTransportClient(true, capture);
+    const exportTimeouts: number[] = [];
+    const run = client.run.bind(client);
+    client.run = async (command, options) => {
+      if (command.includes("git-delta.bundle")) {
+        exportTimeouts.push(options.timeoutMs);
+        // A dead or stuck sandbox: the runner gives up at the timeout it was handed.
+        throw Object.assign(new Error(`git export timed out after ${options.timeoutMs}ms`), { exitCode: null, timedOut: true });
+      }
+      return run(command, options);
+    };
+    const runBudgetMs = 60 * 60_000;
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput({ ...gitSpec(remoteWorkspaceDir), timeoutMs: runBudgetMs }, "test-adapter", client, localWorkspaceDir),
+      workspaceRestoreRetryDelaysMs: [0, 0],
+    });
+    await commitInSandbox(remoteWorkspaceDir);
+
+    await expect(prepared.restoreWorkspace()).rejects.toThrow(/timed out after 600000ms/);
+    expect(exportTimeouts.length).toBeGreaterThan(0);
+    expect(exportTimeouts.every((timeoutMs) => timeoutMs === POST_RUN_RESTORE_COMMAND_TIMEOUT_MS)).toBe(true);
+    expect(POST_RUN_RESTORE_COMMAND_TIMEOUT_MS).toBeLessThan(runBudgetMs);
+  });
+
+  it("never lets the post-run bound exceed a shorter run budget", () => {
+    expect(postRunRestoreCommandTimeoutMs(30_000)).toBe(30_000);
+    expect(postRunRestoreCommandTimeoutMs(60 * 60_000)).toBe(POST_RUN_RESTORE_COMMAND_TIMEOUT_MS);
+    expect(postRunRestoreCommandTimeoutMs(Number.NaN)).toBe(POST_RUN_RESTORE_COMMAND_TIMEOUT_MS);
   });
 
   it("moves the bundle through one native syncOut file mapping, never through readFile", async () => {

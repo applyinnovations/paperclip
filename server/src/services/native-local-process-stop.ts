@@ -167,14 +167,16 @@ export class UnidentifiedRunnerStopRefusedError extends Error {
 }
 
 type UnidentifiedLaunchRun = Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "companyId" | "runtimeMode" | "status" | "finishedAt" | "processPid" | "processGroupId">;
+  "id" | "companyId" | "runtimeMode" | "status" | "finishedAt" | "processPid" | "processGroupId"> & {
+  controllerLeaseExpiresAt?: Date | null;
+};
 type LaunchRefusal = { code: string; message: string } | "already_stopped" | null;
 
 export async function unidentifiedLocalLaunchRefusals(db: Db, runs: UnidentifiedLaunchRun[]): Promise<Map<string, LaunchRefusal>> {
   const result = new Map<string, LaunchRefusal>();
   const candidates: UnidentifiedLaunchRun[] = [];
   for (const run of runs) {
-    if (run.runtimeMode !== "native" || !run.finishedAt || !FINISHED_RUN_STATUSES.has(run.status))
+    if ((run.runtimeMode !== "native" && run.runtimeMode !== "legacy") || !run.finishedAt || !FINISHED_RUN_STATUSES.has(run.status))
       result.set(run.id, { code: "run_not_finished", message: "Only a finished run's stop can be confirmed." });
     else if (run.processPid || run.processGroupId)
       result.set(run.id, { code: "process_identity_recorded", message: "This run recorded its process. Paperclip verifies that process itself." });
@@ -194,16 +196,27 @@ export async function unidentifiedLocalLaunchRefusals(db: Db, runs: Unidentified
     sql`${environmentLeases.provider} is distinct from 'local'`,
   ))).map(row => row.runId));
   const latestByRun = new Map(latest.map(row => [row.runId, row]));
+  const now = new Date();
   for (const run of candidates) {
     const event = latestByRun.get(run.id);
-    result.set(run.id, event?.eventType === LOCAL_PROCESS_STOPPED ? "already_stopped"
-      : event?.eventType !== PROCESS_START_REQUESTED
+    if (event?.eventType === LOCAL_PROCESS_STOPPED) {
+      result.set(run.id, "already_stopped");
+    } else if (remote.has(run.id)) {
+      result.set(run.id, { code: "remote_environment", message: "This run used a remote environment. Its environment cleanup confirms the stop." });
+    } else if (run.runtimeMode === "legacy") {
+      result.set(
+        run.id,
+        run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now
+          ? { code: "controller_lease_active", message: "This run still has an active controller lease." }
+          : null,
+      );
+    } else {
+      result.set(run.id, event?.eventType !== PROCESS_START_REQUESTED
         ? { code: "no_unidentified_launch", message: "This run has no unconfirmed runner launch to stop." }
         : record(event.payload).hostname !== os.hostname()
           ? { code: "launch_on_other_host", message: "The runner was launched on another host. Confirm the stop there." }
-          : remote.has(run.id)
-            ? { code: "remote_environment", message: "This run used a remote environment. Its environment cleanup confirms the stop." }
-            : null);
+          : null);
+    }
   }
   return result;
 }

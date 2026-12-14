@@ -51,6 +51,8 @@ const CHECKPOINT_EXPIRATION_MAX_FAILED_PASSES = 3;
 export type NativeHarnessBackupExpirationOptions = {
   duty?: "backups" | "evidence";
   closedForDays?: number;
+  /** Optional millisecond override for closed-issue backup retention (used under disk pressure). */
+  closedForMs?: number;
   evidenceRetentionDays?: number;
   dryRun?: boolean;
   maxEntries?: number;
@@ -693,6 +695,7 @@ export function nativeHarnessBackupExpirationService(
   }
 
   async function tick(options: NativeHarnessBackupExpirationOptions = {}) {
+    const closedForMs = options.closedForMs ?? defaults.closedForMs;
     const closedForDays = Math.max(
       1,
       options.closedForDays ?? defaults.closedForDays ?? NATIVE_HARNESS_BACKUP_EXPIRATION_DEFAULT_DAYS,
@@ -705,7 +708,9 @@ export function nativeHarnessBackupExpirationService(
     const isSessionBusy = options.isSessionBusy ?? defaults.isSessionBusy ?? nativeSessionScopeDigestIsBusy;
     const base = path.resolve(options.stateBase ?? defaults.stateBase ?? nativeHarnessStateBase());
     const now = (options.now ?? defaults.now ?? new Date()).getTime();
-    const closedBefore = new Date(now - closedForDays * DAY_MS);
+    const closedBefore = closedForMs !== undefined
+      ? new Date(now - Math.max(0, closedForMs))
+      : new Date(now - closedForDays * DAY_MS);
     const result = emptyResult();
     const hasBudget = () => shouldContinue() && result.candidates + result.evidenceCandidates < maxRemovals;
     if (!passActive && !includeBackups && evidenceDueAt > now) return result;

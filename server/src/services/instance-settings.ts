@@ -232,6 +232,13 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      ...(parsed.data.allowedSandboxProviders?.length
+        ? { allowedSandboxProviders: parsed.data.allowedSandboxProviders }
+        : {}),
+      // Absent => the default patterns; an explicit empty list turns the guard off.
+      ...(parsed.data.agentHandoffDenyPatterns
+        ? { agentHandoffDenyPatterns: parsed.data.agentHandoffDenyPatterns }
+        : {}),
     };
   }
   return {
@@ -637,8 +644,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toExperimentalView(row?.experimental);
     },
 
-    getExperimental: async (): Promise<InstanceExperimentalSettingsWithManaged> => {
-      const row = await getCachedRow();
+    getExperimental: async (
+      readOptions?: { db?: InstanceSettingsWriteDb },
+    ): Promise<InstanceExperimentalSettingsWithManaged> => {
+      const row = await getCachedRow(readOptions?.db);
       return toExperimentalView(row.experimental);
     },
 

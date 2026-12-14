@@ -1,0 +1,99 @@
+# On every push to xlab, enter the .xlab toolchain shell, build the compressed
+# pnpm store (pnpmDeps, APP-3404), and publish whatever the shared Nix cache
+# (niks3) lacks, so `.xlab/dev.sh`, `.xlab/pnpm_cache.sh restore`, and
+# `nix develop ./.xlab` in agent sandboxes and CI substitute over the LAN
+# instead of downloading from cache.nixos.org / registry.npmjs.org.
+# Same shape as deployments' nix-flake-check-main: zero-PVC nix-v1 in clone
+# mode with CACHE_HANDOFF through Garage, then nix-cache-publish-v1 in finally.
+# Runs no tests and holds no credentials beyond PaC's read-only clone token;
+# only nix-v1's upload-cache step and publish-cache see the handoff and cache
+# keys.
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: devshell-cache-
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[push]"
+    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
+    # A newer push supersedes this one's cache contents.
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - name: revision
+      value: "{{ revision }}"
+  taskRunTemplate:
+    serviceAccountName: default
+    podTemplate:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+  taskRunSpecs:
+    - pipelineTaskName: shell
+      serviceAccountName: ci-handoff
+      podTemplate:
+        hostUsers: false
+    - pipelineTaskName: publish-cache
+      serviceAccountName: nix-cache-publisher
+  timeouts:
+    pipeline: 40m
+  pipelineSpec:
+    params:
+      - name: revision
+        type: string
+    workspaces:
+      - name: git-auth
+      - name: cache-handoff
+    tasks:
+      - name: shell
+        timeout: 25m
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: nix-v1 }
+            - { name: namespace, value: tekton-buildkit }
+        params:
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+          - { name: DEPTH, value: "1" }
+          # path: evaluates .xlab alone, as dev.sh does, so the shell
+          # environment published here is the one agents ask for; then
+          # build-ci builds packages.x86_64-linux.pnpmDeps (compressed
+          # pnpm-store.tar.zst) inside this pod's 60Gi /nix + 20Gi /tmp
+          # volumes so agent sandboxes only substitute it.
+          - name: SCRIPT
+            value: |
+              set -euo pipefail
+              nix develop path:./.xlab --command true
+              nix develop path:./.xlab#js --command true
+              nix develop path:./.xlab --command .xlab/pnpm_cache.sh build-ci
+          - { name: CACHE_HANDOFF, value: "true" }
+        workspaces:
+          - { name: basic-auth, workspace: git-auth }
+          - { name: cache-handoff, workspace: cache-handoff }
+    finally:
+      - name: publish-cache
+        # Only pushes publish (policy tekton-nix-cache-publish-trusted-events);
+        # the when keeps that true if the trigger changes.
+        when:
+          - input: "{{ event_type }}"
+            operator: in
+            values: [push]
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: nix-cache-publish-v1 }
+            - { name: namespace, value: tekton-pipelines }
+        workspaces:
+          - { name: cache-handoff, workspace: cache-handoff }
+  workspaces:
+    - name: git-auth
+      secret:
+        secretName: "{{ git_auth_secret }}"
+    - name: cache-handoff
+      secret:
+        secretName: ci-handoff

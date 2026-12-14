@@ -16,10 +16,15 @@ export const REGENERABLE_WORKSPACE_DIR_NAMES: ReadonlySet<string> = new Set([
   "coverage",
   "storybook-static",
   "target",
+  "provider-assets",
+  "__pycache__",
   ".cache",
+  ".mypy_cache",
   ".next",
   ".nuxt",
   ".parcel-cache",
+  ".pytest_cache",
+  ".ruff_cache",
   ".svelte-kit",
   ".turbo",
   ".vite",
@@ -228,5 +233,75 @@ export async function purgeStaleWorkspaceCompactionTrash(worktreeParentDir: stri
     const stat = await fs.lstat(entryPath).catch(() => null);
     if (!stat || stat.mtimeMs > cutoff) continue;
     await fs.rm(entryPath, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function measureDirectoryAllocatedBytes(target: string, signal?: AbortSignal): Promise<number> {
+  signal?.throwIfAborted();
+  const stat = await fs.lstat(target).catch(() => null);
+  if (!stat) return 0;
+  let bytes = stat.blocks * 512;
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    const names = await fs.readdir(target).catch(() => [] as string[]);
+    for (const name of names) {
+      bytes += await measureDirectoryAllocatedBytes(path.join(target, name), signal);
+    }
+  }
+  return bytes;
+}
+
+/**
+ * Remove verified regenerable directories from a worktree under disk pressure.
+ * Uses atomic same-filesystem trash moves when space permits, and falls back
+ * to direct recursive removal on ENOSPC so a 100%-full volume never deadlocks.
+ */
+export async function removeWorkspaceDirsUnderPressure(
+  worktreePath: string,
+  relativePaths: string[],
+  options: { dryRun?: boolean; signal?: AbortSignal } = {},
+): Promise<{ removedPaths: string[]; reclaimedBytes: number }> {
+  if (relativePaths.length === 0) return { removedPaths: [], reclaimedBytes: 0 };
+  const rootReal = await fs.realpath(worktreePath);
+  const verified: Array<{ relativePath: string; sourcePath: string; bytes: number }> = [];
+  for (const relativePath of relativePaths) {
+    options.signal?.throwIfAborted();
+    if (!relativePath || path.isAbsolute(relativePath) || relativePath.split("/").includes("..")) continue;
+    const sourcePath = path.join(worktreePath, relativePath);
+    const stat = await fs.lstat(sourcePath).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) continue;
+    const realTarget = await fs.realpath(sourcePath).catch(() => null);
+    if (!realTarget || !realTarget.startsWith(`${rootReal}${path.sep}`)) continue;
+    const bytes = await measureDirectoryAllocatedBytes(sourcePath, options.signal);
+    verified.push({ relativePath, sourcePath, bytes });
+  }
+  if (verified.length === 0) return { removedPaths: [], reclaimedBytes: 0 };
+  if (options.dryRun) {
+    return {
+      removedPaths: verified.map((entry) => entry.relativePath),
+      reclaimedBytes: verified.reduce((sum, entry) => sum + entry.bytes, 0),
+    };
+  }
+  const bytesByPath = new Map(verified.map((entry) => [entry.relativePath, entry.bytes]));
+  try {
+    const moved = await moveWorkspaceDirsToTrash(
+      worktreePath,
+      verified.map((entry) => entry.relativePath),
+    );
+    await deleteWorkspaceCompactionTrash(moved.trashDir);
+    return {
+      removedPaths: moved.moved.map((entry) => entry.relativePath),
+      reclaimedBytes: moved.moved.reduce((sum, entry) => sum + (bytesByPath.get(entry.relativePath) ?? 0), 0),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOSPC") throw error;
+    const removedPaths: string[] = [];
+    let reclaimedBytes = 0;
+    for (const entry of verified) {
+      options.signal?.throwIfAborted();
+      await fs.rm(entry.sourcePath, { recursive: true, force: true });
+      removedPaths.push(entry.relativePath);
+      reclaimedBytes += entry.bytes;
+    }
+    return { removedPaths, reclaimedBytes };
   }
 }

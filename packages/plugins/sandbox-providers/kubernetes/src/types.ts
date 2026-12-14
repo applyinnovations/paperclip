@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
+import { DEFAULT_POD_TERMINATION_GRACE_SEC } from "./sandbox-prestop.js";
 
 const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
 
@@ -32,6 +33,19 @@ export const kubernetesProviderConfigSchema = z
 
     jobTtlSecondsAfterFinished: z.number().int().nonnegative().default(900),
     podActivityDeadlineSec: z.number().int().positive().default(3600),
+    /**
+     * How long acquiring a Sandbox lease waits for its pod to become Ready
+     * (scheduling, image pull, container start). Kept apart from command
+     * timeouts so a cold start never fails the first command.
+     */
+    podStartTimeoutSec: z.number().int().positive().default(300),
+    /**
+     * Sandbox pods: how long a pod deleted mid-run (preemption, eviction,
+     * shutdownTime) keeps its container after the run is stopped, so the
+     * host can export the workspace. Releasing the lease ends it early, so
+     * this only bounds the wait when the export is slow or never comes.
+     */
+    podTerminationGraceSec: z.number().int().min(1).max(3600).default(DEFAULT_POD_TERMINATION_GRACE_SEC),
 
     /**
      * The adapter type that Jobs in this environment will run.
@@ -57,7 +71,7 @@ export const kubernetesProviderConfigSchema = z
      * The sandbox backend to use.
      *
      * - `"sandbox-cr"` (default, alpha) — uses the kubernetes-sigs/agent-sandbox
-     *   Sandbox CRD (agents.x-k8s.io/v1alpha1). Creates a long-lived pod that
+     *   Sandbox CRD (agents.x-k8s.io/v1beta1). Creates a long-lived pod that
      *   paperclip-server can exec into for multi-command adapter-install workflows.
      *   Requires the agent-sandbox controller to be installed in the cluster.
      *
@@ -86,6 +100,13 @@ export interface KubernetesLeaseMetadata {
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;
   podName: string | null;
+  /**
+   * UID of the pod the lease started on (sandbox-cr backend). The controller
+   * recreates a deleted pod under the same name; a different UID means the
+   * sandbox and its workspace were lost. Null for job leases and leases
+   * recorded before UIDs were.
+   */
+  podUid?: string | null;
   secretName: string;
   phase: "Pending" | "Running" | "Succeeded" | "Failed";
   /** Which backend provisioned this lease. */
@@ -105,4 +126,25 @@ export interface KubernetesLeaseMetadata {
    * sync may be used when the worker advertises the verbs.
    */
   nativeFileSyncUnsupported?: boolean;
+  /**
+   * The `spec.shutdownTime` the Sandbox was created with (sandbox-cr backend).
+   * Only used to name the cause when the Sandbox is already gone; the live
+   * Sandbox's own value wins whenever it can be read.
+   */
+  shutdownTime?: string;
+  /**
+   * When this lease's pod is shut down (RFC 3339), for every backend. For
+   * `sandbox-cr` it is the Sandbox `shutdownTime`. For `job` it is acquire time
+   * plus `activeDeadlineSeconds`, which is no later than the Job's real
+   * deadline. Informational only: unlike the lease `expiresAt` it is not an
+   * attested expiry. The host uses it to stop the agent, and to tell it its
+   * deadline, before the pod dies with the agent's work still in it (APP-859).
+   */
+  shutdownAt?: string;
+  /**
+   * True when the plugin keeps the Sandbox `shutdownTime` ahead of the lease's
+   * activity (a `sandbox-cr` lease without a caller deadline). A lease with a
+   * caller deadline keeps the attested `shutdownTime` it was created with.
+   */
+  renewShutdownTime?: boolean;
 }

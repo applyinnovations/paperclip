@@ -67,6 +67,24 @@ const mockWorkspaceRuntimeTeardown = vi.hoisted(() => ({
   cleanupExecutionWorkspaceArtifacts: vi.fn(async () => ({ cleaned: true, warnings: [] as string[] })),
 }));
 
+const mockTaskDirectoryRetention = vi.hoisted(() => ({
+  isIsolatedTaskDirectoryWorkspace: vi.fn(async () => false),
+  cleanupArchivedIsolatedTaskDirectory: vi.fn(async () => ({
+    outcome: "removed" as const,
+    reason: null as string | null,
+    reclaimedBytes: 4096,
+  })),
+}));
+
+vi.mock("../services/isolated-task-directory-retention.js", async (importActual) => {
+  const actual = await importActual<typeof import("../services/isolated-task-directory-retention.js")>();
+  return {
+    ...actual,
+    isIsolatedTaskDirectoryWorkspace: mockTaskDirectoryRetention.isIsolatedTaskDirectoryWorkspace,
+    cleanupArchivedIsolatedTaskDirectory: mockTaskDirectoryRetention.cleanupArchivedIsolatedTaskDirectory,
+  };
+});
+
 vi.mock("../services/workspace-runtime.js", async (importActual) => {
   const actual = await importActual<typeof import("../services/workspace-runtime.js")>();
   return {
@@ -83,14 +101,14 @@ function createApp(actor: Record<string, unknown> = {
   companyIds: ["company-1"],
   source: "session",
   isInstanceAdmin: false,
-}) {
+}, db: any = {}) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", executionWorkspaceRoutes({} as any));
+  app.use("/api", executionWorkspaceRoutes(db));
   app.use(errorHandler);
   return app;
 }
@@ -595,5 +613,71 @@ describe("execution workspace routes", () => {
     expect(mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction).toHaveBeenCalledTimes(1);
     // The reopen keeps its reusable leases because the fence skipped the destroy.
     expect(mockEnvironmentRuntimeService.destroyReusableSandboxLeases).not.toHaveBeenCalled();
+    expect(mockTaskDirectoryRetention.cleanupArchivedIsolatedTaskDirectory).not.toHaveBeenCalled();
+  });
+
+  it("triggers isolated task directory cleanup after archiving a canonical task directory workspace", async () => {
+    const archivedWorkspace = {
+      id: "workspace-1",
+      companyId: "company-1",
+      sourceIssueId: "issue-1",
+      status: "archived",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      repoUrl: null,
+      branchName: null,
+      providerRef: null,
+      projectWorkspaceId: null,
+      projectId: null,
+      cwd: "/paperclip/instances/default/isolated-workspaces/company-1/issue-1",
+      metadata: { createdByRuntime: false, lifecycleGeneration: 4 },
+    };
+    mockExecutionWorkspaceService.getById.mockResolvedValue({
+      ...archivedWorkspace,
+      status: "active",
+    });
+    mockExecutionWorkspaceService.getCloseReadiness.mockResolvedValue({
+      state: "ready",
+      blockingReasons: [],
+    });
+    mockExecutionWorkspaceService.archiveWorkspaceUnderLifecycleLock.mockResolvedValue({
+      outcome: "archived",
+      workspace: archivedWorkspace,
+      capturedGeneration: 4,
+    });
+    mockExecutionWorkspaceService.fenceClosedWorkspaceDestruction.mockImplementation(
+      async ({ destroy }: { destroy: () => Promise<unknown> }) => ({
+        skippedReopened: false,
+        result: await destroy(),
+      }),
+    );
+    mockTaskDirectoryRetention.isIsolatedTaskDirectoryWorkspace.mockResolvedValueOnce(true);
+
+    const txStub = {
+      execute: vi.fn(async () => []),
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(async () => []),
+        })),
+      })),
+    };
+    const dbStub = {
+      transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(txStub)),
+    };
+
+    const res = await request(createApp(undefined, dbStub))
+      .patch("/api/execution-workspaces/workspace-1")
+      .send({ status: "archived" });
+
+    expect(res.status).toBe(200);
+    expect(mockTaskDirectoryRetention.cleanupArchivedIsolatedTaskDirectory).toHaveBeenCalledTimes(1);
+    expect(mockTaskDirectoryRetention.cleanupArchivedIsolatedTaskDirectory).toHaveBeenCalledWith(
+      dbStub,
+      archivedWorkspace,
+      expect.objectContaining({
+        capturedGeneration: 4,
+      }),
+    );
   });
 });

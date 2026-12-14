@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase } from "./client.js";
+import { discardTestDirInBackground } from "./test-dir-discard.js";
+import { applyPendingMigrations, closeRegisteredClients, ensurePostgresDatabase, type Db } from "./client.js";
 import {
   createEmbeddedPostgresLogBuffer,
   formatEmbeddedPostgresError,
@@ -22,6 +23,7 @@ import {
   startTestPostgresDatabase,
   testPostgresAdminUrl,
 } from "./test-postgres-admin.js";
+import { resolveEmbeddedPostgresTempRoot } from "./test-embedded-postgres-temp-root.js";
 
 // Time budget (ms) for a vitest test in the embedded-Postgres cost class: a
 // test that starts an embedded Postgres cluster and runs migrations. Measured
@@ -40,6 +42,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => TestPostgresInstance;
@@ -125,10 +128,30 @@ async function getAvailablePort(): Promise<number> {
 
 const EMBEDDED_POSTGRES_USER = "paperclip";
 const EMBEDDED_POSTGRES_PASSWORD = "paperclip";
-const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C"];
+const EMBEDDED_POSTGRES_INITDB_FLAGS = ["--encoding=UTF8", "--locale=C", "--lc-messages=C", "--no-sync"];
+// Ephemeral test clusters are discarded on teardown and never need crash
+// recovery. Disabling fsync, synchronous_commit, and full_page_writes avoids
+// per-transaction disk flushes during migrations and tests while keeping full
+// transactional visibility and isolation for every connection.
+const EMBEDDED_POSTGRES_POSTGRES_FLAGS = [
+  "-c", "fsync=off",
+  "-c", "synchronous_commit=off",
+  "-c", "full_page_writes=off",
+];
 
-async function createEmbeddedPostgresTestInstance(tempDirPrefix: string) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+let tempRootResolver: () => string = () => resolveEmbeddedPostgresTempRoot();
+
+export function __setEmbeddedPostgresTempRootResolverForTests(
+  resolver: (() => string) | null,
+): void {
+  tempRootResolver = resolver ?? (() => resolveEmbeddedPostgresTempRoot());
+}
+
+async function createEmbeddedPostgresTestInstance(
+  tempDirPrefix: string,
+  tempRoot: string = tempRootResolver(),
+) {
+  const dataDir = fs.mkdtempSync(path.join(tempRoot, tempDirPrefix));
   try {
     return await createEmbeddedPostgresTestInstanceAt(dataDir);
   } catch (error) {
@@ -155,6 +178,7 @@ async function createEmbeddedPostgresTestInstanceAt(dataDir: string) {
     port,
     persistent: true,
     initdbFlags: EMBEDDED_POSTGRES_INITDB_FLAGS,
+    postgresFlags: EMBEDDED_POSTGRES_POSTGRES_FLAGS,
     onLog: (message) => logBuffer.append(message),
     onError: (message) => logBuffer.append(message),
   }), dataDir);
@@ -188,11 +212,18 @@ async function cleanupEmbeddedPostgresTestDirs(dataDir: string): Promise<void> {
   await fs.promises.rm(dataDir, { recursive: true, force: true });
 }
 
+// Stop a cluster whose data directory `cleanupFn` removes next. Every caller
+// discards the directory, so the cluster gets an immediate shutdown with no
+// shutdown checkpoint. A fast shutdown first writes and syncs every dirty
+// buffer. On a loaded runner that did not finish in the 5 s fast-shutdown
+// window after a suite, so it fell back to immediate shutdown anyway. The
+// checkpoint I/O also slowed the directory removal. Together they could push
+// suite teardown past vitest's 30 s hookTimeout.
 async function stopEmbeddedPostgresBounded(
   instance: EmbeddedPostgresInstance | null,
   cleanupFn?: () => Promise<void>,
 ): Promise<void> {
-  await instance?.stop();
+  await instance?.discard();
   await cleanupFn?.();
 }
 
@@ -205,6 +236,14 @@ const EMBEDDED_POSTGRES_START_MAX_ATTEMPTS = 5;
 
 export type EmbeddedPostgresTestDatabaseOptions = {
   maxConnections?: number;
+  /**
+   * Fork (app-2804): `cleanup()` renames the stopped cluster's directory and
+   * deletes it in the background, so a suite's teardown hook does not wait on a
+   * delete of hundreds of thousands of relation files. Default true. A
+   * process that exits right after cleanup (the `test:postgres` wrapper) sets
+   * false, so the directory is gone before it exits, as upstream does.
+   */
+  removeDataDirInBackground?: boolean;
   localOnly?: boolean;
 };
 
@@ -227,6 +266,7 @@ function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgre
 async function startEmbeddedPostgresWithRetry(
   tempDirPrefix: string,
   options?: EmbeddedPostgresTestDatabaseOptions,
+  tempRoot?: string,
 ): Promise<{
   port: number;
   dataDir: string;
@@ -235,7 +275,7 @@ async function startEmbeddedPostgresWithRetry(
   let lastError = new Error("embedded Postgres startup failed");
 
   for (let attempt = 1; attempt <= EMBEDDED_POSTGRES_START_MAX_ATTEMPTS; attempt += 1) {
-    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix);
+    const created = await createEmbeddedPostgresTestInstance(tempDirPrefix, tempRoot);
     try {
       await created.instance.initialise();
       applyPostgresConfigOverrides(created.dataDir, options);
@@ -371,7 +411,7 @@ function templateOwnerTag(): string {
 }
 
 function templateRootDir(): string {
-  return path.join(os.tmpdir(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
+  return path.join(tempRootResolver(), `${TEMPLATE_ROOT_DIR_NAME}-${templateOwnerTag()}`);
 }
 
 // Why `dir` cannot be trusted as a private directory of the current user, or
@@ -491,8 +531,13 @@ async function stopForTemplatePublish(instance: EmbeddedPostgresInstance): Promi
 // callers then use the fresh path for this process.
 async function buildEmbeddedPostgresTemplate(templateDir: string): Promise<boolean> {
   const rootDir = path.dirname(templateDir);
+  // Build inside the template cache root so atomic `fs.renameSync` into
+  // `templateDir` stays on the same filesystem even if `/dev/shm` free space
+  // changes between destination selection and builder creation.
   const { port, dataDir, instance } = await startEmbeddedPostgresWithRetry(
     "paperclip-embedded-postgres-template-build-",
+    undefined,
+    rootDir,
   );
   let published = false;
   try {
@@ -571,7 +616,7 @@ async function startEmbeddedPostgresFromTemplateWithRetry(
     if (!isUsableTemplate(templateDir)) {
       throw new Error(`embedded Postgres template ${templateDir} is no longer usable`);
     }
-    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), tempDirPrefix));
+    const rootDir = fs.mkdtempSync(path.join(tempRootResolver(), tempDirPrefix));
     const dataDir = path.join(rootDir, "data");
     let created: Awaited<ReturnType<typeof createEmbeddedPostgresTestInstanceAt>> | null = null;
     try {
@@ -609,6 +654,8 @@ export const __startEmbeddedPostgresWithRetryForTests = startEmbeddedPostgresWit
 export const __embeddedPostgresStartMaxAttemptsForTests = EMBEDDED_POSTGRES_START_MAX_ATTEMPTS;
 export const __embeddedPostgresTemplateRootDirForTests = templateRootDir;
 export const __isUsableEmbeddedPostgresTemplateForTests = isUsableTemplate;
+export const __embeddedPostgresInitdbFlagsForTests = EMBEDDED_POSTGRES_INITDB_FLAGS;
+export const __embeddedPostgresPostgresFlagsForTests = EMBEDDED_POSTGRES_POSTGRES_FLAGS;
 export function __lastEmbeddedPostgresStartModeForTests(): EmbeddedPostgresStartMode | null {
   return lastStartMode;
 }
@@ -720,7 +767,9 @@ export async function startEmbeddedPostgresTestDatabase(
         // a null socket.
         try { await closeRegisteredClients(connectionString); }
         finally {
-          await stopEmbeddedPostgresBounded(instance, () => cleanupEmbeddedPostgresTestDirs(dataDir));
+          await stopEmbeddedPostgresBounded(instance, () => options?.removeDataDirInBackground === false
+            ? cleanupEmbeddedPostgresTestDirs(dataDir)
+            : discardTestDirInBackground(dataDir, cleanupEmbeddedPostgresTestDirs));
         }
       },
     };
@@ -733,5 +782,33 @@ export async function startEmbeddedPostgresTestDatabase(
         }).message
       }`,
     );
+  }
+}
+
+// Upper bound, in seconds, on closing a suite's Postgres client in teardown.
+// postgres.js `end()` without a timeout waits for every connection to finish
+// on its own, so one connection that is still busy (a query left running by
+// fire-and-forget work, an open LISTEN) holds `afterAll` until vitest's
+// hookTimeout fails the file after every test passed. `cleanup()` cannot rescue
+// it either: its own `end({ timeout: 1 })` on the same client returns the
+// first, unbounded close. With a timeout, postgres.js terminates whatever is
+// still open once the timeout passes.
+export const TEST_DATABASE_CLIENT_END_TIMEOUT_SECONDS = 1;
+
+// Suite teardown for a test database: close the suite's client with a bounded
+// timeout, then release the database (stop the embedded cluster and remove its
+// data directory, or drop the disposable database on an external host). Pass
+// the client even when there is no `database` (a suite on
+// PAPERCLIP_TEST_DATABASE_URL). The cleanup runs even when the close fails,
+// and an error from either is rethrown so a broken teardown still fails the
+// suite.
+export async function closeTestDatabase(
+  db: Pick<Db, "$client"> | null | undefined,
+  database?: Pick<EmbeddedPostgresTestDatabase, "cleanup"> | null,
+): Promise<void> {
+  try {
+    await db?.$client.end({ timeout: TEST_DATABASE_CLIENT_END_TIMEOUT_SECONDS });
+  } finally {
+    await database?.cleanup();
   }
 }

@@ -656,6 +656,45 @@ export interface IssueBlockerStalledWakeContext {
   };
 }
 
+/**
+ * Wake context of `issue_terminal_blocker_stranded`: the woken issue blocks
+ * other work and nothing is moving it.
+ */
+export interface IssueTerminalBlockerStrandedWakeContext {
+  terminalIssueId: string;
+  terminalIssueIdentifier: string | null;
+  terminalIssueStatus: string;
+  /** Open issues this one blocks directly (a sample; see blockedIssueCount). */
+  blockedIssues: Array<{ id: string; identifier: string | null; title: string }>;
+  blockedIssueCount: number;
+  attempt: number;
+  maxAttempts: number;
+  /**
+   * Set when the woken agent is the blocker owner's manager, not its owner
+   * (APP-2066): the owner was woken without progress or cannot be woken.
+   */
+  escalation?: {
+    ownerAgentId: string;
+    ownerAgentName: string | null;
+    cause: string;
+    ownerWakeAttempts: number;
+  };
+}
+
+/**
+ * Wake context of `issue_blocker_cancelled`: a blocker of the woken issue was
+ * cancelled and the issue still lists it in `blockedBy`.
+ */
+export interface IssueBlockerCancelledWakeContext {
+  cancelledBlockerIssueId: string;
+  cancelledBlockerIssueIdentifier: string | null;
+  cancelledBlockerIssueTitle: string;
+  /** The cancel's `statusVersion`; a later cancel of the same blocker is a new event. */
+  cancelledBlockerStatusVersion: number;
+  /** Every blocker the issue still lists, the cancelled one included. */
+  blockerIssueIds: string[];
+}
+
 export interface IssueRecoveryAction {
   /** Read-only activity of the exact native run named by the wake policy. */
   nativeRunActivity?: {
@@ -776,6 +815,13 @@ export interface IssueExecutionStage {
   type: IssueExecutionStageType;
   approvalsNeeded: 1;
   participants: IssueExecutionStageParticipant[];
+  /**
+   * Review stages only. When true, an approval of this stage must name the
+   * reviewed commit with a `Reviewed-SHA: <40-hex>` line in its decision
+   * comment (see `parseReviewedSha`); otherwise it is rejected with HTTP 422
+   * `reviewed_sha_required` and nothing is recorded.
+   */
+  requireReviewedSha?: boolean;
 }
 
 export interface IssueExecutionMonitorPolicy {
@@ -812,8 +858,10 @@ export interface IssueExecutionPolicy {
   authorizationPolicy?: TrustAuthorizationPolicy;
   /**
    * Maximum consecutive agent-initiated changes-requested rounds before the
-   * pending stage escalates to the responsible human. Null uses the server
-   * default. Human decisions reset the round counter.
+   * review loop escalates: to the return assignee's agent manager when one can
+   * be woken, otherwise the issue is blocked on the responsible human. Null
+   * uses the server default. Human decisions and escalations reset the round
+   * counter.
    */
   maxReviewRounds?: number | null;
 }
@@ -855,6 +903,20 @@ export interface IssueExecutionState {
   monitor?: IssueExecutionMonitorState | null;
   /** Consecutive agent-initiated changes-requested rounds on the current stage. */
   changesRequestedCount?: number;
+  /**
+   * True when the executor entered the review cycle by marking the work `done`
+   * (explicit completion). False or absent when the executor only requested
+   * review (`in_review`) with delivery still outstanding: approving the final
+   * stage then hands the issue back to the executor instead of closing it.
+   */
+  completionRequested?: boolean;
+  /**
+   * IDs of `issue_execution_decisions` rows recorded during the current review
+   * cycle. Cleared whenever `executionState` resets (for example on reopen from
+   * a terminal state) so approvals from previous cycles cannot satisfy a new
+   * cycle.
+   */
+  cycleDecisionIds?: string[];
 }
 
 export interface IssueExecutionDecision {

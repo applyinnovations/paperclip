@@ -7,6 +7,7 @@ import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js"
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
+import { createShutdownRunWait } from "./heartbeat/shutdown-run-wait.js";
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
@@ -16,11 +17,14 @@ import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.j
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
+import { notifyDependentsOfCancelledBlockers, type BlockerCancelledWakeup } from "./recovery/blocker-cancelled-wakeups.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
+import { registerConcurrencyScheduleWork } from "./heartbeat/concurrency-schedule-work.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
 import { describeFailedAttachment } from "./native-runtime/remote-warm-session-recovery.js";
 import { createProviderLimitWait } from "./heartbeat/provider-limit-wait.js";
+import { selectAiConnectionFailover } from "./ai-connection-limits.js";
 import { externalConversationSettlementWork } from "./external-conversation-settlement-work.js";
 import { nativeRecoveryNoticeWork } from "./native-runtime/native-recovery-notice-work.js";
 import { nativeRunProjectionWork } from "./native-runtime/native-run-projection-work.js";
@@ -106,6 +110,7 @@ import {
   persistHeartbeatRunProcessMetadata,
   retryTransientRunWrite,
 } from "./heartbeat/run-lifecycle.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/recovery.js";
 export {
   redactDetectedSuccessfulRunProgressSummaryForBoard,
   redactSuccessfulRunHandoffEvidence,
@@ -146,6 +151,7 @@ export {
   computeWorkspaceBusyRetryDelayMs,
   computeBoundedTransientHeartbeatRetrySchedule,
 } from "./heartbeat/retries.js";
+import { assertKubernetesApiRetryPredecessorsStopped } from "./heartbeat/kubernetes-api-retry-guard.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON,
   deriveTaskKeyWithHeartbeatFallback,
@@ -212,6 +218,7 @@ import {
   buildReferencedProjectRunObservability,
   assertGitSensitiveAdapterWorkspaceValid,
   createHeartbeatWorkspaceResolver,
+  publishInheritedExecutionWorkspaceFallbackNotice,
 } from "./heartbeat/workspaces.js";
 export {
   WorkspaceValidationFailure,
@@ -360,6 +367,10 @@ import {
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
+  mergeSandboxToolCacheConfiguredEnv,
+  prepareSandboxToolCaches,
+} from "./heartbeat/sandbox-tool-caches.js";
+import {
   cleanupGitHubOperationLaunchers,
   prepareGitHubExecutionEnvironment,
   startAdapterExecutionTargetPaperclipBridge,
@@ -374,6 +385,7 @@ import {
   and,
   eq,
   exists,
+  gt,
   inArray,
   isNull,
   notInArray,
@@ -486,6 +498,7 @@ import {
 } from "./runner-goals.js";
 
 import {
+  findUnreachableExecutionStageForIssue,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
 import {
@@ -1238,7 +1251,11 @@ export function heartbeatService(
   // already re-reads through `loadStrandedEscalationRows`.
   function buildStrandedRecoveryNoticeForKind(
     noticeKind: ReleaseRecoveryBlockedNoticeKind,
-    input: { issueStatus: "todo" | "in_progress"; runRow: typeof heartbeatRuns.$inferSelect },
+    input: {
+      issueStatus: "todo" | "in_progress";
+      runRow: typeof heartbeatRuns.$inferSelect;
+      issueRow: typeof issues.$inferSelect;
+    },
   ): {
     notice: StrandedRecoveryNoticeSeed;
     recoveryCause:
@@ -1261,7 +1278,9 @@ export function heartbeatService(
     }
     if (noticeKind === "execution_review_participant") {
       return {
-        notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        notice: buildExecutionReviewParticipantRecoveryNoticeSeed({
+          deadlock: findUnreachableExecutionStageForIssue(input.issueRow),
+        }),
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }
@@ -1332,6 +1351,7 @@ export function heartbeatService(
         const { notice, recoveryCause } = buildStrandedRecoveryNoticeForKind(input.noticeKind, {
           issueStatus: input.issue.status === "todo" ? "todo" : "in_progress",
           runRow: rows.runRow,
+          issueRow: rows.issueRow,
         });
         await recovery.escalateStrandedAssignedIssue({
           issue: rows.issueRow,
@@ -1983,7 +2003,7 @@ export function heartbeatService(
     return withRunExecutionTiming(runId, () => runInOwnStorageScope(() => executeRunAttempt(runId, runOptions)));
   }
 
-  const { deferRunForProviderLimit } = createProviderLimitWait(db, {
+  const { deferRunForProviderLimit, deferRunUntilReset } = createProviderLimitWait(db, {
     setRunStatusIfRunning,
     setWakeupStatus,
     appendRunEvent,
@@ -2279,13 +2299,18 @@ export function heartbeatService(
       const resumingAdmittedConversationTurn = !!runOptions.nativeLeaseOwner
         && typeof run.contextSnapshot?.conversationSessionGeneration === "number";
       const conversationIdentity = dispatchIssueId && !resumingAdmittedConversationTurn
-        ? await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+        ? await db.select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, priority: issues.priority })
           .from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, dispatchIssueId))).then(rows => rows[0] ?? null)
         : null;
-      if (await deferRunForProviderLimit(run, agent, {
+      const providerLimit = await deferRunForProviderLimit(run, agent, {
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
-      })) return;
+        issuePriority: conversationIdentity?.priority ?? null,
+      });
+      if (providerLimit === true) return;
+      // The bound connection is limited, but another company connection for the
+      // provider may serve this wake; dispatch tries it once the user is known.
+      const providerLimitFailover = providerLimit === false ? null : providerLimit.failover;
       run = await timePreparation("chat_completion", () => prepareChatCompletionTurn(db, run));
       if (chatCompletionAlreadyReported(run)) {
         // An earlier reply in this conversation already reported each completion.
@@ -2817,6 +2842,30 @@ export function heartbeatService(
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
       const requestedAiBinding = preconfiguredHome || sshAuthentication === "host" ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
       let aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
+      if (providerLimitFailover) {
+        const failover = aiBinding?.mode === "shared" && aiBinding.connectionId === providerLimitFailover.connectionId
+          ? await selectAiConnectionFailover(db, {
+            companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
+            binding: aiBinding, config: { ...config, ...(issueAssigneeOverrides?.adapterConfig ?? {}) }, now: new Date(),
+          }).catch((err: unknown) => {
+            logger.warn({ err, runId: run.id }, "AI connection failover unavailable");
+            return null;
+          })
+          : null;
+        if (!failover || aiBinding?.mode !== "shared") {
+          await deferRunUntilReset(run, agent, providerLimitFailover);
+          return;
+        }
+        const resetAt = providerLimitFailover.cooldown.resetAt.toISOString();
+        const aiConnectionFailover = { fromConnectionId: aiBinding.connectionId, toConnectionId: failover.binding.connectionId, resetAt };
+        context.aiConnectionFailover = aiConnectionFailover;
+        aiBinding = failover.binding;
+        await appendRunEvent(run, {
+          eventType: "lifecycle", stream: "system", level: "warn",
+          message: `The agent's AI connection is over its usage limit until ${resetAt}; using ${failover.connectionName} for this run`,
+          payload: { ...aiConnectionFailover, sourceRunId: providerLimitFailover.cooldown.sourceRunId },
+        });
+      }
       const originalAiIssueOverrides = issueAssigneeOverrides;
       if (requestedAiBinding?.mode === "router") {
         try {
@@ -2986,10 +3035,11 @@ export function heartbeatService(
       if (!executionConfiguration.prepared) return;
       let { mergedConfig, configSnapshot } = executionConfiguration;
       const { runScopedMentionedSkillKeys, githubSelection, useHostGitHub,
-        resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest,
+        resolvedConfig, secretKeys, secretManifest,
         runtimeSkillEntries, nativeRunnerPreparationSpans, agentIdentity, observability,
       } = executionConfiguration;
-      let { runtimeConfig } = executionConfiguration;
+      let { runtimeConfig, configuredTaskEnvironment } = executionConfiguration;
+      let sandboxTargetXdgCacheHome: string | undefined;
       const resolvedFailureSecrets = readFailureReportSecrets();
       readFailureReportSecrets = () => [
         ...resolvedFailureSecrets,
@@ -3011,6 +3061,15 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      // A retry after a lost Kubernetes API connection must not start while the
+      // interrupted attempt's agent may still run in its sandbox. Workspace
+      // preparation below acquires this run's sandbox, so check before it.
+      if (run.runtimeMode !== "native") {
+        await assertKubernetesApiRetryPredecessorsStopped(db, run, {
+          releaseEnvironmentLeasesForRun,
+          confirmReleasedRunLeaseTermination: (input) => environmentRuntime.confirmReleasedRunLeaseTermination(input),
+        });
+      }
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
@@ -3089,6 +3148,7 @@ export function heartbeatService(
         existingExecutionWorkspace,
         nativeRecoveryExecutionWorkspaceId,
         workspaceReuseRequest,
+        inheritedWorkspaceFallback,
         requestedShouldReuseExisting,
         reusableExistingExecutionWorkspace,
         requestedReusableExecutionWorkspaceConfig,
@@ -3129,6 +3189,8 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      await publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: inheritedWorkspaceFallback, companyId: agent.companyId,
+        issueId, runId: run.id, persistedExecutionWorkspaceId: persistedExecutionWorkspace?.id, issuesSvc });
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
         db, instructionCopies, readRun: () => run!, agent, context,
@@ -3305,6 +3367,21 @@ export function heartbeatService(
         }
       } else {
         delete context.paperclipScratch;
+        const toolCaches = await timePreparation("sandbox_tool_caches", () => prepareSandboxToolCaches({
+          runId: run.id, target: executionTarget, env: parseObject(runtimeConfig.env),
+        }));
+        runtimeConfig = { ...runtimeConfig, env: toolCaches.env };
+        if (toolCaches.applied) {
+          context.paperclipSandboxToolCaches = { type: "workspace_volume", env: toolCaches.appliedEnv };
+          configuredTaskEnvironment = mergeSandboxToolCacheConfiguredEnv(configuredTaskEnvironment, toolCaches.appliedEnv);
+          sandboxTargetXdgCacheHome = toolCaches.targetXdgCacheHome;
+        } else {
+          delete context.paperclipSandboxToolCaches;
+          sandboxTargetXdgCacheHome = undefined;
+        }
+        if (!toolCaches.applied && toolCaches.reason === "mkdir_failed") {
+          logger.warn({ runId: run.id, detail: toolCaches.detail }, "could not create sandbox tool cache directories; caches stay on /tmp");
+        }
       }
       const gitExecutionEnv = await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
@@ -3782,6 +3859,7 @@ export function heartbeatService(
             resolvedConfig,
             resolvedInstanceSettings,
             configuredTaskEnvironment,
+            sandboxTargetXdgCacheHome,
             secretKeys,
             adapterEnv,
             agentIdentity,
@@ -4537,7 +4615,7 @@ export function heartbeatService(
 
   async function agentInvocationStopBlocker(agentIds: string[], reason: string, options: StopInvocationOptions = {}) {
     await cancelInvocationsForAgentsInternal(agentIds, reason, options);
-    const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+    if (!agentIds.length) return null;
     const leasesToRelease = await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
       .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, environmentLeases.heartbeatRunId))
       .where(and(inArray(heartbeatRuns.agentId, agentIds),
@@ -4546,7 +4624,32 @@ export function heartbeatService(
         sql`not (coalesce((${environmentLeases.metadata}->'releaseDeferral'->>'retryAt')::timestamptz > now(), false)
           and (${options.trigger ?? null}::text is null
             or coalesce(${environmentLeases.metadata}->'releaseDeferral'->'triggers', '[]'::jsonb) ? ${options.trigger ?? ""}::text))`));
-    const needsRelease = new Set(leasesToRelease.map(lease => lease.runId));
+    const needsRelease = new Set(
+      leasesToRelease.map(lease => lease.runId).filter((runId): runId is string => runId !== null),
+    );
+    const relevantRunIds = Array.from(new Set([
+      ...needsRelease,
+      ...runningProcesses.keys(),
+      ...activeRunExecutions,
+      ...adapterExecutionControls.keys(),
+      ...processRunCancellationSettlements.keys(),
+    ]));
+    const now = new Date();
+    const runConditions = [
+      notInArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+      gt(heartbeatRuns.controllerLeaseExpiresAt, now),
+      ...(relevantRunIds.length > 0 ? [inArray(heartbeatRuns.id, relevantRunIds)] : []),
+    ];
+    const runs = await db.select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      status: heartbeatRuns.status,
+      controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+    }).from(heartbeatRuns).where(and(
+      inArray(heartbeatRuns.agentId, agentIds),
+      or(...runConditions),
+    ));
     let blocker: string | null = null;
     for (const run of runs) {
       const runBlocker = !isHeartbeatRunTerminalStatus(run.status) ? "run_not_terminal"
@@ -4800,6 +4903,11 @@ export function heartbeatService(
     handOffNativeRunsForShutdown,
     drainActiveRunExecutions,
     scheduleNativeSessionResumeDispatch,
+    waitForRunningRunsToFinishForShutdown: createShutdownRunWait(db, {
+      listLiveRunIds: () => [...new Set([...activeRunExecutions, ...runningProcesses.keys()])],
+      listExecutionPromises: () => activeRunExecutionPromises,
+      log: logger,
+    }),
     startTaskDrain,
     stopTaskDrain,
     getTaskDrainStatus,
@@ -4840,6 +4948,7 @@ export function heartbeatService(
       registerIssueRecoveryWork(db, coordinator, {
         stranded: scope => reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true }),
         orphanBlockers: recovery.reconcileUnassignedBlockingIssues,
+        cancelledBlockers: scope => notifyDependentsOfCancelledBlockers(db, enqueueWakeup as BlockerCancelledWakeup, scope),
         recoveryActions: recovery.reconcileActiveRecoveryActions,
         dependencies: reconcileResolvedDependencyWakes,
         locks: sweepStaleIssueLocks,
@@ -4858,6 +4967,11 @@ export function heartbeatService(
         resumeQueuedRunsAfterDrain,
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+      }, () => canRun() && readTaskDrain(new Date()) === null),
+    registerConcurrencyScheduleWork: (coordinator: Parameters<typeof registerConcurrencyScheduleWork>[1], canRun: () => boolean) =>
+      registerConcurrencyScheduleWork(db, coordinator, {
+        startNextQueuedRunForAgent,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null),
     promoteDueScheduledRetries,
@@ -4888,6 +5002,7 @@ export function heartbeatService(
     releaseEnvironmentLeasesForRun,
     resumeRemoteStopComments,
     resumeTaskRetry: runControl.resumeTaskRetry,
+    releaseIssueExecutionAndPromote,
     resumeQueuedCommentInterrupt,
     resumeExecutionWaitComments,
 

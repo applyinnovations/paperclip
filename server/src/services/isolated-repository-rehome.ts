@@ -9,7 +9,7 @@ import { executionWorkspaces, projectWorkspaces, workspaceRuntimeServices, heart
   withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { PROJECT_REPOSITORIES_DIR } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { IsolatedRepositorySourceBusy, isolatedRemoteSourcePath, verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { currentWorkspaceSourceSignal, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { acquireGitExpirationLocks, recoverGitExpirationLocks, type GitExpirationLockLocation } from "./git-workspace-expiration-locks.js";
 import { allocatedBytes, describeGitExpirationFailure, expirationScope, gitExpirationSkipReason, withAnonymousGitFallback, type GitExpirationFailure } from "./git-workspace-expiration.js";
 import { finishGitCacheTrash, hasCommitsMissingUpstream, managedSourcePaths, readGitCacheExpiration, readGitCacheRestoration, verifiedGitCacheSource,
@@ -77,9 +77,14 @@ export function hasPendingIsolatedRepositoryRehomeCleanup(workspace: Workspace) 
   return Boolean(rehome && !rehome.cleanedAt && workspace.providerType !== "plugin");
 }
 
+function leaseSignal(signal: AbortSignal | undefined) {
+  const lease = currentWorkspaceSourceSignal();
+  return signal && lease ? AbortSignal.any([signal, lease]) : signal ?? lease;
+}
+
 async function git(cwd: string, args: string[], options: { signal?: AbortSignal; input?: string; timeout?: number } = {}) {
   const child = execFile("git", ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-    timeout: options.timeout ?? 120_000, signal: options.signal, maxBuffer: 256 * 1024 * 1024,
+    timeout: options.timeout ?? 120_000, signal: leaseSignal(options.signal), maxBuffer: 256 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
   });
   if (options.input !== undefined) child.child.stdin?.end(options.input);
@@ -362,7 +367,7 @@ export function withWorkspaceMoveLocks<T>(db: Db, workspace: Workspace, work: (t
           (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
         if (!rows[0]?.locked) throw new Error("lifecycle_busy");
         return withWorkspaceLockKeepalive(tx, Number(rows[0]?.idle_timeout_ms), () => work(tx));
-      }));
+      }), { applicationName: "paperclip-repository-rehome-lock" });
     }), true);
 }
 

@@ -20,7 +20,7 @@ import type { Db } from "@paperclipai/db";
 import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
@@ -31,6 +31,8 @@ import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError, Remo
 import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
+import { kubernetesApiUnavailableErrorFromResult } from "../kubernetes-api-unavailable-error.js";
+import { RunMcpUnavailableError } from "../run-mcp-availability.js";
 import { ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, PluginEnvironmentTaskError, PluginWorkspaceOperationError, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
@@ -45,10 +47,11 @@ import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../acc
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
-import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
+import { buildEffectiveRunSessionConfigMetadata, WorkspaceValidationFailure } from "./workspaces.js";
 import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatAgentStatus } from "./agent-status.js";
 import { createHeartbeatRetries } from "./retries.js";
+import { AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES } from "../attention-source-eligibility.js";
 import { prepareNativeHeartbeatRun } from "../native-runtime/prepare-native-run.js";
 import { buildNativeCompletionContract } from "../native-runtime/completion-contracts.js";
 import { readPendingNativeRunStop } from "../native-runtime/native-cancellation-request.js";
@@ -177,7 +180,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     }
     await db.execute(sql`set client_min_messages = warning`);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); vi.restoreAllMocks(); });
+  afterAll(async () => { await closeTestDatabase(db, database); vi.restoreAllMocks(); });
   beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
@@ -851,6 +854,57 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     else await f.completion.failRun(f.failure(error));
     expect(await read(f.run.id)).toMatchObject({ status: "failed", error: "PRP command session.open failed",
       resultJson: { providerFailure } });
+  });
+
+  describe("a sandbox exec that lost the Kubernetes API server (APP-1610)", () => {
+    // The Kubernetes provider's result for an exec rejected while the API
+    // server restarted; the sandbox runner turns it into the typed error.
+    const apiUnavailable = () => kubernetesApiUnavailableErrorFromResult({
+      errorCode: "kubernetes_api_unavailable", stderr: "connect ECONNREFUSED 10.96.0.1:443",
+      metadata: { kubernetesApiUnavailable: { errno: "ECONNREFUSED" } },
+    })!;
+    async function conversationFixture() {
+      const f = await fixture();
+      const [agent] = await db.update(agents).set({ adapterType: "claude_local" }).where(eq(agents.id, f.agent.id)).returning();
+      const failure = (err: unknown) => ({ ...f.failure(err), agent: agent!, requiredWorkspaceRestoreEvidence: {} });
+      return { ...f, agent: agent!, failure };
+    }
+
+    it("records kubernetes_api_unavailable and schedules the bounded retry", async () => {
+      const f = await conversationFixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+      const error = apiUnavailable();
+      expect(error.message).toContain("connect ECONNREFUSED 10.96.0.1:443");
+      await f.completion.failRun(f.failure(error));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "kubernetes_api_unavailable",
+        resultJson: { conversationContinuation: "continue_conversation_v1" } });
+      expect(failed.error).toContain("ECONNREFUSED 10.96.0.1:443");
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      // The scheduled retry owns the next attempt; no second recovery run.
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), { suppressImmediateRecovery: true });
+    });
+
+    it("keeps a command that ran and exited non-zero adapter_failed without a retry", async () => {
+      const f = await conversationFixture();
+      // What requireSuccessfulResult throws for an exec that completed with exit 1,
+      // even when the command itself printed a connection error.
+      const exited = Object.assign(new Error("sh -c 'curl https://10.96.0.1' exited 1: curl: (7) connect ECONNREFUSED 10.96.0.1:443"),
+        { exitCode: 1, timedOut: false });
+      await f.completion.failRun(f.failure(exited));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("retries a setup exec that lost the API before provider work started", async () => {
+      const f = await fixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+      await f.completion.failRunSetup(f.setup(apiUnavailable()));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "kubernetes_api_unavailable",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    });
   });
 
   it.each(["run", "setup", "restore"] as const)("waits a minute and suppresses rapid recovery when %s fails because storage is unavailable (storage chaos ST1)", async phase => {
@@ -1563,6 +1617,43 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  // APP-2439: every Sandbox pod was refused at admission for an hour, so each
+  // lease timed out waiting for Ready. The agent never started; it must stay
+  // invokable so recovery can re-wake its work once leases succeed again.
+  it.each(["before dispatch", "after dispatch"] as const)("keeps the agent invokable across consecutive sandbox Ready timeouts %s", async scenario => {
+    const f = await fixture();
+    await db.update(agents).set({ status: "running", lifecycleState: "ready" }).where(eq(agents.id, f.agent.id));
+    f.deps.finalizeAgentStatus.mockImplementation(createHeartbeatAgentStatus(db).finalizeAgentStatus);
+    const started = scenario === "after dispatch";
+    const failures = 5;
+    for (let attempt = 0; attempt < failures; attempt++) {
+      let run = f.run;
+      if (attempt > 0) {
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.run.companyId, agentId: f.agent.id,
+          source: "on_demand", status: "claimed" }).returning();
+        [run] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id,
+          wakeupRequestId: wake!.id, status: "running", runtimeMode: "legacy" }).returning();
+      }
+      const error = await acquireThroughOrchestrator(
+        new Error(`Sandbox paperclip-tenant/pc-${attempt} did not reach Ready phase within 300000ms`));
+      await f.completion.failRunSetup({ ...f.setup(error, started), run: run!, runId: run!.id });
+      expect(await read(run!.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    }
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledTimes(failures);
+    // Each failed run hands its task back to execution release and promotion.
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledTimes(failures);
+    const [settled] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    if (started) {
+      // A failure after provider work started still counts against the agent.
+      expect(settled).toMatchObject({ status: "error", errorReason: expect.stringContaining("did not reach Ready phase") });
+      expect(AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES).toContain(settled!.status);
+      return;
+    }
+    expect(settled).toMatchObject({ status: "idle", errorReason: null });
+    // Automatic wakes skip an errored agent, so idle is what lets its work be re-woken.
+    expect(AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES).not.toContain(settled!.status);
+  });
+
   it.each(["fresh", "started", "untrusted", "denied", "retained", "session", "runner"] as const)("bounds only an owned pre-dispatch chat binding wait: %s", async scenario => {
     const f = await fixture({ runtimeMode: scenario === "retained" ? "native" : "legacy",
       ...(scenario === "session" ? { nativeSessionId: randomUUID() } : {}),
@@ -1948,6 +2039,255 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     });
   });
 
+  // The scheduler puts a sandbox_lost run on its own lane (sandbox-lost-retry.test.ts).
+  describe("a lost sandbox", () => {
+    const lost = "[paperclip:sandbox_lost] Sandbox pod pc-abc was replaced (uid a -> b)";
+
+    it("classifies a failed adapter result from its stderr and waits on the sandbox-loss lane", async () => {
+      const f = await fixture();
+      f.input.output = { ...f.input.output, stderrExcerpt: `agent output\n${lost}\n` };
+      await f.completion.completeRun({ ...f.input, adapterResult: { exitCode: null, signal: null, timedOut: false,
+        errorMessage: "Process exited without an exit code", errorCode: "duplex_channel_lost" } });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    });
+
+    it("classifies a marker-only null-exit result as failed sandbox_lost instead of succeeded", async () => {
+      const f = await fixture();
+      f.input.output = { ...f.input.output, stderrExcerpt: `${lost}\n` };
+      await f.completion.completeRun({ ...f.input, adapterResult: { exitCode: null, signal: null, timedOut: false } });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id, errorCode: "sandbox_lost" }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+    });
+
+    it("carries structured provider metadata.sandboxLost from the sandbox runner to settlement", async () => {
+      const f = await fixture();
+      const { resolveEnvironmentExecutionTarget } = await import("../environment-execution-target.js");
+      const target = await resolveEnvironmentExecutionTarget({
+        db,
+        companyId: f.run.companyId,
+        adapterType: "claude_local",
+        environment: { id: randomUUID(), driver: "sandbox", config: { provider: "kubernetes" } },
+        leaseId: randomUUID(),
+        leaseMetadata: { remoteCwd: "/workspace" },
+        lease: { id: randomUUID() } as never,
+        environmentRuntime: {
+          execute: vi.fn().mockResolvedValue({
+            exitCode: null,
+            signal: null,
+            timedOut: false,
+            stdout: "",
+            stderr: "",
+            metadata: {
+              provider: "kubernetes",
+              sandboxLost: { reason: "Sandbox pod pc-abc no longer exists", workspaceExportable: false },
+            },
+          }),
+          supportsSync: vi.fn().mockReturnValue(false),
+        } as never,
+      });
+      let streamedStderr = "";
+      const runner = (target as { runner: { execute(input: { command: string; onLog?: (s: "stdout" | "stderr", chunk: string) => Promise<void> }): Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean; errorCode?: string | null; stderr: string }> } }).runner;
+      const proc = await runner.execute({
+        command: "claude",
+        onLog: async (stream, chunk) => {
+          if (stream === "stderr") streamedStderr += chunk;
+        },
+      });
+      expect(proc.errorCode).toBe("sandbox_lost");
+      expect(streamedStderr).toContain("[paperclip:sandbox_lost]");
+      f.input.output = { ...f.input.output, stderrExcerpt: streamedStderr };
+      await f.completion.completeRun({
+        ...f.input,
+        adapterResult: { exitCode: proc.exitCode, signal: proc.signal, timedOut: proc.timedOut, errorCode: proc.errorCode },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id, errorCode: "sandbox_lost" }), f.agent);
+    });
+
+    it("recognises structured sandboxLost metadata on adapterResult with empty stderr", async () => {
+      const f = await fixture();
+      f.input.output = { ...f.input.output, stderrExcerpt: "" };
+      await f.completion.completeRun({
+        ...f.input,
+        adapterResult: {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          resultJson: { metadata: { sandboxLost: { reason: "Sandbox pod pc-abc no longer exists", workspaceExportable: false } } },
+        },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id, errorCode: "sandbox_lost" }), f.agent);
+    });
+
+    it("preserves explicit cancellation, authoritative terminal outcomes, and clean exit 0 despite marker stderr", async () => {
+      const fAborted = await fixture({}, "SLAB");
+      fAborted.controller.abort();
+      fAborted.input.output = { ...fAborted.input.output, stderrExcerpt: `${lost}\n` };
+      await fAborted.completion.completeRun({ ...fAborted.input, adapterResult: { exitCode: null, signal: null, timedOut: false } });
+      expect(await read(fAborted.run.id)).toMatchObject({ status: "cancelled", errorCode: "cancelled" });
+      expect(fAborted.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      const fCancelledResult = await fixture({}, "SLCR");
+      fCancelledResult.input.output = { ...fCancelledResult.input.output, stderrExcerpt: `${lost}\n` };
+      await fCancelledResult.completion.completeRun({
+        ...fCancelledResult.input,
+        adapterResult: { exitCode: null, signal: null, timedOut: false, resultJson: { status: "cancelled" } },
+      });
+      expect(await read(fCancelledResult.run.id)).toMatchObject({ status: "cancelled", errorCode: "cancelled" });
+      expect(fCancelledResult.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      const fTerminal = await fixture({ status: "succeeded", finishedAt: new Date("2026-12-08T00:00:00Z") }, "SLTM");
+      fTerminal.input.output = { ...fTerminal.input.output, stderrExcerpt: `${lost}\n` };
+      await fTerminal.completion.completeRun({ ...fTerminal.input, adapterResult: { exitCode: null, signal: null, timedOut: false } });
+      expect(await read(fTerminal.run.id)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect(fTerminal.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      const fNative = await fixture({ runtimeMode: "native" }, "SLNF");
+      fNative.input.output = { ...fNative.input.output, stderrExcerpt: `${lost}\n` };
+      await fNative.completion.completeRun({
+        ...fNative.input,
+        adapterResult: {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          nativeFinalization: {
+            terminal: { runTerminalState: "succeeded" },
+          } as NonNullable<CompleteHeartbeatRunInput["adapterResult"]["nativeFinalization"]>,
+        },
+      });
+      expect(await read(fNative.run.id)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect(fNative.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      const fCleanExit = await fixture({}, "SLCE");
+      fCleanExit.input.output = { ...fCleanExit.input.output, stderrExcerpt: `PASS sandbox-lost.test.ts ${lost}\n` };
+      await fCleanExit.completion.completeRun({ ...fCleanExit.input, adapterResult: { exitCode: 0, signal: null, timedOut: false } });
+      expect(await read(fCleanExit.run.id)).toMatchObject({ status: "succeeded", errorCode: null });
+      expect(fCleanExit.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("preserves typed retry holds like sandbox_disk_full alongside marker text and schedules no sandbox retry", async () => {
+      const f = await fixture();
+      f.input.output = { ...f.input.output, stderrExcerpt: `disk full\n${lost}\n` };
+      await f.completion.completeRun({
+        ...f.input,
+        adapterResult: {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_disk_full",
+          errorMessage: `sandbox_disk_full: no space left (${lost})`,
+          resultJson: { metadata: { sandboxLost: { reason: "pod evicted after disk pressure" } } },
+        },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("preserves a recorded responsible-user denial even when the process wrapper projected sandbox_lost", async () => {
+      const f = await fixture({ errorCode: "RESPONSIBLE_USER_UNAUTHORIZED" }, "SLDN");
+      f.input.output = { ...f.input.output, stderrExcerpt: `${lost}\n` };
+      await f.completion.completeRun({
+        ...f.input,
+        adapterResult: {
+          exitCode: null,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorMessage: "Process exited without an exit code",
+        },
+      });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "RESPONSIBLE_USER_UNAUTHORIZED" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("preserves a non-transient adapter error family even when the process wrapper projected sandbox_lost", async () => {
+      // Mirrors codex-local forwarding proc.errorCode ("sandbox_lost") ahead of
+      // its own auth-refresh classification while keeping errorFamily populated.
+      const fAuth = await fixture({}, "SLFA");
+      fAuth.input.output = { ...fAuth.input.output, stderrExcerpt: `${lost}\n` };
+      await fAuth.completion.completeRun({
+        ...fAuth.input,
+        adapterResult: {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorFamily: "refresh_token_invalidated",
+          errorMessage: "OAuth failed: refresh_token_invalidated",
+        },
+      });
+      expect(await read(fAuth.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "refresh_token_invalidated",
+        resultJson: { errorFamily: "refresh_token_invalidated" },
+      });
+      expect(fAuth.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+      // Mirrors codex-local / claude-local forwarding proc.errorCode ("sandbox_lost")
+      // alongside errorFamily: "provider_quota": settlement persists provider_quota
+      // (never sandbox_lost) so sandbox_lost_wait never overrides quota handling.
+      const fQuota = await fixture({}, "SLFQ");
+      fQuota.input.output = { ...fQuota.input.output, stderrExcerpt: `${lost}\n` };
+      await fQuota.completion.completeRun({
+        ...fQuota.input,
+        adapterResult: {
+          exitCode: 1,
+          signal: null,
+          timedOut: false,
+          errorCode: "sandbox_lost",
+          errorFamily: "provider_quota",
+          errorMessage: "You've hit your usage limit",
+        },
+      });
+      expect(await read(fQuota.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "provider_quota",
+        resultJson: { errorFamily: "provider_quota" },
+      });
+      expect(fQuota.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: fQuota.run.id, errorCode: "provider_quota" }),
+        fQuota.agent,
+      );
+    });
+
+    it("preserves sandbox_disk_full in setup failure when the error also contains the sandbox-loss marker", async () => {
+      const f = await fixture();
+      const diskFullWithMarker = new Error(REMOTE_WORKSPACE_SANDBOX_DISK_FULL, { cause: new Error(lost) });
+      await f.completion.failRunSetup(f.setup(diskFullWithMarker, false));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    });
+
+    it("keeps an ordinary adapter failure as adapter_failed", async () => {
+      const f = await fixture();
+      await f.completion.completeRun({ ...f.input, adapterResult: { exitCode: 1, signal: null, timedOut: false, errorMessage: "exit 1" } });
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    });
+
+    it("classifies a thrown adapter failure and waits on the sandbox-loss lane", async () => {
+      const f = await fixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled", run: f.run } as never);
+      await f.completion.failRun(f.failure(new Error("Plugin call failed", { cause: new Error(lost) })));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }));
+    });
+
+    it.each([false, true])("classifies a setup failure (provider dispatch started: %s) and waits on the sandbox-loss lane", async started => {
+      const f = await fixture();
+      f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+      await f.completion.failRunSetup(f.setup(new Error(lost), started));
+      expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "sandbox_lost" });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    });
+  });
+
   it("records a workspace provider's reason on the run and in the setup failure log without retrying", async () => {
     const f = await fixture();
     const logged = vi.spyOn(logger, "error");
@@ -1964,6 +2304,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const setupLog = logged.mock.calls.find(call => call[1] === "heartbeat execution setup failed");
     expect(setupLog?.[0]).toMatchObject({ runId: f.run.id, errorCode: "setup_failed",
       workspaceProviderFailure: { kind: "provider", reason: "runtime_connection_invalid", retryable: false } });
+  });
+
+  it("logs the issue and the workspace validation reason code of a setup failure", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Broken worktree" }).returning();
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    f.run.contextSnapshot = { issueId: issue.id };
+    const logged = vi.spyOn(logger, "error");
+    onTestFinished(() => logged.mockRestore());
+    await f.completion.failRunSetup(f.setup(new WorkspaceValidationFailure("Persisted git worktree is not reusable", {
+      workspaceValidation: { reason: "git_worktree_not_reusable", reasonCode: "wrong_repository_root" } })));
+    const setupLog = logged.mock.calls.find(call => call[1] === "heartbeat execution setup failed");
+    expect(setupLog?.[0]).toMatchObject({ runId: f.run.id, issueId: issue.id, reasonCode: "wrong_repository_root",
+      errorCode: "workspace_validation_failed" });
   });
 
   it("logs the driver cause code of a wrapped setup query failure without its text", async () => {
@@ -2165,6 +2519,16 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       message: "private provider text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError(reason)) }))));
     expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("retries a run whose run-MCP server was unavailable before the CLI started (APP-2382)", async () => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    await f.completion.failRunSetup(f.setup(new RunMcpUnavailableError([{ server: "grafana", reason: "unreachable", status: null, attempts: 9 }])));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "run_mcp_unavailable",
+      error: expect.stringContaining('"grafana" (unreachable)'),
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
   });
 
   it("keeps a found project authentication conflict a configuration gap that blocks for the board", async () => {

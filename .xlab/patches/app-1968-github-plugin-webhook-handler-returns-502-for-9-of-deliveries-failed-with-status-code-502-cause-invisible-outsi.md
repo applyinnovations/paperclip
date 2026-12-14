@@ -1,0 +1,9 @@
+# Log and count plugin webhook 502s with a reason
+
+- Branch: `APP-1968-github-plugin-webhook-handler-returns-502-for-9-of-deliveries-failed-with-status-code-502-cause-invisible-outsi` ([#220](https://github.com/applyinnovations/paperclip/pull/220))
+- Upstream status: Not yet offered; generic, to be offered upstream after merge
+- Disposition: upstream-pr
+
+Lifecycle: nothing in it is xlab-specific (any install with plugin webhooks needs the failure reason), so it is offered upstream as one PR after merge and the upstream PR is linked here. When upstream ships an equivalent (a reason on the webhook 502 log line or metric), this record is dropped and dashboards and alerts move to upstream's names. Placement keeps the drop cheap: the logic is in the new file `server/src/services/plugin-webhook-failures.ts`; upstream code changes by one appended call in the `routes/plugins.ts` webhook `catch` and one registration line in `process-metrics.ts`.
+
+`POST /api/plugins/:pluginId/webhooks/:endpointKey` answers 502 for any error from the worker's `handleWebhook` RPC. It keeps the error only in `plugin_webhook_deliveries.error`, so the access log line ("… 502 — failed with status code 502") could not tell an RPC timeout from a worker crash or a plugin error. In APP-1968 that hid that every 502 was the 30 s RPC timeout. The route's `catch` now calls one appended line into `server/src/services/plugin-webhook-failures.ts`. That module logs `plugin webhook delivery failed: <reason>` at `warn`, with the plugin key, endpoint, delivery row id, provider event and delivery id, duration and error. It also counts `paperclip_plugin_webhook_failures_total{plugin_id, endpoint_key, reason}`, registered by one line in `process-metrics.ts` (extends `app-195-process-metrics.md`). Reasons come from the JSON-RPC error code: `rpc_timeout`, `worker_unavailable`, `worker_error`, `method_not_implemented`, `capability_denied`, `invocation_scope_denied`, `unknown`.

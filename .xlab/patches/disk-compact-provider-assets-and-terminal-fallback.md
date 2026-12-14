@@ -1,0 +1,9 @@
+# Compact regenerable provider-assets/Python caches and drop ignored files on terminal restore_point_too_large
+
+- Branch: `fix/disk-compact-provider-assets` ([#339](https://github.com/applyinnovations/paperclip/pull/339), APP-4703)
+- Upstream status: Not yet offered; eligible for upstream PR once merged
+- Disposition: upstream-pr — generic disk-safety improvement for any self-hosted instance
+
+Adds `"provider-assets"`, `"__pycache__"`, `".pytest_cache"`, `".mypy_cache"`, and `".ruff_cache"` to `REGENERABLE_WORKSPACE_DIR_NAMES` so workspace compaction and git restore points exclude regenerable gitignored assets/caches (preventing 636 MB/worktree of `provider-assets/` from tripping the 256 MiB restore-point cap and blocking watermark eviction). Also adds APP-4703's defense-in-depth fallback: under `watermark_eviction` pressure on terminal (`done`/`cancelled`) issue trees, if `storeGitRestorePoint` fails solely with `restore_point_too_large`, retries with `includeIgnored: false` while preserving all tracked, staged, dirty, untracked, and unpushed commits (logging `restorePointReduced: true` and `droppedIgnoredBytes`, gated by `PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE`, default `true`).
+
+Modified files: `doc/recoverable-disk-cleanup.md`, `doc/workspace-repositories.md`, `server/src/services/workspace-compaction.ts`, `server/src/services/git-restore-point.ts`, `server/src/services/git-restore-point-storage.ts`, `server/src/services/git-workspace-expiration.ts`, `server/src/services/git-workspace-restoration.ts`, `server/src/services/worktree-disk-watermark.ts`, `server/src/__tests__/workspace-compaction.test.ts`, `server/src/__tests__/git-restore-point.test.ts`, `server/src/__tests__/git-workspace-expiration.test.ts`, `server/src/__tests__/worktree-disk-watermark.test.ts`.

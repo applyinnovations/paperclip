@@ -5,12 +5,144 @@ import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { approvalComments, approvals } from "@paperclipai/db";
+import { approvalComments, approvals, issueApprovals, issues } from "@paperclipai/db";
+import type { IssuePriority } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 
 import { instanceSettingsService } from "./instance-settings.js";
+
+const VALID_ISSUE_PRIORITIES = new Set<IssuePriority>(["critical", "high", "medium", "low"]);
+const PENDING_APPROVAL_STATUSES = new Set<string>(["pending", "revision_requested"]);
+
+export function approvalIssuePriorityRank(priority: string | null | undefined): number {
+  switch (priority) {
+    case "critical": return 0;
+    case "high": return 1;
+    case "medium": return 2;
+    case "low": return 3;
+    default: return 4;
+  }
+}
+
+export function isPendingApprovalStatus(status: string | null | undefined): boolean {
+  return Boolean(status && PENDING_APPROVAL_STATUSES.has(status));
+}
+
+function normalizeIssuePriority(value: unknown): IssuePriority | null {
+  return typeof value === "string" && VALID_ISSUE_PRIORITIES.has(value as IssuePriority)
+    ? (value as IssuePriority)
+    : null;
+}
+
+export function resolveApprovalEffectivePriority(approval: {
+  linkedIssuePriority?: string | null;
+  payload?: Record<string, unknown> | null;
+}): IssuePriority | null {
+  return normalizeIssuePriority(approval.linkedIssuePriority)
+    ?? normalizeIssuePriority(approval.payload?.priority);
+}
+
+function toTimestampMs(value: Date | string | null | undefined): number {
+  if (!value) return 0;
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function comparePendingApprovals<T extends {
+  id: string;
+  createdAt: Date | string;
+  linkedIssuePriority?: string | null;
+  payload?: Record<string, unknown> | null;
+}>(left: T, right: T): number {
+  const priorityDiff =
+    approvalIssuePriorityRank(resolveApprovalEffectivePriority(left))
+    - approvalIssuePriorityRank(resolveApprovalEffectivePriority(right));
+  if (priorityDiff !== 0) return priorityDiff;
+  const createdDiff = toTimestampMs(left.createdAt) - toTimestampMs(right.createdAt);
+  if (createdDiff !== 0) return createdDiff;
+  return left.id.localeCompare(right.id);
+}
+
+export function compareResolvedApprovals<T extends {
+  id: string;
+  createdAt: Date | string;
+  updatedAt?: Date | string | null;
+}>(left: T, right: T): number {
+  const updatedDiff = toTimestampMs(right.updatedAt) - toTimestampMs(left.updatedAt);
+  if (updatedDiff !== 0) return updatedDiff;
+  const createdDiff = toTimestampMs(right.createdAt) - toTimestampMs(left.createdAt);
+  if (createdDiff !== 0) return createdDiff;
+  return left.id.localeCompare(right.id);
+}
+
+/**
+ * Orders approvals for listing:
+ * - Pending / revision-requested approvals sort by highest linked issue severity
+ *   first (`critical` -> `high` -> `medium` -> `low` -> unlinked), then oldest
+ *   waiting first within the same severity.
+ * - Resolved approvals sort newest-first.
+ * - Mixed lists (no `status` filter) place pending approvals ahead of resolved ones.
+ */
+export function sortApprovalsForList<T extends {
+  id: string;
+  status: string;
+  createdAt: Date | string;
+  updatedAt?: Date | string | null;
+  linkedIssuePriority?: string | null;
+  payload?: Record<string, unknown> | null;
+}>(items: readonly T[], status?: string): T[] {
+  if (status && isPendingApprovalStatus(status)) {
+    return [...items].sort(comparePendingApprovals);
+  }
+  if (status && !isPendingApprovalStatus(status)) {
+    return [...items].sort(compareResolvedApprovals);
+  }
+  return [...items].sort((left, right) => {
+    const leftPending = isPendingApprovalStatus(left.status);
+    const rightPending = isPendingApprovalStatus(right.status);
+    if (leftPending !== rightPending) return leftPending ? -1 : 1;
+    return leftPending
+      ? comparePendingApprovals(left, right)
+      : compareResolvedApprovals(left, right);
+  });
+}
+
+export async function attachLinkedIssuePriorities<T extends {
+  id: string;
+  payload?: Record<string, unknown> | null;
+}>(
+  db: Db,
+  companyId: string,
+  rows: T[],
+): Promise<Array<T & { linkedIssuePriority?: IssuePriority | null }>> {
+  if (rows.length === 0) return [];
+  const approvalIds = rows.map((row) => row.id);
+  const links = await db
+    .select({
+      approvalId: issueApprovals.approvalId,
+      priority: issues.priority,
+    })
+    .from(issueApprovals)
+    .innerJoin(issues, eq(issueApprovals.issueId, issues.id))
+    .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.approvalId, approvalIds)));
+
+  const highestByApprovalId = new Map<string, IssuePriority>();
+  for (const link of links) {
+    const candidate = normalizeIssuePriority(link.priority);
+    if (!candidate) continue;
+    const existing = highestByApprovalId.get(link.approvalId);
+    if (!existing || approvalIssuePriorityRank(candidate) < approvalIssuePriorityRank(existing)) {
+      highestByApprovalId.set(link.approvalId, candidate);
+    }
+  }
+
+  return rows.map((row) => ({
+    ...row,
+    linkedIssuePriority: highestByApprovalId.get(row.id) ?? normalizeIssuePriority(row.payload?.priority),
+  }));
+}
 
 export function approvalRecords(db: Db) {
   const instanceSettings = instanceSettingsService(db);
@@ -25,11 +157,13 @@ export function approvalRecords(db: Db) {
 
   return {
     getExistingApproval, resolveApproval,
-    list: (companyId: string, status?: string, readCondition?: SQL<boolean>) => {
+    list: async (companyId: string, status?: string, readCondition?: SQL<boolean>) => {
       const conditions = [eq(approvals.companyId, companyId)];
       if (status) conditions.push(eq(approvals.status, status));
       if (readCondition) conditions.push(readCondition);
-      return db.select().from(approvals).where(and(...conditions));
+      const rows = await db.select().from(approvals).where(and(...conditions));
+      const enriched = await attachLinkedIssuePriorities(db, companyId, rows);
+      return sortApprovalsForList(enriched, status);
     },
 
     getById: (id: string) =>

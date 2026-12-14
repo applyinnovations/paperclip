@@ -129,7 +129,7 @@ describe.skipIf(!support.supported)("heartbeat preparation gap spans", () => {
     } finally {
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
-      await db.$client.end();
+      await db.$client.end({ timeout: 1 });
       vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint);
       trace.disable();
       context.disable();

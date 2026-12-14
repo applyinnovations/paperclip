@@ -76,7 +76,7 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     }, services);
   }
 
-  it("forwards catalog credentials only to the verified bundle with the declaration", async () => {
+  it("does not forward catalog-declared credentials, even to the verified bundle", async () => {
     const manifestOverrides = {
       capabilities: ["environment.drivers.register"],
       environmentDrivers: [{
@@ -102,10 +102,8 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     try {
       expect((await managed.loadSingle(row.id)).success).toBe(true);
       const worker = services.workerManager.startWorker.mock.lastCall?.[1];
-      expect(worker).toMatchObject({
-        entrypointPath: path.join(image.packageRoot, "dist", "worker.js"),
-        env: { TEST_PROVIDER_API_KEY: "fixture-provider-key" },
-      });
+      expect(worker).toMatchObject({ entrypointPath: path.join(image.packageRoot, "dist", "worker.js") });
+      expect(worker).not.toHaveProperty("env.TEST_PROVIDER_API_KEY");
       expect(worker).not.toHaveProperty("env.TEST_OTHER_API_KEY");
 
       expect((await managedWithoutGrant.loadSingle(row.id)).success).toBe(true);

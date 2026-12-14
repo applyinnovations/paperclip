@@ -166,9 +166,17 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
   let precedingFileOutput = false;
   return sentences.some((sentence, index) => {
-    const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const outputs = sentence.split(/(?:[;,]|\bbut\b)/iu).flatMap(clause => {
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
+    // A hyphenated compound modifier ("8-file change", "multi-file diff") is
+    // not a requested standalone file.
+    const file = /(?<![\p{L}\p{N}]-)\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
+    // Em dashes and spaced en dashes break clauses, so a verb before the dash
+    // cannot bind to an incidental noun after it.
+    const outputs = sentence.split(/(?:[;,—]|\s–\s|\bbut\b)/iu).flatMap(clause => {
+      // "build issue", "build pipeline" etc. name a CI build, not an
+      // instruction to build something; such a noun is part of another verb's object.
+      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)]
+        .filter(create => create[0].toLowerCase() !== "build" || !/^[\s-]+(?:issues?|tickets?|tasks?|pipelines?|runs?|jobs?|steps?|checks?|logs?|stages?|status(?:es)?|failures?|errors?|cache|matrix)\b/iu
+          .test(clause.slice(create.index + create[0].length)));
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];

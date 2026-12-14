@@ -1,0 +1,7 @@
+# Auto-wake stranded agent-owned terminal blockers before the board card (`issue_terminal_blocker_stranded`)
+
+- Branch: `APP-769-build-app-761-auto-wake-stranded-agent-owned-terminal-blockers-before-surfacing-blocker_attention` ([#141](https://github.com/applyinnovations/paperclip/pull/141))
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr — generic blocker auto-wake
+
+On the night of 2026-11-27/28 the board got 17 `blocker_attention` cards. Each terminal blocker was `in_review`/`todo` on an idle, unpaused agent with no run, and none needed a human (APP-761). The per-blocked-issue dependency sweep now wakes the blocker's agent at most twice per stall fingerprint (5 min quiet, then 15 min backoff), once per blocker. The blocker card and the stalled-review card wait while a wake is due or in flight, and show at once when a human is needed or with "Auto-woke <agent> 2×, no progress." after the attempts. The gate is in `attention-source-eligibility.ts`, and decision retention uses the same gate. Admission is atomic inside the heartbeat queue: a new `issueStateGuard.oncePerIdempotencyKey` re-checks the wake key under the blocker's issue row lock, so concurrent sweeps admit one wake per attempt without holding a connection of their own (safe on `DATABASE_POOL_MAX=1`), and blocked issues the woken agent cannot read are redacted from its context. No schema change

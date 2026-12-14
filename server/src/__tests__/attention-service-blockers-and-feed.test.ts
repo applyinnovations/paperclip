@@ -82,6 +82,9 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
     });
 
+    // The board sees only blockers that still hold up open work.
+    const dependentId = await insertIssue({ companyId, identifier: "ATP-2", title: "Waiting task", status: "todo" });
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: dependentId, type: "blocks" });
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
 
     expect(feed.items.some((item) => item.dedupKey === `blocker:${issueId}`)).toBe(true);
@@ -100,6 +103,9 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
       blockedTransitionAt: new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() - 1),
     });
 
+    // The board sees only blockers that still hold up open work.
+    const dependentId = await insertIssue({ companyId, identifier: "ATV-2", title: "Waiting task", status: "todo" });
+    await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: dependentId, type: "blocks" });
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
     const row = feed.items.find((item) => item.dedupKey === `blocker:${issueId}`);
 

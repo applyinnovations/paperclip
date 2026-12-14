@@ -168,6 +168,71 @@ pnpm build
 `node scripts/typecheck-low-memory.mjs` instead of `pnpm -r typecheck`. See
 "Typecheck memory" in `doc/test-infrastructure.md`.
 
+### Typecheck in agent sandboxes
+
+An agent sandbox has a memory limit (often 8 GiB), and its cgroup kills as a
+group: when a command goes over the limit, the kernel kills the agent with it
+and the run is lost. Paperclip then retries the run, which runs the same
+command into the same kill.
+
+- Never run `tsc` on `server/tsconfig.json` (`npx tsc --noEmit` in `server/`,
+  `tsc -p server`). That is the whole server as one program, and it needs more
+  than 8 GiB.
+- To check the server, run `pnpm --filter @paperclipai/server typecheck`. It
+  checks the server in layers, and `scripts/run-tsc.mjs` uses one thread when
+  the cgroup limit is below 16 GiB. It peaks at about 3.7 GiB (about 5 minutes
+  on 2 CPUs), and the agent needs about 0.5 GiB beside it, so it needs a limit
+  of at least 5 GiB (`cat /sys/fs/cgroup/memory.max`). Under that, check the
+  packages you changed and leave the server typecheck to CI. Do not set
+  `PAPERCLIP_TYPECHECK_LOW_MEMORY=0` in a sandbox: the default checkers have
+  not been measured to fit in 8 GiB.
+- `NODE_OPTIONS=--max-old-space-size` does not limit `tsc`: TypeScript 7 runs
+  a native binary.
+- To check the whole workspace, run `node scripts/typecheck-low-memory.mjs`,
+  not `pnpm -r typecheck`, which runs several packages at once. Usually the
+  packages you changed and CI's typecheck are enough.
+
+### Server tests in agent sandboxes
+
+Server test files each boot their own embedded Postgres, so they are
+CPU-bound. `server/vitest.config.ts` runs them one file at a time unless
+`PAPERCLIP_VITEST_MAX_WORKERS` is set: a positive integer, or `auto` for the
+sandbox's CPUs (its cgroup quota) minus one, at least 1. Agent sandboxes may
+set `auto`; CI's serialized shards pass `--maxWorkers=1` and are unaffected.
+`execution-workspaces-service.test.ts` › "rejects branch reconciliation when
+runtime service activation is already spawning" is load-sensitive: rerun it on
+its own before blaming a change for it.
+
+### Mandatory local dev loop in agent sandboxes
+
+- **Never run bare `pnpm test` or `pnpm test:run` in an agent sandbox.** The
+  unscoped full suite exhausts sandbox CPU/memory and runs without the clean
+  environment wrapper, so empty sandbox provider variables (such as
+  `OPENAI_BASE_URL=`) break module imports before tests start.
+- Follow the tight local verification loop instead of pushing repeatedly to
+  debug in CI:
+  1. Edit the code and run only the targeted test file(s) via the repository's
+     local dev wrapper (`dev.sh test <file>` when provided by the checkout's
+     local toolchain, or scoped `pnpm verify`).
+  2. Run the local scoped PR gate (`dev.sh pr-check`) before pushing so static
+     checks, scoped typecheck, and exact affected tests pass locally first.
+     Invoke `dev.sh pr-check` in the **foreground** as its own shell call with
+     `timeout 590` and log redirection (for example,
+     `timeout 590 dev.sh pr-check > /tmp/prc.log 2>&1; echo exit=$?; tail -40 /tmp/prc.log`),
+     never chained after `git commit`. If it hits the timeout (exit `124`), run
+     it once more in the background and stay in the turn until it completes.
+     Never end the turn while `pr-check` is running, and run only one `pr-check`
+     at a time.
+  3. When tests fail, iterate on only the failing files (`dev.sh retry-failed`)
+     until every previously failing file passes, then run one final clean
+     `pr-check` and push once.
+  4. Where the checkout provides a local `install-hooks` subcommand, install
+     the pre-push gate so unverified commits are caught locally (use
+     `ALLOW_WIP_PUSH=1` or a `wip:` / `wip(` commit prefix only for intentional
+     WIP saves).
+
+If anything cannot be run, explicitly report what was not run and why.
+
 ### Maps and Storybook
 
 The [feature map](maps/feature-map/README.md) and the sibling

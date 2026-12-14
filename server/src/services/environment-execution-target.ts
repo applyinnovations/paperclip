@@ -8,6 +8,7 @@ import {
   type SandboxLeaseAcquisition,
 } from "@paperclipai/adapter-utils/execution-target";
 import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
+import { resolveSandboxPodShutdownAt } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   clampSpanLabel,
   getActiveStepContext,
@@ -20,6 +21,8 @@ import { getStartupTracer } from "../instrumentation.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "./environment-config.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
+import { kubernetesApiUnavailableErrorFromResult } from "./kubernetes-api-unavailable-error.js";
+import { sandboxLostProcessResultEvidence } from "./sandbox-lost.js";
 
 export const DEFAULT_SANDBOX_REMOTE_CWD = "/tmp";
 
@@ -443,6 +446,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       environmentId: input.environment.id ?? null,
       leaseId: input.leaseId ?? null,
       timeoutMs,
+      podShutdownAt: resolveSandboxPodShutdownAt(input.lease?.expiresAt ?? null, input.leaseMetadata),
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
@@ -554,6 +558,37 @@ export async function resolveEnvironmentExecutionTarget(input: {
                   }
                   throw error;
                 }
+                // The provider could not reach the Kubernetes API server, so the
+                // command may never have started or its stream was cut. Throw the
+                // typed failure rather than return a timed-out result: adapters
+                // would otherwise report it as their own timeout or exit failure,
+                // and the run would fail as `adapter_failed` instead of being
+                // retried from its saved session.
+                const kubernetesApiUnavailable = kubernetesApiUnavailableErrorFromResult(result);
+                if (kubernetesApiUnavailable) {
+                  if (span) {
+                    try {
+                      setSandboxExecSpanFailure(span, {
+                        provider: providerFamily,
+                        command: commandInput.command,
+                        wallMs: Date.now() - startedAtMs,
+                        criticalPath,
+                      });
+                    } catch {
+                      // Observability must not change execution control flow.
+                    }
+                  }
+                  // Keep the transport error in the run log; a log failure must
+                  // not replace the typed failure.
+                  try {
+                    await incrementalLogChain;
+                    const stderrSuffix = undeliveredSuffix(deliveredStderr, result.stderr ?? "");
+                    if (stderrSuffix) await commandInput.onLog?.("stderr", stderrSuffix);
+                  } catch {
+                    // The typed failure below is authoritative.
+                  }
+                  throw kubernetesApiUnavailable;
+                }
                 // The provider execution succeeded. The span timing and outcome
                 // come from the command result, not from the log callbacks below.
                 const finishedAtMs = Date.now();
@@ -599,20 +634,23 @@ export async function resolveEnvironmentExecutionTarget(input: {
                 // still propagates to the caller (control flow is unchanged),
                 // but the span already carries the successful outcome, so a log
                 // failure never marks the execution failed.
+                const sandboxLost = sandboxLostProcessResultEvidence(result);
+                const finalStderr = sandboxLost?.stderrNote ? `${result.stderr ?? ""}${sandboxLost.stderrNote}` : result.stderr;
                 const stdoutSuffix = undeliveredSuffix(deliveredStdout, result.stdout ?? "");
                 if (stdoutSuffix) await commandInput.onLog?.("stdout", stdoutSuffix);
-                const stderrSuffix = undeliveredSuffix(deliveredStderr, result.stderr ?? "");
+                const stderrSuffix = undeliveredSuffix(deliveredStderr, finalStderr ?? "");
                 if (stderrSuffix) await commandInput.onLog?.("stderr", stderrSuffix);
                 return {
                   exitCode: result.exitCode,
                   signal: result.signal ?? null,
                   timedOut: result.timedOut,
                   stdout: result.stdout,
-                  stderr: result.stderr,
+                  stderr: finalStderr,
                   pid: null,
                   startedAt,
                   finishedAt,
                   durationMs,
+                  ...(sandboxLost ? { errorCode: sandboxLost.errorCode } : {}),
                 };
               } finally {
                 if (span) {

@@ -29,7 +29,7 @@ fn finite(value: Option<&Value>) -> Option<f64> {
 }
 
 fn percent(value: Option<f64>) -> Value {
-    match value {
+    match value.filter(|v| *v >= 0.0) {
         Some(value) => json!((value.clamp(0.0, 1000.0) * 10.0).round() / 10.0),
         None => Value::Null,
     }
@@ -123,16 +123,34 @@ fn used(window: &Value) -> f64 {
         .unwrap_or(-1.0)
 }
 
-/// Merge a sparse update: windows by id; null fields never clear a known value.
+/// Keep each retained measurement on its original clock and within its period.
 fn merge(previous: Option<&Value>, mut next: Value) -> Value {
     let Some(previous) = previous.filter(|previous| previous["provider"] == next["provider"])
     else {
         return next;
     };
     let mut windows: Vec<Value> = previous["windows"].as_array().cloned().unwrap_or_default();
+    for prior in &mut windows {
+        if prior["observedAt"].is_null() {
+            prior["observedAt"] = previous["observedAt"].clone();
+        }
+    }
     for window in next["windows"].as_array().cloned().unwrap_or_default() {
         if let Some(prior) = windows.iter_mut().find(|prior| prior["id"] == window["id"]) {
             let mut merged = window.clone();
+            let rolled = iso_epoch_value(&prior["resetsAt"]).is_some_and(|reset| {
+                iso_epoch_value(&next["observedAt"]).is_some_and(|now| now >= reset)
+                    || (!window["resetsAt"].is_null() && window["resetsAt"] != prior["resetsAt"])
+            }) || (!window["windowMinutes"].is_null()
+                && !prior["windowMinutes"].is_null()
+                && window["windowMinutes"] != prior["windowMinutes"]);
+            if rolled || (prior["resetsAt"].is_null() && !window["resetsAt"].is_null()) {
+                *prior = merged;
+                continue;
+            }
+            if merged["usedPercent"].is_null() && !prior["usedPercent"].is_null() {
+                merged["observedAt"] = prior["observedAt"].clone();
+            }
             for key in ["usedPercent", "resetsAt", "windowMinutes", "status"] {
                 if merged[key].is_null() {
                     merged[key] = prior[key].clone();
@@ -159,6 +177,9 @@ pub fn codex_rate_limit_snapshot(
 ) -> Option<Value> {
     let snapshot = params.get("rateLimits")?.as_object()?;
     let limit_id = bounded(snapshot.get("limitId"), 160);
+    if limit_id.as_deref().is_some_and(|id| !valid_identifier(id)) {
+        return None;
+    }
     let limit_name = bounded(snapshot.get("limitName"), 160);
     let windows: Vec<Value> = ["primary", "secondary"]
         .iter()
@@ -229,11 +250,70 @@ pub fn codex_rate_limit_snapshot(
     Some(merged)
 }
 
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 120
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
+}
+
+/// Only normalized windows cross the durable result boundary. The keyed copy
+/// supersedes the legacy primary entry returned by the same app-server read.
+pub(crate) fn codex_quota_read(result: &Value, observed_at: &str) -> Option<Value> {
+    let mut buckets = std::collections::BTreeMap::new();
+    let root = &result["rateLimits"];
+    if root.is_object() {
+        buckets.insert(root["limitId"].as_str().unwrap_or("codex"), root);
+    }
+    if let Some(keyed) = result["rateLimitsByLimitId"].as_object() {
+        for (key, entry) in keyed {
+            if entry.is_object() {
+                buckets.insert(entry["limitId"].as_str().unwrap_or(key.as_str()), entry);
+            }
+        }
+    }
+    let mut output = None;
+    for (id, bucket) in &buckets {
+        if !valid_identifier(id) {
+            continue;
+        }
+        let clean = json!({ "rateLimits": {
+            "limitId": id, "primary": bucket["primary"], "secondary": bucket["secondary"]
+        }});
+        if let Some(snapshot) = codex_rate_limit_snapshot(&clean, output.as_ref(), observed_at) {
+            output = Some(snapshot);
+        }
+    }
+    let mut snapshot = output?;
+    if let Some(plan) = buckets
+        .get("codex")
+        .and_then(|b| b["planType"].as_str())
+        .or_else(|| root["planType"].as_str())
+        .filter(|p| p.len() <= 48 && valid_identifier(p))
+    {
+        snapshot["planType"] = json!(plan);
+    }
+    Some(snapshot)
+}
+
 /// Normalize Claude's sanitized `_claude/rateLimit` (SDK rate_limit_info).
 /// Claude reports one window per event; the control plane merges by window.
 pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Value> {
     let info = info.as_object()?;
-    let kind = bounded(info.get("rateLimitType"), 64).unwrap_or_else(|| "five_hour".to_owned());
+    let kind = bounded(info.get("rateLimitType"), 64)
+        .filter(|kind| {
+            matches!(
+                kind.as_str(),
+                "five_hour"
+                    | "seven_day"
+                    | "seven_day_opus"
+                    | "seven_day_sonnet"
+                    | "seven_day_overage_included"
+                    | "overage"
+            )
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
     let (label, short, minutes): (String, String, Option<i64>) = match kind.as_str() {
         "five_hour" => ("5-hour window".into(), "5h".into(), Some(300)),
         "seven_day" => ("Weekly".into(), "7d".into(), Some(10_080)),
@@ -245,7 +325,7 @@ pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Val
             Some(10_080),
         ),
         "overage" => ("Extra usage".into(), "Extra".into(), None),
-        other => (other.replace('_', " "), other.to_owned(), None),
+        _ => ("Unspecified window".into(), "Unknown".into(), None),
     };
     let status = match info.get("status").and_then(Value::as_str) {
         Some("allowed") => Some("allowed"),
@@ -253,13 +333,13 @@ pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Val
         Some("rejected") => Some("rejected"),
         _ => None,
     };
-    let utilization = finite(info.get("utilization"));
-    let used_percent = match (status, utilization) {
-        (Some("rejected"), None) => json!(100.0),
-        (_, value) => percent(value.map(|value| value * 100.0)),
-    };
+    let utilization = finite(info.get("utilization")).filter(|v| (0.0..=1.0).contains(v));
+    let used_percent = percent(utilization.map(|value| value * 100.0));
     let id = format!("claude.{kind}");
     let resets_at = epoch_seconds_iso(info.get("resetsAt"));
+    if status.is_none() && utilization.is_none() && resets_at.is_null() {
+        return None;
+    }
     let limit_reached = if status == Some("rejected") {
         json!({"windowId": id, "reason": "rate_limit_reached", "resetsAt": resets_at})
     } else {
@@ -278,16 +358,26 @@ pub fn claude_rate_limit_snapshot(info: &Value, observed_at: &str) -> Option<Val
     }))
 }
 
-/// True when the content differs, ignoring the observation time.
+/// Publish changes immediately and identical readings at most once per 15 minutes.
 pub fn rate_limit_snapshot_changed(previous: Option<&Value>, next: &Value) -> bool {
     let strip = |value: &Value| {
         let mut value = value.clone();
         if let Some(object) = value.as_object_mut() {
             object.remove("observedAt");
+            if let Some(windows) = object.get_mut("windows").and_then(Value::as_array_mut) {
+                for window in windows.iter_mut().filter_map(Value::as_object_mut) {
+                    window.remove("observedAt");
+                }
+            }
         }
         value
     };
-    previous.is_none_or(|previous| strip(previous) != strip(next))
+    previous.is_none_or(|previous| {
+        strip(previous) != strip(next)
+            || iso_epoch_value(&next["observedAt"])
+                .zip(iso_epoch_value(&previous["observedAt"]))
+                .is_some_and(|(at, last)| at.saturating_sub(last) >= 15 * 60)
+    })
 }
 
 fn summary(snapshot: &Value) -> String {
@@ -411,8 +501,10 @@ mod tests {
         assert_eq!(second["limitReached"]["resetsAt"], "2026-11-05T15:40:00Z");
         assert!(rate_limit_snapshot_changed(Some(&first), &second));
         let mut same = second.clone();
-        same["observedAt"] = json!("2026-11-05T16:00:00Z");
+        same["observedAt"] = json!("2026-11-05T15:05:00Z");
         assert!(!rate_limit_snapshot_changed(Some(&second), &same));
+        same["observedAt"] = json!("2026-11-05T16:00:00Z");
+        assert!(rate_limit_snapshot_changed(Some(&second), &same));
     }
 
     #[test]
@@ -433,6 +525,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(later["limitReached"]["windowId"], "codex.secondary");
+    }
+
+    #[test]
+    fn explicit_quota_read_uses_keyed_windows_and_drops_private_fields() {
+        let snapshot = codex_quota_read(&json!({
+            "rateLimits": {"planType":"pro","primary":{"usedPercent":4}, "credits":{"balance":"private"}},
+            "rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":0}}, "review":{"primary":{"usedPercent":3}}, "bad@id":{"primary":{"usedPercent":2}}}
+        }), T0).unwrap();
+        assert_eq!(snapshot["planType"], "pro");
+        assert_eq!(snapshot["windows"].as_array().unwrap().len(), 2);
+        assert_eq!(snapshot["windows"][0]["usedPercent"], 0.0);
+        assert!(snapshot["credits"].is_null());
+        assert!(codex_quota_read(&json!({}), T0).is_none());
+    }
+
+    #[test]
+    fn sparse_reports_preserve_observation_age_until_reset() {
+        let first = codex_rate_limit_snapshot(
+            &json!({"rateLimits":{"primary":{"usedPercent":2,"resetsAt": RESETS}}}),
+            None,
+            T0,
+        )
+        .unwrap();
+        let sparse = json!({"rateLimits":{"primary":{}}});
+        let same =
+            codex_rate_limit_snapshot(&sparse, Some(&first), "2026-11-05T15:30:00Z").unwrap();
+        assert_eq!(same["windows"][0]["observedAt"], T0);
+        let rolled =
+            codex_rate_limit_snapshot(&sparse, Some(&same), "2026-11-05T16:00:00Z").unwrap();
+        assert!(rolled["windows"][0]["usedPercent"].is_null());
     }
 
     #[test]
@@ -459,7 +581,10 @@ mod tests {
             T0,
         )
         .unwrap();
-        assert_eq!(rejected["windows"][0]["usedPercent"], 100.0);
+        assert!(rejected["windows"][0]["usedPercent"].is_null());
+        let reset = claude_rate_limit_snapshot(&json!({"resetsAt": RESETS}), T0).unwrap();
+        assert_eq!(reset["windows"][0]["id"], "claude.unknown");
+        assert!(reset["windows"][0]["windowMinutes"].is_null());
         assert_eq!(rejected["limitReached"]["windowId"], "claude.seven_day");
     }
 
@@ -474,7 +599,7 @@ mod tests {
         assert_eq!(event.payload["scope"], "account");
         assert_eq!(
             event.payload["summary"],
-            "Claude rate limits: 5-hour window 50%"
+            "Claude rate limits: Unspecified window 50%"
         );
         let detail: Value =
             serde_json::from_str(event.payload["details"][0]["value"].as_str().unwrap()).unwrap();

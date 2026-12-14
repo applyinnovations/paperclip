@@ -279,6 +279,7 @@ import {
   IssueMonitorComposerStrip,
   hasVisibleMonitorSurface,
 } from "../components/IssueMonitorBanner";
+import { ExecutionStageApprovalBanner } from "../components/ExecutionStageApprovalBanner";
 import { ExecutionStageDecisionCard } from "../components/ExecutionStageDecisionCard";
 import {
   getPendingExecutionStageForUser,
@@ -9069,6 +9070,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                           className="mb-2"
                         />
                       ) : null}
+                      <ExecutionStageApprovalBanner
+                        issue={issue}
+                        currentUserId={currentUserId}
+                        className={hasVisibleMonitorSurface(issue, hasLiveRuns) ? "mb-2" : undefined}
+                      />
                       {hasVisibleMonitorSurface(issue, hasLiveRuns) ? (
                         <IssueMonitorComposerStrip
                           issue={issue}

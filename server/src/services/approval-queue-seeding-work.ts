@@ -8,8 +8,11 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 
 const linkedIssue = firstApprovalIssueId();
+const SEED_PAGE_SIZE = 100;
 
-export function approvalQueueSeedingService(db: Db) {
+// `pageSize` exists so tests can cover page boundaries without hundreds of rows.
+export function approvalQueueSeedingService(db: Db, options: { pageSize?: number } = {}) {
+  const pageSize = options.pageSize ?? SEED_PAGE_SIZE;
   const pending = new Map<string | undefined, { cursor?: string; end?: string; generation: number; failures: number; retryAt: number }>([[undefined, { generation: 0, failures: 0, retryAt: 0 }]]);
   function request(companyIds: ReadonlySet<string> | undefined) {
     for (const companyId of companyIds ?? []) {
@@ -39,7 +42,7 @@ export function approvalQueueSeedingService(db: Db) {
       const generation = state.generation;
       state.end ??= (await candidates(db, companyId, undefined, desc).limit(1))[0]?.id;
       const rows = state.end ? await candidates(db, companyId, and(lte(approvals.id, state.end),
-        state.cursor ? gt(approvals.id, state.cursor) : undefined)).limit(100) : [];
+        state.cursor ? gt(approvals.id, state.cursor) : undefined)).limit(pageSize) : [];
       const errors: unknown[] = [];
       for (const row of rows) {
         if (signal?.aborted) break;
@@ -55,7 +58,7 @@ export function approvalQueueSeedingService(db: Db) {
         } catch (error) { errors.push(error); }
         state.cursor = row.id;
       }
-      if (rows.length < 100) { state.cursor = undefined; state.end = undefined; }
+      if (rows.length < pageSize) { state.cursor = undefined; state.end = undefined; }
       const remaining = await candidates(db, companyId).limit(1);
       if (!signal?.aborted && generation === state.generation && remaining.length === 0) pending.delete(companyId);
       if (errors.length === 1) throw errors[0];

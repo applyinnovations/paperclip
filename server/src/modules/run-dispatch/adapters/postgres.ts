@@ -18,9 +18,10 @@ import { getExecutionBlocker } from "../../../services/execution-blocker.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
-import { and, asc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  activityLog,
   agentWakeupRequests,
   agents,
   budgetReservations,
@@ -55,7 +56,7 @@ import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../..
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
 import { issueService } from "../../../services/issues.js";
-import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
+import { verifyDependencyBlockedExceptionWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
 import {
@@ -129,6 +130,7 @@ type LoadStalenessFactsInput = {
   issueId: string;
   contextSnapshot: Record<string, unknown>;
   scheduledRetryReason: string | null;
+  runCreatedAt?: Date | null;
 };
 type CancelSuppressedRetryInput = {
   runId: string;
@@ -518,8 +520,9 @@ export function createPostgresRunDispatchAdapter(
     const readiness = dependencyReadiness.get(issueId);
     // A verified stall wake runs while its stalled dependency is unresolved,
     // including after a resource wait replaced it with a scheduled retry.
-    const stallAdmitted = readiness && !readiness.isDependencyReady && input.contextSnapshot.blockerStall
-      ? await verifyBlockerStallWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
+    const stallAdmitted = readiness && !readiness.isDependencyReady
+      && (input.contextSnapshot.blockerStall || input.contextSnapshot.blockerCancelled)
+      ? await verifyDependencyBlockedExceptionWake(db, { companyId: input.companyId, issueId, contextSnapshot: input.contextSnapshot,
           requestedByActorType: input.wakeupRequestId ? await db.select({ actor: agentWakeupRequests.requestedByActorType })
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
@@ -626,6 +629,35 @@ export function createPostgresRunDispatchAdapter(
     }));
   }
 
+  /**
+   * When the issue entered backlog, done or cancelled. Done and cancelled
+   * stamp their own column; backlog has none, so read the latest audited
+   * move into backlog. Unknown stays null and the deferral rule does not fire.
+   */
+  async function readIssueStatusEnteredAt(
+    dbOrTx: Db,
+    companyId: string,
+    issue: { id: string; status: string; completedAt: Date | null; cancelledAt: Date | null },
+  ): Promise<Date | null> {
+    if (issue.status === "done") return issue.completedAt;
+    if (issue.status === "cancelled") return issue.cancelledAt;
+    if (issue.status !== "backlog") return null;
+    const [row] = await dbOrTx
+      .select({ createdAt: activityLog.createdAt })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "issue"),
+        eq(activityLog.entityId, issue.id),
+        eq(activityLog.action, "issue.updated"),
+        sql`${activityLog.details}->>'status' = 'backlog'`,
+        sql`coalesce(${activityLog.details}->'_previous'->>'status', '') <> 'backlog'`,
+      ))
+      .orderBy(desc(activityLog.createdAt))
+      .limit(1);
+    return row?.createdAt ?? null;
+  }
+
   async function loadStalenessFacts(
     input: LoadStalenessFactsInput,
     _now: Date,
@@ -647,12 +679,15 @@ export function createPostgresRunDispatchAdapter(
         executionRunId: issues.executionRunId,
         checkoutRunId: issues.checkoutRunId,
         executionState: issues.executionState,
+        completedAt: issues.completedAt,
+        cancelledAt: issues.cancelledAt,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
     const issue = await (tx ? issueQuery.for("update") : issueQuery).then(
       (rows) => rows[0] ?? null,
     );
+    const issueStatusEnteredAt = issue ? await readIssueStatusEnteredAt(dbOrTx, input.companyId, issue) : null;
 
     const wakeCommentId = deriveCommentId(context);
     const isInteractionWake = allowsIssueInteractionWake(
@@ -715,8 +750,9 @@ export function createPostgresRunDispatchAdapter(
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
     const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
-      (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
-        contextSnapshot: context, requestedByActorType: null })) ||
+      ((context.blockerStall || context.blockerCancelled)
+        && await verifyDependencyBlockedExceptionWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
+          contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
     )
       ? null : replacementReadiness;
@@ -766,6 +802,8 @@ export function createPostgresRunDispatchAdapter(
       continuationSummaryBody,
       wakeReason,
       retryReason,
+      runQueuedAt: input.runCreatedAt ?? null,
+      issueStatusEnteredAt,
       reviewParticipant: issue
         ? await readNativeReviewParticipantFacts(dbOrTx, {
             companyId: input.companyId, issueId, agentId: input.agentId,
@@ -1352,6 +1390,7 @@ export function createPostgresRunDispatchAdapter(
         issueId,
         contextSnapshot,
         scheduledRetryReason: run.scheduledRetryReason,
+        runCreatedAt: run.createdAt,
       },
       now,
       tx,
@@ -1601,7 +1640,7 @@ export function createPostgresRunDispatchAdapter(
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
             responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
+            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason, runCreatedAt: run.createdAt }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
           const decision = semantic.stale || facts.issueExecutionRunId === run.id ? semantic : {
             stale: true as const, errorCode: "issue_execution_lock_changed" as const,

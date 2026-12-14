@@ -1,7 +1,7 @@
 import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 
 const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
-const PLUGIN_VERSION = "0.1.0-alpha.1";
+const PLUGIN_VERSION = "0.1.0-alpha.2";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -9,7 +9,7 @@ const manifest: PaperclipPluginManifestV1 = {
   version: PLUGIN_VERSION,
   displayName: "Kubernetes Sandbox (alpha)",
   description:
-    "Built on kubernetes-sigs/agent-sandbox (v1alpha1). ALPHA — expect breaking changes as the upstream CRD evolves. Falls back to stable batch/v1 Job mode for clusters without agent-sandbox installed. First-party Paperclip sandbox-provider plugin for Kubernetes.",
+    "First-party alpha sandbox-provider plugin using kubernetes-sigs/agent-sandbox v1beta1. Supports multi-command exec and a bounded Sandbox lifetime. Falls back to stable batch/v1 Job mode for one-shot execution without agent-sandbox installed.",
   author: "Paperclip",
   categories: ["automation"],
   capabilities: ["environment.drivers.register"],
@@ -23,6 +23,9 @@ const manifest: PaperclipPluginManifestV1 = {
       displayName: "Kubernetes",
       description:
         "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
+      // Subscription sign-in (`claude setup-token`, `codex login --device-auth`)
+      // runs on a terminal exec in the lease's Sandbox pod. sandbox-cr backend only.
+      supportsLoginPty: true,
       configSchema: {
         type: "object",
         properties: {
@@ -95,7 +98,15 @@ const manifest: PaperclipPluginManifestV1 = {
           podActivityDeadlineSec: {
             type: "integer",
             minimum: 1,
-            description: "Hard ceiling on a single run's wall-clock time (default: 3600).",
+            description:
+              "Sandbox backend: how long a Sandbox outlives its last activity; its shutdown time is renewed while the lease is in use. Job backend: hard ceiling on a run's wall-clock time (default: 3600).",
+          },
+          podTerminationGraceSec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 3600,
+            description:
+              "Sandbox pods: seconds a pod deleted mid-run (preemption, eviction, shutdown time) keeps its container after the run is stopped, so its workspace can be exported. Releasing the lease ends the wait early (default: 300).",
           },
           adapterType: {
             type: "string",

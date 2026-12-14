@@ -66,6 +66,7 @@ import type {
   PluginIssueRelationSummary,
   PluginIssueSubtree,
   PluginIssueAttachmentContent,
+  PluginIssueExecutionDecision,
   PluginIssueWakeupBatchResult,
   PluginIssueWakeupResult,
   PluginJobContext,
@@ -83,6 +84,11 @@ import type {
   PluginAuthorizationDecisionResult,
   PluginAuthorizationPolicyRecord,
   PluginAuthorizationPolicySummary,
+  PluginGitHubAppInstallationToken,
+  PluginGitHubAppWebhookVerification,
+  PluginGitHubApprovalsToken,
+  PluginBranchUpdatePage,
+  PluginPushEvidenceResult,
 } from "./types.js";
 import type {
   PluginHealthDiagnostics,
@@ -90,6 +96,7 @@ import type {
   PluginApiResponse,
   PluginConfigValidationResult,
   PluginWebhookInput,
+  PluginWebhookResult,
 } from "./define-plugin.js";
 
 // ---------------------------------------------------------------------------
@@ -274,12 +281,72 @@ export const PLUGIN_RPC_ERROR_CODES = {
    * `multiCompanyConfig: true` on its definition.
    */
   CROSS_TENANT_CONFIG: -32006,
+  /**
+   * The host declined an issue wake request for an expected reason (blocked
+   * by unresolved blockers, no assignee, status not wakeable, budget block,
+   * assignee not invokable). This is a refusal, not a fault: retrying the
+   * same request without a change to the issue or its assignee will be
+   * refused again. `error.data` is a
+   * {@link PluginWakeRefusalData}. The message stays human-readable and
+   * matches the text earlier hosts sent with `INTERNAL_ERROR`.
+   */
+  WAKE_REFUSED: -32007,
   /** A catch-all for errors that do not fit other categories. */
   UNKNOWN: -32099,
 } as const;
 
 export type PluginRpcErrorCode =
   (typeof PLUGIN_RPC_ERROR_CODES)[keyof typeof PLUGIN_RPC_ERROR_CODES];
+
+/** Why the host declined an `issues.requestWakeup(s)` call. */
+export type PluginWakeRefusalReason =
+  | "no_assignee"
+  | "not_wakeable_status"
+  | "blocked_by_unresolved_blockers"
+  | "budget_blocked"
+  | "agent_not_invokable";
+
+/**
+ * Structured `error.data` carried by a `WAKE_REFUSED` JSON-RPC error.
+ */
+export interface PluginWakeRefusalData {
+  kind: "wake_refused";
+  reason: PluginWakeRefusalReason;
+  issueId: string;
+  issueIdentifier?: string | null;
+  /** Set for `not_wakeable_status`. */
+  status?: string;
+  /** Set for `blocked_by_unresolved_blockers`. */
+  blockerIssueIds?: string[];
+  /** Set for `blocked_by_unresolved_blockers`; null where a blocker has no identifier. */
+  blockerIdentifiers?: (string | null)[];
+  /** Set for `agent_not_invokable`: the assignee the host would not wake. */
+  agentId?: string;
+  /**
+   * Set for `agent_not_invokable`: why the assignee is not invokable, for
+   * example `paused`, `terminated` or `pending_approval`. The wake can succeed
+   * once the agent is invokable again, so plugins may retry it later.
+   */
+  agentBlockReason?: string;
+}
+
+/**
+ * True when `err` is the host's typed refusal of a wake request (code
+ * `WAKE_REFUSED`). A refusal means "don't retry until the issue or its
+ * assignee changes";
+ * any other error from `requestWakeup(s)` is a failure that may be retried.
+ * Hosts older than this SDK send refusals as `INTERNAL_ERROR` and this
+ * returns false for them.
+ */
+export function isPluginWakeRefusal(
+  err: unknown,
+): err is { code: typeof PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED; message: string; data: PluginWakeRefusalData } {
+  if (typeof err !== "object" || err === null) return false;
+  const candidate = err as { code?: unknown; data?: unknown };
+  if (candidate.code !== PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED) return false;
+  const data = candidate.data as { kind?: unknown; issueId?: unknown } | null | undefined;
+  return typeof data === "object" && data !== null && data.kind === "wake_refused" && typeof data.issueId === "string";
+}
 
 // ---------------------------------------------------------------------------
 // Invocation scope metadata
@@ -812,6 +879,13 @@ export interface PluginEnvironmentExecuteResult {
   stdout: string;
   stderr: string;
   metadata?: Record<string, unknown>;
+  /**
+   * Typed transport failure, absent when the command ran (whatever its exit
+   * code). `kubernetes_api_unavailable`: the provider could not reach the
+   * Kubernetes API server at the connection level, so the command may not have
+   * started or its stream was cut. The host records it and retries the run.
+   */
+  errorCode?: string | null;
 }
 
 /**
@@ -1452,7 +1526,7 @@ export interface HostToWorkerMethods {
   /** @see PLUGIN_SPEC.md §13.6 */
   runJob: [params: RunJobParams, result: void];
   /** @see PLUGIN_SPEC.md §13.7 */
-  handleWebhook: [params: PluginWebhookInput, result: void];
+  handleWebhook: [params: PluginWebhookInput, result: PluginWebhookResult | void];
   /** Scoped plugin API route dispatch. */
   handleApiRequest: [params: PluginApiRequestInput, result: PluginApiResponse];
   /** @see PLUGIN_SPEC.md §13.8 */
@@ -1806,6 +1880,35 @@ export interface WorkerToHostMethods {
     result: string,
   ];
 
+  // Operator-owned GitHub Apps
+  "githubApp.getInstallationToken": [
+    params: { companyId?: string },
+    result: PluginGitHubAppInstallationToken | null,
+  ];
+  "githubApp.verifyWebhook": [
+    params: { headers: Record<string, string | string[]>; rawBody: string },
+    result: PluginGitHubAppWebhookVerification,
+  ];
+  "githubApp.getApprovalsToken": [
+    params: { repository: string; companyId?: string },
+    result: PluginGitHubApprovalsToken | null,
+  ];
+  "githubApp.recordPushEvidence": [
+    params: { headers: Record<string, string | string[]>; rawBody: string },
+    result: PluginPushEvidenceResult,
+  ];
+  "githubApp.listBranchUpdates": [
+    params: {
+      repository: string;
+      ref: string;
+      afterSha?: string;
+      cursor?: string | null;
+      limit?: number;
+      companyId?: string;
+    },
+    result: PluginBranchUpdatePage,
+  ];
+
   // Activity
   "activity.log": [
     params: {
@@ -2134,6 +2237,10 @@ export interface WorkerToHostMethods {
     params: { issueId: string; companyId: string },
     result: IssueComment[],
   ];
+  "issues.listExecutionDecisions": [
+    params: { issueId: string; companyId: string },
+    result: PluginIssueExecutionDecision[],
+  ];
   "issues.createComment": [
     params: {
       issueId: string;
@@ -2181,6 +2288,17 @@ export interface WorkerToHostMethods {
   "issues.getAttachmentContent": [
     params: { attachmentId: string; companyId: string; maxBytes?: number | null },
     result: PluginIssueAttachmentContent | null,
+  ];
+  "issues.createAttachment": [
+    params: {
+      issueId: string;
+      companyId: string;
+      filename: string;
+      contentType: string;
+      contentBase64: string;
+      issueCommentId?: string | null;
+    },
+    result: IssueAttachment,
   ];
 
   // Issue Documents

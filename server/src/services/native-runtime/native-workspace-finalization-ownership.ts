@@ -13,7 +13,7 @@ import os from "node:os";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { currentNativeWorkspaceRecoveryResult } from "./native-workspace-recovery-binding.js";
-import { withWorkspaceLockKeepalive } from "./native-workspace-lock-keepalive.js";
+import { withBoundedLockLease } from "./native-workspace-lock-keepalive.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   currentNativeControllerIdentity,
@@ -143,7 +143,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   const owned = and(runScope, sql`${heartbeatRuns.runnerProfileJson}->${OWNER_KEY}->>'token' = ${owner.token}`);
   const runKey = nativeWorkspaceFinalizationLockKey(input.companyId, input.runId);
   let claimed = false;
-  let actionPromise: Promise<T> | undefined;
+  let ownerWork: Promise<unknown> | undefined;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
     return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
@@ -153,7 +153,13 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         acquired: false,
         reason: !input.retainedRepairActionId && activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy",
       } as const;
-      return withWorkspaceLockKeepalive(lock as unknown as Db, Number(rows[0].idle_timeout_ms), async () => {
+      // A probe resets PostgreSQL's idle clock. Cap elapsed ownership as well,
+      // even when the server disables its idle timeout.
+      const maxHoldMs = 5 * 60_000;
+      const idleMs = Math.min(Number(rows[0].idle_timeout_ms) || maxHoldMs, maxHoldMs);
+      await lock.execute(sql`select set_config('idle_in_transaction_session_timeout', ${idleMs + "ms"}, true),
+        set_config('statement_timeout', ${maxHoldMs + "ms"}, true)`);
+      const work = async (signal: AbortSignal) => {
         // Reads and durable progress use the ordinary pool, not the lock transaction.
         const [run] = await input.db.select({ profile: heartbeatRuns.runnerProfileJson,
           issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
@@ -289,6 +295,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         // Claim before the potentially ambiguous write so finally can remove
         // only our token even if the server committed but its response was lost.
         const claimOwner = async (db: Db) => {
+          signal.throwIfAborted();
           activeOwnerTokens.add(owner.token);
           activeRunOwners.set(runKey, { token: owner.token, db: input.db });
           claimed = true;
@@ -328,6 +335,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           assertHeld: async () => {
             try {
               // A failed transaction is never transparently reconnected by the DB client.
+              signal.throwIfAborted();
               await lock.execute(sql`select 1`);
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
@@ -351,12 +359,18 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         ));
         finishAcquisition();
-        actionPromise = action(ownership);
-        const value = await actionPromise;
+        signal.throwIfAborted();
+        const value = await action(ownership);
         await ownership.assertHeld();
         return { acquired: true, value } as const;
-      });
-    }));
+      };
+      return withBoundedLockLease(lock, idleMs, signal => {
+        const running = work(signal);
+        ownerWork = running;
+        return running;
+      }, { label: "workspace_finalization", maxHoldMs, details: { runId: input.runId },
+        onLost: () => dedicated.$client.end({ timeout: 0 }) });
+    }), { applicationName: "paperclip-workspace-finalization-lock" });
   } catch (error) {
     finishAcquisition(true);
     throw error;
@@ -364,7 +378,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
     finishAcquisition();
     // postgres.js may reject the transaction when the socket dies before the
     // callback settles. Join that callback before releasing its durable fence.
-    await actionPromise?.catch(() => undefined);
+    await ownerWork?.catch(() => undefined);
     if (claimed) {
       activeOwnerTokens.delete(owner.token);
       if (activeRunOwners.get(runKey)?.token === owner.token) activeRunOwners.delete(runKey);

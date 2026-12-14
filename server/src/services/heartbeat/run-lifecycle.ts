@@ -1196,27 +1196,36 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus, writer =>
-      previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
-        ? terminalizeLegacyExecution({
-            db: writer,
-            run: previousStatus,
-            status,
-            patch,
-            reconcileIfNeeded: true,
-          })
-        : writer
-            .update(heartbeatRuns)
-            .set({
+    const legacyTerminalization = Boolean(
+      previousStatus &&
+        previousStatus.runtimeMode === "legacy" &&
+        isHeartbeatRunTerminalStatus(status),
+    );
+    const write = () =>
+      writeRunStatus(status, previousStatus, writer =>
+        legacyTerminalization
+          ? terminalizeLegacyExecution({
+              db: writer,
+              run: previousStatus!,
               status,
-              ...patch,
-              ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
-              executionStatusDeliveryId: randomUUID(),
-              updatedAt: new Date(),
+              patch,
+              reconcileIfNeeded: true,
             })
-            .where(eq(heartbeatRuns.id, runId))
-            .returning()
-            .then((rows) => rows[0] ?? null));
+          : writer
+              .update(heartbeatRuns)
+              .set({
+                status,
+                ...patch,
+                ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
+                executionStatusDeliveryId: randomUUID(),
+                updatedAt: new Date(),
+              })
+              .where(eq(heartbeatRuns.id, runId))
+              .returning()
+              .then((rows) => rows[0] ?? null));
+    const updated = legacyTerminalization
+      ? await retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
+      : await write();
 
     if (updated) {
       publishLiveEvent({

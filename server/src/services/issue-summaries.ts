@@ -107,7 +107,7 @@ export async function listIssueNavigationState(
     with navigation_candidates as materialized (
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
-        ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
+        ${issues.assigneeUserId}, ${issues.assigneeAgentId}, ${issues.executionState}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
         case when ${issues.id} in (${requested}) then not (${inboxVisibleForUserCondition(companyId, userId)}) else false end as archived
       from ${issues}
       where ${issues.companyId} = ${companyId} and ${issues.hiddenAt} is null
@@ -158,8 +158,7 @@ export async function listIssueNavigationState(
       union
       select issues.id
       from non_direct_candidates as issues
-      where issues.status not in ('done', 'cancelled')
-        and ${pendingUserRequestCondition(companyId, userId)}
+      where ${pendingUserRequestCondition(companyId, userId)}
     ), participant_reads as materialized (
       select issues.id,
         issues.status,
@@ -192,8 +191,7 @@ export async function listIssueNavigationState(
       union
       select pr.id
       from participant_reads pr
-      where pr.status not in ('done', 'cancelled')
-        and exists (
+      where exists (
           select 1 from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId}
             and ${issueThreadInteractions.issueId} = pr.id
@@ -231,7 +229,7 @@ export async function listIssueNavigationState(
     ), navigation_facts as (
       select c.id, c.company_id, c.parent_id, c.status,
         c.conversation_agent_id, c.created_by_user_id, c.created_by_agent_id,
-        c.assignee_user_id, c.created_at, c.origin_kind,
+        c.assignee_user_id, c.assignee_agent_id, c.execution_state, c.created_at, c.origin_kind,
         comments.last_comment_at, comments.last_external_comment_at,
         pr.raw_last_read_at as last_read_at
       from unread_participants possible

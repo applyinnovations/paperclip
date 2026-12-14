@@ -7,7 +7,7 @@ import { recordAntigravitySwarmRequest, resolveAntigravitySwarmRun, withAntigrav
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -29,7 +29,7 @@ describe.skipIf(!support.supported)("the /swarm request path to the CLI", () => 
     db = createDb(database.connectionString);
     await instanceSettingsService(db).updateExperimental({ enableAntigravitySwarm: true });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { await closeTestDatabase(db, database); });
 
   it("sends byte for byte the recorded comment (the request the composer sent), never a merged wake's agent comment or the description", async () => {
     const [company] = await db.insert(companies).values({ name: "Swarm", issuePrefix: uniqueIssuePrefix("P") }).returning();

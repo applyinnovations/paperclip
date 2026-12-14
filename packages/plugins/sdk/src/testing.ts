@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createIssueThreadInteractionSchema, pluginOperationIssueOriginKind } from "@paperclipai/shared";
+import { createIssueThreadInteractionSchema, parseReviewedSha, parseReviewedShas, pluginOperationIssueOriginKind } from "@paperclipai/shared";
 import type {
   RunStartupStage,
   PaperclipPluginManifestV1,
@@ -46,11 +46,13 @@ import type {
   PluginLocalFolderEntry,
   PluginLocalFolderStatus,
   PluginAccessMember,
+  PluginIssueExecutionDecision,
   PrincipalPermissionGrant,
   PermissionKey,
   PrincipalType,
 } from "./types.js";
 import { NOOP_PLUGIN_TRACER } from "./types.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, type PluginWakeRefusalData } from "./protocol.js";
 import type {
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
@@ -123,6 +125,22 @@ export interface TestHarness {
     issues?: Issue[];
     issueComments?: IssueComment[];
     issueInteractions?: IssueThreadInteraction[];
+    /**
+     * Execution-policy stage decisions for `ctx.issues.listExecutionDecisions`.
+     * Omit `reviewedSha` to derive it from `body` as the host does. Omit
+     * `reviewedShaSource` / `reviewedShaAttestedAt` to derive them: a SHA
+     * that matches the body is `"body"`, any other is `"attestation"`.
+     * Omit `reviewedShas` to derive it: every body line for a `"body"` SHA,
+     * the one attested SHA otherwise.
+     */
+    issueExecutionDecisions?: Array<
+      Omit<PluginIssueExecutionDecision, "reviewedSha" | "reviewedShas" | "reviewedShaSource" | "reviewedShaAttestedAt"> & {
+        reviewedSha?: string | null;
+        reviewedShas?: string[];
+        reviewedShaSource?: PluginIssueExecutionDecision["reviewedShaSource"];
+        reviewedShaAttestedAt?: string | null;
+      }
+    >;
     issueAttachments?: Array<IssueAttachment & { contentBase64?: string }>;
     approvals?: Approval[];
     agents?: Agent[];
@@ -533,6 +551,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const blockedByIssueIds = new Map<string, string[]>();
   const issueComments = new Map<string, IssueComment[]>();
   const issueInteractions = new Map<string, IssueThreadInteraction[]>();
+  const issueExecutionDecisions = new Map<string, PluginIssueExecutionDecision[]>();
   const issueAttachments = new Map<string, IssueAttachment[]>();
   const attachmentContentById = new Map<string, string>();
   const approvals = new Map<string, Approval>();
@@ -713,6 +732,32 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       .map(([blockedIssueId]) => summarize(blockedIssueId))
       .filter((value): value is NonNullable<typeof value> => value !== null);
     return { blockedBy, blocks };
+  }
+
+  /**
+   * Mirror the host's wake rules, including how it reports a refusal: a
+   * `JsonRpcCallError` with code `WAKE_REFUSED` and typed `data`.
+   */
+  function assertHarnessIssueWakeable(record: Issue): void {
+    const refuse = (message: string, data: Omit<PluginWakeRefusalData, "kind" | "issueId" | "issueIdentifier">): never => {
+      throw new JsonRpcCallError({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message,
+        data: { kind: "wake_refused", issueId: record.id, issueIdentifier: record.identifier, ...data },
+      });
+    };
+    if (!record.assigneeAgentId) refuse("Issue has no assigned agent to wake", { reason: "no_assignee" });
+    if (["backlog", "done", "cancelled"].includes(record.status)) {
+      refuse(`Issue is not wakeable in status: ${record.status}`, { reason: "not_wakeable_status", status: record.status });
+    }
+    const unresolved = issueRelationSummary(record.id).blockedBy.filter((blocker) => blocker.status !== "done");
+    if (unresolved.length > 0) {
+      refuse("Issue is blocked by unresolved blockers", {
+        reason: "blocked_by_unresolved_blockers",
+        blockerIssueIds: unresolved.map((blocker) => blocker.id),
+        blockerIdentifiers: unresolved.map((blocker) => blocker.identifier ?? null),
+      });
+    }
   }
 
   const defaultPluginOriginKind: PluginIssueOriginKind = `plugin:${manifest.id}`;
@@ -977,6 +1022,29 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       async resolve(secretRef) {
         requireCapability(manifest, capabilitySet, "secrets.read-ref");
         return `resolved:${secretRef}`;
+      },
+    },
+    githubApp: {
+      // The harness has no operator GitHub Apps: tokens resolve null and deliveries fail closed.
+      async getInstallationToken() {
+        requireCapability(manifest, capabilitySet, "github.app.token");
+        return null;
+      },
+      async verifyWebhook() {
+        requireCapability(manifest, capabilitySet, "github.app.webhooks.verify");
+        return { verified: false, reason: "not_configured" };
+      },
+      async getApprovalsToken() {
+        requireCapability(manifest, capabilitySet, "github.approvals.token");
+        return null;
+      },
+      async recordPushEvidence() {
+        requireCapability(manifest, capabilitySet, "github.push-provenance.record");
+        return { recorded: false, reason: "not_configured" };
+      },
+      async listBranchUpdates() {
+        requireCapability(manifest, capabilitySet, "github.push-provenance.read");
+        return { updates: [], nextCursor: null, complete: true };
       },
     },
     activity: {
@@ -1777,12 +1845,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         requireCapability(manifest, capabilitySet, "issues.wakeup");
         const record = issues.get(issueId);
         if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-        if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-        if (["backlog", "done", "cancelled"].includes(record.status)) {
-          throw new Error(`Issue is not wakeable in status: ${record.status}`);
-        }
-        const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-        if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+        assertHarnessIssueWakeable(record);
         return { queued: true, runId: randomUUID() };
       },
       async requestWakeups(issueIds, companyId) {
@@ -1791,12 +1854,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         for (const issueId of issueIds) {
           const record = issues.get(issueId);
           if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-          if (!record.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
-          if (["backlog", "done", "cancelled"].includes(record.status)) {
-            throw new Error(`Issue is not wakeable in status: ${record.status}`);
-          }
-          const unresolved = issueRelationSummary(issueId).blockedBy.filter((blocker) => blocker.status !== "done");
-          if (unresolved.length > 0) throw new Error("Issue is blocked by unresolved blockers");
+          assertHarnessIssueWakeable(record);
           results.push({ issueId, queued: true, runId: randomUUID() });
         }
         return results;
@@ -1807,6 +1865,11 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         return (issueComments.get(issueId) ?? []).map((comment) =>
           comment.deletedAt ? { ...comment, body: "", presentation: null, metadata: null } : comment
         );
+      },
+      async listExecutionDecisions(issueId, companyId) {
+        requireCapability(manifest, capabilitySet, "issues.read");
+        if (!isInCompany(issues.get(issueId), companyId)) return [];
+        return (issueExecutionDecisions.get(issueId) ?? []).map((decision) => ({ ...decision }));
       },
       async createComment(issueId, body, companyId, options) {
         requireCapability(manifest, capabilitySet, "issue.comments.create");
@@ -1949,6 +2012,11 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           originalFilename: attachment.originalFilename ?? null,
           contentBase64,
         };
+      },
+      async createAttachment(issueId, input, companyId) {
+        requireCapability(manifest, capabilitySet, "issue.attachments.write");
+        const { createTestHarnessIssueAttachment } = await import("./testing-issue-attachments.js");
+        return createTestHarnessIssueAttachment({ issues, issueAttachments, attachmentContentById }, issueId, input, companyId);
       },
       documents: {
         async list(issueId, companyId) {
@@ -2672,6 +2740,25 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         const list = issueInteractions.get(row.issueId) ?? [];
         list.push(row);
         issueInteractions.set(row.issueId, list);
+      }
+      for (const row of input.issueExecutionDecisions ?? []) {
+        const list = issueExecutionDecisions.get(row.issueId) ?? [];
+        const bodySha = parseReviewedSha(row.body);
+        const reviewedSha = row.reviewedSha === undefined ? bodySha : row.reviewedSha;
+        const reviewedShaSource = row.reviewedShaSource !== undefined
+          ? row.reviewedShaSource
+          : reviewedSha === null ? null : reviewedSha === bodySha ? "body" : "attestation";
+        const reviewedShas = row.reviewedShas
+          ?? (reviewedSha === null ? [] : reviewedShaSource === "body" ? parseReviewedShas(row.body) : [reviewedSha]);
+        list.push({
+          ...row,
+          reviewedSha,
+          reviewedShas,
+          reviewedShaSource,
+          reviewedShaAttestedAt: row.reviewedShaAttestedAt ?? null,
+        });
+        list.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+        issueExecutionDecisions.set(row.issueId, list);
       }
       for (const row of input.issueAttachments ?? []) {
         const { contentBase64, ...attachment } = row;

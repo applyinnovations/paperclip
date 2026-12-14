@@ -830,7 +830,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (isV4 && provider.approvalPolicy !== "never" && provider.approvalPolicy !== "on-request" && provider.approvalPolicy !== "untrusted") {
       throw new NativeExecutionInputError("input.provider.approvalPolicy must be never, on-request, or untrusted");
     }
-    if (isV5 && provider.reasoningEffort !== undefined && !["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(String(provider.reasoningEffort))) {
+    if (isV5 && provider.reasoningEffort !== undefined && !["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].includes(String(provider.reasoningEffort))) {
       throw new NativeExecutionInputError("input.provider.reasoningEffort is unsupported");
     }
     if (isV5 && provider.webSearch !== undefined && provider.webSearch !== "disabled") {

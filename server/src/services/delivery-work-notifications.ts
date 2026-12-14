@@ -23,6 +23,7 @@ export const DELIVERY_QUEUES = {
   taskRetryReceiptSettlement: "task-retry-receipt-settlement",
   nativeStatusWakeIntents: "native-status-wake-intents",
   orphanBlockers: "orphan-blockers",
+  cancelledBlockers: "cancelled-blockers",
   activeRecoveryActions: "active-recovery-actions",
   strandedAssignments: "stranded-assignments",
   assignedWorkInvariant: "assigned-work-invariant",
@@ -33,9 +34,11 @@ export const DELIVERY_QUEUES = {
   queuedRunDispatch: "queued-run-dispatch",
   runStartHandover: "run-start-handover",
   reattachPhase: "reattach-phase",
+  concurrencyScheduleWakes: "concurrency-schedule-wakes",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
   providerTraceRetention: "provider-trace-retention",
+  heartbeatRunRetention: "heartbeat-run-retention",
   nativeRunnerEvidenceRetention: "native-runner-evidence-retention",
   skillVersionRetention: "skill-version-retention",
   externalObjectRefresh: "external-object-refresh",
@@ -159,6 +162,7 @@ export const DELIVERY_QUEUES = {
   pluginLifecycle: "plugin-resource-lifecycle",
   toolAction: "tool-action-receipts",
   terminalWorkspaces: "terminal-workspaces",
+  worktreeDiskWatermark: "worktree-disk-watermark",
   routineExecutionStatus: "routine-execution-status",
   routineSchedules: "routine-schedules",
   issueMonitors: "issue-monitors",
@@ -168,6 +172,8 @@ export const DELIVERY_QUEUES = {
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",
+  reloadableEnv: "reloadable-env",
+  oidcDiscovery: "oidc-discovery",
 } as const;
 export type DeliveryQueue = typeof DELIVERY_QUEUES[keyof typeof DELIVERY_QUEUES];
 

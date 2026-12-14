@@ -20,7 +20,7 @@ describe("plugin Runner probe with an outdated remote Runner", () => {
 
   it("keeps other plugin failures a non-retryable failed probe, even with the same message", async () => {
     const result = await probe(async () => { throw new Error("The installed Runner does not match the expected revision"); });
-    expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_hello_probe_failed", level: "error" }] });
+    expect(result).toMatchObject({ status: "fail", checks: [{ code: "runner_describe_unavailable", level: "error" }] });
     expect(result.checks[0]).not.toHaveProperty("retryable");
   });
 });

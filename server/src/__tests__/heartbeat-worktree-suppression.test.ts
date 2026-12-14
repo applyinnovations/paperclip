@@ -26,6 +26,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
+import { waitForRunToSettle } from "./helpers/run-settle.js";
 import { heartbeatService, resolveHeartbeatSchedulingSuppression } from "../services/heartbeat.ts";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 
@@ -161,37 +162,6 @@ describeEmbeddedPostgres("heartbeat worktree suppression", () => {
     }).updateExperimental({ enableWorktreeRunExecution: true });
   }
 
-  async function waitForCompletedRun(runId: string, agentId: string) {
-    let latestStatus: string | null = null;
-    let latestLastRunId: string | null = null;
-
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const run = await db
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, runId))
-        .then((rows) => rows[0] ?? null);
-      const state = await db
-        .select({ lastRunId: agentRuntimeState.lastRunId })
-        .from(agentRuntimeState)
-        .where(eq(agentRuntimeState.agentId, agentId))
-        .then((rows) => rows[0] ?? null);
-
-      latestStatus = run?.status ?? null;
-      latestLastRunId = state?.lastRunId ?? null;
-
-      if (run && run.status !== "queued" && run.status !== "running" && state?.lastRunId === runId) {
-        return run.status;
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-
-    throw new Error(
-      `Timed out waiting for heartbeat run ${runId} to finish; latest status=${latestStatus ?? "missing"}, runtime lastRunId=${latestLastRunId ?? "missing"}`,
-    );
-  }
-
   it("suppresses new assignment wakes in worktree instances without creating heartbeat runs", async () => {
     const { agentId, issueId } = await insertAgentAndIssue();
     const heartbeat = heartbeatService(db, {
@@ -310,7 +280,7 @@ describeEmbeddedPostgres("heartbeat worktree suppression", () => {
       requestedByActorId: "operator",
     });
     expect(userRun).not.toBeNull();
-    await heartbeat.waitForRunExecutionDrain(userRun!.id);
+    await heartbeat.drainActiveRunExecutions();
   }, 10_000);
 
   it("still creates live-plane assignment runs when suppression is not active", async () => {
@@ -333,9 +303,9 @@ describeEmbeddedPostgres("heartbeat worktree suppression", () => {
     });
 
     expect(run).not.toBeNull();
-    const terminalStatus = await waitForCompletedRun(run!.id, agentId);
-    await heartbeat.waitForRunExecutionDrain(run!.id);
-    expect(terminalStatus).toBe("succeeded");
+    // Joins the run's execution instead of polling against a wall-clock
+    // deadline, which reported a progressing run as stuck on a loaded CI shard.
+    expect((await waitForRunToSettle(heartbeat, run!.id)).status).toBe("succeeded");
 
     const runs = await db
       .select({ contextSnapshot: heartbeatRuns.contextSnapshot })

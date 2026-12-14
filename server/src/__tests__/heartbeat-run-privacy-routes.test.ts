@@ -284,7 +284,7 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
       await db.delete(issueAccessGrants).where(eq(issueAccessGrants.subjectId, f.grantedAgentId));
       await request(app).get(`/api/heartbeat-runs/${f.privateRunId}/workspace-operations`).expect(404);
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.privateRunId)))[0]).toEqual(before);
-    } finally { capture.flush(); await observed.$client.end(); }
+    } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
   });
 
   it.each(["local_file", "s3_segments"])("returns 404 for private %s run content and metadata-only list stubs", async (logStore) => {

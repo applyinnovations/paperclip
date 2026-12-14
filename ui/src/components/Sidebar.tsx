@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   Users,
   Compass,
+  ShieldCheck,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -155,6 +156,15 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
       linkHandlers={inboxPrefetchHandlers}
     />
   ) : null;
+  const approvalsItem = (
+    <SidebarNavItem
+      to="/approvals"
+      label="Approvals"
+      icon={ShieldCheck}
+      badge={inboxBadge.approvals}
+      badgeLabel="pending approvals"
+    />
+  );
   // The classic dashboard. With Responsibilities as home that page takes the "Dashboard" name and this row is not shown.
   const dashboardItem = <SidebarNavItem to="/dashboard" label="Dashboard" icon={LayoutDashboard} liveCount={liveRunCount} />;
 
@@ -199,11 +209,13 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               {agentChatEnabled ? chatItem : null}
               {tasksItem}
               {inboxItem}
+              {approvalsItem}
             </>
           ) : (
             <>
               {dashboardItem}
               {inboxItem}
+              {approvalsItem}
               {agentChatEnabled && !chatRail ? chatItem : null}
             </>
           )}

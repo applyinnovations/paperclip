@@ -4,12 +4,13 @@ import {
   deleteSandboxCr,
   getSandboxCrStatus,
   findPodForSandbox,
+  patchSandboxShutdownTime,
   SandboxCrTimeoutError,
   waitForSandboxReady,
 } from "../../src/sandbox-cr-orchestrator.js";
 
 const SANDBOX_GROUP = "agents.x-k8s.io";
-const SANDBOX_VERSION = "v1alpha1";
+const SANDBOX_VERSION = "v1beta1";
 const SANDBOX_PLURAL = "sandboxes";
 
 // Helpers to build mock CR objects with given phase
@@ -28,7 +29,7 @@ describe("createSandboxCr", () => {
     const create = vi.fn().mockResolvedValue({ metadata: { uid: "test-uid" } });
     const clients = { custom: { createNamespacedCustomObject: create } };
     const manifest = {
-      apiVersion: "agents.x-k8s.io/v1alpha1",
+      apiVersion: "agents.x-k8s.io/v1beta1",
       kind: "Sandbox",
       metadata: { name: "pc-abc", namespace: "paperclip-acme" },
     };
@@ -209,6 +210,22 @@ describe("deleteSandboxCr", () => {
         propagationPolicy: "Foreground",
       }),
     );
+  });
+});
+
+describe("patchSandboxShutdownTime", () => {
+  it("replaces spec.shutdownTime with a JSON Patch", async () => {
+    const patch = vi.fn().mockResolvedValue({});
+    const clients = { custom: { patchNamespacedCustomObject: patch } };
+    await patchSandboxShutdownTime(clients as never, "ns", "pc-abc", "2026-11-24T05:00:00.000Z");
+    expect(patch).toHaveBeenCalledWith({
+      group: SANDBOX_GROUP,
+      version: SANDBOX_VERSION,
+      namespace: "ns",
+      plural: SANDBOX_PLURAL,
+      name: "pc-abc",
+      body: [{ op: "replace", path: "/spec/shutdownTime", value: "2026-11-24T05:00:00.000Z" }],
+    });
   });
 });
 

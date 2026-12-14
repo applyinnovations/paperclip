@@ -6,9 +6,11 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { latestFailedRunsByAgent } from "@paperclipai/shared";
+import { parseHeartbeatPolicy } from "../services/heartbeat/timer-policy.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { assignmentGrantsRemovedActivity, summarizeAssignmentGrants } from "../lib/assignment-grant-audit.js";
 import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
@@ -21,6 +23,7 @@ import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { presentAgentLifecycle } from "../services/agent-lifecycle-view.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 
 import { agentIdentityService } from "../services/agent-identity.js";
@@ -102,6 +105,8 @@ import {
   resolveAgentInstructionCandidateSchema,
   updateAgentInstructionsBundleSchema,
   updateAgentPermissionsSchema,
+  updateMemberPermissionsSchema,
+  type UpdateMemberPermissions,
   updateAgentInstructionsPathSchema,
   wakeAgentSchema,
   updateAgentSchema,
@@ -151,6 +156,7 @@ import {
 import { badRequest, conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { ONBOARDING_FIRST_TASK_SKILL_KEY, PAPERCLIP_CORE_SKILL_KEYS } from "../services/company-skills.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { publishActivity, type ActivityPublication } from "../services/activity-log.js";
 import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
@@ -1362,7 +1368,9 @@ export function agentRoutes(
       };
     }
 
-    if (membership?.status === "active") {
+    // Enforcement denies assignment to an agent with neither tasks:assign nor
+    // tasks:assign_scope (APP-786), so report it as unable to assign.
+    if (membership?.status === "active" && grants.some((grant) => grant.permissionKey === "tasks:assign_scope")) {
       return {
         canAssignTasks: true,
         taskAssignSource: "simple_default" as const,
@@ -1396,6 +1404,7 @@ export function agentRoutes(
       ...baseAgent,
       chainOfCommand,
       access: accessState,
+      effectiveMaxConcurrentRuns: parseHeartbeatPolicy(agent as unknown as Parameters<typeof parseHeartbeatPolicy>[0]).maxConcurrentRuns,
     };
   }
 
@@ -4441,6 +4450,25 @@ export function agentRoutes(
     res.json(await buildAgentDetail(agent));
   });
 
+  // Read-only lifecycle evidence, including the last harness test lifecycle
+  // verification ran. Same authority as GET /agents/:id; it never runs a test.
+  router.get("/agents/:id/lifecycle", async (req, res) => {
+    const id = req.params.id as string;
+    const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!agent) return;
+    if (!(await assertAgentReadAllowed(req, res, agent))) return;
+    if (req.actor.type === "agent" && req.actor.agentId === id) {
+      const trustPreset = await resolveAgentSelfTrustPreset(req, agent);
+      if (trustPreset.kind === "denied") { res.status(403).json({ error: trustPreset.detail }); return; }
+    }
+    const [row] = await db.select({ id: agentsTable.id, companyId: agentsTable.companyId,
+      lifecycleState: agentsTable.lifecycleState, lifecycleVersion: agentsTable.lifecycleVersion,
+      lifecycleError: agentsTable.lifecycleError, lifecycleOperation: agentsTable.lifecycleOperation })
+      .from(agentsTable).where(and(eq(agentsTable.id, agent.id), eq(agentsTable.companyId, agent.companyId)));
+    if (!row) { res.status(404).json({ error: "Agent not found" }); return; }
+    res.json(presentAgentLifecycle(row));
+  });
+
   router.get("/agents/:id/configuration", async (req, res) => {
     const id = req.params.id as string;
     const agent = await svc.getById(id);
@@ -5284,41 +5312,165 @@ export function agentRoutes(
 
     const effectiveCanAssignTasks =
       agent.role === "ceo" || Boolean(agent.permissions?.canCreateAgents) || req.body.canAssignTasks;
-    await access.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
-    // The toggle is the visible hiring control: turning it off also removes an
-    // explicit agents:create grant that would otherwise still allow hiring.
-    if (req.body.canCreateAgents === false) {
-      await access.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
-    }
-    await access.setPrincipalPermission(
-      agent.companyId,
-      "agent",
-      agent.id,
-      "tasks:assign",
-      effectiveCanAssignTasks,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
-    );
-
     const actor = getActorInfo(req);
-    await logActivity(db, {
+    const activityActor = {
       companyId: agent.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
       runId: actor.runId,
       agentApiKeyId: actor.agentApiKeyId,
-      action: "agent.permissions_updated",
-      entityType: "agent",
-      entityId: agent.id,
-      details: {
-        canCreateAgents: agent.permissions?.canCreateAgents ?? false,
-        canCreateSkills: agent.permissions?.canCreateSkills ?? true,
-        canAssignTasks: effectiveCanAssignTasks,
-        trustPreset: agent.permissions?.trustPreset ?? "standard",
+    };
+    // The grant writes, their before/after snapshots and the audit entries
+    // share one transaction under the agent's grant lock, so overlapping
+    // requests each record only their own change.
+    const publications: ActivityPublication[] = [];
+    await access.changePrincipalGrantsAudited(
+      agent.companyId,
+      "agent",
+      agent.id,
+      async (grants) => {
+        await grants.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
+        // The toggle is the visible hiring control: turning it off also removes an
+        // explicit agents:create grant that would otherwise still allow hiring.
+        if (req.body.canCreateAgents === false) {
+          await grants.setPrincipalPermission(agent.companyId, "agent", agent.id, "agents:create", false, null);
+        }
+        await grants.setPrincipalPermission(
+          agent.companyId,
+          "agent",
+          agent.id,
+          "tasks:assign",
+          effectiveCanAssignTasks,
+          req.actor.type === "board" ? (req.actor.userId ?? null) : null,
+        );
       },
-    });
+      async ({ tx, before, after }) => {
+        const grantsBefore = summarizeAssignmentGrants(before);
+        const grantsAfter = summarizeAssignmentGrants(after);
+        await logActivity(tx as unknown as Db, {
+          ...activityActor,
+          action: "agent.permissions_updated",
+          entityType: "agent",
+          entityId: agent.id,
+          details: {
+            canCreateAgents: agent.permissions?.canCreateAgents ?? false,
+            canCreateSkills: agent.permissions?.canCreateSkills ?? true,
+            canAssignTasks: effectiveCanAssignTasks,
+            trustPreset: agent.permissions?.trustPreset ?? "standard",
+            before: grantsBefore,
+            after: grantsAfter,
+          },
+        }, publications);
+        const grantsRemoved = assignmentGrantsRemovedActivity({
+          actor: activityActor,
+          agent,
+          before: grantsBefore,
+          after: grantsAfter,
+          sourceAction: "agent.permissions_updated",
+        });
+        if (grantsRemoved) await logActivity(tx as unknown as Db, grantsRemoved, publications);
+      },
+    );
+    for (const publication of publications) publishActivity(publication);
 
     res.json(await buildAgentDetail(agent));
+  });
+
+  // The board sets an agent's explicit grants. Agents never may, the CEO
+  // included, so no agent can widen its own or a peer's grants; connection
+  // management authority does not extend to grants either.
+  async function assertBoardCanManageAgentGrants(req: Request, companyId: string) {
+    if (req.actor.type !== "board") throw forbidden("Only the board can manage an agent's grants");
+    await assertBoardCanManageAgentsForCompany(req, companyId);
+    const decision = await access.decide({
+      actor: req.actor,
+      action: "users:manage_permissions",
+      resource: { type: "company", companyId },
+    });
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+  }
+
+  async function agentGrantsResponse(agent: { id: string; companyId: string }) {
+    return {
+      agentId: agent.id,
+      companyId: agent.companyId,
+      grants: await access.listPrincipalGrants(agent.companyId, "agent", agent.id),
+    };
+  }
+
+  router.get("/agents/:id/grants", async (req, res) => {
+    if (req.actor.type !== "board") throw forbidden("Only the board can manage an agent's grants");
+    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    if (!agent) return;
+    await assertBoardCanManageAgentGrants(req, agent.companyId);
+    res.json(await agentGrantsResponse(agent));
+  });
+
+  router.put("/agents/:id/grants", validate(updateMemberPermissionsSchema), async (req, res) => {
+    if (req.actor.type !== "board") throw forbidden("Only the board can manage an agent's grants");
+    const agent = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
+    if (!agent) return;
+    await assertBoardCanManageAgentGrants(req, agent.companyId);
+
+    const grants: UpdateMemberPermissions["grants"] = req.body.grants ?? [];
+    const seen = new Set<string>();
+    for (const grant of grants) {
+      if (seen.has(grant.permissionKey)) throw badRequest(`Duplicate grant for ${grant.permissionKey}; send each permissionKey once`);
+      seen.add(grant.permissionKey);
+    }
+
+    const actor = getActorInfo(req);
+    const activityActor = {
+      companyId: agent.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+    };
+    // Reading the previous grants, the replacement and the audit entry share
+    // one transaction under the agent's grant lock, so overlapping PUTs run one
+    // after the other: the agent ends with one complete submitted set, never
+    // their union, and each entry records the set it actually replaced.
+    const publications: ActivityPublication[] = [];
+    await access.changePrincipalGrantsAudited(
+      agent.companyId,
+      "agent",
+      agent.id,
+      async (writers) => {
+        await writers.ensureMembership(agent.companyId, "agent", agent.id, "member", "active");
+        await writers.setPrincipalGrants(agent.companyId, "agent", agent.id, grants, req.actor.userId ?? null);
+      },
+      async ({ tx, before, after }) => {
+        const grantsBefore = summarizeAssignmentGrants(before);
+        const grantsAfter = summarizeAssignmentGrants(after);
+        await logActivity(tx as unknown as Db, {
+          ...activityActor,
+          action: "agent.grants_updated",
+          entityType: "agent",
+          entityId: agent.id,
+          details: {
+            previousPermissionKeys: before.map((grant) => grant.permissionKey).sort(),
+            permissionKeys: grants.map((grant) => grant.permissionKey).sort(),
+            grantCount: grants.length,
+            before: grantsBefore,
+            after: grantsAfter,
+          },
+        }, publications);
+        const grantsRemoved = assignmentGrantsRemovedActivity({
+          actor: activityActor,
+          agent,
+          before: grantsBefore,
+          after: grantsAfter,
+          sourceAction: "agent.grants_updated",
+        });
+        if (grantsRemoved) await logActivity(tx as unknown as Db, grantsRemoved, publications);
+      },
+    );
+    for (const publication of publications) publishActivity(publication);
+
+    res.json(await agentGrantsResponse(agent));
   });
 
   router.patch("/agents/:id/instructions-path", validate(updateAgentInstructionsPathSchema), async (req, res) => {

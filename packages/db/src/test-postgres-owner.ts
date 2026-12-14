@@ -12,7 +12,14 @@ export type TestPostgresInstance = {
   process?: ChildProcess;
 };
 
-type Owner = { stop(clean?: boolean): Promise<void>; interrupt(): void };
+// How to stop an owned cluster:
+// - "fast": fast shutdown, then immediate shutdown if fast takes too long.
+// - "clean": fast shutdown only, and it must finish cleanly (template publishing).
+// - "discard": immediate shutdown at once. Use this only when the data directory
+//   is removed next. Fast shutdown writes a shutdown checkpoint, which costs
+//   time and disk I/O that a discarded cluster does not need.
+export type TestPostgresStopMode = "fast" | "clean" | "discard";
+type Owner = { stop(mode?: TestPostgresStopMode): Promise<void>; interrupt(): void };
 export class TestPostgresShutdownError extends Error {}
 const owners = new Set<Owner>();
 type ShutdownTask = { stop(signal: NodeJS.Signals): Promise<void>; interrupt(): void; afterStop?(): Promise<void> };
@@ -88,6 +95,7 @@ async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Prom
 
 export function ownTestPostgres(instance: TestPostgresInstance, dataDir?: string): Pick<TestPostgresInstance, "initialise" | "start" | "stop"> & {
   stopGracefully(): Promise<void>;
+  discard(): Promise<void>;
 } {
   let pending: Promise<void> | null = null;
   let stopPromise: Promise<void> | null = null;
@@ -134,7 +142,8 @@ export function ownTestPostgres(instance: TestPostgresInstance, dataDir?: string
         }
       }
     },
-    stop(clean = false) {
+    stop(mode = "fast") {
+      const clean = mode === "clean";
       if (stopped) return Promise.resolve();
       if (stopPromise) return stopPromise;
       stopPromise = (async () => {
@@ -150,13 +159,21 @@ export function ownTestPostgres(instance: TestPostgresInstance, dataDir?: string
           let onExit: () => void;
           const exited = new Promise<void>((resolve) => { onExit = resolve; child.once("exit", onExit); });
           try {
-            await requestStop(child, "fast", clean);
-            if (!await settlesWithin(exited, clean ? 30_000 : 5_000)) {
-              if (clean) throw new TestPostgresShutdownError("Test PostgreSQL did not complete clean shutdown; the template cannot be published");
+            if (mode === "discard") {
               usedImmediateShutdown = true;
               await requestStop(child, "immediate", false);
               if (!await settlesWithin(exited, 5_000)) {
-                throw new TestPostgresShutdownError("Test PostgreSQL did not exit after fast and immediate shutdown; its data directory is retained");
+                throw new TestPostgresShutdownError("Test PostgreSQL did not exit after immediate shutdown; its data directory is retained");
+              }
+            } else {
+              await requestStop(child, "fast", clean);
+              if (!await settlesWithin(exited, clean ? 30_000 : 5_000)) {
+                if (clean) throw new TestPostgresShutdownError("Test PostgreSQL did not complete clean shutdown; the template cannot be published");
+                usedImmediateShutdown = true;
+                await requestStop(child, "immediate", false);
+                if (!await settlesWithin(exited, 5_000)) {
+                  throw new TestPostgresShutdownError("Test PostgreSQL did not exit after fast and immediate shutdown; its data directory is retained");
+                }
               }
             }
           } finally {
@@ -185,8 +202,9 @@ export function ownTestPostgres(instance: TestPostgresInstance, dataDir?: string
     initialise: () => run(() => instance.initialise()),
     start: () => run(() => instance.start()),
     stop: () => owner.stop(),
+    discard: () => owner.stop("discard"),
     stopGracefully: async () => {
-      await owner.stop(true);
+      await owner.stop("clean");
       if (!stoppedCleanly) throw new TestPostgresShutdownError("Test PostgreSQL exited without clean shutdown; the template cannot be published");
     },
   };

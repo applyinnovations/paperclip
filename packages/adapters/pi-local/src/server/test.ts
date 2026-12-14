@@ -20,6 +20,7 @@ import {
   runAdapterExecutionTargetProcess,
   describeAdapterExecutionTarget,
   resolveAdapterExecutionTargetCwd,
+  adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverPiModelsCached } from "./models.js";
 import { preparePiRuntimeConfig } from "./runtime-config.js";
@@ -131,10 +132,14 @@ export async function testEnvironment(
   }
   const preparedRuntimeConfig = targetIsRemote ? null : await preparePiRuntimeConfig({ env });
   try {
-    const runtimeEnv = normalizeEnv(ensurePathInEnv({
-      ...sanitizeInheritedPaperclipEnv(process.env),
-      ...(preparedRuntimeConfig?.env ?? env),
-    }));
+    const runtimeEnv = normalizeEnv(
+      target?.kind === "remote"
+        ? adapterExecutionTargetCommandEnv(target, env)
+        : ensurePathInEnv({
+            ...sanitizeInheritedPaperclipEnv(process.env),
+            ...(preparedRuntimeConfig?.env ?? env),
+          }),
+    );
 
     const cwdInvalid = checks.some((check) => check.code === "pi_cwd_invalid");
     if (cwdInvalid) {

@@ -19,6 +19,8 @@ import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
+import { configuredRunMcpServers } from "../run-mcp-servers.js";
+import { findRunMcpUnavailableError, resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -30,6 +32,8 @@ import {
   createManagedMcpRunConfig,
   revokeHeartbeatRunGatewayTokens,
 } from "./run-preparation.js";
+import { holdDispatchDuringShutdown, SHUTDOWN_DISPATCH_HOLD_MESSAGE } from "./shutdown-dispatch-hold.js";
+import { isProcessRunAdmissionClosed } from "./run-admission.js";
 import {
   WorkspaceValidationFailure,
   isWorkspaceValidationFailure,
@@ -51,7 +55,7 @@ import {
 } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createRunUsageRecorder, readAcceptedRunUsageCheckpoint } from "../usage-receipts.js";
 import { applyWorkspaceRestoreFailure } from "@paperclipai/adapter-utils/workspace-restore-result";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { deriveAgentUrlKey, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isConversation } from "../agent-conversations.js";
 import { withAdapterExecutionPhase } from "@paperclipai/adapter-utils/execution-phase";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
@@ -178,6 +182,8 @@ export interface HeartbeatRuntimeExecutionInput {
   config: Pick<Selection["config"], "runtimeConfig" | "resolvedConfig" | "managedAiRuntime"> & {
     resolvedInstanceSettings: { experimental: Pick<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>, "enableWorkspaceBranchReconcileForward" | "enableWorkspaceDirtyQuarantineRepair"> };
     configuredTaskEnvironment: Parameters<typeof configuredEnvironmentProjection>[0];
+    /** Sandbox-verified XDG_CACHE_HOME (container cache volume or workspace fallback). */
+    sandboxTargetXdgCacheHome?: string;
     /** Names of configured entries resolved from secrets; values never leave the projection. */
     secretKeys?: ReadonlySet<string>;
     adapterEnv: Parameters<typeof buildNativeProviderEnvironment>[0];
@@ -611,6 +617,23 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
       }
       const nativeMcpServer = nativeMcpServers[0] ?? null;
+      // Operator run-MCP servers (grafana, kubernetes) for an allowlisted
+      // agent (APP-4823). As for legacy adapters, they are reached through
+      // /api/run-mcp with a run JWT and each is proven to answer before any
+      // agent work. Here the server is the MCP client: the JWT stays on the
+      // server and the tools reach the provider through the tool authority.
+      const nativeRunMcpServers = await measureRunPhase("execution.run_mcp_probe", () => resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id),
+        runToken: createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id, run.responsibleUserId, localAgentJwtScope),
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }).catch((error: unknown) => {
+        // A restarted server reattaching a run that already did work does not
+        // fail it here: the run goes on without these tools. Each server was
+        // already logged and counted as unavailable.
+        if (!runOptions.nativeRestartRecovery || !findRunMcpUnavailableError(error)) throw error;
+        return [];
+      }));
       let sessionGoalControl = parseNativeSessionGoalControl(
         context.runnerGoalControl,
       );
@@ -693,6 +716,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               db,
               execution: nativeExecution,
               observability,
+              runMcpServers: nativeRunMcpServers,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
@@ -790,6 +814,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onTaskDispatched: markDispatchStarted,
               runnerExecutionTarget: executionTarget,
+              ...(input.config.sandboxTargetXdgCacheHome ? { sandboxTargetXdgCacheHome: input.config.sandboxTargetXdgCacheHome } : {}),
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
@@ -907,6 +932,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         runtimeMcpServers.unshift({ name: "Paperclip projects", url: `${paperclipApiBaseUrl()}/api/mcp/project-tools`,
           token: authToken, connectionId: "paperclip-project-tools" });
       }
+      // Operator-run MCP servers (PAPERCLIP_RUN_MCP_SERVERS_FILE) for allowed
+      // agents, reached through this server's /api/run-mcp proxy with the
+      // run's own JWT. The upstream credential never enters the run. Each is
+      // proven to answer first, or the run fails before agent work (APP-2382).
+      runtimeMcpServers.push(...await resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id), runToken: authToken,
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }));
       const runtimeMcp = createAdapterRuntimeMcpAccess(runtimeMcpServers);
       if (runtimeTools && runtimeToolDelivery === "invocation_context") {
         adapterContext.paperclipRuntimeTools = runtimeTools;
@@ -922,9 +956,27 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      // Once shutdown has closed the listener, a provider started now would
+      // find no Paperclip server for its MCP tools. Leave the run to the drain.
+      const holdForShutdown = () => holdDispatchDuringShutdown({
+        signal: executionControl.controller.signal,
+        onHeld: () => onLog("stderr", SHUTDOWN_DISPATCH_HOLD_MESSAGE),
+        isRunStillRunning: async () => (await getRun(run.id))?.status === "running",
+      });
+      await holdForShutdown();
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
+            // Dispatch admission can wait on accounting locks, and shutdown may
+            // begin meanwhile. Check again at adapter entry. The handed-off
+            // reservation is released as work that never started.
+            if (isProcessRunAdmissionClosed()) return (async () => {
+              await db.update(heartbeatRuns).set({ costAccountingPending: true,
+                usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingProviderWorkStarted":false}'::jsonb`,
+              }).where(and(eq(heartbeatRuns.id, run.id), isNull(heartbeatRuns.costAccountedAt)));
+              await holdForShutdown();
+              throw new Error("Run was released by its shutdown hold while shutdown was in progress");
+            })();
             input.effects.onLegacyAdapterEntered();
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,

@@ -19,7 +19,7 @@ import { activityLog, agents, agentWakeupRequests, authUsers, chatActions, envir
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyNativeStatusWakeWork, notifyTaskRetrySettlement } from "../services/deferred-execution-notifications.js";
+import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork, notifyTaskRetrySettlement } from "../services/deferred-execution-notifications.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -247,6 +247,19 @@ describe("deferred receipt durable dispatch", () => {
     await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
     await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
     if (lease) {
+      await waitForReal(async () => {
+        await Promise.allSettled([...passes]);
+        expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
+      }, { timeout: 10_000 });
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0])
+        .toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // Something already reconsidered the saved wake by id while cleanup held
+      // it. The release must still deliver it at once, not after that scan's
+      // reconstruction interval.
+      await db.transaction(async tx => {
+        await notifyDeferredExecutionWork(tx, { companyId: f.companyId });
+        await notifyDeferredWakesForIssue(tx, { companyId: f.companyId, issueId: f.issue.id });
+      });
       await waitForReal(async () => {
         await Promise.allSettled([...passes]);
         expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
@@ -895,6 +908,11 @@ describe("deferred receipt durable dispatch", () => {
     const settings = instanceSettingsService(db), original = await settings.getExperimental();
     await settings.updateExperimental({ enableAgentChat: true });
     try {
+      // This case steps the fake clock through 61 s of idle deadlines (the
+      // refused input's 30 s grace, then a 31 s reconstruction interval) rather
+      // than waiting them out. Start 30 s behind the database clock so the run
+      // afterwards still sits well inside its 60 s database-clock lease.
+      vi.setSystemTime(Date.now() - 30_000);
       const f = await fixture();
       await db.update(issues).set({ status: "in_review", conversationAgentId: f.agent.id,
         conversationUserId: f.actorId, conversationState: "waiting" }).where(eq(issues.id, f.issue.id));
@@ -911,12 +929,17 @@ describe("deferred receipt durable dispatch", () => {
       await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
       await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
       await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+      // The paused agent refuses the saved input, which re-arms its 30 s
+      // queued-comment grace: step to each armed deadline.
       await waitForReal(async () => {
-        await Promise.allSettled([...passes]);
+        await Promise.allSettled([...passes]); await immediate();
+        const next = coordinator.nextWakeAt();
+        if (next !== null) await vi.advanceTimersByTimeAsync(Math.max(1, next - Date.now() + 1));
         expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
       }, { timeout: 40_000 });
       const idleStatements = statements.length;
-      await new Promise(resolve => setTimeout(resolve, 31_000));
+      await vi.advanceTimersByTimeAsync(31_000);
+      await Promise.allSettled([...passes]); await immediate();
       expect(statements).toHaveLength(idleStatements);
       const read = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0];
       expect(await read()).toMatchObject({ status: "deferred_issue_execution", runId: null });

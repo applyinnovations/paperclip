@@ -2,7 +2,7 @@ import { isAgentAwaitingSetup, requestAgentLifecycleRecheckInTransaction } from 
 import { agents, companies } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { connectionIntentService } from "./connection-intents.js";
-import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
+import { connectionContinuationPendingResponse, currentAiBlockedTaskRecovery, findRuntimeAccessForIntent, findSatisfiedConnection, satisfiedConnectionIntentService } from "./satisfied-connection-intents.js";
 import { and, eq, isNull, lte, asc, notInArray, or, sql } from "drizzle-orm";
 import { isRetiredSatisfiedConnectionIntent } from "@paperclipai/shared";
 import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
@@ -79,7 +79,7 @@ export async function wakeConnectionIntentAfterResolution(
 
 
 export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbeat, "wakeup">) {
-  const satisfiedIntents = satisfiedConnectionIntentService(db);
+  const satisfiedIntents = satisfiedConnectionIntentService(db, { wakeup: (agentId, options) => heartbeat.wakeup(agentId, options) });
   // Only a repaired AI-authentication failure may reopen a blocked task. An old
   // card must never resume a newer failure, a reassignment, or a manual hold.
   async function restoreAiBlockedTask(loaded: {
@@ -97,6 +97,8 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       if (!recovery) return null;
       const recoveries = issueRecoveryActionService(db);
       const actorId = loaded.interaction.resolvedByUserId ?? loaded.interaction.addresseeUserId!;
+      // A system retirement observed that the agent's AI account works again;
+      // it must not be recorded as a human action.
       const updated = await issueService(db).update(issue.id, {
         status: "in_progress", actorUserId: automatic ? null : actorId, companyGuard: issue.companyId,
       }, tx, publications);
@@ -150,8 +152,12 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       .where(and(eq(issueThreadInteractions.id, interactionId), eq(issueThreadInteractions.companyId, claimed.companyId), eq(issues.companyId, claimed.companyId)));
     let interaction = loaded?.interaction;
     const retiredForAvailableConnection = isRetiredSatisfiedConnectionIntent(interaction);
+    // Retired because the agent already reaches the provider at runtime (GitHub App, run MCP server).
+    const retiredForRuntimeAccess = interaction?.status === "expired"
+      && interaction.result?.outcome === "expired" && "connectionId" in interaction.result
+      && interaction.result.connectionId === null;
     const payload = interaction?.payload as { requestingAgentId?: string; serviceSlug?: string; purpose?: "ai"; agentSetup?: true; agentSetupOperationId?: string } | undefined;
-    if (!loaded || !interaction || (!retiredForAvailableConnection && !["accepted", "rejected"].includes(interaction.status))
+    if (!loaded || !interaction || (!retiredForAvailableConnection && !retiredForRuntimeAccess && !["accepted", "rejected"].includes(interaction.status))
       || ["done", "cancelled"].includes(loaded.issue.status) || loaded.issue.assigneeAgentId !== payload?.requestingAgentId) {
       await db.update(connectionIntentDeliveries).set({ deliveredAt: new Date() }).where(and(eq(connectionIntentDeliveries.interactionId, interactionId),
         eq(connectionIntentDeliveries.companyId, claimed.companyId),
@@ -170,6 +176,13 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         eq(connectionIntentDeliveries.nextAttemptAt, claimed.nextAttemptAt), isNull(connectionIntentDeliveries.deliveredAt)));
         return;
       }
+    }
+    if (retiredForRuntimeAccess && !await findRuntimeAccessForIntent(db, loaded.issue, { ...interaction, status: "pending" })) {
+      // The task moved on or the runtime access is gone; the agent's next run sees the recorded outcome.
+      await db.update(connectionIntentDeliveries).set({ deliveredAt: new Date() }).where(and(eq(connectionIntentDeliveries.interactionId, interactionId),
+        eq(connectionIntentDeliveries.companyId, claimed.companyId),
+        eq(connectionIntentDeliveries.nextAttemptAt, claimed.nextAttemptAt), isNull(connectionIntentDeliveries.deliveredAt)));
+      return;
     }
     if (interaction.status === "accepted" && payload?.agentSetup !== true) {
       const ready = await connectionIntentService(db).usableConnectionForAgent({ companyId: claimed.companyId,
@@ -261,8 +274,8 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
     if (!(await durableWake()).length) {
       try {
         await wakeConnectionIntentAfterResolution(heartbeat, { loaded, status: interaction.status,
-          actorId: retiredForAvailableConnection ? "connection-reconciliation" : interaction.resolvedByUserId ?? interaction.addresseeUserId!,
-          ...(retiredForAvailableConnection ? { actorType: "system" as const } : {}),
+          actorId: retiredForAvailableConnection || retiredForRuntimeAccess ? "connection-reconciliation" : interaction.resolvedByUserId ?? interaction.addresseeUserId!,
+          ...(retiredForAvailableConnection || retiredForRuntimeAccess ? { actorType: "system" as const } : {}),
         });
       } catch (error) {
         // The unique wake key also protects overlapping leases. Other failures retry.
@@ -282,10 +295,20 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         SELECT (${sql.raw(connectionDeliveryWaitingForResponse('d'))}) IS TRUE AS passive
         FROM connection_intent_deliveries d WHERE d.delivered_at IS NULL
       ), pending_intents AS (
-        SELECT (${sql.raw(connectionIntentWaitingForResponse('card', 'task'))}) IS TRUE AS passive
+        SELECT ((${sql.raw(connectionIntentWaitingForResponse('card', 'task'))}) IS TRUE OR task.status = 'blocked') AS passive
         FROM issue_thread_interactions card LEFT JOIN issues task ON task.id = card.issue_id AND task.company_id = card.company_id
         WHERE card.kind = 'connection_intent' AND card.status = 'pending'
-          AND (task.id IS NULL OR (task.status IN ('in_progress', 'in_review') AND task.assignee_user_id IS NULL))
+          AND (task.id IS NULL OR (task.assignee_user_id IS NULL AND (task.status IN ('in_progress', 'in_review')
+            OR (task.status = 'blocked' AND card.payload->>'purpose' = 'ai'))))
+        UNION ALL
+        -- Provider-choice questions are reconciled by the same sweep; never urgent.
+        SELECT TRUE AS passive
+        FROM issue_thread_interactions question JOIN issues question_task
+          ON question_task.id = question.issue_id AND question_task.company_id = question.company_id
+        WHERE question.kind = 'ask_user_questions' AND question.status = 'pending'
+          AND question.created_by_agent_id IS NOT NULL AND question_task.status NOT IN ('done', 'cancelled')
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(question.payload->'questions', '[]'::jsonb)) AS q
+            WHERE q->>'id' LIKE 'connection-provider:%')
       ) SELECT EXISTS (SELECT 1 FROM pending_deliveries WHERE NOT passive
         UNION ALL SELECT 1 FROM pending_intents WHERE NOT passive) AS active,
         EXISTS (SELECT 1 FROM pending_deliveries UNION ALL SELECT 1 FROM pending_intents) AS present`);

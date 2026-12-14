@@ -41,7 +41,7 @@ export async function withSkillVersionCacheLock<T>(db: Db, companyId: string, ac
     );
     return withWorkspaceLockKeepalive(tx, Number(settings[0]?.idle_timeout_ms),
       () => locks.run([...held, { db, companyId }], action));
-  })).catch(error => {
+  }), { applicationName: "paperclip-skill-version-cache-lock" }).catch(error => {
     acquired(true);
     throw error;
   });

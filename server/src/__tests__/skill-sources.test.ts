@@ -94,7 +94,7 @@ describe.skipIf(!support.supported)('skill source persistence', () => {
     } finally {
       resume();
       try { await Promise.all([version, refresh]); }
-      finally { await Promise.all([sourceDb.$client.end(), versionDb.$client.end()]); }
+      finally { await Promise.all([sourceDb.$client.end({ timeout: 1 }), versionDb.$client.end({ timeout: 1 })]); }
     }
     expect((await refresh).updated).toHaveLength(2);
     const runtimeEvents = await db.select().from(resourceLifecycleEvents).where(and(eq(resourceLifecycleEvents.resourceId, agent.id), eq(resourceLifecycleEvents.resourceType, 'agent_runtime')));

@@ -1,6 +1,6 @@
 /**
  * SandboxOrchestrator implementation backed by the kubernetes-sigs/agent-sandbox
- * Sandbox CRD (agents.x-k8s.io/v1alpha1).
+ * Sandbox CRD (agents.x-k8s.io/v1beta1).
  *
  * The Sandbox CR creates a long-lived pod that paperclip-server can exec into
  * for multi-command adapter-install workflows — the key architectural win over
@@ -23,10 +23,11 @@
 
 import type { KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
+import { kubeApiUnavailableReason, type KubeApiAvailabilityEvent } from "./kube-api-availability.js";
 
-const SANDBOX_GROUP = "agents.x-k8s.io";
-const SANDBOX_VERSION = "v1alpha1";
-const SANDBOX_PLURAL = "sandboxes";
+export const SANDBOX_GROUP = "agents.x-k8s.io";
+export const SANDBOX_VERSION = "v1beta1";
+export const SANDBOX_PLURAL = "sandboxes";
 
 export class SandboxCrTimeoutError extends Error {
   constructor(namespace: string, name: string, timeoutMs: number) {
@@ -42,14 +43,25 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Map a Sandbox CR status.phase value to our SandboxStatus shape.
- * Sandbox phases: Pending | Ready | Terminating | Failed
+ * Map the controller's Ready condition to our lease status. Retain phase
+ * fallback for older responses, but never let it override a current condition.
  */
 function mapSandboxPhase(
   cr: Record<string, unknown>,
 ): SandboxStatus {
   const status = (cr.status as Record<string, unknown>) ?? {};
-  const phase = (status.phase as string) ?? "Pending";
+  const metadata = (cr.metadata as Record<string, unknown>) ?? {};
+  const conditions = Array.isArray(status.conditions)
+    ? status.conditions as Array<{ type?: string; status?: string; reason?: string; message?: string; observedGeneration?: number }>
+    : [];
+  const ready = conditions.find((condition) => condition.type === "Ready");
+  const failed = conditions.find((condition) => condition.type === "Failed" && condition.status === "True");
+  const stale = typeof metadata.generation === "number" && typeof ready?.observedGeneration === "number"
+    && ready.observedGeneration < metadata.generation;
+  let phase = (status.phase as string) ?? "Pending";
+  if (metadata.deletionTimestamp) phase = "Terminating";
+  else if (failed) phase = "Failed";
+  else if (ready) phase = ready.status === "True" && !stale ? "Ready" : "Pending";
 
   switch (phase) {
     case "Ready":
@@ -70,7 +82,6 @@ function mapSandboxPhase(
         reason: "Terminating",
       };
     case "Failed": {
-      const conditions = (status.conditions as { type?: string; reason?: string; message?: string }[]) ?? [];
       const failedCond = conditions.find((c) => c.type === "Failed");
       return {
         phase: "Failed",
@@ -90,6 +101,8 @@ function mapSandboxPhase(
         active: 0,
         succeeded: 0,
         failed: 0,
+        ...(ready?.reason ? { reason: ready.reason } : {}),
+        ...(ready?.message ? { message: ready.message } : {}),
       };
   }
 }
@@ -220,6 +233,26 @@ export async function streamSandboxLogs(
   if (text.length > 0) await onChunk("stdout", text);
 }
 
+/**
+ * Move a Sandbox's `spec.shutdownTime`. A JSON Patch `replace`, so it fails
+ * (rather than adds the field) on a Sandbox created without a shutdown time.
+ */
+export async function patchSandboxShutdownTime(
+  clients: KubeClients,
+  namespace: string,
+  name: string,
+  shutdownTime: string,
+): Promise<void> {
+  await clients.custom.patchNamespacedCustomObject({
+    group: SANDBOX_GROUP,
+    version: SANDBOX_VERSION,
+    namespace,
+    plural: SANDBOX_PLURAL,
+    name,
+    body: [{ op: "replace", path: "/spec/shutdownTime", value: shutdownTime }],
+  });
+}
+
 export async function deleteSandboxCr(
   clients: KubeClients,
   namespace: string,
@@ -241,6 +274,13 @@ export async function deleteSandboxCr(
  * runs sleep infinity indefinitely. Execution completion is tracked by the
  * individual execInPod() calls.
  *
+ * A poll the API server could not answer (connection refused, 503 and the
+ * like; see kube-api-availability.ts) is not a Sandbox failure: the wait keeps
+ * polling on the same deadline, so a short API server restart costs start-up
+ * time rather than the run. If the deadline passes while the API is still
+ * unreachable, the last such error is thrown, so the host sees its errno and
+ * re-queues the run as provider-unavailable.
+ *
  * Throws SandboxCrTimeoutError if Ready is not reached within timeoutMs.
  * Throws if the Sandbox transitions to Failed.
  */
@@ -248,41 +288,57 @@ export async function waitForSandboxReady(
   clients: KubeClients,
   namespace: string,
   name: string,
-  opts: { timeoutMs: number; pollMs?: number } = {
+  opts: {
+    timeoutMs: number;
+    pollMs?: number;
+    onApiAvailability?: (event: KubeApiAvailabilityEvent) => void;
+  } = {
     timeoutMs: 120_000,
     pollMs: 2000,
   },
 ): Promise<SandboxStatus> {
   const deadline = Date.now() + opts.timeoutMs;
   const pollMs = opts.pollMs ?? 2000;
+  let unavailableSince: number | null = null;
+  let lastUnavailableError: unknown = null;
 
   while (Date.now() < deadline) {
-    const cr = await clients.custom.getNamespacedCustomObject({
-      group: SANDBOX_GROUP,
-      version: SANDBOX_VERSION,
-      namespace,
-      plural: SANDBOX_PLURAL,
-      name,
-    }) as Record<string, unknown>;
-
-    const status = (cr.status as Record<string, unknown>) ?? {};
-    // agent-sandbox v1alpha1 uses status.conditions[type=Ready,status=True],
-    // not status.phase. Fall back to phase for forward-compat.
-    const conditions = Array.isArray(status.conditions) ? status.conditions as Array<Record<string, unknown>> : [];
-    const readyCondition = conditions.find((c) => c.type === "Ready");
-    const failedCondition = conditions.find((c) => c.type === "Failed" || (c.type === "Ready" && c.status === "False" && typeof c.reason === "string" && /failed/i.test(c.reason)));
-    const phase = (status.phase as string) ?? "";
-
-    if (readyCondition?.status === "True" || phase === "Ready") {
-      return mapSandboxPhase(cr);
+    let cr: Record<string, unknown>;
+    try {
+      cr = await clients.custom.getNamespacedCustomObject({
+        group: SANDBOX_GROUP,
+        version: SANDBOX_VERSION,
+        namespace,
+        plural: SANDBOX_PLURAL,
+        name,
+      }) as Record<string, unknown>;
+    } catch (error) {
+      const reason = kubeApiUnavailableReason(error);
+      if (reason === null) throw error;
+      if (unavailableSince === null) {
+        unavailableSince = Date.now();
+        opts.onApiAvailability?.({ available: false, reason });
+      }
+      lastUnavailableError = error;
+      await sleep(pollMs);
+      continue;
     }
-    if (failedCondition?.status === "True" || phase === "Failed") {
-      const mapped = mapSandboxPhase(cr);
+    if (unavailableSince !== null) {
+      opts.onApiAvailability?.({ available: true, unavailableForMs: Date.now() - unavailableSince });
+      unavailableSince = null;
+      lastUnavailableError = null;
+    }
+
+    const mapped = mapSandboxPhase(cr);
+    if (mapped.phase === "Running" && mapped.active === 1) {
+      return mapped;
+    }
+    if (mapped.phase === "Failed") {
       throw new Error(
-        `Sandbox ${namespace}/${name} failed: ${mapped.reason ?? (failedCondition?.reason as string) ?? "unknown reason"} — ${mapped.message ?? (failedCondition?.message as string) ?? ""}`,
+        `Sandbox ${namespace}/${name} failed: ${mapped.reason ?? "unknown reason"} — ${mapped.message ?? ""}`,
       );
     }
-    if (phase === "Terminating") {
+    if (mapped.reason === "Terminating") {
       // A Sandbox being torn down will never transition to Ready. Polling
       // until the deadline would burn the full timeoutMs (potentially
       // 30+ minutes) before throwing a generic timeout. Fail fast instead
@@ -296,6 +352,7 @@ export async function waitForSandboxReady(
     await sleep(pollMs);
   }
 
+  if (lastUnavailableError !== null) throw lastUnavailableError;
   throw new SandboxCrTimeoutError(namespace, name, opts.timeoutMs);
 }
 

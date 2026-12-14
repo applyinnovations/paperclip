@@ -35,6 +35,7 @@ import {
   workspaceOperations,
 } from "@paperclipai/db";
 import {
+  closeTestDatabase,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
@@ -190,8 +191,7 @@ describeEmbeddedPostgres("heartbeat dependency-aware native wakes", () => {
 
   afterAll(async () => {
     await db?.delete(authUsers).where(eq(authUsers.id, "responsible-user"));
-    await db?.$client.end();
-    await tempDb?.cleanup();
+    await closeTestDatabase(db, tempDb);
   });
 
 

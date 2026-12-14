@@ -370,7 +370,7 @@ describeDatabase("agent runtime synchronization hooks", () => {
       });
       await vi.waitFor(() => expect(delivered().map(call => call[2].id)).toContain(committedEventId), { timeout: 5000 });
       expect(delivered().find(call => call[2].id === committedEventId)![2]).toMatchObject({ companyId, resourceId: agentId, resourceType: "agent_runtime" });
-    } finally { await delivery.dispose(); await coordinator.stop(); await other.$client.end(); }
+    } finally { await delivery.dispose(); await coordinator.stop(); await other.$client.end({ timeout: 1 }); }
   });
   it("recovers work committed during real listener connection loss without another write", async () => {
     const target = new URL(externalUrl ?? database.connectionString);

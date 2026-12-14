@@ -110,7 +110,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           .toEqual({ configured: false });
         const saved = await db.select().from(toolConnections).where(eq(toolConnections.companyId, input.companyId));
         for (const row of irrelevant) expect(saved.find(candidate => candidate.id === row.id)?.config).toEqual(row.config);
-      } finally { capture.flush(); await observed.$client.end(); }
+      } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
     });
 
     it("resolves current GitHub credentials without transferring execution snapshots", async () => {
@@ -140,7 +140,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         expect(full.run.contextSnapshot).toEqual(before.contextSnapshot);
         await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, selected.id));
         expect(await resolveGitHubOperationCredentials(observed, input)).toMatchObject({ status: "unavailable" });
-      } finally { capture.flush(); await observed.$client.end(); }
+      } finally { capture.flush(); await observed.$client.end({ timeout: 1 }); }
     });
 
     it("resolves A → B → A without retaining tokens, and records only redacted diagnostics", async () => {
@@ -563,6 +563,93 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         env: {},
       });
     });
+    it("uses the operator GitHub App only when no managed identity applies and the run is trusted", async () => {
+      const githubApp = {
+        resolve: vi.fn(async () => ({
+          status: "available" as const,
+          credential: {
+            token: "ghs_app_installation",
+            source: "github_app" as const,
+            secretName: null,
+            githubIdentity: { userId: "4242", login: "paperclip-xlab-now[bot]" },
+            identitySource: "app" as const,
+          },
+          expiresAt: "2026-01-01T01:00:00.000Z",
+          appId: "1",
+          installationId: "2",
+        })),
+      };
+      const unconnected = await seed();
+      const result = await resolveGitHubOperationCredentials(db, unconnected, { githubApp });
+      expect(result).toMatchObject({ status: "available", source: "app", login: "paperclip-xlab-now[bot]" });
+      expect(result.env.GH_TOKEN).toBe("ghs_app_installation");
+      expect(githubApp.resolve).toHaveBeenCalledWith(unconnected.companyId, { profile: "write" });
+      const history = await db
+        .select()
+        .from(runIdentityContexts)
+        .where(eq(runIdentityContexts.runId, unconnected.runId));
+      expect(JSON.stringify(history)).not.toContain("ghs_app_installation");
+
+      githubApp.resolve.mockClear();
+      const connected = await seed();
+      await grant(connected, "A");
+      await switchTo(connected, "A");
+      expect(await resolveGitHubOperationCredentials(db, connected, { githubApp })).toMatchObject({ source: "personal" });
+      expect(githubApp.resolve).not.toHaveBeenCalled();
+
+      const quarantined = await seed();
+      await db
+        .update(issues)
+        .set({ sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined", sourceIssueId: quarantined.issueId } })
+        .where(eq(issues.id, quarantined.issueId));
+      expect(await resolveGitHubOperationCredentials(db, quarantined, { githubApp })).toMatchObject({ status: "unavailable", env: {} });
+      expect(githubApp.resolve).not.toHaveBeenCalled();
+
+      const broken = await seed();
+      expect(await resolveGitHubOperationCredentials(db, broken, {
+        githubApp: { resolve: async () => ({ status: "unavailable" as const, error: "The GitHub App could not issue an installation token" }) },
+      })).toMatchObject({ status: "unavailable", source: "app", env: {} });
+    });
+    it.each(["review", "read-only"] as const)(
+      "gives a %s-profile agent only a down-scoped App token, never a personal connection token",
+      async (profile) => {
+        const githubApp = {
+          resolve: vi.fn(async () => ({
+            status: "available" as const,
+            credential: {
+              token: `ghs_${profile}_installation`,
+              source: "github_app" as const,
+              secretName: null,
+              githubIdentity: { userId: "4242", login: "example-app[bot]" },
+              identitySource: "app" as const,
+            },
+            expiresAt: "2026-01-01T01:00:00.000Z",
+            appId: "1",
+            installationId: "2",
+          })),
+        };
+        const connected = await seed();
+        await grant(connected, "A");
+        await switchTo(connected, "A");
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, connected.agentId));
+        const result = await resolveGitHubOperationCredentials(db, connected, { githubApp });
+        expect(result).toMatchObject({ status: "available", source: "app", tokenProfile: profile });
+        expect(result.env.GH_TOKEN).toBe(`ghs_${profile}_installation`);
+        expect(JSON.stringify(result)).not.toContain("test-token-A");
+        expect(githubApp.resolve).toHaveBeenCalledWith(connected.companyId, { profile });
+        const [saved] = await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.id, result.identityContextId!));
+        expect(saved?.github).toMatchObject({ status: "available", source: "app", tokenProfile: profile });
+
+        // Without an App the agent gets nothing; "unavailable" keeps git from falling back to legacy tokens.
+        const noApp = await seed();
+        await grant(noApp, "A");
+        await switchTo(noApp, "A");
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, noApp.agentId));
+        expect(await resolveGitHubOperationCredentials(db, noApp, {
+          githubApp: { resolve: async () => ({ status: "not_applicable" as const }) },
+        })).toMatchObject({ status: "unavailable", source: "app", tokenProfile: profile, env: {} });
+      },
+    );
     it("lends a dedicated account only to the agents it is shared with, never to an agent picked by install or access", async () => {
       const input = await seed();
       const personal = await grant(input, "A");
