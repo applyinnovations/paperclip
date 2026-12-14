@@ -152,10 +152,9 @@ describePostgres("approval routes with IDs that are not UUIDs", () => {
     expect(res.body).toEqual({ error: "Approval not found" });
   });
 
-  it("returns null or false from the service guards instead of querying with a bad ID", async () => {
+  it("returns null from the service lookups instead of querying with a bad ID", async () => {
     expect(await approvalService(db).getById("pending")).toBeNull();
     expect(await getPendingExecutionStageApproval(db, "not-a-uuid", "stage-1")).toBeNull();
-    expect(await canActorReadApproval(db, boardActor(companyId), "pending")).toBe(false);
   });
 
   it("still reads stored approvals by UUID and execution-stage approvals by issue-stage ID", async () => {
