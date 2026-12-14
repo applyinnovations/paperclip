@@ -35,11 +35,16 @@ vi.mock("../services/quota-credential-recovery.js", () => ({
     constructor(cause: unknown) { super("The selected account credential is awaiting durable recovery. Retry shortly.", { cause }); }
   },
 }));
+vi.mock("../../../packages/paperclip-runner/src/drivers/acpx/installation-integrity.js", async importOriginal => {
+  const { withFakeAntigravityRuntime } = await import("./helpers/fake-antigravity-runtime.js");
+  return withFakeAntigravityRuntime(await importOriginal());
+});
 vi.mock("@paperclipai/adapter-codex-local/server", () => ({
   decideCodexAuthMerge: vi.fn(), withAccountHomeSecretMutationLock: async (_environment: unknown, _companyId: unknown, work: () => Promise<void>) => work(),
 }));
 import { prepareManagedAiRuntime, withManagedAiProbe } from "../services/ai-connection-runtime.js";
 import { NativeEnvironmentProbeCleanupError } from "../vendor/paperclip-runner/index.js";
+import { fakeAgy } from "./helpers/fake-antigravity-runtime.js";
 
 const credential = (project?: string, token = "fixture-selected-refresh") => JSON.stringify({
   client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com", client_secret: "fixture-client-secret",
@@ -79,13 +84,12 @@ beforeEach(() => {
   account.rotation.mockReset().mockResolvedValue(undefined);
   account.journal = undefined;
   account.journalWrite.mockReset().mockImplementation(async value => { account.journal = value; });
+  fakeAgy.reset();
 });
 afterEach(async () => {
   account.journalWrite.mockImplementation(async value => { account.journal = value; });
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.includes("userinfo")
-    ? { email_verified: true, email: "alice@example.test" } : { access_token: "fixture-access", token_type: "Bearer" })));
+  fakeAgy.reset();
   for (const runtime of runtimes.splice(0)) await runtime.cleanup().catch(() => undefined);
-  vi.unstubAllGlobals();
   await Promise.all(homes.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 
@@ -184,9 +188,7 @@ describe("managed Antigravity subscription projection and writeback", () => {
   it("retains the latest verified rotation when replacing its earlier journal fails", async () => {
     const runtime = await prepare(), token = join(String(runtime.config.env.GEMINI_HOME), "antigravity-acp", "acp_token.json");
     await writeFile(token, credential("resolved-project", "fixture-first-rotation"));
-    const request = vi.fn().mockResolvedValueOnce(Response.json({ access_token: "fixture-access", token_type: "Bearer", refresh_token: "fixture-latest-rotation" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email: "alice@example.test" }));
-    vi.stubGlobal("fetch", request);
+    fakeAgy.next({ rotate: "fixture-latest-rotation" });
     account.journalWrite.mockImplementationOnce(async value => { account.journal = value; })
       .mockRejectedValueOnce(new Error("fixture latest journal unavailable"));
     await expect(runtime.cleanup()).rejects.toThrow();
@@ -194,11 +196,11 @@ describe("managed Antigravity subscription projection and writeback", () => {
     expect(account.journal).toMatchObject({ value: credential("resolved-project", "fixture-first-rotation"), google: { verified: false } });
     expect(account.rotation).not.toHaveBeenCalled();
     account.rotation.mockImplementationOnce(async (_secretId, input) => { account.credential = input.value; account.version += 1; });
-    request.mockResolvedValueOnce(Response.json({ access_token: "fixture-access", refresh_token: "fixture-retry-rotation" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email: "alice@example.test" }));
+    fakeAgy.next({ rotate: "fixture-retry-rotation" });
     await runtime.cleanup();
     const next = await prepare();
-    expect(new URLSearchParams(request.mock.calls[2][1].body).get("refresh_token")).toBe("fixture-latest-rotation");
+    // The retry refreshes the latest rotation, never the earlier journaled token.
+    expect(fakeAgy.staged).toEqual(["fixture-first-rotation", "fixture-latest-rotation"]);
     expect(await readFile(join(String(next.config.env.GEMINI_HOME), "antigravity-acp", "acp_token.json"), "utf8"))
       .toBe(credential("resolved-project", "fixture-retry-rotation"));
     await expect(access(runtime.home!)).rejects.toMatchObject({ code: "ENOENT" });
@@ -206,9 +208,7 @@ describe("managed Antigravity subscription projection and writeback", () => {
   it.each(["alice@example.test", "other@example.test"])("verifies %s before a changed refresh token can reach the database", async email => {
     const runtime = await prepare(), token = join(String(runtime.config.env.GEMINI_HOME), "antigravity-acp", "acp_token.json");
     await writeFile(token, credential("resolved-project", "fixture-rotated-refresh"));
-    const request = vi.fn().mockResolvedValueOnce(Response.json({ access_token: "fixture-access", token_type: "Bearer" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email }));
-    vi.stubGlobal("fetch", request);
+    fakeAgy.next({ email });
     if (email === "alice@example.test") {
       await runtime.cleanup();
       expect(account.rotation).toHaveBeenCalledWith(account.refs[0].secretId,

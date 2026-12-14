@@ -18,6 +18,7 @@ No schema change. Assigned-work sweep (`assigned-work-sweep.ts`) already exclude
 - `server/src/services/heartbeat/issue-monitor-deferral.ts`: new `readmitAgentIssueMonitors`; one call in `server/src/services/agent-lifecycle.ts`.
 - `server/src/services/issue-execution-policy.ts`: `ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON` and the reassignment branch in `applyMonitorTransition`; `heartbeat/scheduling.ts` uses the constant for the reason it already wrote.
 - Tests: `server/src/__tests__/issue-monitor-agent-hold.test.ts` (fork-owned; manual and budget pause with a monitor across repeated sweeps, pause/resume cycles with an immediate wake on resume, replacement assignee, terminated owner still escalates once), `server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts` (manual pause after a finished run, no monitor) and `server/src/services/heartbeat/issue-monitor-deferral.test.ts` (reassignment transition).
+- Upstream test adjusted (APP-6839): `server/src/__tests__/live-recovery-work.test.ts` "revalidates parked native session work on ordinary agent eligibility" expected the stranded sweep to block a manually paused owner's task while it waited, leaving its native finalization `retryable_failure`. With this patch the task stays `in_progress` while paused. On resume, revalidation settles the parked finalization as `terminal_failure` for the board, the same as the hold gate. The test now asserts that for both gates. Restore upstream's expectation if this record is dropped.
 
 ## Paused recovery and stale replies
 
