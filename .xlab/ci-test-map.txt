@@ -25,6 +25,9 @@ server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.t
 server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
 server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
 
+# Heading and tool line numbers are part of the runner's generated source anchors.
+skills/paperclip/SKILL.md skills/paperclip/references/*.md packages/mcp-server/src/tools.ts -> packages/paperclip-runner/test/capability-contract.test.mjs
+
 # Exercise both Runner API receipt formats through the native binary and real HTTP routes.
 server/src/__tests__/helpers/runner-api-server.ts server/src/services/native-runtime/paperclip-runner-tool-authority.ts packages/paperclip-runner/src/live/runnerd-codex-transport.ts packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts -> server/src/services/native-runtime/runner-api.integration.test.ts
 

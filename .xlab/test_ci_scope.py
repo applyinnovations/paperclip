@@ -318,6 +318,21 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         mapped, _ = ci_test_map.select(rules, changed, tracked)
         return sorted(set(changed_tests) | set(mapped))
 
+    def test_skill_sources_check_both_runner_inventories_without_a_native_build(self):
+        contract = ci_scope.REPO_ROOT / "packages/paperclip-runner/spec/capability/source-contract.json"
+        suite = "packages/paperclip-runner/test/capability-contract.test.mjs"
+        for path in json.loads(contract.read_text(encoding="utf-8"))["skillSources"]:
+            with self.subTest(path=path):
+                selected = self._select_via_committed_map([path])
+                self.assertIn(suite, selected)
+                plan = ci_scope.plan_scope([path], self.packages, selected_tests=selected)
+                self.assertEqual(plan["mode"], "scoped")
+                self.assertFalse(plan["needs_runner_rust"])
+                self.assertEqual(plan["build_packages"], [])
+                routed = dev_loop.route_tests(selected, ci_scope.REPO_ROOT)
+                self.assertIn(suite, routed["root_node"])
+                self.assertNotIn(suite, routed["runner_pkg"])
+
     def test_runner_api_receipts_require_native_binary_for_direct_and_mapped_changes(self):
         suite = "server/src/services/native-runtime/runner-api.integration.test.ts"
         for path in (
