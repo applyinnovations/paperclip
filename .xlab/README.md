@@ -147,9 +147,15 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    case (`XlabLogin` and `id.xlab.now` match; `UxLab`, `checkboxLabel` and
    `replayable` do not). Lines that the upstream reference has in the same file
    are not counted, so an intake of upstream's own "a playable video" passes.
-   Only added lines count: existing fixtures that still carry our names do
-   not block, until they are cleaned up.
-3. **Changes the fork without recording it.** Any change outside `.xlab/`,
+3. **Exceeds the full-tree deployment-name baseline.** When
+   [fork-guard-baseline.txt](fork-guard-baseline.txt) exists on `xlab` (read
+   from `xlab` like the deny-list so a PR cannot loosen it; any new deny-list
+   terms added in the PR are unioned in), any non-upstream line or file name
+   anywhere in the tree outside `.xlab/`, `.tekton/` and `OWNERS` that is not
+   covered by the baseline fails the check. On `xlab`, the baseline is empty
+   (zero legacy matches allowed), so full-tree matches cannot silently grow
+   from direct pushes, merge resolutions, or deny-list additions.
+4. **Changes the fork without recording it.** Any change outside `.xlab/`,
    `.tekton/` and `OWNERS` needs at least one `.xlab/patches/<slug>.md`
    added, edited or deleted in the same PR. An upstream intake, a PR whose
    head's upstream reference `xlab` does not contain, is exempt: the merge
@@ -173,12 +179,15 @@ into `refs/fork-guard/`; `FORK_GUARD_NO_FETCH=1` skips that):
 python3 .xlab/fork_guard.py check origin/xlab HEAD
 ```
 
-`report` lists every deny-list match in a tree (default `HEAD`) outside
-`.xlab/`, `.tekton/` and `OWNERS` that its upstream reference does not have, for
-the cleanup of existing fixtures. It never fails:
+`report` lists every deny-list match (lines and file names) in a tree (default
+`HEAD`) outside `.xlab/`, `.tekton/` and `OWNERS` that its upstream reference
+does not have. Without flags it never fails; pass `--check` to enforce
+[fork-guard-baseline.txt](fork-guard-baseline.txt) or `--max-hits N` to enforce
+an explicit ceiling:
 
 ```sh
 python3 .xlab/fork_guard.py report origin/xlab
+python3 .xlab/fork_guard.py report --check origin/xlab
 ```
 
 `patches` prints the carried-patch table (Change | Branch | Why | Upstream
