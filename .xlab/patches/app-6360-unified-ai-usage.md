@@ -15,6 +15,12 @@ the creator has restricted to their own account.
 - **Unified Account + Window Store (`server/src/services/ai-usage-store.ts`):** Canonical record per `(provider, opaque accountId, companySlug)` and `windowId` (email-like IDs are SHA-256 hashed), merging passive Paperclip Runner run reports (`recordAgentProviderRateLimits`, supporting `openai`, `anthropic`, and `google`) and on-demand checks with newest-observation-wins semantics, 24h rolling history, automatic window-reset detection, and server-side 1h/6h burn rate, projected usage at reset, projected run-out time, and headroom calculations. Exposes `GET /companies/:companyId/ai-connections/usage`.
 - **Public-API-only background poller (`server/src/services/ai-usage-poller.ts`, wired in `server/src/index.ts`):** Re-entrancy-guarded periodic poller (default 10m via `PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS`, 15s initial delay, disabled in tests) restricted strictly to documented public APIs (`supportsBackgroundAiUsagePolling` -> `openrouter` `/api/v1/key` only; never polls consumer OAuth / undocumented endpoints `openai`, `anthropic`, `google`, or `xai`).
 
+Manual and background checks log one structured `AI usage check failed`
+warning per recorded failure. Cached results and skipped checks stay quiet.
+Warnings include opaque connection and grant IDs, check type, provider,
+method, company slug, failure category and available HTTP, retry and
+allowlisted network details. Raw errors and response bodies stay out of logs.
+
 ### Recovery and connection inventory
 
 Set `PAPERCLIP_AI_USAGE_STATE_DIR` to a private persistent directory for

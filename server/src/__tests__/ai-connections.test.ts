@@ -1,3 +1,4 @@
+import { logger } from "../middleware/logger.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -1111,6 +1112,62 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(response.body.canManageConnections).toBe(manager);
   });
 
+  it.each(["manual", "background"])("warns once per %s HTTP check across shared backoff hits", async checkKind => {
+    const key = "echoed-credential-secret";
+    const account = await service.save(companyId, "alice", {
+      provider: "openrouter", method: "api_key", ownership: "personal", name: "Quota " + checkKind,
+      apiKey: key, agentIds: [], allAgents: true,
+    }, key);
+    const target = (await service.listUsageTargets()).find(t => t.connectionId === account.connectionId)!;
+    const manual = () => service.probeUsage(companyId, "alice", account.connectionId, account.grantId);
+    const background = () => service.probeBackgroundUsageTarget(target);
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("Authorization: secret " + key, { status: 429, headers: { "Retry-After": "120" } }));
+    try {
+      const result = await (checkKind === "manual" ? manual() : background());
+      expect(result.errorCode).toBe("rate_limited");
+      expect(result).not.toHaveProperty("httpStatus");
+      await manual();
+      await background();
+      expect(request).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        provider: "openrouter", method: "api_key", companySlug: "ait", connectionId: account.connectionId,
+        grantId: account.grantId, checkKind, status: "error", errorCode: "rate_limited",
+        httpStatus: 429, retryAfterMs: 120000,
+      }), "AI usage check failed");
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Authorization|secret|@/);
+    } finally { request.mockRestore(); warn.mockRestore(); }
+  });
+
+  it("logs only safe fields for a failed live subscription read", async () => {
+    const owner = "quota-failure-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, {
+      provider: "openai", method: "subscription", ownership: "personal", name: "Failed quota",
+      loginSessionId: "fixture", agentIds: [], allAgents: true,
+    }, JSON.stringify({ tokens: { access_token: "read-secret", account_id: "failed-quota" } }));
+    const client = await liveCodexReader(account.grantId, owner);
+    client.read.mockRejectedValue(Object.assign(new Error("Authorization: secret owner@example.test"), {
+      code: "rate_limited", retryAfterMs: 45000,
+    }));
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const check = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
+      await check();
+      await check();
+      expect(client.read).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        provider: "openai", method: "subscription", companySlug: "ait", connectionId: account.connectionId,
+        grantId: account.grantId, checkKind: "manual", status: "unavailable", errorCode: "rate_limited",
+        retryAfterMs: 45000, causeName: "Error",
+      }), "AI usage check failed");
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Authorization|secret|@/);
+    } finally { client.release(); warn.mockRestore(); }
+  });
+
   it("gates active Google reads behind the pilot and retains a count-only report when disabled", async () => {
     const owner = "google-quota-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -1285,6 +1342,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["alice"], { actorType: "user", actorId: "alice" });
     const client = await liveCodexReader(account.grantId, "alice", [100]);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { allowed: false, primary_window: { used_percent: 100 } }, credits: { has_credits: false, unlimited: false } })));
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
     try {
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -1314,7 +1372,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       fetchSpy.mockClear();
       expect(await service.probeUsage(companyId, owner, apiAccount.connectionId)).toMatchObject({ status: "unsupported" });
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { client.release(); fetchSpy.mockRestore(); }
+      await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, apiAccount.connectionId));
+      expect(await service.probeUsage(companyId, owner, apiAccount.connectionId)).toMatchObject({ errorCode: "connection_unavailable" });
+      expect(warn).not.toHaveBeenCalled();
+    } finally { warn.mockRestore(); client.release(); fetchSpy.mockRestore(); }
   });
 
   it("does not retry a shared subscription bearer to confirm authentication failure (APP-199)", async () => {

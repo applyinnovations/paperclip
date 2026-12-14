@@ -54,10 +54,46 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
 import { subscriptionReader } from "./runner-subscription-reads.js";
-import { subscriptionUsageFromSnapshot, aiConnectionUsageCache, aiConnectionUsageCacheKey, probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
+import {
+  subscriptionUsageFromSnapshot, aiConnectionUsageCache, aiConnectionUsageCacheKey,
+  probeAiConnectionUsage, probeAiConnectionUsageDetailed, usageErrorDiagnostics, type UsageCheckDiagnostics,
+} from "./ai-connection-usage.js";
 import { aiUsageStore, normalizeCompanySlug, unifiedAccountToLastGood, unifiedAccountToPassiveUsage } from "./ai-usage-store.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+
+type UsageTarget = Pick<AiConnectionUsage, "provider" | "method" | "connectionId" | "grantId">;
+
+export function warnUsageCheckFailure(
+  { provider, method, connectionId, grantId }: UsageTarget,
+  companySlug: string,
+  checkKind: "manual" | "background",
+  { status, errorCode }: Pick<AiConnectionUsage, "status" | "errorCode">,
+  { httpStatus, retryAfterMs, causeName, causeCode }: UsageCheckDiagnostics = {},
+) {
+  if ((status !== "error" && status !== "unavailable") || errorCode === "unsupported"
+    || errorCode === "passive_telemetry_only" || errorCode === "connection_unavailable") return;
+  // Never spread a probe result or target here. They can include a credential or provider text.
+  logger.warn({
+    provider, method, companySlug, connectionId, grantId, checkKind, status, errorCode,
+    httpStatus, retryAfterMs, causeName, causeCode,
+  }, "AI usage check failed");
+}
+
+function recordUsageCheck(
+  usage: AiConnectionUsage,
+  companySlug: string,
+  checkKind: "manual" | "background",
+  diagnostics: UsageCheckDiagnostics,
+) {
+  const recorded = aiUsageStore.recordCheckObservation({
+    provider: usage.provider, accountId: usage.connectionId, companySlug, usage,
+  });
+  // The store ignores checks older than its latest observation.
+  if (recorded?.lastCheckAt === usage.checkedAt) {
+    warnUsageCheckFailure(usage, companySlug, checkKind, usage, diagnostics);
+  }
+}
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -346,6 +382,7 @@ export function aiConnectionService(db: Db) {
       const result = await aiConnectionUsageCache.observe(JSON.stringify(["manual", userId, access.cacheKey]), async (signal) => {
         let usage: AiConnectionUsage;
         let retryAfterMs: number | null = null;
+        let diagnostics: UsageCheckDiagnostics = {};
         try {
           const snapshot = await reader.readSubscriptionQuota?.(signal);
           signal.throwIfAborted();
@@ -354,6 +391,7 @@ export function aiConnectionService(db: Db) {
             : { ...empty, status: "unavailable", errorCode: "provider_unavailable", message: "The active client did not return a quota report." };
         } catch (error) {
           signal.throwIfAborted();
+          diagnostics = usageErrorDiagnostics(error);
           const failure = error as { code?: unknown; retryAfterMs?: unknown } | null;
           const code = failure?.code;
           const errorCode = code === "authentication_required" || code === "permission_denied" || code === "rate_limited"
@@ -366,7 +404,7 @@ export function aiConnectionService(db: Db) {
           return { usage: unavailable, retryAfterMs: null };
         }
         signal.throwIfAborted();
-        aiUsageStore.recordCheckObservation({ provider, accountId: connectionId, companySlug, usage });
+        recordUsageCheck(usage, companySlug, "manual", { ...diagnostics, retryAfterMs });
         return { usage, retryAfterMs };
       });
       return result.status !== "ok" && result.errorCode !== "connection_unavailable" && !result.lastGood ? { ...result, lastGood: missing.lastGood } : result;
@@ -376,15 +414,11 @@ export function aiConnectionService(db: Db) {
       const value = await credential(row);
       // The credential wait may outlast the check's deadline; never probe after it.
       signal.throwIfAborted();
-      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
-      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
-      aiUsageStore.recordCheckObservation({
-        provider: metadata.provider,
-        accountId: row.connection.id,
-        companySlug,
-        usage: fullUsage,
-      });
-      return { usage: fullUsage, retryAfterMs };
+      const result = await probeAiConnectionUsageDetailed(metadata, value, { signal });
+      signal.throwIfAborted();
+      const usage = { ...identity, ...result.usage };
+      recordUsageCheck(usage, companySlug, "manual", result);
+      return { usage, retryAfterMs: result.retryAfterMs };
     });
     if (result.status !== "ok" && !result.lastGood) {
       const fallbackLastGood = unifiedAccountToLastGood(
@@ -476,15 +510,11 @@ export function aiConnectionService(db: Db) {
     return aiConnectionUsageCache.observe(await usageCacheKey(target.companyId, target.row.grant), async (signal) => {
       const value = await credential(target.row);
       signal.throwIfAborted();
-      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(target.metadata, value, { signal });
-      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
-      aiUsageStore.recordCheckObservation({
-        provider: target.metadata.provider,
-        accountId: target.connectionId,
-        companySlug: target.companySlug,
-        usage: fullUsage,
-      });
-      return { usage: fullUsage, retryAfterMs };
+      const result = await probeAiConnectionUsageDetailed(target.metadata, value, { signal });
+      signal.throwIfAborted();
+      const usage = { ...identity, ...result.usage };
+      recordUsageCheck(usage, target.companySlug, "background", result);
+      return { usage, retryAfterMs: result.retryAfterMs };
     });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
