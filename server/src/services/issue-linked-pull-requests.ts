@@ -180,36 +180,6 @@ function selectPullRequestPluginEntities(db: Pick<Db, "select">, input: IssueRef
     );
 }
 
-function attachedPullRequestRefs(
-  workProducts: ReadonlyArray<{ id: string; url: string | null }>,
-  entities: ReadonlyArray<{ id: string; externalId: string | null; title: string | null }>,
-): string[] {
-  return [
-    ...workProducts.map((product) => product.url?.trim() || `work-product:${product.id}`),
-    ...entities.map(
-      (entity) => extractLinkedPullRequestUrls([entity.externalId, entity.title])[0] ?? `plugin-entity:${entity.id}`,
-    ),
-  ];
-}
-
-/**
- * The pull requests an issue itself carries: its `pull_request` work products
- * and issue-scoped plugin entities that look like a PR (the GitHub plugin's
- * link records). Unlike `findIssueLinkedPullRequests`, free-text PR URLs in the
- * title, description or comments don't count: they reference other work, not
- * this issue's own PR (APP-3779).
- */
-export async function findIssueAttachedPullRequests(
-  db: Pick<Db, "select">,
-  input: IssueRef,
-): Promise<string[]> {
-  const [workProducts, entities] = await Promise.all([
-    selectPullRequestWorkProducts(db, input),
-    selectPullRequestPluginEntities(db, input),
-  ]);
-  return attachedPullRequestRefs(workProducts, entities);
-}
-
 /** True when any stage of a stored execution policy is flagged `requireReviewedSha`. */
 function policyRequiresReviewedSha(policy: unknown): boolean {
   const stages = (policy as { stages?: unknown } | null | undefined)?.stages;

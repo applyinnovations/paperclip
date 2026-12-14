@@ -17,6 +17,9 @@ import {
   issueExecutionDecisions,
   issueWorkProducts,
   issues,
+  pluginEntities,
+  plugins,
+  principalPermissionGrants,
 } from "@paperclipai/db";
 import type { IssueExecutionPolicy } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
@@ -121,12 +124,14 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
     await db.delete(issueComments);
     await db.delete(externalObjectMentions);
     await db.delete(issueWorkProducts);
+    await db.delete(plugins);
     await db.delete(heartbeatRunEvents);
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(issues);
     await db.delete(companyMemberships);
+    await db.delete(principalPermissionGrants);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -390,6 +395,12 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
       executionPolicy: null,
       executionState: null,
     }).where(eq(issues.id, issueId));
+    await db.insert(principalPermissionGrants).values({
+      companyId: seeded.companyId,
+      principalType: "agent",
+      principalId: seeded.ctoAgentId,
+      permissionKey: "tasks:assign",
+    });
     const ctoAsImplementer = await asAgent(seeded.companyId, seeded.ctoAgentId, issueId);
     const reassign = await ctoAsImplementer.patch(`/api/issues/${issueId}`).send({
       assigneeAgentId: seeded.implementerAgentId,
@@ -467,6 +478,37 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
       },
     },
     {
+      name: "an issue-scoped plugin entity with a PR URL",
+      seed: async (companyId: string, issueId: string) => {
+        const pluginId = randomUUID();
+        await db.insert(plugins).values({
+          id: pluginId,
+          pluginKey: "test.github",
+          packageName: "@test/github",
+          version: "1.0.0",
+          manifestJson: {
+            id: "test.github",
+            apiVersion: 1,
+            version: "1.0.0",
+            displayName: "GitHub",
+            description: "Links issues to pull requests",
+            author: "Test",
+            categories: ["connector"],
+            capabilities: [],
+            entrypoints: { worker: "worker.js" },
+          },
+        });
+        await db.insert(pluginEntities).values({
+          pluginId,
+          companyId,
+          scopeKind: "issue",
+          scopeId: issueId,
+          entityType: "link",
+          externalId: PR_URL,
+        });
+      },
+    },
+    {
       name: "a plugin-sourced pull request mention",
       seed: async (companyId: string, issueId: string) => {
         await db.insert(externalObjectMentions).values({
@@ -490,6 +532,7 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
     });
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.details).toMatchObject({ code: "reviewed_sha_relax_pr_owned", pullRequests: [PR_URL] });
+    expect(await relaxActivities(issueId)).toHaveLength(0);
     expect((await loadIssue(issueId)).executionPolicy).toMatchObject({ stages: [{ requireReviewedSha: true }] });
   });
 
@@ -528,19 +571,6 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
       }),
     },
     {
-      name: "a replaced stage id",
-      next: (seeded: Seeded) => ({
-        mode: "normal",
-        commentRequired: true,
-        stages: [{
-          id: randomUUID(),
-          type: "review",
-          approvalsNeeded: 1,
-          participants: [{ type: "agent", agentId: seeded.reviewerAgentId }],
-        }],
-      }),
-    },
-    {
       name: "an added stage",
       next: (seeded: Seeded, stageId: string, participantId: string) => ({
         ...relaxedPolicy(seeded, stageId, participantId),
@@ -550,7 +580,6 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
         ],
       }),
     },
-    { name: "a removed policy", next: () => null },
   ])("still protects the stage against $name with execution_policy_stages_protected", async ({ next }) => {
     const seeded = await seedCompany("RSX");
     const { issueId, stageId, participantId } = await seedChangesRequested(seeded, "RSX-1");
@@ -562,6 +591,27 @@ describeEmbeddedPostgres("manager relaxes requireReviewedSha (APP-3751)", () => 
     expect(res.status, JSON.stringify(res.body)).toBe(422);
     expect(res.body.details).toMatchObject({ code: "execution_policy_stages_protected" });
     expect((await loadIssue(issueId)).executionPolicy).toMatchObject({ stages: [{ id: stageId, requireReviewedSha: true }] });
+    expect(await relaxActivities(issueId)).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      name: "a replaced stage id",
+      next: (seeded: Seeded, participantId: string) => relaxedPolicy(seeded, randomUUID(), participantId),
+    },
+    { name: "a removed policy", next: () => null },
+  ])("blocks $name with execution_stage_removal_locked", async ({ next }) => {
+    const seeded = await seedCompany("RSL");
+    const { issueId, participantId } = await seedChangesRequested(seeded, "RSL-1");
+    const originalPolicy = (await loadIssue(issueId)).executionPolicy;
+    const cto = await asAgent(seeded.companyId, seeded.ctoAgentId, issueId);
+    const res = await cto.patch(`/api/issues/${issueId}`).send({
+      executionPolicy: next(seeded, participantId),
+      comment: "Not a PR build.",
+    });
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.code).toBe("execution_stage_removal_locked");
+    expect((await loadIssue(issueId)).executionPolicy).toEqual(originalPolicy);
     expect(await relaxActivities(issueId)).toHaveLength(0);
   });
 });

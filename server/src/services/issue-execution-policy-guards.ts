@@ -15,10 +15,6 @@ import {
   type ExecutionPolicyDecisionLike,
 } from "./issue-execution-policy.js";
 import {
-  evaluateExecutionPolicyStageWaiver,
-  type ExecutionPolicyStageWaiverRequest,
-} from "./execution-policy-stage-waiver.js";
-import {
   assertReviewedShaRelaxAllowed,
   reviewedShaRelaxedStageIds,
   type ReviewedShaRelaxRequest,
@@ -150,10 +146,6 @@ export async function assertAgentExecutionPolicyStagesSatisfied(
  * Enforce that an agent cannot bypass required review/approval stages by stripping
  * or replacing unsatisfied stages from `executionPolicy`.
  *
- * With `stageWaiver`, the company's CTO may drop unsatisfied SHA-flagged review
- * stages on an issue with no pull request, with a recorded reason (APP-3779,
- * `execution-policy-stage-waiver.ts`).
- *
  * With `reviewedShaRelax` (APP-3751), when the only change is turning
  * `requireReviewedSha` off, the relax rules in `reviewed-sha-relax.ts` decide,
  * and the relaxed stage ids are returned for the caller's activity entry.
@@ -166,16 +158,15 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     previousPolicy: IssueExecutionPolicy | null;
     nextPolicy: IssueExecutionPolicy | null;
     executionState: IssueExecutionState | null;
-    stageWaiver?: ExecutionPolicyStageWaiverRequest;
     reviewedShaRelax?: ReviewedShaRelaxRequest;
   },
-): Promise<{ waivedStageIds: string[]; relaxedStageIds: string[] | null }> {
+): Promise<{ relaxedStageIds: string[] | null }> {
   const removedStages = hasRemovedRequiredExecutionStages(
     input.previousPolicy,
     input.nextPolicy,
   );
   if (removedStages.length === 0 || !input.previousPolicy) {
-    return { waivedStageIds: [], relaxedStageIds: null };
+    return { relaxedStageIds: null };
   }
 
   const recorded = await loadRecordedStageDecisions(db, {
@@ -189,7 +180,7 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     executionState: input.executionState,
   });
 
-  if (evaluation.satisfied) return { waivedStageIds: [], relaxedStageIds: null };
+  if (evaluation.satisfied) return { relaxedStageIds: null };
 
   const relaxedStageIds = reviewedShaRelaxedStageIds(input.previousPolicy, input.nextPolicy);
   if (relaxedStageIds && input.reviewedShaRelax) {
@@ -199,23 +190,11 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
       stages: input.previousPolicy.stages.filter((stage) => relaxedStageIds.includes(stage.id)),
       request: input.reviewedShaRelax,
     });
-    return { waivedStageIds: [], relaxedStageIds };
+    return { relaxedStageIds };
   }
-
-  const unsatisfiedIds = new Set(evaluation.unsatisfiedStages.map((stage) => stage.stageId));
-  const waiver = input.stageWaiver
-    ? await evaluateExecutionPolicyStageWaiver(db, {
-        ...input.stageWaiver,
-        companyId: input.companyId,
-        issueId: input.issueId,
-        stages: removedStages.filter((stage) => unsatisfiedIds.has(stage.id)),
-      })
-    : null;
-  if (waiver?.allowed) return { waivedStageIds: [...unsatisfiedIds], relaxedStageIds: null };
 
   throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
     code: "execution_policy_stages_protected",
     unsatisfiedStages: evaluation.unsatisfiedStages,
-    ...(waiver ? { reason: waiver.reason } : {}),
   });
 }
