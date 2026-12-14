@@ -21,6 +21,13 @@ timeout"). `claude_local` also gets `PAPERCLIP_RUN_DEADLINE_AT` and a prompt lin
 with the stop time. No change when a provider reports no shutdown time. Builds
 on `kubernetes-sandbox-v1beta1.md` (the Sandbox `shutdownTime`).
 
+A lease with `renewShutdownTime: true` in its metadata (APP-180: a Sandbox
+without a caller deadline has its `shutdownTime` renewed while in use) is not
+capped by its recorded `shutdownAt`, which is only the acquire-time deadline;
+an attested lease expiry (a caller-limited lease) still caps it (APP-6910).
+Without that, a reused renewable lease past ~55 min refused every launch with
+`sandbox_run_budget_exhausted` although its pod was not about to stop.
+
 ## Footprint (`keep-minimal`)
 
 **Where it lives.** All of the behaviour is in a new file,
