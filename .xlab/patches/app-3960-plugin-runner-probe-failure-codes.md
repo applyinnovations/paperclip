@@ -40,3 +40,7 @@ Each failed probe logs one warning, `Plugin Runner probe failed`, with `agentId`
 - The probe's context has no agent id (`AdapterEnvironmentTestContext` is an adapter-utils type), so `agent-environment-test.ts` passes it through the existing `managed` option rather than widening the adapter contract.
 - `assertHarnessTestPassed` builds the error and `createAgentLifecycleEffects` writes the log line; neither has a hook, so each gets one spread.
 - On an upstream checkpoint, a conflict on these lines is resolved by keeping upstream's code and re-adding the call. If upstream ships equivalent probe failure codes, drop this record and its files.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Upstream `#23563` (`6e340a3f96`, *Verify onboarding models and explain provider failures*) introduced `setupProbeFailure(error)` (`server/src/services/native-runtime/setup-probe-failure.ts`) in `plugin-runner-probe.ts` to classify structured provider errors (`model_unavailable`, `authentication`, `permission`, `quota_exhausted`, `rate_limit`, `overloaded`, `timeout`). During `APP-6356` merge resolution (PR #353), keeping `pluginRunnerProbeFailure(error, progress, ...)` shadowed that call so structured provider failures fell back to generic `runner_hello_probe_failed`. Keeping `keep-minimal` for the step-level (`describe`/`credentials`), exit-before-admission, timeout, and Antigravity receipt-mismatch codes; follow-up APP-6452 tracks delegating the generic fallback to upstream `setupProbeFailure(error)`.

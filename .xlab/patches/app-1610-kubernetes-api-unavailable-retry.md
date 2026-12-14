@@ -47,3 +47,7 @@ None of the remaining upstream edits can move into a plugin, a new file or an en
 - Upstream moved workspace preparation (which acquires the run's sandbox) ahead of the session-derived destructuring where the guard was called. The guard now runs right after session preparation and before workspace preparation. The assembled-heartbeat regression failed at the old position (the retry acquired a sandbox before the guard ran) and passes at the new one.
 - Run completion gained the storage wait and the native pre-dispatch retry. The mid-exec retry decision moved into `scheduleKubernetesApiUnavailableRetry` and sits alongside them; a scheduled Kubernetes API retry skips the other retries and suppresses immediate recovery.
 - `doc/execution-semantics.md` was removed upstream (#21699), so its paragraph is dropped. This record and the guard module's comments carry the description.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Assessed against upstream `#23764`, `#23770`, `#23779`, and `#23982`. Upstream's workspace/runtime retry codes (`WORKSPACE_STORAGE_INCOMPLETE_CODE`, `WORKSPACE_RUNTIME_UPDATING_CODE`, workspace-provider timeout retries, and `pending_cleanup` retry in `environment-run-orchestrator.ts`) do not cover Kubernetes API mid-exec transport errnos (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EHOSTUNREACH`, `EAI_AGAIN`) or released-lease termination receipt confirmation (`confirmReleasedRunLeaseTermination`). Keeping `keep-minimal`.

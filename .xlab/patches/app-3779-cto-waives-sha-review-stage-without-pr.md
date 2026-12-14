@@ -17,3 +17,7 @@ An agent with `role = "cto"` in the issue's company may now remove unsatisfied s
 | `server/src/services/issue-linked-pull-requests.ts` | fork-only (APP-1750) | `findIssueAttachedPullRequests` shares the work-product and plugin-entity queries |
 | `server/src/routes/issues.ts` | upstream | One import, `stageWaiver` on the two existing guard calls, one activity entry in the existing transaction |
 | `server/src/__tests__/execution-policy-stage-waiver.test.ts` | fork-only test file | APP-2339 reproduction and refusals |
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Upstream `#17503` (`bfbe2e3a7f`, *fix(issues): refuse execution policy stage removal by non-board actors*) added an unconditional `403 { code: "execution_stage_removal_locked" }` guard at `server/src/routes/issues.ts:16454-16466` for any non-board `PATCH` that removes an existing stage ID. That guard executes before `assertAgentExecutionPolicyStagesNotRemoved` (`server/src/routes/issues.ts:16506`) and shadows this patch's CTO `stageWaiver`, while `app-3751` in-place `requireReviewedSha` relaxation (without removing stages) remains active. Keeping `keep-minimal` pending CTO and Security Watch decision on whether to drop `app-3779` in favor of upstream `#17503` + `app-3751` (tracked in APP-6451).

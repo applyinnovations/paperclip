@@ -14,3 +14,7 @@ The host-level refusal now applies only to calls that act on company data: `comp
 - drives a real worker through `getData` and `executeTool` invocations, with the invocation id omitted and then unknown.
 
 Offer upstream as the module, the call and the test file. Drop this record when an upstream intake carries an equivalent fix.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Assessed against upstream `#17797` (`66b97fb490`) and `#23169` (`25fe88dbd`). `#17797` stops SDK timers from stamping dead invocation IDs and explicitly leaves the host-side `activeInvocations.size > 0` refusal on un-echoed company-less calls open (upstream `#15765`, `#8633`, `#9310`). `#23169` scopes MCP tool-gateway `projectId` authorization in `tool-gateway`/`tool-access.ts`, which is orthogonal to `plugin-invocation-company-calls.ts`. Keeping `upstream-pr`; no security replacement.
