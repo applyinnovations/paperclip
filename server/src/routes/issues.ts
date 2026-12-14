@@ -16618,7 +16618,17 @@ export function issueRoutes(
             : updateFields.status === outcome.status &&
               transition.patch.assigneeAgentId === outcome.assigneePatch.assigneeAgentId &&
               transition.patch.assigneeUserId === outcome.assigneePatch.assigneeUserId);
-        if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+        if (!finalApproval) {
+          if (transition.decision?.outcome === "approved" && approvedState?.status === "pending") {
+            throw conflict(
+              "Another required review or approval stage follows this one, so this approval cannot set the task status. " +
+                "Retry PATCH /api/issues/{id} for this task with {\"decision\":\"approve\",\"comment\":\"<your decision and the evidence you checked>\"} and omit \"status\"; " +
+                "that records your decision and hands the task to the next stage. Then report this run with paperclip_finish.",
+              { code: "native_run_status_reported_by_finish", requestedStatus: req.body.status },
+            );
+          }
+          throw nativeRunStatusReportedByFinish(req.body.status);
+        }
         // Keep the status and the assignee: either would release this run's
         // execution lock before it reports, and the task stays in review.
         delete updateFields.status;

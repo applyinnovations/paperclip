@@ -2176,6 +2176,20 @@ export function completionReviewStageEntry(issue: IssueLike, actorAgentId: strin
   return { kind: "starts", patch, state };
 }
 
+/**
+ * Whether approving the active pending stage would start another required
+ * stage instead of completing the policy. Uses the same advancement predicate
+ * as the stage transition, so decision guidance cannot drift from enforcement.
+ */
+export function isActiveIntermediateExecutionStage(policyInput: unknown, stateInput: unknown): boolean {
+  const policy = normalizeIssueExecutionPolicy(policyInput ?? null);
+  const state = parseIssueExecutionState(stateInput);
+  if (!policy || state?.status !== PENDING_STATUS) return false;
+  const currentStage = findStageById(policy, state.currentStageId);
+  if (!currentStage) return false;
+  return nextPendingStageAfter(policy, currentStage, buildCompletedState(state, currentStage)) !== null;
+}
+
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {
   return { patch: applyMonitorTransition(input, {}) };
 }
