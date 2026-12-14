@@ -15,6 +15,7 @@ import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL } from "./native-runtime/native-interaction-self-approval.js";
 
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
@@ -44,7 +45,7 @@ export const AUTOMATIC_CONTINUATION_WAKE_REASONS = [
 ] as const;
 
 export const PERMANENT_FAILURE_CODES = [
-  "agent_interaction_delivery_denied", "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
+  "agent_interaction_delivery_denied", NATIVE_INTERACTION_SELF_APPROVAL, "adapter_engine_unavailable", "agent_not_invokable", "agent_not_found",
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",

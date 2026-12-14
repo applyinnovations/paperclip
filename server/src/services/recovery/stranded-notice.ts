@@ -109,6 +109,13 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
     tone: "danger",
   },
+  native_interaction_self_approval: {
+    title: "Agent cannot use its own approval",
+    body: "The agent was woken with a confirmation it accepted itself, and an agent may not act on its own approval, "
+      + "so the agent was not started. Running it again with the same wake is refused again.",
+    nextAction: "Ask the agent that requested the confirmation (or a person) to continue, or reassign the task, then retry it.",
+    tone: "danger",
+  },
   binding_not_allowed: {
     title: "Secret not allowed by the low-trust boundary",
     body: "This task runs under a low-trust boundary, and its agent, project, routine or environment settings use a secret "
@@ -517,7 +524,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed",
+          "native_interaction_self_approval"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

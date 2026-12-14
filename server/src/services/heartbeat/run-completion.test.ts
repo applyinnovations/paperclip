@@ -1,4 +1,5 @@
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
+import { NativeInteractionBridgeError } from "../native-runtime/native-interaction-bridge.js";
 import { promises as fs } from "node:fs";
 import { createDurableRunLogStore } from "../run-log-store.js";
 import { createServer } from "node:http";
@@ -1206,6 +1207,32 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
     expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
   });
+
+  it.each(["execution", "setup"] as const)(
+    "fails a self-approved interaction wake once at the %s boundary without a bootstrap retry (APP-6831)",
+    async (phase) => {
+      const f = await fixture({}, `SLF${randomUUID().slice(0, 6)}`);
+      const logged = vi.spyOn(logger, "error");
+      onTestFinished(() => logged.mockRestore());
+      const refusal = new NativeInteractionBridgeError("native_interaction_self_approval",
+        `Agent ${f.agent.id} cannot consume a confirmation it resolved`);
+      if (phase === "execution") await f.completion.failRun({ ...f.failure(refusal), legacyAdapterEntered: false });
+      else await f.completion.failRunSetup(f.setup(refusal));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "native_interaction_self_approval" });
+      expect((failed.resultJson ?? {}) as Record<string, unknown>).not.toHaveProperty("executionRecovery");
+      expect(continuesAutomatically(failed)).toBe(false);
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.enqueueWakeup).not.toHaveBeenCalled();
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String),
+        expect.objectContaining({ keepIdleOnFailure: true }));
+      // The self-approval alert keys on this field of the failure log line.
+      const failureLog = logged.mock.calls.find(call => call[1] ===
+        (phase === "execution" ? "heartbeat execution failed" : "heartbeat execution setup failed"));
+      expect(failureLog?.[0]).toMatchObject({ runId: f.run.id, errorCode: "native_interaction_self_approval",
+        failureCause: "native_interaction_self_approval" });
+    },
+  );
 
   it("gives a swarm the route refused at session.open a plain run error and agent error reason, which clears on the next success", async () => {
     const f = await fixture();
