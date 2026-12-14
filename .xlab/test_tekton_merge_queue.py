@@ -116,6 +116,20 @@ class TektonMergeQueueContractTest(unittest.TestCase):
         # Both required checks must share the exact same trigger expression.
         self.assertEqual(expressions["pull-request.yaml"], expressions["fork-guard.yaml"])
 
+    def test_checks_task_has_room_for_the_existing_script_and_queue_budgets(self):
+        # An omitted task timeout gives each TaskRun the controller's 60m
+        # default even when the containing PipelineRun allows much longer.
+        text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: checks\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "checks would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        # Allow three hours pending, a five-minute clone and kill grace.
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
+
     def test_pull_request_and_fork_guard_use_origin_ci_base(self):
         pr_text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")
         self.assertIn("CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base", pr_text)

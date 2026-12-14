@@ -59,17 +59,11 @@ spec:
           computeResources:
             requests: { cpu: "2", memory: 15Gi }
             limits: { memory: 24Gi }
-  # The checks TaskRun has no timeout of its own: a TaskRun's clock starts
-  # when it is created, so it would also count the time its pod waits Pending
-  # for a worker with 10 GiB free, and runs that never failed ended in
-  # TaskRunTimeout (APP-2221; deployments APP-1609 does the same for its
-  # integration tests). The SCRIPT below limits the checks' own run time to
-  # 145m, so a hung run still ends about when the old 150m task timeout (clone
-  # included) ended it. This covers the wait: up to 3 hours with no worker
-  # room, as seen on 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the
-  # 145m run and slack. Four runs on 2 Dec 2026 took 13-20 minutes once
-  # scheduled. The clone needs no live token: the repository is public, so a
-  # long wait does not outlast PaC's one-hour clone token.
+  # Tekton gave checks a 60m TaskRun timeout when it was omitted. That
+  # stopped test-affected-2fpvk during passing tests. The TaskRun clock
+  # includes time spent Pending, so give it the existing pipeline budget
+  # for up to 3h awaiting a worker, a 5m anonymous clone and the bounded
+  # script below (APP-2221). The script still gets at most 145m.
   timeouts:
     pipeline: 340m
   pipelineSpec:
@@ -80,7 +74,8 @@ spec:
       - name: git-auth
     tasks:
       - name: checks
-        # No task timeout (see timeouts above). The SCRIPT's 145m limit has
+        timeout: 340m
+        # The SCRIPT's 145m limit has
         # room for a weekly upstream checkpoint PR, which selects every test
         # the fork changes from upstream (about 210 files):
         # test-affected-x7n68 spent 19 minutes on install, typecheck and build
