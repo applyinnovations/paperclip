@@ -13,6 +13,7 @@ import {
 } from "../execution-allowlist.js";
 import { parseExecutionPolicyBootstrapEnv } from "../execution-policy-bootstrap.js";
 import {
+  lowTrustIssueEnvironmentIdForResolution,
   parseIssueExecutionWorkspaceSettings,
   resolveEffectiveWorkspaceStrategyType,
   resolveExecutionWorkspaceEnvironmentId,
@@ -293,8 +294,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     ? { environmentId: null, source: "default" as const }
     : admittedLease?.environmentId ? { environmentId: admittedLease.environmentId, source: "run" as const }
     : resolveExecutionWorkspaceEnvironmentId({
-    lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review"
-      ? parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, {includeEnvironmentId: true})?.environmentId : null,
+    lowTrustIssueEnvironmentId: lowTrustIssueEnvironmentIdForResolution(
+      trustPreset.kind,
+      issueContext?.executionWorkspaceSettings,
+    ),
     agentDefaultEnvironmentId: agent.defaultEnvironmentId,
     instanceDefaultEnvironmentId:
       resolvedInstanceSettings.defaultEnvironmentId ?? null,

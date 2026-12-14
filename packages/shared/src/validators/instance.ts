@@ -96,6 +96,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableMemoryConnectors: z.boolean().default(false),
   enablePaperclipNotebook: z.boolean().default(false),
   enableGoogleWorkspaceConnector: z.boolean().default(false),
+  enableGoogleWorkspaceSelfManagedConnector: z.boolean().default(true),
   enableAwsConnector: z.boolean().default(true),
   enableAgentChat: z.boolean().default(true),
   enableCombinedInboxTasks: z.boolean().default(false),
