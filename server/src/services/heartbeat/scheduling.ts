@@ -47,6 +47,7 @@ import {
   buildIssueMonitorClearedPatch,
   parseIssueExecutionState,
   buildIssueMonitorTriggeredPatch,
+  ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON,
 } from "../issue-execution-policy.js";
 import { conflict, HttpError, notFound } from "../../errors.js";
 import { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON } from "./run-state.js";
@@ -930,7 +931,7 @@ export function createHeartbeatScheduling(
       const agentHold = issueMonitorAgentHoldCause(err);
       if (agentHold) {
         await releaseIssueMonitorWithDiagnostic(claimed, input, {
-          action: "issue.monitor_deferred", reason: "agent_not_invokable", blockerCause: agentHold,
+          action: "issue.monitor_deferred", reason: ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON, blockerCause: agentHold,
         });
         return { outcome: "skipped" as const, reason: "agent_not_invokable" };
       }
