@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi, type Mock } from "vitest";
 import { agentWakeupRequests, agents, companies, completionContracts, createDb, heartbeatRuns, issueExecutionDecisions, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as pullRequestMerge from "../github-pull-request-merge.js";
@@ -20,7 +20,7 @@ const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("native stage reviewer finish after recording its decision", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
-  let mergeState: ReturnType<typeof vi.fn>;
+  let mergeState: Mock<pullRequestMerge.PullRequestMergeStateResolver>;
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("native-stage-reviewer-finish-");
     db = createDb(temporary.connectionString);
@@ -37,7 +37,7 @@ describe.skipIf(!support.supported)("native stage reviewer finish after recordin
     | { kind: "two"; secondStage: "user" | "agent" };
 
   async function seed(scenario: Scenario) {
-    mergeState = vi.fn().mockResolvedValue("open");
+    mergeState = vi.fn<pullRequestMerge.PullRequestMergeStateResolver>().mockResolvedValue("open");
     vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(mergeState);
     const companyId = randomUUID(), executorAgentId = randomUUID(), reviewerAgentId = randomUUID(), approverAgentId = randomUUID();
     const issueId = randomUUID(), reviewerRunId = randomUUID(), executorRunId = randomUUID();
