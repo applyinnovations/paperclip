@@ -40,6 +40,7 @@ const roots: string[] = [];
 async function sandboxContext(stop: () => Promise<void>) {
   const root = await mkdtemp(path.join(os.tmpdir(), "opencode-sandbox-cancel-"));
   roots.push(root);
+  vi.stubEnv("XDG_CONFIG_HOME", path.join(root, "config"));
   const controller = new AbortController();
   // The remote command never exits by itself (the 2026-12-01 mac-lanes incident).
   const remoteExecute = vi.fn((): Promise<RunProcessResult> => new Promise(() => {}));
@@ -66,6 +67,7 @@ async function sandboxContext(stop: () => Promise<void>) {
 
 describe("OpenCode CLI sandbox cancellation", () => {
   afterEach(async () => {
+    vi.unstubAllEnvs();
     mocks.runProcess.mockReset();
     await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
   });

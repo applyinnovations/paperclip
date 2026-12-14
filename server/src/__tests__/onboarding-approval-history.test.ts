@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { activityLog, agents, companyMemberships, heartbeatRuns, issues, issueThreadInteractions } from "@paperclipai/db";
@@ -47,6 +48,7 @@ describe.skipIf(!support.supported)("onboarding approval producer/consumer contr
   };
   const approvedHistory = async (kind: "confirmation" | "checkbox") => {
     const f = await server.fixture({ disableWakeOnDemand: true, connectionScenario: "fresh" });
+    await grantTaskAssignment(server.db, f.companyId, f.agentId);
     await server.db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user",
       principalId: decisionUserId, status: "active", membershipRole: "member" });
     await server.db.update(issues).set({ originKind: "onboarding_first_task" }).where(eq(issues.id, f.issueId));

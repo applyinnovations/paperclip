@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -31,6 +32,7 @@ describePostgres("agent task hierarchy depth through the issue routes", () => {
       requireBoardApprovalForNewAgents: false,
     });
     await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", adapterType: "codex_local", status: "active" });
+    await grantTaskAssignment(db, companyId, agentId);
     await db.insert(issues).values([
       { id: rootId, companyId, title: "Ship the feature", identifier: "DEP-1", issueNumber: 1, status: "in_progress", assigneeAgentId: agentId },
       { id: childId, companyId, parentId: rootId, title: "Build the API", identifier: "DEP-2", issueNumber: 2, status: "in_progress", assigneeAgentId: agentId },

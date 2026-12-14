@@ -303,7 +303,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
     const ids = await compare(companyId, await mineFilters(userId, { limit: 100 }));
     expect(ids).toContain(activeUnarchived);
     expect(ids).toContain(archivedStatusReview);
-    expect(ids).toContain(archivedDoneBeforeCompleted);
+    // A done event alone does not leave an open action in Mine.
+    expect(ids).not.toContain(archivedDoneBeforeCompleted);
     expect(ids).toContain(archivedMentioned);
     expect(ids).toContain(archivedOtherHumanComment);
     expect(ids).not.toContain(chatOriginNoise);
@@ -799,13 +800,20 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
 
       // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
-      const captured = await captureClientQueries(planDb, () =>
-        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
-      );
-      expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
-      expect(captured.queries.some((q) => q.query.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
-      expect(captured.queries.some((q) => q.query.includes("task_search.score"))).toBe(false);
-      expect(captured.queries.some((q) => q.query.includes("LEFT JOIN LATERAL"))).toBe(false);
+      // The JIT guard runs the search phase on a transaction client, so
+      // intercepting just the root client's unsafe() misses its statements.
+      const queries: string[] = [];
+      const previousDebug = planDb.$client.options.debug;
+      planDb.$client.options.debug = (_, query) => queries.push(query);
+      try {
+        const page = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 });
+        expect(page.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
+        expect(queries.some(q => q.includes("remaining_probe AS MATERIALIZED"))).toBe(true);
+        expect(queries.some(q => q.includes("task_search.score"))).toBe(false);
+        expect(queries.some(q => q.includes("LEFT JOIN LATERAL"))).toBe(false);
+      } finally {
+        planDb.$client.options.debug = previousDebug;
+      }
 
       // Lowered-cap parity tests covering `resolveWithinCutoff` overflow and Stage 3b (`prefix_ids`) hit, fall-through, and exhaustion.
       const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
@@ -1175,7 +1183,7 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       id: randomUUID(),
       companyId,
       title: `bounded-${index}`,
-      status: index % 5 === 0 ? "done" : "in_progress",
+      status: "in_progress",
       createdByUserId: userId,
       createdAt: at(0),
       updatedAt: at(100 + index),

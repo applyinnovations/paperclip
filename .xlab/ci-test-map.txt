@@ -58,3 +58,24 @@ server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client
 # A deploy can restore the OpenCode placeholder even when postinstall ran in
 # the workspace. Exercise the staged launcher on packaging and pin changes.
 packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/scripts/materialize-opencode-binary.mjs packages/paperclip-runner/scripts/provider-pack-*.mjs packages/paperclip-runner/package.json pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc Dockerfile scripts/create-provider-pack-archive.mjs -> scripts/__tests__/runner-provider-pack-opencode.test.mjs
+
+# Usage-aware routing shares observations with the usage API. Check active
+# and passive providers together when either side of that contract changes.
+server/src/services/ai-connection-router.ts server/src/services/ai-connection-usage.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connection-router.test.ts server/src/services/ai-connection-usage-cache.test.ts server/src/services/ai-usage-poller.test.ts
+server/src/services/satisfied-connection-intents.ts -> server/src/__tests__/already-connected-openai-prompt.test.ts
+packages/adapters/claude-local/src/server/execute.ts packages/adapters/claude-local/src/server/parse.ts -> packages/adapters/claude-local/src/server/execute.auth-classification.test.ts
+
+# The feed, badges and paged issue lists must agree about actionable work.
+server/src/services/attention.ts server/src/services/attention-source-eligibility.ts -> server/src/__tests__/execution-stage-approvals.test.ts server/src/__tests__/issue-terminal-blocker-auto-wake.test.ts server/src/__tests__/issue-blocker-cancelled.test.ts server/src/__tests__/review-attention-classification-equivalence.test.ts server/src/__tests__/attention-service-blockers-and-feed.test.ts server/src/__tests__/attention-service-confirmations.test.ts
+server/src/services/issue-participation-candidates.ts server/src/services/issue-summaries.ts server/src/services/issues.ts -> server/src/__tests__/inbox-mine-routes.test.ts server/src/__tests__/inbox-mine-candidates.test.ts server/src/__tests__/issue-summaries-routes.test.ts
+server/src/services/issue-list-candidates.ts server/src/services/issue-search-candidates.ts server/src/services/task-search-jit.ts -> server/src/__tests__/task-search-jit.test.ts
+
+# Exercise connection reuse, including cross-process locks and token renewal.
+packages/db/src/client.ts -> packages/db/src/dedicated-connection-pool.test.ts packages/db/src/dedicated-connection-admission.test.ts server/src/services/remote-workspace-migration.test.ts server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts
+server/src/services/run-mcp-servers.ts -> server/src/__tests__/run-mcp-servers.test.ts
+
+# The maintenance harness controls synthetic time. Only run the expensive
+# idle-window suite when its harness changes.
+server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts
+server/src/routes/openapi.ts server/src/routes/ai-connections.ts -> server/src/__tests__/openapi-routes.test.ts
+server/src/services/heartbeat/queue.ts -> server/src/services/heartbeat/queue.test.ts

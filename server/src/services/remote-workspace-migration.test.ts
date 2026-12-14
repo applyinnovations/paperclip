@@ -53,11 +53,15 @@ if (url && !/^remote_workspace_[a-z_]*test$/.test(new URL(url).pathname.slice(1)
 const support = url ? { supported: true } : await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("remote workspace migration", () => {
   let db: ReturnType<typeof createDb>, root: string, storage: StorageService;
+  let writerDb: ReturnType<typeof createDb>;
   const servers: Server[] = [];
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   beforeAll(async () => {
     if (url) { await applyPendingMigrations(url); db = createDb(url); }
     else { temporary = await startEmbeddedPostgresTestDatabase("workspace-migration-"); db = createDb(temporary.connectionString); }
+    // Use a separate owner to exercise Postgres queueing and pg_cancel_backend.
+    // Same-owner contenders now wait in process without occupying a backend.
+    writerDb = createDb(url ?? temporary!.connectionString);
   }, 90_000);
   afterAll(async () => { if (url) await closeRegisteredClients(url, { scope: "database" }); else await temporary?.cleanup(); });
   beforeEach(async () => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "61".repeat(32));
@@ -209,7 +213,7 @@ describe.skipIf(!support.supported)("remote workspace migration", () => {
     let entered!: () => void, release!: () => void;
     const ready = new Promise<void>(resolve => { entered = resolve; });
     const held = new Promise<void>(resolve => { release = resolve; });
-    const done = withIndependentWorkspaceSourceLocks(db, { companyId, issueIds }, async () => { entered(); await held; });
+    const done = withIndependentWorkspaceSourceLocks(writerDb, { companyId, issueIds }, async () => { entered(); await held; });
     await ready;
     return { release, done };
   }

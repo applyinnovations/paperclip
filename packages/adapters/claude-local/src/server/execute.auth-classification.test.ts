@@ -361,6 +361,14 @@ const cases: Case[] = [
     execute: { code: "claude_auth_required" },
   },
   {
+    id: "C5",
+    title: "a signal alone is not evidence of intentional cleanup",
+    stdout: jsonl(init, failure(AUTH_401, 401)),
+    exitCode: 143,
+    auth: true,
+    execute: { notAuth: true },
+  },
+  {
     id: "X3",
     title: "no result, plain 'Not logged in · Please run /login' with exit 0",
     stdout: "Not logged in · Please run /login\n",

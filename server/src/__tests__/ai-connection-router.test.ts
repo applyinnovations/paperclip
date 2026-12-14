@@ -45,6 +45,7 @@ const companyId = randomUUID(), otherCompanyId = randomUUID(), agentId = randomU
 const pluginKey = "fixture.ai-router";
 const manifest: PaperclipPluginManifestV1 = { id: pluginKey, apiVersion: 1, version: "0.1.0", displayName: "Fixture router", description: "Fixture", author: "Tests", categories: ["connector"], capabilities: ["ai.connections.route"], aiConnectionRouter: { name: "AI connection pool", description: "Use saved connections" }, entrypoints: { worker: "worker.js" } };
 let members: AiConnectionPoolMember[];
+let metered: AiConnectionPoolMember;
 const proposal = vi.fn(async (_id: string, _method: string, request: AiConnectionRouterRequest): Promise<AiConnectionRouterResult> => {
   const next = (request.memberOrder.indexOf(request.lastMemberId ?? "") + 1) % request.memberOrder.length;
   const order = request.pinnedMemberId ? [request.pinnedMemberId] : [...request.memberOrder.slice(next), ...request.memberOrder.slice(0, next)];
@@ -70,6 +71,15 @@ beforeAll(async () => {
   const accounts = aiConnectionService(db);
   const codex = await accounts.save(companyId, "alice", { provider: "openai", method: "api_key", ownership: "personal", name: "Codex", apiKey: "fixture", agentIds: [], allAgents: true }, "fixture-codex");
   const claude = await accounts.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "personal", name: "Claude", loginSessionId: "fixture", agentIds: [], allAgents: true }, "fixture-claude");
+  const subscription = await accounts.save(companyId, "alice", {
+    provider: "openai", method: "subscription", ownership: "personal", name: "Codex subscription",
+    loginSessionId: "fixture", agentIds: [], allAgents: true,
+  }, JSON.stringify({ accessToken: "fixture-subscription" }));
+  metered = {
+    id: randomUUID(),
+    binding: { mode: "delegated", provider: "openai", method: "subscription", ...subscription },
+    profile: { provider: "codex", model: "gpt-5.6-sol", effort: "low" },
+  };
   members = [
     { id: randomUUID(), binding: { mode: "delegated", provider: "openai", method: "api_key", ...codex }, profile: { provider: "codex", model: "gpt-5.6-sol", effort: "low" } },
     { id: randomUUID(), binding: { mode: "delegated", provider: "anthropic", method: "subscription", ...claude }, profile: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-5" } },
@@ -257,15 +267,26 @@ describe("durable, authorized connection routing", () => {
     try { await expect(resolve(pool.id, "revoke")).rejects.toThrow(); expect((await resolve(pool.id, "new")).memberId).toBe(members[1]!.id); }
     finally { await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, members[0]!.binding.grantId)); }
   });
+  it("does not actively probe a passive-only Claude subscription for routing", async () => {
+    const spy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected probe"));
+    try {
+      const pool = await makePool({ mode: "usage_aware", members: [members[1]!] });
+      await resolve(pool.id, "passive");
+      expect(spy).not.toHaveBeenCalled();
+      expect(proposal.mock.calls.at(-1)?.[2].candidates[0]?.usage).toMatchObject({
+        status: "unavailable", errorCode: "passive_telemetry_only", limits: [],
+      });
+    } finally { spy.mockRestore(); }
+  });
   it("never probes pure rotation, caches authorized observations, and invalidates on credential change", async () => {
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 12 } })));
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 12 } } })));
     try {
       const pure = await makePool(); await resolve(pure.id, "pure"); expect(spy).not.toHaveBeenCalled();
-      const aware = await makePool({ mode: "usage_aware", members: [members[1]!] }); await resolve(aware.id, "aware"); expect(spy).toHaveBeenCalledTimes(1); await resolve(aware.id, "aware"); expect(spy).toHaveBeenCalledTimes(1);
-      expect((await service().inspect(companyId, aware.id, "alice"))[members[1]!.id]?.checkedAt).not.toBeNull();
-      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId)); const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-      await secretService(db).rotate(ref.secretId, { value: "fixture-refreshed", preserveAiSessionEpoch: true }, { userId: "alice" });
-      expect((await service().inspect(companyId, aware.id, "alice"))[members[1]!.id]?.checkedAt).toBeNull();
+      const aware = await makePool({ mode: "usage_aware", members: [metered] }); await resolve(aware.id, "aware"); expect(spy).toHaveBeenCalledTimes(1); await resolve(aware.id, "aware"); expect(spy).toHaveBeenCalledTimes(1);
+      expect((await service().inspect(companyId, aware.id, "alice"))[metered.id]?.checkedAt).not.toBeNull();
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId)); const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
+      await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-refreshed" }), preserveAiSessionEpoch: true }, { userId: "alice" });
+      expect((await service().inspect(companyId, aware.id, "alice"))[metered.id]?.checkedAt).toBeNull();
       await resolve(aware.id, "aware"); expect(spy).toHaveBeenCalledTimes(2);
       proposal.mockResolvedValueOnce({ kind: "exhausted", retryAt: new Date(Date.now() + 60_000).toISOString(), skipped: {} });
       await expect(resolve(aware.id, "aware")).rejects.toBeInstanceOf(AiConnectionPoolExhausted);
@@ -273,70 +294,70 @@ describe("durable, authorized connection routing", () => {
     } finally { spy.mockRestore(); }
   });
   it("shares an in-flight usage observation across concurrent allocations", async () => {
-    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId));
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId));
     const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    await secretService(db).rotate(ref.secretId, { value: "fixture-shared-probe", preserveAiSessionEpoch: true }, { userId: "alice" });
+    await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-shared-probe" }), preserveAiSessionEpoch: true }, { userId: "alice" });
     const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 100));
-      return new Response(JSON.stringify({ five_hour: { utilization: 12 } }));
+      return new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 12 } } }));
     });
     try {
-      const pool = await makePool({ mode: "usage_aware", members: [members[1]!] });
+      const pool = await makePool({ mode: "usage_aware", members: [metered] });
       await Promise.all(Array.from({ length: 6 }, (_, index) => resolve(pool.id, `shared-probe-${index}`)));
       expect(fetch).toHaveBeenCalledTimes(1);
     } finally { fetch.mockRestore(); }
   });
   it("expires a usage observation at a reported reset", async () => {
-    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId));
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId));
     const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    await secretService(db).rotate(ref.secretId, { value: "fixture-reset-cache", preserveAiSessionEpoch: true }, { userId: "alice" });
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 12, resets_at: new Date(Date.now() + 200).toISOString() } })));
+    await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-reset-cache" }), preserveAiSessionEpoch: true }, { userId: "alice" });
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 12, reset_at: new Date(Date.now() + 200).toISOString() } } })));
     try {
-      const pool = await makePool({ mode: "usage_aware", members: [members[1]!] }); await resolve(pool.id, "reset-cache"); expect(spy).toHaveBeenCalledTimes(1);
+      const pool = await makePool({ mode: "usage_aware", members: [metered] }); await resolve(pool.id, "reset-cache"); expect(spy).toHaveBeenCalledTimes(1);
       await new Promise(resolve => setTimeout(resolve, 250)); await resolve(pool.id, "reset-cache"); expect(spy).toHaveBeenCalledTimes(2);
     } finally { spy.mockRestore(); }
   });
   it("treats unfinished probes as unknown within the shared selection budget", async () => {
-    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId));
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId));
     const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    await secretService(db).rotate(ref.secretId, { value: "fixture-slow-probe", preserveAiSessionEpoch: true }, { userId: "alice" });
+    await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-slow-probe" }), preserveAiSessionEpoch: true }, { userId: "alice" });
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
-    try { const pool = await makePool({ mode: "usage_aware", members: [members[1]!] }); const start = Date.now(); expect((await resolve(pool.id, "slow-probe")).memberId).toBe(members[1]!.id); expect(Date.now() - start).toBeLessThan(20_000); expect(proposal.mock.calls.at(-1)?.[2].candidates[0]?.usage).toBeUndefined(); }
+    try { const pool = await makePool({ mode: "usage_aware", members: [metered] }); const start = Date.now(); expect((await resolve(pool.id, "slow-probe")).memberId).toBe(metered.id); expect(Date.now() - start).toBeLessThan(20_000); expect(proposal.mock.calls.at(-1)?.[2].candidates[0]?.usage).toBeUndefined(); }
     finally { spy.mockRestore(); }
   }, 25_000);
   it("shares one cached usage check between the usage route and pool routing", async () => {
-    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId));
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId));
     const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    await secretService(db).rotate(ref.secretId, { value: "fixture-route-shared", preserveAiSessionEpoch: true }, { userId: "alice" });
+    await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-route-shared" }), preserveAiSessionEpoch: true }, { userId: "alice" });
     const app = express(); app.use(express.json());
     app.use((req, _res, next) => { req.actor = { type: "board", userId: "alice", source: "session", companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: "member" }] } as unknown as typeof req.actor; next(); });
     app.use("/api", aiConnectionRoutes(db)); app.use(errorHandler);
-    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ five_hour: { utilization: 12 } })));
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 12 } } })));
     try {
-      const url = `/api/companies/${companyId}/ai-connections/${members[1]!.binding.connectionId}/usage?grantId=${members[1]!.binding.grantId}`;
+      const url = `/api/companies/${companyId}/ai-connections/${metered.binding.connectionId}/usage?grantId=${metered.binding.grantId}`;
       const direct = await request(app).get(url);
       expect(direct.status).toBe(200); expect(direct.body.status).toBe("ok"); expect(spy).toHaveBeenCalledTimes(1);
       expect((await request(app).get(url)).body.checkedAt).toBe(direct.body.checkedAt);
-      const pool = await makePool({ mode: "usage_aware", members: [members[1]!] }); await resolve(pool.id, "route-shared");
+      const pool = await makePool({ mode: "usage_aware", members: [metered] }); await resolve(pool.id, "route-shared");
       expect(spy).toHaveBeenCalledTimes(1);
       expect(proposal.mock.calls.at(-1)?.[2].candidates[0]?.usage?.checkedAt).toBe(direct.body.checkedAt);
-      expect((await service().inspect(companyId, pool.id, "alice"))[members[1]!.id]?.checkedAt).toBe(direct.body.checkedAt);
+      expect((await service().inspect(companyId, pool.id, "alice"))[metered.id]?.checkedAt).toBe(direct.body.checkedAt);
     } finally { spy.mockRestore(); }
   });
   it("keeps a throttled usage check unknown to the policy and backs it off", async () => {
-    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, members[1]!.binding.grantId));
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, metered.binding.grantId));
     const ref = grant!.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    await secretService(db).rotate(ref.secretId, { value: "fixture-throttled", preserveAiSessionEpoch: true }, { userId: "alice" });
+    await secretService(db).rotate(ref.secretId, { value: JSON.stringify({ accessToken: "fixture-throttled" }), preserveAiSessionEpoch: true }, { userId: "alice" });
     const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}", { status: 429, headers: { "Retry-After": "120" } }));
     try {
-      const pool = await makePool({ mode: "usage_aware", members: [members[1]!] });
+      const pool = await makePool({ mode: "usage_aware", members: [metered] });
       const before = Date.now();
-      expect((await resolve(pool.id, "throttled-1")).memberId).toBe(members[1]!.id);
+      expect((await resolve(pool.id, "throttled-1")).memberId).toBe(metered.id);
       const usage = proposal.mock.calls.at(-1)?.[2].candidates[0]?.usage;
       // A throttled check is neither zero usage nor exhaustion: no limits, an explicit retry time.
       expect(usage).toMatchObject({ status: "error", errorCode: "rate_limited", limits: [], overage: null });
       expect(Date.parse(usage!.retryAt!)).toBeGreaterThanOrEqual(before + 120_000);
-      expect((await resolve(pool.id, "throttled-2")).memberId).toBe(members[1]!.id);
+      expect((await resolve(pool.id, "throttled-2")).memberId).toBe(metered.id);
       expect(spy).toHaveBeenCalledTimes(1);
     } finally { spy.mockRestore(); }
   });

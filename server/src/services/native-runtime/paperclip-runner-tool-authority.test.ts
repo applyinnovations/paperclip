@@ -1,4 +1,5 @@
 import { taskHistoryReadsForRun } from "../queued-comment-delivery.js";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -90,6 +91,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runtimeConfig: { token: "must-not-leak" },
       status: "active",
     });
+    await grantTaskAssignment(db, companyId, agentId);
     await db.insert(issues).values({
       id: issueId,
       companyId,

@@ -1,0 +1,29 @@
+# Restore the local and nightly regression suite after the upstream intake
+
+- Branch: `fix/restore-paperclip-test-suite`
+- Upstream status: Not yet offered
+- Disposition: keep-minimal
+
+The intake changed the contracts used by the test fixtures. Direct agent
+inserts skip lifecycle grants. Grant assignment only to the actors that need
+it, and keep the denial cases for scoped and protected targets. Check the
+board-only stage removal lock, the separate delivery hand-back, and one
+notice per failed run on a shared recovery action. Simulate usage probes
+only for active providers. Keep host configuration and shell diagnostics
+out of the sandbox fixtures.
+
+Preserve agent-owned blocker routing from
+`app-2066-route-agent-owned-terminal-blockers-to-the-manager.md`. Restore
+cancelled-blocker notices, automatic wake suppression and pending human
+review actions. Apply the same inbox eligibility before pagination and when
+counting. Extend `app-2968-task-search-jit-off.md` to the candidate search
+statement. Give each checkout of a shared database connection its requested
+application name and clear the label before reuse.
+
+Keep token renewals separate when an MCP server changes its upstream or
+OAuth configuration. Record the bulk usage endpoint in OpenAPI. Keep the
+shared Claude login guard and distinguish an explicit provider 401 before
+terminal cleanup from unrelated process deaths.
+
+The test map covers the cross-module behaviour that changed-file selection
+missed. Recheck these fixtures and remove superseded changes on intake.

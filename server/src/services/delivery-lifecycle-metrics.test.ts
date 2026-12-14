@@ -1,3 +1,4 @@
+import { PgDialect } from "drizzle-orm/pg-core";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -157,18 +158,9 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
   ],
 };
 
-function sqlText(query: { queryChunks: unknown[] }): string {
-  return query.queryChunks
-    .map((chunk) => {
-      if (typeof chunk === "object" && chunk !== null && "value" in chunk) {
-        return (chunk as { value: string[] }).value.join("");
-      }
-      if (typeof chunk === "object" && chunk !== null && "queryChunks" in chunk) {
-        return sqlText(chunk as { queryChunks: unknown[] });
-      }
-      return "";
-    })
-    .join("");
+const dialect = new PgDialect();
+function sqlText(query: Parameters<PgDialect["sqlToQuery"]>[0]) {
+  return dialect.sqlToQuery(query).sql;
 }
 
 describe("delivery lifecycle metrics", () => {
@@ -251,8 +243,8 @@ describe("delivery lifecycle metrics", () => {
 
   it("derives each agent's cap from parseHeartbeatPolicy, including concurrency windows and provider overrides", async () => {
     const fakeDb = {
-      execute: vi.fn(async (q: unknown) => {
-        const text = JSON.stringify(q);
+      execute: vi.fn(async (q: Parameters<typeof sqlText>[0]) => {
+        const text = sqlText(q);
         if (!text.includes("runtime_config")) return [];
         return [
           {
@@ -551,7 +543,7 @@ describe("delivery lifecycle metrics", () => {
   });
 
   it("approval SQL measures waits from stage entry and uses append-only decision sources", () => {
-    const pending = sqlText(APPROVALS_PENDING_QUERY as never);
+    const pending = sqlText(APPROVALS_PENDING_QUERY);
     expect(pending).toContain("issues.status = 'in_review'");
     expect(pending).toContain("issues.execution_state->'currentParticipant'->>'type' = 'user'");
     expect(pending).toContain("'approval.resubmitted'");
@@ -560,7 +552,7 @@ describe("delivery lifecycle metrics", () => {
     expect(pending).toContain("entry.details->'executionState'->>'currentStageId'");
     expect(pending).not.toMatch(/issues\.created_at/);
 
-    const decisions = sqlText(APPROVAL_DECISIONS_QUERY as never);
+    const decisions = sqlText(APPROVAL_DECISIONS_QUERY);
     expect(decisions).toContain("FROM issue_execution_decisions d");
     expect(decisions).toContain("d.actor_user_id IS NOT NULL");
     expect(decisions).toContain("al.action IN ('approval.approved', 'approval.rejected', 'approval.revision_requested')");
