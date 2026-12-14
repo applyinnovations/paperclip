@@ -54,3 +54,5 @@ Not done: the pre-dispatch retry classification in `run-completion.ts` applies o
 - `native-runtime/paperclip-runner-tool-authority.ts`: a `runMcpTools` binding field, used beside each existing `assignedMcpTools` check (the argument-variant bypass, the Grok first-party refusal, execute, `read_tool_result`, close), and a private `#optionalCatalogs` that chooses direct or on-demand delivery for both catalogs in `definitions()`.
 - `execution-preparation-timing.ts`: the phase names `run_mcp` and `execution.run_mcp_probe`.
 - Upstream test files: three native cases appended to the run-MCP `describe` in `heartbeat/runtime-execution.test.ts`, and two cases in `paperclip-runner-tool-authority.test.ts` (relay and ownership; a 255-tool run-MCP catalog beside built-ins and assigned tools under a reserved attachment budget).
+
+Fixture hygiene (APP-2984): replaced deployment-specific OIDC token URL fixtures in `server/src/__tests__/run-mcp-servers.test.ts` with generic RFC 2606 `.invalid` placeholders while preserving all proxy and security boundary assertions.

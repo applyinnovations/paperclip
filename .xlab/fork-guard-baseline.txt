@@ -1,0 +1,13 @@
+# Full-tree deployment-name baseline for .xlab/fork_guard.py.
+# Read from the target branch (xlab) during `fork_guard.py check`, so a pull
+# request cannot loosen the baseline it is held to.
+#
+# Each non-comment line records one allowed legacy match outside .xlab/,
+# .tekton/ and OWNERS that does not come from upstream:
+#
+#   line <path>: <exact trimmed line>
+#   path <path>
+#
+# Keep this file empty: carried patches must be generic and free of
+# deployment-specific names. Any full-tree match not listed here fails
+# `fork_guard.py check` and `fork_guard.py report --check`.
