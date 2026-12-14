@@ -1,11 +1,14 @@
+import * as connections from "./ai-connections.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   aiUsagePollerConfigFromEnv,
+  startConfiguredAiUsagePoller,
   createAiUsagePoller,
   DEFAULT_AI_USAGE_POLL_INITIAL_DELAY_MS,
   DEFAULT_AI_USAGE_POLL_INTERVAL_MS,
   type AiUsagePollTarget,
 } from "./ai-usage-poller.js";
+import { logger } from "../middleware/logger.js";
 import { createAiUsageStore } from "./ai-usage-store.js";
 
 function target(overrides: Partial<AiUsagePollTarget> = {}): AiUsagePollTarget {
@@ -23,7 +26,15 @@ function target(overrides: Partial<AiUsagePollTarget> = {}): AiUsagePollTarget {
   };
 }
 
+function mockInventory() {
+  const db = {} as Parameters<typeof startConfiguredAiUsagePoller>[0];
+  const service = connections.aiConnectionService(db);
+  vi.spyOn(connections, "aiConnectionService").mockReturnValue(service);
+  return { db, service };
+}
+
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -128,6 +139,63 @@ describe("ai-usage-poller", () => {
     releaseFirst();
     await expect(first).resolves.toBe(true);
     expect(poller.isRunning).toBe(false);
+  });
+
+  it("logs safe inventory errors at startup and during polling", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const failure = Object.assign(new Error("Authorization: secret"), { code: "ECONNREFUSED" });
+    const { db, service } = mockInventory();
+    vi.spyOn(service, "listUsageTargets").mockRejectedValue(failure);
+    await startConfiguredAiUsagePoller(db, { NODE_ENV: "test", PAPERCLIP_AI_USAGE_STATE_DIR: "unused" });
+    await createAiUsagePoller({
+      loadTargets: async () => { throw failure; }, probeTarget: async () => {},
+    }).pollOnce();
+    const fields = { causeName: "Error", causeCode: "ECONNREFUSED" };
+    expect(warn).toHaveBeenCalledWith(fields, "AI usage inventory unavailable at startup");
+    expect(warn).toHaveBeenCalledWith(fields, "background AI usage poll failed to list connections");
+  });
+
+  it("leaves cached and fresh service results to the service logger", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const { db, service } = mockInventory();
+    const t = target();
+    const metadata = { provider: t.provider, method: t.method };
+    type Target = Awaited<ReturnType<typeof service.listUsageTargets>>[number];
+    const row = {} as Target["row"]; // Only the mocked probe consumes the database row.
+    vi.spyOn(service, "listUsageTargets").mockResolvedValue([{ ...t, metadata, row }]);
+    const probe = vi.spyOn(service, "probeBackgroundUsageTarget").mockResolvedValue({
+      ...t, status: "error", errorCode: "provider_unavailable", checkedAt: new Date().toISOString(),
+      limits: [], overage: null, planType: null, source: null,
+    });
+    const poller = await startConfiguredAiUsagePoller(db, { PAPERCLIP_AI_USAGE_POLL_INITIAL_DELAY_MS: "0" });
+    try {
+      await vi.advanceTimersByTimeAsync(DEFAULT_AI_USAGE_POLL_INTERVAL_MS);
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(warn).not.toHaveBeenCalled();
+    } finally { await poller?.stop(); }
+  });
+
+  it("reports custom returned and thrown failures once each and ignores skipped checks", async () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const poller = createAiUsagePoller({
+      store: createAiUsageStore(),
+      loadTargets: async () => [target()],
+      probeTarget: vi.fn().mockResolvedValueOnce({ status: "error", errorCode: "invalid_response", message: "secret" })
+        .mockRejectedValueOnce(new TypeError("Authorization: secret"))
+        .mockResolvedValueOnce({ status: "unsupported", errorCode: "unsupported" })
+        .mockResolvedValueOnce({ status: "unavailable", errorCode: "connection_unavailable" })
+        .mockResolvedValueOnce({ status: "unavailable", errorCode: "passive_telemetry_only" }),
+    });
+    for (let i = 0; i < 5; i++) await poller.pollOnce();
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      provider: "openrouter", method: "api_key", companySlug: "app", connectionId: "conn-1", grantId: "grant-1",
+      checkKind: "background", status: "error", errorCode: "invalid_response",
+    }), "AI usage check failed");
+    expect(warn).toHaveBeenNthCalledWith(2, expect.objectContaining({ causeName: "TypeError", connectionId: "conn-1" }),
+      "background AI usage poll failed for connection");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("secret");
   });
 
   it("isolates per-connection errors, logs them, and records failures in aiUsageStore", async () => {

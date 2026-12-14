@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
 
 function fixture(body: unknown, status = 200) {
   return vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(body), { status }));
@@ -101,11 +101,38 @@ describe("connection usage probes", () => {
     [401, "unavailable", "authentication_required"], [403, "unavailable", "permission_denied"],
     [429, "error", "rate_limited"], [503, "error", "provider_unavailable"],
   ])("does not misreport HTTP %s as exhausted subscription capacity", async (status, expected, code) => {
-    const result = await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, {
+    const result = await probeAiConnectionUsageDetailed({ provider: "xai", method: "subscription" }, grokAuth, {
       request: fixture({ error: "echoed-credential-secret" }, status as number),
     });
-    expect(result).toMatchObject({ status: expected, errorCode: code, limits: [], overage: null });
-    expect(JSON.stringify(result)).not.toContain("echoed-credential-secret");
+    expect(result.httpStatus).toBe(status);
+    expect(result.usage).not.toHaveProperty("httpStatus");
+    expect(result.usage).toMatchObject({ status: expected, errorCode: code, limits: [], overage: null });
+    expect(JSON.stringify(result)).not.toMatch(/echoed-credential-secret|grok-selected-secret|Authorization/);
+  });
+  it.each([
+    { name: "TimeoutError", code: "ETIMEDOUT" },
+    { name: "AbortError", code: "ABORT_ERR" },
+    { name: "TypeError", code: "ECONNREFUSED" },
+  ])("retains only safe network diagnostics for $name", async ({ name, code }) => {
+    const error = Object.assign(new Error("Authorization: secret"), { name,
+      ...(name === "TypeError" ? { cause: { code } } : { code }) });
+    const request = vi.fn<typeof fetch>().mockRejectedValue(error);
+    const result = await probeAiConnectionUsageDetailed({ provider: "openrouter", method: "api_key" }, "token", { request });
+    expect(result).toMatchObject({ causeName: name, causeCode: code, usage: { errorCode: "provider_unavailable" } });
+    expect(JSON.stringify(result)).not.toContain("Authorization: secret");
+    expect(result.usage).not.toHaveProperty("causeCode");
+  });
+  it("discards arbitrary exception fields and malformed response text", async () => {
+    const request = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce({ name: "owner@example.test", code: "SECRET", message: "Authorization: secret" })
+      .mockResolvedValueOnce(new Response("echoed-credential-secret"));
+    for (const errorCode of ["provider_unavailable", "invalid_response"]) {
+      const result = await probeAiConnectionUsageDetailed({ provider: "openrouter", method: "api_key" }, "token", { request });
+      expect(result.usage.errorCode).toBe(errorCode);
+      expect(result.causeCode ?? null).toBeNull();
+      expect(result.causeName ?? null).toBeNull();
+      expect(JSON.stringify(result)).not.toMatch(/@|secret|Authorization/i);
+    }
   });
   it.each([{}, [], { config: { creditUsagePercent: -1 } }, { config: { creditUsagePercent: "100" } }])("fails closed on missing or malformed limits: %j", async body => {
     expect(await probeAiConnectionUsage({ provider: "xai", method: "subscription" }, grokAuth, { request: fixture(body) })).toMatchObject({ status: "error", errorCode: "invalid_response" });

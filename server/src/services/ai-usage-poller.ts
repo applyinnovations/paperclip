@@ -7,9 +7,10 @@
  * Paperclip Runner telemetry (and manual on-demand checks for OpenAI).
  */
 import type { Db } from "@paperclipai/db";
-import { supportsBackgroundAiUsagePolling, type AiAuthMethod, type AiProvider } from "@paperclipai/shared";
+import { supportsBackgroundAiUsagePolling, type AiAuthMethod, type AiConnectionUsage, type AiProvider } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { aiConnectionService } from "./ai-connections.js";
+import { usageErrorDiagnostics } from "./ai-connection-usage.js";
+import { aiConnectionService, warnUsageCheckFailure } from "./ai-connections.js";
 import { startUsageCheckpoint } from "./ai-usage-checkpoint.js";
 import { aiUsageStore, type AiUsageStore } from "./ai-usage-store.js";
 
@@ -60,7 +61,8 @@ export interface AiUsagePollTarget {
 
 export interface AiUsagePollerOptions<T extends AiUsagePollTarget = AiUsagePollTarget> {
   loadTargets: () => Promise<readonly T[]>;
-  probeTarget: (target: T) => Promise<unknown>;
+  /** Return usage for poller warnings, or void when the probe handles its own observations. */
+  probeTarget: (target: T) => Promise<AiConnectionUsage | void>;
   store?: AiUsageStore;
   intervalMs?: number;
   initialDelayMs?: number;
@@ -93,9 +95,13 @@ export function createAiUsagePoller<T extends AiUsagePollTarget = AiUsagePollTar
   const onError = options.onError ?? ((err: unknown, target?: T) => {
     logger.warn(
       {
-        err,
+        ...usageErrorDiagnostics(err),
         ...(target ? {
           provider: target.provider,
+          method: target.method,
+          checkKind: "background",
+          status: "error",
+          errorCode: "provider_unavailable",
           connectionId: target.connectionId,
           grantId: target.grantId,
           companySlug: target.companySlug,
@@ -124,7 +130,8 @@ export function createAiUsagePoller<T extends AiUsagePollTarget = AiUsagePollTar
       if (stopped) break;
       if (!isTargetPollable(target)) continue;
       try {
-        await options.probeTarget(target);
+        const usage = await options.probeTarget(target);
+        if (usage) warnUsageCheckFailure(target, target.companySlug, "background", usage);
       } catch (err) {
         onError(err, target);
         try {
@@ -225,13 +232,14 @@ export async function startConfiguredAiUsagePoller(
 
   if (directory) {
     try { await loadTargets(); }
-    catch { logger.warn("AI usage inventory unavailable at startup"); }
+    catch (err) { logger.warn(usageErrorDiagnostics(err), "AI usage inventory unavailable at startup"); }
   }
   const poller = config ? createAiUsagePoller({
     intervalMs: config.intervalMs,
     initialDelayMs: config.initialDelayMs,
     loadTargets,
-    probeTarget: target => service.probeBackgroundUsageTarget(target),
+    // The service logs inside observe(). Its return value can be a cached failure.
+    probeTarget: async target => { await service.probeBackgroundUsageTarget(target); },
   }) : null;
   poller?.start();
   if (config) logger.info(config, "background AI usage poller started");
