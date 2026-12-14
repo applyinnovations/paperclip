@@ -99,6 +99,7 @@ import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
+const PENDING_HEARTBEAT_RUN_STATUSES = ["queued", "scheduled_retry"];
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const MAX_CATCH_UP_RUNS = 25;
 const MAX_ROUTINE_REVISIONS = 100;
@@ -1666,6 +1667,68 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  async function findPendingExecutionIssue(
+    routine: typeof routines.$inferSelect,
+    executor: Db = db,
+    dispatchFingerprint?: string | null,
+    origin?: { kind: string; id: string | null; allowLegacyDefault?: boolean },
+  ): Promise<{ issue: typeof issues.$inferSelect; hasLiveRun: boolean } | null> {
+    const fingerprintCondition = routineExecutionFingerprintCondition(dispatchFingerprint, origin?.allowLegacyDefault);
+    const originKind = origin?.kind ?? "routine_execution";
+    const originId = origin?.id ?? routine.id;
+    const baseConditions = [
+      eq(issues.companyId, routine.companyId),
+      eq(issues.originKind, originKind),
+      eq(issues.originId, originId),
+      visibleIssueCondition(),
+      ...(fingerprintCondition ? [fingerprintCondition] : []),
+    ];
+    const hasHeartbeatRunWithStatus = (statuses: readonly string[]) => sql`exists (
+      select 1 from ${heartbeatRuns} hr
+      where hr.company_id = ${issues.companyId}
+        and hr.status in (${sql.join(statuses.map((status) => sql`${status}`), sql`, `)})
+        and (
+          hr.id = ${issues.executionRunId}
+          or hr.issue_id = ${issues.id}
+          or hr.context_snapshot ->> 'issueId' = cast(${issues.id} as text)
+        )
+    )`;
+
+    const queuedIssue = await executor
+      .select()
+      .from(issues)
+      .where(
+        and(
+          ...baseConditions,
+          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          sql`not ${hasHeartbeatRunWithStatus(["running"])}`,
+          hasHeartbeatRunWithStatus(PENDING_HEARTBEAT_RUN_STATUSES),
+        ),
+      )
+      .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (queuedIssue) return { issue: queuedIssue, hasLiveRun: true };
+
+    const orphanedTodoIssue = await executor
+      .select()
+      .from(issues)
+      .where(
+        and(
+          ...baseConditions,
+          eq(issues.status, "todo"),
+          isNotNull(issues.assigneeAgentId),
+          sql`not ${hasHeartbeatRunWithStatus(LIVE_HEARTBEAT_RUN_STATUSES)}`,
+        ),
+      )
+      .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (orphanedTodoIssue) return { issue: orphanedTodoIssue, hasLiveRun: false };
+
+    return null;
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -1836,11 +1899,13 @@ export function routineService(
       : "routine_execution";
     const issueOriginId = managedIssueTemplate?.originId ?? input.routine.id;
     const issueBillingCode = managedIssueTemplate?.billingCode ?? null;
-    const creationRunFingerprint = input.createdByRunId
-      ?? (input.actor?.agentId || input.source === "api" ? "unknown" : null);
+    const isCoalesceIfPending = input.routine.concurrencyPolicy === "coalesce_if_pending";
+    const creationRunFingerprint = isCoalesceIfPending
+      ? null
+      : (input.createdByRunId ?? (input.actor?.agentId || input.source === "api" ? "unknown" : null));
     const dispatchFingerprint = createRoutineDispatchFingerprint({
       ...(creationRunFingerprint ? { createdByRunId: creationRunFingerprint } : {}),
-      payload: triggerPayload,
+      payload: isCoalesceIfPending ? null : triggerPayload,
       projectId,
       projectWorkspaceId,
       assigneeAgentId,
@@ -1980,28 +2045,73 @@ export function routineService(
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
-        const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
-          kind: issueOriginKind,
-          id: issueOriginId,
-          allowLegacyDefault: !creationRunFingerprint,
-        });
-        if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
-          const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
-          const updated = await finalizeRun(createdRun.id, {
-            status,
-            linkedIssueId: activeIssue.id,
-            coalescedIntoRunId: activeIssue.originRunId,
-            completedAt: triggeredAt,
-          }, txDb);
-          await updateRoutineTouchedState({
-            routineId: input.routine.id,
-            triggerId: input.trigger?.id ?? null,
-            triggeredAt,
-            status,
-            issueId: activeIssue.id,
-            nextRunAt,
-          }, txDb);
-          return updated ?? createdRun;
+        if (isCoalesceIfPending) {
+          const pendingIssue = await findPendingExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+            allowLegacyDefault: true,
+          });
+          if (pendingIssue) {
+            if (!pendingIssue.hasLiveRun) {
+              try {
+                await queueIssueAssignmentWakeup({
+                  heartbeat,
+                  issue: pendingIssue.issue,
+                  reason: "issue_assigned",
+                  mutation: "coalesce",
+                  contextSource: "routine.dispatch",
+                  responsibleUserId: pendingIssue.issue.responsibleUserId ?? responsibleUserId,
+                  requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
+                  requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+                  requestedByActorCompanyId: interactionActorCompanyId,
+                  rethrowOnError: true,
+                });
+              } catch (wakeError) {
+                if (!classifyRoutineDispatchRefusal(wakeError, { source: input.source, triggeredAt, nextRunAt })) {
+                  throw wakeError;
+                }
+              }
+            }
+            const updated = await finalizeRun(createdRun.id, {
+              status: "coalesced",
+              linkedIssueId: pendingIssue.issue.id,
+              coalescedIntoRunId: pendingIssue.issue.originRunId,
+              completedAt: triggeredAt,
+            }, txDb);
+            await updateRoutineTouchedState({
+              routineId: input.routine.id,
+              triggerId: input.trigger?.id ?? null,
+              triggeredAt,
+              status: "coalesced",
+              issueId: pendingIssue.issue.id,
+              nextRunAt,
+            }, txDb);
+            return updated ?? createdRun;
+          }
+        } else {
+          const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+            kind: issueOriginKind,
+            id: issueOriginId,
+            allowLegacyDefault: !creationRunFingerprint,
+          });
+          if (activeIssue && input.routine.concurrencyPolicy !== "always_enqueue") {
+            const status = input.routine.concurrencyPolicy === "skip_if_active" ? "skipped" : "coalesced";
+            const updated = await finalizeRun(createdRun.id, {
+              status,
+              linkedIssueId: activeIssue.id,
+              coalescedIntoRunId: activeIssue.originRunId,
+              completedAt: triggeredAt,
+            }, txDb);
+            await updateRoutineTouchedState({
+              routineId: input.routine.id,
+              triggerId: input.trigger?.id ?? null,
+              triggeredAt,
+              status,
+              issueId: activeIssue.id,
+              nextRunAt,
+            }, txDb);
+            return updated ?? createdRun;
+          }
         }
 
         try {
