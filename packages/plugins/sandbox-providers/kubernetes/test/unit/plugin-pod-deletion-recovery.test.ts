@@ -402,7 +402,11 @@ import plugin from "../../src/plugin.js";
 import { SANDBOX_LOST_MARKER } from "../../src/pod-identity.js";
 import { SANDBOX_KEEPER_COMMAND, SANDBOX_PRESTOP_SCRIPT, SANDBOX_RELEASE_GRACE_SEC } from "../../src/sandbox-prestop.js";
 
-const CONFIG = { inCluster: true, backend: "sandbox-cr", companySlug: "test-co" };
+const CONFIG = {
+  inCluster: true, backend: "sandbox-cr", companySlug: "test-co",
+  egressMode: "proxy",
+  egressProxy: { url: "http://proxy:3128", enforcement: "observe" },
+};
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, {
