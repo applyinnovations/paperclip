@@ -167,7 +167,10 @@ def route_tests(files, repo_root=REPO_ROOT):
             continue
 
         if rel.startswith("packages/paperclip-runner/"):
-            routed["runner_pkg"].append(rel)
+            if rel.endswith(".mjs") and NODE_TEST_IMPORT_RE.search(full.read_text(encoding="utf-8")):
+                routed["root_node"].append(rel)
+            else:
+                routed["runner_pkg"].append(rel)
             continue
 
         if rel.startswith("tests/runner-e2e/"):

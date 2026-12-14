@@ -54,9 +54,8 @@ SERVER_PREPARE_RUNNER_PREFIX = "pnpm run prepare:runner-vendor && "
 # - skills/ holds runtime markdown skills and standalone helper scripts read
 #   from disk at runtime (and copied into packages only during release.sh); no
 #   workspace typecheck or build reads skills/ (packages/skills-catalog/ is a
-#   workspace package and scopes normally; runner capability-contract drift on
-#   skills/paperclip/ stays covered by nightly test-full without forcing a cold
-#   Rust build on skill-doc edits). Any tests edited alongside docker/ or
+#   workspace package and scopes normally. Mapped skill docs run the Node
+#   capability checks without compiling Rust). Any tests edited alongside docker/ or
 #   skills/ still run in scoped mode.
 # - announcements/ is deliberately absent: ui/src/lib/announcement-preview.ts
 #   imports an asset from it with ?raw, so changes there fall through to the
@@ -198,7 +197,8 @@ UI_SHARED_WITH_SERVER_FILES = frozenset({
 
 # Test path patterns that require the compiled native paperclip-runnerd binary.
 RUNNER_BINARY_TEST_RE = re.compile(
-    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd)"
+    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd"
+    r"|/runner-api\.integration\.test\.ts$)"
 )
 
 
@@ -462,7 +462,11 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
     needs_runner_ts_deps = RUNNER_PACKAGE in deps_needed
     needs_runner_rust = (
         RUNNER_PACKAGE in affected
-        or any(RUNNER_BINARY_TEST_RE.search(t) for t in selected_tests)
+        or any(
+            RUNNER_BINARY_TEST_RE.search(t)
+            for t in selected_tests
+            if t != "packages/paperclip-runner/test/capability-contract.test.mjs"
+        )
     )
 
     reason_parts = []
