@@ -103,10 +103,30 @@ spec:
           # not xlab.
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/xlab:refs/remotes/origin/ci-base
+          # Fail fast before Nix evaluation or pnpm install on:
+          #   1. Automated Paperclip WIP autosave commits (workspace-wip-persistence.ts),
+          #      which must exit non-zero so WIP never passes the required merge gate.
+          #   2. Stale pre-Phase-1/2 PR branches lacking .xlab/ci_scope.py or
+          #      merge-base scoping in .xlab/ci.sh (which otherwise diff against
+          #      post-checkpoint xlab and burn until the 145m timeout).
           # timeout(1) bounds the run itself (124 when it stops it); the pod's
           # wait for room does not count against it.
           - name: SCRIPT
             value: |-
+              head_subject="$(git log -1 --format=%s HEAD 2>/dev/null || true)"
+              head_message="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+              if printf '%s\n' "$head_subject" | grep -E '^wip\([^)]+\): persist uncommitted work( \(.+\))?$' >/dev/null ||
+                printf '%s\n' "$head_message" | grep -F 'Paperclip committed this automatically so the worktree can be evicted from local disk and restored from GitHub.' >/dev/null; then
+                echo "error: HEAD is an automated Paperclip WIP autosave commit (${head_subject})" >&2
+                echo "error: skipping full test-affected to save CI compute on unfinished work; push a real commit or squash/replace the WIP commit to run full checks" >&2
+                exit 1
+              fi
+              if [ ! -f .xlab/ci_scope.py ] || [ ! -f .xlab/ci.sh ] ||
+                ! grep -E '^([[:space:]]*|[[:space:]]*[^#[:space:]].*)git merge-base[[:space:]]+"?\$[{]?CI_BASE_REF[}]?"?[[:space:]]+HEAD' .xlab/ci.sh >/dev/null; then
+                echo "error: this PR branch predates change-scoped CI (.xlab/ci_scope.py and git merge-base scoping in .xlab/ci.sh)" >&2
+                echo "error: rebase onto or merge origin/xlab so test-affected can run scoped checks" >&2
+                exit 1
+              fi
               CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 145m \
                 nix develop path:./.xlab --command .xlab/ci.sh || {
                 status=$?
