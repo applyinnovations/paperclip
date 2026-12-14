@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { createPublicKey, verify } from "node:crypto";
 import { Router, type Request as ExpressRequest, type Response as ExpressResponse } from "express";
 import type { Db } from "@paperclipai/db";
@@ -146,11 +147,15 @@ export function fitInspectionResponse(
   operation: InspectionQuery["operation"],
   offset: number,
   maxBytes = MAX_INSPECTION_RESPONSE_BYTES,
+  reportCount?: (count: number) => void,
 ): string | null {
   const body = JSON.stringify(result);
-  if (Buffer.byteLength(body) <= maxBytes) return body;
-  if (operation !== "list") return null;
   const page = result as { items?: unknown; nextOffset?: unknown } | null;
+  if (Buffer.byteLength(body) <= maxBytes) {
+    if (operation === "list" && Array.isArray(page?.items)) reportCount?.(page.items.length);
+    return body;
+  }
+  if (operation !== "list") return null;
   if (!page || !Array.isArray(page.items) || page.items.length < 2) return null;
   const items = page.items;
   let low = 0;
@@ -166,6 +171,7 @@ export function fitInspectionResponse(
       high = count - 1;
     }
   }
+  if (fitted) reportCount?.(low);
   return fitted;
 }
 
@@ -208,6 +214,12 @@ export function customerSuccessRoutes(db: Db, storage: StorageService, options: 
     )
       throw forbidden("Inspection trust is invalid");
     const permit = verifyInspectionPermit(token, JSON.parse(rawKeys), stackId);
+    describeDownload(res, {
+      subject: permit.sub, agentId: permit.agentId, runId: permit.runId,
+      companyId: permit.query.companyId, objectId: permit.query.resourceId,
+      issueId: permit.query.resource === "tasks" || permit.query.operation.startsWith("files.")
+        ? permit.query.resourceId : null,
+    });
     let query;
     try {
       query = parseInspectionQuery(req.body);
@@ -231,7 +243,8 @@ export function customerSuccessRoutes(db: Db, storage: StorageService, options: 
     });
     if (!consumed.ok) throw forbidden("Inspection permit could not be consumed");
     const result = await readCustomerSuccessResource(db, storage, query, options);
-    const body = fitInspectionResponse(result, query.operation, query.offset ?? 0);
+    const body = fitInspectionResponse(result, query.operation, query.offset ?? 0, MAX_INSPECTION_RESPONSE_BYTES,
+      objectCount => describeDownload(res, { objectCount }));
     if (body === null)
       throw unprocessable("Inspection response is too large; use pagination or a byte range");
     res.type("application/json").send(body);

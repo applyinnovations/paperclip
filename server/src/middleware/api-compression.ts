@@ -1,3 +1,4 @@
+import { describeDownload } from "./download-context.js";
 import type { RequestHandler } from "express";
 import { promisify } from "node:util";
 import { deflate, gzip } from "node:zlib";
@@ -211,6 +212,7 @@ export function apiCompression(options: ApiCompressionOptions = {}): RequestHand
             ? await gzipAsync(body)
             : await deflateAsync(body);
           res.vary("Accept-Encoding");
+          describeDownload(res, { serializedBytes: body.length });
           res.setHeader("Content-Encoding", selectedEncoding);
           res.setHeader("Content-Length", String(compressed.length));
           weakenStrongEtag(res);

@@ -81,6 +81,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import { startDownloadAuditHeartbeat } from "./middleware/download-audit.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import type { OidcDiscoveryRetry } from "./auth/oidc.js";
 import { registerOidcDiscoveryWork } from "./auth/oidc-discovery-work.js";
@@ -1593,6 +1594,7 @@ async function startServerWithDatabaseTeardown(
     }));
   });
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
+  server.once("close", startDownloadAuditHeartbeat());
   const oidcDiscoveryWork = oidcDiscoveryRetry ? registerOidcDiscoveryWork(deliveryWork, oidcDiscoveryRetry) : null;
   server.on("close", () => { void oidcDiscoveryWork?.stop(); });
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
