@@ -903,6 +903,8 @@ export interface IssueExecutionState {
   monitor?: IssueExecutionMonitorState | null;
   /** Consecutive agent-initiated changes-requested rounds on the current stage. */
   changesRequestedCount?: number;
+  /** Carry the agent round count through repeated SHA reviews until this stage resumes. */
+  reviewReplayUntilStageId?: string;
   /**
    * True when the executor entered the review cycle by marking the work `done`
    * (explicit completion). False or absent when the executor only requested

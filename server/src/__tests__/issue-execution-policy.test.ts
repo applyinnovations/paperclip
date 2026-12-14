@@ -2076,7 +2076,7 @@ describe("issue execution policy transitions", () => {
       ).toThrow("Requesting changes requires a comment");
     });
 
-    it("escalates to the responsible human at the round cap", () => {
+    it("blocks on the responsible human at the round cap without a return assignee", () => {
       const { policy, reviewStageId, issue } = directReviewIssue(
         { changesRequestedCount: 2 },
         { responsibleUserId: boardUserId },
@@ -2091,15 +2091,19 @@ describe("issue execution policy transitions", () => {
       });
 
       expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-      expect(result.patch.status).toBe("in_review");
+      expect(result.workflowBlocked).toBe(true);
+      expect(result.patch.status).toBe("blocked");
       expect(result.patch.assigneeAgentId).toBeNull();
       expect(result.patch.assigneeUserId).toBe(boardUserId);
+      expect(result.patch.unblockDescriptor).toEqual({
+        owner: { userId: boardUserId },
+        action: REVIEW_LOOP_UNBLOCK_ACTION,
+      });
       expect(result.patch.executionState).toMatchObject({
-        status: "pending",
+        status: "changes_requested",
         currentStageId: reviewStageId,
-        currentParticipant: { type: "user", userId: boardUserId },
         returnAssignee: null,
-        changesRequestedCount: 3,
+        changesRequestedCount: 0,
       });
     });
 
@@ -3707,6 +3711,131 @@ describe("mandatory structured review decisions", () => {
         },
       }),
     ).toEqual({ satisfied: true, unsatisfiedStages: [] });
+  });
+
+  describe("resubmission after a completed SHA review", () => {
+    const qa = { type: "agent", agentId: qaAgentId };
+    const cto = { type: "agent", agentId: ctoAgentId };
+    const review = { type: "review", requireReviewedSha: true, participants: [qa] };
+    const board = { type: "approval", participants: [{ type: "user", userId: boardUserId }] };
+
+    function workflow(stages: unknown[]) {
+      const policy = normalizeIssueExecutionPolicy({ stages, maxReviewRounds: 2 })!;
+      const decisions: Array<{ id: string; stageId: string; outcome: string }> = [];
+      let state: IssueExecutionState | null = null;
+
+      function submit(requestedStatus: "in_review" | "done", agentId = coderAgentId, participantLoads?: Map<string, number>) {
+        const { patch } = applyIssueExecutionPolicyTransition({
+          issue: { status: "in_progress", assigneeAgentId: agentId, executionPolicy: policy, executionState: state },
+          policy, requestedStatus, requestedAssigneePatch: {}, actor: { agentId }, participantLoads,
+        });
+        state = patch.executionState as IssueExecutionState;
+        return state;
+      }
+
+      function decide(decision: "approve" | "request_changes", sha = "a") {
+        const { agentId, userId } = state!.currentParticipant!;
+        const result = applyIssueExecutionPolicyTransition({
+          issue: {
+            status: "in_review", assigneeAgentId: agentId, assigneeUserId: userId,
+            responsibleUserId: boardUserId, executionPolicy: policy, executionState: state,
+          },
+          policy, decision, requestedAssigneePatch: {}, actor: { agentId, userId },
+          commentBody: decision === "approve" ? `Reviewed-SHA: ${sha.repeat(40)}` : "Please revise.",
+        });
+        const id = crypto.randomUUID();
+        const next = result.patch.executionState as IssueExecutionState;
+        const hydrated = next.cycleDecisionIds === undefined
+          ? hydrateLegacyCycleDecisionIds({ policy, executionState: state, decisions })
+          : undefined;
+        state = withRecordedExecutionDecision(next, id, hydrated);
+        decisions.push({ id, stageId: result.decision!.stageId, outcome: result.decision!.outcome });
+        const { status, assigneeAgentId, assigneeUserId } = result.patch;
+        return { status, assigneeAgentId, assigneeUserId, executionState: state };
+      }
+
+      submit("done");
+      return { policy, decisions, submit, decide };
+    }
+
+    it.each(["in_review", "done"] as const)("requires a new SHA before returning to the Board on %s", (status) => {
+      const { policy, decisions, submit, decide } = workflow([review, board]);
+      const [first, last] = policy.stages;
+      expect(decide("approve").assigneeUserId).toBe(boardUserId);
+      decide("request_changes");
+      const retry = submit(status, ctoAgentId);
+      expect(retry).toMatchObject({
+        currentStageId: first.id, currentParticipant: qa, returnAssignee: cto,
+        completedStageIds: [], cycleDecisionIds: [], changesRequestedCount: 0,
+      });
+      expect(evaluateExecutionPolicyStageSatisfaction({
+        policy, decisions, executionState: retry, pendingDecision: { stageId: last.id, outcome: "approved" },
+      })).toMatchObject({ satisfied: false, unsatisfiedStages: [{ stageId: first.id, approvalsRecorded: 0 }] });
+      expect(decide("approve", "b")).toMatchObject({
+        assigneeUserId: boardUserId, executionState: { currentStageId: last.id, completedStageIds: [first.id] },
+      });
+      const final = decide("approve");
+      expect(final.status).toBe(status === "done" ? "done" : "in_progress");
+      expect(final.executionState.status).toBe("completed");
+      expect(evaluateExecutionPolicyStageSatisfaction({
+        policy, decisions, executionState: final.executionState,
+      }).satisfied).toBe(true);
+    });
+
+    it("resumes a first-stage retry with the same reviewer and its own round count", () => {
+      const { submit, decide } = workflow([{ ...review, participants: [qa, cto] }, board]);
+      decide("request_changes");
+      expect(submit("in_review", coderAgentId, new Map([[`agent:${qaAgentId}`, 5]]))).toMatchObject({
+        currentStageIndex: 0, currentParticipant: qa, changesRequestedCount: 1,
+      });
+      expect(decide("approve", "b").executionState).toMatchObject({ currentStageIndex: 1, changesRequestedCount: 0 });
+    });
+
+    it("keeps the agent round limit across re-review without preferring the later reviewer", () => {
+      const { submit, decide } = workflow([
+        { ...review, participants: [qa, cto] }, { ...review, participants: [cto] }, board,
+      ]);
+      decide("approve");
+      decide("request_changes");
+      expect(submit("done")).toMatchObject({
+        currentStageIndex: 0, currentParticipant: qa, completedStageIds: [], changesRequestedCount: 1,
+      });
+      expect(decide("approve", "b").executionState).toMatchObject({ currentStageIndex: 1, changesRequestedCount: 1 });
+      expect(decide("request_changes")).toMatchObject({ status: "blocked", assigneeUserId: boardUserId });
+    });
+
+    it("checks the invalidated later stages against the reassigned executor", () => {
+      const { submit, decide } = workflow([review, { ...review, participants: [cto] }, board]);
+      decide("approve");
+      decide("approve");
+      decide("request_changes");
+      expect(() => submit("done", ctoAgentId)).toThrow("Cannot start this review");
+    });
+
+    it("invalidates both completed SHA reviews after Board feedback", () => {
+      const { submit, decide } = workflow([review, { ...review, participants: [cto] }, board]);
+      decide("approve");
+      decide("approve");
+      decide("request_changes");
+      expect(submit("done")).toMatchObject({ currentStageIndex: 0, completedStageIds: [], cycleDecisionIds: [] });
+      expect(decide("approve", "b").assigneeAgentId).toBe(ctoAgentId);
+    });
+
+    it("retains decisions only for the completed prefix before the first SHA review", () => {
+      const { policy, decisions, submit, decide } = workflow([
+        { type: "review", participants: [cto] }, review, board,
+      ]);
+      decide("approve");
+      decide("approve");
+      decide("request_changes");
+      const retry = submit("done");
+      expect(retry).toMatchObject({ currentStageIndex: 1, completedStageIds: [policy.stages[0].id] });
+      expect(evaluateExecutionPolicyStageSatisfaction({ policy, decisions, executionState: retry }).unsatisfiedStages
+        .map((stage) => stage.stageId)).toEqual(policy.stages.slice(1).map((stage) => stage.id));
+      decide("approve", "b");
+      const { executionState } = decide("approve");
+      expect(evaluateExecutionPolicyStageSatisfaction({ policy, decisions, executionState }).satisfied).toBe(true);
+    });
   });
 
   it("preserves completed earlier stage approvals when a legacy two-stage workflow requests changes at stage 2 and later approves", () => {
