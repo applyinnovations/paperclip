@@ -163,8 +163,10 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    `git show` and never executes them.
 
 4. **Grows the patch inventory past the ceiling.** Outside upstream intakes,
-   the guard counts `.xlab/patches/*.md` at the current target tip (`BASE`)
-   and at `HEAD`. Growth above the target of 15 prints a warning. Growth
+   the guard counts `.xlab/patches/*.md` at the merge base of `BASE` and
+   `HEAD` and compares that count with `HEAD`. This isolates the PR's
+   changes from additions and deletions that landed on the target branch
+   after the PR diverged. Growth above the target of 15 prints a warning. Growth
    above the ceiling of 185 fails. An unchanged or smaller count always
    passes this rule, even if the base already exceeds the ceiling. Extend
    the existing logical record or retire a superseded `drop-on-upstream`

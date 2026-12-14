@@ -207,7 +207,24 @@ class ForkGuardTest(unittest.TestCase):
         self.commit(self.fork, "reduce")
         self.assertPasses(self.check())
 
-    def test_counts_use_target_tip_even_if_merge_base_is_older(self):
+    def test_concurrent_deletions_do_not_block_edits_or_smaller_reductions(self):
+        self.seed_patches(188)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-1.md", ".xlab/patches/seed-2.md")
+        self.commit(self.fork, "parallel reduction")
+        git(self.fork, "branch", "-f", "xlab", "HEAD")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "HEAD~1")
+        self.record("existing")
+        self.commit(self.fork, "our edit")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+        git(self.fork, "rm", "--quiet", ".xlab/patches/seed-3.md")
+        self.commit(self.fork, "our reduction")
+        result = self.check()
+        self.assertPasses(result)
+        self.assertNotIn("WARN", result.stdout)
+
+    def test_concurrent_addition_does_not_mask_growth_above_ceiling(self):
         self.seed_patches(185)
         self.record("parallel", self.reviewed())
         self.commit(self.fork, "parallel addition")
@@ -216,8 +233,8 @@ class ForkGuardTest(unittest.TestCase):
         self.record("ours", self.reviewed())
         self.commit(self.fork, "our addition")
         result = self.check()
-        self.assertPasses(result)
-        self.assertNotIn("WARN", result.stdout)
+        self.assertFails(result, "patch record", "base_count=185, head_count=186")
+        self.assertIn("WARN", result.stdout)
 
     def test_target_and_required_fields(self):
         self.seed_patches(14)
