@@ -1981,6 +1981,23 @@ impl CodexProvider {
         self.goal_allows_autonomous_turns
     }
 
+    pub(crate) fn read_subscription_quota(&mut self) -> Option<Value> {
+        if self.config.provider != "codex" || self.quarantined || self.expected_shutdown {
+            return None;
+        }
+        let result = self
+            .request_classified_until(
+                "account/rateLimits/read",
+                json!({}),
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+            )
+            .ok()?;
+        crate::provider_rate_limits::codex_quota_read(
+            &result,
+            &crate::provider_rate_limits::now_iso(),
+        )
+    }
+
     pub fn get_goal(&mut self) -> Result<Value, LocalRunnerError> {
         let result = self.request("thread/goal/get", json!({"threadId": self.thread_id}))?;
         self.goal_allows_autonomous_turns =

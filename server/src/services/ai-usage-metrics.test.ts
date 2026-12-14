@@ -45,6 +45,23 @@ function checkResult(input: Partial<AiConnectionUsage> & { status: AiConnectionU
 }
 
 describe("AI usage Prometheus metrics on /metrics", () => {
+  it("exports only explicit counts and disabled states, without synthetic percentages", async () => {
+    const now = Date.parse("2026-12-13T00:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const snapshot = runSnapshot("openai", new Date(now).toISOString(), [
+      { id: "count", label: "Count", usedPercent: null, resetsAt: null },
+      { id: "disabled", label: "Disabled", usedPercent: 73, resetsAt: null },
+    ]);
+    snapshot.provider = "google";
+    snapshot.windows[0]!.remainingAmount = 0;
+    snapshot.windows[1]!.disabled = true;
+    store.recordRunObservation({ provider: "google", companySlug: "app", accountId: "conn-1", snapshot });
+    const text = await createProcessMetricsRegistry({ aiUsageStore: store }).metrics();
+    expect(text).toMatch(/paperclip_ai_usage_remaining_amount\{[^}]*window_id="count"[^}]*\} 0/);
+    expect(text).toMatch(/paperclip_ai_usage_window_disabled\{[^}]*window_id="disabled"[^}]*\} 1/);
+    expect(text).not.toContain("paperclip_ai_usage_used_percent{");
+  });
+
   it("exports the declared metric names and labels, omits unavailable used_percent, and never leaks emails", async () => {
     const t0 = Date.parse("2026-12-13T00:00:00Z");
     const resetAt = new Date(t0 + 4 * HOUR).toISOString();

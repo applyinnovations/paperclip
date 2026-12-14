@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { probeAiConnectionUsage, readUsage } from "./ai-connection-usage.js";
+import { probeAiConnectionUsage } from "./ai-connection-usage.js";
 import type { AiProvider } from "@paperclipai/shared";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -41,38 +41,10 @@ export function subscriptionCredentialIdentity(companyId: string, provider: stri
 
 export async function probeSubscriptionIdentity(companyId: string, provider: AiProvider, credential: string, request: typeof fetch = fetch) {
   const identity = subscriptionCredentialIdentity(companyId, provider, credential);
-  if (provider === "anthropic") {
-    // Same account-scoped OAuth profile used by Claude Code / CodexBar. A
-    // setup-token may lack user:profile; failure must preserve the prior record.
-    const profile = await readUsage("https://api.anthropic.com/api/oauth/profile", {
-      Authorization: `Bearer ${credential}`, "anthropic-beta": "oauth-2025-04-20",
-    }, request);
-    const account = object(profile.account), organization = object(profile.organization);
-    const seat = string(account.uuid), workspace = string(organization.uuid);
-    const type = string(organization.organization_type);
-    const tier = string(organization.rate_limit_tier);
-    const plan = type === "claude_max" && tier === "default_claude_max_5x" ? "max_5x"
-      : type === "claude_max" && tier === "default_claude_max_20x" ? "max_20x"
-      : ({ claude_pro: "pro", claude_max: "max", claude_team: "team", claude_enterprise: "enterprise" } as Record<string, string>)[type ?? ""] ?? null;
-    if (!seat || !workspace) throw new Error("Subscription profile unavailable");
-    return { ...identity, accountKey: subscriptionIdentityKey(companyId, provider, ["account", workspace, seat]), verified: true, plan };
-  }
+  // Neither an email, an ID token, nor a successful quota check proves that
+  // two grants share a billing seat. Only explicit links can join these plans.
+  if (provider !== "xai") throw new Error("Subscription profile unavailable");
   const usage = await probeAiConnectionUsage({ provider, method: "subscription" }, credential, { request });
   if (usage.status !== "ok") throw new Error("Subscription profile unavailable");
-  if (provider === "openai") {
-    // The usage request authenticated this exact bearer token with OpenAI.
-    // Only its claims may identify a seat; the separate ID token and editable
-    // account-id field cannot grant billing access. An opaque bearer or a
-    // selected workspace that differs from its claims stays unconfirmed.
-    const auth = json(credential), tokens = object(auth.tokens);
-    const token = claims(tokens.access_token ?? auth.accessToken);
-    const account = object(token["https://api.openai.com/auth"]);
-    const workspace = string(account.chatgpt_account_id);
-    const selectedWorkspace = string(tokens.account_id ?? auth.accountId);
-    const seat = string(account.chatgpt_user_id) ?? string(token.sub);
-    if (workspace && seat && (!selectedWorkspace || selectedWorkspace === workspace)) {
-      return { ...identity, accountKey: subscriptionIdentityKey(companyId, provider, ["account", workspace, seat]), verified: true, plan: string(usage.planType) };
-    }
-  }
   return { ...identity, plan: string(usage.planType) };
 }

@@ -119,6 +119,22 @@ describe("ai-quota-policy (APP-6362)", () => {
   });
 
   describe("evaluatePreemptiveQuotaHold", () => {
+    it("does not hold work on a manual subscription reading", () => {
+      const now = new Date("2026-12-13T01:00:00Z");
+      for (const provider of ["google", "openai"] as const) {
+        const store = createAiUsageStore({ now: () => now.getTime() });
+        const binding = { provider, accountId: "conn-1", companySlug: "acme" };
+        store.recordCheckObservation({ ...binding, usage: {
+          status: "ok", checkedAt: now.toISOString(), limits: [{
+            id: "weekly", label: "Weekly", usedPercent: 99, resetsAt: "2026-12-15T01:00:00Z",
+            scope: null, windowDurationSeconds: null, remainingPercent: 1, used: null, limit: null,
+            remaining: null, unit: "percent", limitReached: null, allowed: null,
+          }],
+        } });
+        expect(evaluatePreemptiveQuotaHold({ ...binding, connectionId: "conn-1", now, store })).toBeNull();
+      }
+    });
+
     it("triggers when usedPercent >= 90 (or custom threshold)", () => {
       const now = Date.parse("2026-12-13T01:00:00.000Z");
       const store = createAiUsageStore({ now: () => now });

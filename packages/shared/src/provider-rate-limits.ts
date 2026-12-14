@@ -22,6 +22,10 @@ export interface ProviderRateLimitWindow {
   shortLabel: string;
   windowMinutes: number | null;
   usedPercent: number | null;
+  remainingAmount?: number | null;
+  disabled?: boolean;
+  /** Original observation time for a retained window. Defaults to the snapshot time. */
+  observedAt?: string;
   resetsAt: string | null;
   status: "allowed" | "warning" | "rejected" | null;
 }
@@ -29,6 +33,7 @@ export interface ProviderRateLimitWindow {
 export interface ProviderRateLimitSnapshot {
   schema: typeof PROVIDER_RATE_LIMITS_SCHEMA;
   provider: ProviderRateLimitProvider;
+  planType?: string | null;
   windows: ProviderRateLimitWindow[];
   credits: { hasCredits: boolean | null; unlimited: boolean | null; balance: string | null } | null;
   limitReached: { windowId: string | null; reason: string; resetsAt: string | null } | null;
@@ -60,7 +65,11 @@ export function parseProviderRateLimitSnapshot(value: unknown): ProviderRateLimi
     const window = obj(entry);
     const id = str(window?.id);
     const label = str(window?.label);
-    if (!window || !id || !label) continue;
+    if (!window || !id || !label || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(id)) continue;
+    const measured = iso(window.observedAt);
+    if (window.observedAt != null && (!measured || Date.parse(measured) > Date.parse(observedAt))) continue;
+    const amount = num(window.remainingAmount);
+    const disabled = window.disabled === true;
     const status = window.status === "allowed" || window.status === "warning" || window.status === "rejected" ? window.status : null;
     const usedPercent = num(window.usedPercent);
     const windowMinutes = num(window.windowMinutes);
@@ -69,7 +78,10 @@ export function parseProviderRateLimitSnapshot(value: unknown): ProviderRateLimi
       label,
       shortLabel: str(window.shortLabel, 40) ?? label,
       windowMinutes: windowMinutes !== null && windowMinutes > 0 ? windowMinutes : null,
-      usedPercent: usedPercent === null ? null : Math.min(1000, Math.max(0, usedPercent)),
+      usedPercent: disabled || usedPercent === null || usedPercent < 0 ? null : Math.min(1000, usedPercent),
+      ...(measured ? { observedAt: measured } : {}),
+      ...(disabled ? { disabled: true } : {}),
+      ...(!disabled && amount != null && amount >= 0 ? { remainingAmount: amount } : {}),
       resetsAt: iso(window.resetsAt),
       status,
     });
@@ -79,6 +91,7 @@ export function parseProviderRateLimitSnapshot(value: unknown): ProviderRateLimi
   return {
     schema: PROVIDER_RATE_LIMITS_SCHEMA,
     provider: raw.provider,
+    ...(typeof raw.planType === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(raw.planType) ? { planType: raw.planType } : {}),
     windows,
     credits: credits
       ? { hasCredits: bool(credits.hasCredits), unlimited: bool(credits.unlimited), balance: str(credits.balance, 40) }
@@ -125,14 +138,28 @@ export function mergeProviderRateLimitSnapshots(
   if (!stored || stored.provider !== next.provider) return next;
   const at = Date.parse(next.observedAt);
   if (at < Date.parse(stored.observedAt)) return stored;
-  // Claude reports one window per event and Codex updates are sparse: a null
-  // field never clears a known value.
-  const windows = new Map(stored.windows.map((window) => [window.id, window]));
+  // A sparse event can advance the account clock without measuring each window.
+  const windows = new Map<string, ProviderRateLimitWindow>(stored.windows.map((window) => [
+    window.id, { ...window, observedAt: window.observedAt ?? stored.observedAt },
+  ]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
-    windows.set(window.id, prior ? {
+    const measuredAt = Date.parse(window.observedAt ?? next.observedAt);
+    if (prior?.observedAt && Date.parse(prior.observedAt) > measuredAt) continue;
+    const samePeriod = prior && !prior.disabled && !window.disabled
+      && (!prior.resetsAt || Date.parse(prior.resetsAt) > measuredAt)
+      && (!window.resetsAt || window.resetsAt === prior.resetsAt)
+      && (!window.windowMinutes || !prior.windowMinutes || window.windowMinutes === prior.windowMinutes);
+    const retain = samePeriod && window.status !== "rejected"
+      && window.usedPercent === null && window.remainingAmount == null
+      && (prior.usedPercent !== null || prior.remainingAmount != null);
+    windows.set(window.id, prior && samePeriod ? {
       ...window,
-      usedPercent: window.usedPercent ?? prior.usedPercent,
+      ...(retain ? {
+        usedPercent: prior.usedPercent,
+        remainingAmount: prior.remainingAmount,
+        observedAt: prior.observedAt,
+      } : {}),
       resetsAt: window.resetsAt ?? prior.resetsAt,
       windowMinutes: window.windowMinutes ?? prior.windowMinutes,
       status: window.status ?? prior.status,

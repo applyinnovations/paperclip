@@ -59,6 +59,21 @@ describe("Retry-After parsing", () => {
 });
 
 describe("shared usage cache", () => {
+  it.each(["codex_rpc", "antigravity_cli"])("never extends a cached %s report beyond five minutes from capture", async source => {
+    const h = harness();
+    const probe = vi.fn(async () => ({
+      usage: { ...identity, provider: "openai", method: "subscription", source, status: "ok", limits: [],
+        planType: null, overage: null, checkedAt: new Date(h.now() - MINUTE).toISOString() } as AiConnectionUsage,
+      retryAfterMs: null,
+    }));
+    await h.cache.observe("manual", probe);
+    h.advance(4 * MINUTE - 1);
+    await h.cache.observe("manual", probe);
+    expect(probe).toHaveBeenCalledTimes(1);
+    h.advance(1);
+    await h.cache.observe("manual", probe);
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
   it("honours Retry-After seconds and does not call the provider during backoff", async () => {
     const h = harness();
     h.request.mockResolvedValueOnce(status(429, { "Retry-After": "300" }));

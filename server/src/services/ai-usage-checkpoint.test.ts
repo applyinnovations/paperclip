@@ -48,6 +48,27 @@ describe("durable quota readings", () => {
     await finish();
   });
 
+  it("retains zero counts and disabled buckets without percentages after restart", async () => {
+    const google = { ...account, provider: "google" as const };
+    const store = createAiUsageStore({ now: () => start });
+    const stop = await startUsageCheckpoint(dir, store, [google]);
+    const snapshot = run(start, 90).snapshot;
+    snapshot.provider = "google";
+    const entry = { ...snapshot.windows[0]!, usedPercent: null, resetsAt: null };
+    snapshot.windows = [
+      { ...entry, id: "google.gemini-5h", remainingAmount: 0 },
+      { ...entry, id: "google.3p-weekly", disabled: true },
+    ];
+    store.recordRunObservation({ ...google, snapshot });
+    await stop();
+    const restored = createAiUsageStore({ now: () => start });
+    const finish = await startUsageCheckpoint(dir, restored, [google]);
+    expect(restored.listAccounts()[0]?.windows).toMatchObject([
+      { remainingAmount: 0, usedPercent: null }, { disabled: true, usedPercent: null },
+    ]);
+    await finish();
+  });
+
   it("does not restore a removed connection to a different company or a new provider", async () => {
     const store = createAiUsageStore({ now: () => start });
     const stop = await startUsageCheckpoint(dir, store, [account]);

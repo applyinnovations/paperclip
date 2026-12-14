@@ -11,6 +11,7 @@ import {
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
+import { createAntigravityQuotaReader } from "./antigravity-quota.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
 import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
@@ -191,7 +192,7 @@ async function applyModelSelection(
 }
 
 /**
- * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.19)
+ * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.30)
  * handling ordinary (non-swarm) turns on both local and Paperclip Cloud hosts.
  */
 export async function openAntigravityAcpRuntime(
@@ -408,6 +409,10 @@ export async function openAntigravityAcpRuntime(
   };
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
+  const quota = createAntigravityQuotaReader(
+    !hasApiKey && options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1" ? options.antigravityStateDirectory : undefined,
+    connection.exited,
+  );
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
@@ -572,6 +577,11 @@ export async function openAntigravityAcpRuntime(
         agentSessionId: sessionId,
       };
     },
+    async readSubscriptionQuota(signal) {
+      if (closed || retirement || connection.lost) return null;
+      options.assertWorkspaceHeld?.();
+      return quota.read(signal);
+    },
     async getStatus(): Promise<AcpxModelStatus> {
       return {
         ...structuredClone(status),
@@ -623,6 +633,7 @@ export async function openAntigravityAcpRuntime(
     },
     async close(): Promise<void> {
       closed = true;
+      await quota.close();
       const turn = active;
       if (turn) {
         await turn.cancel();

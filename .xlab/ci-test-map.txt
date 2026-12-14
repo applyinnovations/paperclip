@@ -62,3 +62,8 @@ server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client
 # A deploy can restore the OpenCode placeholder even when postinstall ran in
 # the workspace. Exercise the staged launcher on packaging and pin changes.
 packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/scripts/materialize-opencode-binary.mjs packages/paperclip-runner/scripts/provider-pack-*.mjs packages/paperclip-runner/package.json pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc Dockerfile scripts/create-provider-pack-archive.mjs -> scripts/__tests__/runner-provider-pack-opencode.test.mjs
+
+# Exercise the approved client paths and grant protections when their implementations change.
+server/src/services/ai-connection*.ts server/src/services/*subscription*.ts server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/quota-windows.ts packages/adapters/codex-local/src/**/quota*.ts packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts -> server/src/services/subscription-client-boundary.test.ts
+server/src/services/tool-access/connections/grants.ts server/src/services/runner-subscription-reads.ts -> server/src/__tests__/ai-connections.test.ts
+packages/shared/src/provider-rate-limits.ts packages/paperclip-runner/src/drivers/provider-rate-limits.ts packages/paperclip-runner/runner/crates/runner-core/src/provider_rate_limits.rs -> packages/shared/src/provider-rate-limits.test.ts server/src/services/ai-usage-store.test.ts
