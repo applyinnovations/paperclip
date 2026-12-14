@@ -5,6 +5,7 @@ import type { Db } from "@paperclipai/db";
 import {
   ATTENTION_SOURCE_KINDS,
   DECISION_HISTORY_SCOPES,
+  attentionBlockerProjectionQuerySchema,
   attentionCloseSchema,
   attentionTransferSchema,
   type AttentionCloseResult,
@@ -30,7 +31,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { validate } from "../middleware/validate.js";
 import { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrAgent, assertCompanyAccess, getActorInfo, isTaskBridgeKeyActor } from "./authz.js";
 import { cancelApprovalAndNotify } from "./approvals.js";
 import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
 
@@ -83,6 +84,26 @@ export function attentionRoutes(
     assertBoard(req);
     if (!req.actor.userId) { res.status(403).json({ error: "Board user context required" }); return; }
     res.json(await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor }));
+  });
+
+  router.get("/companies/:companyId/attention/blocker-projection", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoardOrAgent(req);
+    if (isTaskBridgeKeyActor(req)) {
+      res.status(403).json({ error: "Task bridge keys cannot use company-wide attention projection APIs" });
+      return;
+    }
+    const query = attentionBlockerProjectionQuerySchema.safeParse(req.query);
+    if (!query.success) {
+      throw badRequest("Invalid blocker projection filters");
+    }
+    res.json(await svc.blockerProjection(companyId, {
+      actor: req.actor,
+      terminalIssueId: query.data.terminalIssueId,
+      blockedIssueId: query.data.blockedIssueId,
+      includeSuppressed: query.data.includeSuppressed !== "false",
+    }));
   });
 
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {

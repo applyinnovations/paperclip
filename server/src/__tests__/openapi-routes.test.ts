@@ -473,6 +473,27 @@ describe("openapi routes", () => {
     for (const code of ["200", "401", "403"]) expect(operation.responses[code]).toBeDefined();
   });
 
+  it("documents /attention as board-only and /attention/blocker-projection as board_or_agent", () => {
+    const spec = buildOpenApiSpec() as any;
+    const feedOp = spec.paths["/api/companies/{companyId}/attention"].get;
+    expect(feedOp.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
+    expect(feedOp["x-paperclip-authorization"]).toEqual({ actor: "board" });
+
+    const projectionOp = spec.paths["/api/companies/{companyId}/attention/blocker-projection"].get;
+    expect(projectionOp["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+    const queryParamNames = projectionOp.parameters
+      .filter((parameter: { in: string }) => parameter.in === "query")
+      .map((parameter: { name: string }) => parameter.name)
+      .sort();
+    expect(queryParamNames).toEqual(["blockedIssueId", "includeSuppressed", "terminalIssueId"]);
+    const response = projectionOp.responses["200"].content["application/json"].schema;
+    expect(response.properties.scope).toMatchObject({ enum: ["canonical_without_personal_dismissals"] });
+    expect(response.properties.counts.properties.surfacedTerminalBlockerCount).toMatchObject({ type: "integer", minimum: 0 });
+    expect(response.properties.counts.properties.surfacedIdleAgentNonExhaustedCount).toMatchObject({ type: "integer", minimum: 0 });
+    expect(response.properties.items.type).toBe("array");
+    for (const code of ["200", "400", "401", "403"]) expect(projectionOp.responses[code]).toBeDefined();
+  });
+
   // Full chat cohort 4: search_api listed the cancel route as open to agents, so an agent tried it and got 403.
   it("documents question cancellation as board-only and points agents to withdraw", () => {
     const spec = buildOpenApiSpec() as any;

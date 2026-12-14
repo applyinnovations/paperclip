@@ -1629,6 +1629,100 @@ describe("sandbox callback bridge", () => {
       .toBe(`Route not allowed: ${request.method} ${request.path}`);
   });
 
+  it("admits only GET /attention/blocker-projection and keeps all other /attention* routes refused", async () => {
+    const projectionPath = "/api/companies/co-1/attention/blocker-projection";
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: projectionPath }, routes)).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path: projectionPath }, routes))
+          .toBe(`Route not allowed: ${method} ${projectionPath}`);
+      }
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: `${projectionPath}/extra` }, routes))
+        .toBe(`Route not allowed: GET ${projectionPath}/extra`);
+
+      const deniedAttentionRequests: Array<{ method: string; path: string }> = [
+        { method: "GET", path: "/api/companies/co-1/attention" },
+        { method: "GET", path: "/api/companies/co-1/attention/summary" },
+        { method: "GET", path: "/api/companies/co-1/attention/history" },
+        { method: "GET", path: "/api/companies/co-1/attention/run-history" },
+        { method: "GET", path: "/api/companies/co-1/attention/tasks" },
+        { method: "POST", path: "/api/companies/co-1/attention/blocker_attention/item-1/claim" },
+        { method: "POST", path: "/api/companies/co-1/attention/blocker_attention/item-1/close" },
+        { method: "POST", path: "/api/companies/co-1/attention/blocker_attention/item-1/transfer" },
+      ];
+      for (const request of deniedAttentionRequests) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+          .toBe(`Route not allowed: ${request.method} ${request.path}`);
+      }
+    }
+
+    // Verify end-to-end bridge dispatch with and without query params using the
+    // default allowlist (no custom authorizeRequest override).
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-blocker-projection-"));
+    cleanupDirs.push(rootDir);
+    const localWorkspaceDir = path.join(rootDir, "local-workspace");
+    const remoteWorkspaceDir = path.join(rootDir, "remote-workspace");
+    await mkdir(localWorkspaceDir, { recursive: true });
+    await mkdir(remoteWorkspaceDir, { recursive: true });
+    const runner = createExecRunner();
+    const bridgeAsset = await createSandboxCallbackBridgeAsset();
+    cleanupFns.push(bridgeAsset.cleanup);
+    const prepared = await prepareCommandManagedRuntime(
+      queueRuntimeInput(runner, remoteWorkspaceDir, localWorkspaceDir, bridgeAsset),
+    );
+    const queueDir = path.posix.join(prepared.runtimeRootDir, "paperclip-bridge");
+    const bridgeToken = createSandboxCallbackBridgeToken();
+    const seen: Array<{ method: string; path: string; query: string }> = [];
+    const worker = await startSandboxCallbackBridgeWorker({
+      client: createFileSystemSandboxCallbackBridgeQueueClient(),
+      queueDir,
+      pollIntervalMs: 10,
+      handleRequest: async (request) => {
+        seen.push({ method: request.method, path: request.path, query: request.query });
+        return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ ok: true }) };
+      },
+    });
+    cleanupFns.push(async () => {
+      await worker.stop();
+    });
+    const bridge = await startSandboxCallbackBridgeServer({
+      runner,
+      remoteCwd: remoteWorkspaceDir,
+      assetRemoteDir: prepared.assetDirs.bridge,
+      queueDir,
+      bridgeToken,
+      timeoutMs: 30_000,
+    });
+    cleanupFns.push(async () => {
+      await bridge.stop();
+    });
+
+    const headers = { authorization: `Bearer ${bridgeToken}` };
+    const plain = await fetch(`${bridge.baseUrl}${projectionPath}`, { headers });
+    expect(plain.status).toBe(200);
+    const withQuery = await fetch(
+      `${bridge.baseUrl}${projectionPath}?includeSuppressed=false&terminalIssueId=00000000-0000-4000-8000-000000000001`,
+      { headers },
+    );
+    expect(withQuery.status).toBe(200);
+    const refusedBoardInbox = await fetch(`${bridge.baseUrl}/api/companies/co-1/attention`, { headers });
+    expect(refusedBoardInbox.status).toBe(403);
+    const refusedMethod = await fetch(`${bridge.baseUrl}${projectionPath}`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(refusedMethod.status).toBe(403);
+    expect(seen).toEqual([
+      { method: "GET", path: projectionPath, query: "" },
+      {
+        method: "GET",
+        path: projectionPath,
+        query: "?includeSuppressed=false&terminalIssueId=00000000-0000-4000-8000-000000000001",
+      },
+    ]);
+  });
+
   it("permits the documented heartbeat surface and denies unrelated routes", () => {
     const allowed: Array<{ method: string; path: string }> = [
       { method: "POST", path: "/api/companies/co-1/agent-commentary" },

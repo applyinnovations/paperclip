@@ -179,6 +179,11 @@ import {
   resubmitApprovalSchema,
   addApprovalCommentSchema,
   // Attention
+  ATTENTION_BLOCKER_AUTO_WAKE_KINDS,
+  ATTENTION_BLOCKER_HUMAN_REASONS,
+  ATTENTION_BLOCKER_PROJECTION_SCOPES,
+  ATTENTION_BLOCKER_SUPPRESSION_REASONS,
+  attentionBlockerProjectionQuerySchema,
   attentionCloseSchema,
   attentionTransferSchema,
   // Cost / budget
@@ -1526,6 +1531,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/pending-questions",
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
+  "GET /api/companies/{companyId}/attention",
   "GET /api/companies/{companyId}/attention/history",
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
@@ -6855,6 +6861,67 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+
+const attentionBlockerProjectionResponseSchema = z.object({
+  companyId: z.string().uuid(),
+  generatedAt: z.string().datetime(),
+  scope: z.enum(ATTENTION_BLOCKER_PROJECTION_SCOPES),
+  counts: z.object({
+    surfacedTerminalBlockerCount: z.number().int().nonnegative(),
+    surfacedIdleAgentNonExhaustedCount: z.number().int().nonnegative(),
+    suppressedByAutoWakeCount: z.number().int().nonnegative(),
+    suppressedByProviderLimitCount: z.number().int().nonnegative(),
+    exhaustedCount: z.number().int().nonnegative(),
+    humanNeededCount: z.number().int().nonnegative(),
+    humanNeededByReason: z.record(z.enum(ATTENTION_BLOCKER_HUMAN_REASONS), z.number().int().nonnegative()),
+  }).strict(),
+  items: z.array(z.object({
+    terminalIssue: z.object({
+      id: z.string().uuid(),
+      identifier: z.string().nullable(),
+      status: z.string(),
+      statusVersion: z.number().int().nonnegative(),
+      assigneeAgentId: z.string().uuid().nullable(),
+      assigneeUserId: z.string().nullable(),
+    }).strict(),
+    state: z.enum(["stalled", "needs_attention"]),
+    blockedTaskCount: z.number().int().nonnegative(),
+    surfaced: z.boolean(),
+    suppressed: z.boolean(),
+    suppressionReason: z.enum(ATTENTION_BLOCKER_SUPPRESSION_REASONS).nullable(),
+    whyNow: z.string().nullable(),
+    autoWake: z.object({
+      kind: z.enum(ATTENTION_BLOCKER_AUTO_WAKE_KINDS),
+      reason: z.enum(ATTENTION_BLOCKER_HUMAN_REASONS).optional(),
+      attempt: z.number().int().positive().optional(),
+      attempts: z.number().int().nonnegative().optional(),
+      maxAttempts: z.number().int().positive(),
+      dueAt: z.string().datetime().optional(),
+      overdue: z.boolean().optional(),
+      agentId: z.string().uuid().optional(),
+      agentStatus: z.string().nullable().optional(),
+    }).strict(),
+  }).strict()),
+}).strict();
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/blocker-projection",
+  tags: ["inbox"],
+  summary: "Get read-only privacy-preserving blocker_attention projection",
+  description:
+    "Read-only company-scoped projection of terminal blocker_attention items and counts over the caller's readable issue set (board or same-company agent; task bridge keys denied). Computed from the same stranded-blocker, auto-wake, and provider-limit hold suppression logic as the Board Inbox, independent of any board user's personal dismissals (scope: canonical_without_personal_dismissals). Omits descriptions, prompts, comments, and user PII; /api/companies/{companyId}/attention remains board-only.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: attentionBlockerProjectionQuerySchema,
+  },
+  responses: {
+    200: r.ok(attentionBlockerProjectionResponseSchema),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",

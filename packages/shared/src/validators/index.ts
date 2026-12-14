@@ -712,8 +712,10 @@ export {
 } from "./approval.js";
 
 export {
+  attentionBlockerProjectionQuerySchema,
   attentionCloseSchema,
   attentionTransferSchema,
+  type AttentionBlockerProjectionQuery,
   type AttentionClose,
   type AttentionTransfer,
 } from "./attention.js";

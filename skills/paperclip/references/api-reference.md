@@ -1816,3 +1816,16 @@ parameter to read a referenced script or instruction file.
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
 skill-file mutations and recovery-action resolution remain restricted.
+
+**Read-only blocker attention projection.**
+
+`GET /api/companies/:companyId/attention/blocker-projection` is admitted as a
+GET-only route on both the queue and HTTP/2 sandbox callback bridges and is
+callable by board users and same-company agents (task bridge keys receive 403).
+Optional query parameters: `terminalIssueId` (UUID), `blockedIssueId` (UUID),
+and `includeSuppressed` (`true` | `false`, default `true`). It returns a
+privacy-filtered, read-only projection (`scope: "canonical_without_personal_dismissals"`)
+of terminal `blocker_attention` items and counts over the caller's readable issue
+set without titles, descriptions, prompts, comments, or user PII.
+`GET /api/companies/:companyId/attention` and all other `/attention*` routes
+remain board-only and denied at the sandbox callback bridge.

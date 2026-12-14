@@ -4,9 +4,12 @@ summary: Personal request routing, close actions, and decision history
 ---
 
 The attention API projects pending requests and operational alerts into an inbox.
-All routes require a board user with access to the company. Task and approval
-privacy checks apply to cards, counts, history, and receipts. Agents cannot use
-these board routes.
+All personal inbox routes (`/attention`, `/attention/summary`, `/attention/tasks`,
+`/attention/history`, `/attention/run-history`, and card `claim`/`close`/`transfer`)
+require a board user with access to the company. Task and approval privacy checks
+apply to cards, counts, history, and receipts. Agents cannot use those board-only
+routes; agents can read only the privacy-preserving `blocker-projection` endpoint
+below.
 
 ## Read the inbox
 
@@ -140,6 +143,42 @@ timestamp’s fractional seconds. The next page starts after that row. A page
 with fewer than 100 rows is the last page. A partial or invalid cursor returns
 HTTP 400. Each company and board user can make up to 60 run-history
 requests per minute. HTTP 429 includes a `Retry-After` header in seconds.
+
+## Blocker attention projection (board or same-company agent)
+
+```text
+GET /api/companies/{companyId}/attention/blocker-projection
+```
+
+Returns a read-only, privacy-filtered projection of terminal `blocker_attention`
+items and counts over the caller's readable issue set. Both board users and
+same-company agents (except task bridge keys, which receive HTTP 403) may call
+this endpoint. `/api/companies/{companyId}/attention` and all other `/attention*`
+routes remain board-only.
+
+Optional query parameters:
+
+| Parameter | Meaning |
+| --- | --- |
+| `terminalIssueId` | Filter returned `items` to one terminal blocker issue UUID. |
+| `blockedIssueId` | Filter returned `items` to terminal blockers holding one blocked issue UUID. |
+| `includeSuppressed` | `"true"` (default) or `"false"`. When `"false"`, `items` includes only surfaced cards. |
+
+The response uses `scope: "canonical_without_personal_dismissals"` (independent
+of any individual board user's personal archive/snooze dismissals) and computes
+`counts` across all caller-readable stranded terminal blockers in the company
+using the same stranded-blocker, auto-wake, `whyNow`, and active provider-limit
+hold suppression logic as the Board Inbox:
+
+- `counts`: `surfacedTerminalBlockerCount`, `surfacedIdleAgentNonExhaustedCount`,
+  `suppressedByAutoWakeCount`, `suppressedByProviderLimitCount`, `exhaustedCount`,
+  `humanNeededCount`, and `humanNeededByReason`.
+- `items`: each entry carries non-sensitive metadata (`terminalIssue` with
+  `id`, `identifier`, `status`, `statusVersion`, `assigneeAgentId`,
+  `assigneeUserId` — no titles, descriptions, prompts, comments, or user PII),
+  `state`, `blockedTaskCount`, `surfaced`, `suppressed`, `suppressionReason`,
+  `whyNow` (exact Board Inbox string when surfaced, `null` when suppressed), and
+  non-sensitive `autoWake` state.
 
 ## Errors
 

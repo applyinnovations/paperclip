@@ -1,5 +1,21 @@
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, scheduledProviderWaits, providerHoldRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { recoveryActionAttentionCondition, ATTENTION_BUDGET_WARNING_PERCENT, ATTENTION_AGENT_ERROR_STATUS, collapsePendingConfirmationsToNewest, loadNewestSettledConfirmationAt, readRunIssueId, listFailedRunsWithNewerRun, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeHoldsCard, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
+import {
+  recoveryActionAttentionCondition,
+  ATTENTION_BUDGET_WARNING_PERCENT,
+  ATTENTION_AGENT_ERROR_STATUS,
+  TERMINAL_BLOCKER_AUTO_WAKE,
+  collapsePendingConfirmationsToNewest,
+  loadNewestSettledConfirmationAt,
+  readRunIssueId,
+  listFailedRunsWithNewerRun,
+  requiresReviewAttention,
+  terminalBlockerIsStranded,
+  terminalBlockerRequiresAttention,
+  loadTerminalBlockerAutoWakeStates,
+  terminalBlockerAutoWakeHoldsCard,
+  terminalBlockerAutoWakeWhyNow,
+  type TerminalBlockerAutoWakeState,
+} from "./attention-source-eligibility.js";
 import { approvalExecutionIssueCondition, firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -33,10 +49,22 @@ import {
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
-import { ATTENTION_CLAIMABLE_SOURCE_KINDS, ATTENTION_PERSONAL_VIEWS, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, deriveProjectUrlKey } from "@paperclipai/shared";
+import {
+  ATTENTION_BLOCKER_HUMAN_REASONS,
+  ATTENTION_CLAIMABLE_SOURCE_KINDS,
+  ATTENTION_PERSONAL_VIEWS,
+  RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  deriveProjectUrlKey,
+} from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import type {
   AttentionAudience,
+  AttentionBlockerHumanReason,
+  AttentionBlockerProjection,
+  AttentionBlockerProjectionAutoWake,
+  AttentionBlockerProjectionCounts,
+  AttentionBlockerProjectionItem,
+  AttentionBlockerSuppressionReason,
   AttentionClaimResult,
   AttentionCloseMode,
   AttentionDecisionVerb,
@@ -149,6 +177,7 @@ type IssueSummaryRow = {
   identifier: string | null;
   title: string;
   status: string;
+  statusVersion?: number;
   priority: string;
   /** Who may give the `in_review` verdict; `null`/absent ≡ "anyone" (PAP-16506). */
   reviewPolicy?: IssueReviewPolicy | null;
@@ -964,6 +993,7 @@ async function issueSummaryMap(
         identifier: issues.identifier,
         title: issues.title,
         status: issues.status,
+        statusVersion: issues.statusVersion,
         priority: issues.priority,
         reviewPolicy: issues.reviewPolicy,
         assigneeAgentId: issues.assigneeAgentId,
@@ -987,6 +1017,7 @@ async function issueSummaryMap(
       identifier: issues.identifier,
       title: issues.title,
       status: issues.status,
+      statusVersion: issues.statusVersion,
       priority: issues.priority,
       reviewPolicy: issues.reviewPolicy,
       assigneeAgentId: issues.assigneeAgentId,
@@ -1013,6 +1044,7 @@ async function issueSummaryMap(
     identifier: row.identifier,
     title: row.title,
     status: row.status,
+    statusVersion: row.statusVersion,
     priority: row.priority,
     reviewPolicy: row.reviewPolicy ?? null,
     assigneeAgentId: row.assigneeAgentId,
@@ -1142,7 +1174,12 @@ type BlockedWorkEdge = {
  * Per-root visited sets make corrupt cycles harmless; the blocker analyzer's
  * existing traversal caps bound unusually large graphs.
  */
-async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[]) {
+async function blockedWorkCountMap(
+  db: Db,
+  companyId: string,
+  blockerIssueIds: string[],
+  readCondition: SQL<boolean> = sql<boolean>`true`,
+) {
   const rootIds = [...new Set(blockerIssueIds)];
   const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
   if (rootIds.length === 0) return new Map<string, number>();
@@ -1164,6 +1201,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
           eq(issues.companyId, companyId),
           isNull(issues.hiddenAt),
           notInArray(issues.status, ["done", "cancelled"]),
+          readCondition,
         ));
       const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
         ? db
@@ -1177,6 +1215,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
             inArray(issues.parentId, chunk),
             isNull(issues.hiddenAt),
             notInArray(issues.status, ["done", "cancelled"]),
+            readCondition,
           ))
         : Promise.resolve([]);
       const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
@@ -1217,6 +1256,338 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
   }
 
   return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
+}
+
+type BlockedAttentionIssue = IssueSubjectRow & {
+  blockerAttention?: {
+    state?: string;
+    sampleStalledBlockerIdentifier?: string | null;
+    sampleBlockerIdentifier?: string | null;
+    blockingTreeLive?: boolean;
+    terminalBlockerIssueId?: string | null;
+  } | null;
+  unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
+  blockedTransitionAt?: Date | null;
+};
+
+type EvaluatedTerminalBlocker = {
+  terminalIssueId: string;
+  issue: BlockedAttentionIssue;
+  issueSummary: IssueSummaryRow | null;
+  terminalSummary: IssueSummaryRow | IssueSubjectRow;
+  state: "stalled" | "needs_attention";
+  blockedIssueIds: Set<string>;
+  blockedTaskCount: number;
+  autoWake: TerminalBlockerAutoWakeState | undefined;
+  suppressionReason: AttentionBlockerSuppressionReason | null;
+  whyNow: string | null;
+};
+
+type BlockerProjectionOptions = {
+  actor?: AuthorizationActor;
+  terminalIssueId?: string;
+  blockedIssueId?: string;
+  includeSuppressed?: boolean;
+};
+
+const ATTENTION_UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function formatTerminalBlockerWhyNow(
+  state: "stalled" | "needs_attention",
+  blockedTaskCount: number,
+  autoWake: TerminalBlockerAutoWakeState | null | undefined,
+): string {
+  const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+  const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake);
+  return autoWakeWhyNow
+    ? `${autoWakeWhyNow} Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`
+    : state === "needs_attention"
+      ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
+      : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+}
+
+function classifyTerminalBlockerSuppression(
+  state: "stalled" | "needs_attention",
+  autoWake: TerminalBlockerAutoWakeState | null | undefined,
+  hasProviderLimitHold: boolean,
+): AttentionBlockerSuppressionReason | null {
+  if (!terminalBlockerRequiresAttention({ state, blockingTreeLive: false }, autoWake)) {
+    return autoWake?.kind === "active" ? "auto_wake_active" : "auto_wake_pending";
+  }
+  if (hasProviderLimitHold) {
+    return "provider_limit_hold";
+  }
+  return null;
+}
+
+function isTerminalBlockerSuppressedByProviderLimit(
+  item: Pick<AttentionItem, "sourceKind" | "dedupKey" | "subject">,
+  providerTasks: ReadonlySet<string>,
+): boolean {
+  return (
+    item.sourceKind === "blocker_attention"
+    && item.dedupKey === `blocker:${item.subject.id}`
+    && providerTasks.has(item.subject.id)
+  );
+}
+
+/**
+ * Active provider-limit hold task IDs for a set of candidate terminal blockers,
+ * using the same recovery-hold, scheduled-wait, and exhausted-run rules as
+ * `attentionService.list()` while respecting `readCondition`.
+ */
+async function loadActiveProviderLimitTaskIds(
+  db: Db,
+  companyId: string,
+  candidateIssueIds: readonly string[],
+  readCondition: SQL<boolean>,
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(candidateIssueIds)];
+  if (uniqueIds.length === 0) return new Set();
+
+  const openReadableRows = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(and(
+      eq(issues.companyId, companyId),
+      inArray(issues.id, uniqueIds),
+      attentionIssueCondition(false),
+      readCondition,
+      notInArray(issues.status, ["done", "cancelled"]),
+    ));
+  const openCandidateIds = new Set(openReadableRows.map((row) => row.id));
+  if (openCandidateIds.size === 0) return new Set();
+
+  const recoveryRows = await db
+    .select({
+      sourceIssueId: issueRecoveryActions.sourceIssueId,
+      evidence: issueRecoveryActions.evidence,
+    })
+    .from(issueRecoveryActions)
+    .where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      recoveryActionAttentionCondition(),
+      eq(issueRecoveryActions.cause, "native_provider_usage_limit"),
+      inArray(issueRecoveryActions.sourceIssueId, [...openCandidateIds]),
+    ));
+
+  const holdRunIds = recoveryRows.flatMap((row) =>
+    typeof row.evidence?.runId === "string" && ATTENTION_UUID_RE.test(row.evidence.runId)
+      ? [row.evidence.runId]
+      : [],
+  );
+  const [holdRuns, scheduled, exhausted] = await Promise.all([
+    providerHoldRuns(db, companyId, holdRunIds),
+    scheduledProviderWaits(db, companyId),
+    listAttentionExhaustedRuns(db, companyId),
+  ]);
+
+  const providerTasks = new Set<string>();
+  for (const recovery of recoveryRows) {
+    if (!openCandidateIds.has(recovery.sourceIssueId)) continue;
+    const run = holdRuns.get(String(recovery.evidence?.runId));
+    if (run?.taskId === recovery.sourceIssueId && !run.resumed) {
+      providerTasks.add(recovery.sourceIssueId);
+    }
+  }
+
+  const scheduledRunIds = new Set<string>();
+  for (const run of scheduled) {
+    scheduledRunIds.add(run.id);
+    const issueId = run.boundTaskId ?? readRunIssueId(run.contextSnapshot);
+    if (!issueId || !openCandidateIds.has(issueId)) continue;
+    if (holdRuns.has(run.id)) continue;
+    providerTasks.add(issueId);
+  }
+
+  const candidateExhausted = exhausted
+    .map((run) => ({ run, issueId: run.boundTaskId ?? readRunIssueId(run.contextSnapshot) }))
+    .filter((entry): entry is { run: (typeof exhausted)[number]; issueId: string } =>
+      Boolean(
+        entry.issueId
+        && openCandidateIds.has(entry.issueId)
+        && !scheduledRunIds.has(entry.run.id)
+        && entry.run.providerLimited
+        && !entry.run.providerResumed
+        && !holdRuns.has(entry.run.id)
+        && !entry.run.settledProviderHold,
+      ),
+    );
+  if (candidateExhausted.length > 0) {
+    const failedRunsWithNewerRun = await listFailedRunsWithNewerRun(
+      db,
+      companyId,
+      candidateExhausted.map(({ run, issueId }) => ({
+        id: run.id,
+        agentId: run.agentId,
+        issueId,
+        createdAt: run.createdAt,
+      })),
+    );
+    for (const { run, issueId } of candidateExhausted) {
+      if (!failedRunsWithNewerRun.has(run.id)) {
+        providerTasks.add(issueId);
+      }
+    }
+  }
+
+  return providerTasks;
+}
+
+/**
+ * Shared terminal-blocker projection used by both `attentionService.list()`
+ * and `attentionService.blockerProjection()` so surfaced/suppressed decisions
+ * and `whyNow` text cannot drift.
+ */
+async function evaluateTerminalBlockerCandidates(input: {
+  db: Db;
+  companyId: string;
+  typedBlockedIssues: BlockedAttentionIssue[];
+  blockerAttentionOf: (issue: BlockedAttentionIssue) => BlockedAttentionIssue["blockerAttention"];
+  blockedIssueSummaries: ReadonlyMap<string, IssueSummaryRow>;
+  terminalBlockerSummaries: ReadonlyMap<string, IssueSummaryRow>;
+  readCondition: SQL<boolean>;
+  now: number;
+  includeBlockedWorkCounts: boolean;
+  /**
+   * When omitted, loads active provider-limit holds for the candidate terminal
+   * blockers. `list()` passes `null` and applies its full-feed `providerTasks`
+   * filter in the dedup pass instead.
+   */
+  providerLimitTaskIds?: ReadonlySet<string> | null;
+}): Promise<EvaluatedTerminalBlocker[]> {
+  const terminalCandidates = new Map<string, {
+    issue: BlockedAttentionIssue;
+    issueSummary: IssueSummaryRow | null;
+    terminalSummary: IssueSummaryRow | IssueSubjectRow;
+    state: "stalled" | "needs_attention";
+    blockedIssueIds: Set<string>;
+  }>();
+
+  for (const issue of input.typedBlockedIssues) {
+    const blockerAttention = input.blockerAttentionOf(issue);
+    if (!terminalBlockerIsStranded(blockerAttention)) continue;
+    const issueSummary = input.blockedIssueSummaries.get(issue.id) ?? null;
+    const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
+    const terminalSummary = input.terminalBlockerSummaries.get(terminalIssueId)
+      ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
+    if (!terminalSummary) continue;
+    const current = terminalCandidates.get(terminalIssueId);
+    if (!current) {
+      terminalCandidates.set(terminalIssueId, {
+        issue,
+        issueSummary,
+        terminalSummary,
+        state: blockerAttention.state,
+        blockedIssueIds: new Set([issue.id]),
+      });
+    } else {
+      current.blockedIssueIds.add(issue.id);
+      if (issue.updatedAt > current.issue.updatedAt) {
+        current.issue = issue;
+        current.issueSummary = issueSummary;
+        current.terminalSummary = terminalSummary;
+        current.state = blockerAttention.state;
+      }
+    }
+  }
+
+  const candidateIds = [...terminalCandidates.keys()];
+  if (candidateIds.length === 0) return [];
+
+  // An agent-owned terminal blocker is auto-woken before the board sees it
+  // (APP-761); its card waits until a human is needed or attempts run out.
+  const [blockedWorkCounts, terminalAutoWake, providerLimitTasks] = await Promise.all([
+    input.includeBlockedWorkCounts
+      ? blockedWorkCountMap(input.db, input.companyId, candidateIds, input.readCondition)
+      : Promise.resolve(new Map<string, number>()),
+    loadTerminalBlockerAutoWakeStates(input.db, input.companyId, candidateIds, input.now),
+    input.providerLimitTaskIds === undefined
+      ? loadActiveProviderLimitTaskIds(input.db, input.companyId, candidateIds, input.readCondition)
+      : Promise.resolve(input.providerLimitTaskIds ?? new Set<string>()),
+  ]);
+
+  const evaluated: EvaluatedTerminalBlocker[] = [];
+  for (const [terminalIssueId, candidate] of terminalCandidates) {
+    const autoWake = terminalAutoWake.get(terminalIssueId);
+    const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
+    const suppressionReason = classifyTerminalBlockerSuppression(
+      candidate.state,
+      autoWake,
+      providerLimitTasks.has(terminalIssueId),
+    );
+    evaluated.push({
+      terminalIssueId,
+      issue: candidate.issue,
+      issueSummary: candidate.issueSummary,
+      terminalSummary: candidate.terminalSummary,
+      state: candidate.state,
+      blockedIssueIds: candidate.blockedIssueIds,
+      blockedTaskCount,
+      autoWake,
+      suppressionReason,
+      whyNow: suppressionReason === null
+        ? formatTerminalBlockerWhyNow(candidate.state, blockedTaskCount, autoWake)
+        : null,
+    });
+  }
+  return evaluated;
+}
+
+function emptyHumanNeededByReason(): Record<AttentionBlockerHumanReason, number> {
+  return Object.fromEntries(
+    ATTENTION_BLOCKER_HUMAN_REASONS.map((reason) => [reason, 0]),
+  ) as Record<AttentionBlockerHumanReason, number>;
+}
+
+function projectTerminalBlockerAutoWake(
+  autoWake: TerminalBlockerAutoWakeState | undefined,
+  assigneeAgentId: string | null,
+  agentStatusById: ReadonlyMap<string, string>,
+): AttentionBlockerProjectionAutoWake {
+  const maxAttempts = TERMINAL_BLOCKER_AUTO_WAKE.maxAttempts;
+  const agentFields = (agentId: string | null) =>
+    agentId ? { agentId, agentStatus: agentStatusById.get(agentId) ?? null } : {};
+
+  if (!autoWake) {
+    return {
+      kind: "human",
+      reason: "not_agent_recoverable",
+      maxAttempts,
+      ...agentFields(assigneeAgentId),
+    };
+  }
+  switch (autoWake.kind) {
+    case "human":
+      return {
+        kind: "human",
+        reason: autoWake.reason,
+        maxAttempts,
+        ...agentFields(assigneeAgentId),
+      };
+    case "active":
+      return {
+        kind: "active",
+        maxAttempts,
+        ...agentFields(assigneeAgentId),
+      };
+    case "pending":
+      return {
+        kind: "pending",
+        attempt: autoWake.attempt,
+        maxAttempts,
+        dueAt: new Date(autoWake.dueAt).toISOString(),
+        overdue: autoWake.overdue,
+        ...agentFields(autoWake.agentId),
+      };
+    case "exhausted":
+      return {
+        kind: "exhausted",
+        attempts: autoWake.attempts,
+        maxAttempts,
+        ...agentFields(autoWake.agentId),
+      };
+  }
 }
 
 /**
@@ -2198,17 +2569,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       const countedBlockerAttention = summaryOnly
         ? await issueService(db).listBlockerAttention(companyId, blockedIssues)
         : null;
-      type BlockedAttentionIssue = IssueSubjectRow & {
-        blockerAttention?: {
-          state?: string;
-          sampleStalledBlockerIdentifier?: string | null;
-          sampleBlockerIdentifier?: string | null;
-          blockingTreeLive?: boolean;
-          terminalBlockerIssueId?: string | null;
-        } | null;
-        unblockDescriptor?: { owner: { userId: string } | { agentId: string } | "board"; action: string } | null;
-        blockedTransitionAt?: Date | null;
-      };
       const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
       const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention
         ? countedBlockerAttention.get(issue.id)
@@ -2235,12 +2595,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           ? Promise.resolve(new Map<string, BlockingIssueSummary>())
           : blockingIssueMap(db, companyId, blockedIssues.map((issue) => issue.id), readCondition),
       ]);
-      const terminalCandidates = new Map<string, {
-        issue: BlockedAttentionIssue;
-        issueSummary: IssueSummaryRow | null;
-        terminalSummary: IssueSummaryRow | IssueSubjectRow;
-        state: "stalled" | "needs_attention";
-      }>();
 
       for (const issue of typedBlockedIssues) {
         const descriptor = issue.unblockDescriptor;
@@ -2284,48 +2638,31 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             since: issue.blockedTransitionAt,
           }, { key: `blocked:${issue.id}`, anchor: true });
         }
-        const blockerAttention = blockerAttentionOf(issue);
-        if (!terminalBlockerIsStranded(blockerAttention)) continue;
-        const issueSummary = blockedIssueSummaries.get(issue.id) ?? null;
-        const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
-        const terminalSummary = terminalBlockerSummaries.get(terminalIssueId)
-          ?? (terminalIssueId === issue.id ? issueSummary ?? issue : null);
-        if (!terminalSummary) continue;
-        const current = terminalCandidates.get(terminalIssueId);
-        if (!current || issue.updatedAt > current.issue.updatedAt) {
-          terminalCandidates.set(terminalIssueId, {
-            issue,
-            issueSummary,
-            terminalSummary,
-            state: blockerAttention.state,
-          });
-        }
       }
 
-      // An agent-owned terminal blocker is auto-woken before the board sees it
-      // (APP-761); its card waits until a human is needed or attempts run out.
-      const [blockedWorkCounts, terminalAutoWake] = await Promise.all([
-        summaryOnly
-          ? Promise.resolve(new Map<string, number>())
-          : blockedWorkCountMap(db, companyId, [...terminalCandidates.keys()]),
-        loadTerminalBlockerAutoWakeStates(db, companyId, [...terminalCandidates.keys()]),
-      ]);
-      for (const [terminalIssueId, candidate] of terminalCandidates) {
-        const autoWake = terminalAutoWake.get(terminalIssueId);
-        if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake)) continue;
-        const blockedTaskCount = blockedWorkCounts.get(terminalIssueId) ?? 0;
-        const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+      const evaluatedTerminalBlockers = await evaluateTerminalBlockerCandidates({
+        db,
+        companyId,
+        typedBlockedIssues,
+        blockerAttentionOf,
+        blockedIssueSummaries,
+        terminalBlockerSummaries,
+        readCondition,
+        now,
+        includeBlockedWorkCounts: !summaryOnly,
+        // `list()` suppresses provider-limit holds below once failed_run items
+        // have also been collected into `providerTasks`.
+        providerLimitTaskIds: null,
+      });
+      for (const candidate of evaluatedTerminalBlockers) {
+        if (candidate.suppressionReason !== null || candidate.whyNow === null) continue;
+        const { terminalIssueId, blockedTaskCount, whyNow } = candidate;
         const dedupKey = `blocker:${terminalIssueId}`;
-        const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake);
         add(createItem({
           companyId,
           sourceKind: "blocker_attention",
           subject: issueSubject(prefix, candidate.terminalSummary),
-          whyNow: autoWakeWhyNow
-            ? `${autoWakeWhyNow} Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`
-            : candidate.state === "needs_attention"
-            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
-            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`,
+          whyNow,
           decisionVerbs: decisionVerbs(
             { id: "unblock", label: "Unblock", description: "Repair or replace the stalled blocker path." },
             { id: "reassign", label: "Reassign", description: "Assign the stalled blocker to a live owner." },
@@ -2869,8 +3206,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       for (const item of collected) {
         // The active hold already explains this terminal task's stalled path. An
         // explicit unblock request has its own key and stays independently actionable.
-        if (item.sourceKind === "blocker_attention" && item.dedupKey === `blocker:${item.subject.id}`
-          && providerTasks.has(item.subject.id)) continue;
+        if (isTerminalBlockerSuppressedByProviderLimit(item, providerTasks)) continue;
         const current = deduped.get(item.dedupKey);
         deduped.set(item.dedupKey, current ? betterDuplicate(current, item) : item);
       }
@@ -3126,6 +3462,148 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       });
       return { ...summary, taskIds: [...new Set(items.flatMap(item => item.relatedIssue
         ? [item.relatedIssue.id] : item.subject.kind === "issue" ? [item.subject.id] : []))] };
+    },
+    /**
+     * Read-only privacy-preserving projection of terminal `blocker_attention`
+     * items across all caller-readable stranded terminal blockers in a company.
+     * Uses the exact same eligibility, auto-wake, `whyNow`, and provider-limit
+     * hold suppression rules as `list()`, independent of any board user's
+     * personal archive/snooze dismissals.
+     */
+    blockerProjection: async (
+      companyId: string,
+      options: BlockerProjectionOptions = {},
+    ): Promise<AttentionBlockerProjection> => {
+      const readCondition = options.actor
+        ? await issueReadSqlCondition(db, options.actor)
+        : sql<boolean>`true`;
+      const now = serviceOptions.now?.() ?? Date.now();
+      const blockedIssues = await issueService(db).listBlockerAttentionRoots(companyId, {
+        status: "blocked",
+        readCondition,
+      });
+      const countedBlockerAttention = await issueService(db).listBlockerAttention(companyId, blockedIssues);
+      const typedBlockedIssues = blockedIssues as BlockedAttentionIssue[];
+      const blockerAttentionOf = (issue: BlockedAttentionIssue) => countedBlockerAttention.get(issue.id);
+      const terminalBlockerIssueIds = typedBlockedIssues
+        .map((issue) => blockerAttentionOf(issue)?.terminalBlockerIssueId)
+        .filter((issueId): issueId is string => Boolean(issueId));
+      const terminalBlockerSummaries = await issueSummaryMap(
+        db,
+        companyId,
+        terminalBlockerIssueIds,
+        readCondition,
+        false,
+        false,
+      );
+
+      const evaluated = await evaluateTerminalBlockerCandidates({
+        db,
+        companyId,
+        typedBlockedIssues,
+        blockerAttentionOf,
+        blockedIssueSummaries: new Map(),
+        terminalBlockerSummaries,
+        readCondition,
+        now,
+        includeBlockedWorkCounts: true,
+      });
+
+      const assigneeAgentIds = [...new Set(
+        evaluated
+          .map((candidate) => candidate.terminalSummary.assigneeAgentId)
+          .filter((id): id is string => Boolean(id)),
+      )];
+      const agentStatusRows = assigneeAgentIds.length === 0
+        ? []
+        : await db
+          .select({ id: agents.id, status: agents.status })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), inArray(agents.id, assigneeAgentIds)));
+      const agentStatusById = new Map(agentStatusRows.map((row) => [row.id, row.status]));
+
+      const counts: AttentionBlockerProjectionCounts = {
+        surfacedTerminalBlockerCount: 0,
+        surfacedIdleAgentNonExhaustedCount: 0,
+        suppressedByAutoWakeCount: 0,
+        suppressedByProviderLimitCount: 0,
+        exhaustedCount: 0,
+        humanNeededCount: 0,
+        humanNeededByReason: emptyHumanNeededByReason(),
+      };
+      const includeSuppressed = options.includeSuppressed !== false;
+      const items: AttentionBlockerProjectionItem[] = [];
+
+      for (const candidate of evaluated) {
+        const terminalSummary = candidate.terminalSummary;
+        const terminalIssue = {
+          id: terminalSummary.id,
+          identifier: terminalSummary.identifier ?? null,
+          status: terminalSummary.status,
+          statusVersion: terminalSummary.statusVersion ?? 0,
+          assigneeAgentId: terminalSummary.assigneeAgentId ?? null,
+          assigneeUserId: terminalSummary.assigneeUserId ?? null,
+        };
+        const projectedAutoWake = projectTerminalBlockerAutoWake(
+          candidate.autoWake,
+          terminalIssue.assigneeAgentId,
+          agentStatusById,
+        );
+        const surfaced = candidate.suppressionReason === null;
+        const suppressed = !surfaced;
+
+        if (candidate.suppressionReason === "auto_wake_pending" || candidate.suppressionReason === "auto_wake_active") {
+          counts.suppressedByAutoWakeCount += 1;
+        } else if (candidate.suppressionReason === "provider_limit_hold") {
+          counts.suppressedByProviderLimitCount += 1;
+        } else {
+          counts.surfacedTerminalBlockerCount += 1;
+          if (projectedAutoWake.kind === "exhausted") {
+            counts.exhaustedCount += 1;
+          } else if (projectedAutoWake.kind === "human") {
+            counts.humanNeededCount += 1;
+            if (projectedAutoWake.reason) {
+              counts.humanNeededByReason[projectedAutoWake.reason] += 1;
+            }
+          }
+          if (
+            terminalIssue.assigneeAgentId !== null
+            && projectedAutoWake.agentStatus === "idle"
+            && projectedAutoWake.kind !== "exhausted"
+          ) {
+            counts.surfacedIdleAgentNonExhaustedCount += 1;
+          }
+        }
+
+        if (options.terminalIssueId && candidate.terminalIssueId !== options.terminalIssueId) continue;
+        if (options.blockedIssueId && !candidate.blockedIssueIds.has(options.blockedIssueId)) continue;
+        if (!includeSuppressed && suppressed) continue;
+
+        items.push({
+          terminalIssue,
+          state: candidate.state,
+          blockedTaskCount: candidate.blockedTaskCount,
+          surfaced,
+          suppressed,
+          suppressionReason: candidate.suppressionReason,
+          whyNow: candidate.whyNow,
+          autoWake: projectedAutoWake,
+        });
+      }
+
+      items.sort((left, right) => {
+        if (left.surfaced !== right.surfaced) return left.surfaced ? -1 : 1;
+        if (left.blockedTaskCount !== right.blockedTaskCount) return right.blockedTaskCount - left.blockedTaskCount;
+        return left.terminalIssue.id.localeCompare(right.terminalIssue.id);
+      });
+
+      return {
+        companyId,
+        generatedAt: new Date(now).toISOString(),
+        scope: "canonical_without_personal_dismissals",
+        counts,
+        items,
+      };
     },
 
     /**

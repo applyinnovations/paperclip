@@ -812,3 +812,89 @@ export interface DecisionHistoryPage {
   items: DecisionHistoryItem[];
   nextCursor: string | null;
 }
+
+export const ATTENTION_BLOCKER_PROJECTION_SCOPES = [
+  "canonical_without_personal_dismissals",
+] as const;
+export type AttentionBlockerProjectionScope = (typeof ATTENTION_BLOCKER_PROJECTION_SCOPES)[number];
+
+export const ATTENTION_BLOCKER_SUPPRESSION_REASONS = [
+  "auto_wake_pending",
+  "auto_wake_active",
+  "provider_limit_hold",
+] as const;
+export type AttentionBlockerSuppressionReason = (typeof ATTENTION_BLOCKER_SUPPRESSION_REASONS)[number];
+
+export const ATTENTION_BLOCKER_AUTO_WAKE_KINDS = [
+  "human",
+  "active",
+  "pending",
+  "exhausted",
+] as const;
+export type AttentionBlockerAutoWakeKind = (typeof ATTENTION_BLOCKER_AUTO_WAKE_KINDS)[number];
+
+export const ATTENTION_BLOCKER_HUMAN_REASONS = [
+  "not_blocking",
+  "not_agent_recoverable",
+  "user_owned",
+  "unassigned",
+  "human_review",
+  "agent_unavailable",
+  "agent_takes_no_wakes",
+] as const;
+export type AttentionBlockerHumanReason = (typeof ATTENTION_BLOCKER_HUMAN_REASONS)[number];
+
+export interface AttentionBlockerProjectionAutoWake {
+  kind: AttentionBlockerAutoWakeKind;
+  reason?: AttentionBlockerHumanReason;
+  attempt?: number;
+  attempts?: number;
+  maxAttempts: number;
+  dueAt?: string;
+  overdue?: boolean;
+  agentId?: string;
+  agentStatus?: string | null;
+}
+
+export interface AttentionBlockerProjectionTerminalIssue {
+  id: string;
+  identifier: string | null;
+  status: string;
+  statusVersion: number;
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+}
+
+export interface AttentionBlockerProjectionItem {
+  terminalIssue: AttentionBlockerProjectionTerminalIssue;
+  state: "stalled" | "needs_attention";
+  blockedTaskCount: number;
+  surfaced: boolean;
+  suppressed: boolean;
+  suppressionReason: AttentionBlockerSuppressionReason | null;
+  whyNow: string | null;
+  autoWake: AttentionBlockerProjectionAutoWake;
+}
+
+export interface AttentionBlockerProjectionCounts {
+  surfacedTerminalBlockerCount: number;
+  surfacedIdleAgentNonExhaustedCount: number;
+  suppressedByAutoWakeCount: number;
+  suppressedByProviderLimitCount: number;
+  exhaustedCount: number;
+  humanNeededCount: number;
+  humanNeededByReason: Record<AttentionBlockerHumanReason, number>;
+}
+
+/**
+ * Privacy-preserving read-only projection of terminal `blocker_attention`
+ * cards over the caller's readable issue set, independent of any individual
+ * board user's personal archive/snooze dismissals.
+ */
+export interface AttentionBlockerProjection {
+  companyId: string;
+  generatedAt: string;
+  scope: AttentionBlockerProjectionScope;
+  counts: AttentionBlockerProjectionCounts;
+  items: AttentionBlockerProjectionItem[];
+}

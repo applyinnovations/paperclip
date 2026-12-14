@@ -201,6 +201,14 @@ export function assertBoardOrAgent(req: Request) {
   throw forbidden("Board or agent access required");
 }
 
+export function isTaskBridgeKeyActor(req: Request) {
+  return (
+    req.actor.type === "agent" &&
+    req.actor.source === "agent_key" &&
+    req.actor.keyScope?.kind === "task_bridge"
+  );
+}
+
 export function assertInstanceAdmin(req: Request) {
   assertBoard(req);
   if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {

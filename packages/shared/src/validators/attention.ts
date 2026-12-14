@@ -41,3 +41,12 @@ export const attentionTransferSchema = z.object({
 }).strict();
 
 export type AttentionTransfer = z.infer<typeof attentionTransferSchema>;
+
+/** Query parameters for the read-only blocker_attention projection endpoint. */
+export const attentionBlockerProjectionQuerySchema = z.object({
+  terminalIssueId: z.string().uuid().optional(),
+  blockedIssueId: z.string().uuid().optional(),
+  includeSuppressed: z.enum(["true", "false"]).optional(),
+}).strict();
+
+export type AttentionBlockerProjectionQuery = z.infer<typeof attentionBlockerProjectionQuerySchema>;

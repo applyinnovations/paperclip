@@ -3624,6 +3624,7 @@ const blockerAttentionRootSelect = {
   identifier: issues.identifier,
   title: issues.title,
   status: issues.status,
+  statusVersion: issues.statusVersion,
   priority: issues.priority,
   assigneeAgentId: issues.assigneeAgentId,
   assigneeUserId: issues.assigneeUserId,
