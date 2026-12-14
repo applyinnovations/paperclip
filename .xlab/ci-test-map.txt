@@ -20,6 +20,11 @@
 server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
 server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts
 
+# The four entry points share one fixture. Part 4 also verifies that stale
+# chat and Board receipts do not suppress recovery for paused assignees.
+server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
+server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
+
 # Authorization decisions and the grants they read.
 server/src/services/authorization.ts server/src/services/access.ts -> server/src/**/*authoriz*.test.ts server/src/**/*authz*.test.ts server/src/**/*permission*.test.ts server/src/**/*access-grant*.test.ts server/src/**/*assign*-routes.test.ts server/src/__tests__/heartbeat-refused-assignment-wake.test.ts server/src/__tests__/muse-control.test.ts
 
