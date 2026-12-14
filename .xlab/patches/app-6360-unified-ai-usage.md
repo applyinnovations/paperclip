@@ -30,3 +30,19 @@ connections without sending them requests.
 Manual Codex primary and secondary values share the runner's window IDs.
 Review and feature quotas stay separate. A change in either direction to
 the reset deadline starts a new history. A status-only event cannot renew a measurement.
+
+Google refresh and account checks run only through the pinned Antigravity
+client, including for legacy credentials that carry a client secret. Codex
+sign-in checks run only through `codex app-server`. Test hosts carry neither
+client, so the upstream suites that mocked Google's token and userinfo
+endpoints use `server/src/__tests__/helpers/fake-antigravity-runtime.ts`
+(APP-6839). That helper replaces only the Antigravity installation with a
+deterministic `agy` peer (`fake-agy-refresh.mjs`). Those suites are
+`antigravity-managed-subscription.test.ts`,
+`antigravity-credential-recovery.test.ts` and
+`antigravity-plugin-task-credential-writeback.test.ts`.
+`ai-legacy-compatibility.test.ts` stubs `fetchCodexRpcQuota` and asserts
+that only the isolated login directory is checked.
+`.xlab/ci-test-map.txt` selects all four whenever this patch's sign-in
+sources change. Restore upstream's versions of these suites if this record is
+dropped.

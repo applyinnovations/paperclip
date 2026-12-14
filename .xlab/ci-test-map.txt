@@ -90,4 +90,11 @@ packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-run
 # Exercise the approved client paths and grant protections when their implementations change.
 server/src/services/ai-connection*.ts server/src/services/*subscription*.ts server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/quota-windows.ts packages/adapters/codex-local/src/**/quota*.ts packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts -> server/src/services/subscription-client-boundary.test.ts
 server/src/services/tool-access/connections/grants.ts server/src/services/runner-subscription-reads.ts -> server/src/__tests__/ai-connections.test.ts
+
+# Google and Codex sign-in refresh, account checks and credential writeback run
+# only through the official clients, which the suites below fake. APP-6839:
+# PR #380 moved Google refresh into the pinned Antigravity client and broke all
+# four, but nothing selected them before the nightly full run. About 4 s of
+# tests plus two embedded databases.
+packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts packages/paperclip-runner/src/drivers/acpx/installation-integrity.ts packages/paperclip-runner/antigravity-*.json server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/subscription-identity.ts server/src/services/ai-connection-runtime.ts server/src/services/native-runtime/antigravity-runner-credentials.ts server/src/__tests__/helpers/fake-antigravity-runtime.ts server/src/__tests__/helpers/fake-agy-refresh.mjs -> server/src/__tests__/antigravity-managed-subscription.test.ts server/src/services/native-runtime/antigravity-credential-recovery.test.ts server/src/__tests__/antigravity-plugin-task-credential-writeback.test.ts server/src/__tests__/ai-legacy-compatibility.test.ts
 packages/shared/src/provider-rate-limits.ts packages/paperclip-runner/src/drivers/provider-rate-limits.ts packages/paperclip-runner/runner/crates/runner-core/src/provider_rate_limits.rs -> packages/shared/src/provider-rate-limits.test.ts server/src/services/ai-usage-store.test.ts
