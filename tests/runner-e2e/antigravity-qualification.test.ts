@@ -161,7 +161,7 @@ describe("Antigravity model lineups", () => {
       expect(() => buildRunnerE2EProcessEnvironment({}, lineup)).not.toThrow();
       expect(buildMatrixJobs(lineup).every(job => job.credentialName === "GEMINI_API_KEY" && !job.needsDaytona)).toBe(true);
     }
-    // Exactly what a 1.5.19 `gemini-api-key` session lists for Gemini 3 (live, prompt-free).
+    // Exactly what a 1.5.30 `gemini-api-key` session lists for Gemini 3 (live, prompt-free).
     expect(ANTIGRAVITY_API_KEY_LINEUP).toEqual([
       "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
       "gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low",

@@ -186,7 +186,7 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/companies\/[^/]+\/email\/send$/ },
   { method: "POST", path: /^\/api\/companies\/[^/]+\/slack\/tasks\/[^/]+\/tools$/ },
 
-  // Issue lifecycle: read context, checkout, update, comment, document, release
+  // Issue lifecycle: read context, checkout, update, comment, document, release, retry
   { method: "GET", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/heartbeat-context$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/diagnostics\/wakes$/ },
@@ -200,6 +200,7 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "PUT", path: /^\/api\/issues\/[^/]+\/documents\/[^/]+$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/checkout$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/release$/ },
+  { method: "POST", path: /^\/api\/issues\/[^/]+\/retry$/ },
   { method: "PATCH", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/approvals$/ },
   // Reviewed-SHA attestation; the controller only lets the decision's own actor attest.

@@ -442,6 +442,7 @@ import {
 import {
   applyIssueExecutionPolicyTransition,
   FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  completionReviewStageEntry,
   finalStageApprovalOutcome,
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
@@ -452,6 +453,7 @@ import {
   setIssueExecutionPolicyMonitorScheduledBy,
   withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
+import { configuredReviewGuidance } from "../services/native-runtime/configured-review-guidance.js";
 import {
   assertAgentExecutionPolicyStagesNotRemoved,
   assertAgentExecutionPolicyStagesSatisfied,
@@ -15639,7 +15641,10 @@ export function issueRoutes(
    */
   async function assertNativeRunKeepsOwnExecutionLock(
     req: Request,
-    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
+    issue: Parameters<typeof completionReviewStageEntry>[0] & {
+      companyId: string; parentId: string | null; checkoutRunId: string | null; executionRunId: string | null;
+      conversationAgentId?: string | null; conversationUserId?: string | null;
+    },
     requestedStatus: unknown = req.body.status,
     options: { allowStageApproval?: boolean } = {},
   ): Promise<"defer_final_status" | undefined> {
@@ -15667,13 +15672,17 @@ export function issueRoutes(
         blockedByIssueIds: req.body.blockedByIssueIds, parentIssueId: issue.parentId,
       });
     }
-    throw nativeRunStatusReportedByFinish(requestedStatus);
+    const entersConfiguredReviewStage = parseIssueExecutionState(issue.executionState)?.status !== "pending" &&
+      completionReviewStageEntry(issue, req.actor.agentId).kind === "starts";
+    throw nativeRunStatusReportedByFinish(requestedStatus, { entersConfiguredReviewStage });
   }
 
-  function nativeRunStatusReportedByFinish(requestedStatus: unknown) {
+  function nativeRunStatusReportedByFinish(requestedStatus: unknown, { entersConfiguredReviewStage = false } = {}) {
     return conflict(
       "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
-        "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+        (entersConfiguredReviewStage
+          ? configuredReviewGuidance + ' To wait on a scheduled monitor, report "yielded" with continuation.kind "monitor". '
+          : "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. ") +
         "Use paperclip_block for a blocker. Paperclip sets the task status from that report.",
       { code: "native_run_status_reported_by_finish", requestedStatus },
     );
@@ -16609,7 +16618,17 @@ export function issueRoutes(
             : updateFields.status === outcome.status &&
               transition.patch.assigneeAgentId === outcome.assigneePatch.assigneeAgentId &&
               transition.patch.assigneeUserId === outcome.assigneePatch.assigneeUserId);
-        if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+        if (!finalApproval) {
+          if (transition.decision?.outcome === "approved" && approvedState?.status === "pending") {
+            throw conflict(
+              "Another required review or approval stage follows this one, so this approval cannot set the task status. " +
+                "Retry PATCH /api/issues/{id} for this task with {\"decision\":\"approve\",\"comment\":\"<your decision and the evidence you checked>\"} and omit \"status\"; " +
+                "that records your decision and hands the task to the next stage. Then report this run with paperclip_finish.",
+              { code: "native_run_status_reported_by_finish", requestedStatus: req.body.status },
+            );
+          }
+          throw nativeRunStatusReportedByFinish(req.body.status);
+        }
         // Keep the status and the assignee: either would release this run's
         // execution lock before it reports, and the task stays in review.
         delete updateFields.status;

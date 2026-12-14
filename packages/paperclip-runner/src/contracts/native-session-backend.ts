@@ -309,6 +309,9 @@ export interface NativeSession {
      */
     signal: AbortSignal;
   }): HarnessRuntimeRequestHandoff;
+  /** Explicit operator reads within this session. Never start a provider turn. */
+  readSubscriptionQuota?(signal: AbortSignal): Promise<import("../drivers/provider-rate-limits.js").ProviderRateLimitSnapshot | null>;
+  readSubscriptionIdentity?(signal: AbortSignal): Promise<{ email: string } | null>;
   goal?(input: HarnessGoalOperation): Promise<HarnessThreadGoal | null>;
   result(): Promise<{
     result: PrpStructuredRunResult;

@@ -5,6 +5,7 @@ import type { ConnectionManagementContext } from "../../connection-management.js
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
 import { actorBinding } from "../actor.js";
+import { aiConnectionMetadataSchema } from "@paperclipai/shared";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
 import { and, asc, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
@@ -182,6 +183,15 @@ replaceConnectionGrantMembers: async (
         const existingUserIds = [
           ...new Set(existingAudience.map((row) => row.subjectId)),
         ];
+        // A recovery administrator can manage the company without being
+        // allowed to widen a subscription that its creator restricted to self.
+        // Check the current audience under the same lock as the replacement.
+        if (connection.connectionPurpose === "ai"
+          && aiConnectionMetadataSchema.safeParse(connection.config.ai).data?.method === "subscription"
+          && existingUserIds.length === 1 && existingUserIds[0] === grant.createdByUserId
+          && (binding.actorType !== "user" || binding.actorId !== grant.createdByUserId)) {
+          return null;
+        }
         const membershipUserIds = [
           ...new Set([...existingUserIds, ...requested]),
         ];
@@ -274,6 +284,15 @@ replaceConnectionGrantMembers: async (
           .where(eq(connectionGrants.id, grant.id));
         return inserted;
       });
+      if (members === null) {
+        await db.insert(toolAccessAuditEvents).values({
+          companyId: connection.companyId, connectionId: connection.id,
+          actorType: binding.actorType ?? "system", actorId: binding.actorId,
+          action: "connection_grant.audience_replaced", outcome: "failure",
+          reasonCode: "subscription_owner_required", details: { grantId: grant.id },
+        });
+        throw forbidden("Only the subscription owner can change this audience");
+      }
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
         connectionId: connection.id,
@@ -448,6 +467,9 @@ replaceConnectionGrantMembers: async (
     ) => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
+      if (connection.connectionPurpose === "ai") {
+        throw badRequest("Use the AI connection flow to add an account");
+      }
       await assertSecretRefs(
         connection.companyId,
         input.credentialSecretRefs ?? [],

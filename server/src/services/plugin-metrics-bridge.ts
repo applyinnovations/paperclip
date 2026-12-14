@@ -52,6 +52,8 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_approvals_wait_duration_seconds_sum",
   "paperclip_approvals_wait_duration_seconds_count",
   "paperclip_ai_usage_used_percent",
+  "paperclip_ai_usage_remaining_amount",
+  "paperclip_ai_usage_window_disabled",
   "paperclip_ai_usage_reset_timestamp_seconds",
   "paperclip_ai_usage_last_observed_timestamp_seconds",
   "paperclip_ai_usage_check_failures_total",

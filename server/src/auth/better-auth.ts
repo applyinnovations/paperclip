@@ -10,6 +10,7 @@ import {
   authUsers,
   authVerifications,
 } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import type { Config } from "../config.js";
 import { readOidcConfig } from "./oidc-config.js";
 import { oidcAccountOptions, oidcSignIn, type OidcDiscoveryRetry, type OidcRetryOptions } from "./oidc.js";
@@ -331,6 +332,14 @@ export function createBetterAuthInstance(
       },
     },
     databaseHooks: {
+      session: {
+        create: {
+          after: async (session: { userId: string }) => {
+            // Record recovery sign-ins without session IDs, IPs, emails, or credentials.
+            logger.info({ action: "auth.session_created", userId: session.userId }, "User signed in");
+          },
+        },
+      },
       account: {
         create: {
           before: async (account: { providerId: string; issuer?: unknown }) => {

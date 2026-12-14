@@ -22,13 +22,18 @@ export interface ProviderRateLimitWindow {
   shortLabel: string;
   windowMinutes: number | null;
   usedPercent: number | null;
+  remainingAmount?: number | null;
+  disabled?: boolean;
+  /** Original observation time for a retained window. Defaults to the snapshot time. */
+  observedAt?: string;
   resetsAt: string | null;
   status: "allowed" | "warning" | "rejected" | null;
 }
 
 export interface ProviderRateLimitSnapshot {
   schema: typeof PROVIDER_RATE_LIMITS_SCHEMA;
-  provider: "openai" | "anthropic";
+  provider: "openai" | "anthropic" | "google";
+  planType?: string | null;
   windows: ProviderRateLimitWindow[];
   credits: { hasCredits: boolean | null; unlimited: boolean | null; balance: string | null } | null;
   limitReached: { windowId: string | null; reason: string; resetsAt: string | null } | null;
@@ -52,7 +57,7 @@ function epochSecondsIso(value: unknown): string | null {
 }
 
 function percent(value: number | null): number | null {
-  if (value === null) return null;
+  if (value === null || value < 0) return null;
   return Math.round(Math.min(1000, Math.max(0, value)) * 10) / 10;
 }
 
@@ -73,18 +78,34 @@ export function windowLabels(minutes: number | null): { label: string; shortLabe
   return { label: `${minutes}-minute window`, shortLabel: `${minutes}m` };
 }
 
-/** Merge a sparse update: windows by id, null fields never clear a known value. */
+/** Merge sparse updates only within the same reporting period. */
 export function mergeRateLimitSnapshot(
   previous: ProviderRateLimitSnapshot | null,
   next: ProviderRateLimitSnapshot,
 ): ProviderRateLimitSnapshot {
   if (!previous || previous.provider !== next.provider) return next;
-  const windows = new Map(previous.windows.map((window) => [window.id, window]));
+  // A sparse event can advance the account clock without measuring each window.
+  const windows = new Map<string, ProviderRateLimitWindow>(previous.windows.map((window) => [
+    window.id, { ...window, observedAt: window.observedAt ?? previous.observedAt },
+  ]));
   for (const window of next.windows) {
     const prior = windows.get(window.id);
-    windows.set(window.id, prior ? {
+    const measuredAt = Date.parse(window.observedAt ?? next.observedAt);
+    if (prior?.observedAt && Date.parse(prior.observedAt) > measuredAt) continue;
+    const samePeriod = prior && !prior.disabled && !window.disabled
+      && (!prior.resetsAt || Date.parse(prior.resetsAt) > measuredAt)
+      && (!window.resetsAt || window.resetsAt === prior.resetsAt)
+      && (!window.windowMinutes || !prior.windowMinutes || window.windowMinutes === prior.windowMinutes);
+    const retain = samePeriod && window.status !== "rejected"
+      && window.usedPercent === null && window.remainingAmount == null
+      && (prior.usedPercent !== null || prior.remainingAmount != null);
+    windows.set(window.id, prior && samePeriod ? {
       ...window,
-      usedPercent: window.usedPercent ?? prior.usedPercent,
+      ...(retain ? {
+        usedPercent: prior.usedPercent,
+        remainingAmount: prior.remainingAmount,
+        observedAt: prior.observedAt,
+      } : {}),
       resetsAt: window.resetsAt ?? prior.resetsAt,
       windowMinutes: window.windowMinutes ?? prior.windowMinutes,
       status: window.status ?? prior.status,
@@ -124,6 +145,7 @@ export function codexRateLimitSnapshot(
   const snapshot = obj(params.rateLimits);
   if (!snapshot) return null;
   const limitId = str(snapshot.limitId);
+  if (limitId && !/^[a-zA-Z0-9_.:-]{1,120}$/.test(limitId)) return null;
   const limitName = str(snapshot.limitName);
   const windows = (["primary", "secondary"] as const)
     .map((slot) => codexWindow(limitId, limitName, slot, snapshot[slot]))
@@ -136,6 +158,8 @@ export function codexRateLimitSnapshot(
   const merged = mergeRateLimitSnapshot(previous, {
     schema: PROVIDER_RATE_LIMITS_SCHEMA,
     provider: "openai",
+    ...(typeof snapshot.planType === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(snapshot.planType)
+      ? { planType: snapshot.planType } : {}),
     windows,
     credits,
     limitReached: null,
@@ -156,6 +180,7 @@ export function codexRateLimitSnapshot(
 }
 
 const CLAUDE_WINDOWS: Record<string, { label: string; shortLabel: string; minutes: number | null }> = {
+  unknown: { label: "Unspecified window", shortLabel: "Unknown", minutes: null },
   five_hour: { label: "5-hour window", shortLabel: "5h", minutes: 300 },
   seven_day: { label: "Weekly", shortLabel: "7d", minutes: 10080 },
   seven_day_opus: { label: "Weekly (Opus)", shortLabel: "7d Opus", minutes: 10080 },
@@ -172,17 +197,20 @@ export function claudeRateLimitSnapshot(
 ): ProviderRateLimitSnapshot | null {
   const info = obj(obj(meta)?.["_claude/rateLimit"]);
   if (!info) return null;
-  const type = str(info.rateLimitType) ?? "five_hour";
+  const rawType = str(info.rateLimitType);
+  const type = rawType && /^[a-z][a-z0-9_]{0,63}$/.test(rawType) && Object.hasOwn(CLAUDE_WINDOWS, rawType)
+    ? rawType : "unknown";
   const known = CLAUDE_WINDOWS[type] ?? { label: type.replaceAll("_", " "), shortLabel: type, minutes: null };
   const rawStatus = str(info.status);
   const status = rawStatus === "allowed" ? "allowed" : rawStatus === "allowed_warning" ? "warning" : rawStatus === "rejected" ? "rejected" : null;
   const utilization = num(info.utilization);
+  if (!status && utilization === null && !epochSecondsIso(info.resetsAt)) return null;
   const window: ProviderRateLimitWindow = {
     id: `claude.${type}`,
     label: known.label,
     shortLabel: known.shortLabel,
     windowMinutes: known.minutes,
-    usedPercent: status === "rejected" && utilization === null ? 100 : percent(utilization === null ? null : utilization * 100),
+    usedPercent: percent(utilization === null || utilization > 1 ? null : utilization * 100),
     resetsAt: epochSecondsIso(info.resetsAt),
     status,
   };
@@ -194,7 +222,8 @@ export function claudeRateLimitSnapshot(
     limitReached: null,
     observedAt,
   });
-  const rejected = merged.windows.find((candidate) => candidate.status === "rejected") ?? null;
+  const rejected = merged.windows.find((candidate) => candidate.status === "rejected"
+    && (!candidate.resetsAt || Date.parse(candidate.resetsAt) > Date.parse(observedAt))) ?? null;
   merged.limitReached = rejected
     ? { windowId: rejected.id, reason: "rate_limit_reached", resetsAt: rejected.resetsAt }
     : null;
@@ -203,18 +232,19 @@ export function claudeRateLimitSnapshot(
 
 function fingerprint(snapshot: ProviderRateLimitSnapshot): string {
   const { observedAt: _observedAt, ...rest } = snapshot;
-  return JSON.stringify(rest);
+  return JSON.stringify(rest, (key, value) => key === "observedAt" ? undefined : value);
 }
 
 export function rateLimitSnapshotChanged(
   previous: ProviderRateLimitSnapshot | null,
   next: ProviderRateLimitSnapshot,
 ): boolean {
-  return !previous || fingerprint(previous) !== fingerprint(next);
+  return !previous || fingerprint(previous) !== fingerprint(next)
+    || Date.parse(next.observedAt) - Date.parse(previous.observedAt) >= 15 * 60_000;
 }
 
 function summary(snapshot: ProviderRateLimitSnapshot): string {
-  const harness = snapshot.provider === "openai" ? "Codex" : "Claude";
+  const harness = snapshot.provider === "openai" ? "Codex" : snapshot.provider === "google" ? "Antigravity" : "Claude";
   if (snapshot.limitReached) {
     const window = snapshot.windows.find((candidate) => candidate.id === snapshot.limitReached?.windowId);
     return `${harness} rate limit reached${window ? ` (${window.label})` : ""}${snapshot.limitReached.resetsAt ? `; resets ${snapshot.limitReached.resetsAt}` : ""}`;

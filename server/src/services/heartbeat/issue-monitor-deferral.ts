@@ -1,6 +1,8 @@
 import { issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON } from "../issue-execution-policy.js";
 
 export const ISSUE_MONITOR_DEFERRAL_BASE_DELAY_MS = 30_000;
 export const ISSUE_MONITOR_DEFERRAL_MAX_DELAY_MS = 60 * 60_000;
@@ -288,4 +290,22 @@ export function nextIssueMonitorAtSelectSql() {
     then greatest(${nonWakeTimeout}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
     else greatest(${issues.monitorNextCheckAt}, ${retryAt}, ${issues.monitorWakeRequestedAt} + interval '5 minutes' + interval '1 millisecond')
   end)`;
+}
+
+/**
+ * The agent can run again: its monitors deferred only because it could not be
+ * invoked owe no further backoff. Drop that deferral so an overdue monitor
+ * wakes now and a future one keeps its schedule.
+ */
+export async function readmitAgentIssueMonitors(tx: Db, input: { companyId: string; agentId: string }) {
+  const readmitted = await tx.update(issues)
+    .set({ executionState: sql`${issues.executionState} - 'monitorDeferral'` })
+    .where(and(
+      eq(issues.companyId, input.companyId),
+      eq(issues.assigneeAgentId, input.agentId),
+      isNotNull(issues.monitorNextCheckAt),
+      sql`${issues.executionState}->'monitorDeferral'->>'reason' = ${ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON}`,
+    ))
+    .returning({ id: issues.id });
+  if (readmitted.length > 0) await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
 }

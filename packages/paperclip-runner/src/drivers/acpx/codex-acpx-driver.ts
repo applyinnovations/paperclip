@@ -182,6 +182,7 @@ interface CodexAcpxHost {
   identity(): ReturnType<AcpxRuntimeHost["identity"]>;
   binding(): ReturnType<AcpxRuntimeHost["binding"]>;
   status(): ReturnType<AcpxRuntimeHost["status"]>;
+  readSubscriptionQuota?: AcpxRuntimeHost["readSubscriptionQuota"];
   startTurn(
     input: Parameters<AcpxRuntimeHost["startTurn"]>[0],
   ): AcpxRuntimeTurn;
@@ -1333,6 +1334,11 @@ class CodexAcpxSession implements HarnessSession {
     return { identity, status };
   }
 
+  async readSubscriptionQuota(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null> {
+    if (this.#agent !== "antigravity" || this.#closingStarted || this.#closed) return null;
+    return this.#host.readSubscriptionQuota?.(signal) ?? null;
+  }
+
   async usage(): Promise<Record<string, unknown> | null> {
     return this.#usage === null ? null : structuredClone(this.#usage);
   }
@@ -1917,8 +1923,8 @@ class CodexAcpxSession implements HarnessSession {
       const itemId = `${turnId}:rate-limits:${++this.#rateLimitNoticeSequence}`;
       const notice = rateLimitNoticeEvent(next, itemId);
       this.#emit(notice.eventType, notice.payload, { turnId, itemId });
+      this.#rateLimits = next;
     }
-    this.#rateLimits = next;
   }
 
   async #handleExtensionInput(

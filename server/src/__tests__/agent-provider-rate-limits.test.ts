@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentRuntimeState, agents, companies, createDb } from "@paperclipai/db";
+import { agentRuntimeState, agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { readProviderRateLimits, type ProviderRateLimitSnapshot } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits, preservedAccountRuntimeState } from "../services/agent-provider-rate-limits.js";
+import { aiUsageStore } from "../services/ai-usage-store.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
@@ -86,6 +87,24 @@ describePostgres("agent provider rate limits", () => {
       ["codex.primary", 78],
       ["codex.secondary", 40],
     ]);
+  });
+
+  it("attributes usage to the admitted run, never a replacement binding or a foreign run", async () => {
+    const binding = await seed();
+    const other = await seed();
+    const runId = randomUUID(), original = randomUUID(), replacement = randomUUID();
+    await db.update(agents).set({ runtimeConfig: { aiConnection: { mode: "shared", connectionId: replacement } } })
+      .where(eq(agents.id, binding.agentId));
+    await db.insert(heartbeatRuns).values({
+      id: runId, ...binding, responsibleUserId: "owner",
+      contextSnapshot: { aiConnection: { connectionId: original, provider: "openai", responsibleUserId: "owner" } },
+    });
+    const event = notice(snapshot({ observedAt: new Date().toISOString(), windows: [fiveHour(5)] }));
+    expect(await recordAgentProviderRateLimits(db, { ...other, runId }, event)).toBe(false);
+    expect(await recordAgentProviderRateLimits(db, { ...binding, runId }, event)).toBe(true);
+    const slug = "r" + binding.companyId.slice(0, 6);
+    expect(aiUsageStore.getAccount("openai", original, slug)?.windows[0]?.usedPercent).toBe(5);
+    expect(aiUsageStore.getAccount("openai", replacement, slug)).toBeNull();
   });
 
   it("merges concurrent reports for one agent without losing a window", async () => {

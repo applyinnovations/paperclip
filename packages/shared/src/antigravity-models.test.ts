@@ -59,7 +59,7 @@ describe("Antigravity model ids", () => {
 });
 
 describe("Antigravity API-key suggestions", () => {
-  it("lists the live 1.5.19 API-key catalog with Gemini 4 marked as needing a paid plan", () => {
+  it("lists the live 1.5.30 API-key catalog with Gemini 4 marked as needing a paid plan", () => {
     const models = antigravityApiKeyModels();
     expect(models).toHaveLength(25);
     expect(ANTIGRAVITY_API_KEY_DEFAULT_MODEL).toBe("gemini-3.1-pro-low");

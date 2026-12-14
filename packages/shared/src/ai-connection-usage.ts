@@ -15,6 +15,8 @@ export interface AiConnectionUsageLimit {
   used: number | null;
   limit: number | null;
   remaining: number | null;
+  disabled?: boolean;
+  observedAt?: string;
   unit: string | null;
   limitReached: boolean | null;
   /** Only set when the provider reports admission explicitly. */
@@ -92,6 +94,9 @@ export interface AiUnifiedUsageWindowRecord {
   companySlug: string;
   windowId: string;
   windowLabel: string;
+  admission?: "allowed" | "warning" | "rejected" | null;
+  remainingAmount?: number | null;
+  disabled?: boolean;
   /** 0..100+ when known; null when unknown/unavailable (never coerced to 0). */
   usedPercent: number | null;
   resetAt: string | null;
@@ -134,5 +139,5 @@ export function supportsBackgroundAiUsagePolling(provider: AiProvider, method: A
  * runner telemetry (never active HTTP probing or spoofed User-Agent headers).
  */
 export function isPassiveOnlyAiUsageProvider(provider: AiProvider, method: AiAuthMethod): boolean {
-  return method === "subscription" && (provider === "google" || provider === "anthropic");
+  return method === "subscription" && provider === "anthropic";
 }

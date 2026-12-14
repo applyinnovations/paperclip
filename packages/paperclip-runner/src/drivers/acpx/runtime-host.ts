@@ -1,3 +1,4 @@
+import type { ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { retainAcpxCredentialRefresh } from "./credential-refresh.js";
 import type { AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
 import { assertAcpxExecutionAdmission, parseAcpxCandidateStartupAdmission, type AcpxCandidateStartupAdmission } from "./candidate-admission.js";
@@ -185,6 +186,7 @@ export interface AcpxProviderCycleStream {
 export interface AcpxRuntimePort {
   identity(): Promise<AcpxRuntimePortIdentity>;
   getStatus(): Promise<AcpxModelStatus>;
+  readSubscriptionQuota?(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null>;
   setModel?(model: string): Promise<void>;
   steeringCapability?(): AcpxRuntimeSteeringCapability | null;
   steerActiveTurn?(text: string, requestId: string): Promise<void>;
@@ -213,7 +215,7 @@ export interface AcpxRuntimePortOpenOptions {
   profile: QualifiedAcpxProfile;
   cwd: string;
   stateDirectory: string;
-  /** The Antigravity CLI's private `--gemini-dir` for this run (swarm route only). */
+  /** The Antigravity CLI's private `--gemini-dir` for this run. */
   antigravityStateDirectory?: string;
   /** Swarm route only: the Google channel and the connection account's digest (antigravitySwarmBinding). */
   antigravitySwarm?: { channel: AntigravitySwarmChannel; accountDigest: string | null };
@@ -970,6 +972,11 @@ export class AcpxRuntimeHost {
 
   persistedEnvironment(): Readonly<NodeJS.ProcessEnv> {
     return Object.freeze({ ...this.#sandbox.persistedEnvironment });
+  }
+
+  async readSubscriptionQuota(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null> {
+    if (this.#closed || this.#closingStarted || signal.aborted) return null;
+    return this.#runtime.readSubscriptionQuota?.(signal) ?? null;
   }
 
   async status(): Promise<AcpxModelStatus> {

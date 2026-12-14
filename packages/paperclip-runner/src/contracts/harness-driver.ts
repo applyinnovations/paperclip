@@ -728,6 +728,9 @@ export interface HarnessSession {
     /** Do not synchronously commit if runtime ownership is already revoked. */
     signal: AbortSignal;
   }): HarnessRuntimeRequestHandoff;
+  /** Explicit operator reads within this session. Never start a provider turn. */
+  readSubscriptionQuota?(signal: AbortSignal): Promise<import("../drivers/provider-rate-limits.js").ProviderRateLimitSnapshot | null>;
+  readSubscriptionIdentity?(signal: AbortSignal): Promise<{ email: string } | null>;
   goal?(input: HarnessGoalOperation): Promise<HarnessThreadGoal | null>;
   lineage?(): HarnessThreadLineageEntry[];
   read?(): Promise<Record<string, unknown>>;

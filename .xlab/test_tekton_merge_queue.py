@@ -81,6 +81,17 @@ def run_git(cwd, *args):
 
 
 class TektonMergeQueueContractTest(unittest.TestCase):
+    def test_fork_guard_has_room_for_its_queue_and_script_budgets(self):
+        text = (TEKTON / "fork-guard.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: guard\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "guard would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
+
     def test_required_check_manifests_use_merge_queue_cel_and_contracts(self):
         expressions = {}
         for filename in REQUIRED_CHECK_MANIFESTS:
@@ -115,6 +126,20 @@ class TektonMergeQueueContractTest(unittest.TestCase):
 
         # Both required checks must share the exact same trigger expression.
         self.assertEqual(expressions["pull-request.yaml"], expressions["fork-guard.yaml"])
+
+    def test_checks_task_has_room_for_the_existing_script_and_queue_budgets(self):
+        # An omitted task timeout gives each TaskRun the controller's 60m
+        # default even when the containing PipelineRun allows much longer.
+        text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: checks\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "checks would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        # Allow three hours pending, a five-minute clone and kill grace.
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
 
     def test_pull_request_and_fork_guard_use_origin_ci_base(self):
         pr_text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")

@@ -713,10 +713,11 @@ fn normalize_provider_notification(
             state.codex_rate_limits.as_ref(),
             &next,
         );
-        state.codex_rate_limits = Some(next.clone());
         if !changed {
             return Ok(Vec::new());
         }
+        // A steady stream of identical reports must not postpone publication forever.
+        state.codex_rate_limits = Some(next.clone());
         state.rate_limit_notice_seq = state.rate_limit_notice_seq.saturating_add(1);
         return Ok(vec![crate::provider_rate_limits::rate_limit_notice(
             &next,
@@ -5347,6 +5348,29 @@ impl CodexCommandExecutor {
     }
 
     fn snapshot(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
+        // A manual read must never recover, create, or attach a provider.
+        if payload["readSubscriptionQuota"] == true {
+            let state = self
+                .state
+                .as_ref()
+                .ok_or_else(|| DurableRunnerError::invalid("No active quota session"))?;
+            let quota = if !self.awaiting_new_run_attach
+                && state.config.provider == "codex"
+                && matches!(state.lifecycle.as_str(), "session_open" | "turn_active")
+            {
+                self.provider
+                    .as_mut()
+                    .and_then(|provider| provider.read_subscription_quota())
+            } else {
+                None
+            };
+            return Ok(CommandExecution::result(json!({
+                "status": state.lifecycle, "provider": state.config.provider, "driver": state.config.driver,
+                "driverSessionId": state.thread_id, "providerSessionId": state.thread_id,
+                "sessionId": state.provider_session_id, "providerAccountSessionId": state.provider_session_id,
+                "subscriptionQuota": quota
+            })));
+        }
         self.restore_provider_if_needed()?;
         let quiesce_for_warm_attach = payload
             .get("quiesceForWarmAttach")

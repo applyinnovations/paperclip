@@ -17,6 +17,11 @@ import {
   redactSensitive,
   stripSecretBearingUrlParts,
 } from "./redact-sensitive.js";
+import {
+  sanitizeLogErrorContext,
+  sanitizeLogErrorText,
+  serializeLogError,
+} from "./error-serializer.js";
 
 const sharedOpts = {
   translateTime: "SYS:HH:MM:ss",
@@ -72,11 +77,19 @@ export const logger = isProduction
   ? pino({
       level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "info",
       redact: [...HTTP_LOG_REDACT_PATHS],
+      serializers: {
+        err: serializeLogError,
+        error: serializeLogError,
+      },
     })
   : pino(
       {
         level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "debug",
         redact: [...HTTP_LOG_REDACT_PATHS],
+        serializers: {
+          err: serializeLogError,
+          error: serializeLogError,
+        },
       },
       prettyTransport(),
     );
@@ -144,6 +157,7 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
+      err: serializeLogError,
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
@@ -223,11 +237,12 @@ export function createHttpLogger(baseLogger: Logger) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
       const ctx = (res as any).__errorContext;
-      const errMsg =
+      const rawErrMsg =
         ctx?.error?.message ||
         err?.message ||
         (res as any).err?.message ||
         "unknown error";
+      const errMsg = typeof rawErrMsg === "string" ? sanitizeLogErrorText(rawErrMsg) : "unknown error";
       return `${req.method} ${stripSecretBearingUrlParts(req.url ?? "")} ${res.statusCode} — ${errMsg}`;
     },
     customErrorObject(req, _res, _err, value) {
@@ -277,7 +292,7 @@ export function createHttpLogger(baseLogger: Logger) {
             // for setup routes; the status, route, and body field names remain.
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
-              : redactSensitive(ctx.error),
+              : sanitizeLogErrorContext(ctx.error),
             ...(toolCall
               ? { reqBody: "[REDACTED]" }
               : reqBodyKeys
