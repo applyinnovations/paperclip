@@ -39,6 +39,7 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findKubernetesApiUnavailableError, KUBERNETES_API_UNAVAILABLE_CODE } from "../kubernetes-api-unavailable-error.js";
 import { findRunMcpUnavailableError, RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
+import { recordSandboxEndpointUnreachableIfApplicable } from "../sandbox-endpoint-unreachable.js";
 import { scheduleKubernetesApiUnavailableRetry } from "./kubernetes-api-retry-guard.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
@@ -834,6 +835,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
     if (persistedRun) {
+      recordSandboxEndpointUnreachableIfApplicable({ runId: persistedRun.id, agentId: agent.id, companyId: run.companyId, issueId, outcome, errorCode: runErrorCode, resultJson: persistedRun.resultJson ?? persistedResultJson });
       // Accounting recovery is independent of workspace or issue finalization.
       await measureRunPhase("completion.cost", () => accountRunCost(db, persistedRun!.id, budgetHooks)).catch((err) => {
         logger.error({ err, runId: run.id }, "Run accounting queued for recovery");
