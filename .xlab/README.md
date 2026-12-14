@@ -88,6 +88,8 @@ follow-up to offer it.
    - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
    - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
    - Disposition: <drop-on-upstream | upstream-pr | decouple-plugin | keep-minimal>
+   - Review-by: YYYY-MM-DD
+   - Why-not-Layer-0: <Why this needs a new fork patch>
 
    <Why we carry it, as prose. Name related changes by their file, e.g.
    "Extends `per-company-github-apps.md`".>
@@ -156,10 +158,38 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    whose value is `drop-on-upstream`, `upstream-pr`, `decouple-plugin` or
    `keep-minimal` (optionally in backticks, optionally followed by a
    rationale), and when it brings back the retired
-   `.xlab/PATCHES.md` (see the recipe below). Records the PR does not add or
-   edit are not checked, so a record from before the `Disposition:` line
-   needs one only when a PR next edits it. Patch files are read with
-   `git show` as data and never executed.
+   `.xlab/PATCHES.md` (see the recipe below). The unit suite checks every carried
+   record for a valid disposition. The guard reads files as data with
+   `git show` and never executes them.
+
+4. **Grows the patch inventory past the ceiling.** Outside upstream intakes,
+   the guard counts `.xlab/patches/*.md` at the merge base of `BASE` and
+   `HEAD` and compares that count with `HEAD`. This isolates the PR's
+   changes from additions and deletions that landed on the target branch
+   after the PR diverged. Growth above the target of 15 prints a warning. Growth
+   above the ceiling of 185 fails. An unchanged or smaller count always
+   passes this rule, even if the base already exceeds the ceiling. Extend
+   the existing logical record or retire a superseded `drop-on-upstream`
+   patch in the same PR. After each weekly reduction, lower
+   `PATCH_COUNT_CEILING` in `fork_guard.py` toward `PATCH_COUNT_TARGET`.
+   No shared counter needs updating.
+
+5. **Adds a record without a review date or justification.** When `HEAD`
+   carries more than 15 patches, each new record in the PR diff needs both
+   fields below exactly once, even when another record is removed. Upstream
+   intakes are exempt.
+
+   - `Review-by` must be a calendar date in `YYYY-MM-DD` format. The window
+     starts on the commit date of `HEAD` (`git show -s --format=%cs HEAD`)
+     and ends 30 days later for `drop-on-upstream` or 90 days later for
+     other dispositions. Both endpoints count.
+   - `Why-not-Layer-0` must explain why a plugin, `deployments`,
+     `xlab-containers`, configuration or an existing patch cannot cover
+     the change.
+
+   On edits both fields are optional. If supplied, use a single valid date
+   and a non-empty rationale. The date window only applies to new records
+   above target, so an overdue date does not block an edit.
 
 Run it locally before opening the PR (it fetches upstream's tags and `master`
 into `refs/fork-guard/`; `FORK_GUARD_NO_FETCH=1` skips that):
@@ -182,6 +212,17 @@ upstream reference that revision is based on. It never fails on content:
 
 ```sh
 python3 .xlab/fork_guard.py patches origin/xlab
+```
+
+Use `stats [REV] [--json] [--as-of YYYY-MM-DD]` to inspect the inventory
+at a revision (default `HEAD`) without fetching upstream. It reports the
+total, ceiling, target, disposition counts, sorted `drop-on-upstream` slugs,
+the count without a usable review date and overdue records. A review is
+overdue only if its date precedes today or the supplied date.
+
+```sh
+python3 .xlab/fork_guard.py stats
+python3 .xlab/fork_guard.py stats origin/xlab --json --as-of 2026-12-14
 ```
 
 Tests: `.xlab/test_fork_guard.py` (run with the other `.xlab` tests in every
