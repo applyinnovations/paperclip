@@ -45,6 +45,35 @@ describe("provider failure boundary", () => {
     }
   });
 
+  it("requires explicit authentication evidence only for Antigravity ACP -32000", () => {
+    for (const message of ["Internal error", "authority unavailable", "author lookup failed", "connection reset", "failed to create session"]) {
+      const error = { cause: { acp: { code: -32000, message, data: { authMethods: [], authRequired: false } } } };
+      for (const agent of ["pi", "claude", "antigravity"]) {
+        expect(acpxProviderFailure(error, agent, "startup")?.category).toBe(agent === "antigravity" ? "unknown" : "authentication");
+      }
+    }
+    for (const data of [{ authRequired: true }, { authMethods: ["oauth"] }, { httpStatus: 401 },
+      { statusCode: "401" }, { error: { code: 401 } }, { error: { status: "UNAUTHENTICATED" } },
+      { error: { message: "invalid access token" } }, { error: { type: "authentication_error" } },
+      { errorType: "oauth_org_not_allowed" }, { errorKind: "authentication_failed" }, { reason: "invalid_grant" },
+      { details: "status_code=401" }, { details: [{ reason: "invalid_credentials" }] }]) {
+      expect(acpxProviderFailure({ code: -32000, message: "Internal error", data }, "antigravity", "startup")?.category)
+        .toBe("authentication");
+    }
+  });
+
+  it("uses the same Antigravity evidence for other RPC codes and redacts fallback fields", () => {
+    for (const message of ["401 Unauthorized", "status 401", "sign-in required", "sign in required", "not logged in",
+      "not authenticated", "not signed in", "login required", "reauthenticate", "re-authenticate", "token expired",
+      "expired token", "invalid oauth token", "invalid refresh token", "oauth grant revoked", "credentials missing"]) {
+      expect(acpxProviderFailure({ code: -32603, message }, "antigravity", "startup")?.category).toBe("authentication");
+    }
+    const failure = acpxProviderFailure({ code: -32603, message: "author lookup failed ya29.private",
+      data: { errorKind: "1//private", request_id: "AIzaprivate-key-123456789" } }, "antigravity", "startup");
+    expect(failure).toMatchObject({ category: "unknown", message: "author lookup failed [REDACTED]" });
+    expect(JSON.stringify(failure)).not.toContain("private");
+  });
+
   it("keeps a plain error's own redacted message only when asked", () => {
     const secret = "fixture-launch-secret";
     const error = new Error(`Claude Code initialization failed for ${secret} with sk-ant-api03-fixtureprivatecredential`);

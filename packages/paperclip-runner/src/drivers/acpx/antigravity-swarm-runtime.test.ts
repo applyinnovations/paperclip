@@ -90,6 +90,16 @@ const swarmExecution = (bundleRoot: string, cwd: string) => ({
 }) as unknown as NativeExecutionInput;
 
 describe("Antigravity CLI swarm runtime", () => {
+  it.each(["rpc-auth", "rpc-internal"])("requires sign-in evidence on session/new (%s)", async scenario => {
+    const err = await openAntigravitySwarmRuntime(setup(scenario).options).catch((error: unknown) => error);
+    expect(err).toMatchObject({
+      code: scenario === "rpc-auth" ? "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED" : "ANTIGRAVITY_SWARM_RPC_ERROR",
+      providerFailure: { category: scenario === "rpc-auth" ? "authentication" : "unknown" },
+      diagnostic: expect.stringMatching(/session\/new.*-32000.*Internal error.*startup/),
+    });
+    expect(JSON.stringify(err)).not.toContain("private");
+  });
+
   it("opens with a verified receipt: pinned identity, task folder, Paperclip tools only, auto mode, exact model", async () => {
     const { options, clientMessages, cwd } = setup("success");
     const runtime = await openAntigravitySwarmRuntime(options);

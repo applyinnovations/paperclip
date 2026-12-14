@@ -1,5 +1,6 @@
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createProviderFailure } from "../provider-failure.js";
+import { antigravityRpcText, isAntigravityAuthRpcError } from "./antigravity-rpc-error.js";
 import { boundedSidecarValue } from "./sidecar-protocol.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -168,12 +169,18 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
       environment });
   }
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
+  const antigravity = agent === "antigravity" && acp !== null;
+  const authRequired = antigravity ? isAntigravityAuthRpcError(acp) : acp?.code === ACP_AUTH_REQUIRED;
   const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)
-    ?? (acp?.code === ACP_AUTH_REQUIRED ? "authentication" : undefined)
+    ?? (authRequired ? "authentication" : undefined)
     ?? sessionLimitCategory(sessionFailure)
     ?? sessionModelCategory(agent, sessionFailure);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
-    phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });
+    phase, message: antigravity ? antigravityRpcText(message, environment) : message,
+    httpStatus: status,
+    providerCode: antigravity && typeof code === "string" ? antigravityRpcText(code, environment) : code,
+    requestId: antigravity && typeof data.request_id === "string" ? antigravityRpcText(data.request_id, environment) : data.request_id,
+    category, environment });
 }
 
 export function acpxTerminalResult(result: unknown, agent: string, environment: NodeJS.ProcessEnv = {},
