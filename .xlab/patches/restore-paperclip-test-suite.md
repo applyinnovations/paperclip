@@ -3,6 +3,7 @@
 - Branch: `fix/restore-paperclip-test-suite`
 - Upstream status: Not yet offered
 - Disposition: keep-minimal
+- Review-by: 2027-03-14
 
 The intake changed the contracts used by the test fixtures. Direct agent
 inserts skip lifecycle grants. Grant assignment only to the actors that need
@@ -16,10 +17,11 @@ retention scans. Keep disk pressure out of the simulated idle clock. These
 settings apply only to the maintenance test server.
 
 Preserve agent-owned blocker routing from
-`app-2066-route-agent-owned-terminal-blockers-to-the-manager.md`. Restore
+`app-769-build-app-761-auto-wake-stranded-agent-owned-terminal-blockers-before-surfacing-blocker-attention.md`
+(folded APP-2066 routing). Restore
 cancelled-blocker notices, automatic wake suppression and pending human
 review actions. Apply the same inbox eligibility before pagination and when
-counting. Extend `app-2968-task-search-jit-off.md` to the candidate search
+counting. Extend `app-2256-postgres-jit-off.md` (folded APP-2968 task search) to the candidate search
 statement. Give each checkout of a shared database connection its requested
 application name and clear the label before reuse. Let foreground workspace
 preparation wait for its first project while holding the issue lock. Keep
