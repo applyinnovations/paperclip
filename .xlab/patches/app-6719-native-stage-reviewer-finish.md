@@ -1,6 +1,6 @@
 # A native stage reviewer's recorded decision ends its delivery obligations
 
-- Branch: `fix/APP-6719-native-stage-reviewer-finish`
+- Branch: `fix/APP-6719-native-stage-reviewer-finish` ([#379](https://github.com/applyinnovations/paperclip/pull/379))
 - Upstream status: Not yet offered; generic, upstream candidate. Offer it together with the native reviewer hand-back in `app-306-a-review-stage-approval-must-not-close-an-issue-whose-delivery-isn-t-done.md`
 - Disposition: upstream-pr — generic native review-stage correctness fix
 
