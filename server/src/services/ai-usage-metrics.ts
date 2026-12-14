@@ -14,6 +14,8 @@ export const AI_USAGE_METRIC_NAMES = [
   "paperclip_ai_usage_last_observed_timestamp_seconds",
   "paperclip_ai_usage_check_failures_total",
   "paperclip_ai_usage_check_failing",
+  "paperclip_ai_usage_report_status",
+  "paperclip_ai_usage_window_observed_timestamp_seconds",
   "paperclip_ai_usage_projected_used_percent_at_reset",
   "paperclip_ai_usage_projected_runout_timestamp_seconds",
 ] as const;
@@ -123,7 +125,7 @@ export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore =
 
   new Gauge({
     name: "paperclip_ai_usage_check_failing",
-    help: "1 when the last AI provider usage check failed or the account is unavailable, 0 when ok.",
+    help: "1 only when an actual provider usage check failed. Missing passive data is not a check failure.",
     labelNames: ["provider", "account_id", "company_slug"],
     registers: [registry],
     collect() {
@@ -136,8 +138,41 @@ export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore =
             account_id: accountId,
             company_slug: account.companySlug,
           },
-          account.lastCheckFailed || account.status === "unavailable" ? 1 : 0,
+          account.lastCheckFailed ? 1 : 0,
         );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_ai_usage_report_status",
+    help: "Quota report state: 0 current, 1 check failed, 2 no percentage, 3 awaiting report, 4 stale, 5 login required.",
+    labelNames: ["provider", "account_id", "company_slug"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const account of store.listAccounts()) {
+        const value = account.lastCheckFailed ? (account.unavailableReason === "authentication_required" ? 5 : 1)
+          : account.status === "ok" ? 0 : account.status === "stale" ? 4 : account.lastObservedAt ? 2 : 3;
+        this.set({ provider: account.provider, account_id: sanitizeOpaqueAccountId(account.accountId),
+          company_slug: account.companySlug }, value);
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_ai_usage_window_observed_timestamp_seconds",
+    help: "Time of the last report for this specific quota window, in Unix seconds.",
+    labelNames: ["provider", "account_id", "company_slug", "window_id"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const account of store.listAccounts()) {
+        for (const window of account.windows) {
+          const at = toEpochSeconds(window.observedAt);
+          if (at != null) this.set({ provider: account.provider, account_id: sanitizeOpaqueAccountId(account.accountId),
+            company_slug: account.companySlug, window_id: window.windowId }, at);
+        }
       }
     },
   });
@@ -153,7 +188,7 @@ export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore =
         const accountId = sanitizeOpaqueAccountId(account.accountId);
         for (const window of account.windows) {
           if (
-            (window.status === "ok" || window.status === "stale")
+            !account.lastCheckFailed && window.status === "ok"
             && window.forecast.projectedUsedPercentAtReset != null
           ) {
             this.set(
@@ -181,7 +216,7 @@ export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore =
       for (const account of store.listAccounts()) {
         const accountId = sanitizeOpaqueAccountId(account.accountId);
         for (const window of account.windows) {
-          if ((window.status === "ok" || window.status === "stale") && window.usedPercent != null) {
+          if (!account.lastCheckFailed && window.status === "ok" && window.usedPercent != null) {
             const runoutSeconds = toEpochSeconds(window.forecast.projectedRunoutAt) ?? 0;
             this.set(
               {

@@ -45,7 +45,7 @@ function checkResult(input: Partial<AiConnectionUsage> & { status: AiConnectionU
 }
 
 describe("AI usage Prometheus metrics on /metrics", () => {
-  it("exports all 7 exact metric names and labels, omits unavailable used_percent, and never leaks emails", async () => {
+  it("exports the declared metric names and labels, omits unavailable used_percent, and never leaks emails", async () => {
     const t0 = Date.parse("2026-12-13T00:00:00Z");
     const resetAt = new Date(t0 + 4 * HOUR).toISOString();
     let clock = t0;
@@ -103,7 +103,7 @@ describe("AI usage Prometheus metrics on /metrics", () => {
     expect(text).not.toContain("secret-user");
     expect(text).not.toContain("@example.com");
 
-    // All 7 exact metric names must be declared.
+    // All exact metric names must be declared.
     for (const metricName of AI_USAGE_METRIC_NAMES) {
       expect(text).toContain(`# HELP ${metricName} `);
       expect(text).toContain(`# TYPE ${metricName} `);
@@ -112,7 +112,7 @@ describe("AI usage Prometheus metrics on /metrics", () => {
     // Verify exact labels and values for the hashed OpenAI account.
     const openaiAccount = store.listAccounts({ provider: "openai" })[0]!;
     expect(openaiAccount.accountId).toMatch(/^acct_[0-9a-f]{16}$/);
-    const openaiWinLabels = `provider="openai",account_id="${openaiAccount.accountId}",company_slug="app",window_id="codex.primary_window"`;
+    const openaiWinLabels = `provider="openai",account_id="${openaiAccount.accountId}",company_slug="app",window_id="codex.primary"`;
     const openaiAcctLabels = `provider="openai",account_id="${openaiAccount.accountId}",company_slug="app"`;
 
     expect(text).toContain(`paperclip_ai_usage_used_percent{${openaiWinLabels}} 45`);
@@ -134,5 +134,37 @@ describe("AI usage Prometheus metrics on /metrics", () => {
     expect(text).toContain(`paperclip_ai_usage_check_failures_total{${googleAcctLabels}} 1`);
     expect(text).toContain(`paperclip_ai_usage_last_observed_timestamp_seconds{${googleAcctLabels}} 0`);
     expect(text).not.toMatch(/paperclip_ai_usage_used_percent\{[^}]*account_id="conn-google-broken"/);
+  });
+
+  it("distinguishes absent, partial, stale and rejected reports without fabricating a percentage", async () => {
+    const now = Date.parse("2026-12-14T01:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const google = { provider: "google" as const, companySlug: "one", accountId: "waiting" };
+    store.syncConnections([google]);
+    store.recordRunObservation({ provider: "anthropic", companySlug: "one", accountId: "partial",
+      snapshot: runSnapshot("anthropic", new Date(now).toISOString(),
+        [{ id: "claude.seven_day", label: "7d", usedPercent: null, resetsAt: new Date(now + HOUR).toISOString() }]),
+    });
+    store.recordCheckObservation({ provider: "openai", companySlug: "one", accountId: "reconnect",
+      usage: checkResult({ status: "unavailable", errorCode: "authentication_required", checkedAt: new Date(now).toISOString() }),
+    });
+    for (const age of [2 * HOUR, HOUR]) {
+      store.recordRunObservation({ provider: "openai", companySlug: "one", accountId: "old",
+        snapshot: runSnapshot("openai", new Date(now - age).toISOString(),
+          [{ id: "codex.primary", label: "7d", usedPercent: age === HOUR ? 89 : 60, resetsAt: new Date(now + HOUR).toISOString() }]),
+      });
+    }
+    const text = await createProcessMetricsRegistry({ aiUsageStore: store }).metrics();
+    for (const [provider, id, status, failed] of [
+      ["anthropic", "partial", 2, 0], ["google", "waiting", 3, 0],
+      ["openai", "reconnect", 5, 1], ["openai", "old", 4, 0],
+    ]) {
+      const labels = `provider="${provider}",account_id="${id}",company_slug="one"`;
+      expect(text).toContain(`paperclip_ai_usage_report_status{${labels}} ${status}`);
+      expect(text).toContain(`paperclip_ai_usage_check_failing{${labels}} ${failed}`);
+    }
+    expect(text).not.toMatch(/paperclip_ai_usage_used_percent\{[^}]*account_id="(partial|waiting|reconnect)"/);
+    expect(text).not.toMatch(/paperclip_ai_usage_projected_used_percent_at_reset\{[^}]*account_id="old"/);
+    expect(text).toContain(`paperclip_ai_usage_window_observed_timestamp_seconds{provider="openai",account_id="old",company_slug="one",window_id="codex.primary"} ${(now-HOUR)/1000}`);
   });
 });

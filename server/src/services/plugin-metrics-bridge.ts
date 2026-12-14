@@ -56,6 +56,8 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_ai_usage_last_observed_timestamp_seconds",
   "paperclip_ai_usage_check_failures_total",
   "paperclip_ai_usage_check_failing",
+  "paperclip_ai_usage_report_status",
+  "paperclip_ai_usage_window_observed_timestamp_seconds",
   "paperclip_ai_usage_projected_used_percent_at_reset",
   "paperclip_ai_usage_projected_runout_timestamp_seconds",
   "nodejs_array_buffers_bytes",

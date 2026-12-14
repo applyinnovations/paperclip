@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { UsageCheckpoint } from "./ai-usage-checkpoint.js";
 import type {
   AiConnectionUsage,
   AiConnectionUsageLastGood,
@@ -182,6 +183,17 @@ export interface RunObservationInput {
   snapshot: ProviderRateLimitSnapshot;
 }
 
+export type UsageConnection = Pick<StoredAccount, "provider" | "accountId" | "companySlug">;
+
+// WHAM names the same two Codex buckets primary_window / secondary_window.
+// Keep the runner IDs, including the scope on distinct metered features.
+function canonicalWindowId(provider: AiProvider, id: string): string {
+  if (provider !== "openai") return id;
+  if (id === "codex.primary_window") return "codex.primary";
+  if (id === "codex.secondary_window") return "codex.secondary";
+  return id;
+}
+
 export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   const maxAccounts = options.maxAccounts ?? DEFAULT_MAX_ACCOUNTS;
   const maxSamplesPerWindow = options.maxSamplesPerWindow ?? DEFAULT_MAX_SAMPLES_PER_WINDOW;
@@ -189,6 +201,8 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
   const now = options.now ?? Date.now;
   const accounts = new Map<string, StoredAccount>();
+  let changed: (() => void) | undefined;
+  let inventory = new Set<string>();
 
   function getOrCreateAccount(provider: AiProvider, rawAccountId: string, rawCompanySlug: string): StoredAccount {
     const accountId = sanitizeOpaqueAccountId(rawAccountId);
@@ -223,10 +237,10 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   function appendSample(window: StoredWindow, sample: WindowSample): void {
     const previous = window.samples[window.samples.length - 1];
     if (previous) {
-      const resetAdvanced = previous.resetAt != null && sample.resetAt != null && sample.resetAt > previous.resetAt + MINUTE_MS;
+      const resetChanged = previous.resetAt != null && sample.resetAt != null && Math.abs(sample.resetAt - previous.resetAt) > MINUTE_MS;
       const crossedReset = previous.resetAt != null && sample.at >= previous.resetAt && sample.usedPercent < previous.usedPercent;
       const sharpDrop = previous.usedPercent - sample.usedPercent >= RESET_DROP_THRESHOLD_PERCENT;
-      if (resetAdvanced || crossedReset || sharpDrop) {
+      if (resetChanged || crossedReset || sharpDrop) {
         window.samples = [];
       } else if (sample.at < previous.at) {
         return;
@@ -260,6 +274,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       unavailableReason: string | null;
     },
   ): void {
+    incoming.windowId = canonicalWindowId(account.provider, incoming.windowId);
     const existing = account.windows.get(incoming.windowId);
     const resetAtMs = parseTimestampMs(incoming.resetAt);
 
@@ -346,7 +361,8 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       accountId: account.accountId,
       companySlug: account.companySlug,
       status,
-      unavailableReason: status === "ok" ? null : account.unavailableReason ?? (windows.length === 0 ? "no_observations" : "stale_observation"),
+      unavailableReason: account.unavailableReason ?? (status === "ok" ? null
+        : status === "stale" ? "stale_observation" : windows.length ? "missing_used_percent" : "no_observations"),
       lastObservedAt: account.lastObservedAt,
       lastCheckAt: account.lastCheckAt,
       lastCheckFailed: account.lastCheckFailed,
@@ -356,11 +372,64 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   }
 
   return {
+    // Inventory includes passive subscriptions even before the first run.
+    // Only restore entries that still belong to an enabled connection.
+    syncConnections(connections: UsageConnection[], saved: UsageCheckpoint = []) {
+      const current = new Set<string>();
+      const byKey = new Map(saved.map(a => [accountKey(a.provider, a.accountId, a.companySlug), a]));
+      for (const connection of connections) {
+        const { provider, accountId, companySlug } = connection;
+        const key = accountKey(provider, accountId, companySlug);
+        current.add(key);
+        const prior = byKey.get(key);
+        const existing = accounts.has(key);
+        const account = getOrCreateAccount(provider, accountId, companySlug);
+        if (!prior || existing) continue;
+        account.lastObservedAt = prior.lastObservedAt;
+        account.lastObservedAtMs = parseTimestampMs(prior.lastObservedAt);
+        account.lastCheckAt = prior.lastCheckAt;
+        account.lastCheckFailed = prior.lastCheckFailed;
+        account.checkFailureCount = prior.checkFailureCount;
+        account.unavailableReason = prior.unavailableReason;
+        for (const window of prior.windows) {
+          const observedAtMs = Date.parse(window.observedAt);
+          if (observedAtMs > now()) continue;
+          const id = canonicalWindowId(provider, window.windowId);
+          if ((account.windows.get(id)?.observedAtMs ?? -1) > observedAtMs) continue;
+          account.windows.set(id, {
+            ...window, windowId: id, observedAtMs, resetAtMs: parseTimestampMs(window.resetAt),
+            samples: window.samples.filter(s => s.at >= now() - historyWindowMs && s.at <= observedAtMs).slice(-maxSamplesPerWindow),
+          });
+        }
+      }
+      let removed = false;
+      for (const key of inventory) {
+        if (!current.has(key)) removed = accounts.delete(key) || removed;
+      }
+      inventory = current;
+      if (removed) changed?.();
+    },
+
+    onChange(listener: (() => void) | undefined) {
+      changed = listener;
+    },
+
+    checkpoint(): UsageCheckpoint {
+      return [...accounts.values()].filter(a => a.lastObservedAt || a.lastCheckAt).map(account => ({
+        provider: account.provider, accountId: account.accountId, companySlug: account.companySlug,
+        lastObservedAt: account.lastObservedAt, lastCheckAt: account.lastCheckAt,
+        lastCheckFailed: account.lastCheckFailed, checkFailureCount: account.checkFailureCount,
+        unavailableReason: account.unavailableReason,
+        windows: [...account.windows.values()].map(({ observedAtMs, resetAtMs, ...window }) => window),
+      }));
+    },
+
     recordCheckObservation(input: CheckObservationInput): AiUnifiedAccountUsageSummary | null {
       if (input.usage.status === "unsupported") return null;
       const account = getOrCreateAccount(input.provider, input.accountId, input.companySlug);
       const checkedAtMs = parseTimestampMs(input.usage.checkedAt) ?? now();
       const checkedAtIso = new Date(checkedAtMs).toISOString();
+      if (account.lastCheckAt && checkedAtMs < Date.parse(account.lastCheckAt)) return buildAccountSummary(account, now());
       account.lastCheckAt = checkedAtIso;
 
       if (input.usage.status === "ok") {
@@ -388,6 +457,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
         account.unavailableReason = input.usage.errorCode ?? "check_failed";
       }
 
+      changed?.();
       return buildAccountSummary(account, now());
     },
 
@@ -414,6 +484,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
         });
       }
 
+      changed?.();
       return buildAccountSummary(account, now());
     },
 
@@ -437,6 +508,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
 
     clear(): void {
       accounts.clear();
+      inventory.clear();
     },
 
     get size(): number {

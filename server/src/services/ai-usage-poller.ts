@@ -10,6 +10,7 @@ import type { Db } from "@paperclipai/db";
 import { supportsBackgroundAiUsagePolling, type AiAuthMethod, type AiProvider } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { startUsageCheckpoint } from "./ai-usage-checkpoint.js";
 import { aiUsageStore, type AiUsageStore } from "./ai-usage-store.js";
 
 export const DEFAULT_AI_USAGE_POLL_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
@@ -199,36 +200,43 @@ export function createAiUsagePoller<T extends AiUsagePollTarget = AiUsagePollTar
   };
 }
 
-/**
- * Starts the periodic background AI usage poller when enabled by environment.
- * Returns null in test environments or when disabled via `PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS=0`.
- */
-export function startConfiguredAiUsagePoller(
+/** Restore before admission. The optional directory is private to a single
+ * server and survives replacement. Inventory lookup never probes a provider. */
+export async function startConfiguredAiUsagePoller(
   db: Db,
   env: NodeJS.ProcessEnv = process.env,
-): AiUsagePoller | null {
+) {
   const config = aiUsagePollerConfigFromEnv(env);
-  if (!config) return null;
+  const directory = env.PAPERCLIP_AI_USAGE_STATE_DIR?.trim();
+  if (!config && !directory) return null;
   const service = aiConnectionService(db);
-  const poller = createAiUsagePoller({
+  let flush: (() => Promise<void>) | undefined;
+
+  async function loadTargets() {
+    const targets = await service.listUsageTargets();
+    const inventory = targets.map(({ companySlug, connectionId, metadata }) => ({
+      companySlug, accountId: connectionId, provider: metadata.provider,
+    }));
+    if (directory && !flush) flush = await startUsageCheckpoint(directory, aiUsageStore, inventory);
+    else aiUsageStore.syncConnections(inventory);
+    return targets.filter(t => supportsBackgroundAiUsagePolling(t.metadata.provider, t.metadata.method))
+      .map(target => ({ ...target, provider: target.metadata.provider, method: target.metadata.method }));
+  }
+
+  if (directory) {
+    try { await loadTargets(); }
+    catch { logger.warn("AI usage inventory unavailable at startup"); }
+  }
+  const poller = config ? createAiUsagePoller({
     intervalMs: config.intervalMs,
     initialDelayMs: config.initialDelayMs,
-    loadTargets: async () => {
-      const targets = await service.listPollableUsageTargets();
-      return targets.map((target) => ({
-        ...target,
-        provider: target.metadata.provider,
-        method: target.metadata.method,
-      }));
-    },
-    probeTarget: async (target) => {
-      await service.probeBackgroundUsageTarget(target);
-    },
-  });
-  poller.start();
-  logger.info(
-    { intervalMs: config.intervalMs, initialDelayMs: config.initialDelayMs },
-    "background AI usage poller started",
-  );
-  return poller;
+    loadTargets,
+    probeTarget: target => service.probeBackgroundUsageTarget(target),
+  }) : null;
+  poller?.start();
+  if (config) logger.info(config, "background AI usage poller started");
+  return { async stop() {
+    await poller?.stop();
+    await flush?.();
+  } };
 }

@@ -266,4 +266,22 @@ describe("ai-usage-store", () => {
       limits: [{ id: "gemini-2.5-pro", usedPercent: 35, remainingPercent: 65 }],
     });
   });
+
+  it("merges the manual and runner names of each Codex window and leaves review quotas separate", () => {
+    const t = Date.parse("2026-12-14T00:00:00Z");
+    const store = createAiUsageStore({ now: () => t + 10 * MINUTE });
+    const account = { companySlug: "one", provider: "openai" as const, accountId: "codex" };
+    const resetsAt = new Date(t + 7 * 24 * HOUR).toISOString();
+    const manual = (id: string) => ({ id, label: id, usedPercent: 2, resetsAt, scope: null, windowDurationSeconds: 604800,
+      remainingPercent: 98, used: null, limit: null, remaining: null, unit: "percent", limitReached: false, allowed: true });
+    store.recordCheckObservation({ ...account, usage: checkUsage({ status: "ok", checkedAt: new Date(t).toISOString(),
+      limits: ["codex.primary_window", "codex.secondary_window", "code_review.primary_window"].map(manual) }) });
+    const updated = store.recordRunObservation({ ...account, snapshot: runSnapshot({
+      provider: "openai", observedAt: new Date(t + 10 * MINUTE).toISOString(),
+      windows: ["codex.primary", "codex.secondary"].map(id => ({ id, label: id, usedPercent: 3, resetsAt })),
+    }) });
+    expect(updated.windows.map(w => [w.windowId, w.usedPercent, w.forecast.burnRatePercentPerHour1h])).toEqual([
+      ["codex.primary", 3, 6], ["codex.secondary", 3, 6], ["code_review.primary_window", 2, null],
+    ]);
+  });
 });

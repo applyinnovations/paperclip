@@ -1710,6 +1710,45 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     } finally { fetchSpy.mockRestore(); }
   });
 
+  it("restores connected quotas before the first poll and lists passive accounts without a request", async () => {
+    const { aiUsageStore } = await import("../services/ai-usage-store.js");
+    const { startConfiguredAiUsagePoller } = await import("../services/ai-usage-poller.js");
+    const shared = { method: "subscription", ownership: "shared", loginSessionId: "fixture",
+      agentIds: [] as string[], allAgents: true } as const;
+    const manual = await service.save(companyId, "alice", { ...shared, provider: "openai", name: "Quota restore" },
+      JSON.stringify({ tokens: { access_token: "local-test-only", account_id: "restore" } }));
+    const passive = await service.save(companyId, "alice", { ...shared, provider: "anthropic", name: "Passive usage" },
+      "local-passive-test-only");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "usage-restore-"));
+    const env = { PAPERCLIP_AI_USAGE_STATE_DIR: directory, PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS: "0" };
+    const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ rate_limit: { primary_window: { used_percent: 7 } } }));
+    let reporting;
+    try {
+      aiUsageStore.clear();
+      reporting = await startConfiguredAiUsagePoller(db, env);
+      expect(aiUsageStore.getAccount("anthropic", passive.connectionId, "ait")).toMatchObject({
+        lastObservedAt: null, lastCheckFailed: false, windows: [],
+      });
+      expect(provider).not.toHaveBeenCalled();
+      await service.probeUsage(companyId, "alice", manual.connectionId, manual.grantId);
+      await reporting?.stop();
+      aiUsageStore.clear();
+      reporting = await startConfiguredAiUsagePoller(db, env);
+      expect(aiUsageStore.getAccount("openai", manual.connectionId, "ait")).toMatchObject({
+        windows: [{ windowId: "codex.primary", usedPercent: 7 }],
+      });
+      expect(aiUsageStore.getAccount("openai", manual.connectionId, "aio")).toBeNull();
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(await readFile(path.join(directory, "usage-v1.json"), "utf8")).not.toContain("local-test-only");
+    } finally {
+      await reporting?.stop();
+      aiUsageStore.clear();
+      provider.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("uses the same usage probe for shared accounts across legacy and native runner selections", async () => {
     const openaiCred = JSON.stringify({ tokens: { access_token: "shared-usage-secret", account_id: "shared-usage-acct" } });
     const account = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared", name: "Shared usage account", loginSessionId: "fixture", agentIds: [], allAgents: true }, openaiCred);
