@@ -25,6 +25,7 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL, isNativeInteractionSelfApprovalError } from "../native-runtime/native-interaction-self-approval.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
@@ -218,6 +219,8 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof PaperclipRunnerProviderProfileError && error.code === ANTIGRAVITY_SWARM_UNAVAILABLE) return ANTIGRAVITY_SWARM_UNAVAILABLE;
   if (error instanceof ChatControlRecoveryUnresolvedError)
     return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
+  // Deterministic: the same wake carries the same self-resolved response.
+  if (isNativeInteractionSelfApprovalError(error)) return NATIVE_INTERACTION_SELF_APPROVAL;
   if (
     error instanceof HttpError &&
     error.status === 409 &&
@@ -1488,7 +1491,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
           ...nativePreDispatchFailure,
-          ...(!legacyAdapterEntered && run.runtimeMode !== "native"
+          // A self-approval refusal is not an interrupted bootstrap: no retry
+          // lane may replay the wake that carries the self-resolved response.
+          ...(!legacyAdapterEntered && run.runtimeMode !== "native" && !isNativeInteractionSelfApprovalError(err)
             ? {
                 executionRecovery: {
                   kind: "bootstrap",
@@ -1961,7 +1966,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...reviewedChatBindingDenialResultJson(outerErr),
       ...(remoteWorkspaceRestoreFailure ? { remoteWorkspaceRestore: {
         step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable } } : {}),
-      ...(!providerDispatchStarted
+      ...(!providerDispatchStarted && !isNativeInteractionSelfApprovalError(outerErr)
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
       ...(!providerDispatchStarted && !signal.aborted

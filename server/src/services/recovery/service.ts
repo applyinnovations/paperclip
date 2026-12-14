@@ -6,6 +6,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL, isSelfResolvedInteractionFor } from "../native-runtime/native-interaction-self-approval.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
@@ -657,6 +658,9 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   INTERACTION_DELIVERY_DENIED,
+  // The wake carried a response its own agent resolved; every retry of it is
+  // refused the same way before the agent starts.
+  NATIVE_INTERACTION_SELF_APPROVAL,
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
@@ -2245,6 +2249,9 @@ export function recoveryService(
         status: issueThreadInteractions.status,
         continuationPolicy: issueThreadInteractions.continuationPolicy,
         sourceRunId: issueThreadInteractions.sourceRunId,
+        createdByAgentId: issueThreadInteractions.createdByAgentId,
+        resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+        resolvedByUserId: issueThreadInteractions.resolvedByUserId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
       })
@@ -2283,11 +2290,17 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          eq(heartbeatRuns.agentId, agentId),
+          // A response is consumed once, by whichever agent ran with it. The
+          // issue may since have moved to another owner (a review stage), who
+          // must not be woken with a response another agent already used.
+          interactionId ? sql`true` : eq(heartbeatRuns.agentId, agentId),
           eq(heartbeatRuns.status, "succeeded"),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           interactionId
-            ? sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`
+            ? or(
+                sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`,
+                sql`${heartbeatRuns.contextSnapshot} -> 'interactionIds' @> jsonb_build_array(${interactionId}::text)`,
+              )
             : sql`true`,
           or(
             gte(heartbeatRuns.createdAt, since),
@@ -5419,7 +5432,14 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      if (issue.status !== "in_review" && latestRun && !isTerminalIssueRun(latestRun)) {
+      // A pending review stage reads its participant's own runs below; any other
+      // unfinished latest run (including one that finishes between the read
+      // above and the live-path check) is re-read on the next sweep instead of
+      // feeding a stale `running` snapshot to the continuation decisions below.
+      if (
+        latestRun && !isTerminalIssueRun(latestRun)
+        && (issue.status !== "in_review" || !pendingExecutionState || latestRun.agentId === agentId)
+      ) {
         result.skipped += 1;
         continue;
       }
@@ -5732,10 +5752,15 @@ export function recoveryService(
         ? (acceptedContinuationInteraction.resolvedAt ??
           acceptedContinuationInteraction.updatedAt)
         : null;
+      // A response this agent resolved itself (it accepted a confirmation as
+      // reviewer and now owns the issue) is not deliverable to it: the
+      // interaction bridge refuses it as a self-approval on every attempt.
+      // Recover the issue as if no response were waiting.
       if (
         acceptedContinuationInteraction &&
         acceptedInteractionResolvedAt &&
-        !pendingExecutionState
+        !pendingExecutionState &&
+        !isSelfResolvedInteractionFor(acceptedContinuationInteraction, agentId)
       ) {
         const legacyReviewParkAttempts =
           await summarizeRecentContinuationRetries(
