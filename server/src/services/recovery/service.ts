@@ -5555,12 +5555,16 @@ export function recoveryService(
       // A temporary hold (accounting still settling) only delays the task's
       // start or continuation; it is not a reason to escalate. Leave the task
       // as it is: settling accounting wakes this recovery again, which then
-      // admits it. A reached hard stop still goes to the board.
+      // admits it. A hard stop needs the board only if work must resume.
       if (budgetBlock && !(await isBoardOwnedBudgetBlock(db, issue.companyId, budgetBlock))) {
         result.skipped += 1;
         continue;
       }
       if (budgetBlock) {
+        if (latestRun?.status === "succeeded" && (await hasPersistedDurableWaitPath(issue, latestRun, pass))) {
+          result.skipped += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||
@@ -6343,29 +6347,37 @@ export function recoveryService(
           continue;
         }
 
+        // Progress on the last run does not mean the parent owns the next step.
+        if (isPluginManagedIssueLifecycle(issue)) {
+          result.skipped += 1;
+          continue;
+        }
+        const [activeRoutine, openChildren] = await Promise.all([
+          db
+            .select({ id: routines.id })
+            .from(routines)
+            .where(
+              and(
+                eq(routines.companyId, issue.companyId),
+                eq(routines.parentIssueId, issue.id),
+                eq(routines.status, "active"),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+          openChildIssues(issue),
+        ]);
+        if (activeRoutine || openChildren.length > 0) {
+          result.skipped += 1;
+          continue;
+        }
+
         if (!isProductiveContinuationRun(successfulRun)) {
-          if (
-            activeRecoveryAction ||
-            isPluginManagedIssueLifecycle(issue) ||
-            Boolean(issue.conversationAgentId)
-          ) {
+          if (activeRecoveryAction || issue.conversationAgentId) {
             result.skipped += 1;
             continue;
           }
-          const [activeRoutine, openChildren, queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
-            db
-              .select({ id: routines.id })
-              .from(routines)
-              .where(
-                and(
-                  eq(routines.companyId, issue.companyId),
-                  eq(routines.parentIssueId, issue.id),
-                  eq(routines.status, "active"),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows[0] ?? null),
-            openChildIssues(issue),
+          const [queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
             hasQueuedIssueWake(issue.companyId, issue.id, agentId),
             db
               .select({ id: issueThreadInteractions.id })
@@ -6396,7 +6408,7 @@ export function recoveryService(
               .limit(10),
             taskAutomaticAttempts(db, issue.companyId, issue.id, recoveryNow),
           ]);
-          if (activeRoutine || openChildren.length > 0 || queuedWake || pendingInteraction) {
+          if (queuedWake || pendingInteraction) {
             result.skipped += 1;
             continue;
           }

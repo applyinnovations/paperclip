@@ -3,8 +3,8 @@ import { and, eq, sql as sqlTag } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
-  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
+  activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, budgetPolicies, companies, costEvents, createDb, heartbeatRuns, issueApprovals,
+  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, projects, routines,
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -997,6 +997,77 @@ describePostgres("assigned-work invariant sweep", () => {
   }, 240_000);
 
   describe("reconcileStrandedAssignedIssues after succeeded native runs", () => {
+    async function checkStrandedOutcome(companyId: string, issueId: string, expected: "skip" | "escalate") {
+      const queue = wakeQueue();
+      const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+      const result = await recovery.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+      expect(queue.calls).toEqual([]);
+      expect(result.continuationRequeued).toBe(0);
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      if (expected === "skip") {
+        expect(result).toMatchObject({ skipped: 1, escalated: 0 });
+        expect(issue.status).toBe("in_progress");
+        expect(actions).toEqual([]);
+      } else {
+        expect(result.escalated).toBe(1);
+        expect(issue.status).toBe("blocked");
+        expect(actions).toMatchObject([{ kind: "stranded_assigned_issue", ownerType: "board", status: "active" }]);
+      }
+      return issue;
+    }
+
+    it.each(["monitor", "dependency", "no wait"])("handles a project hard stop with %s", async (wait) => {
+      const { companyId, agentId, issue, run } = await seedCompany();
+      const projectId = randomUUID();
+      await db.insert(projects).values({ id: projectId, companyId, name: "Limited project", status: "in_progress" });
+      const monitorNextCheckAt = wait === "monitor" ? new Date(Date.now() + HOUR) : null;
+      const issueId = await issue({ projectId, monitorNextCheckAt });
+      await run(issueId, { runtimeMode: "native", nativeIssueId: issueId, status: "succeeded", errorCode: null });
+      if (wait === "dependency") {
+        const blocker = await issue({ status: "todo", assigneeAgentId: null });
+        await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: issueId, type: "blocks" });
+      }
+      await db.insert(budgetPolicies).values({
+        companyId, scopeType: "project", scopeId: projectId, windowKind: "lifetime",
+        metric: "billed_cents", amount: 1, hardStopEnabled: true, isActive: true,
+      });
+      await db.insert(costEvents).values({
+        companyId, projectId, agentId, issueId, provider: "test", biller: "test", billingType: "tokens",
+        model: "test-model", costCents: 1, occurredAt: new Date(),
+      });
+
+      const after = await checkStrandedOutcome(companyId, issueId, wait === "no wait" ? "escalate" : "skip");
+      expect(after.monitorNextCheckAt).toEqual(monitorNextCheckAt);
+    });
+
+    it.each([
+      { wait: "child", repeated: false },
+      { wait: "child", repeated: true },
+      { wait: "routine", repeated: true },
+      { wait: "plugin", repeated: true },
+      { wait: "none", repeated: true },
+    ])("handles a productive continuation with wait=$wait and repeated=$repeated", async ({ wait, repeated }) => {
+      const { companyId, issue, run } = await seedCompany();
+      const issueId = await issue(wait === "plugin" ? { originKind: "plugin:example" } : {});
+      if (wait === "child") {
+        await issue({ parentId: issueId, status: "todo" });
+      } else if (wait === "routine") {
+        await db.insert(routines).values({ companyId, parentIssueId: issueId, title: "Track progress", status: "active" });
+      }
+      await run(issueId, {
+        runtimeMode: "native", nativeIssueId: issueId, status: "succeeded", errorCode: null, livenessState: "advanced",
+        contextSnapshot: {
+          issueId, taskId: issueId, paperclipWorkspace: { mode: "isolated_workspace" },
+          ...(repeated ? {
+            source: "issue.productive_terminal_continuation_recovery", retryReason: "issue_continuation_needed",
+          } : {}),
+        },
+      });
+
+      await checkStrandedOutcome(companyId, issueId, wait === "none" ? "escalate" : "skip");
+    });
+
     it("recovers an in_progress issue stranded past the idle window after a succeeded native run", async () => {
       const f = await seedCompany();
       const staleAt = new Date(Date.now() - 45 * 60_000);
@@ -1325,6 +1396,8 @@ describePostgres("assigned-work invariant sweep", () => {
       expect(exhausted.escalated).toBe(1);
       const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
       expect(after?.status).toBe("blocked");
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(actions).toMatchObject([{ kind: "stranded_assigned_issue", ownerType: "board", status: "active" }]);
     }, 60_000);
 
     it("enforces the per-sweep cap oldest idle issue first", async () => {
