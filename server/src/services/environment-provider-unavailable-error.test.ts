@@ -250,4 +250,49 @@ describe("readTransientLeaseAcquisitionFailure", () => {
     expect(error.providerFailure).toMatchObject({ category: "overloaded", providerCode: "database_error" });
     expect(error.message).toContain("a database query failed while recording the lease");
   });
+
+  it.each([
+    ["admission_denied", "sandbox-memory-limit-contract denied pod", "Sandbox did not become Ready for 1 h: admission denied: sandbox-memory-limit-contract denied pod"],
+    ["crash_loop", "seed-nix CrashLoopBackOff", "Sandbox did not become Ready for 1 h: container crash loop: seed-nix CrashLoopBackOff"],
+    ["image_pull", "agent ImagePullBackOff", "Sandbox did not become Ready for 1 h: image pull failed: agent ImagePullBackOff"],
+    ["unschedulable", "0/3 nodes available", "Sandbox did not become Ready for 1 h: pod unschedulable: 0/3 nodes available"],
+    ["not_ready", "ContainerCreating", "Sandbox did not become Ready for 1 h: ContainerCreating"],
+  ] as const)("classifies structured sandbox-not-ready %s from the acquire envelope and names the cause", (notReadyReason, notReadyDetail, expectedPrefix) => {
+    const rpcError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "Sandbox ns/pc-1 did not reach Ready phase within 300000ms",
+      data: {
+        schema: "paperclip/environment-acquire-error/v1",
+        providerDiagnostic: { reason: notReadyReason, detail: notReadyDetail },
+      },
+    });
+    const evidence = readTransientLeaseAcquisitionFailure(new Error("lease", { cause: rpcError }), run);
+    expect(evidence).toEqual({ notReadyReason, notReadyDetail });
+
+    const error = new EnvironmentProviderUnavailableError({
+      environmentId: "6f1c1e8a-3f5b-4b55-9a2e-6f0f6b1b8f11",
+      environmentName: "Kubernetes Sandbox",
+      driver: "sandbox",
+      evidence: evidence!,
+      cause: rpcError,
+    });
+    expect(error.notReadyReason).toBe(notReadyReason);
+    expect(error.notReadyDetail).toBe(notReadyDetail);
+    expect(error.providerFailure).toMatchObject({
+      category: "timeout",
+      phase: "startup",
+      providerCode: notReadyReason,
+      retryability: "transient",
+    });
+    expect(error.providerFailure.message).toContain(expectedPrefix);
+  });
+
+  it("never classifies a sandbox-not-ready timeout from plain message text alone", () => {
+    expect(
+      readTransientLeaseAcquisitionFailure(
+        new Error("Sandbox ns/pc-1 did not reach Ready phase within 300000ms: seed-nix CrashLoopBackOff"),
+        run,
+      ),
+    ).toBeNull();
+  });
 });

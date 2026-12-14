@@ -1,4 +1,13 @@
-import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import {
+  isRetryableEnvironmentErrorCode,
+  isRetryableEnvironmentHttpStatus,
+  JsonRpcCallError,
+  PLUGIN_RPC_ERROR_CODES,
+  readEnvironmentAcquireErrorDiagnostic,
+  readEnvironmentAcquisitionDiagnostic,
+  SANDBOX_NOT_READY_REASONS,
+  type SandboxNotReadyReason,
+} from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 
@@ -14,13 +23,42 @@ import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-d
  */
 export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unavailable";
 
+const SANDBOX_NOT_READY_REASON_SET: ReadonlySet<string> = new Set(SANDBOX_NOT_READY_REASONS);
+
+const SANDBOX_NOT_READY_LABELS: Record<SandboxNotReadyReason, string> = {
+  admission_denied: "admission denied",
+  crash_loop: "container crash loop",
+  image_pull: "image pull failed",
+  unschedulable: "pod unschedulable",
+  not_ready: "did not become Ready",
+};
+
+export function isSandboxNotReadyReason(value: unknown): value is SandboxNotReadyReason {
+  return typeof value === "string" && SANDBOX_NOT_READY_REASON_SET.has(value);
+}
+
+export function formatSandboxNotReadyCause(reason: SandboxNotReadyReason, detail?: string | null): string {
+  const trimmed = typeof detail === "string" ? detail.trim() : "";
+  if (reason === "not_ready") return trimmed || SANDBOX_NOT_READY_LABELS.not_ready;
+  const label = SANDBOX_NOT_READY_LABELS[reason];
+  if (!trimmed) return label;
+  return trimmed.toLowerCase().startsWith(label.toLowerCase()) ? trimmed : `${label}: ${trimmed}`;
+}
+
 /**
  * `reason` names evidence that has neither a provider status nor a deadline:
  * the provider reported a provisional creation that did not finish, or a
  * control-plane database query failed while the lease was taken.
  */
 type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
-type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason };
+type TransientProviderEvidence = {
+  httpStatus?: number;
+  errorCode?: string;
+  acquisitionTimedOut?: true;
+  reason?: TransientLeaseFailureReason;
+  notReadyReason?: SandboxNotReadyReason;
+  notReadyDetail?: string;
+};
 
 function own(value: unknown, key: string): unknown {
   try {
@@ -46,6 +84,12 @@ export function readTransientEnvironmentProviderFailure(error: unknown): Transie
     const errorCode = typeof codeValue === "string" && isRetryableEnvironmentErrorCode(codeValue) ? codeValue : undefined;
     if (httpStatus !== undefined || errorCode !== undefined) {
       return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}) };
+    }
+    if (envelope?.reason !== undefined) {
+      return {
+        notReadyReason: envelope.reason,
+        ...(envelope.detail !== undefined ? { notReadyDetail: envelope.detail } : {}),
+      };
     }
     // A definite non-transient status is authoritative for this layer.
     if (typeof statusValue === "number" && statusValue >= 400) return null;
@@ -142,7 +186,7 @@ const REASON_LABELS: Record<TransientLeaseFailureReason, string> = {
 
 function category(evidence: TransientProviderEvidence): ProviderFailure["category"] {
   if (evidence.httpStatus === 429) return "rate_limit";
-  if (evidence.acquisitionTimedOut || evidence.httpStatus === 408 || evidence.httpStatus === 504
+  if (evidence.notReadyReason || evidence.acquisitionTimedOut || evidence.httpStatus === 408 || evidence.httpStatus === 504
       || evidence.errorCode === "ETIMEDOUT" || evidence.errorCode === "UND_ERR_CONNECT_TIMEOUT") return "timeout";
   return "overloaded";
 }
@@ -152,32 +196,45 @@ export class EnvironmentProviderUnavailableError extends Error {
   readonly code = ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
   readonly httpStatus: number | null;
   readonly errorCode: string | null;
+  readonly notReadyReason: SandboxNotReadyReason | null;
+  readonly notReadyDetail: string | null;
   readonly environmentId: string | null;
   readonly environmentName: string;
   /** Read by the setup-failure path and shown on the task as the reason. */
   readonly providerFailure: ProviderFailure;
 
   constructor(input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown }) {
+    const notReadyCause = input.evidence.notReadyReason
+      ? formatSandboxNotReadyCause(input.evidence.notReadyReason, input.evidence.notReadyDetail)
+      : null;
     const status = input.evidence.httpStatus !== undefined ? `HTTP ${input.evidence.httpStatus}`
       : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason] : undefined);
-    super(status
-      ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
-      : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
+    super(notReadyCause
+      ? `Sandbox for "${input.environmentName}" did not become Ready (${notReadyCause}).`
+      : status
+        ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
+        : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
     this.name = "EnvironmentProviderUnavailableError";
     this.httpStatus = input.evidence.httpStatus ?? null;
     this.errorCode = input.evidence.errorCode ?? null;
+    this.notReadyReason = input.evidence.notReadyReason ?? null;
+    this.notReadyDetail = input.evidence.notReadyDetail ?? null;
     this.environmentId = input.environmentId ?? null;
     this.environmentName = input.environmentName;
-    const providerCode = input.evidence.errorCode ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
+    const providerCode = input.evidence.errorCode
+      ?? input.evidence.notReadyReason
+      ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
     this.providerFailure = {
       schema: "paperclip.provider-failure.v1",
       provider: /^[a-zA-Z0-9_.:/-]{1,80}$/.test(input.driver) ? input.driver : "environment",
       phase: "startup",
       category: category(input.evidence),
-      message: (status
-        ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
-        : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
-        + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
+      message: notReadyCause
+        ? `Sandbox did not become Ready for 1 h: ${notReadyCause}. No agent work had started. Paperclip keeps retrying automatically for up to 1 hour; if it still cannot start, use Retry once the platform recovers.`
+        : (status
+          ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
+          : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
+          + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
       ...(input.evidence.httpStatus !== undefined ? { httpStatus: input.evidence.httpStatus } : {}),
       ...(providerCode !== undefined ? { providerCode } : {}),
       retryability: "transient",

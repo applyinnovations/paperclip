@@ -89,6 +89,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   Partial<Pick<typeof heartbeatRuns.$inferSelect, "agentId" | "error" | "companyId" | "nativeIssueId" | "runtimeMode" | "startedAt"
     | "scheduledRetryReason" | "createdAt" | "finishedAt" | "processPid" | "processGroupId">> & {
   environmentProviderWaitName?: string | null;
+  environmentProviderWaitNotReadyReason?: string | null;
+  environmentProviderWaitNotReadyDetail?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -390,7 +392,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   }
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
-      message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
+      message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null, {
+        notReadyReason: run.environmentProviderWaitNotReadyReason ?? null,
+        notReadyDetail: run.environmentProviderWaitNotReadyDetail ?? null,
+      }) } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons.has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system

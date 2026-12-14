@@ -21,6 +21,7 @@
  * should use execInPod() and capture its stdout/stderr directly.
  */
 
+import type { PluginEnvironmentSandboxNotReadyDiagnostic } from "@paperclipai/plugin-sdk";
 import type { KubeClients } from "./kube-client.js";
 import type { SandboxOrchestrator, SandboxStatus } from "./sandbox-orchestrator.js";
 import { kubeApiUnavailableReason, type KubeApiAvailabilityEvent } from "./kube-api-availability.js";
@@ -30,11 +31,19 @@ export const SANDBOX_VERSION = "v1beta1";
 export const SANDBOX_PLURAL = "sandboxes";
 
 export class SandboxCrTimeoutError extends Error {
-  constructor(namespace: string, name: string, timeoutMs: number) {
+  sandboxNotReady?: PluginEnvironmentSandboxNotReadyDiagnostic;
+
+  constructor(
+    namespace: string,
+    name: string,
+    timeoutMs: number,
+    sandboxNotReady?: PluginEnvironmentSandboxNotReadyDiagnostic,
+  ) {
     super(
       `Sandbox ${namespace}/${name} did not reach Ready phase within ${timeoutMs}ms`,
     );
     this.name = "SandboxCrTimeoutError";
+    if (sandboxNotReady) this.sandboxNotReady = sandboxNotReady;
   }
 }
 

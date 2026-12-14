@@ -22,7 +22,7 @@ import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAI
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp-availability.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, isSandboxNotReadyReason } from "../environment-provider-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { SANDBOX_LOST_CODE } from "../sandbox-lost.js";
@@ -4700,15 +4700,28 @@ export function recoveryService(
           ? { id: recoveryOwner.id, name: recoveryOwner.name }
           : null,
       sourceRun: input.latestRun
-        ? {
-            id: input.latestRun.id,
-            agentId: input.latestRun.agentId,
-            status: input.latestRun.status,
-            errorCode: input.latestRun.errorCode,
-            errorSummary: input.latestRun.error
-              ? redactSensitiveText(input.latestRun.error)
-              : null,
-          }
+        ? (() => {
+            const envProvider = parseObject(parseObject(input.latestRun.resultJson).environmentProvider);
+            const sandboxNotReady = isSandboxNotReadyReason(envProvider.notReadyReason)
+              ? {
+                  reason: envProvider.notReadyReason,
+                  detail:
+                    typeof envProvider.notReadyDetail === "string" && envProvider.notReadyDetail.trim().length > 0
+                      ? redactSensitiveText(envProvider.notReadyDetail.trim())
+                      : null,
+                }
+              : null;
+            return {
+              id: input.latestRun.id,
+              agentId: input.latestRun.agentId,
+              status: input.latestRun.status,
+              errorCode: input.latestRun.errorCode,
+              errorSummary: input.latestRun.error
+                ? redactSensitiveText(input.latestRun.error)
+                : null,
+              ...(sandboxNotReady ? { sandboxNotReady } : {}),
+            };
+          })()
         : null,
     });
 

@@ -1,6 +1,6 @@
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
-import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import type { PluginWorkspaceOperationFailureReason, SandboxNotReadyReason } from "@paperclipai/plugin-sdk";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, formatSandboxNotReadyCause } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
@@ -449,9 +449,24 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    sandboxNotReady?: {
+      reason: SandboxNotReadyReason;
+      detail?: string | null;
+    } | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const notReadyNotice =
+    input.sourceRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && input.sourceRun.sandboxNotReady
+      ? {
+          title: "Sandbox did not become Ready",
+          nextAction:
+            `Sandbox did not become Ready for 1 h: ${formatSandboxNotReadyCause(
+              input.sourceRun.sandboxNotReady.reason,
+              input.sourceRun.sandboxNotReady.detail,
+            )}. No agent work started. Retry the task once the sandbox can start.`,
+        }
+      : undefined;
+  const scanNotice = notReadyNotice ?? WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

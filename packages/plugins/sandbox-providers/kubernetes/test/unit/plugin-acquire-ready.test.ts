@@ -9,12 +9,28 @@ const h = vi.hoisted(() => ({
   claim: vi.fn(async () => ({ uid: "uid-1" })),
   ensureTenant: vi.fn(async () => undefined),
   jobWait: vi.fn(),
+  released: false,
 }));
+
+const notFoundError = () => Object.assign(new Error("Not Found"), { code: 404 });
 
 vi.mock("../../src/kube-client.js", () => ({
   createKubeConfig: vi.fn(() => ({})),
   makeKubeClients: vi.fn(() => ({
-    core: { readNamespacedPod: vi.fn(async () => ({ metadata: { uid: "pod-uid-1" }, status: { phase: "Running" } })) },
+    custom: {
+      getNamespacedCustomObject: vi.fn(async () => {
+        if (h.released) throw notFoundError();
+        return { status: { conditions: [{ type: "Ready", status: "False" }] } };
+      }),
+    },
+    core: {
+      readNamespacedPod: vi.fn(async () => {
+        if (h.released) throw notFoundError();
+        return { metadata: { uid: "pod-uid-1" }, status: { phase: "Running" } };
+      }),
+      deleteNamespacedPod: vi.fn(async () => undefined),
+      listNamespacedEvent: vi.fn(async () => ({ items: [] })),
+    },
   })),
 }));
 vi.mock("../../src/tenant-orchestrator.js", () => ({ ensureTenant: h.ensureTenant }));
@@ -66,10 +82,13 @@ function acquire(config: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  h.released = false;
   h.waitForReady.mockReset();
   h.waitForReady.mockImplementation(async () => ({ phase: "Running", active: 1 }));
   h.release.mockReset();
-  h.release.mockImplementation(async () => undefined);
+  h.release.mockImplementation(async () => {
+    h.released = true;
+  });
   h.claim.mockReset();
   h.claim.mockImplementation(async () => ({ uid: "uid-1" }));
   h.ensureTenant.mockReset();

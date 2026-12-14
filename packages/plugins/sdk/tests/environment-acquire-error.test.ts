@@ -102,5 +102,37 @@ describe("environment acquisition refusal diagnostics", () => {
     expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "other", providerDiagnostic: { httpStatus: 502 } }))).toBeNull();
     expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
       providerDiagnostic: { httpStatus: 9000, errorCode: "EVIL" } }))).toBeNull();
+    expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { reason: "unknown_reason", detail: "should not pass" } }))).toBeNull();
+    expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { detail: "detail without closed reason" } }))).toBeNull();
+  });
+
+  it.each([
+    ["admission_denied", "sandbox-memory-limit-contract denied pod"],
+    ["crash_loop", "seed-nix CrashLoopBackOff"],
+    ["image_pull", "agent ImagePullBackOff"],
+    ["unschedulable", "0/3 nodes are available: Insufficient memory"],
+    ["not_ready", "ContainerCreating"],
+  ] as const)("carries closed sandbox-not-ready reason %s and bounded detail across the acquire RPC", async (reason, detail) => {
+    const err = Object.assign(new Error("Sandbox ns/pc-1 did not reach Ready phase within 300000ms"), {
+      sandboxNotReady: { reason, detail },
+    });
+    const callError = await acquire(err);
+    expect(readEnvironmentAcquireErrorDiagnostic(callError)).toEqual({ reason, detail });
+  });
+
+  it("carries sandbox-not-ready through an AggregateError cause and sanitizes control chars / length", async () => {
+    const longDetail = `seed-nix\n\tCrashLoopBackOff ${"x".repeat(400)}`;
+    const readyError = Object.assign(new Error("Sandbox ns/pc-1 did not reach Ready phase within 300000ms"), {
+      sandboxNotReady: { reason: "crash_loop", detail: longDetail },
+    });
+    const agg = new AggregateError([readyError, new Error("release failed")], "failed", { cause: readyError });
+    const callError = await acquire(agg);
+    const diag = readEnvironmentAcquireErrorDiagnostic(callError);
+    expect(diag?.reason).toBe("crash_loop");
+    expect(diag?.detail).toMatch(/^seed-nix CrashLoopBackOff /);
+    expect(diag?.detail).not.toMatch(/[\r\n\t]/);
+    expect(diag?.detail?.length).toBeLessThanOrEqual(240);
   });
 });

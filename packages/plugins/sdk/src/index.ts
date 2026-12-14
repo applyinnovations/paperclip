@@ -510,8 +510,8 @@ export type { PluginEnvironmentStopFailure, PluginEnvironmentStopFailureReason }
 export { environmentResumeErrorData, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, readEnvironmentResumeErrorDiagnostic } from "./environment-resume-error.js";
 export type { EnvironmentRetryScope } from "./environment-resume-error.js";
 export type { PluginEnvironmentResumeErrorDiagnostic } from "./environment-resume-error.js";
-export { environmentAcquireErrorData, readEnvironmentAcquireErrorDiagnostic } from "./environment-acquire-error.js";
-export type { PluginEnvironmentAcquireErrorDiagnostic } from "./environment-acquire-error.js";
+export { SANDBOX_NOT_READY_REASONS, environmentAcquireErrorData, readEnvironmentAcquireErrorDiagnostic } from "./environment-acquire-error.js";
+export type { PluginEnvironmentAcquireErrorDiagnostic, PluginEnvironmentSandboxNotReadyDiagnostic, SandboxNotReadyReason } from "./environment-acquire-error.js";
 export { environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic } from "./environment-task-error.js";
 export type { PluginEnvironmentTaskErrorDiagnostic } from "./environment-task-error.js";
 

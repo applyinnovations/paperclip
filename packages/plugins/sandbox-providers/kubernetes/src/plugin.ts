@@ -46,8 +46,9 @@ import { kubernetesApiUnavailableResult } from "./kubernetes-api-unavailable.js"
 import { openKubernetesLoginPtySession, type LoginPodExec } from "./login-pty.js";
 import { createLoginPtySessions, type LoginLeaseTarget } from "./login-pty-sessions.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
-import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources } from "./lease-lifecycle.js";
+import { checkLeaseResumable, confirmLeaseResourcesGone, destroyLeaseResources, inspectLeaseResources, isKubeNotFoundError } from "./lease-lifecycle.js";
 import { isKubeApiUnavailableError, logKubeApiAvailability } from "./kube-api-availability.js";
+import { diagnoseSandboxNotReady } from "./sandbox-not-ready.js";
 import {
   checkPodIdentity,
   isExecWithoutExitCode,
@@ -725,14 +726,37 @@ const plugin = definePlugin({
           onApiAvailability: (event) => logKubeApiAvailability(pluginContext?.logger, params.runId, namespace, jobName, event),
         });
       } catch (readyError) {
+        let timedOutPodName: string | null = null;
+        if (readyError instanceof SandboxCrTimeoutError) {
+          const diagnosis = await diagnoseSandboxNotReady(clients, namespace, jobName);
+          readyError.sandboxNotReady = diagnosis.diagnostic;
+          timedOutPodName = diagnosis.podName;
+        }
         try {
-          await orchestrator.release(clients, namespace, jobName);
+          try {
+            await orchestrator.release(clients, namespace, jobName);
+          } catch (deleteError) {
+            if (!isKubeNotFoundError(deleteError)) throw deleteError;
+          }
+          if (timedOutPodName) {
+            await endSandboxPodGracePeriod(clients, namespace, timedOutPodName);
+          }
+          const gone = await confirmLeaseResourcesGone(clients, {
+            namespace,
+            name: jobName,
+            backend: "sandbox-cr",
+            podName: timedOutPodName ?? jobName,
+            timeoutMs: TERMINATION_CONFIRM_TIMEOUT_MS,
+          });
+          if (!gone) {
+            throw new Error(`Sandbox ${namespace}/${jobName} resources were still present after release`);
+          }
         } catch (releaseError) {
-          // The host classifies an acquisition failure by the errno or status
-          // on the error's cause chain (environmentAcquireErrorData). Point the
-          // cause at whichever error shows the API server was unreachable, so a
-          // control-plane restart is re-queued as provider-unavailable rather
-          // than failing the run as an opaque setup failure.
+          // The host classifies an acquisition failure by the structured
+          // diagnostic on the error's cause chain (environmentAcquireErrorData).
+          // Prefer an API-unavailable error so a control-plane restart is
+          // classified by its errno; otherwise keep readyError on cause so a
+          // Sandbox-not-Ready diagnostic still reaches the host.
           const cause = [readyError, releaseError].find(isKubeApiUnavailableError) ?? readyError;
           throw new AggregateError(
             [readyError, releaseError],
