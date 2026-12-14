@@ -12,8 +12,8 @@ import type { StorageService } from "../storage/types.js";
 import { TASK_DIRECTORY_RETENTION_KEY } from "./isolated-task-directory-snapshot.js";
 import { currentRestorePointSnapshot, measureRestorePointIgnoredBytes, RestorePointSkip, type RestorePointLimits } from "./git-restore-point.js";
 import { abandonGitRestorePoint, abandonGitRestorePointsByKey, activateGitRestorePoints, restorePointHistoryUnchanged, restorePointSnapshotMatches, storeGitRestorePoint } from "./git-restore-point-storage.js";
-import { withIsolatedRepositorySourceLock, verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
-import { retainCurrentWorkspaceSource } from "./workspace-source-lock.js";
+import { verifiedRecordedIsolatedRemoteSource } from "./isolated-remote-workspace-source.js";
+import { retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { nestedRepositoryBaseCandidates } from "./nested-repository-worktrees.js";
@@ -388,6 +388,50 @@ function managedCheckoutProver(db: Db, workspace: Workspace, auth: GitRemoteAuth
   };
 }
 
+// A superseded row can name the very checkout still bound to the terminal
+// task. Retire only an idle alias, under both lifecycle locks. Never run
+// physical cleanup for the alias. The bound workspace owns the restore recipe.
+async function archiveIdleAliases(tx: Tx, workspace: Workspace, now: Date) {
+  if (!workspace.cwd || !workspace.sourceIssueId || workspace.strategyType !== "git_worktree"
+    || !["active", "idle", "in_review"].includes(workspace.status)) return;
+  const aliases = await tx.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.sourceIssueId, workspace.sourceIssueId),
+    ne(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.cwd, workspace.cwd),
+    eq(executionWorkspaces.status, "idle"),
+  ));
+  for (const alias of aliases) {
+    if (alias.providerType !== workspace.providerType || alias.providerRef !== workspace.providerRef
+      || alias.strategyType !== workspace.strategyType || alias.mode !== workspace.mode || alias.projectId !== workspace.projectId
+      || alias.repoUrl !== workspace.repoUrl || alias.branchName !== workspace.branchName || alias.closedAt
+      || alias.metadata?.reopenPendingConsumption || alias.metadata?.remoteWorkspace || alias.metadata?.remoteWorkspaceMigration
+      || alias.metadata?.[TASK_DIRECTORY_RETENTION_KEY] || alias.metadata?.[EXPIRATION_KEY]) continue;
+    const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${"execution_workspace_lifecycle:" + alias.id}, 0)) as acquired`);
+    if (!lock?.acquired) continue;
+    await tx.execute(sql`${expirationScope(alias)}
+      UPDATE execution_workspaces w SET status = 'archived', closed_at = ${now.toISOString()}::timestamptz,
+        updated_at = ${now.toISOString()}::timestamptz, cleanup_reason = 'superseded_git_workspace_alias',
+        metadata = coalesce(w.metadata, '{}'::jsonb) || jsonb_build_object('lifecycleGeneration', coalesce((w.metadata->>'lifecycleGeneration')::int, 0) + 1)
+      WHERE w.id = ${alias.id} AND w.company_id = ${workspace.companyId} AND w.status = 'idle'
+        AND date_trunc('milliseconds', w.updated_at) = ${alias.updatedAt.toISOString()}::timestamptz AND w.cwd = ${workspace.cwd}
+        AND w.metadata IS NOT DISTINCT FROM ${alias.metadata ? JSON.stringify(alias.metadata) : null}::jsonb
+        AND EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND id = w.source_issue_id
+          AND execution_workspace_id = ${workspace.id} AND status IN ('done','cancelled'))
+        AND NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done','cancelled'))
+        AND NOT EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND (execution_workspace_id = w.id
+          OR workspace_selection#>>'{selection,workspaceId}' = w.id::text
+          OR workspace_pending_selection#>>'{intent,selection,workspaceId}' = w.id::text))
+        AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE finished_at IS NULL OR controller_lease_expires_at > now()
+          OR status NOT IN ('succeeded','failed','timed_out','cancelled','interrupted'))
+        AND NOT EXISTS (SELECT 1 FROM native_run_finalizations WHERE company_id = w.company_id
+          AND run_id IN (SELECT id FROM relevant_runs) AND (lease_owner IS NOT NULL OR phase NOT IN ('committed','terminal_failure')))
+        AND NOT EXISTS (SELECT 1 FROM environment_leases WHERE execution_workspace_id = w.id AND
+          (released_at IS NULL OR status = 'pending_cleanup' OR cleanup_status = 'failed' OR metadata ? 'nativeWorkspaceExportResume'))
+        AND NOT EXISTS (SELECT 1 FROM workspace_operations WHERE execution_workspace_id = w.id
+          AND (status IN ('running','pending') OR metadata->>'uncertain' = 'true'))
+        AND NOT EXISTS (SELECT 1 FROM workspace_runtime_services WHERE execution_workspace_id = w.id AND status <> 'stopped')`);
+  }
+}
+
 export async function expireReconstructableGitWorkspace(db: Db, snapshot: Workspace, options: {
   dryRun: boolean; expireBase: boolean; now: Date; signal?: AbortSignal;
   beforeDelete?: (workspace: Workspace) => Promise<void>;
@@ -405,7 +449,8 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
   let pendingRestorePoints: string[] = [];
   if (!snapshot.sourceIssueId) return { ...result, skipReason: "missing_source_issue" };
   try {
-    return await withIsolatedRepositorySourceLock(db, snapshot.companyId, snapshot.sourceIssueId, async () => {
+    return await withWorkspaceSourceLocks(db, { companyId: snapshot.companyId, issueIds: [snapshot.sourceIssueId],
+      projectIds: snapshot.projectId ? [snapshot.projectId] : [] }, async () => {
       for (const cwd of localWorkspaceSourcePaths(snapshot)) await retainCurrentWorkspaceSource(cwd);
       const retainedSource = readGitCacheRestoration(snapshot)?.sourcePath;
       if (retainedSource) await retainCurrentWorkspaceSource(retainedSource);
@@ -414,7 +459,12 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         if (!acquired[0]?.locked) throw new Error("lifecycle_busy");
         let workspace = (await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, snapshot.id), eq(executionWorkspaces.companyId, snapshot.companyId))))[0];
         if (!workspace || workspace.updatedAt.getTime() !== snapshot.updatedAt.getTime()) throw new Error("workspace_changed");
-        const initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff);
+        const eligibility = { closedSiblingsAllowed: true };
+        let initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff, eligibility);
+        if (initialBlocker === "sibling_workspace" && !options.dryRun) {
+          await archiveIdleAliases(tx, workspace, options.now);
+          initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff, eligibility);
+        }
         if (initialBlocker) {
           result.consumerBlocker = initialBlocker;
           throw new Error("live_or_unresolved_consumer");
@@ -557,7 +607,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         await recoverGitCacheExpirationLocks(workspace!);
         const lockLocations = await gitCacheExpirationLockLocations(workspace!);
         await options.beforeDelete?.(workspace!);
-        const preDeleteBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff);
+        const preDeleteBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff, eligibility);
         if (preDeleteBlocker) {
           result.consumerBlocker = preDeleteBlocker;
           throw new Error("live_or_unresolved_consumer");
@@ -637,7 +687,7 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
           try {
             if ((!state.baseTrash || !await exists(state.baseTrash)) && await exists(recipe.sourcePath)) {
               const bytes = await inspectBase(db, workspace!, options.signal);
-              if (!await isGitWorkspaceExpirationEligible(tx, workspace!, options.now, options.idleCutoff)) throw new Error("live_or_unresolved_consumer");
+              if (!await isGitWorkspaceExpirationEligible(tx, workspace!, options.now, options.idleCutoff, eligibility)) throw new Error("live_or_unresolved_consumer");
               const trash = path.join(path.dirname(recipe.sourcePath), `.expired-git-base-${snapshot.id}-${state.generation}`);
               if (await exists(trash)) throw new Error("unknown_base_trash");
               state.baseTrash = trash;

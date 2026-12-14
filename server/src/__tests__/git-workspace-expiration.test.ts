@@ -20,7 +20,7 @@ import { materializeIsolatedRemoteWorkspaceSource } from "../services/isolated-r
 import { realizeExecutionWorkspace, ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { withExecutionWorkspaceLifecycleLock } from "../services/execution-workspace-lifecycle-lock.js";
-import { IsolatedRepositorySourceBusy, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "../services/workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, withWorkspaceSweep, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "../services/workspace-source-lock.js";
 import { prepareProjectRepositoryWorkspaces, mergeExecutionWorkspaceMetadataForPersistence } from "../services/heartbeat/workspaces.js";
 import { describeGitExpirationFailure, expireReconstructableGitWorkspace } from "../services/git-workspace-expiration.js";
 import { nestedWorktreeBranchPrefix, restoreNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "../services/nested-repository-worktrees.js";
@@ -172,6 +172,40 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     await fs.writeFile(settingsPath, "later task settings\n");
     await ensurePersistedExecutionWorkspaceAvailable({ ...input, workspace: (await service.getStoredById(f.companyId, f.workspaceId))! });
     expect(await fs.readFile(settingsPath, "utf8")).toBe("later task settings\n");
+  });
+
+  it("remembers the exact contended project only until the end of a sweep", async () => {
+    const f = await fixture(true);
+    const project = { companyId: f.companyId, projectIds: [f.projectId!] };
+    const acquired = async () => true;
+    await withWorkspaceSweep(async () => {
+      // Use an independent transaction to simulate a concurrent writer.
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed_project_source:" + f.companyId + ":" + f.projectId}, 0))`);
+        expect(await f.expire()).toMatchObject({ skipReason: "workspace_source_busy" });
+      });
+      await expect(withWorkspaceSourceLocks(db, project, acquired)).rejects.toThrow("workspace_source_busy");
+      expect(await withWorkspaceSourceLocks(db, { companyId: f.companyId, issueIds: [f.issueId] }, acquired)).toBe(true);
+    });
+    expect(await withWorkspaceSourceLocks(db, project, acquired)).toBe(true);
+  });
+
+  it("blocks an active sibling but expires past a closed sibling", async () => {
+    const f = await fixture();
+    const id = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id });
+    expect(await f.expire()).toMatchObject({ expired: false, consumerBlocker: "sibling_workspace" });
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, id));
+    expect(await f.expire()).toMatchObject({ expired: true });
+  });
+
+  it("archives an unbound idle duplicate of the terminal issue's current checkout", async () => {
+    const f = await fixture();
+    const id = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id, status: "idle" });
+    expect(await f.expire()).toMatchObject({ expired: true });
+    const [duplicate] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id));
+    expect(duplicate.status).toBe("archived");
   });
 
   async function nestedFixture(managed = true, shared = false) {

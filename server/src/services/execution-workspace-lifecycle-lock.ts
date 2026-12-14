@@ -1,7 +1,7 @@
 import { executionWorkspaces, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
-import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { inWorkspaceSweep, workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
@@ -33,7 +33,9 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   ].filter((id): id is string => Boolean(id)))].sort();
   const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
     connection.transaction(async (tx) => {
-      await acquireExecutionWorkspaceLifecycleLock(tx, workspaceId);
+      if (inWorkspaceSweep()) {
+        if (!await tryAcquireExecutionWorkspaceLifecycleLock(tx, workspaceId)) throw new Error("lifecycle_busy");
+      } else await acquireExecutionWorkspaceLifecycleLock(tx, workspaceId);
       if ((projectIds.length || issueIds.length) && source) {
         const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
