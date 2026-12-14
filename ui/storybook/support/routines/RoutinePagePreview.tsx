@@ -353,6 +353,7 @@ function RoutinePageContent({
               projectId: next.projectId || null,
               assigneeAgentId: next.assigneeAgentId || null,
               responsibleUserId: next.responsibleUserId || null,
+              concurrencyPolicy: next.concurrencyPolicy,
               variables: next.variables,
               env: next.env,
               triggers: [...schedules, ...others],

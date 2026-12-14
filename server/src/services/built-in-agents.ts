@@ -9,7 +9,7 @@ import { and, desc, eq, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
 import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
-import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineConcurrencyPolicy, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentFiles } from "./agent-file-store.js";
@@ -124,7 +124,7 @@ export interface BuiltInAgentBundleDefinition {
     description: string;
     status: "active" | "paused";
     priority: "critical" | "high" | "medium" | "low";
-    concurrencyPolicy: "always_enqueue" | "coalesce_if_active" | "skip_if_active";
+    concurrencyPolicy: RoutineConcurrencyPolicy;
     catchUpPolicy: "enqueue_missed_with_cap" | "skip_missed";
     variables: RoutineVariable[];
     triggers: Array<{
@@ -1503,7 +1503,7 @@ export function builtInAgentService(db: Db) {
       title: routine.title,
       description: routine.description ?? "",
       priority: routine.priority as "critical" | "high" | "medium" | "low",
-      concurrencyPolicy: routine.concurrencyPolicy as "always_enqueue" | "coalesce_if_active" | "skip_if_active",
+      concurrencyPolicy: routine.concurrencyPolicy as RoutineConcurrencyPolicy,
       catchUpPolicy: routine.catchUpPolicy as "enqueue_missed_with_cap" | "skip_missed",
       variables: routine.variables ?? [],
     }, triggers) : null;
@@ -1578,7 +1578,7 @@ export function builtInAgentService(db: Db) {
       title: routine.title,
       description: routine.description ?? "",
       priority: routine.priority as "critical" | "high" | "medium" | "low",
-      concurrencyPolicy: routine.concurrencyPolicy as "always_enqueue" | "coalesce_if_active" | "skip_if_active",
+      concurrencyPolicy: routine.concurrencyPolicy as RoutineConcurrencyPolicy,
       catchUpPolicy: routine.catchUpPolicy as "enqueue_missed_with_cap" | "skip_missed",
       variables: routine.variables ?? [],
     }, triggers) : null;
