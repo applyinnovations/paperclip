@@ -1,4 +1,11 @@
-import type { ResponsibilityLinkLookupEntry, RoutineDetail, RoutineEnvConfig, RoutineTrigger } from "@paperclipai/shared";
+import {
+  ROUTINE_CONCURRENCY_POLICIES,
+  type ResponsibilityLinkLookupEntry,
+  type RoutineConcurrencyPolicy,
+  type RoutineDetail,
+  type RoutineEnvConfig,
+  type RoutineTrigger,
+} from "@paperclipai/shared";
 import { routinesApi } from "@/api/routines";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { EMPTY_ROUTINE_FORM_DRAFT, type RoutineFormDraft, type RoutineResponsibilityOption } from "./RoutineEditDialog";
@@ -18,10 +25,16 @@ export function primarySchedule(triggers: readonly RoutineTrigger[]): RoutineTri
 }
 
 export function routineToDraft(
-  routine: Pick<RoutineDetail, "title" | "description" | "projectId" | "assigneeAgentId" | "responsibleUserId" | "variables" | "env" | "triggers">,
+  routine: Pick<
+    RoutineDetail,
+    "title" | "description" | "projectId" | "assigneeAgentId" | "responsibleUserId" | "concurrencyPolicy" | "variables" | "env" | "triggers"
+  >,
   responsibilityId = "",
 ): RoutineFormDraft {
   const schedule = primarySchedule(routine.triggers);
+  const concurrencyPolicy = ROUTINE_CONCURRENCY_POLICIES.includes(routine.concurrencyPolicy as RoutineConcurrencyPolicy)
+    ? (routine.concurrencyPolicy as RoutineConcurrencyPolicy)
+    : "coalesce_if_active";
   return {
     ...EMPTY_ROUTINE_FORM_DRAFT,
     title: routine.title,
@@ -30,6 +43,7 @@ export function routineToDraft(
     assigneeAgentId: routine.assigneeAgentId ?? "",
     responsibleUserId: routine.responsibleUserId ?? "",
     responsibilityId,
+    concurrencyPolicy,
     variables: routine.variables,
     env: routine.env ?? null,
     schedule: schedule?.cronExpression
@@ -43,7 +57,7 @@ function cleanEnv(env: RoutineEnvConfig | null): RoutineEnvConfig | null {
 }
 
 /**
- * Fields the form owns. Priority and delivery settings (concurrency, catch-up,
+ * Fields the form owns. Priority and other delivery settings (catch-up,
  * activity gate) have no editor: they are never sent, so saved values stay and
  * new routines get the server defaults.
  */
@@ -53,6 +67,7 @@ export function routineFieldsPayload(draft: RoutineFormDraft) {
     description: draft.description.trim() || null,
     projectId: draft.projectId || null,
     assigneeAgentId: draft.assigneeAgentId || null,
+    concurrencyPolicy: draft.concurrencyPolicy,
     variables: draft.variables,
     env: cleanEnv(draft.env),
   };

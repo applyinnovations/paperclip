@@ -555,7 +555,11 @@ partition_changed_tests() {
     # runner.
     case $file in
       packages/paperclip-runner/*)
-        runner_pkg_tests+=("${file#packages/paperclip-runner/}")
+        if [[ "$file" == *.mjs ]] && grep -qE "from ['\"]node:test['\"]" "$file"; then
+          root_node_tests+=("$file")
+        else
+          runner_pkg_tests+=("${file#packages/paperclip-runner/}")
+        fi
         continue
         ;;
       tests/runner-e2e/*)

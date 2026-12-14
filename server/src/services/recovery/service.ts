@@ -1776,6 +1776,13 @@ export function recoveryService(
       if (activeConversation) return true;
     }
 
+    return hasIssueLevelWait(issue);
+  }
+
+  // A review, approval or blocker can own the next wake independently of any
+  // run. A paused owner must pass the stricter passive receipt checks above
+  // before a Board response or chat thread can count as a wait.
+  async function hasIssueLevelWait(issue: RecoveryIssue) {
     if (issue.status !== "in_review") {
       const rawExecutionState = parseObject(issue.executionState);
       if (
@@ -5336,7 +5343,7 @@ export function recoveryService(
         ((agent.lifecycleHolds.includes("manual") &&
           (issue.status === "todo" || issue.status === "in_progress")) ||
           Boolean(issue.monitorNextCheckAt) ||
-          (await hasPersistedDurableWaitPath(issue, latestRun, pass)) ||
+          (await hasIssueLevelWait(issue)) ||
           (await hasPendingWakeInteraction(db, issue.companyId, issue.id)))
       ) {
         result.skipped += 1;
