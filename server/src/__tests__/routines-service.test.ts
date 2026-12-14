@@ -338,9 +338,9 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   }, 30_000);
 
-  it("removes the run issue when the dispatch transaction aborts after create, so a retried webhook adds no duplicate", async () => {
+  it("removes the run issue and queues no wakeup when the dispatch transaction aborts after create, so a retried webhook adds no duplicate", async () => {
     // APP-3841: create commits the issue on its own connection; a Postgres error later in the dispatch transaction
-    // rolls back the run row, and the in-transaction cleanup cannot run on the aborted transaction.
+    // rolls back the run row and its persisted wakeup intent without calling heartbeat.wakeup.
     const f = await seedFixture();
     const { trigger } = await f.svc.createTrigger(f.routine.id,
       { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 }, { userId: "board-user" });
@@ -362,11 +362,18 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     }
     const routineIssues = () => db.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.originKind, "routine_execution"), eq(issues.originId, f.routine.id)));
+    const companyHeartbeatRuns = () => db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, f.companyId));
     expect(await routineIssues()).toEqual([]);
+    expect(f.wakeups).toEqual([]);
+    expect(await companyHeartbeatRuns()).toEqual([]);
 
     const retried = dispatchedRun(await fire());
     expect(retried.status).toBe("issue_created");
+    expect(retried.triggerPayload).toEqual({ receiver: "paperclip-interim" });
     expect(await routineIssues()).toEqual([{ id: retried.linkedIssueId }]);
+    expect(f.wakeups).toHaveLength(1);
+    expect(await companyHeartbeatRuns()).toHaveLength(1);
   }, 30_000);
 
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {

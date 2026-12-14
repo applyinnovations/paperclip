@@ -10,7 +10,17 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
-import { classifyRoutineDispatchRefusal, heldRunPatch, nextHeldRoutineRunRetryAt, recordUndispatchableScheduledRun, reportRoutineDispatchOutcome, retryHeldRoutineRuns, type RoutineDispatchRefusal } from "./routine-dispatch-hold.js";
+import {
+  consumeRoutineDispatchWakeup,
+  hasPendingRoutineDispatchWakeupSql,
+  nextHeldRoutineRunRetryAt,
+  recordUndispatchableScheduledRun,
+  reportRoutineDispatchOutcome,
+  retryHeldRoutineRuns,
+  withPendingDispatchWakeup,
+  type RoutineDispatchRefusal,
+  type RoutineDispatchWakeupIntent,
+} from "./routine-dispatch-hold.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -91,7 +101,7 @@ import {
   resolveWorktreeRunExecutionActivationState,
   type WorktreeRunExecutionActivationState,
 } from "./instance-settings.js";
-import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
+import { type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
@@ -1641,7 +1651,7 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
     if (executionBoundIssue) return executionBoundIssue;
 
-    return executor
+    const liveHeartbeatIssue = await executor
       .select()
       .from(issues)
       .innerJoin(
@@ -1665,6 +1675,25 @@ export function routineService(
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
       .limit(1)
       .then((rows) => rows[0]?.issues ?? null);
+    if (liveHeartbeatIssue) return liveHeartbeatIssue;
+
+    return executor
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, originKind),
+          eq(issues.originId, originId),
+          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          visibleIssueCondition(),
+          ...(fingerprintCondition ? [fingerprintCondition] : []),
+          hasPendingRoutineDispatchWakeupSql(issues.companyId, issues.id, ["issue_created"]),
+        ),
+      )
+      .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
   }
 
   async function findPendingExecutionIssue(
@@ -1693,6 +1722,7 @@ export function routineService(
           or hr.context_snapshot ->> 'issueId' = cast(${issues.id} as text)
         )
     )`;
+    const hasPendingDispatchWakeup = hasPendingRoutineDispatchWakeupSql(issues.companyId, issues.id);
 
     const queuedIssue = await executor
       .select()
@@ -1702,7 +1732,7 @@ export function routineService(
           ...baseConditions,
           inArray(issues.status, OPEN_ISSUE_STATUSES),
           sql`not ${hasHeartbeatRunWithStatus(["running"])}`,
-          hasHeartbeatRunWithStatus(PENDING_HEARTBEAT_RUN_STATUSES),
+          sql`(${hasHeartbeatRunWithStatus(PENDING_HEARTBEAT_RUN_STATUSES)} or ${hasPendingDispatchWakeup})`,
         ),
       )
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
@@ -1719,6 +1749,7 @@ export function routineService(
           eq(issues.status, "todo"),
           isNotNull(issues.assigneeAgentId),
           sql`not ${hasHeartbeatRunWithStatus(LIVE_HEARTBEAT_RUN_STATUSES)}`,
+          sql`not ${hasPendingDispatchWakeup}`,
         ),
       )
       .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
@@ -1925,11 +1956,18 @@ export function routineService(
     // APP-3841: issueSvc.create commits on its own connection, so a rollback of this transaction leaves the
     // issue behind with no run row. Remember it so the catch below can remove it after the rollback.
     let issueCommittedOutsideDispatch: { id: string; companyId: string } | null = null;
-    const run = await db.transaction(async (tx) => {
+    const dispatched = await db.transaction(async (tx): Promise<{
+      run: typeof routineRuns.$inferSelect;
+      pendingWakeup: RoutineDispatchWakeupIntent | null;
+    }> => {
       const txDb = tx as unknown as Db;
-      await tx.execute(
-        sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
-      );
+      const lockedRoutine = await tx
+        .select({ id: routines.id, lastEnqueuedAt: routines.lastEnqueuedAt })
+        .from(routines)
+        .where(and(eq(routines.id, input.routine.id), eq(routines.companyId, input.routine.companyId)))
+        .for("update")
+        .then((rows) => rows[0] ?? null);
+      const previousLastEnqueuedAt = lockedRoutine?.lastEnqueuedAt?.toISOString() ?? null;
       const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
         ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
           .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
@@ -1987,7 +2025,7 @@ export function routineService(
             throw conflict("Webhook replay detected");
           }
           reusedExistingRun = true;
-          return existing;
+          return { run: existing, pendingWakeup: null };
         }
       }
 
@@ -2042,6 +2080,14 @@ export function routineService(
         : input.trigger?.kind === "schedule" && input.trigger.cronExpression && input.trigger.timezone
           ? nextCronTickInTimeZone(input.trigger.cronExpression, input.trigger.timezone, triggeredAt)
           : undefined;
+      const requestedByActorType = interactionActorAgentId
+        ? "agent"
+        : input.actor?.userId
+          ? "user"
+          : input.source === "schedule"
+            ? "system"
+            : undefined;
+      const requestedByActorId = interactionActorAgentId ?? input.actor?.userId ?? null;
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
@@ -2052,31 +2098,33 @@ export function routineService(
             allowLegacyDefault: true,
           });
           if (pendingIssue) {
+            let pendingWakeup: RoutineDispatchWakeupIntent | null = null;
+            let coalescedTriggerPayload: Record<string, unknown> | undefined;
             if (!pendingIssue.hasLiveRun) {
-              try {
-                await queueIssueAssignmentWakeup({
-                  heartbeat,
-                  issue: pendingIssue.issue,
-                  reason: "issue_assigned",
-                  mutation: "coalesce",
-                  contextSource: "routine.dispatch",
-                  responsibleUserId: pendingIssue.issue.responsibleUserId ?? responsibleUserId,
-                  requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-                  requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
-                  requestedByActorCompanyId: interactionActorCompanyId,
-                  rethrowOnError: true,
-                });
-              } catch (wakeError) {
-                if (!classifyRoutineDispatchRefusal(wakeError, { source: input.source, triggeredAt, nextRunAt })) {
-                  throw wakeError;
-                }
-              }
+              const prepared = withPendingDispatchWakeup(createdRun.triggerPayload, {
+                issueId: pendingIssue.issue.id,
+                mutation: "coalesce",
+                responsibleUserId: pendingIssue.issue.responsibleUserId ?? responsibleUserId,
+                requestedByActorType,
+                requestedByActorId,
+                requestedByActorCompanyId: interactionActorCompanyId,
+                source: input.source,
+                triggeredAt: triggeredAt.toISOString(),
+                nextRunAt: nextRunAt ? nextRunAt.toISOString() : nextRunAt ?? null,
+                claimedAt: triggeredAt.toISOString(),
+                previousLastEnqueuedAt,
+                triggerId: input.trigger?.id ?? null,
+              });
+              coalescedTriggerPayload = prepared.triggerPayload;
+              pendingWakeup = prepared.intent;
+              await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
             }
             const updated = await finalizeRun(createdRun.id, {
               status: "coalesced",
               linkedIssueId: pendingIssue.issue.id,
               coalescedIntoRunId: pendingIssue.issue.originRunId,
               completedAt: triggeredAt,
+              ...(coalescedTriggerPayload ? { triggerPayload: coalescedTriggerPayload } : {}),
             }, txDb);
             await updateRoutineTouchedState({
               routineId: input.routine.id,
@@ -2086,7 +2134,7 @@ export function routineService(
               issueId: pendingIssue.issue.id,
               nextRunAt,
             }, txDb);
-            return updated ?? createdRun;
+            return { run: updated ?? createdRun, pendingWakeup };
           }
         } else {
           const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
@@ -2110,7 +2158,7 @@ export function routineService(
               issueId: activeIssue.id,
               nextRunAt,
             }, txDb);
-            return updated ?? createdRun;
+            return { run: updated ?? createdRun, pendingWakeup: null };
           }
         }
 
@@ -2179,25 +2227,29 @@ export function routineService(
             issueId: existingIssue.id,
             nextRunAt,
           }, txDb);
-          return updated ?? createdRun;
+          return { run: updated ?? createdRun, pendingWakeup: null };
         }
 
-        // Keep the dispatch lock until the issue is linked to a queued heartbeat run.
-        await queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: createdIssue,
-          reason: "issue_assigned",
+        // APP-3841: persist the wakeup intent atomically with the finalized run and consume it
+        // after commit so a dispatch rollback never leaves an accepted heartbeat wakeup behind.
+        const prepared = withPendingDispatchWakeup(createdRun.triggerPayload, {
+          issueId: createdIssue.id,
           mutation: "create",
-          contextSource: "routine.dispatch",
           responsibleUserId,
-          requestedByActorType: interactionActorAgentId ? "agent" : input.actor?.userId ? "user" : input.source === "schedule" ? "system" : undefined,
-          requestedByActorId: interactionActorAgentId ?? input.actor?.userId ?? null,
+          requestedByActorType,
+          requestedByActorId,
           requestedByActorCompanyId: interactionActorCompanyId,
-          rethrowOnError: true,
+          source: input.source,
+          triggeredAt: triggeredAt.toISOString(),
+          nextRunAt: nextRunAt ? nextRunAt.toISOString() : nextRunAt ?? null,
+          claimedAt: triggeredAt.toISOString(),
+          previousLastEnqueuedAt,
+          triggerId: input.trigger?.id ?? null,
         });
         const updated = await finalizeRun(createdRun.id, {
           status: "issue_created",
           linkedIssueId: createdIssue.id,
+          triggerPayload: prepared.triggerPayload,
         }, txDb);
         await updateRoutineTouchedState({
           routineId: input.routine.id,
@@ -2207,16 +2259,9 @@ export function routineService(
           issueId: createdIssue.id,
           nextRunAt,
         }, txDb);
-        return updated ?? createdRun;
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
+        return { run: updated ?? createdRun, pendingWakeup: prepared.intent };
       } catch (error) {
-        // APP-2772: a paused or temporarily held assignee keeps the run's issue (routine-dispatch-hold.ts).
-        keptRefusal = createdIssue ? classifyRoutineDispatchRefusal(error, { source: input.source, triggeredAt, nextRunAt }) : null;
-        if (createdIssue && keptRefusal) {
-          const updated = await finalizeRun(createdRun.id, heldRunPatch(keptRefusal, createdRun, createdIssue.id), txDb);
-          await updateRoutineTouchedState({ routineId: input.routine.id, triggerId: input.trigger?.id ?? null, triggeredAt,
-            status: "issue_created", issueId: createdIssue.id, nextRunAt }, txDb);
-          return updated ?? createdRun;
-        }
         dispatchFailureDetails = error instanceof HttpError ? error.details ?? null : null;
         if (createdIssue) {
           await notifyApprovalWork(txDb, createdIssue.companyId);
@@ -2237,7 +2282,7 @@ export function routineService(
           status: "failed",
           nextRunAt,
         }, txDb);
-        return failed ?? createdRun;
+        return { run: failed ?? createdRun, pendingWakeup: null };
       }
     }).catch(async (error: unknown) => {
       // APP-3841: the in-transaction cleanup above rolled back with everything else (or never ran on the
@@ -2259,6 +2304,18 @@ export function routineService(
       }
       throw error;
     });
+
+    let run = dispatched.run;
+    if (dispatched.pendingWakeup) {
+      const consumed = await consumeRoutineDispatchWakeup(db, {
+        run,
+        intent: dispatched.pendingWakeup,
+        heartbeat,
+      });
+      run = consumed.run;
+      keptRefusal = consumed.refusal;
+      dispatchFailureDetails = consumed.failureDetails;
+    }
 
     if (!reusedExistingRun) {
       // The run is committed; a failure to surface its outcome must not fail the trigger that started it.
