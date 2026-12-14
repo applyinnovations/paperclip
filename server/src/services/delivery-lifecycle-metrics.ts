@@ -202,8 +202,18 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
     )::int AS created_events,
     count(*) FILTER (
       WHERE al.action = 'issue.updated'
-        AND al.details->>'status' = 'done'
-        AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+        AND (
+          (
+            al.details->>'status' = 'done'
+            AND coalesce(al.details->'_previous'->>'status', al.details->>'previousStatus', '') <> 'done'
+          ) OR (
+            al.details->>'toStatus' = 'done'
+            AND coalesce(al.details->>'fromStatus', '') <> 'done'
+          ) OR (
+            al.details->'patch'->>'status' = 'done'
+            AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+          )
+        )
     )::int AS completed_events
   FROM companies c
   LEFT JOIN activity_log al
