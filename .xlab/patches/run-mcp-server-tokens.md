@@ -54,3 +54,8 @@ Not done: the pre-dispatch retry classification in `run-completion.ts` applies o
 - `native-runtime/paperclip-runner-tool-authority.ts`: a `runMcpTools` binding field, used beside each existing `assignedMcpTools` check (the argument-variant bypass, the Grok first-party refusal, execute, `read_tool_result`, close), and a private `#optionalCatalogs` that chooses direct or on-demand delivery for both catalogs in `definitions()`.
 - `execution-preparation-timing.ts`: the phase names `run_mcp` and `execution.run_mcp_probe`.
 - Upstream test files: three native cases appended to the run-MCP `describe` in `heartbeat/runtime-execution.test.ts`, and two cases in `paperclip-runner-tool-authority.test.ts` (relay and ownership; a 255-tool run-MCP catalog beside built-ins and assigned tools under a reserved attachment budget).
+
+The shared cache keys tokens, retries and renewal timers by server name,
+upstream URL, token URL, OAuth client, secret file and scopes. A reload can
+change those settings while earlier runs still use the previous grant.
+Invalidating one grant must leave the other usable.

@@ -31,16 +31,16 @@ pub(crate) fn antigravity_native_closure(
 ) -> Option<&'static str> {
     match (platform, architecture) {
         ("darwin", "arm64") => {
-            Some("83d5143264b2f6e944eae9dda9dbdb489e2a7805b2c5246990bf4756e0f6502c")
+            Some("b72a796080302370b146f9b1f7f4f396bfc8176bc1fb1860b3f50ef2c335b1ca")
         }
         ("darwin", "x64") => {
-            Some("4d9bca68a74eefbea4aa2545eb50b36afbd5c5b81d9f1278388611f89ec0a0ca")
+            Some("4e539918678b9d19c972f976f47d3320d76ad577df9ded1f4379d83b5006cee8")
         }
         ("linux", "x64") => {
-            Some("8af424d013ce999900951e707888199ad63f4681ef8c5a5cd4ccae43ba60bfe6")
+            Some("7330c0eda76b171104272bcf035ab0209d91a5f4d67e44769d03bb81a9434839")
         }
         ("linux", "arm64") => {
-            Some("abbc84893dde911e12878bb611f9e068796686259efcaf9a2bd2e312a4626c8e")
+            Some("09df4f53c818b072fb973c5cb15b41a35bdb8544907a8824a365b38afd3d3140")
         }
         _ => None,
     }
@@ -50,11 +50,11 @@ pub(crate) fn acpx_release_profile(agent: &str) -> Option<AcpxReleaseProfile> {
     Some(match agent {
         "antigravity" => AcpxReleaseProfile {
             agent_server_package: "native:antigravity-cli",
-            agent_server_version: "1.5.19",
+            agent_server_version: "1.5.30",
             agent_runtime_package: None,
             agent_runtime_version: None,
             command_digest:
-                "sha256:7dd51fb0646187701141c5e1a2ddd6296518e5799117e59b5ad2227e64e8394d",
+                "sha256:1c792495966de5c6fcbef9e05ee9c4cc3ff6e378bf34cff9ba1088ef3dd28271",
             requires_provider_policy: true,
             qualification_pending: false,
         },

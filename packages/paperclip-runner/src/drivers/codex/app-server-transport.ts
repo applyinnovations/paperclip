@@ -37,6 +37,9 @@ export type CodexServerRequestHandler = (
 ) => Promise<Record<string, unknown>>;
 
 export interface CodexAppServerTransport {
+  /** Only direct, process-local Codex clients may return personal account details. */
+  readonly localAccountReads?: true;
+  readSubscriptionQuota?: HarnessSession["readSubscriptionQuota"];
   settleCancelledTurn?: HarnessSession["settleCancelledTurn"];
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: HarnessSession["downloadAttachment"];
@@ -384,6 +387,7 @@ const MAX_DIAGNOSTIC_LINE_BYTES = 16 * 1024;
 
 /** Local stdio JSON-RPC transport. App-server never becomes a WAN endpoint. */
 export class ProcessCodexAppServerTransport implements CodexAppServerTransport {
+  readonly localAccountReads = true;
   #process: ChildProcessWithoutNullStreams;
   #notifications: BoundedAsyncQueue<CodexRpcNotification>;
   #pending = new Map<number, PendingRequest>();

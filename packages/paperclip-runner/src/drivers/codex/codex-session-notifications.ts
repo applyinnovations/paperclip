@@ -185,8 +185,9 @@ async function mapNotificationBody(state: CodexSessionState, notification: Codex
           ...(state.activeTurnId ? { turnId: state.activeTurnId } : {}),
           itemId,
         });
+        // Compare the next update with the last published report.
+        state.rateLimits = next;
       }
-      if (next) state.rateLimits = next;
       return;
     }
     if (!isSupportedCodexNotificationMethod(notification.method)) return;

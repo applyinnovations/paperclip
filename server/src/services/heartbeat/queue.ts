@@ -2724,6 +2724,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             logger.error(
               {
                 err,
+                causeCode: postClaimErrorCauseCode(err),
                 runId: queuedRun.id,
                 agentId: queuedRun.agentId,
                 companyId: queuedRun.companyId,

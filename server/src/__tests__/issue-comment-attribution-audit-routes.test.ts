@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import express from "express";
 import request from "supertest";
 import { and, desc, eq } from "drizzle-orm";
@@ -8,6 +9,7 @@ import {
   agents,
   authUsers,
   companies,
+  principalPermissionGrants,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -78,6 +80,7 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
     await db.delete(issues);
     await db.delete(companyMemberships);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
     await db.delete(companies);
     await db.delete(authUsers);
   });
@@ -99,6 +102,7 @@ describeEmbeddedPostgres("issue comment attribution and patch audit routes", () 
       adapterConfig: {},
       runtimeConfig: {},
     }))).returning();
+    await grantTaskAssignment(db, company.id, actorAgent.id);
     const responsibleUserId = `responsible-${randomUUID()}`;
     const boardUserId = `board-${randomUUID()}`;
     const now = new Date();

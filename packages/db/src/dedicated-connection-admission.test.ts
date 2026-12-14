@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   DEDICATED_CONNECTION_IDLE_MAX,
+  DEFAULT_DEDICATED_DB_APPLICATION_NAME,
   DEFAULT_DEDICATED_CONNECTION_MAX,
   PRIVATE_POOL_MAX_CONNECTIONS,
   checkpointDb,
@@ -23,7 +24,6 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./test-embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const APPLICATION_NAME = "paperclip-workspace-finalization-lock";
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function percentile(values: number[], p: number): number {
@@ -61,7 +61,7 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection admission", () =>
 
   async function openDedicatedSessions(): Promise<number> {
     const [row] = await observer.execute<{ open: number }>(sql`select count(*)::int as open from pg_stat_activity
-      where application_name = ${APPLICATION_NAME} and datname = current_database()`);
+      where application_name = ${DEFAULT_DEDICATED_DB_APPLICATION_NAME} and datname = current_database()`);
     return Number(row?.open ?? 0);
   }
 

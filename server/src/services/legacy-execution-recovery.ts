@@ -24,7 +24,8 @@ import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, getTableColumns, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, isInOpenTransaction, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -187,13 +188,14 @@ export async function terminalizeLegacyExecution(input: {
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
 }) {
   const { db, run, status } = input;
-  let patch = input.patch;
   const issueId =
     run.nativeIssueId ?? run.issueId ??
     (typeof run.contextSnapshot?.issueId === "string"
       ? run.contextSnapshot.issueId
       : null);
-  return db.transaction(async (tx) => {
+  const runAttempt = () => {
+    let patch = input.patch;
+    return db.transaction(async (tx) => {
     await tx.execute(
       sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`,
     );
@@ -375,7 +377,9 @@ export async function terminalizeLegacyExecution(input: {
       });
     }
     return updated;
-  });
+    });
+  };
+  return isInOpenTransaction() ? runAttempt() : retryTransientLockContention(runAttempt);
 }
 
 export async function settleInterruptedNativeBootstrap(

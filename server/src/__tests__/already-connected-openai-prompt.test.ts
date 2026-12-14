@@ -18,7 +18,7 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { connectionIntentService } from "../services/connection-intents.js";
-import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 
@@ -60,15 +60,20 @@ describe("OpenAI reconnect cards for an account that works again", () => {
       contextSnapshot: { issueId, aiConnection: { ...runtime.attribution, identity: runtime.identity } } });
     await runtime.cleanup();
     const card = await connectionIntentService(db).requestForRunAuthFailure(runId);
-    return { id, issueId, account, card };
+    return { id, issueId, runId, account, card };
   }
 
-  it("retires a stale OpenAI reconnect card on a blocked task once the agent's own account works again", async () => {
+  it("retires the reconnect card only for the current configuration recovery", async () => {
     const userId = "stale-openai-card";
-    const { id, issueId, account, card } = await failedRunCard(userId, "Stale card");
+    const { id, issueId, runId, account, card } = await failedRunCard(userId, "Stale card");
     expect(card).toMatchObject({ state: "needs_user_action", service: "openai" });
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     const cardRow = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!)))[0]!;
+
+    await db.update(heartbeatRuns).set({
+      errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } },
+    }).where(eq(heartbeatRuns.id, runId));
 
     // The failed account is not usable: the card must stay for the board.
     await satisfiedConnectionIntentService(db).sweepPending();
@@ -77,15 +82,24 @@ describe("OpenAI reconnect cards for an account that works again", () => {
     // The same account is reverified outside the card (for example from Apps).
     await service.save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal", name: "Stale card account", connectionId: account.connectionId, apiKey: "fixture", agentIds: [id], allAgents: false }, `fixture-${userId}-key`);
     await satisfiedConnectionIntentService(db).sweepPending();
-    expect(await cardRow()).toMatchObject({ status: "expired", resolvedByUserId: null, result: { outcome: "expired", connectionId: account.connectionId } });
-    // Without its own configuration-incomplete recovery action the blocked task
-    // stays blocked for a human, and the system retirement settles once.
-    const wakeup = vi.fn();
-    await connectionIntentDeliveryService(db, { wakeup } as never).deliver(card!.interactionId!);
-    expect(wakeup).not.toHaveBeenCalled();
-    const [delivery] = await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!));
-    expect(delivery?.deliveredAt).not.toBeNull();
+    // Account availability alone cannot resolve a block owned by a person.
+    expect(await cardRow()).toMatchObject({ status: "pending", resolvedByUserId: null, result: null });
+    expect(await db.select().from(connectionIntentDeliveries)
+      .where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!))).toHaveLength(0);
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
+
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId: issueId, kind: "configuration_validation",
+      cause: "configuration_incomplete", fingerprint: `ai:${issueId}`,
+      nextAction: "Reconnect", ownerType: "board", evidence: { latestRunId: runId },
+    });
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect(await cardRow()).toMatchObject({
+      status: "expired", resolvedByUserId: null,
+      result: { outcome: "expired", connectionId: account.connectionId },
+    });
+    expect(await db.select().from(connectionIntentDeliveries)
+      .where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!))).toHaveLength(1);
   });
 
   it("does not leave an AI card pending on a closed task", async () => {

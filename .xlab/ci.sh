@@ -615,6 +615,11 @@ vitest_retry=(--retry="${PAPERCLIP_VITEST_RETRY:-1}")
 # Uses explicit `|| return $?` so it works safely under `|| test_status=$?`.
 run_changed_vitest_suites() {
   local rc=0 log_file
+  # A retry does not cover hooks: cold route-graph beforeAll imports can cross
+  # server/vitest.config.ts's 30s default (and even 60s when typecheck+build
+  # overlap vitest on a 2-CPU pod). Read by server/vitest.config.ts; caller can
+  # still override via PAPERCLIP_VITEST_HOOK_TIMEOUT_MS.
+  export PAPERCLIP_VITEST_HOOK_TIMEOUT_MS="${PAPERCLIP_VITEST_HOOK_TIMEOUT_MS:-120000}"
   if [ ${#server_tests[@]} -gt 0 ]; then
     log_file="$digest_dir/changed-server.log"
     rc=0

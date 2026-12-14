@@ -27,7 +27,12 @@
  * runs per agent, and `paperclip_agent_max_concurrent_runs` is the effective
  * cap the heartbeat queue enforces right now (concurrency windows and provider
  * overrides included). All three are zero-filled / exported for every
- * non-terminated agent.
+ * non-terminated agent. Pending native same-run retries (`runtime_mode =
+ * 'native'` with `native_phase = 'retryable_failure'`) are classified as
+ * `scheduled_retry` rather than a terminal status, and `paperclip_runs_total`
+ * enforces a per-series monotonic floor on terminal statuses so PromQL
+ * `increase()` never observes false counter resets when a run is resumed or
+ * reopened.
  *
  * Backlog health: `paperclip_issues_blocked_by_attention` classifies open
  * `blocked` issues by blocker attention state (`zombie`, `covered`,
@@ -166,6 +171,7 @@ export interface DeliveryLifecycleMetricsOptions {
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "scheduled_retry"]);
 const QUEUED_RUN_STATUSES = new Set(["queued", "scheduled_retry"]);
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
 const ZERO_FILLED_RUN_STATUSES = ["queued", "running"] as const;
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const BLOCKED_ATTENTION_STATES: ReadonlySet<string> = new Set(["zombie", "covered", "dead_tree", "self_blocked"]);
@@ -202,8 +208,18 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
     )::int AS created_events,
     count(*) FILTER (
       WHERE al.action = 'issue.updated'
-        AND al.details->>'status' = 'done'
-        AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+        AND (
+          (
+            al.details->>'status' = 'done'
+            AND coalesce(al.details->'_previous'->>'status', al.details->>'previousStatus', '') <> 'done'
+          ) OR (
+            al.details->>'toStatus' = 'done'
+            AND coalesce(al.details->>'fromStatus', '') <> 'done'
+          ) OR (
+            al.details->'patch'->>'status' = 'done'
+            AND coalesce(al.details->'_previous'->>'status', '') <> 'done'
+          )
+        )
     )::int AS completed_events
   FROM companies c
   LEFT JOIN activity_log al
@@ -220,6 +236,38 @@ export const ISSUE_THROUGHPUT_QUERY = sql`
  * the wait. `greatest` ignores the NULL `scheduled_retry_at` of ordinary runs.
  */
 export const RUN_QUEUED_SINCE_SQL = sql.raw("greatest(r.created_at, r.scheduled_retry_at)");
+
+/**
+ * Per-agent run counts grouped by effective lifecycle status.
+ *
+ * A native run waiting for a same-run retry is stored with `status = 'failed'`
+ * (or `'succeeded'` during a transient post-result finalization error) and
+ * `native_phase = 'retryable_failure'` (see `isPendingNativeRetry`). That row
+ * is not terminal yet and moves back to `'running'` on resume, so classifying
+ * it as `'scheduled_retry'` keeps terminal run counts from bumping early and
+ * dipping on resume.
+ */
+export const RUN_STATUSES_QUERY = sql`
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    coalesce(a.role, 'agent') AS role,
+    coalesce(a.name, 'unknown') AS agent,
+    CASE
+      WHEN r.runtime_mode = 'native'
+        AND r.native_phase = 'retryable_failure'
+        AND r.status IN ('failed', 'succeeded')
+      THEN 'scheduled_retry'
+      ELSE r.status
+    END AS status,
+    count(*)::int AS cnt,
+    coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
+      FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
+  FROM heartbeat_runs r
+  JOIN companies c ON c.id = r.company_id
+  LEFT JOIN agents a ON a.id = r.agent_id
+  GROUP BY 1, 2, 3, 4, 5
+`;
 
 /**
  * Classifies open `blocked` issues by whether their blocking relations are all
@@ -609,21 +657,7 @@ export async function queryDeliveryLifecycleSnapshot(
         AND i.status NOT IN ('done', 'cancelled')
       GROUP BY 1, 2, 3, 4, 5
     `),
-    db.execute(sql`
-      SELECT
-        c.id::text AS company_id,
-        c.name AS company,
-        coalesce(a.role, 'agent') AS role,
-        coalesce(a.name, 'unknown') AS agent,
-        r.status AS status,
-        count(*)::int AS cnt,
-        coalesce(max(greatest(extract(epoch FROM now() - ${RUN_QUEUED_SINCE_SQL}), 0))
-          FILTER (WHERE r.status = 'queued'), 0)::float8 AS oldest_queued_age_seconds
-      FROM heartbeat_runs r
-      JOIN companies c ON c.id = r.company_id
-      LEFT JOIN agents a ON a.id = r.agent_id
-      GROUP BY 1, 2, 3, 4, 5
-    `),
+    db.execute(RUN_STATUSES_QUERY),
     db.execute(sql`
       SELECT
         c.id::text AS company_id,
@@ -960,25 +994,51 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  const terminalRunHighWater = new Map<
+    string,
+    { company_id: string; company: string; role: string; agent: string; status: string; value: number }
+  >();
+
   const runsTotal = new Gauge({
     name: "paperclip_runs_total",
-    help: "Cumulative count of agent heartbeat runs by company, role, agent, and status.",
+    help: "Count of agent heartbeat runs by company, role, agent, and status (monotonic for terminal statuses; pending native same-run retries are reported as scheduled_retry until final settlement).",
     labelNames: ["company_id", "company", "role", "agent", "status"],
     registers: [registry],
     async collect() {
       const snap = await getSnapshot();
       this.reset();
       if (!snap) return;
+      const seenTerminalKeys = new Set<string>();
       for (const row of snap.runStatuses) {
+        const labels = {
+          company_id: row.company_id,
+          company: row.company,
+          role: row.role,
+          agent: row.agent,
+          status: row.status,
+        };
+        if (TERMINAL_RUN_STATUSES.has(row.status)) {
+          const key = `${row.company_id}\0${row.company}\0${row.role}\0${row.agent}\0${row.status}`;
+          seenTerminalKeys.add(key);
+          const prev = terminalRunHighWater.get(key)?.value ?? 0;
+          const value = Math.max(prev, row.cnt);
+          terminalRunHighWater.set(key, { ...labels, value });
+          this.set(labels, value);
+        } else {
+          this.set(labels, row.cnt);
+        }
+      }
+      for (const [key, entry] of terminalRunHighWater) {
+        if (seenTerminalKeys.has(key)) continue;
         this.set(
           {
-            company_id: row.company_id,
-            company: row.company,
-            role: row.role,
-            agent: row.agent,
-            status: row.status,
+            company_id: entry.company_id,
+            company: entry.company,
+            role: entry.role,
+            agent: entry.agent,
+            status: entry.status,
           },
-          row.cnt,
+          entry.value,
         );
       }
     },

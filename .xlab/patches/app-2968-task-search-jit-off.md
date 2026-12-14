@@ -27,3 +27,12 @@ Drop this record (`drop-on-upstream`) when upstream runs search without JIT, or 
 ## Checkpoint `f91e05406d0c` (APP-1766)
 
 Upstream's `list` now builds its page in two phases: an optional id-only candidate query for the participation path, then the full-row query (`paginate`, `blocker_attention_roots`). Only the full-row query joins `taskSearchCtes`; the candidate path requires `!hasSearch` and the blocker-roots page never searches. So `buildPageQuery` wraps upstream's full-row statement only (from `issueSource` to `pageQuery`), and `await timePhase("query", async () => pageQuery)` becomes `timePhase("query", async () => runTaskSearchStatement(db, hasSearch, buildPageQuery))`. Upstream's `orderBy`, `paginate` and candidate phase stay as upstream wrote them.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Assessed against upstream `#23943`, `#24007`, and fork `app-2256-postgres-jit-off.md`. Upstream search optimizations (`#23943`) and Top-K pruning (`#24007`) do not disable PostgreSQL JIT on `taskSearchCtes`. This patch remains complementary to `app-2256-postgres-jit-off.md`'s pool startup parameter (`jit=off`) by enforcing per-transaction `SET LOCAL jit = off` when `DATABASE_JIT=true` or behind transaction-mode poolers. Keeping `keep-minimal`.
+
+The ordered search path now runs its own candidate-page statement in
+`issue-list-candidates.ts`. Apply the same transaction-local setting there
+as on the final full-row query. The search test observes both transaction
+clients through the PostgreSQL debug callback.

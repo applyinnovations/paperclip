@@ -5,15 +5,12 @@ import { logger } from "../middleware/logger.js";
 import { createHash } from "node:crypto";
 import { eq, inArray, and } from "drizzle-orm";
 import { companies, companySecrets, companySecretVersions, userSecretDefinitions, type Db } from "@paperclipai/db";
-import { fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
 import { aiConnectionService } from "./ai-connections.js";
 import { aiUsageStore, normalizeCompanySlug } from "./ai-usage-store.js";
-import { trackIdleWork } from "./task-admission.js";
 
-const accountRequests = new Map<string, { expires: number; result: Promise<ProviderQuotaResult> }>();
 const publicError = "Subscription quota is currently unavailable. Check usage with your provider.";
 const passiveTelemetryMessage =
-  "Usage for this provider is collected passively from active agent runs; no recent run telemetry is available yet.";
+  "No current quota report. Check usage from an active authenticated client.";
 
 async function resolveCompanySlug(db: Db, companyId: string): Promise<string> {
   try {
@@ -33,14 +30,14 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
   const service = aiConnectionService(db);
   const accounts = await service.quotaAccounts(companyId, userId);
   if (!accounts.length) {
-    return ["anthropic", "openai"].map(provider => ({ provider, ok: false,
+    return ["anthropic", "openai", "google"].map(provider => ({ provider, ok: false,
       accountKey: `unconnected:${companyId}:${provider}`, source: "managed-connection",
       errorFamily: "credentials_unavailable", error: "Connect a subscription account in AI connections to view its quota.", windows: [] }));
   }
-  // Resolve revision metadata before consulting the cache, so rotation and
-  // revocation cannot serve windows associated with an old credential.
+  // Read only authorization metadata. Dashboard polling never opens a credential
+  // or triggers a client command, even when the previous report has expired.
   const secretIds = accounts.flatMap(row => row.grant.credentialSecretRefs.map(ref => ref.secretId));
-  const readRevisions = async (ids: string[]) => ids.length ? await db.select({ id: companySecrets.id, latestVersion: companySecrets.latestVersion, status: companySecrets.status, versionStatus: companySecretVersions.status, revokedAt: companySecretVersions.revokedAt, definitionId: companySecrets.userSecretDefinitionId, definitionStatus: userSecretDefinitions.status, definitionDeletedAt: userSecretDefinitions.deletedAt })
+  const readRevisions = async (ids: string[]) => ids.length ? await db.select({ id: companySecrets.id, latestVersion: companySecrets.latestVersion, status: companySecrets.status, versionStatus: companySecretVersions.status, versionCreatedAt: companySecretVersions.createdAt, revokedAt: companySecretVersions.revokedAt, definitionId: companySecrets.userSecretDefinitionId, definitionStatus: userSecretDefinitions.status, definitionDeletedAt: userSecretDefinitions.deletedAt })
     .from(companySecrets).leftJoin(companySecretVersions, and(eq(companySecretVersions.secretId, companySecrets.id), eq(companySecretVersions.version, companySecrets.latestVersion))).leftJoin(userSecretDefinitions, and(eq(userSecretDefinitions.id, companySecrets.userSecretDefinitionId), eq(userSecretDefinitions.companyId, companyId))).where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, ids))) : [];
   const revisions = await readRevisions(secretIds);
   const identity = (row: (typeof accounts)[number], metadata: typeof revisions) => ({
@@ -51,124 +48,42 @@ export async function fetchCompanyQuotaWindows(db: Db, companyId: string, userId
     ])).digest("hex"),
     accountLabel: row.summary.name, source: "managed-connection",
   });
-  async function readAccount(row: (typeof accounts)[number]): Promise<ProviderQuotaResult> {
-    let base = identity(row, revisions);
-    const { accountKey } = base;
+  const companySlug = await resolveCompanySlug(db, companyId);
+  return accounts.map((row): ProviderQuotaResult => {
+    const base = identity(row, revisions);
     const definitionUnavailable = row.grant.credentialSecretRefs.some(ref => {
       const revision = revisions.find(value => value.id === ref.secretId);
-      return revision && (revision.status !== "active" || revision.versionStatus === "disabled" || revision.revokedAt != null
+      return !revision || (revision.status !== "active" || revision.versionStatus !== "current" || revision.revokedAt != null
         || (revision.definitionId && (revision.definitionStatus !== "active" || revision.definitionDeletedAt !== null)));
     });
-    if (row.summary.status !== "connected" || definitionUnavailable) {
+    if (row.summary.status !== "connected" || !row.grant.credentialSecretRefs.length || definitionUnavailable) {
       return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
     }
-    if (base.provider !== "openai") {
-      const companySlug = await resolveCompanySlug(db, companyId);
-      const summary = aiUsageStore.getAccount(base.provider as "anthropic", row.connection.id, companySlug);
-      const usable = summary?.windows.filter((window) => window.usedPercent != null) ?? [];
-      if (summary?.lastObservedAt && usable.length > 0) {
-        return {
-          ...base,
-          source: "runner_rate_limits",
-          ok: true,
-          capturedAt: summary.lastObservedAt,
-          windows: usable.map((window) => ({
-            label: window.windowLabel,
-            usedPercent: window.usedPercent,
-            resetsAt: window.resetAt,
-            valueLabel: null,
-            detail: null,
-          })),
-        };
-      }
-      return {
-        ...base,
-        ok: false,
-        errorFamily: "passive_telemetry_only",
-        error: passiveTelemetryMessage,
-        windows: [],
-      };
+    const observedAfter = Math.max(row.grant.updatedAt.getTime(), ...row.grant.credentialSecretRefs.map(ref =>
+      revisions.find(revision => revision.id === ref.secretId)?.versionCreatedAt?.getTime() ?? 0));
+    const summary = aiUsageStore.getAccount(base.provider, row.connection.id, companySlug);
+    const usable = summary?.windows.filter((window) => window.status === "ok"
+      && Date.parse(window.observedAt) >= observedAfter
+      && (window.usedPercent != null || window.remainingAmount != null)) ?? [];
+    if (!usable.length) {
+      return { ...base, ok: false, errorFamily: "passive_telemetry_only", error: passiveTelemetryMessage, windows: [] };
     }
-    const key = `${userId}:${accountKey}`;
-    let pending = accountRequests.get(key);
-    if (!pending || pending.expires <= Date.now()) {
-      const controller = new AbortController();
-      // The HTTP deadline can expire while an OAuth exchange still needs to
-      // save its consumed token. Track the actual work, not its timeout wrapper.
-      const result = trackIdleWork((async (): Promise<ProviderQuotaResult> => {
-        let credentialResolved = false;
-        try {
-          const value = await service.credential(row);
-          controller.signal.throwIfAborted();
-          credentialResolved = true;
-          let auth;
-          try { auth = JSON.parse(value); } catch { throw new Error("credentials_unavailable"); }
-          const token = auth.tokens?.access_token ?? auth.accessToken;
-          if (typeof token !== "string" || !token) {
-            return { ...base, ok: false, errorFamily: "credentials_unavailable", error: publicError, windows: [] };
-          }
-          const read = (auth: { tokens?: { access_token?: string; account_id?: string | null }; accessToken?: string; accountId?: string | null }) =>
-            fetchCodexQuota(auth.tokens?.access_token ?? auth.accessToken!, auth.tokens?.account_id ?? auth.accountId ?? null, controller.signal);
-          let windows;
-          try { windows = await read(auth); }
-          catch (error) {
-            if (!(error instanceof Error) || !/\b401\b/.test(error.message)) throw error;
-            auth = JSON.parse(await service.refreshQuotaCredential(row, value, controller.signal));
-            // Rotation changes both the grant and secret revision. Return and
-            // cache the observation under the identity the next poll will see.
-            const refreshed = (await service.quotaAccounts(companyId, userId)).find(candidate =>
-              candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
-            if (!refreshed || refreshed.summary.status !== "connected") throw new Error("credentials_unavailable");
-            base = identity(refreshed, await readRevisions(refreshed.grant.credentialSecretRefs.map(ref => ref.secretId)));
-            // A reconnect can race the completed refresh. Bind the value and
-            // cache identity to one revision, rather than label old quota with
-            // a newer account's key. A concurrent change defers this poll.
-            const refreshedValue = await service.credential(refreshed);
-            const verified = (await service.quotaAccounts(companyId, userId)).find(candidate =>
-              candidate.connection.id === row.connection.id && candidate.grant.id === row.grant.id);
-            if (!verified || verified.summary.status !== "connected") throw new Error("credentials_unavailable");
-            const verifiedIdentity = identity(verified, await readRevisions(verified.grant.credentialSecretRefs.map(ref => ref.secretId)));
-            if (verifiedIdentity.accountKey !== base.accountKey) throw new Error("provider_unavailable");
-            auth = JSON.parse(refreshedValue);
-            controller.signal.throwIfAborted();
-            windows = await read(auth);
-          }
-          return { ...base, ok: true, windows, capturedAt: new Date().toISOString() };
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "Quota unavailable";
-          const missing = message === "credentials_unavailable";
-          const invalid = message === "authentication_required" || (credentialResolved && /\b401\b|refresh_token_(?:reused|expired|invalidated)/i.test(message));
-          const errorFamily = missing ? "credentials_unavailable" : invalid ? "authentication_required"
-            : credentialResolved && /\b403\b/.test(message) ? "permission_denied" : "provider_unavailable";
-          logger.warn({ companyId, accountKey, provider: base.provider, authenticationFailed: invalid }, "Connected account quota unavailable");
-          return { ...base, ok: false, windows: [], error: publicError,
-            errorFamily };
-        }
-      })());
-      const bounded: Promise<ProviderQuotaResult> = withQuotaTimeout(base.provider, result, () => controller.abort()).then(quota => {
-        const observation = { ...base, ...quota, ...(quota.ok ? {} : { error: publicError }) };
-        if (observation.ok && observation.accountKey !== accountKey) {
-          if (accountRequests.get(key)?.result === bounded) accountRequests.delete(key);
-          if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-          accountRequests.set(`${userId}:${observation.accountKey}`, { result: Promise.resolve(observation), expires: Date.now() + 30_000 });
-        }
-        return observation;
-      });
-      pending = { result: bounded, expires: Date.now() + 30_000 };
-      if (accountRequests.size >= 500) accountRequests.delete(accountRequests.keys().next().value!);
-      accountRequests.set(key, pending);
-    }
-    return pending.result;
-  }
-  const results: ProviderQuotaResult[] = new Array(accounts.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(4, accounts.length) }, async () => {
-    while (next < accounts.length) {
-      const index = next++;
-      results[index] = await readAccount(accounts[index]);
-    }
-  }));
-  return results;
+    return {
+      ...base,
+      source: usable.some(window => window.source === "run") ? "runner_rate_limits" : "usage_check",
+      ok: true,
+      // This legacy shape has one timestamp. Never make the oldest report
+      // look newer because a different period just refreshed.
+      capturedAt: new Date(Math.min(...usable.map(window => Date.parse(window.observedAt)))).toISOString(),
+      windows: usable.map((window) => ({
+        label: window.windowLabel,
+        usedPercent: window.usedPercent,
+        resetsAt: window.resetAt,
+        valueLabel: window.remainingAmount != null ? `${window.remainingAmount} remaining` : null,
+        detail: null,
+      })),
+    };
+  });
 }
 
 const QUOTA_PROVIDER_TIMEOUT_MS = 20_000;

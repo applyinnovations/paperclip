@@ -2076,7 +2076,7 @@ describe("issue execution policy transitions", () => {
       ).toThrow("Requesting changes requires a comment");
     });
 
-    it("escalates to the responsible human at the round cap", () => {
+    it("blocks for the responsible human at the round cap", () => {
       const { policy, reviewStageId, issue } = directReviewIssue(
         { changesRequestedCount: 2 },
         { responsibleUserId: boardUserId },
@@ -2091,15 +2091,18 @@ describe("issue execution policy transitions", () => {
       });
 
       expect(result.decision).toMatchObject({ outcome: "changes_requested" });
-      expect(result.patch.status).toBe("in_review");
+      expect(result.patch.status).toBe("blocked");
+      expect(result.workflowBlocked).toBe(true);
+      expect(result.patch.unblockDescriptor).toMatchObject({
+        owner: { userId: boardUserId }, action: expect.any(String),
+      });
       expect(result.patch.assigneeAgentId).toBeNull();
       expect(result.patch.assigneeUserId).toBe(boardUserId);
       expect(result.patch.executionState).toMatchObject({
-        status: "pending",
+        status: "changes_requested",
         currentStageId: reviewStageId,
-        currentParticipant: { type: "user", userId: boardUserId },
         returnAssignee: null,
-        changesRequestedCount: 3,
+        changesRequestedCount: 0,
       });
     });
 

@@ -130,6 +130,23 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     )).limit(1);
     if (!source || source.issueId !== issueId || source.metadata?.remoteCwd !== currentReference.remoteCwd
       || (source.executionWorkspaceId && source.executionWorkspaceId !== currentReference.workspaceId)) return;
+    // The coordinator classifies bootstrap only after checking the durable
+    // provider events and checkpoint. A missing session alone is ambiguous.
+    // The host still owns the baseline. Retire the exact sync before teardown
+    // can publish a stop-only intent, including on a later cleanup retry.
+    const detail = coordinator.failureDetail;
+    if (run.status === "failed" && coordinator.phase === "terminal_failure" && !coordinator.resultId
+      && detail?.recoveryMode === "bootstrap_retry" && detail.providerSessionEstablished === false
+      && detail.providerEventsExist === false && detail.checkpointExists === false
+      && !run.runnerProfileJson?.sessionCheckpoint && !run.runnerProfileJson?.remoteWorkspace
+      && !hasRequiredWorkspaceRecovery(run.resultJson) && source.status === "active"
+      && !source.metadata?.nativeWorkspaceExportResume) {
+      const [released] = await tx.update(heartbeatRuns).set({
+        runnerProfileJson: sql`(${heartbeatRuns.runnerProfileJson} - 'nativeWorkspaceSync')
+          || jsonb_build_object('nativeWorkspaceSyncReleasedUnchanged', ${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync')`,
+      }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).returning();
+      return released;
+    }
     if (exhaustedAcceptedCopyback) {
       const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
       if (run.status !== "failed" || !run.finishedAt || !run.completionContractId

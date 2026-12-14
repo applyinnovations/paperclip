@@ -50,6 +50,22 @@ function checkUsage(input: Partial<AiConnectionUsage> & { status: AiConnectionUs
 }
 
 describe("ai-usage-store", () => {
+  it("does not refresh retained values or forecast a stale or unbounded window", () => {
+    const now = Date.parse("2026-12-13T10:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const snapshot = runSnapshot({
+      provider: "anthropic", observedAt: new Date(now).toISOString(),
+      windows: [{ id: "weekly", label: "Weekly", usedPercent: 100 }, { id: "daily", label: "Daily", usedPercent: 4 }],
+    });
+    const old = new Date(now - HOUR).toISOString();
+    snapshot.windows[0]!.observedAt = old;
+    const input = { provider: "anthropic" as const, accountId: "conn", companySlug: "app", snapshot };
+    store.recordRunObservation(input);
+    const { windows } = store.recordRunObservation(input);
+    expect(windows[0]).toMatchObject({ status: "stale", observedAt: old, forecast: { projectedRunoutAt: null } });
+    expect(windows[1]).toMatchObject({ status: "ok", forecast: { projectedUsedPercentAtReset: null, headroomPercent: null } });
+  });
+
   it("never leaks email addresses in opaque accountId", () => {
     const email = "alice.engineer@example.com";
     const sanitized = sanitizeOpaqueAccountId(email);
@@ -228,7 +244,7 @@ describe("ai-usage-store", () => {
     expect(win.forecast.burnRatePercentPerHour6h).toBeNull();
     expect(win.forecast.projectedUsedPercentAtReset).toBeNull();
     expect(win.forecast.projectedRunoutAt).toBeNull();
-    expect(win.forecast.headroomPercent).toBe(95);
+    expect(win.forecast.headroomPercent).toBeNull(); // One sample cannot establish headroom at reset.
 
     // Slow burn in new window: +5% over 1h -> 5%/hr, 4h remaining -> projected 30% at reset, no runout before reset.
     record(6 * HOUR + 5 * MINUTE, 10, nextResetAt);
@@ -265,5 +281,23 @@ describe("ai-usage-store", () => {
       source: "runner_rate_limits",
       limits: [{ id: "gemini-2.5-pro", usedPercent: 35, remainingPercent: 65 }],
     });
+  });
+
+  it("merges the manual and runner names of each Codex window and leaves review quotas separate", () => {
+    const t = Date.parse("2026-12-14T00:00:00Z");
+    const store = createAiUsageStore({ now: () => t + 10 * MINUTE });
+    const account = { companySlug: "one", provider: "openai" as const, accountId: "codex" };
+    const resetsAt = new Date(t + 7 * 24 * HOUR).toISOString();
+    const manual = (id: string) => ({ id, label: id, usedPercent: 2, resetsAt, scope: null, windowDurationSeconds: 604800,
+      remainingPercent: 98, used: null, limit: null, remaining: null, unit: "percent", limitReached: false, allowed: true });
+    store.recordCheckObservation({ ...account, usage: checkUsage({ status: "ok", checkedAt: new Date(t).toISOString(),
+      limits: ["codex.primary_window", "codex.secondary_window", "code_review.primary_window"].map(manual) }) });
+    const updated = store.recordRunObservation({ ...account, snapshot: runSnapshot({
+      provider: "openai", observedAt: new Date(t + 10 * MINUTE).toISOString(),
+      windows: ["codex.primary", "codex.secondary"].map(id => ({ id, label: id, usedPercent: 3, resetsAt })),
+    }) });
+    expect(updated.windows.map(w => [w.windowId, w.usedPercent, w.forecast.burnRatePercentPerHour1h])).toEqual([
+      ["codex.primary", 3, 6], ["codex.secondary", 3, 6], ["code_review.primary_window", 2, null],
+    ]);
   });
 });

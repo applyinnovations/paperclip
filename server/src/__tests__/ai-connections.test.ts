@@ -13,8 +13,7 @@ vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConne
 import * as localCredentials from "../services/local-ai-credentials.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import { promises as fs } from "node:fs";
 import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:fs/promises";
@@ -23,8 +22,9 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { registerSubscriptionReader } from "../services/runner-subscription-reads.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
-import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
+import { quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -44,8 +44,6 @@ import { secretService } from "../services/secrets.js";
 import { resolveExecutionRunAdapterConfig } from "../services/heartbeat.js";
 import { aiConnectionBindingSchema, connectionPurposeTransportSchema, isAiConnectionCompatible } from "@paperclipai/shared";
 import { openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
-import { createServer } from "node:http";
-import { once } from "node:events";
 import express from "express";
 import request from "supertest";
 import { aiConnectionRoutes, canInstallSharedAiConnectionForNewAgent, responsibleUserForAiRequest } from "../routes/ai-connections.js";
@@ -85,6 +83,24 @@ beforeAll(async () => {
   await db.insert(companyMemberships).values(["alice", "bob"].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
 }, 90000);
 afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
+
+async function liveCodexReader(grantId: string, userId: string, percentages = [42, 15]) {
+  const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grantId));
+  const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
+  const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
+  const read = vi.fn(async () => ({
+    schema: "paperclip.provider.rate_limits.v1" as const, provider: "openai" as const, planType: "pro",
+    observedAt: new Date().toISOString(), credits: null, limitReached: null,
+    windows: percentages.map((usedPercent, i) => ({
+      id: i ? "codex.secondary" : "codex.primary", label: i ? "Weekly" : "Session", shortLabel: i ? "7d" : "5h",
+      windowMinutes: i ? 10080 : 300, usedPercent, resetsAt: null, status: null,
+    })),
+  }));
+  const release = registerSubscriptionReader({
+    companyId, provider: "openai", accountIdentity: `${grant.id}:${userId}:${secret.id}:${secret.aiSessionEpoch}`,
+  }, { readSubscriptionQuota: read, readSubscriptionIdentity: async () => ({ email: "owner@example.test" }) });
+  return { read, release };
+}
 
 describe("managed AI connections", () => {
   it.each([
@@ -485,43 +501,6 @@ describe("managed AI connections", () => {
     await expectSelectionFailure(service.select({ ...input, userId: owner }), "ai_connection_unavailable");
   });
 
-  it("commits one exchanged token without writable credential recovery storage", async () => {
-    const owner = "quota-database-first";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { account_id: owner, access_token: "expired", refresh_token: "single-use" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const file = quotaCredentialRecoveryPath(companyId, row.grant.id);
-    const recoveryRoot = path.dirname(path.dirname(file));
-    await expect(access(recoveryRoot)).rejects.toMatchObject({ code: "ENOENT" });
-    const writes: string[] = [];
-    const rejectRecoveryWrite = (target: unknown) => {
-      if (String(target).startsWith(recoveryRoot)) {
-        writes.push(String(target));
-        throw Object.assign(new Error("Fixture recovery storage is read-only"), { code: "EROFS" });
-      }
-    };
-    const realOpen = fs.open.bind(fs), realMkdir = fs.mkdir.bind(fs);
-    const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
-      rejectRecoveryWrite(args[0]);
-      return realOpen(...args);
-    });
-    const mkdir = vi.spyOn(fs, "mkdir").mockImplementation(async (...args: Parameters<typeof fs.mkdir>) => {
-      rejectRecoveryWrite(args[0]);
-      return realMkdir(...args);
-    });
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "fresh-direct", refresh_token: "replacement-direct" }));
-    try {
-      const refreshed = await service.refreshQuotaCredential(row, original, new AbortController().signal);
-      expect(JSON.parse(refreshed)).toMatchObject({ tokens: { access_token: "fresh-direct", refresh_token: "replacement-direct" } });
-      expect(await service.credential(row)).toBe(refreshed);
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(writes).toEqual([]);
-      await expect(access(file)).rejects.toMatchObject({ code: "ENOENT" });
-      await expect(access(recoveryRoot)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { open.mockRestore(); mkdir.mockRestore(); request.mockRestore(); }
-  });
-
   it("starts a second run while the same account has unfinished credential cleanup", async () => {
     const owner = "concurrent-retained-cleanup";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -656,35 +635,6 @@ describe("managed AI connections", () => {
     } finally { stopped.resolve(); merge.mockRestore(); await retained?.cleanup().catch(() => {}); }
   });
 
-  it("allows quota refresh alongside a manual probe and keeps the freshest saved credential", async () => {
-    const owner = "manual-probe-race";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const auth = (hour: string) => JSON.stringify({ tokens: { account_id: owner, id_token: "identity", access_token: `access-${hour}`, refresh_token: `refresh-${hour}` }, last_refresh: `2026-09-10T${hour}:00:00Z` });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, auth("10"));
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const entered = deferredSignal(), release = deferredSignal();
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "quota-access", refresh_token: "quota-refresh" }));
-    const probing = withManagedAiProbe(db, { companyId, agentId, responsibleUserId: owner, adapterType: "codex_local",
-      binding: { provider: "openai", method: "subscription", mode: "responsible_user" }, config: {} }, async runtime => {
-      entered.resolve(); await release.promise;
-      await writeFile(path.join(String(runtime.config.env.CODEX_HOME), "auth.json"), auth("11"));
-    });
-    let refreshing: Promise<string> | undefined;
-    let lock: ReturnType<typeof vi.spyOn> | undefined;
-    try {
-      await entered.promise;
-      lock = vi.spyOn(codexAdapter, "withAccountHomeSecretMutationLock");
-      // Start outside the probe's async scope; it is a separate HTTP request.
-      refreshing = service.refreshQuotaCredential(row, auth("10"), new AbortController().signal);
-      const refreshed = await refreshing;
-      expect(request).toHaveBeenCalledOnce();
-      expect(JSON.parse(refreshed)).toMatchObject({ tokens: { access_token: "quota-access", refresh_token: "quota-refresh" } });
-      release.resolve(); await probing;
-      expect(await service.credential(row)).toBe(refreshed);
-      expect(request).toHaveBeenCalledOnce();
-    } finally { release.resolve(); await Promise.allSettled([probing, refreshing]); lock?.mockRestore(); request.mockRestore(); }
-  });
-
   it("persists native Codex setup's refreshed selected login without changing existing agents", async () => {
     const owner = "native-codex-setup-refresh";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -803,7 +753,7 @@ describe("managed AI connections", () => {
     } finally { await runtime.cleanup(); }
   });
 
-  it("caches quota after a real secret read but invalidates credential rotation and revocation", async () => {
+  it("coalesces live quota reads without opening a credential and fences rotation and revocation", async () => {
     const owner = "quota-cache-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const originalCred = JSON.stringify({ tokens: { access_token: "quota-cache-original", account_id: "quota-cache-acct" } });
@@ -812,100 +762,33 @@ describe("managed AI connections", () => {
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
     const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
     const [before] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 } } })));
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected request"));
+    const { read, release } = await liveCodexReader(account.grantId, owner);
+    const accessCount = async () => (await db.select().from(secretAccessEvents).where(eq(secretAccessEvents.secretId, secretId))).length;
+    const initially = await accessCount();
     try {
+      const probe = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
+      const [a, b] = await Promise.all([probe(), probe()]);
+      expect(a).toMatchObject({ status: "ok", planType: "pro", source: "codex_rpc" });
+      expect(b).toEqual(a);
+      expect(await probe()).toEqual(a);
+      expect(read).toHaveBeenCalledTimes(1);
       const first = await fetchCompanyQuotaWindows(db, companyId, owner);
-      const [after] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
-      // A read is recorded as an access event, never written to the row that
-      // admissions share-lock to fence rotation.
-      expect(after.updatedAt.getTime()).toBe(before.updatedAt.getTime());
-      expect(await db.select().from(secretAccessEvents).where(and(eq(secretAccessEvents.secretId, secretId), eq(secretAccessEvents.outcome, "success")))).not.toHaveLength(0);
       expect(first[0].ok).toBe(true);
-      expect(await fetchCompanyQuotaWindows(db, companyId, owner)).toEqual(first);
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(await accessCount()).toBe(initially);
       await secretService(db).rotate(secretId, { value: rotatedCred });
       const rotated = await fetchCompanyQuotaWindows(db, companyId, owner);
-      expect(rotated[0].ok).toBe(true);
       expect(rotated[0].accountKey).not.toBe(first[0].accountKey);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-      expect(fetchSpy).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer quota-cache-rotated" }) }));
+      expect(rotated[0].ok).toBe(false);
+      expect(await probe()).toMatchObject({ status: "unavailable", limits: [] });
+      expect(read).toHaveBeenCalledTimes(1);
       await db.update(userSecretDefinitions).set({ status: "disabled" }).where(eq(userSecretDefinitions.id, before.userSecretDefinitionId!));
-      const disabled = await fetchCompanyQuotaWindows(db, companyId, owner);
-      expect(disabled[0]).toMatchObject({ ok: false, errorFamily: "credentials_unavailable", windows: [] });
-      expect(disabled[0].accountKey).not.toBe(rotated[0].accountKey);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(await probe()).toMatchObject({ status: "unavailable", errorCode: "connection_unavailable" });
       await db.update(userSecretDefinitions).set({ status: "active" }).where(eq(userSecretDefinitions.id, before.userSecretDefinitionId!));
-      expect((await fetchCompanyQuotaWindows(db, companyId, owner))[0].ok).toBe(true);
       await db.update(companySecretVersions).set({ status: "disabled", revokedAt: new Date() }).where(and(eq(companySecretVersions.secretId, secretId), eq(companySecretVersions.version, 2)));
-      const revoked = await fetchCompanyQuotaWindows(db, companyId, owner);
-      expect(revoked[0].ok).toBe(false);
-      expect(revoked[0].windows).toEqual([]);
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
-    } finally { fetchSpy.mockRestore(); }
-  });
-
-  it("caches refreshed quota under the saved grant and secret revision", async () => {
-    const owner = "quota-refreshed-cache-owner";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired-cache", refresh_token: "single-use", account_id: "cache-account" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Refreshed cache", loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, options) => {
-      if (String(url).endsWith("/oauth/token")) return Response.json({ access_token: "fresh-cache", refresh_token: "replacement" });
-      if (new Headers(options?.headers).get("authorization") === "Bearer expired-cache") return new Response("Expired", { status: 401 });
-      return Response.json({ rate_limit: { primary_window: { used_percent: 42 } } });
-    });
-    try {
-      const first = await fetchCompanyQuotaWindows(db, companyId, owner);
-      expect(first[0]).toMatchObject({ ok: true, windows: [{ usedPercent: 42 }] });
-      expect(await fetchCompanyQuotaWindows(db, companyId, owner)).toEqual(first);
-      expect(request).toHaveBeenCalledTimes(3); // rejected quota, OAuth, refreshed quota
-    } finally { request.mockRestore(); }
-  });
-
-  it.each(["rotation", "secret_metadata", "activity", "commit"] as const)("fails truthfully after %s persistence failure and permits sign-in recovery without a journal", async (failure) => {
-    const owner = `quota-rollback-${failure}`;
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: `expired-${failure}`, refresh_token: "single-use", account_id: owner } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    const table = failure === "secret_metadata" ? "company_secrets" : failure === "activity" ? "activity_log" : "company_secret_versions";
-    const condition = failure === "secret_metadata" ? `new.id = '${ref.secretId}'::uuid and new.latest_version > old.latest_version` : failure === "activity" ? `new.action = 'ai_connection.credential_refreshed'` : `new.secret_id = '${ref.secretId}'::uuid`;
-    await db.execute(sql.raw(`create function quota_save_failure() returns trigger language plpgsql as $$ begin
-      if ${condition} then raise exception 'injected quota save failure'; end if; return new; end $$;
-      create ${failure === "commit" ? "constraint " : ""}trigger quota_save_failure ${failure === "commit" ? "after" : "before"} ${failure === "secret_metadata" ? "update" : "insert"} on ${table}
-      ${failure === "commit" ? "deferrable initially deferred" : ""} for each row execute function quota_save_failure();`));
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: `fresh-${failure}`, refresh_token: `replacement-${failure}` }));
-    const file = quotaCredentialRecoveryPath(companyId, row.grant.id);
-    let triggerDropped = false;
-    try {
-      await expect(service.refreshQuotaCredential(row, original, new AbortController().signal)).rejects.toThrow();
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(await service.credential(row)).toBe(original);
-      await expect(access(file)).rejects.toMatchObject({ code: "ENOENT" });
-      await db.execute(sql.raw(`drop trigger quota_save_failure on ${table}; drop function quota_save_failure();`));
-      triggerDropped = true;
-      // A new receiver has no replacement to recover. A failed use routes to the
-      // existing sign-in flow, rather than claiming the failed save succeeded.
-      const receiver = aiConnectionService(db);
-      const generation = createHash("sha256").update(original).digest("hex").slice(0, 16);
-      await receiver.markAuthenticationFailed({ companyId, runStartedAt: new Date(), attribution: {
-        provider: "openai", method: "subscription", connectionId: row.connection.id, grantId: row.grant.id,
-        mode: "responsible_user", responsibleUserId: owner, identity: `${row.grant.id}:${owner}:${generation}`,
-      } });
-      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, row.grant.id)))[0].status).toBe("needs_reauthorization");
-      const signedIn = JSON.stringify({ tokens: { access_token: "signed-in", refresh_token: "new-login" } });
-      await receiver.save(companyId, owner, { connectionId: row.connection.id, provider: "openai", method: "subscription",
-        ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, signedIn);
-      const [current] = await receiver.quotaAccounts(companyId, owner);
-      expect(current.grant.status).toBe("active");
-      expect(await receiver.runtimeCredential(current)).toBe(signedIn);
-      expect(request).toHaveBeenCalledTimes(1);
-      expect((await db.select().from(companySecretVersions).where(eq(companySecretVersions.secretId, ref.secretId))).map(version => version.version).sort()).toEqual([1, 2]);
-    } finally {
-      request.mockRestore();
-      if (!triggerDropped) await db.execute(sql.raw(`drop trigger quota_save_failure on ${table}; drop function quota_save_failure();`));
-    }
+      expect(await probe()).toMatchObject({ status: "unavailable", errorCode: "connection_unavailable" });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally { release(); fetchSpy.mockRestore(); }
   });
 
   it.each(["company_file", "grant_row"] as const)("reads runtime credentials without an execution lock while a %s writer is active", async (kind) => {
@@ -985,325 +868,7 @@ describe("managed AI connections", () => {
     } finally { request.mockRestore(); await oldRun.cleanup(); await nextRun?.cleanup(); await journal.clear(); }
   });
 
-  it("requires sign-in after the receiver process dies with an exchanged but unsaved token", async () => {
-    const owner = `quota-receiver-process-loss-${randomUUID()}`;
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired-process", refresh_token: "single-use-process" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    const held = deferredSignal(), release = deferredSignal();
-    const lockKey = 7192031;
-    const holder = db.transaction(async tx => {
-      await tx.execute(sql`select pg_advisory_xact_lock(${lockKey})`);
-      held.resolve(); await release.promise;
-    });
-    await held.promise;
-    await db.execute(sql.raw(`create function hold_receiver_save() returns trigger language plpgsql as $$ begin
-      if new.secret_id = '${ref.secretId}'::uuid then perform pg_advisory_xact_lock(${lockKey}); end if; return new; end $$;
-      create trigger hold_receiver_save before insert on company_secret_versions for each row execute function hold_receiver_save();`));
-    let exchanges = 0;
-    const provider = createServer((req, res) => {
-      exchanges++; req.resume();
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ access_token: "unsaved-process", refresh_token: "replacement-process" }));
-    });
-    provider.listen(0, "127.0.0.1"); await once(provider, "listening");
-    const address = provider.address() as { port: number };
-    const child = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"), new URL("./helpers/quota-credential-process.ts", import.meta.url).pathname], {
-      env: { ...process.env, CREDENTIAL_TEST_DATABASE_URL: database.connectionString,
-        CREDENTIAL_TEST_PROVIDER_URL: `http://127.0.0.1:${address.port}`, CREDENTIAL_TEST_COMPANY_ID: companyId, CREDENTIAL_TEST_OWNER: owner },
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const exited = once(child, "exit");
-    let ready = false, output = "";
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; ready ||= output.includes("ready\n"); });
-    try {
-      const startup = Date.now() + 150_000;
-      while (!ready && Date.now() < startup && child.exitCode === null) await new Promise(resolve => setTimeout(resolve, 25));
-      expect(ready).toBe(true);
-      let blocked = false;
-      const deadline = Date.now() + 25_000;
-      while (!blocked && Date.now() < deadline && child.exitCode === null) {
-        const rows = await db.execute(sql`select pid from pg_stat_activity where datname = current_database()
-          and wait_event_type = 'Lock' and wait_event = 'advisory'`);
-        blocked = exchanges === 1 && rows.length > 0;
-        if (!blocked) await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      expect(blocked).toBe(true);
-      child.kill("SIGKILL"); await exited;
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; }
-      release.resolve(); await holder;
-      await db.execute(sql`drop trigger hold_receiver_save on company_secret_versions; drop function hold_receiver_save()`);
-      await new Promise<void>(resolve => provider.close(() => resolve()));
-    }
-    expect(exchanges).toBe(1);
-    expect(await service.credential(row)).toBe(original);
-    await expect(access(quotaCredentialRecoveryPath(companyId, row.grant.id))).rejects.toMatchObject({ code: "ENOENT" });
-    const receiver = aiConnectionService(db);
-    const generation = createHash("sha256").update(original).digest("hex").slice(0, 16);
-    await receiver.markAuthenticationFailed({ companyId, runStartedAt: new Date(), attribution: {
-      provider: "openai", method: "subscription", connectionId: row.connection.id, grantId: row.grant.id,
-      mode: "responsible_user", responsibleUserId: owner, identity: `${row.grant.id}:${owner}:${generation}`,
-    } });
-    expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, row.grant.id)))[0].status).toBe("needs_reauthorization");
-    const signedIn = JSON.stringify({ tokens: { access_token: "process-sign-in", refresh_token: "process-new-login" } });
-    await receiver.save(companyId, owner, { connectionId: row.connection.id, provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, signedIn);
-    const [current] = await receiver.quotaAccounts(companyId, owner);
-    expect(await receiver.runtimeCredential(current)).toBe(signedIn);
-  }, 200_000);
-
-  it("does not exchange a token when a required database transaction fails", async () => {
-    const owner = "quota-db-prerequisite";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired", refresh_token: "single-use" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const request = vi.spyOn(globalThis, "fetch");
-    const unavailableUrl = new URL(database.connectionString);
-    unavailableUrl.port = "1";
-    const unavailable = createDb(unavailableUrl.toString());
-    try {
-      await expect(aiConnectionService(unavailable).refreshQuotaCredential(row, original, new AbortController().signal)).rejects.toThrow();
-      expect(request).not.toHaveBeenCalled();
-      await expect(access(quotaCredentialRecoveryPath(companyId, row.grant.id))).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { await unavailable.$client.end({ timeout: 1 }); request.mockRestore(); }
-  });
-
-  it.each(["reconnect", "same_value_new_epoch", "revoked"] as const)("lets %s win after a returned token's save rolls back", async change => {
-    const owner = `quota-delayed-save-${change}`;
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired", refresh_token: "single-use" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    const transaction = db.transaction.bind(db);
-    const interrupted = vi.spyOn(db, "transaction").mockImplementationOnce(async (work, config) => {
-      await transaction(async tx => { await work(tx); throw new Error("fixture rollback"); }, config).catch(() => {});
-      if (change === "revoked") await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, row.grant.id));
-      else await secretService(db).rotate(ref.secretId, { value: change === "reconnect" ? "new-login" : original });
-      throw new Error("fixture lost response");
-    });
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "late", refresh_token: "late-refresh" }));
-    try {
-      const refresh = service.refreshQuotaCredential(row, original, new AbortController().signal);
-      if (change === "revoked") await expect(refresh).rejects.toThrow("credentials_unavailable");
-      else expect(await refresh).toBe(change === "reconnect" ? "new-login" : original);
-      expect(await service.credential(row)).toBe(change === "reconnect" ? "new-login" : original);
-      expect(request).toHaveBeenCalledTimes(1);
-      await expect(access(quotaCredentialRecoveryPath(companyId, row.grant.id))).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { interrupted.mockRestore(); request.mockRestore(); }
-  });
-
-  it.each(["rollback", "lost_commit_reply"] as const)("automatically saves one exchanged token across %s", async (failure) => {
-    const owner = `quota-once-${failure}`;
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired", refresh_token: "single-use", account_id: owner } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const transaction = db.transaction.bind(db);
-    const interrupted = vi.spyOn(db, "transaction").mockImplementationOnce(async (work, config) => {
-      await transaction(async (tx) => {
-        await work(tx);
-        if (failure === "rollback") throw new Error("Injected rollback after writes");
-      }, config);
-      throw new Error("Injected lost commit response");
-    });
-    const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "fresh-once", refresh_token: "replacement-once" }));
-    try {
-      await service.refreshQuotaCredential(row, original, new AbortController().signal);
-      expect(JSON.parse(await service.credential(row))).toMatchObject({ tokens: { access_token: "fresh-once", refresh_token: "replacement-once" } });
-      expect(request).toHaveBeenCalledTimes(1);
-      await expect(access(quotaCredentialRecoveryPath(companyId, row.grant.id))).rejects.toThrow();
-    } finally { interrupted.mockRestore(); request.mockRestore(); }
-  });
-
-  it("recovers the current credential's pending replacement before answering a delayed older poll", async () => {
-    const owner = "delayed-quota-poll";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "A", refresh_token: "refresh-A", account_id: owner } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    const journal = quotaCredentialRecovery(companyId, row.grant.id);
-    const request = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(Response.json({ access_token: "B", refresh_token: "refresh-B" }))
-      .mockResolvedValueOnce(Response.json({ access_token: "C", refresh_token: "refresh-C" }));
-    let triggerInstalled = false;
-    try {
-      const current = await service.refreshQuotaCredential(row, original, new AbortController().signal);
-      await db.execute(sql.raw(`create function delayed_quota_commit_failure() returns trigger language plpgsql as $$ begin
-        if new.secret_id = '${ref.secretId}'::uuid then raise exception 'injected delayed quota commit failure'; end if; return new; end $$;
-        create constraint trigger delayed_quota_commit_failure after insert on company_secret_versions deferrable initially deferred
-        for each row execute function delayed_quota_commit_failure();`));
-      triggerInstalled = true;
-      await expect(service.refreshQuotaCredential(row, current, new AbortController().signal)).rejects.toThrow();
-      expect(await service.credential(row)).toBe(current);
-      expect(await journal.read()).toBeNull();
-      // Only observed records from the earlier release use the legacy reader.
-      await journal.write({ companyId, grantId: row.grant.id, connectionId: row.connection.id, secretId: ref.secretId,
-        baseHash: quotaCredentialHash(current), value: JSON.stringify({ tokens: { access_token: "C", refresh_token: "refresh-C" } }) });
-      await db.execute(sql`drop trigger delayed_quota_commit_failure on company_secret_versions; drop function delayed_quota_commit_failure()`);
-      triggerInstalled = false;
-      const recovered = await service.refreshQuotaCredential(row, original, new AbortController().signal);
-      expect(JSON.parse(recovered).tokens).toMatchObject({ access_token: "C", refresh_token: "refresh-C" });
-      expect(await service.credential(row)).toBe(recovered);
-      expect(await journal.read()).toBeNull();
-      expect(request).toHaveBeenCalledTimes(2);
-    } finally {
-      if (triggerInstalled) await db.execute(sql`drop trigger delayed_quota_commit_failure on company_secret_versions; drop function delayed_quota_commit_failure()`);
-      request.mockRestore(); await journal.clear();
-    }
-  });
-
-  it.each(["reconnected", "expired_reconnect", "revoked"] as const)("does not apply a pending refresh over a %s identity", async (change) => {
-    const owner = `quota-replay-${change}`;
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired", refresh_token: "single-use", account_id: owner } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
-    const journal = quotaCredentialRecovery(companyId, row.grant.id);
-    await journal.write({ companyId, grantId: row.grant.id, connectionId: row.connection.id, secretId: ref.secretId, baseHash: quotaCredentialHash(original), value: "old-pending-replacement" });
-    const request = vi.spyOn(globalThis, "fetch");
-    try {
-      if (change === "reconnected") {
-        await secretService(db).rotate(ref.secretId, { value: "new-authorized-identity" });
-        expect(await service.refreshQuotaCredential(row, original, new AbortController().signal)).toBe("new-authorized-identity");
-        expect(await service.credential(row)).toBe("new-authorized-identity");
-        expect(await journal.read()).toBeNull();
-      } else if (change === "expired_reconnect") {
-        const reconnected = JSON.stringify({ tokens: { access_token: "expired-new-account", refresh_token: "new-account-refresh", account_id: owner } });
-        await secretService(db).rotate(ref.secretId, { value: reconnected });
-        request.mockResolvedValueOnce(Response.json({ access_token: "new-account-fresh", refresh_token: "new-account-replacement" }));
-        await service.refreshQuotaCredential(row, reconnected, new AbortController().signal);
-        expect(request).toHaveBeenCalledOnce();
-        expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toMatchObject({ refresh_token: "new-account-refresh" });
-        expect(JSON.parse(await service.credential(row))).toMatchObject({ tokens: { access_token: "new-account-fresh", refresh_token: "new-account-replacement" } });
-        expect(await journal.read()).toBeNull();
-      } else {
-        await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, row.grant.id));
-        await expect(service.refreshQuotaCredential(row, original, new AbortController().signal)).rejects.toThrow("credentials_unavailable");
-        expect(await journal.read()).not.toBeNull();
-      }
-      if (change !== "expired_reconnect") expect(request).not.toHaveBeenCalled();
-    } finally { request.mockRestore(); await journal.clear(); }
-  });
-
-  it("saves exchanged tokens when the quota deadline expires during response-body reading", async () => {
-    const owner = "quota-body-deadline-owner";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired", refresh_token: "single-use", account_id: "deadline-account" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Slow token body", loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const reading = deferredSignal(), releaseBody = deferredSignal(), quotaDeadline = new AbortController();
-    let refreshSignal: AbortSignal | null | undefined;
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, options) => {
-      refreshSignal = options?.signal;
-      return { ok: true, json: async () => {
-        reading.resolve(); await releaseBody.promise;
-        refreshSignal?.throwIfAborted();
-        return { access_token: "fresh-after-deadline", refresh_token: "replacement" };
-      } } as Response;
-    });
-    const saving = service.refreshQuotaCredential(row, original, quotaDeadline.signal);
-    try {
-      await reading.promise;
-      quotaDeadline.abort();
-      expect(refreshSignal?.aborted).toBe(false);
-      releaseBody.resolve();
-      await saving;
-      expect(JSON.parse(await service.credential(row))).toMatchObject({ tokens: { access_token: "fresh-after-deadline", refresh_token: "replacement" } });
-      await expect(service.refreshQuotaCredential(row, original, quotaDeadline.signal)).rejects.toThrow();
-      expect(request).toHaveBeenCalledTimes(1);
-    } finally { releaseBody.resolve(); await saving.catch(() => {}); request.mockRestore(); }
-  });
-
-  it("retries another account's token write-back while a slow quota exchange holds the company lock", async () => {
-    const auth = (account: string, marker: string) => JSON.stringify({ tokens: { account_id: account, id_token: `id-${marker}`, access_token: `access-${marker}`, refresh_token: `refresh-${marker}` }, last_refresh: marker === "old" ? "2026-09-10T10:00:00Z" : "2026-09-10T11:00:00Z" });
-    const quotaOwner = "slow-quota-owner", runOwner = "slow-quota-other-run";
-    await db.insert(companyMemberships).values([quotaOwner, runOwner].map(principalId => ({ companyId, principalId, principalType: "user" as const, status: "active" as const, membershipRole: "member" as const })));
-    for (const owner of [quotaOwner, runOwner]) await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, auth(owner, "old"));
-    const [quotaRow] = await service.quotaAccounts(companyId, quotaOwner);
-    // Runtime credential reads now serialize with quota exchanges. Prepare this
-    // already-running, different account before testing its contended write-back.
-    const preparedRun = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: runOwner, adapterType: "codex_local", binding: { provider: "openai", method: "subscription", mode: "responsible_user" }, config: {} });
-    const started = deferredSignal(), release = deferredSignal();
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      started.resolve(); await release.promise;
-      return Response.json({ access_token: "quota-fresh", refresh_token: "quota-replacement" });
-    });
-    const refreshing = service.refreshQuotaCredential(quotaRow, auth(quotaOwner, "old"), new AbortController().signal);
-    let run: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
-    let cleaning: Promise<void> | undefined;
-    let lock: ReturnType<typeof vi.spyOn> | undefined;
-    try {
-      await started.promise;
-      run = preparedRun;
-      const authFile = path.join(String(run.config.env.CODEX_HOME), "auth.json");
-      await writeFile(authFile, auth(runOwner, "replacement"));
-      // Inject the two 30-second acquisition expirations, then use the real
-      // still-held lock and real Postgres write-back for the final attempt.
-      lock = vi.spyOn(codexAdapter, "withAccountHomeSecretMutationLock")
-        .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE }))
-        .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE }));
-      cleaning = run.cleanup();
-      await vi.waitFor(() => expect(lock).toHaveBeenCalledTimes(3));
-      expect(await readFile(authFile, "utf8")).toBe(auth(runOwner, "replacement"));
-      release.resolve();
-      await Promise.all([refreshing, cleaning]);
-      const [runRow] = await service.quotaAccounts(companyId, runOwner);
-      expect(await service.credential(runRow)).toBe(auth(runOwner, "replacement"));
-      expect(JSON.parse(await service.credential(quotaRow))).toMatchObject({ tokens: { access_token: "quota-fresh", refresh_token: "quota-replacement" } });
-      await expect(access(run.home!)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { release.resolve(); await Promise.allSettled([refreshing, cleaning]); lock?.mockRestore(); request.mockRestore(); }
-  });
-
-  it.each(["new", "reconnect"])("retains a completed %s sign-in across two lock waits behind a quota refresh", async kind => {
-    const owner = `slow-quota-login-${kind}`, loginOwner = kind === "reconnect" ? owner : "contended-login-owner";
-    await db.insert(companyMemberships).values([...new Set([owner, loginOwner])].map(principalId => ({ companyId, principalId, principalType: "user", status: "active", membershipRole: "member" })));
-    const original = JSON.stringify({ tokens: { account_id: owner, access_token: "old", refresh_token: "old-refresh" } });
-    await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: owner, loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [quotaRow] = await service.quotaAccounts(companyId, owner);
-    const [environment] = await db.insert(environments).values({ name: "Contended AI login", driver: "sandbox" }).returning();
-    const intent = { provider: "openai", method: "subscription", ownership: "personal", name: "Contended sign-in", agentIds: [], allAgents: true, ...(kind === "reconnect" ? { connectionId: quotaRow.connection.id } : {}) } as const;
-    const sessionId = randomUUID();
-    await db.insert(adapterAuthSessions).values({ id: sessionId, publicSessionId: randomUUID(), companyId, environmentId: environment.id, adapterType: "codex_local", startedByUserId: loginOwner, status: "promoting", aiConnection: { ...intent, agentIds: [] }, expiresAt: new Date(Date.now() + 600_000) });
-    const started = deferredSignal(), release = deferredSignal();
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      started.resolve(); await release.promise;
-      return Response.json({ access_token: "quota-fresh", refresh_token: "quota-replacement" });
-    });
-    const refreshing = service.refreshQuotaCredential(quotaRow, original, new AbortController().signal);
-    let saving: ReturnType<typeof service.save> | undefined;
-    let lock: ReturnType<typeof vi.spyOn> | undefined;
-    const credential = JSON.stringify({ tokens: { account_id: "signed-in", access_token: "login-token", refresh_token: "login-refresh" } });
-    try {
-      await started.promise;
-      // Represent two expired 30-second acquisitions, then wait on the real
-      // held lock. The credential must survive until that final save commits.
-      lock = vi.spyOn(codexAdapter, "withAccountHomeSecretMutationLock")
-        .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE }))
-        .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE }));
-      saving = service.save(companyId, loginOwner, { ...intent, agentIds: [] }, credential, { id: sessionId });
-      void saving.catch(() => {});
-      await vi.waitFor(() => expect(lock).toHaveBeenCalledTimes(3));
-      expect((await db.select().from(adapterAuthSessions).where(eq(adapterAuthSessions.id, sessionId)))[0].connectionId).toBeNull();
-      release.resolve();
-      const [, saved] = await Promise.all([refreshing, saving]);
-      const [row] = (await service.quotaAccounts(companyId, loginOwner)).filter(row => row.connection.id === saved.connectionId);
-      expect(await service.credential(row)).toBe(credential);
-      expect(await service.save(companyId, loginOwner, { ...intent, agentIds: [] }, credential, { id: sessionId })).toEqual(saved);
-      if (kind === "new") expect(JSON.parse(await service.credential(quotaRow))).toMatchObject({ tokens: { access_token: "quota-fresh", refresh_token: "quota-replacement" } });
-    } finally {
-      release.resolve(); await Promise.allSettled([refreshing, saving]); lock?.mockRestore(); request.mockRestore();
-      await db.delete(adapterAuthSessions).where(eq(adapterAuthSessions.id, sessionId));
-      await db.delete(environments).where(eq(environments.id, environment.id));
-    }
-  });
-
-  it.each(["quota", "recovery", "runtime"])("allows an in-flight reconnect after automatic %s credential rotation", async kind => {
+  it.each(["recovery", "runtime"])("allows an in-flight reconnect after automatic %s credential rotation", async kind => {
     const owner = `reconnect-refresh-${kind}`;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const auth = (label: string, hour: number) => JSON.stringify({ tokens: { account_id: owner, id_token: "identity", access_token: `access-${label}`, refresh_token: `refresh-${label}` }, last_refresh: `2026-09-10T${hour}:00:00Z` });
@@ -1313,11 +878,7 @@ describe("managed AI connections", () => {
     const ref = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!;
     const before = (await db.select().from(companySecrets).where(eq(companySecrets.id, ref.secretId)))[0];
     const started = new Date();
-    if (kind === "quota") {
-      const request = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ access_token: "access-fresh", refresh_token: "refresh-fresh" }));
-      try { await service.refreshQuotaCredential(row, auth("old", 10), new AbortController().signal); }
-      finally { request.mockRestore(); }
-    } else if (kind === "recovery") {
+    if (kind === "recovery") {
       const recovery = quotaCredentialRecovery(companyId, row.grant.id);
       await recovery.write({ companyId, grantId: row.grant.id, connectionId: row.connection.id, secretId: ref.secretId, baseHash: quotaCredentialHash(auth("old", 10)), value: auth("fresh", 11) });
       expect(await service.runtimeCredential(row)).toBe(auth("fresh", 11));
@@ -1358,80 +919,6 @@ describe("managed AI connections", () => {
     const [row] = await service.quotaAccounts(companyId, owner);
     expect(await service.credential(row)).toBe(auth("11"));
     await expect(access(run.home!)).rejects.toMatchObject({ code: "ENOENT" });
-  });
-
-  it("rereads committed quota rotation without taking an account execution mutex", async () => {
-    const owner = "quota-race-owner";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "old-access", refresh_token: "single-use", id_token: "identity", account_id: "race-account" } });
-    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Racing refresh", loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const secretId = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
-    const exchangeStarted = deferredSignal();
-    const releaseExchange = deferredSignal();
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-      exchangeStarted.resolve(); await releaseExchange.promise;
-      return Response.json({ access_token: "new-access", refresh_token: "new-refresh" });
-    });
-    let runtime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
-    let lock: ReturnType<typeof vi.spyOn> | undefined;
-    const refreshing = service.refreshQuotaCredential(row, original, new AbortController().signal);
-    try {
-      await exchangeStarted.promise;
-      lock = vi.spyOn(codexAdapter, "withAccountHomeSecretMutationLock");
-      const preparing = prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: owner, adapterType: "codex_local", binding: { provider: "openai", method: "subscription", mode: "responsible_user" }, config: {} });
-      let prepared = false;
-      void preparing.then(() => { prepared = true; });
-      await vi.waitFor(async () => {
-        const waiting = await db.execute(sql`select pid from pg_stat_activity
-          where datname = current_database() and wait_event_type = 'Lock' and query like '%company_secrets%'`);
-        expect(waiting.length).toBeGreaterThan(0);
-      });
-      expect(prepared).toBe(false);
-      expect(lock).not.toHaveBeenCalled();
-      const edit = secretService(db).update(secretId, { description: "Changed during refresh" });
-      releaseExchange.resolve();
-      const results = await Promise.all([refreshing, edit, preparing]);
-      runtime = results[2];
-      expect(JSON.parse(await readFile(path.join(String(runtime.config.env.CODEX_HOME), "auth.json"), "utf8"))).toMatchObject({ tokens: { access_token: "new-access", refresh_token: "new-refresh" } });
-      expect(JSON.parse(await service.credential(row))).toMatchObject({ tokens: { access_token: "new-access", refresh_token: "new-refresh" } });
-      expect((await secretService(db).getById(secretId))?.description).toBe("Changed during refresh");
-    } finally { releaseExchange.resolve(); await runtime?.cleanup(); request.mockRestore(); lock?.mockRestore(); }
-  }, 10_000);
-
-  it("serializes quota credential refresh, persists rotation, and defers while the provider is active", async () => {
-    const owner = "quota-refresh-owner";
-    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const original = JSON.stringify({ tokens: { access_token: "expired-access", refresh_token: "single-use", id_token: "identity", account_id: null } });
-    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Refresh account", loginSessionId: "fixture", agentIds: [], allAgents: true }, original);
-    const [row] = await service.quotaAccounts(companyId, owner);
-    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ access_token: "fresh-access", refresh_token: "rotated-once" })));
-    const signal = new AbortController().signal;
-    try {
-      // A pre-existing transaction may own a secret row before asking for the
-      // company file lock. Refresh must defer before exchanging its token.
-      await db.transaction(async tx => {
-        const secretId = row.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
-        await tx.select().from(companySecrets).where(eq(companySecrets.id, secretId)).for("update");
-        await expect(service.refreshQuotaCredential(row, original, signal)).rejects.toThrow();
-        expect(request).not.toHaveBeenCalled();
-      });
-      const activeId = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: activeId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { aiConnection: { grantId: account.grantId } } });
-      await expect(service.refreshQuotaCredential(row, original, signal)).rejects.toThrow("provider_unavailable");
-      expect(request).not.toHaveBeenCalled();
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, activeId));
-      const [first, second] = await Promise.all([
-        service.refreshQuotaCredential(row, original, signal),
-        service.refreshQuotaCredential(row, original, signal),
-      ]);
-      expect(first).toBe(second);
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(await service.credential(row))).toMatchObject({ tokens: { access_token: "fresh-access", refresh_token: "rotated-once", account_id: null } });
-      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
-      await expect(service.refreshQuotaCredential(row, first, signal)).rejects.toThrow("credentials_unavailable");
-      expect(request).toHaveBeenCalledTimes(1);
-    } finally { request.mockRestore(); }
   });
 
   it.each([
@@ -1624,13 +1111,50 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(response.body.canManageConnections).toBe(manager);
   });
 
-  it("probes only the requested authorized grant using its vaulted subscription token", async () => {
+  it("gates active Google reads behind the pilot and retains a count-only report when disabled", async () => {
+    const owner = "google-quota-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "google", method: "subscription", ownership: "personal",
+      name: "Google quota", loginSessionId: "fixture", agentIds: [], allAgents: true }, "test-only", undefined, undefined, undefined, "a@example.test");
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
+    const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
+    const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
+    const read = vi.fn(async () => ({
+      schema: "paperclip.provider.rate_limits.v1" as const, provider: "google" as const,
+      observedAt: new Date().toISOString(), credits: null, limitReached: null,
+      windows: [{ id: "group.weekly", label: "Weekly", shortLabel: "Weekly", windowMinutes: null,
+        usedPercent: null, remainingAmount: 3, resetsAt: null, status: null }],
+    }));
+    const release = registerSubscriptionReader({ companyId, provider: "google",
+      accountIdentity: `${grant.id}:${owner}:${secret.id}:${secret.aiSessionEpoch}` }, { readSubscriptionQuota: read });
+    const check = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
+    const pilot = process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
+    try {
+      delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
+      expect(await check()).toMatchObject({ status: "unavailable" });
+      expect(read).not.toHaveBeenCalled();
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "true";
+      await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
+      expect(await check()).toMatchObject({ status: "ok", source: "antigravity_cli", limits: [{ usedPercent: null, remaining: 3 }] });
+      expect((await check()).limits[0]?.remaining).toBe(3);
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "false";
+      expect(await check()).toMatchObject({ status: "ok", limits: [{ usedPercent: null, remaining: 3 }] });
+      expect(read).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      if (pilot === undefined) delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
+      else process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = pilot;
+    }
+  });
+
+  it("reads only the authorized active subscription without secret or HTTP fallback", async () => {
     const owner = "usage-probe-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const openaiCred = JSON.stringify({ tokens: { access_token: "usage-selected-secret", account_id: "usage-selected-acct" } });
     const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal", name: "Usage probe account", loginSessionId: "fixture", agentIds: [], allAgents: true }, openaiCred);
     const anthropicAccount = await service.save(companyId, owner, { provider: "anthropic", method: "subscription", ownership: "personal", name: "Anthropic passive account", loginSessionId: "fixture", agentIds: [], allAgents: true }, "anthropic-passive-secret");
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 }, secondary_window: { used_percent: 15 } } })));
+    const { read, release } = await liveCodexReader(account.grantId, owner);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No direct requests"));
     const app = express();
     app.use((req, _res, next) => {
       req.actor = req.header("x-agent")
@@ -1647,7 +1171,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(result.status).toBe(200);
       expect(result.headers["cache-control"]).toBe("no-store");
       expect(result.body).toMatchObject({ ...account, status: "ok", provider: "openai", limits: [{ usedPercent: 42 }, { usedPercent: 15 }] });
-      expect(fetchSpy).toHaveBeenLastCalledWith("https://chatgpt.com/backend-api/wham/usage", expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer usage-selected-secret" }) }));
+      expect(read).toHaveBeenCalledOnce();
+      expect(fetchSpy).not.toHaveBeenCalled();
       expect(JSON.stringify(result.body)).not.toContain("usage-selected-secret");
       fetchSpy.mockClear();
       // Anthropic subscriptions are passive-telemetry-only and never make outbound HTTP probes.
@@ -1664,7 +1189,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const revoked = await request(app).get(url);
       expect(revoked.body).toMatchObject({ status: "unavailable", errorCode: "connection_unavailable", limits: [] });
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { fetchSpy.mockRestore(); }
+    } finally { release(); fetchSpy.mockRestore(); }
   });
 
   it.each(["anthropic", "openai"] as const)("reads %s identity only for an authorized credential and preserves connected state when profile access is denied", async provider => {
@@ -1672,9 +1197,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
     const credential = provider === "openai" ? JSON.stringify({ tokens: { access_token: "identity-selected-secret", account_id: "private-account-id" } }) : "identity-selected-secret";
     const account = await service.save(companyId, owner, { provider, method: "subscription", ownership: "personal", name: "Identity account", loginSessionId: "fixture", agentIds: [], allAgents: true }, credential);
-    const profile = provider === "openai" ? { accounts: [{ id: "private-account-id", name: "Example team", structure: "workspace" }] }
-      : { account: { email: "avery@example.test", uuid: "private-account-id" }, organization: { name: "Example team", uuid: "private-org-id" } };
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(profile));
+    const client = provider === "openai" ? await liveCodexReader(account.grantId, owner) : null;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
     const app = express();
     app.use((req, _res, next) => {
       req.actor = req.header("x-test-anonymous") ? { type: "none" }
@@ -1689,8 +1213,9 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       const result = await request(app).get(url);
       expect(result.status).toBe(200);
       expect(result.headers["cache-control"]).toBe("no-store");
-      expect(result.body).toMatchObject({ ...account, status: "available", accountLabel: provider === "openai" ? null : "avery@example.test", organizationLabel: "Example team" });
-      expect(fetchSpy).toHaveBeenCalledWith(provider === "openai" ? "https://chatgpt.com/backend-api/wham/accounts/check" : "https://api.anthropic.com/api/oauth/profile", expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer identity-selected-secret" }) }));
+      expect(result.body).toMatchObject({ ...account, status: client ? "available" : "unavailable",
+        accountLabel: client ? "owner@example.test" : null, organizationLabel: null });
+      expect(fetchSpy).not.toHaveBeenCalled();
       for (const value of ["identity-selected-secret", "private-account-id", "private-org-id"]) expect(JSON.stringify(result.body)).not.toContain(value);
       fetchSpy.mockReset();
       expect((await request(app).get(url).set("x-test-user", "bob")).status).toBe(404);
@@ -1700,14 +1225,56 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect((await request(app).get(url).set("x-agent", "yes")).status).toBe(403);
       expect((await request(app).get(url.replace(account.connectionId, "invalid"))).status).toBe(404);
       expect(fetchSpy).not.toHaveBeenCalled();
-      fetchSpy.mockResolvedValue(Response.json({ error: "private-provider-error" }, { status: 403 }));
-      expect((await request(app).get(url)).body).toMatchObject({ status: "unavailable", errorCode: "permission_denied", accountLabel: null });
+      client?.release();
+      expect((await request(app).get(url)).body).toMatchObject({ status: "unavailable", errorCode: client ? "provider_unavailable" : "unsupported", accountLabel: null });
       expect((await service.list(companyId, owner)).find(item => item.id === account.connectionId)?.status).toBe("connected");
       fetchSpy.mockClear();
       await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
       expect((await request(app).get(url)).body).toMatchObject({ status: "unavailable", errorCode: "connection_unavailable" });
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { fetchSpy.mockRestore(); }
+    } finally { client?.release(); fetchSpy.mockRestore(); }
+  });
+
+  it("restores connected quotas before the first poll and lists passive accounts without a request", async () => {
+    const { aiUsageStore } = await import("../services/ai-usage-store.js");
+    const { startConfiguredAiUsagePoller } = await import("../services/ai-usage-poller.js");
+    const shared = { method: "subscription", ownership: "shared", loginSessionId: "fixture",
+      agentIds: [] as string[], allAgents: true } as const;
+    const manual = await service.save(companyId, "alice", { ...shared, provider: "openai", name: "Quota restore" },
+      JSON.stringify({ tokens: { access_token: "local-test-only", account_id: "restore" } }));
+    const passive = await service.save(companyId, "alice", { ...shared, provider: "anthropic", name: "Passive usage" },
+      "local-passive-test-only");
+    const directory = await mkdtemp(path.join(os.tmpdir(), "usage-restore-"));
+    const env = { PAPERCLIP_AI_USAGE_STATE_DIR: directory, PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS: "0" };
+    const provider = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ rate_limit: { primary_window: { used_percent: 7 } } }));
+    const client = await liveCodexReader(manual.grantId, "alice", [7]);
+    let reporting;
+    try {
+      aiUsageStore.clear();
+      reporting = await startConfiguredAiUsagePoller(db, env);
+      expect(aiUsageStore.getAccount("anthropic", passive.connectionId, "ait")).toMatchObject({
+        lastObservedAt: null, lastCheckFailed: false, windows: [],
+      });
+      expect(provider).not.toHaveBeenCalled();
+      await service.probeUsage(companyId, "alice", manual.connectionId, manual.grantId);
+      await reporting?.stop();
+      aiUsageStore.clear();
+      reporting = await startConfiguredAiUsagePoller(db, env);
+      expect(aiUsageStore.getAccount("openai", manual.connectionId, "ait")).toMatchObject({
+        windows: [{ windowId: "codex.primary", usedPercent: 7 }],
+      });
+      expect(aiUsageStore.getAccount("openai", manual.connectionId, "aio")).toBeNull();
+      expect(provider).not.toHaveBeenCalled();
+      expect(client.read).toHaveBeenCalledOnce();
+      expect(await readFile(path.join(directory, "usage-v1.json"), "utf8")).not.toContain("local-test-only");
+    } finally {
+      await reporting?.stop();
+      aiUsageStore.clear();
+      client.release();
+      provider.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("uses the same usage probe for shared accounts across legacy and native runner selections", async () => {
@@ -1716,15 +1283,25 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const selected = { provider: "openai", method: "subscription", mode: "shared", ...account } as const;
     const tools = toolAccessService(db);
     await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["alice"], { actorType: "user", actorId: "alice" });
+    const client = await liveCodexReader(account.grantId, "alice", [100]);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { allowed: false, primary_window: { used_percent: 100 } }, credits: { has_credits: false, unlimited: false } })));
     try {
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
       expect(fetchSpy).not.toHaveBeenCalled();
-      await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["bob"], { actorType: "user", actorId: "alice" });
+      await expect(tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, [],
+        { actorType: "user", actorId: "bob" })).rejects.toThrow("Only the subscription owner");
+      await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
+      await expect(service.accountIdentity(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
+      await expect(service.select({ companyId, userId: "bob", agentId, binding: selected, adapterType: "codex_local" })).rejects.toThrow("not shared");
+      await expect(service.save(companyId, "bob", { provider: "openai", method: "subscription", ownership: "shared", name: "Bad reconnect",
+        loginSessionId: "fixture", connectionId: account.connectionId, allAgents: true, agentIds: [] }, openaiCred)).rejects.toThrow("Only the account owner");
       for (const config of [{ adapterType: "codex_local" }, { adapterType: "paperclip_runner", runnerProvider: "codex" }]) {
-        const row = await service.select({ companyId, userId: "bob", agentId, binding: selected, ...config });
-        expect(await service.probeUsage(companyId, "bob", row.connection.id, row.grant.id)).toMatchObject({ status: "ok", overage: { available: false }, limits: [{ limitReached: true, allowed: false }] });
+        const row = await service.select({ companyId, userId: "alice", agentId, binding: selected, ...config });
+        expect(await service.probeUsage(companyId, "alice", row.connection.id, row.grant.id)).toMatchObject({ status: "ok", overage: null, limits: [{ limitReached: true, allowed: null }] });
       }
+      expect(client.read).toHaveBeenCalledOnce();
+      expect((await service.usageSummary(companyId, "bob")).some(row => row.accountId === account.connectionId)).toBe(false);
+      expect((await service.usageSummary(companyId, "alice")).some(row => row.accountId === account.connectionId)).toBe(true);
       // Passive-only providers (Anthropic subscription) never make outbound HTTP probes.
       const passiveAccount = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared passive Anthropic", loginSessionId: "fixture", agentIds: [], allAgents: true }, "shared-passive-secret");
       fetchSpy.mockClear();
@@ -1737,10 +1314,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       fetchSpy.mockClear();
       expect(await service.probeUsage(companyId, owner, apiAccount.connectionId)).toMatchObject({ status: "unsupported" });
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { fetchSpy.mockRestore(); }
+    } finally { client.release(); fetchSpy.mockRestore(); }
   });
 
-  it("revokes a shared grant after a failed run only when the provider also rejects the credential (APP-199)", async () => {
+  it("does not retry a shared subscription bearer to confirm authentication failure (APP-199)", async () => {
     const secret = JSON.stringify({ tokens: { access_token: "shared-revoke-check-secret", account_id: "shared-revoke-acct" } });
     const account = await service.save(companyId, "alice", { provider: "openai", method: "subscription", ownership: "shared", name: "Shared revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, secret);
     const generation = createHash("sha256").update(secret).digest("hex").slice(0, 16);
@@ -1751,19 +1328,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const status = async () => (await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0].status;
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     try {
-      // The credential still works: one failed run must not take the company offline.
-      fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 42 } } })));
+      // One failed Codex run is not proof a shared credential is revoked.
       await fail();
       expect(await status()).toBe("active");
-      expect(fetchSpy).toHaveBeenCalledWith("https://chatgpt.com/backend-api/wham/usage", expect.anything());
-      // The provider is unreachable: the failure is unconfirmed, so keep the grant.
-      fetchSpy.mockImplementation(async () => new Response("unavailable", { status: 503 }));
-      await fail();
-      expect(await status()).toBe("active");
-      // The provider rejects the credential too: revoke.
-      fetchSpy.mockImplementation(async () => new Response("unauthorized", { status: 401 }));
-      await fail();
-      expect(await status()).toBe("needs_reauthorization");
+      expect(fetchSpy).not.toHaveBeenCalled();
       // Passive-only Anthropic subscriptions revoke directly without making an outbound HTTP probe.
       fetchSpy.mockClear();
       const anthropicSecret = "shared-anthropic-revoke-secret";

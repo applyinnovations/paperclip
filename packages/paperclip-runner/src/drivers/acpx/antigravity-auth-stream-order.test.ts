@@ -1,3 +1,4 @@
+import { writeFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -34,6 +35,7 @@ const authorizationUrl = "https://accounts.google.com/o/oauth2/auth?" + new URLS
   prompt: "consent",
 });
 const cliTokenJson = JSON.stringify({
+  id_token_email: "person@example.test",
   token: {
     access_token: "synthetic-access-token",
     token_type: "Bearer",
@@ -63,7 +65,6 @@ async function fixture(mode: Mode) {
   const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-stream-test-")));
   roots.push(home);
   await mkdir(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), { mode: 0o700 });
-  await writeFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE), cliTokenJson, { mode: 0o600 });
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   const child = Object.assign(new EventEmitter(), {
@@ -80,6 +81,8 @@ async function fixture(mode: Mode) {
   });
   if (mode === "retirement-failure") setup.retire.mockImplementationOnce(async () => { throw new Error("synthetic-private-marker"); });
   setup.spawn.mockImplementation(() => {
+    writeFileSync(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE),
+      mode === "credential-failure" ? cliTokenJson.replace("person@example.test", "") : cliTokenJson, { mode: 0o600 });
     queueMicrotask(() => {
       const url = mode === "wrong-url" ? "https://example.invalid/synthetic-private-marker" : authorizationUrl;
       const stream = mode === "stderr-url" ? stderr : stdout;
@@ -95,11 +98,7 @@ async function fixture(mode: Mode) {
     return child;
   });
   setup.verify.mockResolvedValue({ openCommand: async () => ({ spawn: setup.spawn, close: setup.close }) });
-  const fetch = vi.fn(async (url: string) => {
-    if (mode === "credential-failure") return new Response(null, { status: 401 });
-    if (url === "https://www.googleapis.com/oauth2/v3/userinfo") return Response.json({ email: "person@example.test", email_verified: true });
-    throw new Error("Unexpected network request");
-  });
+  const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
   return { home, fetch };
 }
@@ -113,7 +112,7 @@ describe("Antigravity login cross-stream completion", () => {
     expect(login.authorizationUrl).toBe(authorizationUrl);
     expect(setup.retire).toHaveBeenCalledOnce();
     expect(setup.close).toHaveBeenCalledOnce();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
     await login.abort();
   });
 
@@ -126,7 +125,7 @@ describe("Antigravity login cross-stream completion", () => {
     expect(login.error).not.toContain("synthetic-private-marker");
     await login.abort();
     expect(setup.close).toHaveBeenCalledOnce();
-    expect(fetch).toHaveBeenCalledTimes(mode === "credential-failure" ? 1 : 0);
+    expect(fetch).not.toHaveBeenCalled();
     if (mode === "wrong-url") expect(login.authorizationUrl).toBeUndefined();
   });
 
@@ -158,17 +157,14 @@ setTimeout(() => {
     setup.verify.mockResolvedValue({ openCommand: async () => ({ spawn: setup.spawn, close: setup.close }) });
     const realProcess = await vi.importActual<typeof import("./antigravity-process.js")>("./antigravity-process.js");
     setup.retire.mockImplementation(realProcess.retireAntigravityProcess);
-    const fetch = vi.fn(async (url: string) => {
-      if (url === "https://www.googleapis.com/oauth2/v3/userinfo") return Response.json({ email: "person@example.test", email_verified: true });
-      throw new Error("Unexpected network request");
-    });
+    const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
 
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.outcome).toBeDefined(), { timeout: 5_000 });
     expect(login.outcome).toBe(mode === "valid" ? "success" : "failure");
     await vi.waitFor(() => expect(setup.close).toHaveBeenCalledOnce(), { timeout: 5_000 });
-    expect(fetch).toHaveBeenCalledTimes(mode === "valid" ? 1 : 0);
+    expect(fetch).not.toHaveBeenCalled();
     if (mode === "valid") {
       expect(login.authorizationUrl).toBe(authorizationUrl);
       expect(JSON.parse(await readFile(join(home, "antigravity-acp", "acp_token.json"), "utf8")).refresh_token).toBe("synthetic-refresh-token");

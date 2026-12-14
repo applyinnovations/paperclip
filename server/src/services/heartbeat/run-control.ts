@@ -414,6 +414,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       input.providerResourceDisposition,
       status,
     );
+    const [unused] = leaseOwnerRun?.runtimeMode === "native" && status === "failed"
+      ? await db.select({ issueId: heartbeatRuns.nativeIssueId,
+        workspaceId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSyncReleasedUnchanged,workspaceId}'` })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
+          eq(heartbeatRuns.status, "failed"),
+          sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSyncReleasedUnchanged,state}' = 'prepared'
+            AND NOT (${heartbeatRuns.runnerProfileJson} ? 'nativeWorkspaceSync')`))
+      : [];
+    if (unused) providerResourceDisposition = "destroy";
     let neverLaunched: boolean | undefined;
     const runnerNeverLaunched = async () => neverLaunched ??= leaseOwnerRun?.runtimeMode === "native"
       && isHeartbeatRunTerminalStatus(status) && await nativeRunNeverLaunchedRunner(db, input.runId, input.companyId);
@@ -542,6 +551,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
     if (isHeartbeatRunTerminalStatus(status) && (!releaseResult || releaseResult.errors.length > 0)) await defer("release_failed");
     else if (isHeartbeatRunTerminalStatus(status) && leaseOwnerRun?.runtimeMode === "native") await defer("release_skipped");
+    if (unused?.issueId && releaseResult && !releaseResult.errors.length) {
+      try {
+        const { removeUnusedBootstrapAttempt } = await import("../isolated-task-directory-retention.js");
+        await removeUnusedBootstrapAttempt(db, input.companyId, unused.issueId, input.runId, unused.workspaceId);
+      } catch (err) {
+        logger.warn({ err, runId: input.runId }, "Could not remove unused bootstrap attempt");
+      }
+    }
     if (cancelledRun && neverLaunched
       && readNativeWorkspaceSyncReference(cancelledRun.runnerProfileJson?.nativeWorkspaceSync)?.state === "prepared") {
       await settleUnchangedNativeWorkspace(db, input.runId, input.companyId).catch(() => {

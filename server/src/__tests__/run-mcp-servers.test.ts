@@ -480,6 +480,10 @@ describe("upstream token", () => {
     const [after] = servers({ ...GRAFANA, scope: "read:agent-telemetry read:logs" });
     expect(await cache.get(before)).toMatchObject({ token: "up-1" });
     expect(await cache.get(after)).toMatchObject({ token: "up-2" });
+    const [newClient] = servers({ ...GRAFANA, clientId: "new-client" });
+    expect(await cache.get(newClient)).toMatchObject({ token: "up-3" });
+    cache.invalidate(after, "up-2");
+    expect(await cache.get(after)).toMatchObject({ token: "up-4" });
     expect(await cache.get(before)).toMatchObject({ token: "up-1" });
   });
 });

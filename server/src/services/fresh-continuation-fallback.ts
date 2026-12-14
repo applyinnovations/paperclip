@@ -594,6 +594,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" ||
     hasRequiredWorkspaceRecovery(run.resultJson) ||
     holds.some(hold => isRestoreHold(hold) && readSystemRecovery(hold.evidence)?.state !== "complete");
+  if (input.trigger === "held_recovery" && run.errorCode === "runner_remote_provider_artifact_incompatible" && !personAsked)
+    return { kind: "person_owned", reason: run.errorCode };
   const isHardPersonOwnedCode =
     isPersonOwnedFailureCode(run.errorCode) && !STOP_CANCELLATION_ERROR_CODES.has(run.errorCode ?? "");
   const isPermanentFailureCode =

@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { isIssueExecutionStageApprovalPayload } from "@paperclipai/shared";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -58,7 +60,7 @@ import {
   BLOCKER_ATTENTION_MAX_DEPTH,
   BLOCKER_ATTENTION_MAX_NODES,
 } from "./issues.js";
-import { isChangesRequestedReviewHandoff, listPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
+import { isPendingHumanExecutionStage, listPendingExecutionStageApprovals } from "./execution-stage-approvals.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import { authorizationService, canActorReadApproval, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -79,6 +81,7 @@ import {
 import {
   blockingIssueMap,
   issueImageMap,
+  issueSummaryMap,
   loadIssueContextByIds,
   materializeAndReadQueueAndTriage,
   planDocumentMap,
@@ -1566,7 +1569,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         issueId: string;
         issue: Pick<IssueSubjectRow, "title"> | null;
       }>();
+      const pendingHumanStageIds = new Map<string, string>();
       const blockedOwnerByDedupKey = new Map<string, { id: string; identifier: string | null }>();
+      const wakeReasonByDedupKey = new Map<string, string>();
       const terminalBlockerStateByDedupKey = new Map<string, "stalled" | "needs_attention">();
 
       const add = (
@@ -2021,15 +2026,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         // (APP-761) and routes to its owner's manager when reachable (APP-2066);
         // its card waits until a human is needed or attempts run out.
         const terminalIds = [...terminalCandidates.keys()];
+        const stalledReviewIds = reviewRows.filter(row => reviewAttentionByIssueId.get(row.id)?.state === "stalled").map(row => row.id);
         const [terminalAutoWake, terminalRouting] = await Promise.all([
-          loadTerminalBlockerAutoWakeStates(db, companyId, terminalIds),
-          loadTerminalBlockerRouting(db, companyId, terminalIds),
+          loadTerminalBlockerAutoWakeStates(readDb, companyId, [...new Set([...terminalIds, ...stalledReviewIds])]),
+          loadTerminalBlockerRouting(readDb, companyId, terminalIds),
         ]);
         for (const [terminalIssueId, candidate] of terminalCandidates) {
           const autoWake = terminalAutoWake.get(terminalIssueId);
           if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake, terminalRouting.get(terminalIssueId))) continue;
           const dedupKey = `blocker:${terminalIssueId}`;
           const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake);
+          if (autoWakeWhyNow) wakeReasonByDedupKey.set(dedupKey, autoWakeWhyNow);
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, terminalIssueId);
             imageIssueIdByDedupKey.set(dedupKey, terminalIssueId);
@@ -2069,6 +2076,94 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }, { key: `blocked:${terminalIssueId}`, anchor: true });
         }
 
+        // A cancelled blocker never resolves its dependents (APP-1133). An agent
+        // owner is woken instead (`issue_blocker_cancelled`); a user-owned or
+        // unassigned dependent shows here at once, with no auto-wake hold.
+        const cancelledBlocker = alias(issues, "cancelled_blocker");
+        const cancelledBlockerEdges = await readDb
+          .select({
+            dependentId: issueRelations.relatedIssueId,
+            blockerId: cancelledBlocker.id,
+            blockerStatusVersion: cancelledBlocker.statusVersion,
+            blockerUpdatedAt: cancelledBlocker.updatedAt,
+          })
+          .from(issueRelations)
+          .innerJoin(cancelledBlocker, and(
+            eq(cancelledBlocker.id, issueRelations.issueId),
+            eq(cancelledBlocker.companyId, issueRelations.companyId),
+          ))
+          .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
+          .where(and(
+            eq(issueRelations.companyId, companyId),
+            eq(issueRelations.type, "blocks"),
+            eq(cancelledBlocker.status, "cancelled"),
+            notInArray(issues.status, ["done", "cancelled"]),
+            isNull(issues.hiddenAt),
+            isNull(issues.assigneeAgentId),
+            options.userId
+              ? or(isNull(issues.assigneeUserId), eq(issues.assigneeUserId, options.userId))
+              : isNull(issues.assigneeUserId),
+            readCondition,
+          ))
+          .orderBy(issueRelations.relatedIssueId, cancelledBlocker.id);
+        if (cancelledBlockerEdges.length > 0) {
+          const edgesByDependent = new Map<string, typeof cancelledBlockerEdges>();
+          for (const edge of cancelledBlockerEdges) {
+            const group = edgesByDependent.get(edge.dependentId);
+            if (group) group.push(edge);
+            else edgesByDependent.set(edge.dependentId, [edge]);
+          }
+          const summaries = await issueSummaryMap(readDb, companyId, [
+            ...edgesByDependent.keys(), ...cancelledBlockerEdges.map(edge => edge.blockerId),
+          ], readCondition, false, false);
+          for (const [dependentId, edges] of edgesByDependent) {
+            const dependent = summaries.get(dependentId);
+            if (!dependent) continue;
+            const readableBlockers = edges.map((edge) => summaries.get(edge.blockerId)).filter(
+              (summary): summary is IssueSummaryRow => Boolean(summary));
+            const labels = readableBlockers.map((summary) => summary.identifier ?? summary.title);
+            const unnamed = edges.length - readableBlockers.length;
+            const named = [...labels, ...(unnamed > 0 ? [`${unnamed} private ${unnamed === 1 ? "task" : "tasks"}`] : [])];
+            const firstBlocker = readableBlockers[0] ?? null;
+            const latestCancel = edges.reduce((latest, edge) => edge.blockerUpdatedAt > latest ? edge.blockerUpdatedAt : latest,
+              edges[0]!.blockerUpdatedAt);
+            const dedupKey = `blocker-cancelled:${dependentId}:${createHash("sha256")
+              .update(JSON.stringify(edges.map(edge => [edge.blockerId, edge.blockerStatusVersion]))).digest("hex")}`;
+            if (!summaryOnly) {
+              contextIssueIdByDedupKey.set(dedupKey, dependentId);
+              imageIssueIdByDedupKey.set(dedupKey, dependentId);
+            }
+            add(createItem({
+              companyId,
+              sourceKind: "blocker_attention",
+              subject: issueSubject(prefix, dependent),
+              whyNow: `Blocked by cancelled ${named.join(", ")}. Re-point it to the replacement, clear the blocker, or close this task.`,
+              decisionVerbs: decisionVerbs(
+                { id: "unblock", label: "Re-point", description: "Point this task at the issue that replaces the cancelled blocker, or clear the blocker." },
+                { id: "close", label: "Close", description: "Cancel this task, or mark it done, if it is no longer needed." },
+              ),
+              inlineResolvable: false,
+              entryRule: "open task without an agent owner lists a cancelled blocker",
+              exitRule: "The task stops listing a cancelled blocker, gets an agent owner, or closes.",
+              // A new cancel (another blocker, or the same one cancelled again) is a new card.
+              dedupKey,
+              severity: "high",
+              activityAt: toIso(latestCancel),
+              createdAt: toIso(dependent.createdAt),
+              updatedAt: toIso(dependent.updatedAt),
+              relatedIssue: firstBlocker ? issueSubject(prefix, firstBlocker) : null,
+              ...issueContext(dependent),
+              detail: {
+                kind: "blocker",
+                blockingIssue: firstBlocker
+                  ? { id: firstBlocker.id, identifier: firstBlocker.identifier, title: firstBlocker.title }
+                  : null,
+                images: [],
+              },
+            }), { issueId: dependentId }, { content: { dedupKey }, since: latestCancel });
+          }
+        }
+
         for (const review of reviewRows) {
           const state = parseIssueExecutionState(review.executionState);
           const currentParticipant = state?.status === "pending" ? state.currentParticipant : null;
@@ -2076,6 +2171,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const pendingApprovalId = pendingApprovalByIssueId.get(review.id) ?? null;
           const reviewAttention = reviewAttentionByIssueId.get(review.id);
           const stalled = reviewAttention?.state === "stalled";
+          // A stalled review can also be the terminal blocker. Do not
+          // surface a duplicate escalation during its automatic wake.
+          const reviewWake = stalled ? terminalAutoWake.get(review.id) : undefined;
+          if (!hasHumanParticipant && !review.assigneeUserId && !pendingApprovalId &&
+            terminalBlockerAutoWakeHoldsCard(reviewWake)) continue;
           if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
             hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
           const issue = summaryOnly ? review : getExecutionIssue(review.id);
@@ -2085,6 +2185,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             contextIssueIdByDedupKey.set(dedupKey, review.id);
             imageIssueIdByDedupKey.set(dedupKey, review.id);
           }
+          const humanStage = !stalled && !summaryOnly ? isPendingHumanExecutionStage(review) : null;
+          if (humanStage) pendingHumanStageIds.set(review.id, humanStage.stageId);
           // A stalled review carries no interaction/approval/monitor to open, so
           // it is resolved in-row with the three review verbs (PAP-16080 §4.4).
           // Covered reviews still deep-link — their real action lives elsewhere
@@ -2097,7 +2199,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               ? { ...reviewSubject, metadata: { ...reviewSubject.metadata, reviewAttentionState: "stalled" } }
               : reviewSubject,
             whyNow: stalled
-              ? "Issue is in review without a maintained reviewer, interaction, approval, monitor, run, wake, or recovery path."
+              ? [terminalBlockerAutoWakeWhyNow(reviewWake), "Issue is in review without a maintained reviewer, interaction, approval, monitor, run, wake, or recovery path."].filter(Boolean).join(" ")
               : pendingApprovalId
               ? "Issue is in review with a linked pending approval."
               : hasHumanParticipant
@@ -2633,6 +2735,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           item.whyNow = state === "needs_attention"
             ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
             : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          const wakeReason = wakeReasonByDedupKey.get(item.dedupKey);
+          if (wakeReason) item.whyNow = `${wakeReason} ${item.whyNow}`;
           if (item.detail?.kind === "blocker") {
             item.detail = { ...item.detail, blockedTaskCount };
           }
@@ -2709,6 +2813,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             }
           }
 
+          // Project only readable human stages on the returned page. The
+          // stage may have advanced since the initial review query.
+          const pageStageIds = items.flatMap(item =>
+            item.sourceKind === "review" && pendingHumanStageIds.has(item.subject.id) ? [item.subject.id] : []);
           const uniqueAgentIds = [...new Set(pageAgentIds)];
           const [
             contextByIssueId,
@@ -2717,6 +2825,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             pageBlockingMap,
             agentNameById,
             examples,
+            stageApprovals,
           ] = await Promise.all([
             pageContextIssueIds.length > 0
               ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition)
@@ -2751,10 +2860,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                     inArray(decisionTrainingExamples.sourceId, trainable.map((entry) => entry.sourceId)),
                   ))
               : Promise.resolve([] as Array<{ id: string; sourceKind: string; sourceId: string }>),
+            pageStageIds.length
+              ? listPendingExecutionStageApprovals(readDb, companyId, { readCondition, issueIds: pageStageIds })
+              : [],
             // "Transferred by @x" on cards that reached their viewer via transfer.
             attachTransferredBy(readDb, companyId, items),
           ]);
 
+          const approvalByIssue = new Map(stageApprovals.map(approval => [approval.payload.issueId, approval]));
           const exampleBySource = new Map(examples.map((row) => [`${row.sourceKind}:${row.sourceId}`, row.id]));
           for (const item of items) {
             const contextIssueId = contextIssueIdByDedupKey.get(item.dedupKey);
@@ -2764,6 +2877,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 item.project = ctx.project;
                 item.workspace = ctx.workspace;
               }
+            }
+            const approval = item.sourceKind === "review" ? approvalByIssue.get(item.subject.id) : undefined;
+            if (approval && isIssueExecutionStageApprovalPayload(approval.payload) &&
+              approval.payload.stageId === pendingHumanStageIds.get(item.subject.id)) {
+              item.inlineResolvable = true;
+              item.subject.metadata = {
+                ...item.subject.metadata,
+                executionStageApprovalId: approval.id,
+                executionStageApproval: approval,
+              };
+              item.detail = genericDetail(approval.payload.latestReview?.body ?? approval.payload.description ?? item.subject.title, []);
             }
             const interactionMeta = interactionDetailMetaByDedupKey.get(item.dedupKey);
             if (interactionMeta) {

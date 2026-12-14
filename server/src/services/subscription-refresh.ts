@@ -13,6 +13,9 @@ const REFRESH_MS = 6 * 60 * 60 * 1000;
 
 /** Cached metadata refresh only. Never exchanges tokens or blocks a run/page on a provider. */
 export function refreshSubscriptionConnection(db: Db, input: SubscriptionConnection, id: string, request: typeof fetch = fetch): Promise<void> {
+  // Consumer sessions report usage through their official runtime. Never
+  // query an OAuth profile or reuse its bearer to verify billing identity.
+  if (input.provider !== "xai") return Promise.resolve();
   let active = jobs.get(db);
   if (!active) jobs.set(db, active = new Map());
   const existing = active.get(id);

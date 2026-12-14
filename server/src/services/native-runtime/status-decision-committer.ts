@@ -89,7 +89,7 @@ import {
   finalStageApprovalOutcome,
   parseIssueExecutionState,
 } from "../issue-execution-policy.js";
-import { executionStageApprovalByRun } from "./execution-stage-approval.js";
+import { executionStageApprovalByRun, executionStageApprovedByRun } from "./execution-stage-approval.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -1738,6 +1738,18 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/** Whether the run recorded the final-stage approval on the task's current state (unlocked read). */
+async function runRecordedFinalStageApproval(db: Db, input: { companyId: string; issueId: string; runId: string }) {
+  const [row] = await db.select({ agentId: heartbeatRuns.agentId, executionState: issues.executionState })
+    .from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+    .limit(1);
+  if (!row?.agentId) return false;
+  return executionStageApprovedByRun(db, { id: input.runId, companyId: input.companyId, agentId: row.agentId },
+    { id: input.issueId, executionState: row.executionState });
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1773,6 +1785,11 @@ export async function commitNativeStatusDecision(input: {
     resultId: string;
     gateId: string;
   };
+  /**
+   * The caller found that this run recorded the final-stage approval that
+   * closes the task. A hint only: it is re-verified under the issue lock.
+   */
+  executionStageApprovedByRun?: boolean;
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -1788,7 +1805,11 @@ export async function commitNativeStatusDecision(input: {
     throw new Error("native_provider_failure_owner_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
-  if (input.decision.statusAction === "done") {
+  // A stage reviewer closing the task with its own recorded final-stage
+  // approval delivered the review, not the implementer's pull request or files.
+  const closesByOwnStageApproval = input.decision.statusAction === "done" &&
+    (input.executionStageApprovedByRun ?? await runRecordedFinalStageApproval(input.db, input));
+  if (input.decision.statusAction === "done" && !closesByOwnStageApproval) {
     try { verifiedMergedPullRequests = await verifyNativePullRequestCompletion(input.db, input); }
     catch (error) {
       if (error instanceof NativePullRequestCompletionError) throw new NativeStatusRaceError();
@@ -2005,7 +2026,12 @@ export async function commitNativeStatusDecision(input: {
         completionReviewStageEntry(issue, originRun?.agentId ?? "").kind !== "none") {
       throw new NativeStatusRaceError();
     }
-    if (input.decision.statusAction === "done") {
+    // Re-verify the stage approval under the issue lock; a concurrent change
+    // falls through to the deliverable checks and fails closed.
+    const lockedStageApproved = closesByOwnStageApproval && Boolean(originRun?.agentId &&
+      await executionStageApprovedByRun(tx as unknown as Db,
+        { id: input.runId, companyId: input.companyId, agentId: originRun.agentId }, issue));
+    if (input.decision.statusAction === "done" && !lockedStageApproved) {
       try {
         const [saved] = await tx.select({ context: heartbeatRuns.contextSnapshot, receipts: heartbeatRuns.resultJson,
           envelope: nativeRunResults.resultJson }).from(heartbeatRuns)

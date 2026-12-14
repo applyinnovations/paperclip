@@ -23,8 +23,8 @@ describe.skipIf(!support.supported)("native completion with a configured review 
   }, 90_000);
   afterAll(async () => { await temporary?.cleanup(); });
 
-  type Options = { stage?: "user" | "agent"; monitor?: boolean; liveCycleWithRemovedStage?: boolean; unprovenEvidence?: boolean; earlyReview?: boolean;
-    beforeFinish?: (runId: string, result: PrpStructuredRunResult) => Promise<void> };
+  type Options = { stage?: "user" | "agent"; requireReviewedSha?: boolean; monitor?: boolean; liveCycleWithRemovedStage?: boolean; unprovenEvidence?: boolean; earlyReview?: boolean;
+    beforeFinish?: (runId: string, result: PrpStructuredRunResult, reviewerAgentId: string) => Promise<void> };
   async function finishVerifiedDone(options: Options = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const reviewerId = `reviewer-${randomUUID()}`, reviewerAgentId = randomUUID(), stageId = randomUUID();
@@ -36,7 +36,7 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     const nextCheckAt = new Date(Date.now() + 3_600_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Build the site", status: "in_progress", assigneeAgentId: agentId,
       ...(options.stage || options.liveCycleWithRemovedStage ? { executionPolicy: { mode: "normal", commentRequired: true,
-        stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [participant] }],
+        stages: [{ id: stageId, type: "review", approvalsNeeded: 1, participants: [participant], requireReviewedSha: options.requireReviewedSha }],
         ...(options.monitor ? { monitor: { nextCheckAt: nextCheckAt.toISOString(), notes: "Check the deploy.", scheduledBy: "assignee" } } : {}) } } : {}),
       ...(options.monitor ? { monitorNextCheckAt: nextCheckAt } : {}),
       ...(options.liveCycleWithRemovedStage ? { executionState: { status: "changes_requested", currentStageId: randomUUID(), currentStageIndex: 0,
@@ -71,7 +71,7 @@ describe.skipIf(!support.supported)("native completion with a configured review 
         criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }] as never,
         remainingWork: [{ description: "Build the pages after the layout review", blocksCompletion: true }] },
       attentionRequests: [{ kind: "review", summary: "Riley: review the layout before I build the pages.", ownerClass: "human" }] } : result;
-    if (options.beforeFinish) await options.beforeFinish(runId, reported);
+    if (options.beforeFinish) await options.beforeFinish(runId, reported, reviewerAgentId);
     const identity = { companyId, agentId, issueId, runId };
     const port = new PaperclipControlPlanePort(db, { ...identity, sessionId, completionContractId: contractId,
       completionContractSha256: contractSha256, sourceInstanceId: runnerId, controlPlaneSourceInstanceId: randomUUID() });
@@ -105,6 +105,62 @@ describe.skipIf(!support.supported)("native completion with a configured review 
       expect(r.task.status).toBe("in_review");
       expect(r.decisions.map(row => row.reasonCode)).toEqual(["execution_stage_review_required"]);
       expect(lookup).not.toHaveBeenCalled();
+    } finally { resolve.mockRestore(); }
+  });
+
+  it.each([
+    ["agent", true, "stored"],
+    ["agent", false, "none"],
+    ["user", true, "stored"],
+    ["user", true, "none"],
+    ["user", false, "stored"],
+    ["user", false, "artifact"],
+  ] as const)("corrects incomplete reports before %s review (SHA %s, PR %s)", async (stage, requireReviewedSha, pr) => {
+    const lookup = vi.fn().mockResolvedValue("open");
+    const resolve = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(lookup);
+    try {
+      const r = await finishVerifiedDone({ stage, requireReviewedSha, beforeFinish: async (runId, result, reviewerAgentId) => {
+        const url = "https://github.com/example/project/pull/42";
+        if (pr === "stored") {
+          const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+          await db.insert(issueWorkProducts).values({ companyId: run.companyId, issueId: run.nativeIssueId!,
+            type: "pull_request", provider: "github", title: "Implementation", status: "ready_for_review", url });
+        }
+        const incomplete: PrpStructuredRunResult = {
+          ...result,
+          artifacts: pr === "artifact" ? [{ kind: "pull_request", ref: url }] : [],
+          completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
+            criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
+            remainingWork: [{ description: "Obtain Code Reviewer approval on the green head and verify PR merged", blocksCompletion: true }] },
+          attentionRequests: [stage === "agent"
+            ? { kind: "review", ownerClass: "agent", targetAgentId: reviewerAgentId, summary: "Review the implementation." }
+            : { kind: "review", ownerClass: "human", summary: "Review the implementation." }],
+        };
+        for (const reportedWorkDisposition of ["needs_review", "done"] as const) {
+          await expect(nativeCompletionFeedback(db, runId, { ...incomplete, reportedWorkDisposition }))
+            .rejects.toThrow(/configured review stage with its own reviewer.*objectiveSatisfied: true.*attentionRequests: \[\]/);
+        }
+        if (pr === "stored") {
+          await expect(nativeCompletionFeedback(db, runId, { ...incomplete, attentionRequests: [] }))
+            .rejects.toThrow("configured review stage with its own reviewer");
+          await expect(nativeCompletionFeedback(db, runId, { ...incomplete, verification: [{ commandOrCheck: "Tests", status: "failed" }] }))
+            .rejects.toThrow("The done report includes unfinished work");
+          await expect(nativeCompletionFeedback(db, runId, { ...incomplete, reportedWorkDisposition: "needs_review",
+            attentionRequests: [{ kind: "approval", ownerClass: "human", summary: "Approve the service call." }] }))
+            .resolves.not.toContain("configured review stage");
+        }
+        expect(await nativeCompletionFeedback(db, runId, result)).toContain("configured review stage starts");
+      } });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(r.task.status).toBe("in_review");
+      expect(r.task.executionState).toMatchObject({ status: "pending", currentStageId: r.stageId });
+      if (requireReviewedSha) expect(r.task.executionPolicy).toMatchObject({ stages: [{ requireReviewedSha: true }] });
+      if (stage === "agent") {
+        expect(r.task.executionState).toMatchObject({ currentParticipant: { type: "agent", agentId: r.reviewerAgentId } });
+        expect(r.wakes.filter(wake => wake.reason === "execution_review_requested"))
+          .toEqual([expect.objectContaining({ agentId: r.reviewerAgentId, status: "queued" })]);
+      }
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, r.issueId))).toEqual([]);
     } finally { resolve.mockRestore(); }
   });
 
@@ -210,6 +266,10 @@ describe.skipIf(!support.supported)("native completion with a configured review 
 
   it("keeps the review request path for a review needed before the work can continue", async () => {
     await finishVerifiedDone({ stage: "user", beforeFinish: async (runId, result) => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await db.insert(issueWorkProducts).values({ companyId: run.companyId, issueId: run.nativeIssueId!,
+        type: "pull_request", provider: "github", title: "Previous implementation", status: "archived",
+        url: "https://github.com/example/project/pull/41" });
       const early = { ...result, reportedWorkDisposition: "needs_review" as const,
         completionClaim: { ...result.completionClaim, objectiveSatisfied: false,
           remainingWork: [{ description: "Build the pages after the layout review", blocksCompletion: true }] },

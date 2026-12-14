@@ -442,7 +442,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
 
       process.env.PAPERCLIP_AUTH_OIDC_ISSUER = rotated.issuer;
       const api = app();
-      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
       const signIn = await request(api).post("/api/auth/sign-in/social").set("origin", ORIGIN)
         .send({ provider: "oidc", callbackURL: "/", disableRedirect: true });
       expect(signIn.status).not.toBe(200);
@@ -467,7 +467,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       await db.insert(authAccounts).values({ id: "legacy-account", userId: "legacy-user", providerId: "oidc",
         accountId: "person-subject", issuer: rotated.issuer, createdAt: now, updatedAt: now });
       const api = app();
-      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect((await request(api).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
       expect(await oidcIssuers()).toEqual([rotated.issuer]);
     });
 
@@ -481,7 +481,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       expect(await oidcIssuers()).toEqual([provider.issuer]);
 
       process.env.PAPERCLIP_AUTH_OIDC_ISSUER = rotated.issuer;
-      expect((await request(app()).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect((await request(app()).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
       expect(await oidcIssuers()).toEqual([provider.issuer]);
     });
 
@@ -495,7 +495,7 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
       Object.assign(rotated.state, { sub: "person-subject", email: "person@example.test", emailVerified: true });
       const b = app();
       // B is refused at startup, before any account exists: it never serves the provider ID.
-      expect((await request(b).get("/api/auth/oidc/provider")).body).toEqual({ provider: null });
+      expect((await request(b).get("/api/auth/oidc/provider")).body).toEqual({ provider: null, unavailable: true });
       const bSignIn = await request(b).post("/api/auth/sign-in/social").set("origin", ORIGIN)
         .send({ provider: "oidc", callbackURL: "/", disableRedirect: true });
       expect(bSignIn.body.url).toBeUndefined();
@@ -694,7 +694,8 @@ run("OIDC through Better Auth and migrated PostgreSQL", () => {
         .send({ provider: "oidc", callbackURL: "/invite/test-invite", disableRedirect: true });
       expect(refused.status).toBe(503);
       expect(refused.body.message).toBe("The sign-in provider is unavailable. Try again in a moment.");
-      expect(await db.select().from(authVerifications)).toHaveLength(0);
+      // The durable issuer binding is not an OAuth sign-in attempt.
+      expect(await oauthStates()).toHaveLength(0);
       // Password sign-in stays off while the provider is down.
       expect((await request(api).post("/api/auth/sign-in/email").set("origin", ORIGIN)
         .send({ email: "person@example.test", password: PASSWORD })).status).toBe(403);

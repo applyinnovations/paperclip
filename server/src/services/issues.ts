@@ -8747,11 +8747,11 @@ export function issueService(db: Db) {
       if (touchedByUserId && !participationCandidates) {
         conditions.push(touchedByUserCondition(companyId, touchedByUserId));
       }
-      if (inboxArchivedByUserId && !participationCandidates) {
-        conditions.push(
-          inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
-          inboxActiveForUserCondition(companyId, inboxArchivedByUserId),
-        );
+      if (inboxArchivedByUserId) {
+        // The participation query handles archive visibility itself. Both
+        // paths must remove inactive terminal issues before sorting/paging.
+        if (!participationCandidates) conditions.push(inboxVisibleForUserCondition(companyId, inboxArchivedByUserId));
+        conditions.push(inboxActiveForUserCondition(companyId, inboxArchivedByUserId));
       }
       if (unreadForUserId) {
         conditions.push(unreadForUserCondition(companyId, unreadForUserId));

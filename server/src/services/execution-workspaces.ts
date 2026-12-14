@@ -13,7 +13,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { currentWorkspaceSourceSignal, workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { withWorkspaceSweep, workspaceSweepSkip, currentWorkspaceSourceSignal, workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
@@ -3766,7 +3766,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => withWorkspaceSweep(async () => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -3964,6 +3964,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
 
       for (const candidate of candidates) {
         signal?.throwIfAborted();
+        try {
         let workspace = await releaseEndedTerminalHold(candidate.workspace);
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
@@ -4184,6 +4185,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4457,6 +4459,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4593,6 +4596,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
+          if (workspaceSweepSkip(error)) throw error;
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
           const failure = error instanceof Error ? error.message : String(error);
@@ -4616,6 +4620,14 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             details: { sourceIssueId: archived.sourceIssueId, failure },
           });
         }
+        } catch (error) {
+          signal?.throwIfAborted();
+          const reason = workspaceSweepSkip(error);
+          if (!reason) throw error;
+          result.skippedRace += 1;
+          terminalWorkspaceDeadlines.set(candidate.workspace.id, now().getTime() + 60_000);
+          logger.info({ executionWorkspaceId: candidate.workspace.id, reason }, "Skipped terminal workspace");
+        }
       }
       if (rotationCompleted && completedRotationStartedAt !== null) {
         for (const [key, at] of terminalHoldResets) if (at < completedRotationStartedAt) terminalHoldResets.delete(key);
@@ -4632,7 +4644,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
       } finally {
         terminalSweepInProgress = false;
       }
-    },
+    }),
 
     /**
      * Retry local `cleanup_failed` workspaces. A cleanup can fail for reasons
