@@ -1,3 +1,4 @@
+import { isRetainedFileHold } from "./workspace-recovery-fallback-discovery.js";
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
@@ -41,7 +42,7 @@ export async function rearmExhaustedCapturePolicy(db: Db, input: WorkspaceRecove
     const system = readSystemRecovery(action.evidence);
     if (!system || system.generationId !== observed.generationId || system.revision !== observed.revision
       || !isCapturePolicyRearmable(system) || system.sourceRunId !== run.id) return null;
-    if (!["active", "escalated"].includes(action.status)
+    if ((!["active", "escalated"].includes(action.status) && !isRetainedFileHold(action))
       || action.evidence.runId !== run.id || action.evidence.executionReconciliation || action.evidence.retainedSourceFallback) return null;
     // Nothing still executes or finalizes the source run. The new attempt
     // still proves the sandbox stop itself before it reads any file.

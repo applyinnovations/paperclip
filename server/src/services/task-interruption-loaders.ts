@@ -323,6 +323,9 @@ export type RetryDependencies = {
 };
 
 export type BatchedRecoveryActionRow = {
+  actionId: string;
+  stopProofRecovery: unknown;
+  pendingFallback: boolean;
   sourceIssueId: string;
   status: string;
   cause: string;
@@ -391,6 +394,10 @@ export async function loadBatchedRecoveryActions(
   ].filter((predicate): predicate is SQL => predicate !== undefined);
 
   return db.select({
+    actionId: issueRecoveryActions.id,
+    pendingFallback: sql<boolean>`jsonb_typeof(${issueRecoveryActions.evidence}#>'{retainedSourceFallbackCheck,nextCheckAt}') = 'number'
+      and ${issueRecoveryActions.evidence}#>>'{retainedSourceFallbackCheck,generationId}' = ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'`,
+    stopProofRecovery: sql<unknown>`${issueRecoveryActions.evidence}->'stopProofRecovery'`,
     sourceIssueId: issueRecoveryActions.sourceIssueId,
     status: issueRecoveryActions.status,
     cause: issueRecoveryActions.cause,

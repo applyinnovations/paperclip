@@ -15,7 +15,7 @@ import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
-import { readSystemRecovery } from "./system-recovery-state.js";
+import { isCapturePolicyRearmable, isExhaustedStopProofWait, readSystemRecovery, stopProofRearmsSpent } from "./system-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -905,8 +905,15 @@ export async function taskInterruptionPresentations(
         agentAdapter: run.agentAdapter ?? "unknown" });
     }
   }
+  const spentHolds = new Set(recoveryRows.flatMap(row => {
+    if (row.systemRecoveryState !== "exhausted" || row.hasExecutionReconciliation || row.pendingFallback
+      || (row.workspaceOwnerRecoveryState === "operator_required" && !row.hasWorkspaceOwnerStop)) return [];
+    const state = readSystemRecovery({ systemRecovery: row.systemRecovery });
+    if (!state || isCapturePolicyRearmable(state) || (isExhaustedStopProofWait(state) && !stopProofRearmsSpent(row))) return [];
+    return [row.actionId];
+  }));
   const offered = [...result].flatMap(([issueId, presentation]) =>
-    presentation?.canRetry && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
+    (presentation?.canRetry || presentation?.retryWait?.reason === "workspace_repair_required") && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
   if (offered.length) {
     await observe(
       "restore_holds",
@@ -920,7 +927,11 @@ export async function taskInterruptionPresentations(
           if (!presentation || !blocker || blocker.canRetry) continue;
           presentation.canRetry = false;
           delete presentation.retryAction;
-          if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
+          if (blocker.recoveryActionId && spentHolds.has(blocker.recoveryActionId) && blocker.workspaceRecovery?.status === "blocked"
+            && (!presentation.retryWait || presentation.retryWait.reason === "workspace_repair_required")) {
+            presentation.retryWait = { reason: "workspace_recovery_exhausted",
+              message: "Automatic recovery has ended. Contact support to reconcile the previous run before continuing." };
+          } else if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
             presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
         }
       },
