@@ -16477,6 +16477,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       "reassigned",
       "revoked_destination",
       "malformed_source",
+      "interaction_without_wake",
       "pending_interaction",
       "pending_approval",
     ] as const)(
@@ -16558,24 +16559,26 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             })
             .where(eq(heartbeatRuns.id, f.runId));
         }
-        if (mode === "pending_interaction")
+        const waitId = randomUUID();
+        if (mode === "pending_interaction" || mode === "interaction_without_wake")
           await db
             .insert(issueThreadInteractions)
             .values({
+              id: waitId,
               companyId: f.companyId,
               issueId: f.issueId,
               kind: "request_confirmation",
               status: "pending",
+              continuationPolicy: mode === "pending_interaction" ? "wake_assignee" : "none",
               sourceRunId: f.runId,
               createdByUserId: "responsible-user",
               payload: { version: 1, prompt: "Review before continuing" },
             });
         if (mode === "pending_approval") {
-          const approvalId = randomUUID();
           await db
             .insert(approvals)
             .values({
-              id: approvalId,
+              id: waitId,
               companyId: f.companyId,
               type: "hire_agent",
               status: "pending",
@@ -16584,7 +16587,23 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
             });
           await db
             .insert(issueApprovals)
-            .values({ companyId: f.companyId, issueId: f.issueId, approvalId });
+            .values({ companyId: f.companyId, issueId: f.issueId, approvalId: waitId });
+        }
+        if (mode === "pending_approval" || mode === "pending_interaction") {
+          // The separate human decision owns the next wake even if the chat
+          // receipt is stale. Once resolved, the stale receipt cannot protect it.
+          await db.update(issueComments).set({ body: "Updated request", updatedAt: new Date() })
+            .where(eq(issueComments.id, f.commentId));
+          const held = await heartbeatService(db).reconcileStrandedAssignedIssues();
+          expect(held.escalated).toBe(0);
+          expect(held.continuationRequeued).toBe(0);
+          expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("in_progress");
+          if (mode === "pending_approval") {
+            await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, waitId));
+          } else {
+            await db.update(issueThreadInteractions).set({ status: "accepted" })
+              .where(eq(issueThreadInteractions.id, waitId));
+          }
         }
         const result =
           await heartbeatService(db).reconcileStrandedAssignedIssues();
