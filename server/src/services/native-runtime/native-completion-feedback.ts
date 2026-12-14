@@ -12,7 +12,8 @@ import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
 import { configuredReviewGuidance } from "./configured-review-guidance.js";
-import { completionReviewStageEntry, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
+import { completionReviewStageEntry, isActiveIntermediateExecutionStage, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
+import { executionStageDecisionByRun } from "./execution-stage-approval.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -261,8 +262,13 @@ export async function nativeCompletionFeedback(
     // itself. A finish report cannot record that decision, so accepting it
     // would leave the stage pending with nobody left to decide it.
     const stageType = typeof stage.currentStageType === "string" ? stage.currentStageType : "review";
+    // A later required stage owns completion, so `status: "done"` would be
+    // refused; the stage decision alone hands the task to that stage.
+    const approveInstruction = isActiveIntermediateExecutionStage(issue.executionPolicy, issue.executionState)
+      ? `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"decision":"approve","comment":"<your decision and the evidence you checked>"} (omit "status" because another required stage follows this one), then report this run with paperclip_finish. `
+      : `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"status":"done","comment":"<your decision and the evidence you checked>"}, then report this run with paperclip_finish. `;
     throw new Error(`You are the active ${stageType} participant on this task. A finish report does not record your ${stageType} decision, so this report was not accepted. ` +
-      `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"status":"done","comment":"<your decision and the evidence you checked>"}, then report this run with paperclip_finish. ` +
+      approveInstruction +
       "To request changes, or if you cannot decide, report the required changes or the concrete blocker with paperclip_block.");
   }
   if (["done", "cancelled"].includes(issue.status)) {
@@ -276,12 +282,24 @@ export async function nativeCompletionFeedback(
   })) {
     throw new Error("First-task proposal requires a persisted human decision before completing onboarding. The opening answer supplies scope, not approval. Present the proposal and keep this task in_review until the human accepts or rejects it; acknowledge a rejection without executing that work.");
   }
-  const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
-  const objective = typeof continuation?.objective === "string"
-    ? continuation.objective : [issue.title, issue.description].filter(Boolean).join("\n");
-  await validateNativeDeliverableEvidence(db, { companyId: run.companyId, issueId: issue.id, runId,
-    objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
-    enteringConfiguredReview: reviewStage }, result);
+  // A stage reviewer that already recorded its decision has delivered its
+  // review; the deliverable belongs to the implementer, and routing belongs to
+  // the stage owner or the next configured stage.
+  const recordedStageDecision = await executionStageDecisionByRun(db, run, issue);
+  if (recordedStageDecision && result.reportedWorkDisposition === "needs_review" &&
+      signals.actionableAttentionRequests.some(request => request.ownerClass === "human")) {
+    throw new Error(`Your ${recordedStageDecision.stageType} decision on this task is already recorded. ` +
+      "The configured execution policy now routes the task: the stage owner or the next review/approval stage decides what happens next, so do not request a separate human review or approval. " +
+      'Report this run with paperclip_finish using reportedWorkDisposition "done" and attentionRequests [], and describe the decision you recorded.');
+  }
+  if (!recordedStageDecision) {
+    const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
+    const objective = typeof continuation?.objective === "string"
+      ? continuation.objective : [issue.title, issue.description].filter(Boolean).join("\n");
+    await validateNativeDeliverableEvidence(db, { companyId: run.companyId, issueId: issue.id, runId,
+      objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
+      enteringConfiguredReview: reviewStage }, result);
+  }
   if (result.reportedWorkDisposition === "done") {
     const quality = await readRequiredQualityReview(db, issue);
     if (!quality.satisfied) throw new Error(`Required human quality review is incomplete: ${JSON.stringify(quality.missing)}. Read each existing review and preserve approved unchanged outputs. For missing or revised outputs call request_human_input with a concise confirmation payload.qualityReview:{key} (or item_verdicts items with qualityReview:{key}), payload.target with the exact current output, top-level resolverPolicy:human_only and continuationPolicy:wake_assignee, and payload.supersedeOnUserComment:false. Do not omit payload or its bindings after a validation error. Wait for its recorded response; do not report done, create a generic completion review, or treat plan acceptance/file presence as quality approval.`);

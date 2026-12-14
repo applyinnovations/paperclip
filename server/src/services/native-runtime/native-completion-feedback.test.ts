@@ -12,6 +12,7 @@ import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletio
 import { workProductService } from "../work-products.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { executionStageApprovedByRun } from "./native-run-finalizer.js";
+import { executionStageDecisionByRun } from "./execution-stage-approval.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
@@ -328,6 +329,126 @@ describe("native final-response feedback", () => {
     expect(await executionStageApprovedByRun(db, run, { id: value.issueId, executionState: { ...completed, status: "pending" } })).toBe(false);
     expect(await executionStageApprovedByRun(db, run, { id: value.issueId, executionState: { ...completed, lastDecisionOutcome: "changes_requested" } })).toBe(false);
     expect(await executionStageApprovedByRun(db, run, { id: value.issueId, executionState: { ...completed, lastDecisionId: randomUUID() } })).toBe(false);
+  });
+  it("sends an intermediate-stage participant to record its approval without a status", async () => {
+    const value = await fixture(), reviewStageId = randomUUID(), approvalStageId = randomUUID(), otherAgentId = randomUUID();
+    await db.insert(agents).values({ id: otherAgentId, companyId: value.companyId, name: "Implementer", adapterType: "paperclip_runner", status: "active" });
+    const reviewStage = { id: reviewStageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: value.agentId }] };
+    const approvalStage = { id: approvalStageId, type: "approval", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "user", userId: "board-user" }] };
+    const pending = { status: "pending", currentStageId: reviewStageId, currentStageIndex: 0, currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: value.agentId }, returnAssignee: { type: "agent", agentId: otherAgentId },
+      completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null };
+    await db.update(issues).set({ status: "in_review", executionState: pending,
+      executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage, approvalStage] } }).where(eq(issues.id, value.issueId));
+    const intermediate = await nativeCompletionFeedback(db, value.runId, done).then(() => "", (error: Error) => error.message);
+    expect(intermediate).toContain('{"decision":"approve","comment":"<your decision and the evidence you checked>"}');
+    expect(intermediate).toContain('omit "status"');
+    expect(intermediate).not.toContain('"status":"done"');
+    // The final stage keeps the status-based approval.
+    await db.update(issues).set({ executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage] } }).where(eq(issues.id, value.issueId));
+    const final = await nativeCompletionFeedback(db, value.runId, done).then(() => "", (error: Error) => error.message);
+    expect(final).toContain('{"status":"done","comment":"<your decision and the evidence you checked>"}');
+    expect(final).not.toContain('"decision":"approve"');
+  });
+  describe("after a stage reviewer recorded its decision", () => {
+    const objective = "Fix the export. Export the results as a CSV.";
+    // The reviewer (value.agentId) recorded a decision with its run; the
+    // implementer's run registered an open PR and the objective asks for a file.
+    async function reviewed(stages: "single" | "two") {
+      const value = await fixture(), implementerAgentId = randomUUID(), implementerRunId = randomUUID();
+      const reviewStageId = randomUUID(), approvalStageId = randomUUID(), decisionId = randomUUID();
+      await db.insert(agents).values({ id: implementerAgentId, companyId: value.companyId, name: "Implementer", adapterType: "paperclip_runner", status: "active" });
+      await db.insert(heartbeatRuns).values({ id: implementerRunId, companyId: value.companyId, agentId: implementerAgentId, nativeIssueId: value.issueId,
+        status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: value.issueId } });
+      await db.insert(issueExecutionDecisions).values({ id: decisionId, companyId: value.companyId, issueId: value.issueId, stageId: reviewStageId,
+        stageType: "review", actorAgentId: value.agentId, outcome: "approved", body: "Approved: verified.", createdByRunId: value.runId });
+      await db.insert(issueWorkProducts).values({ companyId: value.companyId, issueId: value.issueId, createdByRunId: implementerRunId,
+        type: "pull_request", provider: "github", title: "Export fix", url: "https://github.com/example/project/pull/7", status: "active" });
+      const reviewStage = { id: reviewStageId, type: "review", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "agent", agentId: value.agentId }] };
+      const approvalStage = { id: approvalStageId, type: "approval", approvalsNeeded: 1, participants: [{ id: randomUUID(), type: "user", userId: "board-user" }] };
+      const returnAssignee = { type: "agent", agentId: implementerAgentId };
+      await db.update(issues).set(stages === "single" ? {
+        description: objective, status: "in_review",
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage] },
+        executionState: { status: "completed", currentStageId: null, currentParticipant: null, returnAssignee, completedStageIds: [reviewStageId],
+          lastDecisionId: decisionId, lastDecisionOutcome: "approved", completionRequested: true },
+      } : {
+        description: objective, status: "in_review", assigneeAgentId: null, assigneeUserId: "board-user",
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage, approvalStage] },
+        executionState: { status: "pending", currentStageId: approvalStageId, currentStageIndex: 1, currentStageType: "approval",
+          currentParticipant: { type: "user", userId: "board-user" }, returnAssignee, completedStageIds: [reviewStageId],
+          lastDecisionId: decisionId, lastDecisionOutcome: "approved" },
+      }).where(eq(issues.id, value.issueId));
+      return { ...value, implementerAgentId, implementerRunId, decisionId, reviewStageId };
+    }
+    const humanReview: PrpStructuredRunResult = { ...done, reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Approve the merge" }] };
+
+    it.each(["single", "two"] as const)("accepts the %s-stage reviewer's done without the implementer's deliverable checks", async (stages) => {
+      const value = await reviewed(stages);
+      const lookup = vi.fn().mockResolvedValue("open");
+      const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(lookup);
+      try {
+        await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain("report accepted");
+        expect(lookup).not.toHaveBeenCalled();
+      } finally { resolver.mockRestore(); }
+    });
+
+    it.each(["single", "two"] as const)("rejects the %s-stage reviewer's manual human review card", async (stages) => {
+      const value = await reviewed(stages);
+      await expect(nativeCompletionFeedback(db, value.runId, humanReview))
+        .rejects.toThrow(/decision on this task is already recorded[\s\S]*reportedWorkDisposition "done" and attentionRequests \[\]/);
+      await expect(nativeCompletionFeedback(db, value.runId, { ...humanReview,
+        attentionRequests: [{ kind: "approval", ownerClass: "human", summary: "Approve the merge" }] })).rejects.toThrow("already recorded");
+      const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, value.issueId));
+      expect(cards.filter(card => card.kind === "request_confirmation")).toEqual([]);
+    });
+
+    it("keeps the deliverable checks for a reviewer run that did not record the decision", async () => {
+      const value = await reviewed("single");
+      // The same reviewer agent, but a later run that wrote no decision.
+      const laterRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: laterRunId, companyId: value.companyId, agentId: value.agentId, nativeIssueId: value.issueId,
+        status: "running", runtimeMode: "native", contextSnapshot: { issueId: value.issueId } });
+      await db.update(issues).set({ executionRunId: laterRunId }).where(eq(issues.id, value.issueId));
+      const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(vi.fn().mockResolvedValue("open"));
+      try {
+        await expect(nativeCompletionFeedback(db, laterRunId, done)).rejects.toThrow("not been verified as merged");
+        const unrecorded = await nativeCompletionFeedback(db, laterRunId, humanReview).catch((error: Error) => error.message);
+        expect(unrecorded).not.toContain("already recorded");
+      } finally { resolver.mockRestore(); }
+    });
+
+    it("keeps the deliverable checks for the implementer's fresh run after a hand-back", async () => {
+      const value = await reviewed("single");
+      const freshRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: freshRunId, companyId: value.companyId, agentId: value.implementerAgentId, nativeIssueId: value.issueId,
+        status: "running", runtimeMode: "native", contextSnapshot: { issueId: value.issueId } });
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: value.implementerAgentId, executionRunId: freshRunId }).where(eq(issues.id, value.issueId));
+      const resolver = vi.spyOn(pullRequestMerge, "createPullRequestMergeStateResolver").mockReturnValue(vi.fn().mockResolvedValue("merged"));
+      try {
+        // The requested file is still the implementer's to deliver; the reviewer's decision exempts nobody else.
+        await expect(nativeCompletionFeedback(db, freshRunId, done)).rejects.toThrow("requested file has no accessible delivery evidence");
+      } finally { resolver.mockRestore(); }
+    });
+
+    it("reads the recorded decision from the rows this run wrote", async () => {
+      const value = await reviewed("two");
+      const run = { id: value.runId, companyId: value.companyId, agentId: value.agentId };
+      const [issue] = await db.select().from(issues).where(eq(issues.id, value.issueId));
+      expect(await executionStageDecisionByRun(db, run, issue!)).toMatchObject({ id: value.decisionId, stageType: "review", outcome: "approved" });
+      // Found through the cycle's decisions as well as the last one.
+      const state = issue!.executionState as Record<string, unknown>;
+      expect(await executionStageDecisionByRun(db, run, { id: value.issueId,
+        executionState: { ...state, lastDecisionId: randomUUID(), cycleDecisionIds: [value.decisionId] } })).not.toBeNull();
+      // Another run, another agent, no decision ids, or a still-active participant grant nothing.
+      expect(await executionStageDecisionByRun(db, { ...run, id: value.implementerRunId }, issue!)).toBeNull();
+      expect(await executionStageDecisionByRun(db, { ...run, agentId: value.implementerAgentId }, issue!)).toBeNull();
+      expect(await executionStageDecisionByRun(db, run, { id: value.issueId, executionState: { ...state, lastDecisionId: null } })).toBeNull();
+      expect(await executionStageDecisionByRun(db, run, { id: value.issueId,
+        executionState: { ...state, currentParticipant: { type: "agent", agentId: value.agentId } } })).toBeNull();
+      expect(await executionStageDecisionByRun(db, run, { id: value.issueId, executionState: null })).toBeNull();
+    });
   });
   it("rejects a duplicate approval report for the exact pending tool-action card", async () => {
     const value = await fixture(), interactionId = randomUUID();
