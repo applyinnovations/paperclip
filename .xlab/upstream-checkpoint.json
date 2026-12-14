@@ -1,17 +1,17 @@
 {
   "upstream": "paperclipai/paperclip",
-  "sha": "83655e086ff513f9cc4ac88f464be7e99f6c890b",
-  "date": "2026-12-13T00:22:16Z",
+  "sha": "b91ef541b6a3a389f7b3ab860e3fe7a6bbe87d90",
+  "date": "2026-12-13T16:46:59Z",
   "source": "weekly",
-  "previous": "f91e05406d0c087fbadac2ae816dde14f9af1756",
-  "commitCount": 606,
+  "previous": "83655e086ff513f9cc4ac88f464be7e99f6c890b",
+  "commitCount": 43,
   "ciChecks": {
     "green": true,
     "checkRuns": {
-      "total": 15,
+      "total": 14,
       "conclusions": {
-        "skipped": 5,
-        "success": 10
+        "skipped": 8,
+        "success": 6
       }
     },
     "statuses": {
@@ -20,56 +20,5 @@
       "combined": null
     }
   },
-  "migrations": [
-    {"status": "A", "path": "packages/db/src/migrations/0514_lame_ricochet.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0515_fixed_grandmaster.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0516_exotic_spectrum.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0517_happy_luminals.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0518_yielding_dracula.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0519_serious_earthquake.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0520_fuzzy_rafael_vega.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0521_clear_gargoyle.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0522_shallow_luke_cage.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0523_dry_hellcat.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0524_tired_morbius.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0525_dashing_sentinel.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0526_connection_oauth_secret_purpose.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0527_mature_zaran.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0528_sturdy_mandroid.sql"},
-    {"status": "A", "path": "packages/db/src/migrations/0529_far_apocalypse.sql"},
-    {"status": "D", "path": "packages/db/src/migrations/meta/0509_snapshot.json"},
-    {"status": "D", "path": "packages/db/src/migrations/meta/0510_snapshot.json"},
-    {"status": "D", "path": "packages/db/src/migrations/meta/0511_snapshot.json"},
-    {"status": "D", "path": "packages/db/src/migrations/meta/0512_snapshot.json"},
-    {"status": "D", "path": "packages/db/src/migrations/meta/0513_snapshot.json"},
-    {"status": "A", "path": "packages/db/src/migrations/meta/0525_snapshot.json"},
-    {"status": "A", "path": "packages/db/src/migrations/meta/0526_snapshot.json"},
-    {"status": "A", "path": "packages/db/src/migrations/meta/0527_snapshot.json"},
-    {"status": "A", "path": "packages/db/src/migrations/meta/0528_snapshot.json"},
-    {"status": "A", "path": "packages/db/src/migrations/meta/0529_snapshot.json"},
-    {"status": "M", "path": "packages/db/src/migrations/meta/_journal.json"},
-    {"status": "M", "path": "packages/db/src/schema/activity_log.ts"},
-    {"status": "M", "path": "packages/db/src/schema/agent_wakeup_requests.ts"},
-    {"status": "M", "path": "packages/db/src/schema/approvals.ts"},
-    {"status": "A", "path": "packages/db/src/schema/budget_run_attempts.ts"},
-    {"status": "M", "path": "packages/db/src/schema/cases.ts"},
-    {"status": "M", "path": "packages/db/src/schema/chat_channels.ts"},
-    {"status": "M", "path": "packages/db/src/schema/chat_github.ts"},
-    {"status": "M", "path": "packages/db/src/schema/chat_voice_inbound.ts"},
-    {"status": "M", "path": "packages/db/src/schema/companies.ts"},
-    {"status": "M", "path": "packages/db/src/schema/heartbeat_run_events.ts"},
-    {"status": "M", "path": "packages/db/src/schema/heartbeat_runs.ts"},
-    {"status": "M", "path": "packages/db/src/schema/index.ts"},
-    {"status": "M", "path": "packages/db/src/schema/issue_attachments.ts"},
-    {"status": "M", "path": "packages/db/src/schema/issue_comments.ts"},
-    {"status": "M", "path": "packages/db/src/schema/issue_recovery_actions.ts"},
-    {"status": "M", "path": "packages/db/src/schema/issue_thread_interactions.ts"},
-    {"status": "M", "path": "packages/db/src/schema/issues.ts"},
-    {"status": "M", "path": "packages/db/src/schema/labels.ts"},
-    {"status": "M", "path": "packages/db/src/schema/public_mcp.ts"},
-    {"status": "A", "path": "packages/db/src/schema/records.ts"},
-    {"status": "M", "path": "packages/db/src/schema/status_decisions.ts"},
-    {"status": "M", "path": "packages/db/src/schema/tool_access.ts"},
-    {"status": "A", "path": "packages/db/src/schema/user_recent_tasks.ts"}
-  ]
+  "migrations": []
 }
