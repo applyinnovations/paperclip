@@ -74,6 +74,9 @@ server/src/services/issue-list-candidates.ts server/src/services/issue-search-ca
 packages/db/src/client.ts -> packages/db/src/dedicated-connection-pool.test.ts packages/db/src/dedicated-connection-admission.test.ts server/src/services/remote-workspace-migration.test.ts server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts
 server/src/services/run-mcp-servers.ts -> server/src/__tests__/run-mcp-servers.test.ts
 
+# Foreground preparation waits for its first project. Cleanup skips a busy project.
+server/src/services/workspace-source-lock.ts -> server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts server/src/__tests__/git-workspace-expiration.test.ts
+
 # The maintenance harness controls synthetic time. Only run the expensive
 # idle-window suite when its harness changes.
 server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts

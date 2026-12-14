@@ -21,7 +21,10 @@ cancelled-blocker notices, automatic wake suppression and pending human
 review actions. Apply the same inbox eligibility before pagination and when
 counting. Extend `app-2968-task-search-jit-off.md` to the candidate search
 statement. Give each checkout of a shared database connection its requested
-application name and clear the label before reuse.
+application name and clear the label before reuse. Let foreground workspace
+preparation wait for its first project while holding the issue lock. Keep
+the nonblocking rules for cleanup, nested project locks and reverse lock
+ordering. Exercise both admission and cleanup on lock changes.
 
 Keep token renewals separate when an MCP server changes its upstream or
 OAuth configuration. Record the bulk usage endpoint in OpenAPI. Keep the
