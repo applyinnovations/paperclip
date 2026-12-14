@@ -24,6 +24,9 @@ const REMOTE_EXECUTION_ENV_IDENTITY_KEYS = new Set([
   "CARGO_HOME",
   "GOMODCACHE",
   "GOCACHE",
+  // Target-owned tool settings must survive explicit dispatch even if the
+  // controller uses the same value. Still drop ambient process inheritance.
+  "PAPERCLIP_VITEST_MAX_WORKERS",
 ]);
 
 // Terminal and locale settings. Adapters set defaults for these (TERM,

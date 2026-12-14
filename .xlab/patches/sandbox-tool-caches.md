@@ -12,3 +12,12 @@ Resolves and forwards sandbox tool cache variables (`npm_config_cache`, `npm_con
 4. `native-session-executor.ts` retains target-owned `XDG_CACHE_HOME` under `homeMode: "preconfigured"` while still stripping controller host paths, `remote-execution-env.ts` treats the tool cache keys as identity/presentation keys so `sanitizeRemoteExecutionEnv` never strips them out from under `PAPERCLIP_CONFIGURED_ENV_KEYS`, and `acpx-engine/execute.ts` keeps applied sandbox tool caches out of the session fingerprint so pre-upgrade sessions still resume. `TMPDIR` stays on `/tmp` (putting it inside the workspace repo breaks `git ls-files --ignored --directory`).
 
 Modified files: `packages/adapter-utils/src/remote-execution-env.ts`, `packages/adapter-utils/src/remote-execution-env.test.ts`, `packages/adapter-utils/src/acpx-engine/execute.ts`, `packages/adapter-utils/src/acpx-engine/execute.test.ts`, `packages/adapter-utils/src/sandbox-managed-runtime.test.ts`, `server/src/services/execution-preparation-timing.ts`, `server/src/services/heartbeat.ts`, `server/src/services/heartbeat/runtime-execution.ts`, `server/src/services/heartbeat/sandbox-tool-caches.ts`, `server/src/services/heartbeat/sandbox-tool-caches.test.ts`, `server/src/services/native-runtime/native-session-executor.ts`, `server/src/services/native-runtime/native-session-executor.test.ts`.
+
+## APP-6459 — Sandbox test workers
+
+The same probe preserves `PAPERCLIP_VITEST_MAX_WORKERS` from adapter `defaultEnv`.
+The remote sanitizer keeps explicit values even when the controller has the
+same setting. Heartbeat and Runner use one validator for container defaults and
+task overrides. The existing configured-key manifest reaches ACPX and native
+Codex without adding ambient keys. The controller and runnerd still reserve
+`NODE_OPTIONS` for the reasons in `doc/heartbeat-internals.md`.

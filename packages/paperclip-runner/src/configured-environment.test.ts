@@ -19,6 +19,43 @@ function shellKeys() {
 }
 
 describe('controller-configured environment across native runner boundaries', () => {
+  it.each(["auto", "3"])("carries selected Vitest workers (%s) through ACPX and native Codex", async workers => {
+    const { createSanitizedAcpxSpawnInput } = await import("./drivers/acpx/environment.js");
+    const settings = { PAPERCLIP_VITEST_MAX_WORKERS: workers, NODE_OPTIONS: "--max-old-space-size=3072" };
+    const projection = configuredEnvironmentProjection(settings);
+    expect(projection.NODE_OPTIONS).toBeUndefined();
+    const selected = { ...settings, ...projection };
+    const launch = { identity, codexHome: "/isolated/home", runtimeContextPath: "/isolated/context", hasRuntimeContext: false };
+    for (const agent of ["claude", "antigravity", "codex"] as const) {
+      const sidecar = createCapabilityRunnerdProviderEnvironment({
+        ...launch, provider: "acpx", options: { acpxAgent: agent, environment: selected },
+      });
+      const { env } = createSanitizedAcpxSpawnInput(sidecar, agent);
+      expect(env.PAPERCLIP_VITEST_MAX_WORKERS).toBe(workers);
+      expect(env.NODE_OPTIONS).toBeUndefined();
+      expect(createSanitizedAcpxSpawnInput(settings, agent).env.PAPERCLIP_VITEST_MAX_WORKERS).toBeUndefined();
+    }
+    const native = createSanitizedCodexEnvironment(createCapabilityRunnerdProviderEnvironment({
+      ...launch, provider: "codex", options: { environment: selected },
+    }));
+    expect(native.PAPERCLIP_VITEST_MAX_WORKERS).toBe(workers);
+    expect(native.NODE_OPTIONS).toBeUndefined();
+    expect(createSanitizedCodexEnvironment(settings).PAPERCLIP_VITEST_MAX_WORKERS).toBeUndefined();
+    expect(createIsolatedCodexAppServerArgs(native).find(arg => arg.startsWith("shell_environment_policy.include_only=")))
+      .toContain('"PAPERCLIP_VITEST_MAX_WORKERS"');
+  });
+
+  it("omits invalid worker overrides from the controller projection", () => {
+    for (const value of ["", "00", "-1", "AUTO", "2.5", "3\n", "auto --extra"]) {
+      const projected = configuredEnvironmentProjection({ PAPERCLIP_VITEST_MAX_WORKERS: value });
+      expect(configuredEnvironment(projected).PAPERCLIP_VITEST_MAX_WORKERS).toBeUndefined();
+      expect(() => configuredEnvironment({
+        [CONFIGURED_ENVIRONMENT_KEYS]: '["PAPERCLIP_VITEST_MAX_WORKERS"]',
+        PAPERCLIP_VITEST_MAX_WORKERS: value,
+      })).toThrow("Invalid configured environment value");
+    }
+  });
+
   it('retains configured Pages values at the native Codex provider sanitizer', () => {
     expect(createSanitizedCodexEnvironment(source)).toMatchObject(pages);
   });
