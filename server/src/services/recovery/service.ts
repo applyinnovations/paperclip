@@ -5325,12 +5325,19 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // A pause is not a failure. Open work of a person-paused agent waits for
+      // resume whatever its last run did, and a saved wait (monitor, review,
+      // approval, pending wake interaction) still owns a paused owner's next
+      // wake. Escalating either would clear that wait and open a Board action.
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
-        agent.lifecycleHolds.includes("manual") &&
-        (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        issue.status !== "in_review" &&
+        ((agent.lifecycleHolds.includes("manual") &&
+          (issue.status === "todo" || issue.status === "in_progress")) ||
+          Boolean(issue.monitorNextCheckAt) ||
+          (await hasPersistedDurableWaitPath(issue, latestRun, pass)) ||
+          (await hasPendingWakeInteraction(db, issue.companyId, issue.id)))
       ) {
         result.skipped += 1;
         continue;
