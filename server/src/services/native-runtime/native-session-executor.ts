@@ -14036,7 +14036,8 @@ async function executePaperclipNativeSessionAttempt(
         }
       }
       // Only a new bootstrap can be replayed. A persisted Runner still owns its exact identity.
-      const preTurnArtifact = turnStartedAtMs === null && !restoredController && !remoteWarmRecovery
+      const preTurnArtifact = turnStartedAtMs === null
+        && attemptLaunchesFreshBootstrap(input.restartRecovery) && !retainedTransition && !remoteWarmRecovery
         && !providerUsageLimitObserved && nativeSessionFailureSourceCode(error,
           attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved())) === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE;
       const preTurnPluginFailureCode = preTurnArtifact ? PROVIDER_ARTIFACT_INCOMPATIBLE_CODE : turnStartedAtMs === null

@@ -95,6 +95,7 @@ export async function preTurnArtifactError(db: Db, binding: { companyId: string;
   const { agents, heartbeatRuns, environmentLeases } = await import("@paperclipai/db");
   const { and, desc, eq } = await import("drizzle-orm");
   const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, binding.companyId), eq(agents.id, binding.agentId)));
+  if (!agent) return cause;
   const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, binding.companyId),
     eq(environmentLeases.heartbeatRunId, binding.runId))).orderBy(desc(environmentLeases.acquiredAt)).limit(1);
   const [run] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
@@ -102,7 +103,7 @@ export async function preTurnArtifactError(db: Db, binding: { companyId: string;
   const snapshot = run?.context?.paperclipEnvironment as { id?: string } | undefined;
   const id = environmentId ?? lease?.environmentId ?? snapshot?.id ?? null;
   const digest = needsPack ? selectedDigest ?? await activeProviderPackDigest(path ?? undefined) : null;
-  const identity = await resolveProviderArtifactIdentity(db, agent!, id, digest,
+  const identity = await resolveProviderArtifactIdentity(db, agent, id, digest,
     lease?.environmentId === id ? lease.metadata?.image : undefined);
   const check = (cause as { failureCheck?: unknown })?.failureCheck;
   return new PreTurnArtifactError(cause, identity, typeof check === "string" && /^[A-Za-z0-9_.:,@/-]{1,100}$/.test(check) ? check : null);

@@ -1,3 +1,5 @@
+import { currentNativeControllerIdentity, type NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
+import { PreTurnArtifactError } from "../provider-artifact-wait.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -8,6 +10,7 @@ import {
   completionContracts,
   createDb,
   heartbeatRuns,
+  issueRecoveryActions,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -105,7 +108,8 @@ describe("pre-turn native runner_revision_mismatch coordinator cleanup and retry
     await temporary?.cleanup();
   }, 60_000);
 
-  it.each(["revision", "artifact"])("settles the pre-turn coordinator claim for %s waits", async kind => {
+  it.each(["revision", "artifact", "resume_dead_runner", "reattach_existing_runner"] as const)(
+    "only offers a new wait for fresh bootstrap failures (%s)", async kind => {
     const issueId = randomUUID();
     await db.insert(issues).values({
       id: issueId,
@@ -167,21 +171,43 @@ describe("pre-turn native runner_revision_mismatch coordinator cleanup and retry
       : Object.assign(new Error("runner_remote_provider_artifact_incompatible: invalid manifest"), { failureCheck: "pack" });
     provider.execute.mockReset().mockRejectedValue(mismatch);
 
-    await expect(
-      executePaperclipNativeSession({
-        db,
-        execution,
-        runnerInstanceId: native.runnerInstanceId,
-        backend: {
-          descriptor: async () => {
-            throw new Error("Unexpected descriptor call");
-          },
-          openSession: async () => {
-            throw new Error("Unexpected openSession call");
-          },
+    const controller = await currentNativeControllerIdentity();
+    const leaseOwner = randomUUID();
+    const claim = { runId, leaseOwner, controllerGeneration: 2, providerAttempt: 1,
+      restartKind: "hard" as const, recoveryRequestId: null };
+    const restartRecovery: NativeRestartRecoveryClaim | undefined = kind === "resume_dead_runner" ? { ...claim, kind }
+      : kind === "reattach_existing_runner" ? { ...claim, kind,
+          process: { pid: 1234, processGroupId: null, startedAt: new Date().toISOString() } }
+      : undefined;
+    if (restartRecovery) {
+      await db.update(nativeRunFinalizations).set({ leaseOwner, controllerBootId: controller.bootId,
+        controllerPid: controller.pid, controllerGeneration: claim.controllerGeneration, attempt: 1 })
+        .where(eq(nativeRunFinalizations.runId, runId));
+    }
+    const attempt = executePaperclipNativeSession({
+      db,
+      leaseOwner,
+      restartRecovery,
+      execution,
+      runnerInstanceId: native.runnerInstanceId,
+      backend: {
+        descriptor: async () => {
+          throw new Error("Unexpected descriptor call");
         },
-      }),
-    ).rejects.toEqual(kind === "revision" ? mismatch : expect.objectContaining({ failureCheck: "pack", identity: expect.any(Object) }));
+        openSession: async () => {
+          throw new Error("Unexpected openSession call");
+        },
+      },
+    });
+    if (restartRecovery) {
+      await expect(attempt).rejects.not.toBeInstanceOf(PreTurnArtifactError);
+      expect(provider.execute).toHaveBeenCalledOnce();
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(hold).toMatchObject({ cause: "runner_remote_provider_artifact_incompatible",
+        evidence: { runId, providerArtifactReplayDenied: true } });
+      return;
+    }
+    await expect(attempt).rejects.toEqual(kind === "revision" ? mismatch : expect.objectContaining({ failureCheck: "pack", identity: expect.any(Object) }));
 
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(coordinator).toMatchObject({
