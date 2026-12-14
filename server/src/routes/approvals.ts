@@ -6,12 +6,13 @@ import {
   type Approval,
   cancelApprovalSchema,
   createApprovalSchema,
+  isIssueExecutionStageApprovalPayload,
   parseIssueExecutionStageApprovalId,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { conflict, notFound, unprocessable } from "../errors.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -35,6 +36,7 @@ import { approvalReadSqlCondition, canActorReadApproval, issueReadSqlCondition }
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 import {
   getPendingExecutionStageApproval,
+  getReadableExecutionStageIssueCompanyId,
   listPendingExecutionStageApprovals,
   resolveExecutionStageApproval,
 } from "../services/execution-stage-approvals.js";
@@ -319,13 +321,25 @@ export function approvalRoutes(
           stageRef.stageId,
           readCondition,
         );
-        if (!projected) {
-          res.status(404).json({ error: "Approval not found" });
+        if (projected) {
+          // Reused by the decision handlers so one request builds the projection once.
+          res.locals.executionStageApproval = projected;
+          next();
           return;
         }
-        // Reused by the decision handlers so one request builds the projection once.
-        res.locals.executionStageApproval = projected;
-        next();
+        if (req.method === "POST") {
+          const companyId = await getReadableExecutionStageIssueCompanyId(
+            db,
+            stageRef.issueId,
+            readCondition,
+          );
+          if (companyId && hasCompanyAccess(req, companyId)) {
+            res.locals.executionStageIssueCompanyId = companyId;
+            next();
+            return;
+          }
+        }
+        res.status(404).json({ error: "Approval not found" });
         return;
       }
       if (!(await canActorReadApproval(db, req.actor, id))) {
@@ -517,25 +531,55 @@ export function approvalRoutes(
     action: "approve" | "request_changes",
   ) {
     const cached = res.locals?.executionStageApproval as Approval | undefined;
+    const readCondition = cached?.id === req.params.id
+      ? undefined
+      : await issueReadSqlCondition(db, req.actor);
     const projected = cached?.id === req.params.id
       ? cached
       : await getPendingExecutionStageApproval(
         db,
         stageRef.issueId,
         stageRef.stageId,
-        await issueReadSqlCondition(db, req.actor),
+        readCondition,
       );
-    if (!projected || !hasCompanyAccess(req, projected.companyId)) {
+    const companyId =
+      projected?.companyId ??
+      (res.locals?.executionStageIssueCompanyId as string | undefined) ??
+      (await getReadableExecutionStageIssueCompanyId(db, stageRef.issueId, readCondition));
+    if (!companyId || !hasCompanyAccess(req, companyId)) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    assertCompanyAccess(req, projected.companyId);
-    if (!(await assertApprovalAccessAllowed(req, res, projected.companyId))) return;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertApprovalAccessAllowed(req, res, companyId))) return;
+
+    const expectedExecutionStageId = req.body.expectedExecutionStageId as string | undefined;
+    const expectedExecutionStageAttemptId = req.body.expectedExecutionStageAttemptId as string | null | undefined;
+    if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
+      throw unprocessable("expectedExecutionStageAttemptId requires expectedExecutionStageId");
+    }
+    if (expectedExecutionStageId !== undefined && expectedExecutionStageId !== stageRef.stageId) {
+      const currentPayload = projected && isIssueExecutionStageApprovalPayload(projected.payload)
+        ? projected.payload
+        : null;
+      throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+        code: "execution_stage_changed",
+        expectedExecutionStageId,
+        ...(expectedExecutionStageAttemptId !== undefined
+          ? { expectedExecutionStageAttemptId }
+          : {}),
+        currentStageId: currentPayload?.stageId ?? null,
+        currentStageAttemptId: currentPayload?.stageAttemptId ?? null,
+        currentStageStatus: currentPayload ? "pending" : null,
+      });
+    }
 
     const decidedByUserId = req.actor.userId ?? "board";
     const { approval } = await resolveExecutionStageApproval(db, {
       issueId: stageRef.issueId,
-      expectedStageId: stageRef.stageId,
+      expectedStageId: expectedExecutionStageId ?? stageRef.stageId,
+      expectedStageAttemptId: expectedExecutionStageAttemptId,
+      enforceStageFence: expectedExecutionStageId !== undefined,
       action,
       decisionNote: req.body.decisionNote,
       actor: {

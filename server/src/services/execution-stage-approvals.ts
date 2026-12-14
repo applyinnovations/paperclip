@@ -48,6 +48,7 @@ import {
 } from "./issue-execution-decisions.js";
 import {
   applyIssueExecutionPolicyTransition,
+  assertExpectedExecutionStageMatch,
   hydrateLegacyCycleDecisionIds,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
@@ -852,6 +853,7 @@ export async function listPendingExecutionStageApprovals(
       projectId: row.projectId ?? null,
       projectName: row.projectId ? (projectNameById.get(row.projectId) ?? null) : null,
       stageId,
+      stageAttemptId: state.currentStageAttemptId ?? null,
       stageType,
       stageIndex: state.currentStageIndex ?? null,
       totalStages: policy?.stages.length ?? 0,
@@ -904,6 +906,19 @@ export async function getPendingExecutionStageApproval(
     issueIds: [row.id],
   });
   return list.find((item) => item.id === formatIssueExecutionStageApprovalId(issueId, stageId)) ?? null;
+}
+
+export async function getReadableExecutionStageIssueCompanyId(
+  db: Db,
+  issueId: string,
+  readCondition?: SQL<boolean>,
+): Promise<string | null> {
+  const [row] = await db
+    .select({ companyId: issues.companyId })
+    .from(issues)
+    .where(and(eq(issues.id, issueId), executionIssueCondition(), readCondition))
+    .limit(1);
+  return row?.companyId ?? null;
 }
 
 export async function countPendingExecutionStageApprovals(
@@ -961,6 +976,12 @@ export async function listPendingExecutionStageApprovalIssueIds(
 export interface ResolveExecutionStageApprovalInput {
   issueId: string;
   expectedStageId: string;
+  expectedStageAttemptId?: string | null;
+  /**
+   * Enforce upstream's full `assertExpectedExecutionStageMatch` participant +
+   * attempt fence (passed through to `issuesSvc.update` under the row lock).
+   */
+  enforceStageFence?: boolean;
   action: "approve" | "request_changes";
   decisionNote?: string | null;
   actor: {
@@ -1011,8 +1032,31 @@ export async function resolveExecutionStageApproval(
     if (!locked) throw notFound("Issue not found");
 
     const stage = isPendingHumanExecutionStage(locked);
-    if (!stage || stage.stageId !== input.expectedStageId) {
-      throw conflict("This approval stage has already been resolved or is no longer pending.");
+    const currentState = parseIssueExecutionState(locked.executionState);
+    const currentStageAttemptId = currentState?.currentStageAttemptId ?? null;
+    if (
+      !stage ||
+      stage.stageId !== input.expectedStageId ||
+      (input.expectedStageAttemptId !== undefined && currentStageAttemptId !== input.expectedStageAttemptId)
+    ) {
+      throw conflict("This review or approval stage has changed. Refresh the task to see its current state.", {
+        code: "execution_stage_changed",
+        expectedExecutionStageId: input.expectedStageId,
+        ...(input.expectedStageAttemptId !== undefined
+          ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+          : {}),
+        currentStageId: currentState?.currentStageId ?? null,
+        currentStageAttemptId,
+        currentStageStatus: currentState?.status ?? null,
+      });
+    }
+    if (input.enforceStageFence) {
+      assertExpectedExecutionStageMatch({
+        executionState: locked.executionState,
+        expectedStageId: input.expectedStageId,
+        expectedStageAttemptId: input.expectedStageAttemptId,
+        actor: { agentId: null, userId: input.actor.actorId },
+      });
     }
 
     const policy = normalizeIssueExecutionPolicy(locked.executionPolicy ?? null);
@@ -1046,6 +1090,14 @@ export async function resolveExecutionStageApproval(
       ...transition.patch,
       actorAgentId: null,
       actorUserId: input.actor.actorId,
+      ...(input.enforceStageFence
+        ? {
+            expectedExecutionStageId: input.expectedStageId,
+            ...(input.expectedStageAttemptId !== undefined
+              ? { expectedExecutionStageAttemptId: input.expectedStageAttemptId }
+              : {}),
+          }
+        : {}),
     };
 
     let decisionId: string | null = null;
@@ -1285,6 +1337,7 @@ export async function resolveExecutionStageApproval(
       projectId: txResult.updated.projectId ?? null,
       projectName: null,
       stageId: input.expectedStageId,
+      stageAttemptId: txResult.previousState.currentStageAttemptId ?? null,
       stageType: txResult.previousState.currentStageType ?? "approval",
       stageIndex: txResult.previousState.currentStageIndex ?? null,
       totalStages: 0,

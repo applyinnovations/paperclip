@@ -59,6 +59,14 @@ class FindTermsTest(unittest.TestCase):
         self.assertEqual(fork_guard.parse_denylist("# c\n\nxlab  # ours\n apply innovations\n"),
                          ["xlab", "apply innovations"])
 
+    def test_removed_files_comments_and_blanks(self):
+        self.assertEqual(
+            fork_guard.parse_removed_files(
+                "# removed\n\n./ui/src/Old.tsx  # note\n.github/workflows/old.yml\n"
+            ),
+            ["ui/src/Old.tsx", ".github/workflows/old.yml"],
+        )
+
 
 class MigratedPatchesTest(unittest.TestCase):
     def test_every_carried_patch_file_is_valid(self):
@@ -456,6 +464,50 @@ class ForkGuardTest(unittest.TestCase):
         self.record("realm")
         self.commit(self.fork, "loosen")
         self.assertFails(self.check(), "deployment names", "src/app.ts:1: adds xlab")
+
+    # Removed files
+
+    def test_removed_file_reintroduced_fails(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-removed-files.txt", "src/removed.ts\n")
+        self.commit(self.fork, "forbid removed.ts")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "xlab")
+        self.write(self.fork, "src/removed.ts", "export const back = true;\n")
+        self.record("readd")
+        self.commit(self.fork, "readd")
+        self.assertFails(self.check(), "removed files", "src/removed.ts: present in HEAD")
+
+    def test_removed_file_reintroduced_by_upstream_intake_fails(self):
+        self.write(self.up, "src/removed.ts", "export const upstream = true;\n")
+        self.commit(self.up, "upstream adds removed.ts")
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-removed-files.txt", "src/removed.ts\n")
+        self.commit(self.fork, "forbid removed.ts")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "xlab")
+        git(self.fork, "fetch", "--quiet", str(self.up), "master")
+        git(self.fork, "merge", "--quiet", "--no-edit", "FETCH_HEAD")
+        self.assertFails(self.check(), "removed files", "src/removed.ts: present in HEAD")
+
+    def test_removed_files_list_comes_from_the_target_branch(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-removed-files.txt", "src/removed.ts\n")
+        self.commit(self.fork, "forbid removed.ts")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-removed-files.txt", "")
+        self.write(self.fork, "src/removed.ts", "export const back = true;\n")
+        self.record("bypass")
+        self.commit(self.fork, "bypass")
+        self.assertFails(self.check(), "removed files", "src/removed.ts: present in HEAD")
+
+    def test_removed_file_absent_passes(self):
+        git(self.fork, "checkout", "--quiet", "xlab")
+        self.write(self.fork, ".xlab/fork-guard-removed-files.txt", "src/removed.ts\n")
+        self.commit(self.fork, "forbid removed.ts")
+        git(self.fork, "checkout", "--quiet", "-B", "pr", "xlab")
+        self.write(self.fork, "src/app.ts", "export const a = 2;\n")
+        self.record("ok")
+        self.commit(self.fork, "ok")
+        self.assertPasses(self.check())
 
     # Report
 

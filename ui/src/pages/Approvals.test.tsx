@@ -241,7 +241,9 @@ describe("Approvals page unified execution-stage cards", () => {
       approveBtn.click();
     });
 
-    expect(mockApprove).toHaveBeenCalledWith(stageApproval.id, undefined);
+    expect(mockApprove).toHaveBeenCalledWith(stageApproval.id, undefined, {
+      expectedExecutionStageId: "stage-board",
+    });
   });
 
   it("enables Request changes once a note is typed and submits via requestRevision", async () => {
@@ -276,6 +278,7 @@ describe("Approvals page unified execution-stage cards", () => {
     expect(mockRequestRevision).toHaveBeenCalledWith(
       stageApproval.id,
       "Please include rollback validation.",
+      { expectedExecutionStageId: "stage-board" },
     );
   });
 

@@ -6,6 +6,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Approval } from "@paperclipai/shared";
 import { MemoryRouter } from "@/lib/router";
+import { ApiError } from "../api/client";
+import { queryKeys } from "../lib/queryKeys";
 import { ExecutionStageApprovalCard } from "./ExecutionStageApprovalCard";
 
 const mocks = vi.hoisted(() => ({
@@ -33,6 +35,7 @@ vi.mock("../context/CompanyContext", () => ({
 
 const issueUuid = "11111111-1111-4111-8111-111111111111";
 const stageUuid = "22222222-2222-4222-8222-222222222222";
+const attemptUuid = "33333333-3333-4333-8333-333333333333";
 
 function stageApproval(): Approval {
   return {
@@ -52,6 +55,7 @@ function stageApproval(): Approval {
       projectId: "proj-1",
       projectName: "Platform",
       stageId: stageUuid,
+      stageAttemptId: attemptUuid,
       stageType: "approval",
       stageIndex: 1,
       totalStages: 2,
@@ -140,18 +144,45 @@ describe("ExecutionStageApprovalCard", () => {
 
     await act(async () => requestChanges.click());
     await vi.waitFor(() => {
-      expect(mocks.requestRevision).toHaveBeenCalledWith(stageApproval().id, "Please confirm canary metrics.");
+      expect(mocks.requestRevision).toHaveBeenCalledWith(
+        stageApproval().id,
+        "Please confirm canary metrics.",
+        { expectedExecutionStageId: stageUuid, expectedExecutionStageAttemptId: attemptUuid },
+      );
     });
     expect(mocks.reject).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(onResolved).toHaveBeenCalledWith("request_changes", expect.anything()));
   });
 
-  it("approves without a note", async () => {
+  it("approves without a note and sends the stage fence", async () => {
     await renderCard();
     const approve = container.querySelector('[data-testid="execution-stage-approval-approve"]') as HTMLButtonElement;
     expect(approve.disabled).toBe(false);
     await act(async () => approve.click());
-    await vi.waitFor(() => expect(mocks.approve).toHaveBeenCalledWith(stageApproval().id, undefined));
+    await vi.waitFor(() =>
+      expect(mocks.approve).toHaveBeenCalledWith(stageApproval().id, undefined, {
+        expectedExecutionStageId: stageUuid,
+        expectedExecutionStageAttemptId: attemptUuid,
+      }),
+    );
+  });
+
+  it("refreshes approval queries when the server rejects a stale stage fence with 409", async () => {
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+    mocks.approve.mockRejectedValueOnce(
+      new ApiError("This review or approval stage has changed. Refresh the task to see its current state.", 409, {
+        code: "execution_stage_changed",
+      }),
+    );
+    await renderCard();
+    const approve = container.querySelector('[data-testid="execution-stage-approval-approve"]') as HTMLButtonElement;
+    await act(async () => approve.click());
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("stage has changed");
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ queryKey: queryKeys.approvals.list("company-1") }),
+    );
   });
 
   it("renders the footer slot when embedded in an inbox row", async () => {

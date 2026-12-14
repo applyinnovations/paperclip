@@ -1,6 +1,11 @@
 import type { Approval, ApprovalComment, Issue } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
+export interface ExecutionStageFence {
+  expectedExecutionStageId: string;
+  expectedExecutionStageAttemptId?: string | null;
+}
+
 export const approvalsApi = {
   list: (companyId: string, status?: string, options?: RequestOptions) =>
     api.get<Approval[]>(
@@ -10,12 +15,12 @@ export const approvalsApi = {
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Approval>(`/companies/${companyId}/approvals`, data),
   get: (id: string) => api.get<Approval>(`/approvals/${id}`),
-  approve: (id: string, decisionNote?: string) =>
-    api.post<Approval>(`/approvals/${id}/approve`, { decisionNote }),
-  reject: (id: string, decisionNote?: string) =>
-    api.post<Approval>(`/approvals/${id}/reject`, { decisionNote }),
-  requestRevision: (id: string, decisionNote?: string) =>
-    api.post<Approval>(`/approvals/${id}/request-revision`, { decisionNote }),
+  approve: (id: string, decisionNote?: string, fence?: ExecutionStageFence) =>
+    api.post<Approval>(`/approvals/${id}/approve`, { decisionNote, ...fence }),
+  reject: (id: string, decisionNote?: string, fence?: ExecutionStageFence) =>
+    api.post<Approval>(`/approvals/${id}/reject`, { decisionNote, ...fence }),
+  requestRevision: (id: string, decisionNote?: string, fence?: ExecutionStageFence) =>
+    api.post<Approval>(`/approvals/${id}/request-revision`, { decisionNote, ...fence }),
   /** Withdraw an out-of-date approval. It never approves; the gate stays closed. */
   cancel: (id: string, reason?: string) =>
     api.post<Approval>(`/approvals/${id}/cancel`, { reason }),

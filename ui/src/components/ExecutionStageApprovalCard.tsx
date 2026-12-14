@@ -22,7 +22,8 @@ import {
   type IssueExecutionStageApprovalPayload,
 } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
-import { approvalsApi } from "../api/approvals";
+import { approvalsApi, type ExecutionStageFence } from "../api/approvals";
+import { ApiError } from "../api/client";
 import { describeError } from "../api/errors";
 import { useToastActions } from "../context/ToastContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -153,10 +154,18 @@ export function ExecutionStageApprovalCard({
   const decisionMutation = useMutation({
     mutationFn: (action: ExecutionStageApprovalAction) => {
       const trimmed = note.trim();
+      const fence: ExecutionStageFence | undefined = payload
+        ? {
+            expectedExecutionStageId: payload.stageId,
+            ...(payload.stageAttemptId !== undefined
+              ? { expectedExecutionStageAttemptId: payload.stageAttemptId }
+              : {}),
+          }
+        : undefined;
       if (action === "request_changes") {
-        return approvalsApi.requestRevision(approval.id, trimmed);
+        return approvalsApi.requestRevision(approval.id, trimmed, fence);
       }
-      return approvalsApi.approve(approval.id, trimmed || undefined);
+      return approvalsApi.approve(approval.id, trimmed || undefined, fence);
     },
     onMutate: (action) => {
       setErrorMessage(null);
@@ -211,6 +220,25 @@ export function ExecutionStageApprovalCard({
       });
       setErrorMessage(described.body);
       onDecisionError?.(action);
+      if (err instanceof ApiError && err.status === 409) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.approvals.list(approval.companyId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.approvals.detail(approval.id),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.sidebarBadges(approval.companyId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.attention(approval.companyId),
+        });
+        if (payload) {
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.issues.detail(payload.issueId),
+          });
+        }
+      }
       pushToast({
         title:
           action === "approve" ? "Could not approve" : "Could not request changes",

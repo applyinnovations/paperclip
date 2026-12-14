@@ -123,10 +123,12 @@ describePostgres("unified execution-stage approvals", () => {
     description?: string;
     boardStageType?: "approval" | "review";
     requireReviewedSha?: boolean;
+    stageAttemptId?: string | null;
   }) {
     const issueId = randomUUID();
     const reviewStageId = randomUUID();
     const boardStageId = randomUUID();
+    const stageAttemptId = opts.stageAttemptId !== undefined ? opts.stageAttemptId : randomUUID();
     const reviewDecisionId = randomUUID();
     const participantType = opts.stageParticipantType ?? "user";
 
@@ -156,6 +158,7 @@ describePostgres("unified execution-stage approvals", () => {
     const state: IssueExecutionState = {
       status: "pending",
       currentStageId: boardStageId,
+      currentStageAttemptId: stageAttemptId,
       currentStageIndex: 1,
       currentStageType: opts.boardStageType ?? "approval",
       currentParticipant:
@@ -228,7 +231,13 @@ describePostgres("unified execution-stage approvals", () => {
       });
     }
 
-    return { issueId, reviewStageId, boardStageId, approvalId: formatIssueExecutionStageApprovalId(issueId, boardStageId) };
+    return {
+      issueId,
+      reviewStageId,
+      boardStageId,
+      stageAttemptId,
+      approvalId: formatIssueExecutionStageApprovalId(issueId, boardStageId),
+    };
   }
 
   it("projects pending human execution-stage approvals into /approvals and sidebar badges, while excluding agent stages", async () => {
@@ -495,6 +504,108 @@ describePostgres("unified execution-stage approvals", () => {
     expect((await sidebarBadgeService(db).get(companyId)).approvals).toBe(0);
 
     await db.delete(issues).where(eq(issues.id, seeded.issueId));
+  });
+
+  it("enforces expectedExecutionStageId and expectedExecutionStageAttemptId stage fencing on /api/approvals/:id/(approve|request-revision)", async () => {
+    const attempt1Id = randomUUID();
+    const attempt2Id = randomUUID();
+    const seeded = await seedPendingBoardIssue({
+      identifier: "AP-6914",
+      title: "Fenced board approval from Approvals queue",
+      stageAttemptId: attempt1Id,
+    });
+
+    try {
+      // Projected approval payload exposes stageAttemptId for the Approvals UI fence.
+      const detailRes = await request(app).get(`/api/approvals/${encodeURIComponent(seeded.approvalId)}`);
+      expect(detailRes.status).toBe(200);
+      expect(detailRes.body.payload).toMatchObject({
+        stageId: seeded.boardStageId,
+        stageAttemptId: attempt1Id,
+      });
+
+      // Attempt id without expectedExecutionStageId is rejected with 422.
+      const missingStageRes = await request(app)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/approve`)
+        .send({ decisionNote: "Missing stage id", expectedExecutionStageAttemptId: attempt1Id });
+      expect(missingStageRes.status).toBe(422);
+
+      // Mismatched expectedExecutionStageId returns 409 execution_stage_changed without writes.
+      const wrongStageRes = await request(app)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/approve`)
+        .send({
+          decisionNote: "Wrong stage",
+          expectedExecutionStageId: randomUUID(),
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+      expect(wrongStageRes.status).toBe(409);
+      expect(wrongStageRes.body.details).toMatchObject({ code: "execution_stage_changed" });
+
+      // Stale attempt id on the same stage (e.g. tab from round 1 after resubmit) returns 409 execution_stage_changed.
+      const staleAttemptRes = await request(app)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/request-revision`)
+        .send({
+          decisionNote: "Stale revision request from prior round",
+          expectedExecutionStageId: seeded.boardStageId,
+          expectedExecutionStageAttemptId: attempt2Id,
+        });
+      expect(staleAttemptRes.status).toBe(409);
+      expect(staleAttemptRes.body.details).toMatchObject({
+        code: "execution_stage_changed",
+        expectedExecutionStageId: seeded.boardStageId,
+        expectedExecutionStageAttemptId: attempt2Id,
+        currentStageId: seeded.boardStageId,
+        currentStageAttemptId: attempt1Id,
+      });
+
+      // Another board member submitting with expectedExecutionStageId gets 409 participant mismatch.
+      const otherBoardApp = createTestApp(db, companyId, "other-board-member");
+      const otherUserRes = await request(otherBoardApp)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/approve`)
+        .send({
+          decisionNote: "Not the active approver",
+          expectedExecutionStageId: seeded.boardStageId,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+      expect(otherUserRes.status).toBe(409);
+      expect(otherUserRes.body.details).toMatchObject({
+        code: "execution_stage_participant_mismatch",
+        expectedExecutionStageId: seeded.boardStageId,
+        expectedExecutionStageAttemptId: attempt1Id,
+      });
+
+      // Zero comments or decisions were written by any rejected fenced attempt.
+      const commentsBefore = await db.select().from(issueComments).where(eq(issueComments.issueId, seeded.issueId));
+      expect(commentsBefore).toHaveLength(0);
+
+      // Matching stage + attempt + active participant succeeds atomically.
+      const approveRes = await request(app)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/approve`)
+        .send({
+          decisionNote: "Approved with matching stage fence.",
+          expectedExecutionStageId: seeded.boardStageId,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+      expect(approveRes.status, JSON.stringify(approveRes.body)).toBe(200);
+      expect(approveRes.body.status).toBe("approved");
+
+      // Duplicate / stale submit after resolution returns 409 execution_stage_changed (not 404 or 200).
+      const duplicateRes = await request(app)
+        .post(`/api/approvals/${encodeURIComponent(seeded.approvalId)}/approve`)
+        .send({
+          decisionNote: "Duplicate click",
+          expectedExecutionStageId: seeded.boardStageId,
+          expectedExecutionStageAttemptId: attempt1Id,
+        });
+      expect(duplicateRes.status).toBe(409);
+      expect(duplicateRes.body.details).toMatchObject({
+        code: "execution_stage_changed",
+        expectedExecutionStageId: seeded.boardStageId,
+        expectedExecutionStageAttemptId: attempt1Id,
+      });
+    } finally {
+      await db.delete(issues).where(eq(issues.id, seeded.issueId));
+    }
   });
 
   it("Board approve on a requireReviewedSha review stage waives Reviewed-SHA only when the issue has no linked PR (APP-2025)", async () => {

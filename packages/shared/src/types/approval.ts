@@ -116,6 +116,8 @@ export interface IssueExecutionStageApprovalPayload {
   projectId: string | null;
   projectName: string | null;
   stageId: string;
+  /** Rotates whenever a pending stage enters pending, resubmits, or changes active participant. */
+  stageAttemptId?: string | null;
   stageType: IssueExecutionStageType;
   stageIndex: number | null;
   totalStages: number;
