@@ -42,7 +42,7 @@ fails when the pull request:
      .xlab/PATCHES.md must not come back. Patch files are read with git show,
      as data; nothing in them is executed.
   4. outside upstream intakes, grows beyond the carried patch ceiling
-     relative to BASE or adds records above target without a bounded
+     relative to the merge base or adds records above target without a bounded
      Review-by date and a Why-not-Layer-0 rationale.
 
 Upstream's release tags and master are fetched from FORK_GUARD_UPSTREAM_URL
@@ -529,8 +529,8 @@ def cmd_check(base, head):
     added = added_paths(merge_base, head)
     precomputed_hits = scan_name_hits(merge_base, head, patterns, added) if patched else ([], [])
     has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
-    # Count against the current target tip, but identify additions in the PR diff.
-    base_paths, head_paths = patch_paths(base), patch_paths(head)
+    # Use the PR diff baseline so parallel changes on BASE cannot skew growth.
+    base_paths, head_paths = patch_paths(merge_base), patch_paths(head)
     patches = PatchChanges(len(base_paths), len(head_paths), head_paths.intersection(added))
     # An intake can add a record even without a migration or a name hit.
     check_growth = patches.above_target and (patches.grew or bool(patches.additions))
