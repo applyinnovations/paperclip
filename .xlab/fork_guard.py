@@ -10,6 +10,9 @@
                                       the upstream commit it is based on;
                                       never fails on content
 
+    fork_guard.py stats [REV] [--json] [--as-of YYYY-MM-DD]
+                                      report patch counts and review dates
+
 The upstream reference of a revision is the newest upstream commit it
 contains, from upstream's own history: the newest upstream master commit
 it contains (a weekly or expedited checkpoint), unless that is older than
@@ -38,6 +41,9 @@ fails when the pull request:
      optionally followed by a rationale), and the retired shared ledger
      .xlab/PATCHES.md must not come back. Patch files are read with git show,
      as data; nothing in them is executed.
+  4. outside upstream intakes, grows beyond the carried patch ceiling
+     relative to BASE or adds records above target without a bounded
+     Review-by date and a Why-not-Layer-0 rationale.
 
 Upstream's release tags and master are fetched from FORK_GUARD_UPSTREAM_URL
 (default upstream on GitHub) into refs/fork-guard/upstream-tags/ and
@@ -46,11 +52,15 @@ when BASE predates it). Stdlib only. Exit status: 0 pass, 1 violations,
 2 usage or git errors.
 """
 
+import argparse
 import codecs
+from datetime import date
+import json
 import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 UPSTREAM_URL = "https://github.com/paperclipai/paperclip.git"
 TAGS_NS = "refs/fork-guard/upstream-tags/"
@@ -60,6 +70,8 @@ MIGRATIONS = "packages/db/src/migrations/"
 FORK_DIRS = (".xlab/", ".tekton/")
 FORK_FILES = ("OWNERS",)
 PATCHES_DIR = ".xlab/patches/"
+PATCH_COUNT_CEILING = 185
+PATCH_COUNT_TARGET = 15
 PATCH_FILE_RE = re.compile(r"^\.xlab/patches/([a-z0-9-]+)\.md$")
 LEGACY_LEDGER = ".xlab/PATCHES.md"
 # paperclip-bootstrap docs/FORK.md: what happens to a carried patch.
@@ -286,7 +298,7 @@ def check_migrations(head, reference, changed):
     return problems
 
 
-def scan_name_hits(merge_base, head, patterns):
+def scan_name_hits(merge_base, head, patterns, added):
     """Return (line_hits, file_hits) matching deny-list terms outside fork dirs."""
     line_hits = []
     for path, lineno, text in added_lines(merge_base, head):
@@ -294,14 +306,14 @@ def scan_name_hits(merge_base, head, patterns):
         if hits:
             line_hits.append((path, lineno, text, hits))
     file_hits = []
-    for path in added_paths(merge_base, head):
+    for path in added:
         hits = [] if is_fork_path(path) else find_terms(patterns, path)
         if hits:
             file_hits.append((path, hits))
     return line_hits, file_hits
 
 
-def check_names(merge_base, head, reference, patterns, precomputed=None):
+def check_names(reference, precomputed):
     release = reference.rev if reference else None
     problems = []
     upstream_lines = {}
@@ -313,7 +325,7 @@ def check_names(merge_base, head, reference, patterns, precomputed=None):
             upstream_lines[path] = file_lines(release, path)
         return text in upstream_lines[path]
 
-    line_hits, file_hits = precomputed if precomputed is not None else scan_name_hits(merge_base, head, patterns)
+    line_hits, file_hits = precomputed
     for path, lineno, text, hits in line_hits:
         if not upstream_has(path, text):
             problems.append(f"{path}:{lineno}: adds {', '.join(hits)}: {text.strip()[:160]}")
@@ -325,19 +337,53 @@ def check_names(merge_base, head, reference, patterns, precomputed=None):
 
 # --- patch files -------------------------------------------------------------
 
-def parse_patch(text):
-    """(titles, branch, upstream status, dispositions, why) from a patch file, leniently.
+class Patch(NamedTuple):
+    titles: list
+    branch: str | None
+    status: str | None
+    dispositions: list
+    why: str
+    reviews: list
+    rationales: list
 
-    titles holds every "# " line outside code fences, and dispositions every
-    "Disposition:" value; a valid file has one of each.
-    """
+    @property
+    def kind(self):
+        return disposition(self.dispositions[0]) if len(self.dispositions) == 1 else None
+
+    @property
+    def review_by(self):
+        if len(self.reviews) == 1:
+            try:
+                return iso_date(self.reviews[0])
+            except ValueError:
+                pass
+        return None
+
+
+def iso_date(value):
+    # fromisoformat also accepts compact and ISO week dates on newer Python.
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise ValueError(value)
+    return parsed
+
+
+def parse_patch(text):
+    """Retain repeated fields for validation, ignoring examples in code fences."""
     titles, branch, status, dispositions, why, fenced = [], None, None, [], [], False
+    reviews, rationales = [], []
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
             fenced = not fenced
         if not fenced and line.startswith("# "):
             titles.append(line[2:].strip())
+            continue
+        if not fenced and stripped.startswith("- Review-by:"):
+            reviews.append(stripped[len("- Review-by:"):].strip())
+            continue
+        if not fenced and stripped.startswith("- Why-not-Layer-0:"):
+            rationales.append(stripped[len("- Why-not-Layer-0:"):].strip())
             continue
         field = re.match(r"^(?:[-*]\s+)?(Branch|Upstream status|Disposition):(.*)$", stripped) if not fenced else None
         if field and field.group(1) == "Branch" and branch is None:
@@ -348,7 +394,7 @@ def parse_patch(text):
             dispositions.append(field.group(2).strip())
         else:
             why.append(stripped)
-    return titles, branch, status, dispositions, " ".join(" ".join(why).split())
+    return Patch(titles, branch, status, dispositions, " ".join(" ".join(why).split()), reviews, rationales)
 
 
 def disposition(value):
@@ -357,23 +403,35 @@ def disposition(value):
     return m.group(2) if m and m.group(2) in DISPOSITIONS else None
 
 
-def patch_file_problems(path, text):
+def patch_file_problems(path, text, *, added_on=None):
     if not PATCH_FILE_RE.match(path):
         return [f"{path}: not a patch file; use {PATCHES_DIR}<slug>.md with a slug of [a-z0-9-]+"]
-    titles, branch, status, dispositions, _ = parse_patch(text)
+    patch = parse_patch(text)
     problems = []
-    if len(titles) != 1 or not titles[0]:
-        problems.append(f"{path}: needs exactly one non-empty '# ' title line, has {len(titles)}")
-    if not branch:
+    if len(patch.titles) != 1 or not patch.titles[0]:
+        problems.append(f"{path}: needs exactly one non-empty '# ' title line, has {len(patch.titles)}")
+    if not patch.branch:
         problems.append(f"{path}: needs a non-empty '- Branch:' line")
-    if not status:
+    if not patch.status:
         problems.append(f"{path}: needs a non-empty '- Upstream status:' line")
     allowed = ", ".join(DISPOSITIONS)
-    if len(dispositions) != 1:
+    if len(patch.dispositions) != 1:
         problems.append(f"{path}: needs exactly one '- Disposition: <{' | '.join(DISPOSITIONS)}>' line,"
-                        f" has {len(dispositions)}")
-    elif not disposition(dispositions[0]):
-        problems.append(f"{path}: Disposition {dispositions[0][:60]!r} is not one of {allowed}")
+                        f" has {len(patch.dispositions)}")
+    elif not patch.kind:
+        problems.append(f"{path}: Disposition {patch.dispositions[0][:60]!r} is not one of {allowed}")
+    if added_on or patch.reviews:
+        review = patch.review_by
+        if not review:
+            problems.append(f"{path}: needs exactly one valid '- Review-by: YYYY-MM-DD' line")
+        elif added_on:
+            days = 30 if patch.kind == "drop-on-upstream" else 90
+            if not 0 <= (review - added_on).days <= days:
+                problems.append(f"{path}: Review-by must be on or within {days} days after HEAD ({added_on})")
+    if added_on or patch.rationales:
+        if len(patch.rationales) != 1 or not patch.rationales[0]:
+            problems.append(f"{path}: needs exactly one non-empty '- Why-not-Layer-0:' line explaining"
+                            " why a plugin, deployment, container, config or existing patch cannot cover it")
     return problems
 
 
@@ -381,14 +439,47 @@ def show(rev, path):
     return git("show", f"{rev}:{path}").stdout.decode(errors="replace")
 
 
-def check_patches(merge_base, head, changed, intake):
+def patch_paths(rev):
+    return {path for path in tree_entries(rev, PATCHES_DIR)
+            if path.endswith(".md") and "/" not in path[len(PATCHES_DIR):]}
+
+
+class PatchChanges(NamedTuple):
+    base_count: int
+    head_count: int
+    additions: set
+
+    @property
+    def above_target(self):
+        return self.head_count > PATCH_COUNT_TARGET
+
+    @property
+    def grew(self):
+        return self.head_count > self.base_count
+
+
+def check_patches(merge_base, head, changed, intake, patches):
     problems = []
+    added_on = None
+    if not intake and patches.above_target:
+        if patches.grew:
+            counts = (f"base_count={patches.base_count}, head_count={patches.head_count},"
+                      f" ceiling={PATCH_COUNT_CEILING}, target={PATCH_COUNT_TARGET}")
+            print(f"WARN carried patch count increased above target ({counts})")
+            if patches.head_count > PATCH_COUNT_CEILING:
+                problems.append(f"carried patch ceiling exceeded ({counts}): update an existing logical"
+                                f" {PATCHES_DIR}<slug>.md or drop a superseded drop-on-upstream patch"
+                                " in the same PR")
+        if patches.additions:
+            added_on = iso_date(out("show", "-s", "--format=%cs", head))
+
     if LEGACY_LEDGER in changed and git("cat-file", "-e", f"{head}:{LEGACY_LEDGER}", check=False).returncode == 0:
         problems.append(f"{LEGACY_LEDGER}: the shared ledger is retired; take its deletion and record the change"
                         f" in {PATCHES_DIR}<slug>.md instead (.xlab/README.md, 'Open PR conflicts on PATCHES.md')")
     for path in added_paths(merge_base, head, "AM"):
         if path.startswith(PATCHES_DIR):
-            problems += patch_file_problems(path, show(head, path))
+            required_from = added_on if path in patches.additions else None
+            problems += patch_file_problems(path, show(head, path), added_on=required_from)
     patched = [p for p in changed if not is_fork_path(p)]
     recorded = any(PATCH_FILE_RE.match(p) for p in changed)
     if patched and not recorded and not intake:
@@ -435,13 +526,20 @@ def cmd_check(base, head):
     patched = [p for p in changed if not is_fork_path(p)]
     touched_migrations = any(p.startswith(MIGRATIONS) for p in changed)
     recorded = any(PATCH_FILE_RE.match(p) for p in changed)
-    precomputed_hits = scan_name_hits(merge_base, head, patterns) if patched else ([], [])
+    added = added_paths(merge_base, head)
+    precomputed_hits = scan_name_hits(merge_base, head, patterns, added) if patched else ([], [])
     has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
+    # Count against the current target tip, but identify additions in the PR diff.
+    base_paths, head_paths = patch_paths(base), patch_paths(head)
+    patches = PatchChanges(len(base_paths), len(head_paths), head_paths.intersection(added))
+    # An intake can add a record even without a migration or a name hit.
+    check_growth = patches.above_target and (patches.grew or bool(patches.additions))
     # A folded patch record must not switch off intake detection. Also
     # inspect merges that bring in upstream without updating the marker.
     new_merges = out("rev-list", "--merges", "--max-count=1", head, "--not", base)
     needs_upstream = (touched_migrations or has_name_hits or (bool(patched) and not recorded)
-                      or ".xlab/upstream-checkpoint.json" in changed or bool(new_merges))
+                      or ".xlab/upstream-checkpoint.json" in changed or bool(new_merges)
+                      or check_growth)
 
     if needs_upstream:
         fetch_upstream_tags()
@@ -459,8 +557,8 @@ def cmd_check(base, head):
     failed = False
     rules = [
         ("migrations", check_migrations(head, reference, changed)),
-        ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
-        ("patch record", check_patches(merge_base, head, changed, intake)),
+        ("deployment names", check_names(reference, precomputed_hits)),
+        ("patch record", check_patches(merge_base, head, changed, intake, patches)),
     ]
     if intake:
         rules.append(("intake scope", check_intake_scope(base, head, reference.rev)))
@@ -527,9 +625,9 @@ def cmd_patches(rev):
     for path in sorted(tree_entries(rev, PATCHES_DIR)):
         if not path.endswith(".md"):
             continue
-        titles, branch, status, dispositions, why = parse_patch(show(rev, path))
-        title = titles[0] if titles else path[len(PATCHES_DIR):]
-        rows.append((title, branch, why, status, "; ".join(dispositions)))
+        patch = parse_patch(show(rev, path))
+        title = patch.titles[0] if patch.titles else path[len(PATCHES_DIR):]
+        rows.append((title, patch.branch, patch.why, patch.status, "; ".join(patch.dispositions)))
     print("# Carried patches\n")
     if reference and reference.rev.startswith(TAGS_NS):
         tag = reference.name
@@ -546,8 +644,52 @@ def cmd_patches(rev):
     return 0
 
 
+def cmd_stats(argv):
+    parser = argparse.ArgumentParser(prog="fork_guard.py stats")
+    parser.add_argument("rev", nargs="?", default="HEAD")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--as-of", type=iso_date, default=date.today(), metavar="YYYY-MM-DD")
+    args = parser.parse_args(argv)
+    paths = patch_paths(args.rev)
+    counts = dict.fromkeys((*DISPOSITIONS, "missing"), 0)
+    drops, overdue = [], []
+    missing = 0
+    for path in sorted(paths):
+        slug = path[len(PATCHES_DIR):-3]
+        patch = parse_patch(show(args.rev, path))
+        kind = patch.kind or "missing"
+        counts[kind] += 1
+        if kind == "drop-on-upstream":
+            drops.append(slug)
+        review = patch.review_by
+        if not review:
+            missing += 1
+        elif review < args.as_of:
+            overdue.append({"slug": slug, "review_by": review.isoformat()})
+
+    if args.json:
+        print(json.dumps({
+            "rev": args.rev, "carried_patches": len(paths),
+            "ceiling": PATCH_COUNT_CEILING, "target": PATCH_COUNT_TARGET,
+            "by_disposition": counts, "drop_on_upstream_files": sorted(drops),
+            "missing_review_by_count": missing, "overdue_review_by": overdue,
+        }))
+    else:
+        print(f"{args.rev}: {len(paths)} carried patches (ceiling {PATCH_COUNT_CEILING}, target {PATCH_COUNT_TARGET})")
+        for kind, count in counts.items():
+            print(f"  {kind}: {count}")
+        print("drop-on-upstream files:", ", ".join(sorted(drops)) or "none")
+        print(f"Missing Review-by: {missing}")
+        print(f"Overdue as of {args.as_of}: {len(overdue)}")
+        for item in overdue:
+            print(f"  {item['slug']} ({item['review_by']})")
+    return 0
+
+
 def main(argv):
     try:
+        if argv and argv[0] == "stats":
+            return cmd_stats(argv[1:])
         if len(argv) in (2, 3) and argv[0] == "check":
             return cmd_check(argv[1], argv[2] if len(argv) == 3 else "HEAD")
         if len(argv) in (1, 2) and argv[0] == "report":
