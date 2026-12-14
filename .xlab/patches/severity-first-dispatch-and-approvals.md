@@ -2,6 +2,7 @@
 
 - Branch: `board/priority-dispatch-and-approvals`
 - Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr
 
 Fixes two priority-inversion gaps across task dispatch (`APP-5526`) and pending Board approvals (`APP-5527`):
 
