@@ -1653,6 +1653,37 @@ describe("sandbox callback bridge", () => {
   });
 
   it.each([
+    "/api/issues/issue-1/diagnostics/blockers",
+    "/api/issues/issue-1/diagnostics/subtree",
+    "/api/issues/issue-1/dependencies",
+  ])("admits only GET for blocker read path %s on both transports", (requestPath) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: requestPath }, routes)).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path: requestPath }, routes))
+          .toBe(`Route not allowed: ${method} ${requestPath}`);
+      }
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: `${requestPath}/extra` }, routes))
+        .toBe(`Route not allowed: GET ${requestPath}/extra`);
+    }
+  });
+
+  it.each([
+    { method: "POST", path: "/api/issues/issue-1/dependencies" },
+    { method: "GET", path: "/api/companies/co-1/approvals/pending" },
+    { method: "GET", path: "/api/companies/co-1/attention" },
+    { method: "POST", path: "/api/approvals/approval-1/approve" },
+    { method: "POST", path: "/api/approvals/approval-1/reject" },
+    { method: "POST", path: "/api/approvals/approval-1/request-revision" },
+    { method: "POST", path: "/api/approvals/approval-1/cancel" },
+  ])("keeps blocker writes, approval decisions and attention denied on both transports: $method $path", (request) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+        .toBe(`Route not allowed: ${request.method} ${request.path}`);
+    }
+  });
+
+  it.each([
     { method: "POST", path: "/api/heartbeat-runs/run-1/cancel" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/retry" },
     { method: "POST", path: "/api/heartbeat-runs/run-1/watchdog-decisions" },

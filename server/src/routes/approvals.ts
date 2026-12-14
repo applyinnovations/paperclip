@@ -31,6 +31,7 @@ import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, 
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { approvalReadSqlCondition, canActorReadApproval, issueReadSqlCondition } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 import {
@@ -312,6 +313,10 @@ export function approvalRoutes(
     try {
       const stageRef = parseIssueExecutionStageApprovalId(id);
       if (stageRef) {
+        if (!isUuidShaped(stageRef.issueId)) {
+          res.status(404).json({ error: "Approval not found" });
+          return;
+        }
         const readCondition = await issueReadSqlCondition(db, req.actor);
         const projected = await getPendingExecutionStageApproval(
           db,
@@ -328,7 +333,7 @@ export function approvalRoutes(
         next();
         return;
       }
-      if (!(await canActorReadApproval(db, req.actor, id))) {
+      if (!isUuidShaped(id) || !(await canActorReadApproval(db, req.actor, id))) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }

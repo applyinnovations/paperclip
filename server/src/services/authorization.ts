@@ -53,6 +53,7 @@ import {
 } from "./trust-preset-resolver.js";
 import { logger } from "../middleware/logger.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
 import { isRunPhaseActive, measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 
@@ -3313,6 +3314,7 @@ export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: Au
 }
 
 export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string) {
+  if (!isUuidShaped(approvalId)) return false;
   return db.select({ id: approvals.id }).from(approvals)
     .where(and(eq(approvals.id, approvalId), await approvalReadSqlCondition(db, actor)))
     .limit(1).then(rows => rows.length > 0);

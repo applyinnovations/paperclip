@@ -1201,6 +1201,10 @@ export type CompactIssue = Pick<
   archivedByRunId?: string | null;
   activeRecoveryAction: IssueRecoveryAction | null;
   successfulRunHandoff: SuccessfulRunHandoffState | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionPolicy?: IssueExecutionPolicy | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionState?: IssueExecutionState | null;
 };
 
 /**

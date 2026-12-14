@@ -2016,6 +2016,8 @@ export interface IssueFilters {
   excludeRoutineExecutions?: boolean;
   includePluginOperations?: boolean;
   includeBlockedBy?: boolean;
+  /** Select the stored execution policy and state, which list rows otherwise leave null. */
+  includeExecutionPolicy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
   hasPlanDocument?: boolean;
@@ -8841,6 +8843,13 @@ export function issueService(db: Db) {
         originFingerprint: isCompactProjection ? sql<IssueRow["originFingerprint"]>`''` : issueListSelect.originFingerprint,
         monitorNotes: isCompactProjection ? sql<IssueRow["monitorNotes"]>`null` : issueListSelect.monitorNotes,
         unblockDescriptor: isCompactProjection ? sql<IssueRow["unblockDescriptor"]>`null` : issueListSelect.unblockDescriptor,
+        // Opt-in: read straight from the issue row, so no extra query or join.
+        executionPolicy: filters?.includeExecutionPolicy === true
+          ? sql<IssueRow["executionPolicy"]>`${issues.executionPolicy}`.mapWith(issues.executionPolicy)
+          : sql<IssueRow["executionPolicy"]>`null`,
+        executionState: filters?.includeExecutionPolicy === true
+          ? sql<IssueRow["executionState"]>`${issues.executionState}`.mapWith(issues.executionState)
+          : sql<IssueRow["executionState"]>`null`,
         displayStatus: options?.omitDisplayStatus
           ? sql<IssueDisplayStatus>`${issues.status}`
           : issueListSelect.displayStatus,
