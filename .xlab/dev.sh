@@ -368,6 +368,11 @@ cmd_pr_check() {
     if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
     fi
+    # Same pin gate as CI's test-affected check (APP-6685), without the
+    # multi-GiB outputHash probe: check-pin prints how to refresh the pin.
+    if [ -x "$root/.xlab/pnpm_cache.sh" ] && ! "$root/.xlab/pnpm_cache.sh" check-pin; then
+      rm -f "$pr_check_stamp_file"; log "pr-check FAILED: .xlab/pnpm-deps.json is stale"; return 1
+    fi
   fi
   unset XLAB_PR_CHECK_STATIC_DONE
 

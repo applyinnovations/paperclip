@@ -471,10 +471,22 @@ What it does, so nobody has to:
 - Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
   from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
   never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
-  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
-  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
-  cache miss or unreachable `niks3` logs one line and falls back to plain
-  `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`; in
+  Tekton, where the checkout volume is only 10Gi, it uses `/tmp/ci-pnpm-store`
+  instead when the pin is stale, at the cost of copying `node_modules` rather
+  than hard-linking it). Any cache miss or unreachable `niks3` logs one line
+  and falls back to plain `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass
+  the restore step.
+- The store is the one pinned in `.xlab/pnpm-deps.json`, and
+  `devshell-cache` builds and publishes it only while that pin matches
+  `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, the `package.json` files
+  and `patches/`. A pull request that changes any of them must refresh the
+  pin in the same change: `test-affected` (and `.xlab/dev.sh pr-check`) fail
+  with `STALE PIN` otherwise, and `test-affected` prints the refreshed file
+  to commit. Where `/nix` has 12 GiB free you can write it yourself with
+  `.xlab/pnpm_cache.sh compute-hash --write` (about 4 minutes). Until the
+  change merges and `devshell-cache` publishes the new store, its own runs
+  install from the registry.
 - Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of
   `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
   `patches/` changed since the last install in this checkout, whether the
