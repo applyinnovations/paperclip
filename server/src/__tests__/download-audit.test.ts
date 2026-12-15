@@ -68,6 +68,7 @@ it("counts completions and thrown denials once per five-minute window, including
   expect(info).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ bytes: 5 }), "download audited");
   vi.advanceTimersByTime(600_000);
   stop();
+  vi.advanceTimersByTime(300_000);
   expect(info.mock.calls.slice(1)).toEqual([
     [{ event: "audit.download.heartbeat", eventsSinceLast: 2, deniedSinceLast: 1 }, "download audit heartbeat"],
     [{ event: "audit.download.heartbeat", eventsSinceLast: 0, deniedSinceLast: 0 }, "download audit heartbeat"],

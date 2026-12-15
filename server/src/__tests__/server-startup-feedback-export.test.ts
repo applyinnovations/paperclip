@@ -438,6 +438,17 @@ vi.mock("../config.js", () => ({
   loadCloudBootstrapConfig: cloudRuntimeStartupMocks.bootstrap,
 }));
 
+// These tests observe scheduler intervals. The independent audit timer has
+// its own fake-clock coverage in download-audit.test.ts.
+const auditHeartbeat = vi.hoisted(() => {
+  const stop = vi.fn();
+  return { start: vi.fn(() => stop), stop };
+});
+vi.mock("../middleware/download-audit.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../middleware/download-audit.js")>(),
+  startDownloadAuditHeartbeat: auditHeartbeat.start,
+}));
+
 vi.mock("../middleware/logger.js", () => ({
   logger: {
     child: vi.fn(function child(this: unknown) {
@@ -816,6 +827,15 @@ describe("startServer feedback export wiring", () => {
       release?.();
       vi.unstubAllEnvs();
     }
+  });
+
+  it("owns one audit heartbeat until the HTTP server closes", async () => {
+    await startServer();
+    await settleStartupHousekeeping();
+    expect(auditHeartbeat.start).toHaveBeenCalledTimes(1);
+    expect(auditHeartbeat.stop).not.toHaveBeenCalled();
+    fakeServer.close();
+    expect(auditHeartbeat.stop).toHaveBeenCalledTimes(1);
   });
 
   it("does not create telemetry or the app when saved Cloud configuration fails", async () => {

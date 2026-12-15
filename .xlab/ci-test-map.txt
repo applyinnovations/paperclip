@@ -148,5 +148,8 @@ packages/shared/src/provider-rate-limits.ts packages/paperclip-runner/src/driver
 # Reopen-failure diagnostics and APP-3029 fresh-workspace fallback on archived workspaces.
 server/src/services/heartbeat/environment-selection.ts server/src/services/workspace-reopen-failure.ts -> server/src/services/heartbeat/environment-selection-reopen-failure.test.ts server/src/__tests__/workspace-reopen-failure.test.ts
 
+# The audit heartbeat owns an interval outside the scheduler under test.
+server/src/index.ts server/src/middleware/download-audit.ts -> server/src/__tests__/server-startup-feedback-export.test.ts server/src/__tests__/download-audit.test.ts
+
 # Owner assertions must never become provider observations or survive loss of access.
 server/src/services/ai-owner-report.ts server/src/routes/ai-connections.ts server/src/process-metrics.ts -> server/src/__tests__/ai-connections.test.ts
