@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/workspace/paperclip-workspace/packages/adapter-utils/scripts/paperclip-issue-update.sh:*)",
+      "Bash(/workspace/paperclip-workspace/packages/adapter-utils/scripts/paperclip:*)",
+      "Bash(curl:*)",
+      "Bash(env)",
+      "Bash(env:*)"
+    ],
+    "additionalDirectories": [
+      "/tmp/paperclip-acpx-skills-0KJeVf/state",
+      "/tmp/paperclip-acpx-skills-1QpFCC/state",
+      "/tmp/paperclip-acpx-skills-F2nmG4/state",
+      "/tmp/paperclip-acpx-skills-SvqX19/state",
+      "/tmp/paperclip-acpx-skills-nPK5JC/state",
+      "/tmp/paperclip-acpx-skills-pfYJh3/state",
+      "/tmp/paperclip-acpx-skills-uwOTE1/state",
+      "/tmp/paperclip-ai-904b4bc1-a977-4776-adf0-a6bd7fb5810a-72c843f9-2793-48ff-a761-8be8ecd189e7-4PTj2z/.paperclip/instances/default/companies/company-1",
+      "/tmp/paperclip-ai-904b4bc1-a977-4776-adf0-a6bd7fb5810a-72c843f9-2793-48ff-a761-8be8ecd189e7-ErfA5A/.paperclip/instances/default/companies/company-1",
+      "/tmp/paperclip-ai-904b4bc1-a977-4776-adf0-a6bd7fb5810a-72c843f9-2793-48ff-a761-8be8ecd189e7-UiUDvX/.paperclip/instances/default/companies/company-1",
+      "/workspace/paperclip-workspace/.paperclip-runtime/cache/tmp/paperclip-acpx-skills-ZMfcvY/state",
+      "/workspace/paperclip-workspace/.paperclip-runtime/cache/tmp/paperclip-acpx-skills-a1jpRc/state"
+    ],
+    "defaultMode": "default"
+  }
+}
