@@ -25,6 +25,15 @@ server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.t
 server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
 server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
 
+# A paused owner can have work parked for a later eligibility check.
+server/src/services/recovery/service.ts server/src/services/agent-lifecycle.ts -> server/src/__tests__/live-recovery-work.test.ts
+
+# Exercise both the executor entering review and the reviewer handing work back.
+server/src/services/issue-execution-policy.ts server/src/services/native-runtime/native-completion-feedback.ts server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/execution-stage-approval.ts -> server/src/services/native-runtime/native-execution-policy-review-stage.test.ts server/src/services/native-runtime/native-stage-reviewer-finish.test.ts
+
+# Finalization and projection must return while telemetry is pending.
+server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/native-run-projection.ts -> server/src/__tests__/missing-server-telemetry-emissions.test.ts
+
 # Exercise controller handoff and orphan re-adoption on recovery changes.
 server/src/services/recovery/**/*.ts server/src/services/heartbeat.ts server/src/services/heartbeat/*recovery*.ts server/src/services/heartbeat/*restart*.ts server/src/services/hot-restart.ts server/src/services/native-runtime/native-restart-recovery.ts server/src/__tests__/helpers/native-restart-fixture.ts -> server/src/__tests__/heartbeat-native-restart-suspension.test.ts
 
@@ -98,7 +107,8 @@ server/src/services/workspace-source-lock.ts -> server/src/services/heartbeat/wo
 # idle-window suite when its harness changes.
 server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts
 server/src/routes/openapi.ts server/src/routes/ai-connections.ts -> server/src/__tests__/openapi-routes.test.ts
-server/src/services/heartbeat/queue.ts -> server/src/services/heartbeat/queue.test.ts
+# Dispatch and the projected queue must agree under sustained contention.
+server/src/services/heartbeat/queue.ts server/src/services/heartbeat/queued-run-dispatch-order.ts server/src/services/heartbeat/queued-run-line.ts -> server/src/services/heartbeat/queue.test.ts server/src/services/heartbeat/queued-run-dispatch-order.test.ts server/src/services/heartbeat/queued-run-line.test.ts server/src/services/execution-projection-agent-queue.test.ts
 
 # A deploy can restore the OpenCode placeholder even when postinstall ran in
 # the workspace. Exercise the staged launcher on packaging and pin changes.
@@ -107,6 +117,9 @@ packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-run
 # Exercise the approved client paths and grant protections when their implementations change.
 server/src/services/ai-connection*.ts server/src/services/*subscription*.ts server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/quota-windows.ts packages/adapters/codex-local/src/**/quota*.ts packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts -> server/src/services/subscription-client-boundary.test.ts
 server/src/services/tool-access/connections/grants.ts server/src/services/runner-subscription-reads.ts -> server/src/__tests__/ai-connections.test.ts
+
+# A Codex RPC change can affect legacy sign-in without editing the server.
+packages/adapters/codex-local/src/server/quota.ts -> server/src/__tests__/ai-legacy-compatibility.test.ts
 
 # Google and Codex sign-in refresh, account checks and credential writeback run
 # only through the official clients, which the suites below fake. APP-6839:

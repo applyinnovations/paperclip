@@ -87,18 +87,71 @@ class SelectTest(unittest.TestCase):
 class CommittedMapTest(unittest.TestCase):
     """The map in the repository parses and matches the current tree."""
 
-    def test_committed_map_is_valid_and_selects_muse_control(self):
+    @classmethod
+    def setUpClass(cls):
         root = pathlib.Path(__file__).resolve().parent.parent
         try:
             tracked = subprocess.run(
                 ["git", "-C", str(root), "ls-files"], check=True, capture_output=True, text=True
             ).stdout.splitlines()
         except (OSError, subprocess.CalledProcessError):
-            self.skipTest("not a git checkout")
-        rules = parse(ci_test_map.MAP.read_text())
-        tests, _ = select(rules, ["server/src/services/authorization.ts"], tracked)
+            raise unittest.SkipTest("not a git checkout")
+        cls.rules = parse(ci_test_map.MAP.read_text())
+        cls.tracked = tracked
+
+    def test_committed_map_is_valid_and_selects_muse_control(self):
+        tests, _ = select(self.rules, ["server/src/services/authorization.ts"], self.tracked)
         self.assertIn("server/src/__tests__/muse-control.test.ts", tests)
         self.assertIn("server/src/__tests__/authorization-service.test.ts", tests)
+
+    def test_production_only_changes_exercise_existing_regressions(self):
+        # Simulate one changed production file at a time. Editing a test or
+        # another source in the same PR can otherwise mask a missing rule.
+        services = "server/src/services/"
+        native = services + "native-runtime/"
+        suites = "server/src/__tests__/"
+        recovery = suites + "live-recovery-work.test.ts"
+        telemetry = suites + "missing-server-telemetry-emissions.test.ts"
+        stage = {
+            native + "native-execution-policy-review-stage.test.ts",
+            native + "native-stage-reviewer-finish.test.ts",
+        }
+        legacy = suites + "ai-legacy-compatibility.test.ts"
+        queue = {
+            services + "heartbeat/queued-run-dispatch-order.test.ts",
+            services + "heartbeat/queued-run-line.test.ts",
+            services + "heartbeat/queue.test.ts",
+            services + "execution-projection-agent-queue.test.ts",
+        }
+        cases = {
+            services + "heartbeat/queued-run-dispatch-order.ts": queue,
+            services + "heartbeat/queued-run-line.ts": queue,
+            services + "heartbeat/queue.ts": queue,
+            services + "recovery/service.ts": {
+                recovery,
+                suites + "heartbeat-process-recovery-part-4.test.ts",
+                suites + "heartbeat-native-restart-suspension.test.ts",
+            },
+            services + "agent-lifecycle.ts": {recovery},
+            native + "native-run-finalizer.ts": {telemetry, *stage},
+            native + "native-run-projection.ts": {telemetry},
+            native + "native-completion-feedback.ts": stage,
+            native + "execution-stage-approval.ts": stage,
+            services + "issue-execution-policy.ts": stage,
+            services + "local-ai-credentials.ts": {legacy},
+            "packages/adapters/codex-local/src/server/quota.ts": {legacy},
+            services + "ai-account-identity.ts": {
+                suites + "antigravity-managed-subscription.test.ts",
+                suites + "antigravity-plugin-task-credential-writeback.test.ts",
+                native + "antigravity-credential-recovery.test.ts",
+            },
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertIn(source, self.tracked)
+                selected, _ = select(self.rules, [source], self.tracked)
+                missing = sorted(expected.difference(selected))
+                self.assertFalse(missing, f"Missing suites for {source}: {missing}")
 
 
 if __name__ == "__main__":
