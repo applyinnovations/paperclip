@@ -166,6 +166,7 @@ import { loadReloadableEnvAtStartup, registerWorkspaceRetentionReload, startRelo
 import { logger } from "./middleware/logger.js";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
+import { logStartupBuildInfo, type BuildInfoSource } from "./build-info.js";
 import { startConfiguredAiUsagePoller } from "./services/ai-usage-poller.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
@@ -358,6 +359,7 @@ async function startConfiguredProcessMetrics(
   pluginWorkerManager: ReturnType<typeof createPluginWorkerManager>,
   db: Db,
   bundledPluginKeys: () => readonly string[],
+  buildInfo: BuildInfoSource,
 ): Promise<void> {
   try {
     const config = processMetricsConfigFromEnv();
@@ -374,6 +376,7 @@ async function startConfiguredProcessMetrics(
         pluginStatuses: () => readPluginStatuses(db),
         bundledPluginKeys,
         pluginJobScheduler: activePluginJobSchedulerDiagnostics,
+        buildInfo,
       },
     });
     logger.info({ host: config.host, port: config.port }, "process metrics listening on /metrics");
@@ -1097,7 +1100,8 @@ async function startServerWithDatabaseTeardown(
   // The metrics listener starts before createApp resolves the bundled plugin
   // list; until then every plugin is reported as bundled="false".
   let bundledPluginKeys: readonly string[] = [];
-  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
+  const buildInfo: BuildInfoSource = { deploymentMode: config.deploymentMode, deploymentExposure: config.deploymentExposure, db: db as any };
+  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys, buildInfo);
   const aiUsagePoller = await startConfiguredAiUsagePoller(db as any);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
@@ -2508,6 +2512,7 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.log("startup timeline at readiness");
   deploymentHints?.markReady();
   logger.info(`Server startup recovery complete on ${config.host}:${listenPort}`);
+  void logStartupBuildInfo(logger, buildInfo).catch((err) => logger.warn({ err }, "startup build info log failed"));
   void systemdNotify(["--ready", `--status=Listening on ${config.host}:${listenPort}`]).then((notified) => {
     if (notified) logger.info("Notified systemd that Paperclip is ready");
   });
