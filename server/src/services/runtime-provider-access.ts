@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import { deriveAgentUrlKey } from "@paperclipai/shared";
 import {
   agentGitHubTokenProfile,
@@ -75,10 +75,11 @@ export async function findRuntimeProviderAccess(
   if (serviceSlug === "github") {
     // Every profile: a run identity context replaces runtime selection, and its
     // export policy can deny credentials the App could still mint.
-    if (await runHasIdentityContext(db, input)) return null;
+    const identity = await runIdentityContextGitHubRoute(db, input);
+    if (identity === "denied") return null;
     const profile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
     // Down-scoped profiles only ever use the App.
-    if (profile === "write" && !await githubAppIsSelectedForWrite(db, input, deps)) return null;
+    if (profile === "write" && !await githubAppIsSelectedForWrite(db, identity ?? input, deps)) return null;
     const app = await (deps.githubApp ?? githubAppInstallationTokenSource()).resolve(input.companyId, { profile });
     if (app.status === "available") return { kind: "github_app", serviceSlug: "github" };
   }
@@ -87,14 +88,30 @@ export async function findRuntimeProviderAccess(
 
 /**
  * `createGitRemoteAuthProvider` routes a run with an identity context through
- * `resolveGitHubOperationCredentials` for every token profile, and its export
- * policy can refuse the run. Conservatively, such a run never counts the App.
+ * `resolveGitHubOperationCredentials` for every token profile. That path checks
+ * the run's credential export policy first, then a managed identity for the
+ * context's own responsible user (none for a company default, and never a
+ * standing delegation), then the App. Mirror it without resolving any credential:
+ * `null` means no identity context, `"denied"` means the policy refuses the run.
  */
-async function runHasIdentityContext(db: Db, input: { companyId: string; runId?: string | null }) {
-  if (!input.runId) return false;
-  const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns)
+async function runIdentityContextGitHubRoute(db: Db, input: { companyId: string; agentId: string; runId?: string | null }) {
+  if (!input.runId) return null;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot,
+    contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-  return Boolean(run?.contextId);
+  if (!run?.contextId) return null;
+  const [context] = await db.select({ cause: runIdentityContexts.cause, responsibleUserId: runIdentityContexts.responsibleUserId })
+    .from(runIdentityContexts)
+    .where(and(eq(runIdentityContexts.id, run.contextId), eq(runIdentityContexts.companyId, input.companyId)));
+  if (!context || run.agentId !== input.agentId) return "denied" as const;
+  // Shared with credential export so readiness cannot drift from what runtime exports.
+  const { allowsGitHubCredentialExport } = await import("./github-operation-credentials.js");
+  if (!await allowsGitHubCredentialExport(db, run)) return "denied" as const;
+  return {
+    companyId: input.companyId, agentId: input.agentId, allowStandingDelegation: false,
+    responsibleUserId: context.cause === "company_default" ? null : context.responsibleUserId ?? null,
+  };
 }
 
 /**
@@ -105,11 +122,12 @@ async function runHasIdentityContext(db: Db, input: { companyId: string; runId?:
  */
 async function githubAppIsSelectedForWrite(
   db: Db,
-  input: { companyId: string; agentId: string; responsibleUserId?: string | null },
+  input: { companyId: string; agentId: string; responsibleUserId?: string | null; allowStandingDelegation?: boolean },
   deps: RuntimeProviderAccessDeps,
 ) {
   const managed = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
     responsibleUserId: input.responsibleUserId ?? null, agentId: input.agentId,
+    ...(input.allowStandingDelegation === false ? { allowStandingDelegation: false } : {}),
   });
   if (managed.configured) return false;
   const secrets = deps.githubSecrets ?? secretService(db);

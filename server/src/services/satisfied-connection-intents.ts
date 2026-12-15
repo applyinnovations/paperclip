@@ -139,6 +139,28 @@ export async function findSatisfiedConnection(db: Db, task: Task, intent: Intent
 }
 
 /**
+ * An AI repair card on a blocked task whose failed run is history: the same agent
+ * has since completed a run on this task. The card cannot own the block (only the
+ * task's latest run can), so it may retire on current access, but it never
+ * continues or unblocks the task; whatever blocks it now keeps its own path.
+ */
+async function aiRepairSupersededByLaterRun(db: Db, task: Task, intent: Intent) {
+  const payload = connectionIntentPayloadSchema.safeParse(intent.payload).data;
+  if (intent.kind !== "connection_intent" || task.status !== "blocked" || payload?.purpose !== "ai" || !intent.sourceRunId) return false;
+  const [source] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, task.companyId),
+    eq(heartbeatRuns.agentId, payload.requestingAgentId),
+  ));
+  if (!source) return false;
+  const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, payload.requestingAgentId),
+    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${task.id}`,
+    eq(heartbeatRuns.status, "succeeded"), gt(heartbeatRuns.createdAt, source.createdAt),
+  )).limit(1);
+  return Boolean(later);
+}
+
+/**
  * Access a tool card asks for that the agent already receives at runtime (the
  * operator GitHub App, or an operator-run MCP server). Verify existing access
  * only; additional tool permissions and AI or chat purposes are never matched.
@@ -269,8 +291,11 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
             }
             const aiRepair = connectionIntentPayloadSchema.safeParse(intent.payload).data?.purpose === "ai";
             const continues = ["in_progress", "in_review"].includes(task.status) || (aiRepair && task.status === "blocked");
-            const connection = continues ? await findSatisfiedConnection(txDb, task, intent)
+            let connection = continues ? await findSatisfiedConnection(txDb, task, intent)
               : ["done", "cancelled"].includes(task.status) ? null : await findAvailableConnection(txDb, task, intent);
+            // A superseded AI card retires on current access without continuing the task.
+            const historical = !connection && await aiRepairSupersededByLaterRun(txDb, task, intent);
+            if (historical) connection = await findAvailableConnection(txDb, task, intent);
             const runtime = connection || !continues ? null : await findRuntimeAccessForIntent(txDb, task, intent);
             if (!connection && !runtime) return false;
             await notifyIssueReviewState(tx, candidate);
@@ -291,7 +316,7 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
             const interaction = await issueThreadInteractionService(txDb).getById(retired.id);
             if (interaction) await enqueueTerminalIssueInteractionChatPublications(txDb, interaction);
             await tx.update(issues).set({ updatedAt: now }).where(and(eq(issues.id, task.id), eq(issues.companyId, task.companyId)));
-            if (continues) {
+            if (continues && !historical) {
               await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection);
               await tx.insert(connectionIntentDeliveries).values({ interactionId: intent.id, companyId: task.companyId }).onConflictDoNothing();
             }
@@ -299,7 +324,7 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
               action: "issue.thread_interaction_resolved", entityType: "issue", entityId: task.id,
               details: { interactionId: intent.id, interactionKind: "connection_intent", status: "expired",
                 ...(connection
-                  ? { connectionId: connection.id, resolutionSource: "existing_connection" }
+                  ? { connectionId: connection.id, resolutionSource: "existing_connection", ...(historical ? { supersededByLaterRun: true } : {}) }
                   : { connectionId: null, resolutionSource: "existing_runtime_access", runtimeAccess: runtime!.access.kind,
                     ...(runtime!.access.kind === "run_mcp_server" ? { runMcpServer: runtime!.access.serverName } : {}) }) },
             }, publications);
