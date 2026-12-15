@@ -1204,6 +1204,86 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     }
   });
 
+  it("isolates authenticated Claude status-line reports from quota enforcement, other users and grants", async () => {
+    const { Registry } = await import("@prometheus-io/client");
+    const { registerOwnerReportMetrics } = await import("../services/ai-owner-report.js");
+    const { aiUsageStore } = await import("../services/ai-usage-store.js");
+    const owner = "owner-of-a-private-claude-profile";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "admin" });
+    const account = await service.save(companyId, owner, { provider: "anthropic", method: "subscription",
+      ownership: "shared", name: "Own Claude status line", loginSessionId: "fixture", agentIds: [], allAgents: true }, "fixture-report-only");
+    const { connectionId, grantId } = account;
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = req.header("x-agent")
+        ? { type: "agent", agentId, companyId, onBehalfOfUserId: owner }
+        : { type: "board", userId: req.header("x-test-user") ?? owner, companyIds: [companyId],
+          source: req.header("x-session") ? "session" : "board_key", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db));
+    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+    const url = `/api/companies/${companyId}/ai-connections/${connectionId}/claude-status-line`;
+    const registry = new Registry();
+    registerOwnerReportMetrics(registry, db);
+    const observedAt = Math.floor(Date.now() / 1000);
+    const body = { grantId, observedAt, five_hour: { used_percentage: 0, resets_at: observedAt + 300 },
+      seven_day: { used_percentage: 23.5 } };
+    const audience = (subjectId: string) => ({ companyId, grantId, subjectType: "user" as const, subjectId });
+    // No audience on a company grant means all users. Never accept that as owner-only.
+    await request(app).post(url).send(body).expect(404);
+    await db.insert(connectionGrantMembers).values(audience(owner));
+    await request(app).post(url).set("x-session", "true").send(body).expect(403);
+    expect([403, 404]).toContain((await request(app).post(url).set("x-agent", "true").send(body)).status);
+    expect([403, 404]).toContain((await request(app).post(url).set("x-test-user", "bob").send(body)).status);
+    expect([403, 404]).toContain((await request(app).post(url.replace(companyId, otherCompanyId)).send(body)).status);
+    await request(app).post(url).send({ ...body, grantId: randomUUID() }).expect(404);
+    for (const invalid of [{ observedAt: observedAt - 61 }, { observedAt: observedAt + 60 },
+      { five_hour: { used_percentage: 101 } }, { five_hour: { used_percentage: null } },
+      { five_hour: { used_percentage: 1, resets_at: observedAt - 1 } },
+      { five_hour: { used_percentage: 1, resets_at: observedAt + 86400 } },
+      { provider: "google" }, { account_id: "spoofed" }, { five_hour: { used_percentage: 1, extra: true } }]) {
+      await request(app).post(url).send({ ...body, ...invalid }).expect(422);
+    }
+    await request(app).post(url).send(body).expect(204);
+    await request(app).post(url).send(body).expect(204);
+    const metrics = await registry.metrics();
+    expect(metrics).toMatch(/paperclip_ai_owner_report_used_percent\{[^}]*window_id="claude.five_hour"[^}]*\} 0/);
+    expect(metrics).toMatch(/paperclip_ai_owner_report_used_percent\{[^}]*window_id="claude.seven_day"[^}]*\} 23.5/);
+    expect(metrics).toContain(`account_id="${connectionId}"`);
+    expect(metrics).toContain('company_slug="ait"');
+    expect(metrics).not.toContain(owner);
+    expect(metrics).not.toContain(grantId);
+    expect(aiUsageStore.getAccount("anthropic", connectionId, "ait")?.windows ?? []).toHaveLength(0);
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue((observedAt + 120) * 1000);
+      await request(app).post(url).send({ ...body, observedAt: observedAt + 120 }).expect(204);
+      expect(await registry.metrics()).toContain(`} ${observedAt}\n`);
+      now.mockReturnValue((observedAt + 300) * 1000);
+      expect(await registry.metrics()).not.toContain("claude.five_hour");
+      expect(await registry.metrics()).toContain("claude.seven_day");
+      now.mockReturnValue((observedAt + 1800) * 1000);
+      expect(await registry.metrics()).not.toContain("claude.seven_day");
+    } finally { now.mockRestore(); }
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.entityId, connectionId),
+      eq(activityLog.action, "ai_connection.owner_reported_usage")));
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit[0]!.details)).not.toContain("used_percentage");
+    await db.insert(connectionGrantMembers).values(audience("bob"));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    await request(app).post(url).send(body).expect(404);
+    await db.delete(connectionGrantMembers).where(and(eq(connectionGrantMembers.grantId, grantId), eq(connectionGrantMembers.subjectId, "bob")));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    await request(app).post(url).send(body).expect(204);
+    await db.update(connectionGrants).set({ status: "revoked", revokedAt: new Date() }).where(eq(connectionGrants.id, grantId));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    expect([403, 404]).toContain((await request(app).post(url).send(body)).status);
+  });
+
   it("reads only the authorized active subscription without secret or HTTP fallback", async () => {
     const owner = "usage-probe-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });

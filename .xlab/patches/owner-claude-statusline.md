@@ -1,0 +1,11 @@
+# Separate opt-in owner readings for Claude Code
+
+- Branch: `fix/owner-claude-statusline`
+- Upstream status: Not yet offered
+- Disposition: upstream-pr
+
+Some Claude Code headless sessions supply reset times without utilization. Provide a separate display path for percentages supplied by the owner's interactive client. Retain the existing offline renderer. The optional publisher authenticates only to the fixed xlab Paperclip origin via the existing CLI profile. It sends no transcript, provider credentials or inferred values.
+
+Server-side grant checks cover ingestion and collection. Owner reports use isolated in-memory gauges, have a short lifetime and cannot influence scheduling or provider usage. Keep the xlab-specific publisher local if upstream adopts the server contract.
+
+The offline publisher tests and embedded database tests cover redaction, binding, expiration, grant changes and isolation from quota enforcement. Setup and removal are documented in `.xlab/claude-statusline.md`.
