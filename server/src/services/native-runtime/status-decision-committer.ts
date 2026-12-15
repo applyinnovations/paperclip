@@ -2861,6 +2861,20 @@ export async function commitNativeStatusDecision(input: {
         decisionId: decisionRow.id,
         fromStatus: issue.status,
         toStatus: input.decision.toStatus,
+        ...(input.decision.statusAction !== "preserve"
+          ? {
+              status: updated.status,
+              _previous: {
+                status: issue.status,
+                ...(updated.assigneeAgentId !== issue.assigneeAgentId
+                  ? { assigneeAgentId: issue.assigneeAgentId }
+                  : {}),
+                ...(updated.assigneeUserId !== issue.assigneeUserId
+                  ? { assigneeUserId: issue.assigneeUserId }
+                  : {}),
+              },
+            }
+          : {}),
         reasonCode,
         effectCount: materialized.length,
         ...(updated.assigneeAgentId !== issue.assigneeAgentId

@@ -1,0 +1,12 @@
+# Expose read-only interruption/execution-hold summaries on plugin issues.get and harden blocker-clear plugin events
+
+- Branch: `APP-5282-build-expose-read-only-interruption-execution-hold-summary-to-plugin-issues-get-and-verify-blocker-clear-plugin`
+- Upstream status: Not yet offered; generic, upstream candidate
+- Disposition: upstream-pr
+- Review-by: 2027-03-15
+- Why-not-Layer-0: `plugin-host-services.ts` `issues.get` and server-side activity/plugin-event emission (`routes/issues.ts`, `plugin-host-services.ts`, `paperclip-runner-tool-authority.ts`, `status-decision-committer.ts`) run inside the Paperclip control plane host; Layer 0 plugins only consume `ctx.issues.get` and `events.subscribe` under existing capabilities (`issues.read`, `events.subscribe`) and cannot read `taskInterruptionPresentation`, `getExecutionBlocker`, or inject missing `issue.updated`/`issue.relations.updated` host emissions themselves.
+
+Two control-plane improvements kept strictly under the existing `issues.read` and `events.subscribe` plugin capabilities (zero new capabilities):
+
+- Add a dedicated read-only summary seam (`server/src/services/plugin-issue-execution-summary.ts`) called from `plugin-host-services.ts` `issues.get` after company and `pluginCanReadIssue` ACL checks, attaching compact, non-sensitive `interruption` (`{ state, canRetry, nextRetryAt, responsibility, observedRunId } | null`) and `executionBlocker` (`{ cause, canContinue, canRetry, runStatus } | null`) summaries without leaking raw run error strings, freeform failure messages, or private issues. `issues.list` remains untouched (no N+1 fan-out). Export matching narrowed summary types (`PluginIssueInterruptionSummary`, `PluginIssueExecutionBlockerSummary`, `PluginIssue`, `PluginIssueDetail`) in `@paperclipai/plugin-sdk` and mirror the redaction in `createTestHarness`.
+- Harden plugin event emission so status transitions via `PATCH /api/issues/:id`, `POST /api/issues/:id/comments` (reopen and auto-approval), plugin `issues.update`, and native status-decision commits consistently emit `issue.updated` with `entityId`, `companyId`, `payload.status`, and `payload._previous.status`, and blocker-relation mutations via `PATCH` `blockedByIssueIds`, plugin `issues.update`, and native `set_dependencies` consistently emit `issue.relations.updated` with `entityId` and `companyId`. Add end-to-end embedded-Postgres regression tests covering interruption/hold redaction, ACL preservation, plugin event delivery, and single-wake dependent unblocking on agent- and Board-completed blockers.

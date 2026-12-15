@@ -165,3 +165,129 @@ describe("createTestHarness issue interactions", () => {
     });
   });
 });
+
+describe("createTestHarness issues.get execution summaries", () => {
+  it("returns redacted read-only interruption and executionBlocker summaries without freeform errors", async () => {
+    const harness = createTestHarness({
+      manifest,
+      capabilities: ["issues.read"],
+    });
+    const now = new Date();
+    harness.seed({
+      issues: [
+        {
+          id: "issue-interrupted",
+          companyId: "company-1",
+          projectId: null,
+          projectWorkspaceId: null,
+          goalId: null,
+          parentId: null,
+          title: "Interrupted review",
+          description: null,
+          status: "in_review",
+          priority: "high",
+          assigneeAgentId: "agent-1",
+          assigneeUserId: null,
+          checkoutRunId: null,
+          executionRunId: null,
+          executionAgentNameKey: null,
+          executionLockedAt: null,
+          createdByAgentId: null,
+          createdByUserId: null,
+          issueNumber: 1,
+          identifier: "TST-1",
+          requestDepth: 0,
+          billingCode: null,
+          assigneeAdapterOverrides: null,
+          executionWorkspaceId: null,
+          executionWorkspacePreference: null,
+          executionWorkspaceSettings: null,
+          startedAt: null,
+          completedAt: null,
+          cancelledAt: null,
+          hiddenAt: null,
+          createdAt: now,
+          updatedAt: now,
+          interruption: {
+            intentId: "intent-1",
+            responsibility: "system",
+            state: "failed",
+            nextRetryAt: null,
+            canRetry: false,
+            userAction: null,
+            sourceRunIds: ["run-1"],
+            observedRunId: "run-1",
+            workspaceFailure: { message: "secret-freeform-error" },
+          },
+          executionBlocker: {
+            recoveryActionId: "rec-1",
+            runId: "run-1",
+            agentId: "agent-1",
+            cause: "native_provider_terminal_failed",
+            nextAction: "secret-next-action",
+            runStatus: "failed",
+            runError: "Bearer raw-secret-token",
+            canContinue: false,
+            canRetry: false,
+          },
+        },
+        {
+          id: "issue-healthy",
+          companyId: "company-1",
+          projectId: null,
+          projectWorkspaceId: null,
+          goalId: null,
+          parentId: null,
+          title: "Healthy review",
+          description: null,
+          status: "in_review",
+          priority: "medium",
+          assigneeAgentId: "agent-1",
+          assigneeUserId: null,
+          checkoutRunId: null,
+          executionRunId: null,
+          executionAgentNameKey: null,
+          executionLockedAt: null,
+          createdByAgentId: null,
+          createdByUserId: null,
+          issueNumber: 2,
+          identifier: "TST-2",
+          requestDepth: 0,
+          billingCode: null,
+          assigneeAdapterOverrides: null,
+          executionWorkspaceId: null,
+          executionWorkspacePreference: null,
+          executionWorkspaceSettings: null,
+          startedAt: null,
+          completedAt: null,
+          cancelledAt: null,
+          hiddenAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const interrupted = await harness.ctx.issues.get("issue-interrupted", "company-1");
+    expect(interrupted?.interruption).toEqual({
+      state: "failed",
+      canRetry: false,
+      nextRetryAt: null,
+      responsibility: "system",
+      observedRunId: "run-1",
+    });
+    expect(interrupted?.executionBlocker).toEqual({
+      cause: "native_provider_terminal_failed",
+      canContinue: false,
+      canRetry: false,
+      runStatus: "failed",
+    });
+    expect(JSON.stringify(interrupted)).not.toContain("secret-freeform-error");
+    expect(JSON.stringify(interrupted)).not.toContain("Bearer raw-secret-token");
+    expect(JSON.stringify(interrupted)).not.toContain("secret-next-action");
+
+    const healthy = await harness.ctx.issues.get("issue-healthy", "company-1");
+    expect(healthy?.interruption).toBeNull();
+    expect(healthy?.executionBlocker).toBeNull();
+  });
+});

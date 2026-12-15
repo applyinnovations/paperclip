@@ -3089,18 +3089,48 @@ export class PaperclipRunnerToolAuthority {
       throw new Error("paperclip_runner_tool_input_invalid");
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
-    return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
+    let publication:
+      Awaited<ReturnType<typeof persistActivity>>["publication"] | null = null;
+    const result = await this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
       if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
           resource: { type: "issue", companyId: this.binding.companyId, issueId } });
         if (!decision.allowed) throw forbidden("Dependency task is unavailable");
       }
+      const previousRelations = await issueService(tx).getRelationSummaries(this.binding.issueId);
+      const previousBlockedByIds = previousRelations.blockedBy.map((relation) => relation.id);
       const updated = await issueService(tx).update(this.binding.issueId, {
         blockedByIssueIds,
         actorAgentId: this.binding.agentId,
         actorRunId: this.binding.runId,
       }, tx);
       if (!updated) throw new Error("paperclip_runner_task_not_found");
+      const previousSet = new Set(previousBlockedByIds);
+      const nextBlockedByIds = [...new Set(blockedByIssueIds)];
+      const nextSet = new Set(nextBlockedByIds);
+      const addedBlockedByIssueIds = nextBlockedByIds.filter((id) => !previousSet.has(id));
+      const removedBlockedByIssueIds = previousBlockedByIds.filter((id) => !nextSet.has(id));
+      if (addedBlockedByIssueIds.length > 0 || removedBlockedByIssueIds.length > 0) {
+        const activity = await persistActivity(tx, {
+          companyId: this.binding.companyId,
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+          issueId: this.binding.issueId,
+          action: "issue.blockers_updated",
+          entityType: "issue",
+          entityId: this.binding.issueId,
+          details: {
+            identifier: updated.identifier,
+            blockedByIssueIds: nextBlockedByIds,
+            addedBlockedByIssueIds,
+            removedBlockedByIssueIds,
+            source: "paperclip_runner_protocol",
+          },
+        });
+        publication = activity.publication;
+      }
       return {
         commandId: `set-dependencies:${updated.id}:${updated.statusVersion}`,
         disposition: "applied",
@@ -3109,6 +3139,8 @@ export class PaperclipRunnerToolAuthority {
         scheduledWakeIds: [],
       };
     });
+    if (publication) publishActivity(publication);
+    return result;
   }
 
   async #registerDeliverable(input: Record<string, unknown>): Promise<unknown> {

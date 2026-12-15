@@ -89,6 +89,7 @@ import {
 } from "./github-push-provenance.js";
 import { githubApprovalsTokenSource } from "./github-approvals-token.js";
 import { isReservedActivityAction, logActivity } from "./activity-log.js";
+import { readPluginIssueExecutionSummary } from "./plugin-issue-execution-summary.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { resolvePluginFetchHost } from "./plugin-fetch-dns-cache.js";
@@ -2320,7 +2321,8 @@ export function buildHostServices(
         const issue = await issues.getById(params.issueId);
         if (!inCompany(issue, companyId)) return null;
         if (!(await pluginCanReadIssue(issue))) return null;
-        return issue as Issue;
+        const executionSummary = await readPluginIssueExecutionSummary(db, companyId, issue);
+        return { ...(issue as Issue), ...executionSummary };
       },
       async create(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -2384,11 +2386,16 @@ export function buildHostServices(
         if (patch.originKind !== undefined) {
           patch.originKind = normalizePluginOriginKind(patch.originKind);
         }
+        const hasBlockedByPatch = Array.isArray(patch.blockedByIssueIds);
+        const previousBlockedByIds = hasBlockedByPatch
+          ? (await issues.getRelationSummaries(params.issueId)).blockedBy.map((relation) => relation.id)
+          : null;
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
           actorUserId,
         })) as Issue;
+        const statusChanged = updated.status !== existing.status;
         await logPluginActivity({
           companyId,
           action: "issue.updated",
@@ -2397,6 +2404,9 @@ export function buildHostServices(
           actor: { actorAgentId, actorUserId, actorRunId },
           details: {
             identifier: updated.identifier,
+            ...(statusChanged || patch.status !== undefined
+              ? { status: updated.status }
+              : {}),
             patch,
             _previous: {
               status: existing.status,
@@ -2405,6 +2415,30 @@ export function buildHostServices(
             },
           },
         });
+        if (hasBlockedByPatch && previousBlockedByIds) {
+          const previousSet = new Set(previousBlockedByIds);
+          const nextBlockedByIds = [...new Set(patch.blockedByIssueIds as string[])];
+          const nextSet = new Set(nextBlockedByIds);
+          const addedBlockedByIssueIds = nextBlockedByIds.filter((id) => !previousSet.has(id));
+          const removedBlockedByIssueIds = previousBlockedByIds.filter((id) => !nextSet.has(id));
+          if (addedBlockedByIssueIds.length > 0 || removedBlockedByIssueIds.length > 0) {
+            await logPluginActivity({
+              companyId,
+              action: "issue.relations.updated",
+              entityType: "issue",
+              entityId: updated.id,
+              actor: { actorAgentId, actorUserId, actorRunId },
+              details: {
+                identifier: updated.identifier,
+                mutation: "set",
+                blockedByIssueIds: nextBlockedByIds,
+                previousBlockedByIssueIds: previousBlockedByIds,
+                addedBlockedByIssueIds,
+                removedBlockedByIssueIds,
+              },
+            });
+          }
+        }
         return updated;
       },
       async getRelations(params) {

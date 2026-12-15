@@ -29,7 +29,6 @@ import type {
   PluginEntityQuery,
   Company,
   Project,
-  Issue,
   IssueComment,
   IssueDocument,
   IssueDocumentSummary,
@@ -58,6 +57,8 @@ import type {
 export type { PluginLauncherRenderContextSnapshot } from "@paperclipai/shared";
 
 import type {
+  Issue,
+  PluginIssueDetail,
   PluginEvent,
   ResourceLifecycleEvent,
   ResourceLifecycleResult,
@@ -2099,7 +2100,7 @@ export interface WorkerToHostMethods {
   ];
   "issues.get": [
     params: { issueId: string; companyId: string },
-    result: Issue | null,
+    result: PluginIssueDetail | null,
   ];
   "issues.create": [
     params: {
