@@ -228,6 +228,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
         status: string;
         ownerType: string;
         ownerUserId: string | null;
+        previousOwnerAgentId: string | null;
+        returnOwnerAgentId: string | null;
         cause: string;
         fingerprint: string;
         evidence: Record<string, unknown>;
@@ -258,6 +260,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
         status: issueRecoveryActions.status,
         ownerType: issueRecoveryActions.ownerType,
         ownerUserId: issueRecoveryActions.ownerUserId,
+        previousOwnerAgentId: issueRecoveryActions.previousOwnerAgentId,
+        returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
         cause: issueRecoveryActions.cause,
         fingerprint: issueRecoveryActions.fingerprint,
         evidence: summaryOnly
@@ -586,7 +590,7 @@ async function loadReviewAndInteractionPreLane(
     const needsCompanyAgents = interactionRows.some((row) =>
       row.addresseeAgentId !== null
       || (!summaryOnly && canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator"),
-    ) || hasAgentParticipantReview;
+    ) || hasAgentParticipantReview || (!summaryOnly && recoveryRows.length > 0);
 
     const hasUnaddressedConfirmation = interactionRows.some(
       (row) => row.kind === "request_confirmation" && row.addresseeAgentId === null,
@@ -612,6 +616,8 @@ async function loadReviewAndInteractionPreLane(
               role: agents.role,
               reportsTo: agents.reportsTo,
               status: agents.status,
+              pauseReason: agents.pauseReason,
+              runtimeConfig: sql<Record<string, unknown>>`case when ${agents.runtimeConfig} ? 'heartbeat' then jsonb_build_object('heartbeat', ${agents.runtimeConfig}->'heartbeat') else '{}'::jsonb end`,
             })
             .from(agents)
             .where(eq(agents.companyId, companyId))

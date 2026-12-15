@@ -81,6 +81,7 @@ import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
+import { startDownloadAuditHeartbeat } from "./middleware/download-audit.js";
 import type { createDeliveryWorkCoordinator } from "./services/delivery-work-coordinator.js";
 import type { OidcDiscoveryRetry } from "./auth/oidc.js";
 import { registerOidcDiscoveryWork } from "./auth/oidc-discovery-work.js";
@@ -102,6 +103,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
+import { acquireSingleReplicaLease } from "./services/single-replica-lease.js";
 import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   stopControllerInstanceLease } from "./services/controller-instance-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -165,6 +167,7 @@ import { loadReloadableEnvAtStartup, registerWorkspaceRetentionReload, startRelo
 import { logger } from "./middleware/logger.js";
 import { resolvePaperclipInstanceRoot } from "./home-paths.js";
 import { processMetricsConfigFromEnv, readPluginStatuses, startProcessMetricsServer } from "./process-metrics.js";
+import { logStartupBuildInfo, type BuildInfoSource } from "./build-info.js";
 import { startConfiguredAiUsagePoller } from "./services/ai-usage-poller.js";
 import { getPluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import { activePluginJobSchedulerDiagnostics } from "./services/plugin-job-scheduler-deadlines.js";
@@ -357,6 +360,7 @@ async function startConfiguredProcessMetrics(
   pluginWorkerManager: ReturnType<typeof createPluginWorkerManager>,
   db: Db,
   bundledPluginKeys: () => readonly string[],
+  buildInfo: BuildInfoSource,
 ): Promise<void> {
   try {
     const config = processMetricsConfigFromEnv();
@@ -373,6 +377,7 @@ async function startConfiguredProcessMetrics(
         pluginStatuses: () => readPluginStatuses(db),
         bundledPluginKeys,
         pluginJobScheduler: activePluginJobSchedulerDiagnostics,
+        buildInfo,
       },
     });
     logger.info({ host: config.host, port: config.port }, "process metrics listening on /metrics");
@@ -845,6 +850,7 @@ async function startServerWithDatabaseTeardown(
     await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeDedicatedDbConnections(db, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
+  const writerBoot = await acquireSingleReplicaLease(db);
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
@@ -1095,7 +1101,8 @@ async function startServerWithDatabaseTeardown(
   // The metrics listener starts before createApp resolves the bundled plugin
   // list; until then every plugin is reported as bundled="false".
   let bundledPluginKeys: readonly string[] = [];
-  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys);
+  const buildInfo: BuildInfoSource = { deploymentMode: config.deploymentMode, deploymentExposure: config.deploymentExposure, db: db as any };
+  await startConfiguredProcessMetrics(pluginWorkerManager, db as any, () => bundledPluginKeys, buildInfo);
   const aiUsagePoller = await startConfiguredAiUsagePoller(db as any);
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
@@ -1288,7 +1295,7 @@ async function startServerWithDatabaseTeardown(
   // another host or container prove this boot gone after it is replaced.
   registerControllerInstanceDb(db as any);
   const controllerInstanceLeaseWork = controllerInstanceLeaseEnabled()
-    ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
+    ? registerControllerInstanceLeaseWork(db as any, deliveryWork, { initialEpoch: writerBoot?.epoch }) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
 
   // GitHub never retries a failed webhook delivery. Ask it to redeliver the ones this
@@ -1593,6 +1600,7 @@ async function startServerWithDatabaseTeardown(
     }));
   });
   server.on("close", () => { void taskDrainExpiryWork.stop(); });
+  server.once("close", startDownloadAuditHeartbeat());
   const oidcDiscoveryWork = oidcDiscoveryRetry ? registerOidcDiscoveryWork(deliveryWork, oidcDiscoveryRetry) : null;
   server.on("close", () => { void oidcDiscoveryWork?.stop(); });
   const runEvidenceMigrationWork = registerRunEvidenceMigrationWork(db, deliveryWork,
@@ -2484,6 +2492,11 @@ async function startServerWithDatabaseTeardown(
     throw err;
   }
 
+  trackHeartbeatSchedulerWork(startupTimeline.background("provider_artifact_recovery", async () => {
+    const { recoverProviderArtifacts } = await import("./services/provider-artifact-recovery.js");
+    await recoverProviderArtifacts(db as any);
+  }));
+
   if (deploymentListenUrl !== null) {
     const qualification = await startupTimeline.precondition("cloud_configuration", () => qualifyCloudConfigurationForCurrentImage(db as any, {
       bundledManifestsReady: app.locals.bundledPluginManifestsReady,
@@ -2501,6 +2514,7 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.log("startup timeline at readiness");
   deploymentHints?.markReady();
   logger.info(`Server startup recovery complete on ${config.host}:${listenPort}`);
+  void logStartupBuildInfo(logger, buildInfo).catch((err) => logger.warn({ err }, "startup build info log failed"));
   void systemdNotify(["--ready", `--status=Listening on ${config.host}:${listenPort}`]).then((notified) => {
     if (notified) logger.info("Notified systemd that Paperclip is ready");
   });

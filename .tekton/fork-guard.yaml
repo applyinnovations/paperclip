@@ -48,13 +48,9 @@ spec:
           computeResources:
             requests: { cpu: 500m, memory: 1Gi }
             limits: { memory: 4Gi }
-  # The guard has no task timeout: a TaskRun's clock starts when it is
-  # created, so it would also count the time its pod waits Pending for room
-  # (APP-2221, as test-affected in pull-request.yaml). nix-v1's clone step
-  # stops itself after 5m, and SCRIPT limits the guard to 8m, so a hung run
-  # still ends about when the old 15m task timeout ended it. This covers the
-  # same 3-hour wait as test-affected (pull-request.yaml), plus the clone,
-  # the 8m guard and slack.
+  # The guard can queue behind a busy worker for up to three hours.
+  # Tekton's default 60m task deadline includes that wait. Match the
+  # existing pipeline budget and keep the 5m clone and 8m script limits.
   timeouts:
     pipeline: 270m
   pipelineSpec:
@@ -65,6 +61,7 @@ spec:
       - name: git-auth
     tasks:
       - name: guard
+        timeout: 270m
         taskRef:
           resolver: cluster
           params:

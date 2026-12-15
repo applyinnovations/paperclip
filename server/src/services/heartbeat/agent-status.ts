@@ -89,7 +89,7 @@ export function createHeartbeatAgentStatus(db: Db) {
     agentId: string,
     outcome: Outcome,
     failureReason?: string | null,
-    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
+    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean; providerArtifactError?: Record<string, unknown> },
   ) {
     const result = await db.transaction(async (tx) => {
       const [existing] = await tx.select().from(agents)
@@ -107,6 +107,9 @@ export function createHeartbeatAgentStatus(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       const [updated] = await tx.update(agents).set({
         status: nextStatus,
+        metadata: nextStatus === "error" && options?.providerArtifactError
+          ? { ...existing.metadata, providerArtifactError: options.providerArtifactError }
+          : sql`${agents.metadata} - 'providerArtifactError'`,
         errorReason: nextStatus === "error" ? errorReason(failureReason) : null,
         lastHeartbeatAt: now,
         updatedAt: now,

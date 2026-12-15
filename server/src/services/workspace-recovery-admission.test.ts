@@ -1,3 +1,4 @@
+import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { createWakeAdmissionReader, createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
 import { heartbeatService } from "./heartbeat.js";
 import { mergeCoalescedContextSnapshot } from "./heartbeat/run-preparation.js";
@@ -30,7 +31,9 @@ import * as nativeWorkspaceSync from "./native-runtime/native-workspace-sync.js"
 import { resumeNativeWorkspaceSync } from "./native-runtime/native-workspace-sync.js";
 import { GitShallowMetadataError } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { readSystemRecovery, createSystemRecovery, failSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
-import { updateSystemRecovery } from "./system-recovery.js";
+import { logger } from "../middleware/logger.js";
+import { STOP_PROOF_MAX_REARMS, STOP_PROOF_RECOVERY_SCHEMA } from "./system-recovery-state.js";
+import { nextWorkspaceRecoveryAt, updateSystemRecovery } from "./system-recovery.js";
 import { getStorageService } from "../storage/index.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
@@ -64,6 +67,147 @@ vi.mock("./environment-execution-target.js", async importOriginal => {
 
 describe("automatic retained workspace recovery", () => {
   useWorkspaceRecoveryFixture(targets);
+
+  async function installFixtureProvider(f: Awaited<ReturnType<typeof seed>>) {
+    const driver = "sandbox";
+    const pluginId = f.lease.metadata!.pluginId as string;
+    const manifest: typeof plugins.$inferInsert.manifestJson = { id: `fixture.export-cwd.${pluginId}`, apiVersion: 1, version: "1.0.0",
+      displayName: "Fixture export provider", description: "Records provider boundary calls", author: "Paperclip",
+      categories: ["automation"], capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/worker.js" },
+      environmentDrivers: [{ driverKey: "daytona", kind: "sandbox_provider", displayName: "Fixture", configSchema: { type: "object" } }] };
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id,
+      packageName: `@fixture/export-cwd-${pluginId}`, version: manifest.version,
+      apiVersion: 1, categories: manifest.categories, manifestJson: manifest, status: "ready", installOrder: 1 });
+    const metadata = { ...f.lease.metadata, driver, provider: "daytona", pluginKey: manifest.id,
+      sandboxProviderPlugin: true };
+    await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, f.lease.id));
+    await db.update(environments).set({ driver, config: { provider: "daytona" } }).where(eq(environments.id, f.lease.environmentId!));
+    return pluginId;
+  }
+
+  async function inspectOnly(f: Awaited<ReturnType<typeof seed>>, state: "destroyed" | "active") {
+    const pluginId = await installFixtureProvider(f);
+    const call = vi.fn(async (_id: string, method: string) => {
+      if (method !== "environmentInspectLease") throw new Error("Unexpected provider operation");
+      return { providerLeaseId: f.providerLeaseId, state };
+    });
+    const worker = { isRunning: () => true, call, getWorker: () => ({ supportedMethods: ["environmentInspectLease"] }) };
+    await recoverRetainedWorkspace({ ...f.input, environmentRuntime: environmentRuntimeService(db, {
+      pluginWorkerManager: worker as unknown as PluginWorkerManager,
+    }) });
+    expect(call).toHaveBeenCalledWith(pluginId, "environmentInspectLease",
+      expect.objectContaining({ providerLeaseId: f.providerLeaseId }), expect.any(Number));
+    expect(call.mock.calls.every(([, method]) => method === "environmentInspectLease")).toBe(true);
+  }
+
+  it("rechecks every allocation before settling an already destroyed source", async () => {
+    const f = await noReplayHold("cancelled");
+    const state = failSystemRecovery(createSystemRecovery(f.runId), new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+    await updateSystemRecovery(db, f.input, f.exhausted, { ...state, revision: f.exhausted.revision + 1 });
+    const destroyed = remoteTerminationReceipt(f.lease, { providerLeaseId: f.providerLeaseId, state: "destroyed" });
+    await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata, remoteExecutionTermination: destroyed } })
+      .where(eq(environmentLeases.id, f.lease.id));
+    const [other] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId, heartbeatRunId: f.runId,
+      environmentId: f.lease.environmentId, provider: "daytona", providerLeaseId: randomUUID(), leasePolicy: "ephemeral",
+      status: "released", cleanupStatus: "success", releasedAt: new Date(), metadata: { remoteExecutionTermination: destroyed } }).returning();
+    expect(await nextWorkspaceRecoveryAt(db)).toBe(0);
+    await recoverRetainedWorkspace(f.input);
+    expect((await action(f.actionId)).outcome).toBe("blocked");
+    await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination:
+      remoteTerminationReceipt(other, { providerLeaseId: other.providerLeaseId, state: "destroyed" }) } }).where(eq(environmentLeases.id, other.id));
+    await recoverRetainedWorkspace(f.input);
+    expect((await action(f.actionId)).outcome).toBe("restored");
+  }, 30_000);
+
+  it("re-arms a no-replay hold once for a newer capture policy", async () => {
+    const f = await noReplayHold("failed");
+    const old = failSystemRecovery({ ...createSystemRecovery(f.runId), phase: "preserve_files", capturePolicyVersion: 1 },
+      new SystemRecoveryFailure("export_interrupted", "service_required"));
+    await updateSystemRecovery(db, f.input, f.exhausted, old);
+    expect(await nextWorkspaceRecoveryAt(db)).toBe(0);
+    expect(await rearmExhaustedCapturePolicy(db, f.input, old)).toBe(true);
+    expect(await rearmExhaustedCapturePolicy(db, f.input, old)).toBe(false);
+  });
+
+  async function noReplayHold(status: "failed" | "cancelled", rearms = 0) {
+    const f = await seed();
+    const original = await action(f.actionId);
+    const state = createSystemRecovery(f.runId);
+    const exhausted = failSystemRecovery({ ...state, attempts: 6, retriesUsed: 5 },
+      new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"));
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    await db.update(environmentLeases).set({ metadata: f.lease.metadata }).where(eq(environmentLeases.id, f.lease.id));
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "blocked", resolvedAt: new Date(),
+      evidence: { ...original.evidence, automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId: f.runId },
+        systemRecovery: exhausted, workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId: f.runId,
+          status: "blocked", stage: "verifying_stop", attempt: 6, attemptLimit: 6, requestIds: [] },
+        ...(rearms ? { stopProofRecovery: { schema: STOP_PROOF_RECOVERY_SCHEMA, rearms } } : {}) },
+    }).where(eq(issueRecoveryActions.id, f.actionId));
+    return { ...f, exhausted };
+  }
+
+  it.each(["failed", "cancelled"] as const)("discovers a no-replay %s hold and continues only after confirmed destruction", async status => {
+    const f = await noReplayHold(status);
+    if (status === "cancelled") {
+      const [reviewer] = await db.insert(agents).values({ companyId: f.companyId, name: "Reviewer", adapterType: "paperclip_runner" }).returning();
+      await db.update(issues).set({ assigneeAgentId: reviewer.id, status: "in_review" }).where(eq(issues.id, f.issueId));
+    }
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ workspaceRepairRequired: true });
+    expect(await nextWorkspaceRecoveryAt(db)).toBe(0);
+    expect((await retainedWorkspaceCandidates(db, undefined, false, true, [], true)).map(r => r.action.id)).toContain(f.actionId);
+    await inspectOnly(f, "destroyed");
+    const result = await action(f.actionId);
+    expect(result.evidence).toMatchObject({ stopProofRecovery: { rearms: 1 },
+      systemRecovery: { state: "exhausted", failure: { code: "source_unavailable" } } });
+    expect(result).toMatchObject({ status: "resolved", outcome: "restored", evidence: {
+      executionReconciliation: { providerStopped: true, workspaceRepairEvidence: expect.stringContaining("destroyed") },
+      continuationDelivery: "pending" } });
+    expect(result.evidence.automaticRecovery).toBeUndefined();
+    expect(hasRemoteTerminationReceipt((await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id)))[0])).toBe(true);
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const deps = createHeartbeatQueueTestDependencies(db);
+    deps.getAgent.mockResolvedValue((await db.select().from(agents).where(eq(agents.id, task.assigneeAgentId!)))[0]);
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableNativeRunner: true } as Awaited<ReturnType<typeof deps.instanceSettings.getExperimental>>);
+    const next = await createHeartbeatQueue(db, deps).enqueueWakeup(task.assigneeAgentId!, {
+      source: "automation", triggerDetail: "system", reason: "issue_recovery_action_restored",
+      payload: { issueId: f.issueId, recoveryActionId: f.actionId },
+      contextSnapshot: { issueId: f.issueId, forceFreshSession: true, recoveryActionId: f.actionId },
+    });
+    expect(next).toMatchObject({ agentId: task.assigneeAgentId, id: expect.not.stringMatching(f.runId) });
+  }, 30_000);
+
+  it("keeps a present sandbox fenced and escalates the final failed stop check", async () => {
+    const f = await noReplayHold("failed", STOP_PROOF_MAX_REARMS - 1);
+    await inspectOnly(f, "active");
+    const state = readSystemRecovery((await action(f.actionId)).evidence)!;
+    expect(state.state).toBe("awaiting_evidence");
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      await updateSystemRecovery(db, f.input, state, { ...state, revision: state.revision + 1, state: "exhausted", nextAttemptAt: null });
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ issueId: f.issueId, actionId: f.actionId,
+        runId: f.runId, rearms: STOP_PROOF_MAX_REARMS, failureCode: "agent_stop_unconfirmed" }), "workspace_recovery_stop_proof_exhausted");
+    } finally { warn.mockRestore(); }
+    expect(await action(f.actionId)).toMatchObject({ status: "escalated", ownerType: "board", nextAction: expect.not.stringContaining("automatically") });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({ canRetry: false, workspaceRepairRequired: true });
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await taskInterruptionPresentation(db, task)).toMatchObject({
+      canRetry: false, retryWait: { reason: "workspace_recovery_exhausted" },
+    });
+  }, 30_000);
+
+  it("preserves an unrelated active action when a restore hold spends its checks", async () => {
+    const f = await noReplayHold("failed", STOP_PROOF_MAX_REARMS);
+    const [other] = await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", ownerType: "system", cause: "unrelated", fingerprint: randomUUID(), nextAction: "Continue" }).returning();
+    await updateSystemRecovery(db, f.input, f.exhausted, { ...f.exhausted, revision: f.exhausted.revision + 1 });
+    expect(await action(other.id)).toEqual(other);
+    expect(await action(f.actionId)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({
+      recoveryActionId: f.actionId, canRetry: false, nextAction: expect.stringContaining("Contact support"),
+    });
+  });
 
   it("publishes the committed finalization barrier after real retained workspace recovery", async () => {
     const f = await seed();
@@ -300,20 +444,8 @@ describe("automatic retained workspace recovery", () => {
     }, 30_000);
 
   it("forwards only the owned export directory through the sandbox provider boundary", async () => {
-    const driver = "sandbox";
     const f = await seed();
-    const pluginId = f.lease.metadata!.pluginId as string;
-    const manifest: typeof plugins.$inferInsert.manifestJson = { id: `fixture.export-cwd.${pluginId}`, apiVersion: 1, version: "1.0.0",
-      displayName: "Fixture export provider", description: "Records provider boundary calls", author: "Paperclip",
-      categories: ["automation"], capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/worker.js" },
-      environmentDrivers: [{ driverKey: "daytona", kind: "sandbox_provider", displayName: "Fixture", configSchema: { type: "object" } }] };
-    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id,
-      packageName: "@fixture/export-cwd", version: manifest.version,
-      apiVersion: 1, categories: manifest.categories, manifestJson: manifest, status: "ready", installOrder: 1 });
-    const metadata = { ...f.lease.metadata, driver, provider: "daytona", pluginKey: manifest.id,
-      sandboxProviderPlugin: true };
-    await db.update(environmentLeases).set({ metadata }).where(eq(environmentLeases.id, f.lease.id));
-    await db.update(environments).set({ driver, config: { provider: "daytona" } }).where(eq(environments.id, f.lease.environmentId!));
+    const pluginId = await installFixtureProvider(f);
     const call = vi.fn(async (_id: string, method: string, input: Record<string, unknown>) => {
       if (method === "environmentResumeLease") return { providerLeaseId: f.providerLeaseId,
         metadata: { remoteCwd: input.requestedCwd ?? path.dirname(f.remote) } };

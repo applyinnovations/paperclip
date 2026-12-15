@@ -296,6 +296,7 @@ import {
 } from "./http/body-limits.js";
 import { COMPANY_IMPORT_API_PATH } from "./routes/company-import-paths.js";
 import { apiCompression } from "./middleware/api-compression.js";
+import { downloadAuditRoutes } from "./middleware/download-audit.js";
 import { apiServerTiming } from "./middleware/api-server-timing.js";
 import { instanceServerMetricsRoutes } from "./routes/instance-server-metrics.js";
 import {
@@ -552,6 +553,7 @@ export async function createApp(
 ) {
   const app = express();
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
+  app.use(downloadAuditRoutes());
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());

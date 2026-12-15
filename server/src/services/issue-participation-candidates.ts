@@ -12,6 +12,7 @@ import {
   directHumanCommentIndexPrefixCondition,
   directHumanCommentPostIndexCondition,
   humanCreatedIssueCondition,
+  inboxActiveForUserCondition,
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -146,7 +147,6 @@ export function buildBoundedRecentCutoffCtes(companyId: string, canonicalLogFilt
 function archiveReactivationInteractionPredicate(
   companyId: string,
   userId: string,
-  statusExpr: SQL,
 ) {
   return sql`(
     ${issueThreadInteractions.kind} IN (
@@ -154,10 +154,7 @@ function archiveReactivationInteractionPredicate(
       'ask_user_questions',
       'request_confirmation'
     )
-    OR (
-      ${statusExpr} NOT IN ('done', 'cancelled')
-      AND ${pendingUserRequestInteractionCondition(companyId, userId)}
-    )
+    OR ${pendingUserRequestInteractionCondition(companyId, userId)}
   )`;
 }
 
@@ -202,7 +199,7 @@ export function inboxArchiveReactivatedCondition(
       WHERE ${issueThreadInteractions.issueId} = ${ref.issueId}
         AND ${issueThreadInteractions.companyId} = ${companyId}
         AND ${issueThreadInteractions.createdAt} > ${ref.archivedAt}
-        AND ${archiveReactivationInteractionPredicate(companyId, userId, ref.status)}
+        AND ${archiveReactivationInteractionPredicate(companyId, userId)}
     )
     OR EXISTS (
       SELECT 1
@@ -398,7 +395,6 @@ export async function selectParticipationCandidates(
           ON i.id = ${issueThreadInteractions.issueId}
           AND i.company_id = ${companyId}
         WHERE ${pendingUserRequestInteractionCondition(companyId, touchedByUserId)}
-          AND i.status NOT IN ('done', 'cancelled')
       ) raw_fast_participants
     ),
     comment_candidate_rows AS MATERIALIZED (
@@ -436,6 +432,7 @@ export async function selectParticipationCandidates(
       FROM ${issues}
       ${inboxArchivedByUserId ? sql`LEFT JOIN user_archives _mine_arch ON _mine_arch.issue_id = ${issues.id}` : sql``}
       WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM participant_ids))
+        ${inboxArchivedByUserId ? sql`AND ${inboxActiveForUserCondition(companyId, inboxArchivedByUserId)}` : sql``}
         AND ${and(...baseConditions)}
     )
   `;
@@ -663,7 +660,7 @@ export async function selectParticipationCandidates(
           WHERE ${issueThreadInteractions.companyId} = ${companyId}
             AND ${issueThreadInteractions.issueId} = ea.id
             AND ${issueThreadInteractions.createdAt} > ea.archived_at
-            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId, sql`ea.status`)}
+            AND ${archiveReactivationInteractionPredicate(companyId, inboxArchivedByUserId)}
         )
         UNION
         -- Combine archived rows with status logs, other-human comments, and user

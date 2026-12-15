@@ -145,7 +145,7 @@ describe("approval routes idempotent retries", () => {
 
   it("does not emit duplicate approval side effects when approve is already resolved", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-1",
+      id: "00000000-0000-4000-8000-000000000001",
       companyId: "company-1",
       type: "hire_agent",
       status: "approved",
@@ -154,7 +154,7 @@ describe("approval routes idempotent retries", () => {
     });
     mockApprovalService.approve.mockResolvedValue({
       approval: {
-        id: "approval-1",
+        id: "00000000-0000-4000-8000-000000000001",
         companyId: "company-1",
         type: "hire_agent",
         status: "approved",
@@ -165,7 +165,7 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-1/approve")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000001/approve")
       .send({});
 
     expect(res.status).toBe(200);
@@ -176,7 +176,7 @@ describe("approval routes idempotent retries", () => {
 
   it("does not emit duplicate rejection logs when reject is already resolved", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-1",
+      id: "00000000-0000-4000-8000-000000000001",
       companyId: "company-1",
       type: "hire_agent",
       status: "rejected",
@@ -184,7 +184,7 @@ describe("approval routes idempotent retries", () => {
     });
     mockApprovalService.reject.mockResolvedValue({
       approval: {
-        id: "approval-1",
+        id: "00000000-0000-4000-8000-000000000001",
         companyId: "company-1",
         type: "hire_agent",
         status: "rejected",
@@ -194,7 +194,7 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-1/reject")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000001/reject")
       .send({});
 
     expect(res.status).toBe(200);
@@ -203,7 +203,7 @@ describe("approval routes idempotent retries", () => {
 
   it("rejects approval decisions for companies outside the caller scope", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-2",
+      id: "00000000-0000-4000-8000-000000000002",
       companyId: "company-2",
       type: "hire_agent",
       status: "pending",
@@ -211,7 +211,7 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-2/approve")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000002/approve")
       .send({});
 
     expect(res.status).toBe(404);
@@ -221,7 +221,7 @@ describe("approval routes idempotent retries", () => {
 
   it("rejects approval revision requests for companies outside the caller scope", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-3",
+      id: "00000000-0000-4000-8000-000000000003",
       companyId: "company-2",
       type: "hire_agent",
       status: "pending",
@@ -229,7 +229,7 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-3/request-revision")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000003/request-revision")
       .send({ decisionNote: "Need changes" });
 
     expect(res.status).toBe(404);
@@ -239,7 +239,7 @@ describe("approval routes idempotent retries", () => {
 
   it("derives approval attribution from the authenticated actor on approve", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-4",
+      id: "00000000-0000-4000-8000-000000000004",
       companyId: "company-1",
       type: "hire_agent",
       status: "pending",
@@ -248,7 +248,7 @@ describe("approval routes idempotent retries", () => {
     });
     mockApprovalService.approve.mockResolvedValue({
       approval: {
-        id: "approval-4",
+        id: "00000000-0000-4000-8000-000000000004",
         companyId: "company-1",
         type: "hire_agent",
         status: "approved",
@@ -259,16 +259,16 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-4/approve")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000004/approve")
       .send({ decidedByUserId: "forged-user", decisionNote: "ship it" });
 
     expect(res.status).toBe(200);
-    expect(mockApprovalService.approve).toHaveBeenCalledWith("approval-4", "user-1", "ship it");
+    expect(mockApprovalService.approve).toHaveBeenCalledWith("00000000-0000-4000-8000-000000000004", "user-1", "ship it");
   });
 
   it("derives approval attribution from the authenticated actor on reject", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-5",
+      id: "00000000-0000-4000-8000-000000000005",
       companyId: "company-1",
       type: "hire_agent",
       status: "pending",
@@ -276,7 +276,7 @@ describe("approval routes idempotent retries", () => {
     });
     mockApprovalService.reject.mockResolvedValue({
       approval: {
-        id: "approval-5",
+        id: "00000000-0000-4000-8000-000000000005",
         companyId: "company-1",
         type: "hire_agent",
         status: "rejected",
@@ -286,23 +286,23 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-5/reject")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000005/reject")
       .send({ decidedByUserId: "forged-user", decisionNote: "not now" });
 
     expect(res.status).toBe(200);
-    expect(mockApprovalService.reject).toHaveBeenCalledWith("approval-5", "user-1", "not now");
+    expect(mockApprovalService.reject).toHaveBeenCalledWith("00000000-0000-4000-8000-000000000005", "user-1", "not now");
   });
 
   it("derives approval attribution from the authenticated actor on request revision", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-6",
+      id: "00000000-0000-4000-8000-000000000006",
       companyId: "company-1",
       type: "hire_agent",
       status: "pending",
       payload: {},
     });
     mockApprovalService.requestRevision.mockResolvedValue({
-      id: "approval-6",
+      id: "00000000-0000-4000-8000-000000000006",
       companyId: "company-1",
       type: "hire_agent",
       status: "revision_requested",
@@ -310,12 +310,12 @@ describe("approval routes idempotent retries", () => {
     });
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-6/request-revision")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000006/request-revision")
       .send({ decidedByUserId: "forged-user", decisionNote: "Need changes" });
 
     expect(res.status).toBe(200);
     expect(mockApprovalService.requestRevision).toHaveBeenCalledWith(
-      "approval-6",
+      "00000000-0000-4000-8000-000000000006",
       "user-1",
       "Need changes",
     );
@@ -323,7 +323,7 @@ describe("approval routes idempotent retries", () => {
 
   it("lets agents create generic issue-linked board approval requests", async () => {
     mockApprovalService.create.mockResolvedValue({
-      id: "approval-1",
+      id: "00000000-0000-4000-8000-000000000001",
       companyId: "company-1",
       type: "request_board_approval",
       requestedByAgentId: "agent-1",
@@ -355,7 +355,7 @@ describe("approval routes idempotent retries", () => {
     });
     expect(mockSecretService.normalizeHireApprovalPayloadForPersistence).not.toHaveBeenCalled();
     expect(mockIssueApprovalService.linkManyForApproval).toHaveBeenCalledWith(
-      "approval-1",
+      "00000000-0000-4000-8000-000000000001",
       ["00000000-0000-0000-0000-000000000001"],
       { agentId: "agent-1", userId: null },
     );
@@ -393,7 +393,7 @@ describe("approval routes idempotent retries", () => {
 
   it("blocks status-only recovery runs from resubmitting approvals", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-7",
+      id: "00000000-0000-4000-8000-000000000007",
       companyId: "company-1",
       type: "request_board_approval",
       status: "revision_requested",
@@ -409,7 +409,7 @@ describe("approval routes idempotent retries", () => {
         resumeRequiresNormalModel: true,
       },
     }))
-      .post("/api/approvals/approval-7/resubmit")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000007/resubmit")
       .send({ payload: { title: "Retry" } });
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);
@@ -419,7 +419,7 @@ describe("approval routes idempotent retries", () => {
 
   it("blocks status-only recovery runs from commenting on approvals", async () => {
     mockApprovalService.getById.mockResolvedValue({
-      id: "approval-8",
+      id: "00000000-0000-4000-8000-000000000008",
       companyId: "company-1",
       type: "request_board_approval",
       status: "pending",
@@ -435,7 +435,7 @@ describe("approval routes idempotent retries", () => {
         resumeRequiresNormalModel: true,
       },
     }))
-      .post("/api/approvals/approval-8/comments")
+      .post("/api/approvals/00000000-0000-4000-8000-000000000008/comments")
       .send({ body: "please approve" });
 
     expect(res.status, JSON.stringify(res.body)).toBe(403);

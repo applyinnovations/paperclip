@@ -1,3 +1,4 @@
+import { artifactRecoveryWake } from "../provider-artifact-wait.js";
 import { verifyDependencyBlockedExceptionWake } from "../recovery/blocker-stall-wakeups.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -200,7 +201,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree, runOccupiesConcurrencySlotSql } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -304,7 +305,7 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   CHAT_COMPLETION_WAKE_REASON,
   "approval_approved",
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
-  "issue_recovery_action_restored",
+  "provider_artifact_digest_changed", "issue_recovery_action_restored",
 ]);
 
 
@@ -662,6 +663,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         and(
           eq(heartbeatRuns.agentId, agentId),
           eq(heartbeatRuns.status, "running"),
+          runOccupiesConcurrencySlotSql(),
         ),
       );
     return Number(count ?? 0);
@@ -974,7 +976,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   /** System continuations that only make sense for an open task. */
-  const SYSTEM_CONTINUATION_WAKE_REASONS = new Set(["issue_recovery_action_restored", "issue_continuation_needed",
+  const SYSTEM_CONTINUATION_WAKE_REASONS = new Set(["provider_artifact_digest_changed", "issue_recovery_action_restored", "issue_continuation_needed",
     "issue_assignment_recovery", ISSUE_BLOCKER_STALLED_WAKE_REASON, "issue_children_completed"]);
 
   /**
@@ -2724,6 +2726,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             logger.error(
               {
                 err,
+                causeCode: postClaimErrorCauseCode(err),
                 runId: queuedRun.id,
                 agentId: queuedRun.agentId,
                 companyId: queuedRun.companyId,
@@ -3977,10 +3980,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               !isUuidLike(actionId) ||
               source !== "automation" ||
               triggerDetail !== "system" ||
-              reason !== "issue_recovery_action_restored" ||
               opts.requestedByActorType !== "system" ||
               opts.requestedByActorId !== "execution-recovery" ||
-              opts.idempotencyKey !== `execution-reconciliation:${actionId}` ||
               enrichedContextSnapshot.source !== "execution.reconciled" ||
               enrichedContextSnapshot.forceFreshSession !== true ||
               payload?.issueId !== issue.id ||
@@ -4004,6 +4005,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ),
               )
               .for("update");
+            const artifactWake = action && artifactRecoveryWake(action);
+            if (reason !== (artifactWake?.reason ?? "issue_recovery_action_restored") ||
+                opts.idempotencyKey !== (artifactWake?.idempotencyKey ?? `execution-reconciliation:${actionId}`))
+              return { kind: "skipped" as const };
             const decision = parseObject(
               action?.evidence.executionReconciliation,
             );

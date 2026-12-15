@@ -68,6 +68,19 @@ vi.mock("../services/heartbeat/preparation-timing.js", async (importOriginal) =>
 describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shutdown", () => {
   const fixture = nativeRestartFixture();
 
+  afterEach(async () => {
+    preparationFault.current = null;
+    // The orphan sweep scans the entire database, including runs left by a
+    // failed assertion or retry. Retire this suite's work before the next case.
+    const { companyId, temporary } = fixture.current;
+    const db = createDb(temporary.connectionString, { maxConnections: 1 });
+    try {
+      await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "running")));
+    } finally { await db.$client.end(); }
+  });
+
   async function freshExecutionAgent() {
     const db = createDb(fixture.current.temporary.connectionString, { maxConnections: 4 });
     const [template] = await db.select().from(agents).where(eq(agents.id, fixture.current.agentId));
@@ -229,7 +242,7 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
       .not.toBe("execution_recovery_budget_exhausted");
   });
 
-  it("hands a recovery to the next controller when shutdown closed the listener before backend setup", async () => {
+  it.each([false, true])("hands a recovery to the next controller when shutdown closed the listener before backend setup (busy row %s)", async (busy) => {
     const f = await seedRecoverableRun("LISTENER-CLOSED");
     const listener = fixture.current.server!;
     const address = listener.address();
@@ -258,8 +271,10 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
       drained = await heartbeat.drainRunningRunsForShutdown("SIGTERM", new Date(), [f.runId]);
       await heartbeat.drainActiveRunExecutions();
     } finally {
-      await listenerClosed;
-      await new Promise<void>(resolve => listener.listen(address.port, "127.0.0.1", resolve));
+      if (listenerClosed) {
+        await listenerClosed;
+        await new Promise<void>(resolve => listener.listen(address.port, "127.0.0.1", resolve));
+      }
     }
     expect(drained).toMatchObject({ restartSuspendedRunIds: [f.runId] });
     const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
@@ -271,10 +286,27 @@ describeEmbeddedPostgres("heartbeat native recovery interrupted by graceful shut
     await f.db.update(nativeRunFinalizations).set({ controllerPid: 2_000_000_001 })
       .where(eq(nativeRunFinalizations.runId, f.runId));
     const resumed = vi.fn(() => { throw new Error("next boot reached provider dispatch"); });
-    const next = heartbeatService(f.db, { nativeSessionBackendFactory: resumed });
+    const nextDb = createDb(fixture.current.temporary.connectionString);
+    const next = heartbeatService(nextDb, { nativeSessionBackendFactory: resumed });
     try {
-      const { claims } = await next.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
-      expect(claims).toEqual([expect.objectContaining({ runId: f.runId })]);
+      if (busy) {
+        // A last write on the old connection makes the startup scan skip
+        // this row. Verify the deferral and drive its recheck explicitly.
+        await f.db.transaction(async tx => {
+          await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)).for("key share");
+          const scan = await next.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
+          await next.drainActiveRunExecutions();
+          expect(scan.dispositions).toEqual([expect.objectContaining({
+            kind: "awaiting_evidence", runId: f.runId, reason: "recovery_rows_busy", retryAt: expect.any(Date),
+          })]);
+          expect(resumed).not.toHaveBeenCalled();
+        });
+      }
+      // Simulate process exit as well as a dead PID. Drain the old pool's
+      // writes before expecting a claim from FOR UPDATE SKIP LOCKED.
+      await f.db.$client.end();
+      const { claims, dispositions } = await next.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
+      expect(claims, JSON.stringify(dispositions)).toEqual([expect.objectContaining({ runId: f.runId })]);
     } finally { await next.drainActiveRunExecutions(); }
     expect(resumed).toHaveBeenCalledOnce();
   }, 90_000);

@@ -28,6 +28,13 @@ const requiredTools = {
   bash: executable(["bash"], "GNU bash"),
   python3: executable(["python3"], "Python 3."),
 };
+async function sandboxEnvironment(bin: string) {
+  // Force a shell that reports SIGXFSZ as "File size limit exceeded".
+  // A host sh (even Bash in POSIX mode) can silently return 153 instead.
+  await fs.writeFile(path.join(bin, "sh"), `#!/bin/sh\nexec '${requiredTools.bash}' "$@"\n`, { mode: 0o755 });
+  return { ...process.env, LC_ALL: "C", PATH: `${bin}:${process.env.PATH}` };
+}
+
 const ptyRelay = `
 import os, pty, select, signal, sys
 pid, fd = pty.fork()
@@ -86,7 +93,7 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each(["success", "pr
     await fs.mkdir(output);
     await fs.writeFile(path.join(output, "result.bin"), "newer host work");
   }
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const env = await sandboxEnvironment(bin);
   if (scenario === "preserve entries GNU host archive") vi.stubEnv("PATH", env.PATH);
   if (modeRegression) {
     const hostBin = path.join(root, "host-bin");
@@ -228,7 +235,7 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
   const batch = scenario === "second stream fails";
   const ddFailure = `#!/bin/sh\n'${requiredTools.dd}' "$@"\nstatus=$?\ncase " $* " in ${batch ? "*/second.pcws*" : '*" if="*'}) exit 23 ;; esac\nexit "$status"\n`;
   await fs.writeFile(dd, scenario === "read failure" || batch ? ddFailure : `#!/bin/sh\nexec '${requiredTools.dd}' "$@"\n`, { mode: 0o755 });
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const env = await sandboxEnvironment(bin);
   const source = path.join(remote, "captured.pcws"), output = path.join(root, "saved.pcws");
   const bytes = Buffer.alloc(5 * 1024 * 1024, "captured workspace\n");
   await fs.writeFile(source, bytes, { mode: 0o600 });

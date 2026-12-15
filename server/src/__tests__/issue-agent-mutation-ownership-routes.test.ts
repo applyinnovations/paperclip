@@ -2594,6 +2594,119 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockLogActivity).not.toHaveBeenCalled();
     });
 
+    it("retries the entire recovery-resolution transaction on 55P03 lock contention without duplicating recovery actions", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(new Error("Failed query"), {
+        cause: Object.assign(
+          new Error('could not obtain lock on row in relation "agents"'),
+          { code: "55P03" },
+        ),
+      });
+      let prepareAttempt = 0;
+      mockChatRunRetries.prepareFailedChatRunRetry.mockImplementation(
+        async () => {
+          prepareAttempt += 1;
+          if (prepareAttempt <= 2) {
+            throw lockError;
+          }
+          order.push("stage");
+          expect(mockIssueService.update).not.toHaveBeenCalled();
+          expect(
+            mockIssueRecoveryActionService.resolveActiveForIssue,
+          ).not.toHaveBeenCalled();
+          return { actionId: chatRetryActionId, issueId };
+        },
+      );
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.issue).toMatchObject({
+        id: issueId,
+        status: "todo",
+        activeRecoveryAction: null,
+      });
+      expect(res.body.recoveryAction).toMatchObject({
+        id: recoveryActionId,
+        status: "resolved",
+      });
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "stage",
+        "commit",
+        "dispatch",
+      ]);
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        3,
+      );
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).toHaveBeenCalledExactlyOnceWith(chatRetryActionId);
+      expect(mockLogActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it("returns retryable 409 when 55P03 contention exhausts all recovery-resolution retries", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(
+        new Error('could not obtain lock on row in relation "agents"'),
+        { code: "55P03" },
+      );
+      mockChatRunRetries.prepareFailedChatRunRetry.mockRejectedValue(lockError);
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({
+        code: "recovery_resolution_busy",
+        retryable: true,
+      });
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        6,
+      );
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+      ]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
     it("does not dispatch staged retry if the recovery-resolution transaction aborts", async () => {
       const { db, order } = setupChatRecovery();
       mockIssueRecoveryActionService.resolveActiveForIssue.mockResolvedValue(
@@ -3260,6 +3373,29 @@ describe("agent issue mutation checkout ownership", () => {
       mockHeartbeatService.getRun.mockResolvedValue(nativeRun);
     });
 
+    const ordinaryGuidance =
+      "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
+      "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+      "Use paperclip_block for a blocker. Paperclip sets the task status from that report.";
+
+    it.each(["in_review", "done"])("explains how to start configured review on a refused %s patch", async (status) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ executionRunId: ownerRunId,
+        executionPolicy: { mode: "normal", commentRequired: true, stages: [{
+          id: randomUUID(), type: "review", approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: peerAgentId }],
+        }] },
+      }));
+      const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`).send({ status });
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
+      expect(res.body.error).toContain('Do not use "needs_review"');
+      expect(res.body.error).toContain('reportedWorkDisposition: "done"');
+      expect(res.body.error).toContain("attentionRequests: []");
+      expect(res.body.error).toContain("monitor");
+      expect(res.body.error).toContain("paperclip_block");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["in_review", {}],
       ["in_review", { assigneeAgentId: ownerAgentId }],
@@ -3272,7 +3408,7 @@ describe("agent issue mutation checkout ownership", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(409);
       expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: status });
-      expect(res.body.error).toContain("paperclip_finish");
+      expect(res.body.error).toBe(ordinaryGuidance);
       expect(mockIssueService.update).not.toHaveBeenCalled();
       expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
     });
@@ -3337,6 +3473,7 @@ describe("agent issue mutation checkout ownership", () => {
 
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish" });
+        expect(res.body.error).toBe(ordinaryGuidance);
         expect(mockIssueService.update).not.toHaveBeenCalled();
       });
 
@@ -3399,6 +3536,46 @@ describe("agent issue mutation checkout ownership", () => {
         expect(res.status, JSON.stringify(res.body)).toBe(409);
         expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
         expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
+
+      it("directs an intermediate approval to the status-free decision that hands off to the next stage", async () => {
+        const approverAgentId = "55555555-5555-4555-8555-555555555555";
+        const base = reviewIssue([finalStage]);
+        const issue = { ...base, executionPolicy: { mode: "normal", commentRequired: true, stages: [reviewStage(finalStage),
+          { id: laterStage, type: "approval", approvalsNeeded: 1,
+            participants: [{ id: `${laterStage.slice(0, -1)}f`, type: "agent", agentId: approverAgentId, userId: null }] }] } };
+        mockIssueService.getById.mockResolvedValue(issue);
+        mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({ ...issue, ...patch }));
+        // No queued user response waits on this reviewer.
+        const db = createRunContextDb({}, ownerAgentId, ownerRunId, [], true);
+        const inserted: Array<{ table: string; values: Record<string, unknown> }> = [];
+        db.insert = vi.fn((table: Parameters<typeof getTableName>[0]) => ({ values: vi.fn((values: Record<string, unknown>) => {
+          inserted.push({ table: getTableName(table), values });
+          const rows = [{ id: randomUUID(), createdAt: new Date(), ...values }];
+          return Object.assign(Promise.resolve(), { returning: async () => rows });
+        }) })) as unknown as typeof db.insert;
+        const app = createApp(runActor(), db);
+
+        const refused = await request(app).patch(`/api/issues/${issueId}`).send({ status: "done", comment: "Approved." });
+
+        expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+        expect(refused.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
+        expect(refused.body.error).toContain('{"decision":"approve","comment":"<your decision and the evidence you checked>"}');
+        expect(refused.body.error).toContain('omit "status"');
+        expect(refused.body.error).not.toMatch(/reportedWorkDisposition "needs_review"/);
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+
+        // Following only that guidance records the decision and starts the next stage.
+        const retried = await request(app).patch(`/api/issues/${issueId}`).send({ decision: "approve", comment: "Approved." });
+
+        expect(retried.status, JSON.stringify(retried.body)).toBe(200);
+        const patch = mockIssueService.update.mock.calls[0]?.[1] as Record<string, any>;
+        expect(patch).toMatchObject({ status: "in_review", assigneeAgentId: approverAgentId });
+        expect(patch.executionState).toMatchObject({ status: "pending", currentStageId: laterStage, currentStageType: "approval",
+          currentParticipant: { type: "agent", agentId: approverAgentId }, completedStageIds: [finalStage] });
+        expect(inserted.find(row => row.table === "issue_execution_decisions")?.values).toMatchObject({
+          stageId: finalStage, outcome: "approved", actorAgentId: ownerAgentId, createdByRunId: ownerRunId });
+        expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
       });
 
       it("keeps refusing the approval when this run is not the active participant", async () => {

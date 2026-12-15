@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { CompanySecret, EnvBinding, RoutineConcurrencyPolicy, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
 import { GitBranch, Plus, Webhook, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";
@@ -18,6 +18,33 @@ import { cn } from "@/lib/utils";
 import type { RoutinePageAgent, RoutinePageProject, RoutinePerson } from "./RoutinePage";
 import { WEBHOOK_HEALTH_LABELS, webhookHealth, webhookTitle } from "./routine-summary";
 
+export const ROUTINE_CONCURRENCY_OPTIONS: ReadonlyArray<{
+  value: RoutineConcurrencyPolicy;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "coalesce_if_active",
+    label: "Coalesce if active",
+    description: "Merges matching triggers into the active task when one is already running or queued.",
+  },
+  {
+    value: "coalesce_if_pending",
+    label: "Coalesce if pending",
+    description: "Debounces triggers into at most one running and one pending task, regardless of payload.",
+  },
+  {
+    value: "always_enqueue",
+    label: "Always enqueue",
+    description: "Creates a new task for every trigger, even while another is already active.",
+  },
+  {
+    value: "skip_if_active",
+    label: "Skip if active",
+    description: "Skips new triggers while a matching task is already active.",
+  },
+];
+
 export type RoutineFormDraft = {
   title: string;
   description: string;
@@ -26,6 +53,7 @@ export type RoutineFormDraft = {
   responsibleUserId: string;
   /** The responsibility this routine is filed under itself; empty for none. */
   responsibilityId: string;
+  concurrencyPolicy: RoutineConcurrencyPolicy;
   variables: RoutineVariable[];
   env: RoutineEnvConfig | null;
   schedule: { cronExpression: string; timezone: string } | null;
@@ -38,6 +66,7 @@ export const EMPTY_ROUTINE_FORM_DRAFT: RoutineFormDraft = {
   assigneeAgentId: "",
   responsibleUserId: "",
   responsibilityId: "",
+  concurrencyPolicy: "coalesce_if_active",
   variables: [],
   env: null,
   schedule: null,
@@ -128,6 +157,7 @@ export function RoutineEditDialog({
   /** Secrets rows being typed that the secrets editor has not promoted into the draft yet. */
   const [secretsDirty, setSecretsDirty] = useState(false);
   const titleId = useId();
+  const concurrencyId = useId();
 
   useEffect(() => {
     if (!open) return;
@@ -486,6 +516,28 @@ export function RoutineEditDialog({
                 }
                 renderOption={(option) => personOption(option.id) ?? <span className="truncate">{option.label}</span>}
               />
+            </div>
+
+            <div className="flex min-w-0 flex-col gap-2">
+              <Label htmlFor={concurrencyId}>Concurrency policy</Label>
+              <Select
+                value={draft.concurrencyPolicy}
+                onValueChange={(value) => patch({ concurrencyPolicy: value as RoutineConcurrencyPolicy })}
+              >
+                <SelectTrigger id={concurrencyId} className="w-full" aria-label="Concurrency policy">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ROUTINE_CONCURRENCY_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                {ROUTINE_CONCURRENCY_OPTIONS.find((option) => option.value === draft.concurrencyPolicy)?.description}
+              </p>
             </div>
           </div>
 

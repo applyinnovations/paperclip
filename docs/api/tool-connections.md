@@ -144,3 +144,13 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## Report an interactive Claude Code window
+
+```
+POST /api/companies/{companyId}/ai-connections/{connectionId}/claude-status-line
+```
+
+An authenticated Board CLI owner with connection management access can report a personal reading for an active Claude subscription. The caller must be the original creator of both the connection and grant and the only authorized human on that grant. The server checks the binding again on each metrics scrape. This endpoint cannot update provider quota or affect admission.
+
+Send a JSON object with `grantId` (UUID), `observedAt` (Unix seconds within the last minute) and at least one of `five_hour` or `seven_day`. Each window requires `used_percentage` (0–100) and accepts `resets_at` (upcoming Unix seconds within that period). Extra fields are rejected. A valid submission returns `204`. Identical readings do not extend freshness. The window expires at reset or 30 minutes after the last distinct reading, whichever comes first.

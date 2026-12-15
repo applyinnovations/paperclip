@@ -1,3 +1,4 @@
+import { acquireSingleReplicaLease, verifySingleReplicaLeaseHeld } from "../single-replica-lease.js";
 import { armCrashPointForTest } from "@paperclipai/shared/crash-points";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -7,7 +8,8 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { nativeSha256 } from "./canonical.js";
 import { resumeNativeWorkspaceAfterOwnerStop } from "./native-workspace-owner-recovery.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { once } from "node:events";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
@@ -24,6 +26,7 @@ import {
   companies,
   closeDedicatedDbConnections,
   completionContracts,
+  controllerInstances,
   createDb,
   environmentLeases,
   environments,
@@ -238,6 +241,152 @@ describe("native workspace finalization recovery", () => {
       actorId: "operator", controllerAndCopybackStopped: true as const,
       stopEvidence: "Deployment platform confirms the exact old container and all its processes exited." };
   }
+
+  it.each([undefined, "false", "TRUE"])("keeps cross-host ownership fenced for single replica flag %s", async flag => {
+    const seed = await seedAbandonedCopyback();
+    const work = vi.fn();
+    vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", flag);
+    try {
+      expect(await acquireSingleReplicaLease(db)).toBeNull();
+      expect(await withNativeWorkspaceFinalizationOwnership(seed, work)).toEqual({ acquired: false, reason: "owner_unverified" });
+      expect(work).not.toHaveBeenCalled();
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, seed.actionId));
+      expect(action.evidence.workspaceOwnerRecovery).toEqual({ state: "operator_required" });
+    } finally { vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", undefined); }
+  });
+
+  it("excludes a second single replica and fences the previous epoch after disconnect", async () => {
+    const first = createDb(connectionString);
+    const second = createDb(connectionString);
+    const bootId = randomUUID();
+    const onLost = vi.fn();
+    vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", "true");
+    try {
+      const previous = await acquireSingleReplicaLease(first, { bootId, onLost });
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA_LOCK_TIMEOUT_MS", "150");
+      await expect(acquireSingleReplicaLease(second)).rejects.toThrow("single_replica_lock_timeout");
+      await first.$client.end();
+      expect(onLost).not.toHaveBeenCalled();
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA_LOCK_TIMEOUT_MS", undefined);
+      const next = await acquireSingleReplicaLease(second, { bootId: randomUUID(), onLost });
+      expect(next!.epoch).toBeGreaterThan(previous!.epoch);
+      const [old] = await db.select().from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+      expect(old.fencedByEpoch).toBe(next!.epoch);
+      expect(old.fencedAt).toBeInstanceOf(Date);
+    } finally {
+      await Promise.all([first.$client.end(), second.$client.end()]);
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA_LOCK_TIMEOUT_MS", undefined);
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", undefined);
+    }
+  });
+
+  async function withWriter(test: (leaseDb: typeof db, lease: { bootId: string; epoch: number },
+    onLost: ReturnType<typeof vi.fn>) => Promise<void>) {
+    const leaseDb = createDb(connectionString);
+    const onLost = vi.fn();
+    const identity = await currentNativeControllerIdentity();
+    vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", "true");
+    try {
+      const lease = (await acquireSingleReplicaLease(leaseDb, { onLost }))!;
+      expect(await verifySingleReplicaLeaseHeld()).toEqual({ held: true, ...lease });
+      await test(leaseDb, lease, onLost);
+    } finally {
+      await leaseDb.$client.end();
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, identity.bootId));
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", undefined);
+    }
+  }
+
+  it("resumes both legacy operator holds and fresh single replica receipts through startup discovery", async () => {
+    const legacy = await seedAbandonedCopyback();
+    expect(await withNativeWorkspaceFinalizationOwnership(legacy, vi.fn())).toEqual({ acquired: false, reason: "owner_unverified" });
+    const fresh = await seedAbandonedCopyback();
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, fresh.actionId));
+    const [previous] = await db.insert(controllerInstances).values({ bootId: fresh.owner.controllerBootId,
+      processSpace: "previous", pid: fresh.owner.pid, leaseExpiresAt: new Date() }).returning();
+    await withWriter(async (leaseDb, lease) => {
+      const queue = nativeWorkspaceFinalizationWork(leaseDb, { onWorkspaceSettled: vi.fn() });
+      await db.update(heartbeatRuns).set({ runnerProfileJson: {
+        nativeWorkspaceFinalizationOwner: { ...fresh.owner, serverBootEpoch: previous.epoch },
+      } }).where(eq(heartbeatRuns.id, fresh.runId));
+      for (const seed of [legacy, fresh]) {
+        await db.insert(workspaceOperations).values({ companyId, issueId: seed.issueId, heartbeatRunId: seed.runId,
+          phase: "workspace_finalize", cwd: workspaceRoot, status: "running" });
+      }
+      const startup = await queue.load();
+      for (const seed of [legacy, fresh]) {
+        const entry = startup.find(item => item.id === seed.runId);
+        expect(entry).toBeDefined();
+        expect(await queue.check(entry!)).toBeNull();
+        const [operation] = await db.select().from(workspaceOperations).where(and(
+          eq(workspaceOperations.heartbeatRunId, seed.runId), eq(workspaceOperations.status, "succeeded")));
+        expect(operation?.phase).toBe("workspace_finalize");
+        const [event] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, seed.issueId),
+          eq(activityLog.action, "issue.workspace_owner_stop_verified")));
+        expect(event.details?.singleReplicaProof).toEqual({ reason: "single_replica_lease", ...lease,
+          priorBootId: seed.owner.controllerBootId, priorHostname: seed.owner.hostname });
+      }
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacy.actionId));
+      expect(action.evidence.workspaceOwnerRecovery).toEqual({ state: "resuming" });
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    });
+  });
+
+  it("stamps the single replica epoch for retained workspace repair", async () => {
+    const seed = await seedAbandonedCopyback();
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, seed.runId));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, seed.issueId));
+    await db.update(issueRecoveryActions).set({ evidence: { runId: seed.runId, workspaceRecovery: { status: "pending" } } })
+      .where(eq(issueRecoveryActions.id, seed.actionId));
+    await withWriter(async (leaseDb, lease) => {
+      const result = await withNativeWorkspaceFinalizationOwnership({ ...seed, db: leaseDb, retainedRepairActionId: seed.actionId }, async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seed.runId));
+        expect(run.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toMatchObject({
+          controllerBootId: lease.bootId, serverBootEpoch: lease.epoch,
+        });
+      });
+      expect(result.acquired).toBe(true);
+    });
+  });
+
+  it.each(["done", "cancelled", "newer run", "result unbound"])("rejects single replica takeover after %s", async changed => {
+    const seed = await seedAbandonedCopyback();
+    const copyback = vi.fn();
+    await withWriter(async leaseDb => {
+      if (changed === "newer run") {
+        await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+          nativeIssueId: seed.issueId, createdAt: new Date(Date.now() + 60_000) });
+      } else if (changed === "result unbound") {
+        await db.update(nativeRunFinalizations).set({ resultId: null }).where(eq(nativeRunFinalizations.runId, seed.runId));
+      } else {
+        await db.update(issues).set({ status: changed }).where(eq(issues.id, seed.issueId));
+      }
+      expect(await withNativeWorkspaceFinalizationOwnership({ ...seed, db: leaseDb }, copyback))
+        .toEqual({ acquired: false, reason: "binding_changed" });
+      expect(copyback).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses single replica proof for this boot, a non-older epoch or a lost session", async () => {
+    const blocked = { acquired: false, reason: "owner_unverified" };
+    const work = vi.fn();
+    await withWriter(async (leaseDb, lease, onLost) => {
+      const guard = { ...await seedAbandonedCopyback(), db: leaseDb };
+      for (const owner of [{ ...guard.owner, controllerBootId: lease.bootId }, { ...guard.owner, serverBootEpoch: lease.epoch }]) {
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: owner } })
+          .where(eq(heartbeatRuns.id, guard.runId));
+        expect(await withNativeWorkspaceFinalizationOwnership(guard, work)).toEqual(blocked);
+      }
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceFinalizationOwner: guard.owner } })
+        .where(eq(heartbeatRuns.id, guard.runId));
+      await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+        where datname = current_database() and application_name = 'paperclip-single-replica'`);
+      await vi.waitFor(() => expect(onLost).toHaveBeenCalledOnce());
+      expect(await verifySingleReplicaLeaseHeld()).toEqual({ held: false });
+      expect(await withNativeWorkspaceFinalizationOwnership(guard, work)).toEqual(blocked);
+      expect(work).not.toHaveBeenCalled();
+    });
+  });
 
   it("retains copyback-specific instructions after repeated recovery sweeps", async () => {
     const seed = await seedAbandonedCopyback();
@@ -561,6 +710,16 @@ describe("native workspace finalization recovery", () => {
       .toEqual({ acquired: true, value: "resumed" });
   });
 
+  function fixtureProcessStart(pid: number) {
+    // Nix shells may supply getconf only on PATH. Use the real host clock
+    // rate while the process reader still obtains the child's birth from /proc.
+    if (process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")) {
+      const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+      return readProcessStartedAt(pid, { linuxProcessStart: { clockTicksPerSecond } });
+    }
+    return readProcessStartedAt(pid);
+  }
+
   it("never steals pending copyback from an orphan child after its controller is killed", async () => {
     const seeded = await seedRun({ executionWorkspaceId: randomUUID(), title: "Orphan copyback child" });
     const output = path.join(workspaceRoot, "orphan-copyback.txt");
@@ -571,7 +730,7 @@ describe("native workspace finalization recovery", () => {
     const childPid = Number(String(chunk).trim());
     expect(childPid).toBeGreaterThan(0);
     try {
-      const startedAt = await readProcessStartedAt(parent.pid!);
+      const startedAt = await fixtureProcessStart(parent.pid!);
       const exited = once(parent, "close");
       parent.kill("SIGKILL"); await exited;
       process.kill(childPid, 0); // The copyback child outlived the exact controller.
@@ -595,7 +754,7 @@ describe("native workspace finalization recovery", () => {
       issueId: seeded.issueId, phase: "workspace_finalize", status: "succeeded" });
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     await once(child, "spawn");
-    const startedAt = await readProcessStartedAt(child.pid!);
+    const startedAt = await fixtureProcessStart(child.pid!);
     expect(startedAt).toBeTruthy();
     const exited = once(child, "close");
     child.kill("SIGTERM"); await exited;
@@ -1107,6 +1266,120 @@ describe("native workspace finalization recovery", () => {
     } finally {
       await db.execute(sql`alter database ${database} reset idle_in_transaction_session_timeout`);
     }
+  });
+
+  it("emits queuedRunDispatch when entering or returning to operator_required, stays quiet on recheck, and completes resumed copyback alongside unrelated running work", async () => {
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const seeded = await seedRun({ executionWorkspaceId: randomUUID(), title: "Held finalization with concurrent work" });
+    const abandonedOwner = {
+      token: randomUUID(),
+      hostname: "other-host",
+      pid: 9001,
+      processStartedAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    await db.update(heartbeatRuns).set({
+      status: "running",
+      nativePhase: "workspace_finalizing",
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: abandonedOwner, preserved: "workspace descriptor" },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(issues).set({
+      executionRunId: seeded.runId,
+      checkoutRunId: seeded.runId,
+    }).where(eq(issues.id, seeded.issueId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "workspace_finalizing",
+    }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+
+    // 1) Creating a new operator_required recovery action emits queuedRunDispatch after commit.
+    const observedStates: Array<Promise<unknown>> = [];
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
+      observedStates.push(
+        db.select({ evidence: issueRecoveryActions.evidence })
+          .from(issueRecoveryActions)
+          .where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId))
+          .then(rows => (rows[0]?.evidence?.workspaceOwnerRecovery as { state?: unknown } | undefined)?.state),
+      );
+    });
+    let actionId!: string;
+    try {
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(observedStates).toHaveLength(1));
+      expect(await Promise.all(observedStates)).toEqual(["operator_required"]);
+      const [created] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      actionId = created.id;
+
+      // 2) An idempotent recheck already in operator_required does not fire a spurious wakeup.
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      expect(observedStates).toHaveLength(1);
+
+      // 3) Transitioning an existing action back from resuming -> operator_required emits queuedRunDispatch again.
+      await db.update(issueRecoveryActions).set({
+        evidence: { runId: seeded.runId, owner: abandonedOwner, workspaceOwnerRecovery: { state: "resuming" } },
+      }).where(eq(issueRecoveryActions.id, actionId));
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(observedStates).toHaveLength(2));
+      expect(await Promise.all(observedStates)).toEqual(["operator_required", "operator_required"]);
+    } finally {
+      stop();
+    }
+
+    // 4) Start an unrelated running issue on the same maxConcurrentRuns: 1 agent, then resume copyback.
+    const unrelatedIssueId = randomUUID();
+    const unrelatedRunId = randomUUID();
+    await db.insert(issues).values({
+      id: unrelatedIssueId,
+      companyId,
+      title: "Unrelated active task on same agent",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: unrelatedRunId,
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "assignment",
+      runtimeMode: "native",
+      issueId: unrelatedIssueId,
+      nativeIssueId: unrelatedIssueId,
+      contextSnapshot: { issueId: unrelatedIssueId },
+    });
+    await db.update(issues).set({ executionRunId: unrelatedRunId, checkoutRunId: unrelatedRunId })
+      .where(eq(issues.id, unrelatedIssueId));
+
+    const [finalizationBefore] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+    const wakeCountBefore = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).length;
+    const receipt = await resumeNativeWorkspaceAfterOwnerStop({
+      db,
+      companyId,
+      issueId: seeded.issueId,
+      actionId,
+      runId: seeded.runId,
+      ownerToken: abandonedOwner.token,
+      controllerAndCopybackStopped: true,
+      stopEvidence: "Platform confirmed old pod exited cleanly.",
+      actorId: "operator",
+    });
+    expect(receipt).toEqual({ runId: seeded.runId, resultId: finalizationBefore.resultId, status: "queued" });
+
+    const copybackFile = path.join(workspaceRoot, `concurrent-${seeded.runId}`);
+    expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => {
+      await fs.writeFile(copybackFile, "resumed while unrelated work runs");
+      return "copyback-complete";
+    })).toEqual({ acquired: true, value: "copyback-complete" });
+    expect(await fs.readFile(copybackFile, "utf8")).toBe("resumed while unrelated work runs");
+
+    // No new agent turn was created and the unrelated running issue remains undisturbed.
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+      .toHaveLength(wakeCountBefore);
+    const [unrelatedRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unrelatedRunId));
+    expect(unrelatedRunAfter.status).toBe("running");
+    const [heldRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(heldRunAfter.runnerProfileJson).toEqual({ preserved: "workspace descriptor" });
   });
 
 });

@@ -123,20 +123,24 @@ export function antigravityCliStoredTokenFromCanonical(canonicalCredential: stri
 export function canonicalAntigravityCredentialFromCliToken(
   cliTokenSerialized: string,
   baseCanonical?: string,
-): { credential: string; accessToken?: string; idTokenEmail?: string } {
+): { credential: string; idTokenEmail?: string } {
   if (Buffer.byteLength(cliTokenSerialized) > MAX_BYTES) throw new Error("Invalid Antigravity credential");
   let parsed: Record<string, unknown>;
   try { parsed = record(JSON.parse(cliTokenSerialized)); } catch { throw new Error("Invalid Antigravity credential"); }
   const token = record(parsed.token);
   const refreshToken = token.refresh_token;
   if (!safeTokenText(refreshToken, 16_384)) throw new Error("Invalid Antigravity credential");
-  const accessToken = safeTokenText(token.access_token, 16_384) ? token.access_token : undefined;
-  const idTokenEmail = typeof parsed.id_token_email === "string" && parsed.id_token_email.includes("@")
-    ? parsed.id_token_email.trim() : undefined;
+  // The official client may omit identity on some sign-ins. Do not decode
+  // or forward provider tokens or attempt a separate identity request.
+  const email = parsed.id_token_email;
+  const idTokenEmail = parsed.auth_method === "consumer"
+    && safeTokenText(token.access_token, 16_384) && token.access_token !== "expired"
+    && safeTokenText(email, 320) && /^[^@]+@[^@]+$/.test(email)
+    ? email : undefined;
   if (baseCanonical) {
     const base = record(JSON.parse(sanitizeAntigravityCredential(baseCanonical)));
     const credential = sanitizeAntigravityCredential(JSON.stringify({ ...base, refresh_token: refreshToken }));
-    return { credential, ...(accessToken ? { accessToken } : {}), ...(idTokenEmail ? { idTokenEmail } : {}) };
+    return { credential, ...(idTokenEmail ? { idTokenEmail } : {}) };
   }
   const credential = sanitizeAntigravityCredential(JSON.stringify({
     client_id: CLIENT_ID,
@@ -145,7 +149,7 @@ export function canonicalAntigravityCredentialFromCliToken(
     scopes: [...SCOPES, "openid"],
     auth_method: "consumer",
   }));
-  return { credential, ...(accessToken ? { accessToken } : {}), ...(idTokenEmail ? { idTokenEmail } : {}) };
+  return { credential, ...(idTokenEmail ? { idTokenEmail } : {}) };
 }
 
 /** Only Google's official PKCE authorization URL may reach the browser. */
@@ -226,33 +230,12 @@ async function writeCanonicalCredentialFile(home: string, credential: string): P
   }
 }
 
-async function googleJson(url: string, options: RequestInit): Promise<Record<string, unknown>> {
-  const response = await fetch(url, { ...options, redirect: "error", signal: options.signal ?? AbortSignal.timeout(10_000) });
-  if (!response.ok || !response.body) throw new Error(LOGIN_ERROR);
-  const reader = response.body.getReader(), parts: Uint8Array[] = [];
-  let length = 0;
-  try {
-    while (true) {
-      const next = await reader.read();
-      if (next.done) break;
-      length += next.value.length;
-      if (length > MAX_BYTES) throw new Error(LOGIN_ERROR);
-      parts.push(next.value);
-    }
-    return record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts))));
-  } finally { await reader.cancel().catch(() => undefined); }
-}
-
-async function fetchGoogleAccountEmail(accessToken: string, signal?: AbortSignal): Promise<string> {
-  const identity = await googleJson("https://www.googleapis.com/oauth2/v3/userinfo", {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-  });
-  const email = typeof identity.email === "string" ? identity.email.trim() : "";
-  if (identity.email_verified !== true || !email || !email.includes("@") || email.length > 320 || /[\x00-\x20\x7f]/.test(email)) {
-    throw new Error(LOGIN_ERROR);
-  }
-  return email;
+/** Only valid for a *fresh* file written by this verified agy process. The
+ * credential staged for refresh deliberately contains no email or live access
+ * token. Never use identity metadata from a supplied or recovered file. */
+function requireFreshCliIdentity(result: ReturnType<typeof canonicalAntigravityCredentialFromCliToken>): string {
+  if (!result.idTokenEmail) throw new Error("Google did not confirm the account identity. Reconnect the account.");
+  return result.idTokenEmail;
 }
 
 function awaitAbortable(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
@@ -329,9 +312,9 @@ function retainConsumerRefreshCleanup(
   return cleanup;
 }
 
-/** Refresh a client-secret-less consumer credential via the pinned `agy acp` binary
+/** Refresh a consumer credential via the pinned `agy acp` binary
  * without calling any model API (`initialize` + `session/new` only), verify Google
- * account identity via userinfo, persist any rotated refresh token durably to
+ * account identity from the fresh native result, persist any rotated refresh token durably to
  * `acp_token.json`, and scrub the temporary CLI token file. */
 async function refreshConsumerCredentialWithAgy(
   home: string,
@@ -445,8 +428,8 @@ async function refreshConsumerCredentialWithAgy(
     rotationSaved = true;
     await rm(cliTokenPath, { force: true });
     stagedTemporary = false;
-    if (!parsedCli.accessToken || parsedCli.accessToken === "expired") throw new Error(LOGIN_ERROR);
-    const accountEmail = await fetchGoogleAccountEmail(parsedCli.accessToken, outerSignal);
+    signal.throwIfAborted();
+    const accountEmail = requireFreshCliIdentity(parsedCli);
     result = { credential: parsedCli.credential, accountEmail };
   } catch (error) {
     primaryError = error;
@@ -489,55 +472,22 @@ export async function verifyAntigravityCredential(home: string, options: { signa
   await waitForConsumerHomeIdle(home, options.signal);
   const credential = await credentialFile(home), cached = verifiedCredentials.get(home);
   if (cached?.credential === credential) return { ...cached };
-  const value = record(JSON.parse(credential));
-  if (typeof value.client_secret !== "string" || !value.client_secret) {
-    // `agy acp --login` writes a consumer token without exposing client_secret.
-    // Fast path: verify directly if a live CLI token is still staged in this home.
-    let effectiveCredential = credential;
-    let rawCli: string | null = null;
-    try {
-      rawCli = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (rawCli !== null) {
-      const parsedCli = canonicalAntigravityCredentialFromCliToken(rawCli, credential);
-      if (parsedCli.credential !== credential) {
-        // Persist any refresh token already rotated in the CLI file before trying
-        // userinfo or falling back to `agy`, so a retry never stages the stale copy.
-        await writeCanonicalCredentialFile(home, parsedCli.credential);
-        effectiveCredential = parsedCli.credential;
-      }
-      if (parsedCli.accessToken && parsedCli.accessToken !== "expired") {
-        try {
-          const accountEmail = await fetchGoogleAccountEmail(parsedCli.accessToken, options.signal);
-          const verified = { credential: effectiveCredential, accountEmail };
-          if (activeBrowserHomes.has(home)) verifiedCredentials.set(home, verified);
-          return { ...verified };
-        } catch {
-          // Fall through to prompt-free `agy` refresh when the cached access token expired.
-        }
-      }
-    }
-    const verified = await refreshConsumerCredentialWithAgy(home, effectiveCredential, options.signal);
-    if (activeBrowserHomes.has(home)) verifiedCredentials.set(home, verified);
-    return { ...verified };
+  // A prior attempt may have consumed a rotation before cleanup. Preserve
+  // that rotation, but never trust the identity on a pre-existing file.
+  let effectiveCredential = credential;
+  let rawCli: string | null = null;
+  try {
+    rawCli = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const token = await googleJson(TOKEN_URI, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-    body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: value.refresh_token as string, client_id: CLIENT_ID, client_secret: value.client_secret }),
-  });
-  if (typeof token.access_token !== "string" || token.access_token.length > 16_384 || /[\x00-\x20\x7f]/.test(token.access_token) || !token.access_token
-    || (token.token_type !== undefined && String(token.token_type).toLowerCase() !== "bearer")) throw new Error(LOGIN_ERROR);
-  let next = credential;
-  if (token.refresh_token !== undefined && token.refresh_token !== value.refresh_token) {
-    next = sanitizeAntigravityCredential(JSON.stringify({ ...value, refresh_token: token.refresh_token }));
-    await writeCanonicalCredentialFile(home, next);
+  if (rawCli !== null) {
+    effectiveCredential = canonicalAntigravityCredentialFromCliToken(rawCli, credential).credential;
+    if (effectiveCredential !== credential) await writeCanonicalCredentialFile(home, effectiveCredential);
   }
-  const accountEmail = await fetchGoogleAccountEmail(token.access_token, options.signal);
-  const verified = { credential: next, accountEmail };
+  // Legacy credentials also use the pinned CLI. Their client secret is
+  // never an alternative way to exchange a refresh token.
+  const verified = await refreshConsumerCredentialWithAgy(home, effectiveCredential, options.signal);
   if (activeBrowserHomes.has(home)) verifiedCredentials.set(home, verified);
   return { ...verified };
 }
@@ -579,6 +529,11 @@ export function startAntigravityBrowserLogin(home: string, options: { onFailure?
       if (!cliDirStat.isDirectory() || cliDirStat.isSymbolicLink() || cliDirStat.uid !== process.getuid?.() || (cliDirStat.mode & 0o777) !== 0o700) {
         throw new Error("Invalid Antigravity private home");
       }
+      // Only the verified login process may supply the new identity.
+      await lstat(join(cliDir, ANTIGRAVITY_CLI_TOKEN_FILE)).then(
+        () => { throw new Error(LOGIN_ERROR); },
+        (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; },
+      );
       const installation = await Promise.resolve().then(() =>
         verifyNativeAcpxInstallation(antigravityNativeDistributionSpec(process.platform, process.arch, ["--login", "--gemini-dir", home, "--disable-telemetry"])),
       ).catch(() => { throw new AntigravityRuntimeUnavailableError(); });
@@ -711,8 +666,7 @@ export function startAntigravityBrowserLogin(home: string, options: { onFailure?
       const cliTokenPath = join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE);
       const rawCliToken = await readPrivateTokenFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), ANTIGRAVITY_CLI_TOKEN_FILE);
       const converted = canonicalAntigravityCredentialFromCliToken(rawCliToken);
-      if (!converted.accessToken || converted.accessToken === "expired") throw new Error(LOGIN_ERROR);
-      const accountEmail = await fetchGoogleAccountEmail(converted.accessToken, controller.signal);
+      const accountEmail = requireFreshCliIdentity(converted);
       await writeCanonicalCredentialFile(home, converted.credential);
       await rm(cliTokenPath, { force: true });
       verifiedCredentials.set(home, { credential: converted.credential, accountEmail });

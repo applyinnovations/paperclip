@@ -139,6 +139,8 @@ export function evaluatePreemptiveQuotaHold(input: {
 
   let chosen: PreemptiveQuotaHold | null = null;
   for (const window of summary.windows) {
+    // An interactive subscription check is informational and cannot schedule work.
+    if (window.source === "check" && (input.provider === "openai" || input.provider === "google")) continue;
     if (window.status !== "ok") continue;
     if (window.usedPercent == null || !Number.isFinite(window.usedPercent)) continue;
 

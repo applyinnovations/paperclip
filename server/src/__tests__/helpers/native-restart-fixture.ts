@@ -166,7 +166,7 @@ export function nativeRestartFixture(options: { dedicatedDatabaseUrl?: string } 
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      identifier: `NRR-${label}`,
+      identifier: `NRR-${label}-${issueId}`,
       title: `Recover ${label}`,
       status: "in_progress",
       priority: "medium",

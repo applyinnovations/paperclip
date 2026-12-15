@@ -9,6 +9,7 @@ import type {
   CodexModelContextSnapshot,
   CodexTaskEnvelope,
 } from "../../contracts/codex.js";
+import type { NativeCodexCyberAccessProgram } from "../../contracts/native-execution.js";
 import type { CodexAppServerTransport } from "./app-server-transport.js";
 import type { CodexWorkingDirectoryAuthority } from "./codex-boundaries.js";
 import type { CodexQuestionResponseContext } from "./codex-question-adapter.js";
@@ -19,6 +20,8 @@ export interface CodexAppServerDriverOptions {
   model?: string;
   /** Per-run reasoning effort sent with each Codex turn, including resumed turns. */
   reasoningEffort?: string;
+  /** Per-run OpenAI cyber access program sent with each Codex turn, including resumed turns. */
+  cyberAccessProgram?: NativeCodexCyberAccessProgram;
   /** Saved hosted-search restriction for the default process transport. */
   disableWebSearch?: boolean;
   approvalPolicy?: "never" | "on-request" | "untrusted";

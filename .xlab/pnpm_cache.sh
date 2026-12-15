@@ -17,6 +17,10 @@
 #   .xlab/pnpm_cache.sh check-fresh
 #       Exit 0 if .xlab/pnpm-deps.json matches the current manifests and has a
 #       real outputHash; exit 1 if stale.
+#   .xlab/pnpm_cache.sh check-pin [--probe]
+#       PR gate (.xlab/ci.sh, .xlab/dev.sh pr-check): exit 1 with refresh
+#       instructions when .xlab/pnpm-deps.json does not match the manifests.
+#       --probe (Tekton) also probes the outputHash and prints the JSON to commit.
 #   .xlab/pnpm_cache.sh status
 #       Print JSON status (key, hashes, freshness, outPath).
 #   .xlab/pnpm_cache.sh stage-src <dest-dir>
@@ -588,6 +592,56 @@ cmd_compute_hash() {
   fi
 }
 
+# The pull request gate for the pin (APP-6685). devshell-cache publishes
+# pnpmDeps only for the outputHash pinned in .xlab/pnpm-deps.json, and only when
+# that pin matches the manifests it builds, so a stale pin silently turns every
+# restore into a ~7 GB registry install. A change to pnpm-lock.yaml,
+# pnpm-workspace.yaml, .npmrc, any package.json or patches/ must carry the
+# refreshed pin. With --probe (Tekton, which has the disk), a stale pin also
+# probes the exact outputHash and prints the file to commit.
+cmd_check_pin() {
+  local probe=false
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --probe) probe=true ;;
+      *) echo "pnpm_cache.sh check-pin: unknown flag '$1'" >&2; exit 2 ;;
+    esac
+    shift
+  done
+
+  local lock_sha manifests_sha pinned_manifests pinned_hash
+  manifests_sha=$(cmd_manifests_sha256)
+  pinned_manifests=$(json_field manifestsSha256)
+  pinned_hash=$(json_field outputHash)
+  if is_real_hash "$pinned_hash" && [ "$manifests_sha" = "$pinned_manifests" ]; then
+    log "pin is current: manifestsSha256=$manifests_sha outputHash=$pinned_hash"
+    return 0
+  fi
+  # No "error" wording below: the CI failure digest then shows these lines and
+  # the JSON verbatim instead of picking out hint-matching lines.
+  log "STALE PIN: .xlab/pnpm-deps.json does not match this tree's pnpm manifests (pinned=${pinned_manifests:-none}, current=$manifests_sha)."
+  log "Without a current pin, devshell-cache publishes no pnpm store and every CI run and sandbox reinstalls from the registry."
+  if ! $probe; then
+    log "Refresh it with: .xlab/pnpm_cache.sh compute-hash --write (needs >= 12 GiB free on /nix), or copy the JSON the test-affected check prints."
+    return 1
+  fi
+  local stage_dir log_file new_hash
+  stage_dir=$(mktemp -d)
+  log_file=$(mktemp)
+  trap 'rm -rf "${stage_dir:-}" "${log_file:-}"' EXIT
+  cmd_stage_src "$stage_dir"
+  lock_sha=$(cmd_lockfile_sha256)
+  log "probing the refreshed outputHash (a few minutes)..."
+  if ! new_hash=$(probe_hash_from_stage "$stage_dir" "$log_file"); then
+    log "The outputHash probe did not produce a hash; run .xlab/pnpm_cache.sh compute-hash --write where /nix has >= 12 GiB free. Probe log tail:"
+    tail -n 25 "$log_file" >&2
+    return 1
+  fi
+  log "Commit this as .xlab/pnpm-deps.json (or run .xlab/pnpm_cache.sh compute-hash --write):"
+  render_meta_json "$lock_sha" "$manifests_sha" "$new_hash"
+  return 1
+}
+
 cmd_build_ci() {
   local strict=false
   while [ $# -gt 0 ]; do
@@ -611,6 +665,9 @@ cmd_build_ci() {
   pinned_hash=$(json_field outputHash)
 
   if ! is_real_hash "$pinned_hash" || [ "$manifests_sha" != "$pinned_manifests" ]; then
+    # The test-affected check (check-pin) keeps stale pins off xlab; reaching
+    # this means a change bypassed it. Stay non-fatal so the devshells this
+    # pipeline also publishes still reach niks3.
     log "WARNING: .xlab/pnpm-deps.json is stale (pinned=${pinned_manifests:-none}, current=$manifests_sha); probing refreshed hash in Tekton without blocking devshell publish"
     if new_hash=$(probe_hash_from_stage "$stage_dir" "$log_file"); then
       log "Refresh .xlab/pnpm-deps.json with:"
@@ -641,11 +698,12 @@ case $sub in
   stage-src) cmd_stage_src "$@" ;;
   out-path) cmd_out_path "$@" ;;
   check-fresh) cmd_check_fresh "$@" ;;
+  check-pin) cmd_check_pin "$@" ;;
   status) cmd_status "$@" ;;
   prefetch) cmd_prefetch "$@" ;;
   restore) cmd_restore "$@" ;;
   build-ci) cmd_build_ci "$@" ;;
   compute-hash) cmd_compute_hash "$@" ;;
-  -h | --help | help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h | --help | help) sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "pnpm_cache.sh: unknown command '$sub'" >&2; exit 2 ;;
 esac

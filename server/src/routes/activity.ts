@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -340,6 +341,7 @@ export function activityRoutes(db: Db) {
 
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="agent-audit-${companyId}.csv"`);
+    describeDownload(res, { objectCount: rows.length });
     res.send(auditRowsToCsv(rows));
   });
 

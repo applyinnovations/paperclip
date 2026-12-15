@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { readFile } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -55,6 +56,7 @@ describe.skipIf(!support.supported)("onboarding first-task execution admission",
 
   const fixture = async () => {
     const f = await server.fixture({ disableWakeOnDemand: true, connectionScenario: "fresh" });
+    await grantTaskAssignment(server.db, f.companyId, f.agentId);
     await server.db.update(issues).set({ originKind: "onboarding_first_task" }).where(eq(issues.id, f.issueId));
     return f;
   };

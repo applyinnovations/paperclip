@@ -713,10 +713,11 @@ fn normalize_provider_notification(
             state.codex_rate_limits.as_ref(),
             &next,
         );
-        state.codex_rate_limits = Some(next.clone());
         if !changed {
             return Ok(Vec::new());
         }
+        // A steady stream of identical reports must not postpone publication forever.
+        state.codex_rate_limits = Some(next.clone());
         state.rate_limit_notice_seq = state.rate_limit_notice_seq.saturating_add(1);
         return Ok(vec![crate::provider_rate_limits::rate_limit_notice(
             &next,
@@ -4099,6 +4100,22 @@ impl CodexCommandExecutor {
             }
             Some(_) => return Err(DurableRunnerError::invalid("invalid turn.reasoningMode")),
         };
+        let cyber_access_program = match payload.get("cyberAccessProgram") {
+            None => None,
+            Some(Value::String(program))
+                if matches!(
+                    program.as_str(),
+                    "standard" | "daybreakBlue" | "daybreakRed"
+                ) =>
+            {
+                Some(program.as_str())
+            }
+            Some(_) => {
+                return Err(DurableRunnerError::invalid(
+                    "invalid turn.cyberAccessProgram",
+                ))
+            }
+        };
         // `compact` starts the provider's on-demand context compaction as
         // this turn. It carries no user text, skills, or reasoning overrides.
         let compact = match payload.get("compact") {
@@ -4111,10 +4128,13 @@ impl CodexCommandExecutor {
             }
         };
         if compact
-            && (!skills.is_empty() || reasoning_mode.is_some() || payload.get("text").is_some())
+            && (!skills.is_empty()
+                || reasoning_mode.is_some()
+                || cyber_access_program.is_some()
+                || payload.get("text").is_some())
         {
             return Err(DurableRunnerError::invalid(
-                "a compaction turn.start cannot carry text, skills, or a reasoning mode",
+                "a compaction turn.start cannot carry text, skills, a reasoning mode, or a cyber access program",
             ));
         }
         self.restore_provider_if_needed()?;
@@ -4126,6 +4146,16 @@ impl CodexCommandExecutor {
         {
             return Err(DurableRunnerError::invalid(
                 "turn.reasoningMode requires OpenCode",
+            ));
+        }
+        if cyber_access_program.is_some()
+            && self
+                .state
+                .as_ref()
+                .is_none_or(|state| state.config.provider != "codex")
+        {
+            return Err(DurableRunnerError::invalid(
+                "turn.cyberAccessProgram requires Codex",
             ));
         }
         if self
@@ -4237,6 +4267,7 @@ impl CodexCommandExecutor {
                     CodexTurnOptions {
                         skills: &skills,
                         reasoning_mode,
+                        cyber_access_program,
                     },
                     payload.get("effort"),
                     run_id.as_deref(),
@@ -5347,6 +5378,29 @@ impl CodexCommandExecutor {
     }
 
     fn snapshot(&mut self, payload: &Value) -> Result<CommandExecution, DurableRunnerError> {
+        // A manual read must never recover, create, or attach a provider.
+        if payload["readSubscriptionQuota"] == true {
+            let state = self
+                .state
+                .as_ref()
+                .ok_or_else(|| DurableRunnerError::invalid("No active quota session"))?;
+            let quota = if !self.awaiting_new_run_attach
+                && state.config.provider == "codex"
+                && matches!(state.lifecycle.as_str(), "session_open" | "turn_active")
+            {
+                self.provider
+                    .as_mut()
+                    .and_then(|provider| provider.read_subscription_quota())
+            } else {
+                None
+            };
+            return Ok(CommandExecution::result(json!({
+                "status": state.lifecycle, "provider": state.config.provider, "driver": state.config.driver,
+                "driverSessionId": state.thread_id, "providerSessionId": state.thread_id,
+                "sessionId": state.provider_session_id, "providerAccountSessionId": state.provider_session_id,
+                "subscriptionQuota": quota
+            })));
+        }
         self.restore_provider_if_needed()?;
         let quiesce_for_warm_attach = payload
             .get("quiesceForWarmAttach")
@@ -9120,6 +9174,25 @@ done
                     .ambiguous_turn_start_pending
             );
         }
+
+        for program in [
+            json!(null),
+            json!(true),
+            json!("bad"),
+            json!("daybreak_blue"),
+        ] {
+            let error = executor
+                .start_turn(
+                    &json!({"text": "must not reach the provider", "cyberAccessProgram": program}),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("cyberAccessProgram"));
+            assert!(executor.provider.is_none());
+        }
+        let compact_error = executor
+            .start_turn(&json!({"compact": true, "cyberAccessProgram": "daybreakBlue"}))
+            .unwrap_err();
+        assert!(compact_error.to_string().contains("cyber access program"));
 
         let error = executor
             .start_turn(&json!({"text": "must not reach the provider"}))

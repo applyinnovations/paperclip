@@ -1,3 +1,4 @@
+import { lastSubscriptionActivitySeconds } from "./ai-usage-activity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -6,7 +7,7 @@ import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-lo
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or } from "drizzle-orm";
 import {
   type Db,
   authUsers,
@@ -14,7 +15,7 @@ import {
   aiProviderDefaults,
   agents,
   companies,
-  heartbeatRuns,
+  companySecretVersions,
   companyMemberships,
   companySecrets,
   userSecretDefinitions,
@@ -34,6 +35,7 @@ import {
   isAiConnectionCompatible,
   isPassiveOnlyAiUsageProvider,
   supportsAiConnectionUsage,
+  supportsBackgroundAiUsagePolling,
   type AiConnectionBinding,
   type AiConnectionAttribution,
   type AiConnectionMetadata,
@@ -52,10 +54,47 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { aiConnectionUsageCache, aiConnectionUsageCacheKey, probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
+import { subscriptionReader } from "./runner-subscription-reads.js";
+import {
+  subscriptionUsageFromSnapshot, aiConnectionUsageCache, aiConnectionUsageCacheKey,
+  probeAiConnectionUsage, probeAiConnectionUsageDetailed, usageErrorDiagnostics, type UsageCheckDiagnostics,
+} from "./ai-connection-usage.js";
 import { aiUsageStore, normalizeCompanySlug, unifiedAccountToLastGood, unifiedAccountToPassiveUsage } from "./ai-usage-store.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
+
+type UsageTarget = Pick<AiConnectionUsage, "provider" | "method" | "connectionId" | "grantId">;
+
+export function warnUsageCheckFailure(
+  { provider, method, connectionId, grantId }: UsageTarget,
+  companySlug: string,
+  checkKind: "manual" | "background",
+  { status, errorCode }: Pick<AiConnectionUsage, "status" | "errorCode">,
+  { httpStatus, retryAfterMs, causeName, causeCode }: UsageCheckDiagnostics = {},
+) {
+  if ((status !== "error" && status !== "unavailable") || errorCode === "unsupported"
+    || errorCode === "passive_telemetry_only" || errorCode === "connection_unavailable") return;
+  // Never spread a probe result or target here. They can include a credential or provider text.
+  logger.warn({
+    provider, method, companySlug, connectionId, grantId, checkKind, status, errorCode,
+    httpStatus, retryAfterMs, causeName, causeCode,
+  }, "AI usage check failed");
+}
+
+function recordUsageCheck(
+  usage: AiConnectionUsage,
+  companySlug: string,
+  checkKind: "manual" | "background",
+  diagnostics: UsageCheckDiagnostics,
+) {
+  const recorded = aiUsageStore.recordCheckObservation({
+    provider: usage.provider, accountId: usage.connectionId, companySlug, usage,
+  });
+  // The store ignores checks older than its latest observation.
+  if (recorded?.lastCheckAt === usage.checkedAt) {
+    warnUsageCheckFailure(usage, companySlug, checkKind, usage, diagnostics);
+  }
+}
 
 /** Same human audience displayed by the existing Connections identity controls. */
 function canUseCredential(
@@ -109,11 +148,36 @@ export function aiConnectionService(db: Db) {
         ),
       );
   }
+  // Reports in the passive store are connection-scoped. Never expose an
+  // owner's Google data through a second grant for the same connection.
+  function googleQuotaOwner(
+    grant: typeof connectionGrants.$inferSelect,
+    userId: string,
+    accounts: Awaited<ReturnType<typeof rows>>,
+    members: (typeof connectionGrantMembers.$inferSelect)[],
+  ) {
+    if (grant.createdByUserId !== userId || grant.revokedAt || grant.status !== "active") return false;
+    if (accounts.some(({ grant: other }) => other.connectionId === grant.connectionId
+      && other.id !== grant.id && other.status === "active")) return false;
+    if (grant.kind === "user") return grant.subjectUserId === userId;
+    const audience = members.filter(m => m.grantId === grant.id);
+    return grant.kind === "organization" && audience.length === 1
+      && audience[0]?.subjectType === "user" && audience[0].subjectId === userId;
+  }
+  // The three persisted IDs are UUIDs. Exact equality rejects lists, partial
+  // IDs and wildcards. Older images accept only "true", so rollback stays off.
+  function googlePilotEnabled(grant: typeof connectionGrants.$inferSelect) {
+    return process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT === "scoped-v1"
+      && process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE === [grant.companyId, grant.connectionId, grant.id].join(":");
+  }
   async function list(
     companyId: string,
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
+    return visibleAccounts(companyId, userId, "connections");
+  }
+  async function visibleAccounts(companyId: string, userId: string, purpose: "connections" | "usage") {
     const [accounts, defaults, members, owners] =
       await Promise.all([
         rows(companyId),
@@ -147,6 +211,8 @@ export function aiConnectionService(db: Db) {
         connection.config.ai,
       );
       if (!metadata.success) return [];
+      if (purpose === "usage" && metadata.data.provider === "google" && metadata.data.method === "subscription"
+        && !googleQuotaOwner(grant, userId, accounts, members)) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
       if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
         return [];
@@ -237,7 +303,8 @@ export function aiConnectionService(db: Db) {
   }
   async function readableAccount(companyId: string, userId: string, connectionId: string, grantId?: string) {
     if (!(await membership(companyId, userId))) throw forbidden("An active company member is required");
-    const candidates = (await rows(companyId)).filter((row) => row.connection.id === connectionId && (!grantId || row.grant.id === grantId));
+    const accounts = await rows(companyId);
+    const candidates = accounts.filter((row) => row.connection.id === connectionId && (!grantId || row.grant.id === grantId));
     const audience = await db.select().from(connectionGrantMembers).where(eq(connectionGrantMembers.companyId, companyId));
     const visible = candidates.filter(({ grant }) => canUseCredential(grant, userId, audience.filter((member) => member.grantId === grant.id)));
     if (!visible.length) throw notFound("AI connection not found");
@@ -245,7 +312,44 @@ export function aiConnectionService(db: Db) {
     const row = visible[0]!;
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     if (!metadata.success) throw notFound("AI connection not found");
-    return { row, metadata: metadata.data };
+    const googleOwner = metadata.data.provider === "google" && metadata.data.method === "subscription"
+      && !metadata.data.routing && googleQuotaOwner(row.grant, userId, accounts, audience);
+    return { row, metadata: metadata.data, googleOwner };
+  }
+  /** Check access without reading or decrypting a subscription credential. */
+  async function subscriptionAccess(companyId: string, userId: string, row: Awaited<ReturnType<typeof rows>>[number]) {
+    const ref = row.grant.credentialSecretRefs.find((r) => r.configPath === "ai.credential");
+    if (!ref) return null;
+    const [secret] = await db.select({
+      id: companySecrets.id, version: companySecrets.latestVersion, epoch: companySecrets.aiSessionEpoch,
+      status: companySecrets.status, scope: companySecrets.scope, owner: companySecrets.ownerUserId,
+      versionStatus: companySecretVersions.status, versionCreatedAt: companySecretVersions.createdAt, revokedAt: companySecretVersions.revokedAt,
+      definitionStatus: userSecretDefinitions.status, deletedAt: userSecretDefinitions.deletedAt,
+    }).from(companySecrets)
+      .innerJoin(companySecretVersions, and(eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion)))
+      .leftJoin(userSecretDefinitions, and(eq(userSecretDefinitions.id, companySecrets.userSecretDefinitionId),
+        eq(userSecretDefinitions.companyId, companyId)))
+      .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, ref.secretId)));
+    if (!secret || secret.status !== "active" || secret.versionStatus !== "current" || secret.revokedAt
+      || (typeof ref.versionSelector === "number" && ref.versionSelector !== secret.version)
+      || (row.grant.kind === "user"
+        ? secret.scope !== "user" || secret.owner !== userId || secret.definitionStatus !== "active" || secret.deletedAt
+        : secret.scope !== "company")) return null;
+    return {
+      observedAfter: Math.max(row.grant.updatedAt.getTime(), secret.versionCreatedAt.getTime()),
+      accountIdentity: `${row.grant.id}:${userId}:${secret.id}:${secret.epoch}`,
+      cacheKey: aiConnectionUsageCacheKey({ companyId, grantId: row.grant.id, secretId: secret.id,
+        secretVersion: secret.version, grantUpdatedAt: row.grant.updatedAt }),
+    };
+  }
+
+  async function stillAuthorized(companyId: string, userId: string, connectionId: string, grantId: string, key: string, googlePilot = false) {
+    const { row, googleOwner } = await readableAccount(companyId, userId, connectionId, grantId);
+    return row.grant.status === "active" && row.connection.enabled && row.connection.status === "active"
+      && row.connection.healthStatus === "ok" && !aiSubscriptionNeedsIsolatedLogin(row.connection.config)
+      && (await subscriptionAccess(companyId, userId, row))?.cacheKey === key
+      && (!googlePilot || (googleOwner && googlePilotEnabled(row.grant)));
   }
   /** The shared usage cache key: one grant at its current credential version. */
   async function usageCacheKey(companyId: string, grant: { id: string; updatedAt: Date; credentialSecretRefs: Array<{ secretId: string; configPath: string }> }) {
@@ -271,7 +375,7 @@ export function aiConnectionService(db: Db) {
    * Reads through the shared usage cache, so callers share provider calls and backoff.
    */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
-    const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
+    const { row, metadata, googleOwner } = await readableAccount(companyId, userId, connectionId, grantId);
     const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
@@ -282,33 +386,76 @@ export function aiConnectionService(db: Db) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
     const companySlug = await companySlugFor(companyId);
-    if (isPassiveOnlyAiUsageProvider(metadata.provider, metadata.method)) {
-      const passive = unifiedAccountToPassiveUsage(
-        identity,
-        aiUsageStore.getAccount(metadata.provider, row.connection.id, companySlug),
-      );
-      if (passive) return passive;
-      return {
-        ...empty,
-        status: "unavailable",
-        errorCode: "passive_telemetry_only",
-        message: "Usage for this provider is collected passively from active agent runs; no recent run telemetry is available yet.",
+    if (metadata.method === "subscription" && (metadata.provider === "google" || metadata.provider === "openai"
+      || metadata.provider === "anthropic")) {
+      const access = await subscriptionAccess(companyId, userId, row);
+      const unavailable: AiConnectionUsage = { ...empty, status: "unavailable", errorCode: "connection_unavailable",
+        message: "Reconnect this AI connection before checking usage." };
+      if (!access || metadata.routing || (metadata.provider === "google" && !googleOwner)) return unavailable;
+      const summary = aiUsageStore.getAccount(metadata.provider, connectionId, companySlug);
+      const current = summary && Date.parse(summary.lastObservedAt ?? "") >= access.observedAfter
+        ? { ...summary, windows: summary.windows.filter((window) => Date.parse(window.observedAt) >= access.observedAfter) } : null;
+      const passive = unifiedAccountToPassiveUsage(identity, current);
+      const missing: AiConnectionUsage = {
+        ...empty, status: "unavailable", errorCode: "passive_telemetry_only",
+        message: "No current quota report from an active authenticated client.",
+        lastGood: unifiedAccountToLastGood(current),
       };
+      if (metadata.provider === "anthropic"
+        || (metadata.provider === "google" && !googlePilotEnabled(row.grant))) {
+        return passive ?? missing;
+      }
+      const provider = metadata.provider;
+      const binding = { companyId, provider, accountIdentity: access.accountIdentity } as const;
+      const reader = subscriptionReader(binding);
+      if (!reader) return passive ?? missing;
+      // Manual reports are informational. Keep them separate from the usage
+      // cache used by pool routing, and scoped to the acting user.
+      const authorized = () => stillAuthorized(companyId, userId, connectionId, row.grant.id, access.cacheKey, provider === "google");
+      let rechecked = false;
+      const result = await aiConnectionUsageCache.observe(JSON.stringify(["manual", userId, access.cacheKey]), async (signal) => {
+        let usage: AiConnectionUsage;
+        let retryAfterMs: number | null = null;
+        let diagnostics: UsageCheckDiagnostics = {};
+        try {
+          const snapshot = await reader.readSubscriptionQuota?.(signal);
+          signal.throwIfAborted();
+          usage = snapshot?.windows.length
+            ? subscriptionUsageFromSnapshot(identity, snapshot)
+            : { ...empty, status: "unavailable", errorCode: "provider_unavailable", message: "The active client did not return a quota report." };
+        } catch (error) {
+          signal.throwIfAborted();
+          diagnostics = usageErrorDiagnostics(error);
+          const failure = error as { code?: unknown; retryAfterMs?: unknown } | null;
+          const code = failure?.code;
+          const errorCode = code === "authentication_required" || code === "permission_denied" || code === "rate_limited"
+            ? code : "provider_unavailable";
+          if (errorCode === "rate_limited" && typeof failure?.retryAfterMs === "number"
+            && Number.isFinite(failure.retryAfterMs)) retryAfterMs = failure.retryAfterMs;
+          usage = { ...empty, status: "unavailable", errorCode, message: "The active client could not report quota." };
+        }
+        if (!await authorized()) {
+          return { usage: unavailable, retryAfterMs: null };
+        }
+        signal.throwIfAborted();
+        rechecked = true;
+        recordUsageCheck(usage, companySlug, "manual", { ...diagnostics, retryAfterMs });
+        return { usage, retryAfterMs };
+      });
+      // Cache hits and joined requests skip this caller's callback.
+      if (provider === "google" && !rechecked && !await authorized()) return unavailable;
+      return result.status !== "ok" && result.errorCode !== "connection_unavailable" && !result.lastGood ? { ...result, lastGood: missing.lastGood } : result;
     }
     // Authorization above runs on every call; only the provider check is shared.
     const result = await aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal) => {
       const value = await credential(row);
       // The credential wait may outlast the check's deadline; never probe after it.
       signal.throwIfAborted();
-      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
-      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
-      aiUsageStore.recordCheckObservation({
-        provider: metadata.provider,
-        accountId: row.connection.id,
-        companySlug,
-        usage: fullUsage,
-      });
-      return { usage: fullUsage, retryAfterMs };
+      const result = await probeAiConnectionUsageDetailed(metadata, value, { signal });
+      signal.throwIfAborted();
+      const usage = { ...identity, ...result.usage };
+      recordUsageCheck(usage, companySlug, "manual", result);
+      return { usage, retryAfterMs: result.retryAfterMs };
     });
     if (result.status !== "ok" && !result.lastGood) {
       const fallbackLastGood = unifiedAccountToLastGood(
@@ -322,7 +469,8 @@ export function aiConnectionService(db: Db) {
   async function usageSummary(companyId: string, userId: string): Promise<AiUnifiedAccountUsageSummary[]> {
     if (!(await membership(companyId, userId))) throw forbidden("An active company member is required");
     const companySlug = await companySlugFor(companyId);
-    return aiUsageStore.listAccounts({ companySlug });
+    const visible = new Set((await visibleAccounts(companyId, userId, "usage")).filter((row) => row.status === "connected").map((row) => row.id));
+    return aiUsageStore.listAccounts({ companySlug }).filter((account) => visible.has(account.accountId));
   }
   /**
    * Lists active, healthy AI connections across all companies whose provider
@@ -335,6 +483,7 @@ export function aiConnectionService(db: Db) {
         connection: toolConnections,
         companyIssuePrefix: companies.issuePrefix,
         companyName: companies.name,
+        lastActivitySeconds: lastSubscriptionActivitySeconds,
       })
       .from(connectionGrants)
       .innerJoin(toolConnections, and(eq(toolConnections.id, connectionGrants.connectionId),
@@ -351,6 +500,7 @@ export function aiConnectionService(db: Db) {
       );
 
     const targets: Array<{
+      lastActivitySeconds: number | null;
       companyId: string;
       companySlug: string;
       connectionId: string;
@@ -365,6 +515,7 @@ export function aiConnectionService(db: Db) {
       if (!parsed.success) continue;
       if (!supportsAiConnectionUsage(parsed.data.provider, parsed.data.method)) continue;
       targets.push({
+        lastActivitySeconds: entry.lastActivitySeconds,
         companyId: entry.grant.companyId,
         companySlug: normalizeCompanySlug({
           issuePrefix: entry.companyIssuePrefix,
@@ -392,22 +543,22 @@ export function aiConnectionService(db: Db) {
     row: { grant: typeof connectionGrants.$inferSelect; connection: typeof toolConnections.$inferSelect };
   }): Promise<AiConnectionUsage> {
     const identity = { connectionId: target.connectionId, grantId: target.grantId, ...target.metadata };
+    if (!supportsBackgroundAiUsagePolling(target.metadata.provider, target.metadata.method)) {
+      return { ...identity, status: "unavailable", checkedAt: new Date().toISOString(), source: null,
+        planType: null, limits: [], overage: null, errorCode: "passive_telemetry_only" };
+    }
     return aiConnectionUsageCache.observe(await usageCacheKey(target.companyId, target.row.grant), async (signal) => {
       const value = await credential(target.row);
       signal.throwIfAborted();
-      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(target.metadata, value, { signal });
-      const fullUsage: AiConnectionUsage = { ...identity, ...usage };
-      aiUsageStore.recordCheckObservation({
-        provider: target.metadata.provider,
-        accountId: target.connectionId,
-        companySlug: target.companySlug,
-        usage: fullUsage,
-      });
-      return { usage: fullUsage, retryAfterMs };
+      const result = await probeAiConnectionUsageDetailed(target.metadata, value, { signal });
+      signal.throwIfAborted();
+      const usage = { ...identity, ...result.usage };
+      recordUsageCheck(usage, target.companySlug, "background", result);
+      return { usage, retryAfterMs: result.retryAfterMs };
     });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
-    audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
+    _audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
     const identity = { connectionId: row.connection.id, grantId: row.grant.id };
     if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
@@ -415,10 +566,17 @@ export function aiConnectionService(db: Db) {
       return { ...identity, status: "unavailable", checkedAt: new Date().toISOString(), accountLabel: null, organizationLabel: null,
         errorCode: "connection_unavailable", message: "Reconnect or enable this connection to check its account details." };
     }
-    // Unsupported methods must not open their credentials just to report this limit.
-    const value = ["anthropic", "openai"].includes(metadata.provider) && metadata.method === "subscription" && !metadata.routing
-      ? await credential(row, 0, { actorType: "user", actorId: userId, ...audit, responsibleUserId: userId }) : "";
-    return { ...identity, ...await probeAiAccountIdentity(metadata, value) };
+    if (metadata.provider !== "openai" || metadata.method !== "subscription" || metadata.routing) {
+      return { ...identity, ...await probeAiAccountIdentity(metadata, null) };
+    }
+    const access = await subscriptionAccess(companyId, userId, row);
+    const reader = access && subscriptionReader({ companyId, provider: "openai", accountIdentity: access.accountIdentity });
+    const observation = await probeAiAccountIdentity(metadata, reader);
+    if (access && observation.status === "available"
+      && !await stillAuthorized(companyId, userId, connectionId, row.grant.id, access.cacheKey)) {
+      return { ...identity, ...await probeAiAccountIdentity(metadata, null) };
+    }
+    return { ...identity, ...observation };
   }
   async function select(input: {
     companyId: string;
@@ -614,7 +772,9 @@ export function aiConnectionService(db: Db) {
         eq(connectionGrantMembers.companyId, input.companyId), eq(connectionGrantMembers.grantId, input.grantId),
       ));
       if (!canUseCredential(row.grant, input.userId, audience)) throw forbidden("Connection is not shared with this user");
-    } else if (input.userId || input.agentId) throw forbidden("Background sponsorship cannot replace caller permissions");
+    } else if (input.userId || input.agentId || metadata.data!.method === "subscription") {
+      throw forbidden("Background sponsorship cannot replace caller permissions");
+    }
     if (input.agentId) {
       const [install] = await db.select({ id: toolConnectionInstalls.id }).from(toolConnectionInstalls).where(and(
         eq(toolConnectionInstalls.companyId, input.companyId), eq(toolConnectionInstalls.connectionId, input.connectionId),
@@ -926,6 +1086,13 @@ export function aiConnectionService(db: Db) {
           .from(connectionGrants)
           .where(eq(connectionGrants.id, grantId))
           .for("update");
+        if (current && input.method === "subscription") {
+          const audience = await tx.select().from(connectionGrantMembers).where(and(
+            eq(connectionGrantMembers.companyId, companyId), eq(connectionGrantMembers.grantId, grantId),
+          ));
+          if (current.createdByUserId !== userId || !canUseCredential(current, userId, audience))
+            throw forbidden("Only the authorized account owner can reconnect this subscription");
+        }
         if (
           !current ||
           current.updatedAt.getTime() !== reconnect.grant.updatedAt.getTime() ||
@@ -1380,10 +1547,14 @@ export function aiConnectionService(db: Db) {
     ));
     if (!connection) return true;
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
-    if (!metadata.success || !supportsAiConnectionUsage(metadata.data.provider, metadata.data.method) || isPassiveOnlyAiUsageProvider(metadata.data.provider, metadata.data.method)) return true;
+    if (!metadata.success || !supportsAiConnectionUsage(metadata.data.provider, metadata.data.method)
+      || isPassiveOnlyAiUsageProvider(metadata.data.provider, metadata.data.method)
+      || metadata.data.provider === "google") return true;
     let probe: Awaited<ReturnType<typeof probeAiConnectionUsage>>;
     try {
-      const value = await credential({ connection, grant });
+      // A failed run alone cannot attest that a shared Codex credential
+      // was revoked. Never retry with its bearer or consume its refresh token.
+      const value = metadata.data.provider === "openai" ? "" : await credential({ connection, grant });
       probe = await probeAiConnectionUsage(metadata.data, value);
     } catch (error) {
       logger.warn({ err: error, grantId: grant.id }, "Shared AI credential verification failed; keeping the grant active");
@@ -1456,111 +1627,6 @@ export function aiConnectionService(db: Db) {
         .catch(error => logger.warn({ err: error, grantId: input.attribution.grantId }, "Saved failed-run credential recovery cleanup pending"));
     });
   }
-  /** Refresh only the selected vaulted identity, serializing rotation and reconnect. */
-  async function refreshQuotaCredential(row: Parameters<typeof credential>[0], failedValue: string, signal: AbortSignal) {
-    return withAccountHomeSecretMutationLock(undefined, row.connection.companyId, async () => {
-      const recovery = quotaCredentialRecovery(row.connection.companyId, row.grant.id);
-      let replacement: { value: string; secretId: string; version: number; epoch: number; base: string; grantUpdatedAt: number; versionSelector: "latest" | number } | undefined;
-      const save = () => db.transaction(async (tx) => {
-        // Do not wait on a transaction that might itself be waiting for the file
-        // lock. All database locks must be available before consuming OAuth tokens.
-        const companyId = row.connection.companyId;
-        const [grant] = await tx.select().from(connectionGrants).where(and(
-          eq(connectionGrants.id, row.grant.id), eq(connectionGrants.companyId, companyId),
-          eq(connectionGrants.connectionId, row.connection.id),
-        )).for("update", { noWait: true });
-        if (!grant || grant.status !== "active") throw new Error("credentials_unavailable");
-        const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential");
-        if (!ref) throw new Error("credentials_unavailable");
-        const [secret] = await tx.select({ id: companySecrets.id, version: companySecrets.latestVersion, epoch: companySecrets.aiSessionEpoch }).from(companySecrets).where(and(
-          eq(companySecrets.id, ref.secretId), eq(companySecrets.companyId, companyId),
-        )).for("update", { noWait: true });
-        if (!secret) throw new Error("credentials_unavailable");
-        const current = await aiConnectionService(tx as unknown as Db).credential({ connection: row.connection, grant });
-        if (replacement) {
-          // A lost commit response is reconciled from the authoritative secret.
-          // Reconnect, revocation and a competing saved generation always win.
-          if (current === replacement.value) return current;
-          if (ref.secretId !== replacement.secretId || secret.version !== replacement.version
-            || secret.epoch !== replacement.epoch || current !== replacement.base
-            || grant.updatedAt.getTime() !== replacement.grantUpdatedAt
-            || (ref.versionSelector ?? "latest") !== replacement.versionSelector) return current;
-        } else signal.throwIfAborted();
-        let pending = await recovery.read();
-        if (pending && (pending.secretId !== ref.secretId || pending.connectionId !== row.connection.id || pending.baseHash !== quotaCredentialHash(current))) {
-          // Reconnect may reuse this grant. Once the current authorized token
-          // itself expires, an older journal must not prevent refreshing it.
-          await recovery.clear();
-          pending = null;
-        }
-        // A delayed poll may have read A before B was saved and B's refresh
-        // produced an uncommitted C. Recover C before returning or clearing its
-        // journal; a newer database credential alone does not prove it is usable.
-        if (current !== failedValue && !pending) return current;
-        // An active provider may rotate this single-use token itself. Defer polling
-        // until its credential write-back instead of invalidating its live copy.
-        const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, companyId))).where(and(
-          eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, ["queued", "running"]),
-          or(sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->>'grantId' = ${grant.id}`,
-            sql`${agents.runtimeConfig}->'aiConnection'->>'provider' = 'openai'`, eq(agents.adapterType, "codex_local")),
-        )).limit(1);
-        if (active && !pending && !replacement) throw new Error("provider_unavailable");
-        let refreshed = replacement?.value ?? pending?.value;
-        if (!refreshed) {
-          const auth = JSON.parse(current);
-          const refreshToken = auth.tokens?.refresh_token;
-          if (typeof refreshToken !== "string" || !refreshToken) throw new Error("authentication_required");
-          // Once exchange starts, its lifetime is independent of the dashboard's
-          // shorter deadline. A consumed single-use token must still be read/saved.
-          signal.throwIfAborted();
-          const refreshSignal = AbortSignal.timeout(60_000);
-          // Matches the Codex OAuth client (openai/codex, login/src/auth/manager.rs).
-          const response = await fetch("https://auth.openai.com/oauth/token", {
-            method: "POST", redirect: "error", signal: refreshSignal,
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ client_id: "app_EMoamEEZ73f0CkXaXp7hrann", grant_type: "refresh_token", refresh_token: refreshToken }),
-          });
-          if (!response.ok) {
-            await response.body?.cancel();
-            throw new Error(response.status === 400 || response.status === 401 ? "authentication_required" : "provider_unavailable");
-          }
-          const tokens = await response.json() as Record<string, unknown>;
-          if (typeof tokens.access_token !== "string" || !tokens.access_token) throw new Error("provider_unavailable");
-          refreshed = JSON.stringify({ ...auth, tokens: { ...auth.tokens,
-            access_token: tokens.access_token,
-            ...(typeof tokens.refresh_token === "string" && tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
-            ...(typeof tokens.id_token === "string" && tokens.id_token ? { id_token: tokens.id_token } : {}),
-          }, last_refresh: new Date().toISOString() });
-        }
-        // Only this logical refresh owns the replacement. Save retries must not
-        // consume another single-use token. Process loss before commit can require
-        // signing in again in v1; no secondary credential vault is created.
-        replacement ??= { value: refreshed, secretId: ref.secretId, version: secret.version, epoch: secret.epoch, base: current,
-          grantUpdatedAt: grant.updatedAt.getTime(), versionSelector: ref.versionSelector ?? "latest" };
-        // Persist the rotated token even if the quota deadline expires after the
-        // successful exchange; losing it would strand all subsequent executions.
-        await secretService(tx).rotate(ref.secretId, { value: refreshed, preserveAiSessionEpoch: true }, { userId: grant.subjectUserId });
-        await logActivity(tx as unknown as Db, { companyId, actorType: "system", actorId: "quota",
-          action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: row.connection.id,
-          details: { provider: "openai", grantId: grant.id } });
-        return refreshed;
-      });
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const value = await save();
-          // Clear only after commit. A committed-but-lost response is detected
-          // by the current credential comparison on the next attempt.
-          await recovery.clear().catch((error) => logger.warn({ err: error, grantId: row.grant.id }, "Saved quota credential recovery cleanup pending"));
-          return value;
-        } catch (error) {
-          if (!replacement || attempt >= 2) throw error;
-          // Retry only the returned value. Required database reads still fail
-          // closed; exhaustion is an error, never a successful refresh.
-        }
-      }
-    });
-  }
   // A quota read uses the same credential audience as execution. Operator status
   // alone never grants access to another member's personal subscription.
   async function quotaAccounts(companyId: string, userId: string, includeOtherProviders = false) {
@@ -1569,7 +1635,7 @@ export function aiConnectionService(db: Db) {
     const accounts = await rows(companyId);
     return accounts.flatMap(row => {
       const summary = visible.find(item => item.id === row.connection.id && item.grantId === row.grant.id);
-      if (!summary || summary.method !== "subscription" || !(includeOtherProviders ? ["openai", "anthropic", "xai"] : ["openai", "anthropic"]).includes(summary.provider)) return [];
+      if (!summary || summary.method !== "subscription" || !(includeOtherProviders ? ["openai", "anthropic", "xai"] : ["openai", "anthropic", "google"]).includes(summary.provider)) return [];
       return [{ ...row, summary }];
     });
   }
@@ -1645,5 +1711,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, listUsageTargets, probeBackgroundUsageTarget, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, listUsageTargets, probeBackgroundUsageTarget, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

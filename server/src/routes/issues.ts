@@ -1,3 +1,5 @@
+import { describeDownload } from "../middleware/download-context.js";
+import { loggableUuid, loggableOpaqueId } from "../middleware/loggable-id.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -43,7 +45,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, isMonitorOnlyExecutionPolicyBody, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssueExecutionState, IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import type { IssueExecutionState, IssuePrivacyConstraints, IssueUnblockDescriptor, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -83,6 +85,11 @@ import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboar
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
+import {
+  isActiveCompanyRoutine,
+  resolveUnblockWakeTarget,
+  structuredUnblockWakeTarget,
+} from "../services/unblock-wake-target.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
@@ -93,6 +100,7 @@ import {
   validateExecutionReconciliation,
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
+import { retryChatRetryPreparationContention } from "../services/chat-channels/prepare-retry-contention.js";
 import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
@@ -442,6 +450,7 @@ import {
 import {
   applyIssueExecutionPolicyTransition,
   FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  completionReviewStageEntry,
   finalStageApprovalOutcome,
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
@@ -452,6 +461,7 @@ import {
   setIssueExecutionPolicyMonitorScheduledBy,
   withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
+import { configuredReviewGuidance } from "../services/native-runtime/configured-review-guidance.js";
 import {
   assertAgentExecutionPolicyStagesNotRemoved,
   assertAgentExecutionPolicyStagesSatisfied,
@@ -1188,6 +1198,47 @@ function hasScheduledMonitor(input: {
     return true;
   const policy = normalizeIssueExecutionPolicy(input.executionPolicy ?? null);
   return Boolean(policy?.monitor?.nextCheckAt);
+}
+
+function isSelfOwnedUnblockDescriptor(
+  descriptor: { owner: IssueUnblockDescriptor["owner"] },
+  agentIds: Array<string | null | undefined>,
+) {
+  const owner = descriptor.owner;
+  return owner !== "board" && "agentId" in owner && agentIds.some((id) => Boolean(id) && id === owner.agentId);
+}
+
+const PROSE_ONLY_SELF_WAIT_MESSAGE =
+  "A self-owned block needs a concrete wake target; a prose-only unblockDescriptor never wakes anyone. " +
+  "Either (a) add a real blocker with `blockedByIssueIds`, " +
+  "(b) attach `unblockDescriptor.wakeTarget` naming a GitHub issue/PR " +
+  "(`{ kind: \"github_issue\" | \"github_pr\", repository: \"owner/repo\", number }`) or an active routine " +
+  "(`{ kind: \"routine\", routineId }`), or name the GitHub issue/PR in `unblockDescriptor.action` " +
+  "(`owner/repo#N` or its URL), or (c) keep the task `in_progress` and schedule an issue monitor " +
+  "(`set_task_monitor`, or `executionPolicy: { monitor: { nextCheckAt, notes } }`).";
+
+/**
+ * Why an agent's self-owned blocked wait has no usable wake target, or null
+ * when it names one: a GitHub issue/PR, an active same-company routine, or a
+ * monitor.
+ */
+async function agentSelfWaitWakeTargetError(
+  db: Db,
+  input: { companyId: string; descriptor: { action: string; wakeTarget?: unknown }; monitorScheduled: boolean },
+): Promise<{ error: string; code: string; details?: Record<string, unknown> } | null> {
+  const structured = structuredUnblockWakeTarget(input.descriptor);
+  if (structured?.kind === "routine") {
+    if (await isActiveCompanyRoutine(db, input.companyId, structured.routineId)) return null;
+    return {
+      error:
+        "unblockDescriptor.wakeTarget.routineId must name an active routine in this company. " +
+        "Resume the routine, pick an active one, or keep the task `in_progress` with an issue monitor.",
+      code: "unblock_wake_routine_inactive",
+      details: { routineId: structured.routineId },
+    };
+  }
+  if (resolveUnblockWakeTarget({ unblockDescriptor: input.descriptor }) || input.monitorScheduled) return null;
+  return { error: PROSE_ONLY_SELF_WAIT_MESSAGE, code: "prose_only_self_wait" };
 }
 
 function successfulRunHandoffStateFromActivity(row: {
@@ -3862,21 +3913,7 @@ const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 // decision.explanation. Allowed decisions log nothing.
 export const TASKS_ASSIGN_DENIED_EVENT = "authz.tasks_assign.denied";
 
-const LOGGABLE_OPAQUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
-// Ids in the assignment scope can come from the request (assigneeUserId and
-// some assigneeAgentId inputs are unvalidated strings), and actor.runId is
-// copied verbatim from X-Paperclip-Run-Id for agent keys. Only well-formed ids
-// enter the security event; anything else is logged as null.
-export function loggableUuid(value: string | null | undefined): string | null {
-  if (typeof value !== "string" || value !== value.trim() || !isUuidLike(value)) return null;
-  return value;
-}
-
-export function loggableOpaqueId(value: string | null | undefined): string | null {
-  if (typeof value !== "string" || !LOGGABLE_OPAQUE_ID_RE.test(value)) return null;
-  return value;
-}
+export { loggableUuid, loggableOpaqueId };
 
 function logTasksAssignDenied(
   actor: Request["actor"],
@@ -9089,6 +9126,14 @@ export function issueRoutes(
       read: () => Promise<T>,
     ): Promise<T> => (timing ? timing.time(phase, read) : read());
     const compactView = view === "compact" || view === "index" || view === "rows";
+    // Compact projections drop the execution policy unless the caller opted in.
+    const executionPolicyFields = (issue: { executionPolicy?: unknown; executionState?: unknown }) =>
+      listFilters.includeExecutionPolicy === true
+        ? {
+            executionPolicy: (issue.executionPolicy ?? null) as CompactIssue["executionPolicy"],
+            executionState: (issue.executionState ?? null) as CompactIssue["executionState"],
+          }
+        : {};
     const canReadCompanyScope = options.canReadCompanyScope ?? await time("access", () => actorCanReadCompanyScope(req, companyId));
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
@@ -9230,7 +9275,11 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const body = result.map((issue) => ({
+        ...toCompactIssue(issue),
+        ...executionPolicyFields(issue),
+        listProjection: "index" as const,
+      }));
       return {
         kind: "compact",
         body,
@@ -9273,7 +9322,7 @@ export function issueRoutes(
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+        }), ...executionPolicyFields(issue), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
       );
       return {
         kind: "compact",
@@ -9735,6 +9784,9 @@ export function issueRoutes(
       includeBlockedBy:
         req.query.includeBlockedBy === "true" ||
         req.query.includeBlockedBy === "1",
+      includeExecutionPolicy:
+        req.query.includeExecutionPolicy === "true" ||
+        req.query.includeExecutionPolicy === "1",
       includeBlockedInboxAttention:
         req.query.includeBlockedInboxAttention === "true" ||
         req.query.includeBlockedInboxAttention === "1",
@@ -11169,9 +11221,14 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
-      const postCommitActivityPublications: ActivityPublication[] = [];
-      const postCommitIssueActions: IssuePostCommitAction[] = [];
-      const result = await db.transaction(async (tx) => {
+      const {
+        result,
+        postCommitActivityPublications,
+        postCommitIssueActions,
+      } = await retryChatRetryPreparationContention(async () => {
+        const postCommitActivityPublications: ActivityPublication[] = [];
+        const postCommitIssueActions: IssuePostCommitAction[] = [];
+        const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
           .from(issueRows)
@@ -11724,6 +11781,12 @@ export function issueRoutes(
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
         return { issue, recoveryAction, chatRetry };
+        });
+        return {
+          result,
+          postCommitActivityPublications,
+          postCommitIssueActions,
+        };
       });
       if (result.replayed) {
         res.json({
@@ -12003,6 +12066,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const keyParsed = issueDocumentKeySchema.safeParse(
       String(req.params.key ?? "")
@@ -12025,6 +12089,7 @@ export function issueRoutes(
       return;
     }
     await recordAgentChildTaskRead(db, req, issue);
+    describeDownload(res, { objectId: doc.id });
     if (!shouldIncludeDocumentAnnotations(req)) {
       res.json(doc);
       return;
@@ -12792,6 +12857,7 @@ export function issueRoutes(
   router.get("/issues/:id/documents/:key/revisions/:revisionId", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const key = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     const revisionId = z.string().uuid().safeParse(req.params.revisionId);
@@ -15639,7 +15705,10 @@ export function issueRoutes(
    */
   async function assertNativeRunKeepsOwnExecutionLock(
     req: Request,
-    issue: { companyId: string; status: string; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; checkoutRunId: string | null; executionRunId: string | null; conversationAgentId?: string | null; conversationUserId?: string | null; executionState?: unknown },
+    issue: Parameters<typeof completionReviewStageEntry>[0] & {
+      companyId: string; parentId: string | null; checkoutRunId: string | null; executionRunId: string | null;
+      conversationAgentId?: string | null; conversationUserId?: string | null;
+    },
     requestedStatus: unknown = req.body.status,
     options: { allowStageApproval?: boolean } = {},
   ): Promise<"defer_final_status" | undefined> {
@@ -15667,13 +15736,17 @@ export function issueRoutes(
         blockedByIssueIds: req.body.blockedByIssueIds, parentIssueId: issue.parentId,
       });
     }
-    throw nativeRunStatusReportedByFinish(requestedStatus);
+    const entersConfiguredReviewStage = parseIssueExecutionState(issue.executionState)?.status !== "pending" &&
+      completionReviewStageEntry(issue, req.actor.agentId).kind === "starts";
+    throw nativeRunStatusReportedByFinish(requestedStatus, { entersConfiguredReviewStage });
   }
 
-  function nativeRunStatusReportedByFinish(requestedStatus: unknown) {
+  function nativeRunStatusReportedByFinish(requestedStatus: unknown, { entersConfiguredReviewStage = false } = {}) {
     return conflict(
       "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
-        "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. " +
+        (entersConfiguredReviewStage
+          ? configuredReviewGuidance + ' To wait on a scheduled monitor, report "yielded" with continuation.kind "monitor". '
+          : "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. ") +
         "Use paperclip_block for a blocker. Paperclip sets the task status from that report.",
       { code: "native_run_status_reported_by_finish", requestedStatus },
     );
@@ -16609,7 +16682,17 @@ export function issueRoutes(
             : updateFields.status === outcome.status &&
               transition.patch.assigneeAgentId === outcome.assigneePatch.assigneeAgentId &&
               transition.patch.assigneeUserId === outcome.assigneePatch.assigneeUserId);
-        if (!finalApproval) throw nativeRunStatusReportedByFinish(req.body.status);
+        if (!finalApproval) {
+          if (transition.decision?.outcome === "approved" && approvedState?.status === "pending") {
+            throw conflict(
+              "Another required review or approval stage follows this one, so this approval cannot set the task status. " +
+                "Retry PATCH /api/issues/{id} for this task with {\"decision\":\"approve\",\"comment\":\"<your decision and the evidence you checked>\"} and omit \"status\"; " +
+                "that records your decision and hands the task to the next stage. Then report this run with paperclip_finish.",
+              { code: "native_run_status_reported_by_finish", requestedStatus: req.body.status },
+            );
+          }
+          throw nativeRunStatusReportedByFinish(req.body.status);
+        }
         // Keep the status and the assignee: either would release this run's
         // execution lock before it reports, and the task stays in review.
         delete updateFields.status;
@@ -16752,9 +16835,16 @@ export function issueRoutes(
       }
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
+      // An agent that blocks itself (or rewrites its own block) must name what
+      // will wake it, so a self-owned prose-only wait cannot age silently.
+      const agentSelfBlockWrite =
+        req.actor.type === "agent" &&
+        nextStatus === "blocked" &&
+        !workflowDescriptor &&
+        (enteringBlocked || updateFields.unblockDescriptor !== undefined);
       // The workflow-built descriptor is itself the unblock path; only a
       // caller-requested block needs evidence that it can be unblocked.
-      if (enteringBlocked && !workflowDescriptor) {
+      if ((enteringBlocked && !workflowDescriptor) || agentSelfBlockWrite) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -16803,6 +16893,8 @@ export function issueRoutes(
             .then((rows) => rows[0] ?? null),
         ]);
         if (
+          enteringBlocked &&
+          !workflowDescriptor &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
@@ -16813,6 +16905,35 @@ export function issueRoutes(
               "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
           });
           return;
+        }
+        if (
+          agentSelfBlockWrite &&
+          !hasUnresolvedBlocker &&
+          !pendingInteraction &&
+          !pendingApproval &&
+          descriptor &&
+          isSelfOwnedUnblockDescriptor(descriptor, [
+            req.actor.agentId,
+            (updateFields.assigneeAgentId === undefined
+              ? existing.assigneeAgentId
+              : updateFields.assigneeAgentId) as string | null | undefined,
+          ])
+        ) {
+          const wakeTargetError = await agentSelfWaitWakeTargetError(db, {
+            companyId: existing.companyId,
+            descriptor,
+            monitorScheduled: hasScheduledMonitor({
+              existingMonitorNextCheckAt: existing.monitorNextCheckAt ?? null,
+              patchMonitorNextCheckAt: updateFields.monitorNextCheckAt,
+              executionPolicy: updateFields.executionPolicy,
+            }),
+          });
+          if (wakeTargetError) {
+            throw unprocessable(wakeTargetError.error, {
+              code: wakeTargetError.code,
+              ...wakeTargetError.details,
+            });
+          }
         }
       }
       if (
@@ -21014,6 +21135,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (req.actor.type !== "board") {
       res
         .status(403)
@@ -21048,6 +21170,7 @@ export function issueRoutes(
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
       includePayload: parseBooleanQuery(req.query.includePayload),
     });
+    describeDownload(res, { objectCount: traces.length });
     res.json(traces);
   });
 
@@ -21063,6 +21186,7 @@ export function issueRoutes(
       parseBooleanQuery(req.query.includePayload) ||
       req.query.includePayload === undefined;
     const trace = await feedback.getFeedbackTraceById(traceId, includePayload);
+    if (trace) describeDownload(res, { companyId: trace.companyId, issueId: trace.issueId });
     if (!trace || !actorCanAccessCompany(req, trace.companyId)) {
       res.status(404).json({ error: "Feedback trace not found" });
       return;
@@ -21079,6 +21203,7 @@ export function issueRoutes(
       return;
     }
     const bundle = await feedback.getFeedbackTraceBundle(traceId);
+    if (bundle) describeDownload(res, { companyId: bundle.companyId, issueId: bundle.issueId });
     if (!bundle || !actorCanAccessCompany(req, bundle.companyId)) {
       res.status(404).json({ error: "Feedback trace not found" });
       return;
@@ -22586,6 +22711,7 @@ export function issueRoutes(
       "Attachment not found",
     );
     if (!attachment) return;
+    describeDownload(res, { issueId: attachment.issueId });
     const issue = await svc.getById(attachment.issueId);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });

@@ -105,6 +105,8 @@ function isNativeAcpxAgent(value: unknown): value is NativeAcpxAgent {
   return typeof value === "string" && Object.hasOwn(QUALIFIED_ACPX_PROFILE_DATA, value);
 }
 export type NativeCodexApprovalPolicy = "never" | "on-request" | "untrusted";
+export const NATIVE_CODEX_CYBER_ACCESS_PROGRAMS = ["standard", "daybreakBlue", "daybreakRed"] as const;
+export type NativeCodexCyberAccessProgram = (typeof NATIVE_CODEX_CYBER_ACCESS_PROGRAMS)[number];
 export type NativeOpenCodePermissionMode = "allow" | "ask" | "deny";
 export type NativeAcpxPermissionMode = "approve-all" | "approve-paperclip" | "approve-reads" | "deny-all";
 export type NativeCursorMode = "agent" | "plan" | "ask";
@@ -177,7 +179,11 @@ export type NativeProviderConfigV4 =
 
 export type NativeProviderConfigV5 =
   | Exclude<NativeProviderConfigV4, { kind: "codex" }>
-  | (Extract<NativeProviderConfigV4, { kind: "codex" }> & { reasoningEffort?: string; webSearch?: "disabled" });
+  | (Extract<NativeProviderConfigV4, { kind: "codex" }> & {
+      reasoningEffort?: string;
+      webSearch?: "disabled";
+      cyberAccessProgram?: NativeCodexCyberAccessProgram;
+    });
 
 export interface NativeExecutionInputV1 {
   schema: typeof NATIVE_EXECUTION_INPUT_SCHEMA_V1;
@@ -605,7 +611,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
       : provider.kind === "acpx"
         ? ["kind", "agent", "model", isV4 ? "permissionMode" : "permissionPolicy", "profile", "piThinkingLevel", ...(isV4 ? ["mode", "swarmRequest"] : []), ...(isV9 ? ["claudeEffort"] : []), ...(isV10 ? ["grokEffort", "grokDisableWebSearch"] : [])]
       : provider.kind === "codex" && isV4
-        ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort", "webSearch"] : [])]
+        ? ["kind", "model", "approvalPolicy", ...(isV5 ? ["reasoningEffort", "webSearch", "cyberAccessProgram"] : [])]
         : provider.kind === "opencode" && isV4
           ? ["kind", "model", "permissionMode"]
           : ["kind", "model"],
@@ -836,6 +842,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     if (isV5 && provider.webSearch !== undefined && provider.webSearch !== "disabled") {
       throw new NativeExecutionInputError("input.provider.webSearch must be disabled when specified");
     }
+    if (
+      isV5 &&
+      provider.cyberAccessProgram !== undefined &&
+      (typeof provider.cyberAccessProgram !== "string" ||
+        !(NATIVE_CODEX_CYBER_ACCESS_PROGRAMS as readonly string[]).includes(provider.cyberAccessProgram))
+    ) {
+      throw new NativeExecutionInputError("input.provider.cyberAccessProgram is unsupported");
+    }
     parsedProvider = {
       kind: "codex",
       model: providerModel,
@@ -846,6 +860,9 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
         ? { reasoningEffort: text(provider.reasoningEffort, "input.provider.reasoningEffort") }
         : {}),
       ...(isV5 && provider.webSearch === "disabled" ? { webSearch: "disabled" as const } : {}),
+      ...(isV5 && provider.cyberAccessProgram !== undefined
+        ? { cyberAccessProgram: provider.cyberAccessProgram as NativeCodexCyberAccessProgram }
+        : {}),
     };
   }
   if (!Array.isArray(contract.criteria) || contract.criteria.length === 0) {

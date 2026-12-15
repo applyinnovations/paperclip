@@ -519,6 +519,13 @@ export interface IssueBlockerAttention {
   sampleStalledBlockerIdentifier: string | null;
   /** True when a blocker or one of its open descendants is actively progressing. */
   blockingTreeLive?: boolean;
+  /**
+   * True when the blocked issue names a concrete wake target: a structured or
+   * parsed `unblockDescriptor` GitHub issue/PR, routine, or descriptor monitor,
+   * or a scheduled issue monitor. Independent of `blockingTreeLive`.
+   */
+  hasWakeTarget?: boolean;
+  wakeTargetKind?: IssueUnblockWakeTargetKind | null;
   /** The direct blocker whose chain contains the sampled terminal blocker. */
   directBlockerIssueId?: string | null;
   /** The sampled blocker that requires action, rather than the blocked root. */
@@ -634,9 +641,28 @@ export interface IssueBlockedInboxAttention {
 
 export type IssueUnblockOwner = { agentId: string } | { userId: string } | "board";
 
+/**
+ * The concrete event that will wake a blocked issue's owner. Stored inside the
+ * existing `unblock_descriptor` jsonb column, so it needs no migration.
+ */
+export type IssueUnblockWakeTarget =
+  | {
+      kind: "github_issue";
+      repository: string;
+      number: number;
+      url?: string;
+      waitKind?: "provider_request" | "evidence";
+    }
+  | { kind: "github_pr"; repository: string; number: number; url?: string }
+  | { kind: "routine"; routineId: string; ownerAgentId?: string }
+  | { kind: "monitor"; nextCheckAt: string };
+
+export type IssueUnblockWakeTargetKind = IssueUnblockWakeTarget["kind"];
+
 export interface IssueUnblockDescriptor {
   owner: IssueUnblockOwner;
   action: string;
+  wakeTarget?: IssueUnblockWakeTarget;
 }
 
 /** Wake context of `issue_blocker_stalled`: the stalled issue and the recovery action it waits on. */
@@ -1201,6 +1227,10 @@ export type CompactIssue = Pick<
   archivedByRunId?: string | null;
   activeRecoveryAction: IssueRecoveryAction | null;
   successfulRunHandoff: SuccessfulRunHandoffState | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionPolicy?: IssueExecutionPolicy | null;
+  /** Present only when the list request opts in with `includeExecutionPolicy=true`. */
+  executionState?: IssueExecutionState | null;
 };
 
 /**

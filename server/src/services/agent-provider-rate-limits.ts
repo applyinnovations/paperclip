@@ -64,12 +64,25 @@ export async function recordAgentProviderRateLimits(
       .from(companies)
       .where(eq(companies.id, binding.companyId));
     let accountId = extractConnectionIdFromRuntimeConfig(agent.runtimeConfig);
-    if (!accountId && binding.runId) {
+    if (binding.runId) {
+      // The run may have been routed to a different connection, or the
+      // agent may have been reconfigured before its notice was delivered.
       const [run] = await tx
-        .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+        .select({ contextSnapshot: heartbeatRuns.contextSnapshot, responsibleUserId: heartbeatRuns.responsibleUserId })
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId)));
-      accountId = extractConnectionIdFromContextSnapshot(run?.contextSnapshot);
+        .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+          eq(heartbeatRuns.agentId, binding.agentId)));
+      if (!run) return false;
+      const resolved = run.contextSnapshot?.aiConnection;
+      if (resolved && typeof resolved === "object" && !Array.isArray(resolved)) {
+        const connection = resolved as Record<string, unknown>;
+        if (connection.provider && connection.provider !== next.provider) return false;
+        if (connection.responsibleUserId && connection.responsibleUserId !== run.responsibleUserId) return false;
+        accountId = typeof connection.connectionId === "string" && connection.connectionId.trim()
+          ? connection.connectionId.trim() : null;
+      } else {
+        accountId = extractConnectionIdFromContextSnapshot(run.contextSnapshot) ?? accountId;
+      }
     }
     const companySlug = normalizeCompanySlug(company ? { ...company, id: binding.companyId } : { id: binding.companyId });
     await tx
@@ -89,7 +102,8 @@ export async function recordAgentProviderRateLimits(
     unifiedMeta = {
       accountId: accountId ?? `agent:${binding.agentId}`,
       companySlug,
-      snapshot: merged,
+      // Never attribute earlier sessions on a different connection to this run.
+      snapshot: next,
     };
     if (stored && JSON.stringify(stored) === JSON.stringify(merged)) return false;
     const patch = JSON.stringify({ [PROVIDER_RATE_LIMITS_STATE_KEY]: merged });

@@ -166,6 +166,7 @@ export function customRunRules(
   routine: Pick<RoutineDetail, "concurrencyPolicy" | "catchUpPolicy" | "activityGatePolicy" | "activityGateScope">,
 ): string[] {
   const rules: string[] = [];
+  if (routine.concurrencyPolicy === "coalesce_if_pending") rules.push("Debounces triggers into at most one running and one pending task");
   if (routine.concurrencyPolicy === "always_enqueue") rules.push("Queues every run, even while one is still working");
   if (routine.concurrencyPolicy === "skip_if_active") rules.push("Skips a run while one is still working");
   if (routine.catchUpPolicy === "enqueue_missed_with_cap") rules.push("Catches up on runs missed while paused");

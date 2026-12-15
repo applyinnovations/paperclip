@@ -1,8 +1,9 @@
 # Bounded embedded-Postgres teardown for heartbeat test suites (`closeTestDatabase`)
 
-- Branch: `APP-2804-bound-embedded-postgres-afterall-teardown-in-heartbeat-test-suites` ([#270](https://github.com/applyinnovations/paperclip/pull/270))
+- Branch: `APP-2804-bound-embedded-postgres-afterall-teardown-in-heartbeat-test-suites` ([#270](https://github.com/applyinnovations/paperclip/pull/270)); `APP-3056-move-server-src-__tests__-suites-onto-closetestdatabase-teardown`
 - Upstream status: Not yet offered; generic, upstream candidate
-- Disposition: keep-minimal
+- Disposition: upstream-pr — test-only generic helper (`closeTestDatabase`) and its adoption across server suites; offer as one upstream PR, drop when upstream bounds test teardown itself
+- Review-by: 2027-03-14
 
 `test-affected` failed after every test had passed. The 30 s `hookTimeout` tripped in the embedded-Postgres `afterAll` of the heartbeat suites (APP-2798). Those suites closed their client with a bare `$client.end()`. In postgres.js that waits for every connection to finish, so one connection still busy (a query from fire-and-forget work, an open LISTEN) held teardown open. `cleanup()` could not rescue it, because its own bounded `end({ timeout: 1 })` on the same client returns the first, unbounded close.
 
@@ -18,3 +19,23 @@ This is a test-only change, with no product or schema change:
 ## Why `keep-minimal`
 
 It adds a helper next to upstream's `startEmbeddedPostgresTestDatabase`, a background directory delete in its own file, a stop mode in the test cluster owner, and replaces one line in each heartbeat suite's teardown. The other server suites with a bare `end()` are left to APP-2857. At checkpoint f91e05406d0c upstream pruned four of the suites #270 touched (`agent-status`, `environment-selection`, `remote-workspace-source`, `run-lifecycle`, #22831), so their edits were dropped with them. Upstream's own suites added by the checkpoint (`reattach-phase`, `upgrade-readiness-header-memo`, `environment-selection-allowed-sandbox-providers`, `__tests__/run-control-fixtures.ts`) keep upstream's bare close and are left to APP-2857 too, so this patch stays out of further upstream test files. Offer it upstream together with that wider adoption, and drop this record if upstream bounds test teardown itself.
+
+## Folded follow-up records
+
+These records extended this change's own carried code and could not ship or drop without it, so they are one logical carried change (APP-6890). Their text is kept as it was; their branches and PRs are on the `Branch:` line above.
+
+### Bounded embedded-Postgres teardown across `server/src/__tests__` (`closeTestDatabase`)
+
+Folded from `app-3056-server-tests-bounded-teardown.md` (APP-6890). Former upstream status: Not yet offered; generic, upstream candidate (offer together with `app-2804-bound-embedded-postgres-test-teardown.md`) Former disposition: `keep-minimal`.
+
+Part of APP-2857. APP-2804 (#270) added `closeTestDatabase(db, database)` and moved only the heartbeat suites onto it. Every other server suite still closed its client with a bare `$client.end()`, which waits for every connection to finish. One busy connection (fire-and-forget work, an open LISTEN) then holds `afterAll` until vitest's 30 s `hookTimeout` fails a file whose tests all passed.
+
+This is a test-only change, with no product or schema change:
+
+- Each suite `afterAll` under `server/src/__tests__/` (including the shared `afterAll` in `helpers/issue-queued-comments-harness.ts` and `chat-channels/harness.ts`) that ran `$client.end()` and then `cleanup()` now calls `closeTestDatabase(db, database)`. Suites that kept only the `cleanup` function (`stopDb`, `cleanup`) now keep the database handle instead.
+- Extra clients that a test opens and closes itself (probe, lock and fixture clients) now close with `end({ timeout: 1 })`, as #270 did for the heartbeat probe clients.
+- Process and fixture helpers that are not suite teardown (`quota-credential-process.ts`, `recovery-postgres-fixture.ts`, `native-restart-fixture.ts`) are unchanged.
+
+#### Why `keep-minimal`
+
+It changes one teardown line in each suite and adds one import specifier, with no new seams. Drop this record, and take upstream's files, if upstream bounds test teardown itself.

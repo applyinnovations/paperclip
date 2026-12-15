@@ -130,6 +130,18 @@ export function buildMonitorSurfaceCopy(
     };
   }
 
+  if (derived.source === "scheduled-retry" && scheduledRetryReason === "provider_artifact_wait") {
+    return {
+      bannerTitle: "Waiting for provider update",
+      stripTitle: "Waiting for provider update",
+      bannerMeta: ["The provider software is incompatible with the agent computer. Paperclip will retry automatically."],
+      stripMeta: ["Paperclip will retry automatically."],
+      stripHint: "You can keep sending instructions while the agent waits.",
+      tone: "info",
+      workspaceWait: true,
+    };
+  }
+
   if (derived.source === "scheduled-retry" && scheduledRetryReason === "runner_revision_wait") {
     return {
       bannerTitle: "Waiting for Runner update",

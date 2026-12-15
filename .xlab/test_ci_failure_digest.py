@@ -19,6 +19,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import ci_failure_digest as digest
+import gitfixture  # noqa: E402
 from xlab_test_git import real_git as real_git_binary
 
 
@@ -597,15 +598,7 @@ esac
                 xlab.mkdir(parents=True)
                 stub_bin.mkdir()
 
-                git_env = {
-                    **os.environ,
-                    "GIT_AUTHOR_NAME": "t",
-                    "GIT_AUTHOR_EMAIL": "t@t",
-                    "GIT_COMMITTER_NAME": "t",
-                    "GIT_COMMITTER_EMAIL": "t@t",
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_GLOBAL": os.devnull,
-                }
+                git_env = gitfixture.git_env(os.environ)
                 subprocess.run([real_git, "init", "--quiet", "-b", "xlab", str(repo)], env=git_env, check=True)
 
                 for name in (

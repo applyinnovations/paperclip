@@ -688,16 +688,21 @@ describeEmbeddedPostgres("chat channels: github webhook recovery", () => {
         inArray(chatSdkState.endpointId, ids), eq(chatSdkState.stateKey, "paperclip:github-webhook-recovery:v1")));
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
-      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
       try {
         await first.service.registerGitHubWebhookRecoveryWork(coordinator, () => true).ready;
         const initial = await windows();
         expect(initial).toHaveLength(5);
         expect(new Set(initial.map(row => row.companyId)).size).toBe(2);
-        await vi.waitFor(async () => {
-          await vi.advanceTimersByTimeAsync(1000);
-          expect(await windows()).toHaveLength(106);
-        }, { timeout: 10_000 });
+        // Polling a slow database must not advance the clock into the first periodic scan.
+        // Only advance to the next batch once the coordinator has armed its timer.
+        await expect.poll(async () => {
+          const next = coordinator.nextWakeAt();
+          if (next !== null && next <= Date.now() + 1000) {
+            await vi.advanceTimersByTimeAsync(Math.max(1, next - Date.now()));
+          }
+          return (await windows()).length;
+        }, { interval: 10, timeout: 10_000 }).toBe(ids.length);
         expect(first.requests).toEqual([]); expect(second.requests).toEqual([]); expect(errors).toEqual([]);
       } finally { await coordinator.stop(); vi.useRealTimers(); }
     });

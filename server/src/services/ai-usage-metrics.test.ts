@@ -45,6 +45,50 @@ function checkResult(input: Partial<AiConnectionUsage> & { status: AiConnectionU
 }
 
 describe("AI usage Prometheus metrics on /metrics", () => {
+  it("exports owner activity independently of quota and clears missing, expired or removed observations", async () => {
+    let now = Date.parse("2026-12-13T00:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const account = { companySlug: "app", provider: "google" as const, accountId: "owner@example.com" };
+    const registry = createProcessMetricsRegistry({ aiUsageStore: store });
+    const name = "paperclip_ai_usage_last_activity_timestamp_seconds";
+    const lastActivitySeconds = now / 1000 - 60;
+    store.syncConnections([{ ...account, lastActivitySeconds }]);
+    const text = await registry.metrics();
+    const [{ accountId, lastObservedAt }] = store.listAccounts();
+    expect(text).toContain(name + '{provider="google",account_id="' + accountId + '",company_slug="app"} ' + lastActivitySeconds);
+    expect(text).not.toContain("owner@example.com");
+    expect(lastObservedAt).toBeNull();
+    expect(store.checkpoint()).toEqual([]);
+    store.syncConnections([{ ...account, lastActivitySeconds }, { ...account, lastActivitySeconds }]);
+    expect(await registry.metrics()).not.toContain(name + "{");
+    store.syncConnections([{ ...account, lastActivitySeconds }]);
+    store.syncConnections([account]);
+    expect(await registry.metrics()).not.toContain(name + "{");
+    store.syncConnections([{ ...account, lastActivitySeconds }]);
+    now += 24 * HOUR;
+    expect(await registry.metrics()).not.toContain(name + "{");
+    store.syncConnections([{ ...account, lastActivitySeconds: now / 1000 }]);
+    store.syncConnections([]);
+    expect(await registry.metrics()).not.toContain(name + "{");
+  });
+
+  it("exports only explicit counts and disabled states, without synthetic percentages", async () => {
+    const now = Date.parse("2026-12-13T00:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const snapshot = runSnapshot("openai", new Date(now).toISOString(), [
+      { id: "count", label: "Count", usedPercent: null, resetsAt: null },
+      { id: "disabled", label: "Disabled", usedPercent: 73, resetsAt: null },
+    ]);
+    snapshot.provider = "google";
+    snapshot.windows[0]!.remainingAmount = 0;
+    snapshot.windows[1]!.disabled = true;
+    store.recordRunObservation({ provider: "google", companySlug: "app", accountId: "conn-1", snapshot });
+    const text = await createProcessMetricsRegistry({ aiUsageStore: store }).metrics();
+    expect(text).toMatch(/paperclip_ai_usage_remaining_amount\{[^}]*window_id="count"[^}]*\} 0/);
+    expect(text).toMatch(/paperclip_ai_usage_window_disabled\{[^}]*window_id="disabled"[^}]*\} 1/);
+    expect(text).not.toContain("paperclip_ai_usage_used_percent{");
+  });
+
   it("exports the declared metric names and labels, omits unavailable used_percent, and never leaks emails", async () => {
     const t0 = Date.parse("2026-12-13T00:00:00Z");
     const resetAt = new Date(t0 + 4 * HOUR).toISOString();

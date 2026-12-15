@@ -9,7 +9,6 @@ import {
 } from "./parse.js";
 
 const CODEX_USAGE_SOURCE_RPC = "codex-rpc";
-const CODEX_USAGE_SOURCE_WHAM = "codex-wham";
 const MAX_QUOTA_ERROR_BODY_BYTES = 4_000;
 const MAX_RPC_FRAME_BYTES = 64 * 1024;
 const RPC_SHUTDOWN_GRACE_MS = 250;
@@ -168,179 +167,13 @@ export async function readCodexAuthInfo(codexHome?: string): Promise<CodexAuthIn
   };
 }
 
-export async function readCodexToken(): Promise<{ token: string; accountId: string | null } | null> {
-  const auth = await readCodexAuthInfo();
-  if (!auth) return null;
-  return { token: auth.accessToken, accountId: auth.accountId };
-}
-
-interface WhamWindow {
-  used_percent?: number | null;
-  limit_window_seconds?: number | null;
-  reset_at?: string | number | null;
-}
-
-interface WhamCredits {
-  balance?: number | null;
-  unlimited?: boolean | null;
-}
-
-interface WhamUsageResponse {
-  plan_type?: string | null;
-  rate_limit?: {
-    primary_window?: WhamWindow | null;
-    secondary_window?: WhamWindow | null;
-  } | null;
-  credits?: WhamCredits | null;
-}
-
-class CodexQuotaAuthError extends Error {
-  constructor(
-    message: string,
-    readonly errorFamily: CodexAuthRefreshFailureClass,
-  ) {
-    super(message);
-    this.name = "CodexQuotaAuthError";
-  }
-}
-
-/**
- * Map a window duration in seconds to a human-readable label.
- * Falls back to the provided fallback string when seconds is null/undefined.
- */
-export function secondsToWindowLabel(
-  seconds: number | null | undefined,
-  fallback: string,
-): string {
-  if (seconds == null) return fallback;
-  const hours = seconds / 3600;
-  if (hours < 6) return "5h";
-  if (hours <= 24) return "24h";
-  if (hours <= 168) return "7d";
-  return `${Math.round(hours / 24)}d`;
-}
-
-/** fetch with an abort-based timeout so a hanging provider api doesn't block the response indefinitely */
-export async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  ms = 8000,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  try {
-    return await fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function readResponseTextPrefix(
-  resp: Response,
-  maxBytes = MAX_QUOTA_ERROR_BODY_BYTES,
-): Promise<string> {
-  if (maxBytes <= 0 || !resp.body) return "";
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let remainingBytes = maxBytes;
-  let text = "";
-
-  try {
-    while (remainingBytes > 0) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-
-      const chunk =
-        value.byteLength > remainingBytes
-          ? value.subarray(0, remainingBytes)
-          : value;
-      text += decoder.decode(chunk, { stream: true });
-      remainingBytes -= chunk.byteLength;
-
-      if (remainingBytes <= 0) {
-        await reader.cancel().catch(() => undefined);
-        break;
-      }
-    }
-    text += decoder.decode();
-    return text;
-  } catch {
-    return "";
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-function normalizeCodexUsedPercent(rawPct: number | null | undefined): number | null {
-  if (typeof rawPct !== "number" || !Number.isFinite(rawPct)) return null;
-  // Both RPC and WHAM report percentage points, including values below 1%.
-  return Math.max(0, Math.min(100, rawPct));
-}
-
-export async function fetchCodexQuota(
-  token: string,
-  accountId: string | null,
-  signal?: AbortSignal,
-): Promise<QuotaWindow[]> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-  };
-  if (accountId) headers["ChatGPT-Account-Id"] = accountId;
-
-  const resp = await fetchWithTimeout("https://chatgpt.com/backend-api/wham/usage", { headers, signal });
-  if (!resp.ok) {
-    const message = `chatgpt wham api returned ${resp.status}`;
-    const responseText = await readResponseTextPrefix(resp);
-    const authFailure = classifyCodexAuthRefreshFailure({
-      errorMessage: [message, responseText].filter(Boolean).join("\n"),
-    });
-    if (authFailure) throw new CodexQuotaAuthError(message, authFailure);
-    throw new Error(message);
-  }
-  const body = (await resp.json()) as WhamUsageResponse;
-  const windows: QuotaWindow[] = [];
-
-  const rateLimit = body.rate_limit;
-  if (rateLimit?.primary_window != null) {
-    const w = rateLimit.primary_window;
-    windows.push({
-      label: "5h limit",
-      usedPercent: normalizeCodexUsedPercent(w.used_percent),
-      resetsAt:
-        typeof w.reset_at === "number"
-          ? unixSecondsToIso(w.reset_at)
-          : (w.reset_at ?? null),
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (rateLimit?.secondary_window != null) {
-    const w = rateLimit.secondary_window;
-    windows.push({
-      label: "Weekly limit",
-      usedPercent: normalizeCodexUsedPercent(w.used_percent),
-      resetsAt:
-        typeof w.reset_at === "number"
-          ? unixSecondsToIso(w.reset_at)
-          : (w.reset_at ?? null),
-      valueLabel: null,
-      detail: null,
-    });
-  }
-  if (body.credits != null && body.credits.unlimited !== true) {
-    const balance = body.credits.balance;
-    const valueLabel = balance != null ? `$${(balance / 100).toFixed(2)} remaining` : "N/A";
-    windows.push({
-      label: "Credits",
-      usedPercent: null,
-      resetsAt: null,
-      valueLabel,
-      detail: null,
-    });
-  }
-  return windows;
+/** Keep the exact duration reported by the client. Missing periods have no default. */
+export function secondsToWindowLabel(seconds: number | null | undefined, fallback: string): string {
+  if (!seconds || !Number.isSafeInteger(seconds) || seconds < 0) return fallback;
+  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
+  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+  if (seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
 }
 
 interface CodexRpcWindow {
@@ -385,7 +218,7 @@ export interface CodexRpcQuotaSnapshot {
 }
 
 function unixSecondsToIso(value: number | null | undefined): string | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (typeof value !== "number" || value <= 0 || !Number.isFinite(new Date(value * 1000).getTime())) return null;
   return new Date(value * 1000).toISOString();
 }
 
@@ -393,7 +226,7 @@ function buildCodexRpcWindow(label: string, window: CodexRpcWindow | null | unde
   if (!window) return null;
   return {
     label,
-    usedPercent: normalizeCodexUsedPercent(window.usedPercent),
+    usedPercent: typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 ? window.usedPercent : null,
     resetsAt: unixSecondsToIso(window.resetsAt),
     valueLabel: null,
     detail: null,
@@ -416,31 +249,22 @@ function parseCreditBalance(value: string | number | null | undefined): string |
 
 export function mapCodexRpcQuota(result: CodexRpcRateLimitsResult, account?: CodexRpcAccountResult | null): CodexRpcQuotaSnapshot {
   const windows: QuotaWindow[] = [];
-  const limitOrder = ["codex"];
-  const limitsById = result.rateLimitsByLimitId ?? {};
-  for (const key of Object.keys(limitsById)) {
-    if (!limitOrder.includes(key)) limitOrder.push(key);
-  }
-
   const rootLimit = result.rateLimits ?? null;
   const allLimits = new Map<string, CodexRpcLimit>();
-  if (rootLimit?.limitId) allLimits.set(rootLimit.limitId, rootLimit);
-  for (const [key, value] of Object.entries(limitsById)) {
-    allLimits.set(key, value);
+  if (rootLimit) allLimits.set(rootLimit.limitId ?? "codex", rootLimit);
+  for (const [key, value] of Object.entries(result.rateLimitsByLimitId ?? {})) {
+    if (value) allLimits.set(value.limitId ?? key, value);
   }
-  if (!allLimits.has("codex") && rootLimit) allLimits.set("codex", rootLimit);
 
-  for (const limitId of limitOrder) {
-    const limit = allLimits.get(limitId);
-    if (!limit) continue;
-    const prefix =
-      limitId === "codex"
-        ? ""
-        : `${limit.limitName ?? limitId} · `;
-    const primary = buildCodexRpcWindow(`${prefix}5h limit`, limit.primary);
-    if (primary) windows.push(primary);
-    const secondary = buildCodexRpcWindow(`${prefix}Weekly limit`, limit.secondary);
-    if (secondary) windows.push(secondary);
+  for (const [limitId, limit] of allLimits) {
+    const prefix = limitId === "codex" ? "" : `${limit.limitName ?? limitId} · `;
+    for (const slot of ["primary", "secondary"] as const) {
+      const value = limit[slot];
+      if (!value) continue;
+      const duration = secondsToWindowLabel((value.windowDurationMins ?? 0) * 60, slot);
+      const window = buildCodexRpcWindow(`${prefix}${duration} limit`, value);
+      if (window) windows.push(window);
+    }
     if (limitId === "codex" && limit.credits && limit.credits.unlimited !== true) {
       windows.push({
         label: "Credits",
@@ -458,10 +282,8 @@ export function mapCodexRpcQuota(result: CodexRpcRateLimitsResult, account?: Cod
       typeof account?.account?.email === "string" && account.account.email.trim().length > 0
         ? account.account.email.trim()
         : null,
-    planType:
-      typeof account?.account?.planType === "string" && account.account.planType.trim().length > 0
-        ? account.account.planType.trim()
-        : (typeof rootLimit?.planType === "string" && rootLimit.planType.trim().length > 0 ? rootLimit.planType.trim() : null),
+    planType: [allLimits.get("codex")?.planType, rootLimit?.planType, account?.account?.planType]
+      .find((value) => typeof value === "string" && value.trim())?.trim() ?? null,
   };
 }
 
@@ -472,13 +294,7 @@ type PendingRequest = {
 };
 
 class CodexRpcClient {
-  private proc = spawn(
-    "codex",
-    // Only account-read RPCs are sent; no agent turn is started. Keep the
-    // read-only sandbox and use the approval policy supported by current CLIs.
-    ["-s", "read-only", "-a", "on-request", "app-server"],
-    { stdio: ["pipe", "pipe", "pipe"], env: process.env },
-  );
+  private readonly proc: import("node:child_process").ChildProcessWithoutNullStreams;
 
   private nextId = 1;
   private buffer = "";
@@ -487,7 +303,21 @@ class CodexRpcClient {
   private failure: Error | null = null;
   private closed = false;
 
-  constructor() {
+  constructor(loginHome?: string) {
+    // The operator CLI can query its own login. An explicit sign-in check must
+    // use only the isolated home and its auth file, never a global keychain.
+    const args = ["-s", "read-only", "-a", "on-request"];
+    if (loginHome !== undefined) {
+      if (!path.isAbsolute(loginHome)) throw new Error("Invalid Codex login home");
+      args.push("-c", 'cli_auth_credentials_store="file"');
+    }
+    this.proc = spawn("codex", [...args, "app-server"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(loginHome === undefined ? {} : {
+        cwd: loginHome,
+        env: { PATH: process.env.PATH, HOME: loginHome, CODEX_HOME: loginHome },
+      }),
+    });
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
     this.proc.stdout.on("data", (chunk: string) => this.onStdout(chunk));
@@ -598,7 +428,7 @@ class CodexRpcClient {
 
   async fetchAccount(): Promise<CodexRpcAccountResult | null> {
     try {
-      const message = await this.request("account/read");
+      const message = await this.request("account/read", { refreshToken: false });
       return (message.result as CodexRpcAccountResult | undefined) ?? null;
     } catch {
       return null;
@@ -633,10 +463,15 @@ class CodexRpcClient {
   }
 }
 
-export async function fetchCodexRpcQuota(): Promise<CodexRpcQuotaSnapshot> {
-  const client = new CodexRpcClient();
+export async function fetchCodexRpcQuota(loginHome?: string): Promise<CodexRpcQuotaSnapshot> {
+  const client = new CodexRpcClient(loginHome);
   try {
     await client.initialize();
+    if (loginHome !== undefined) {
+      const account = await client.fetchAccount();
+      if (account?.account?.type !== "chatgpt") throw new Error("A ChatGPT sign-in is required");
+      return mapCodexRpcQuota(await client.fetchRateLimits(), account);
+    }
     const [limits, account] = await Promise.all([
       client.fetchRateLimits(),
       client.fetchAccount(),
@@ -647,66 +482,20 @@ export async function fetchCodexRpcQuota(): Promise<CodexRpcQuotaSnapshot> {
   }
 }
 
-function formatProviderError(source: string, error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return `${source}: ${message}`;
-}
-
 export function readCodexQuotaErrorFamily(error: unknown): CodexAuthRefreshFailureClass | null {
-  if (error instanceof CodexQuotaAuthError) return error.errorFamily;
   const message = error instanceof Error ? error.message : String(error);
   return classifyCodexAuthRefreshFailure({ errorMessage: message });
 }
 
+/** Operator-local diagnostics only. Managed checks use a running, grant-bound client. */
 export async function getQuotaWindows(): Promise<ProviderQuotaResult> {
-  const errors: string[] = [];
-  let rpcErrorFamily: CodexAuthRefreshFailureClass | null = null;
-
+  const base = { provider: "openai", source: CODEX_USAGE_SOURCE_RPC };
   try {
-    const rpc = await fetchCodexRpcQuota();
-    if (rpc.windows.length > 0) {
-      return { provider: "openai", source: CODEX_USAGE_SOURCE_RPC, ok: true, windows: rpc.windows };
-    }
+    const { windows } = await fetchCodexRpcQuota();
+    if (windows.length) return { ...base, ok: true, windows };
+    return { ...base, ok: false, error: "Codex app-server reported no windows", windows: [] };
   } catch (error) {
-    errors.push(formatProviderError("Codex app-server", error));
-    const errorFamily = readCodexQuotaErrorFamily(error);
-    if (errorFamily) {
-      rpcErrorFamily = errorFamily;
-    }
+    return { ...base, ok: false, error: "Codex app-server quota unavailable", windows: [],
+      errorFamily: readCodexQuotaErrorFamily(error) ?? undefined };
   }
-
-  const auth = await readCodexToken();
-  if (auth) {
-    try {
-      const windows = await fetchCodexQuota(auth.token, auth.accountId);
-      return { provider: "openai", source: CODEX_USAGE_SOURCE_WHAM, ok: true, windows };
-    } catch (error) {
-      errors.push(formatProviderError("ChatGPT WHAM usage", error));
-      const errorFamily = readCodexQuotaErrorFamily(error);
-      if (errorFamily) {
-        return {
-          provider: "openai",
-          source: CODEX_USAGE_SOURCE_WHAM,
-          ok: false,
-          errorFamily,
-          error: errors.join("; "),
-          windows: [],
-        };
-      }
-    }
-  } else {
-    errors.push("no local codex auth token");
-  }
-
-  const result: ProviderQuotaResult = {
-    provider: "openai",
-    ok: false,
-    error: errors.join("; "),
-    windows: [],
-  };
-  if (rpcErrorFamily) {
-    result.source = CODEX_USAGE_SOURCE_RPC;
-    result.errorFamily = rpcErrorFamily;
-  }
-  return result;
 }

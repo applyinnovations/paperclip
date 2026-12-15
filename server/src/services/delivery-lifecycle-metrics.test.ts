@@ -5,6 +5,7 @@ import { Registry } from "@prometheus-io/client";
 import { eq } from "drizzle-orm";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
 import {
+  BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY,
   ISSUE_BLOCKED_ATTENTION_QUERY,
   ISSUE_OPEN_AGE_QUANTILES_QUERY,
   APPROVAL_DECISIONS_QUERY,
@@ -373,6 +374,60 @@ describe("delivery lifecycle metrics", () => {
     expect(after).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
   });
 
+  it("never decreases terminal paperclip_runs_total series while letting active statuses fall", async () => {
+    let clock = 0;
+    let current: DeliveryLifecycleSnapshot = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 2 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 272 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "interrupted", cnt: 1 },
+      ],
+    };
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 1_000,
+      now: () => clock,
+      loadSnapshot: async () => current,
+    });
+
+    const first = await registry.metrics();
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 2');
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 272');
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+
+    // Simulate a terminal run being reopened (e.g. workspace export retry): failed dips 272 -> 271,
+    // interrupted disappears (1 -> 0), while running rises 2 -> 3.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 3 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 271 },
+      ],
+    };
+    const second = await registry.metrics();
+    assertValidPrometheusExposition(second);
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 3');
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 272');
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+
+    // Active statuses can decrease back down, and a new terminal failure still advances past the high-water mark.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 1 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 273 },
+      ],
+    };
+    const third = await registry.metrics();
+    assertValidPrometheusExposition(third);
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 1');
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 273');
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+  });
+
   it("loads throughput and lifecycle queries into the delivery snapshot", async () => {
     const executed: unknown[] = [];
     const fakeDb = {
@@ -393,9 +448,11 @@ describe("delivery lifecycle metrics", () => {
     ]);
     expect(executed).toContain(APPROVALS_PENDING_QUERY);
     expect(executed).toContain(APPROVAL_DECISIONS_QUERY);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(9);
+    expect(executed).toContain(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(10);
     expect(snap.agents).toEqual([]);
     expect(snap.blockedAttention).toEqual([]);
+    expect(snap.blockedRootsWithoutWakeTarget).toEqual([]);
     expect(snap.openIssueAgeQuantiles).toEqual([]);
   });
 
@@ -811,5 +868,96 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     // Company with zero open issues reports explicit 0 for both quantiles.
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.5")).toBe(0);
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.9")).toBe(0);
+  });
+
+  it("keeps paperclip_runs_total terminal counts monotonic across native same-run resumes", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const resumingRunId = randomUUID();
+    const recoveringRunId = randomUUID();
+    const finalizingRunId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: `R${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Product Owner", role: "pm", status: "running", adapterType: "paperclip_runner" },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      // Prior terminal failures: one native terminal_failure, one legacy failed.
+      { companyId, agentId, runtimeMode: "native", status: "failed", nativePhase: "terminal_failure" },
+      { companyId, agentId, runtimeMode: "legacy", status: "failed" },
+      // Active native run about to hit a same-run resume loop.
+      { id: resumingRunId, companyId, agentId, runtimeMode: "native", status: "running", nativePhase: "observed" },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db, { refreshIntervalMs: 0 });
+    const labels = `company_id="${companyId}",company="Acme",role="pm",agent="Product Owner"`;
+    const readRunCount = (body: string, metric: "paperclip_runs_total" | "paperclip_runs_active", status: string): number => {
+      const match = body.match(new RegExp(`^${metric}\\{${labels},status="${status}"\\} (\\S+)$`, "m"));
+      return match ? Number(match[1]) : 0;
+    };
+
+    const scrape = async () => {
+      const body = await registry.metrics();
+      assertValidPrometheusExposition(body);
+      return {
+        failed: readRunCount(body, "paperclip_runs_total", "failed"),
+        succeeded: readRunCount(body, "paperclip_runs_total", "succeeded"),
+        running: readRunCount(body, "paperclip_runs_active", "running"),
+        scheduledRetry: readRunCount(body, "paperclip_runs_active", "scheduled_retry"),
+      };
+    };
+
+    // Baseline: 2 terminal failures, 1 running.
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 1, scheduledRetry: 0 });
+
+    // Attempt 1 transport interruption writes status="failed", nativePhase="retryable_failure".
+    // This is a pending same-run retry, NOT a terminal failure.
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "retryable_failure", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 0, scheduledRetry: 1 });
+
+    // Even a fresh registry (simulating a server restart mid-retry) must not count it as failed.
+    const restartedRegistry = new Registry();
+    registerDeliveryLifecycleMetrics(restartedRegistry, db, { refreshIntervalMs: 0 });
+    const restartedBody = await restartedRegistry.metrics();
+    expect(readRunCount(restartedBody, "paperclip_runs_total", "failed")).toBe(2);
+
+    // Attempt 2 resumes the same run (failed -> running): failed stays 2, no dip.
+    await db.update(heartbeatRuns)
+      .set({ status: "running", nativePhase: "observed", finishedAt: null })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 1, scheduledRetry: 0 });
+
+    // Attempt 2 exhausts retries and reaches terminal_failure: failed advances +1 total (2 -> 3).
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "terminal_failure", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 0, scheduledRetry: 0 });
+
+    // A same-run resume that eventually succeeds never bumps or dips failed.
+    await db.insert(heartbeatRuns).values({
+      id: recoveringRunId, companyId, agentId, runtimeMode: "native", status: "failed", nativePhase: "retryable_failure",
+    });
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 0, scheduledRetry: 1 });
+    await db.update(heartbeatRuns)
+      .set({ status: "running", nativePhase: "observed" })
+      .where(eq(heartbeatRuns.id, recoveringRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 1, scheduledRetry: 0 });
+    await db.update(heartbeatRuns)
+      .set({ status: "succeeded", nativePhase: "committed" })
+      .where(eq(heartbeatRuns.id, recoveringRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 1, running: 0, scheduledRetry: 0 });
+
+    // A native run in succeeded + retryable_failure (transient finalization failure) that later
+    // settles as failed/terminal_failure never bumps or dips succeeded.
+    await db.insert(heartbeatRuns).values({
+      id: finalizingRunId, companyId, agentId, runtimeMode: "native", status: "succeeded", nativePhase: "retryable_failure",
+    });
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 1, running: 0, scheduledRetry: 1 });
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "terminal_failure" })
+      .where(eq(heartbeatRuns.id, finalizingRunId));
+    expect(await scrape()).toEqual({ failed: 4, succeeded: 1, running: 0, scheduledRetry: 0 });
   });
 });

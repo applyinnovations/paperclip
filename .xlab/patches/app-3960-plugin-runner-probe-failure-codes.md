@@ -13,9 +13,9 @@ The probe now classifies a failure by the step it failed in and by the Runner tr
 - `runner_hello_probe_timed_out`: the probe or a PRP command timed out. This maps to the existing `harness_probe_timed_out` lifecycle code through its suffix.
 - `runner_exited_before_admission`: `runnerd` exited before the provider admitted the session.
 - `antigravity_admission_receipt_mismatch`: the Antigravity admission receipt did not match. The message names only the mismatched receipt fields, such as `effectiveModel`.
-- `runner_hello_probe_failed`: anything else, as before.
+- `runner_hello_probe_failed`: setup failures and unrecognized probe errors.
 
-The other codes keep `harness_test_failed`: none of the existing configuration codes fits them, and those codes stop automatic verification retries.
+The other codes above keep `harness_test_failed`. For structured provider errors, the harness maps `runner_hello_probe_auth_required` to `harness_auth_failed`, `runner_hello_probe_model_unavailable` to `harness_model_unavailable`, and `runner_hello_probe_timeout` to `harness_probe_timed_out`. The remaining provider codes keep `harness_test_failed` and appear in `checkCodes`.
 
 Each failed probe logs one warning, `Plugin Runner probe failed`, with `agentId`, `checkCode`, the error class name, the mismatched receipt field names, and the Runner version and digest from `describe`. It never logs messages, URLs, env or tokens. `assertHarnessTestPassed` attaches the failed check codes to its error, and the existing `Agent lifecycle operation failed` line logs them as `checkCodes`. `failureCode` is unchanged.
 
@@ -36,11 +36,13 @@ Each failed probe logs one warning, `Plugin Runner probe failed`, with `agentId`
 
 - The probe step is only known inside `probePluginRunnerEnvironment`'s single `try`. Classifying by step needs the one-line progress updates there; wrapping each upstream call instead would rewrite those upstream lines.
 - The receipt check must name the mismatched fields, which only the probe's `result` and `profile` hold at the `throw`. Upstream's condition is kept; only the thrown error changes.
-- The catch is where upstream turns every failure into one fixed result. Replacing that return with one call is the smallest change that keeps the fixed-message rule and adds the warning; the revision-mismatch case moves into the helper so the warning is logged once for every failed probe.
+- The catch delegates to one helper so revision mismatches, Runner errors and upstream provider checks share the same warning policy.
 - The probe's context has no agent id (`AdapterEnvironmentTestContext` is an adapter-utils type), so `agent-environment-test.ts` passes it through the existing `managed` option rather than widening the adapter contract.
 - `assertHarnessTestPassed` builds the error and `createAgentLifecycleEffects` writes the log line; neither has a hook, so each gets one spread.
 - On an upstream checkpoint, a conflict on these lines is resolved by keeping upstream's code and re-adding the call. If upstream ships equivalent probe failure codes, drop this record and its files.
 
 ## Checkpoint `83655e086ff5` review (APP-5370)
 
-Upstream `#23563` (`6e340a3f96`, *Verify onboarding models and explain provider failures*) introduced `setupProbeFailure(error)` (`server/src/services/native-runtime/setup-probe-failure.ts`) in `plugin-runner-probe.ts` to classify structured provider errors (`model_unavailable`, `authentication`, `permission`, `quota_exhausted`, `rate_limit`, `overloaded`, `timeout`). During `APP-6356` merge resolution (PR #353), keeping `pluginRunnerProbeFailure(error, progress, ...)` shadowed that call so structured provider failures fell back to generic `runner_hello_probe_failed`. Keeping `keep-minimal` for the step-level (`describe`/`credentials`), exit-before-admission, timeout, and Antigravity receipt-mismatch codes; follow-up APP-6452 tracks delegating the generic fallback to upstream `setupProbeFailure(error)`.
+Upstream `#23563` (`6e340a3f96`, *Verify onboarding models and explain provider failures*) introduced `setupProbeFailure(error)` (`server/src/services/native-runtime/setup-probe-failure.ts`) in `plugin-runner-probe.ts` to classify structured provider errors (`model_unavailable`, `authentication`, `permission`, `quota_exhausted`, `rate_limit`, `overloaded`, `timeout`). During `APP-6356` merge resolution (PR #353), keeping `pluginRunnerProbeFailure(error, progress, ...)` shadowed that call so structured provider failures fell back to generic `runner_hello_probe_failed`.
+
+APP-6537 (part of APP-6452) restores the call in `plugin-runner-probe-failure.ts`. Only the generic `runner_hello_probe_failed` fallback at `stage === "probe"` delegates to upstream `setupProbeFailure(error)`. Revision mismatch, receipt mismatch, step and transport codes take precedence. A recognized provider failure supplies the upstream check and its fixed message. Otherwise the fork keeps its original cleanup message. Each failure emits one secret-free warning with the final check code.

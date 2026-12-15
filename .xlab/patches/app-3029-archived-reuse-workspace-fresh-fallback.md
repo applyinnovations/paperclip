@@ -19,7 +19,7 @@ No schema change.
 - `server/src/services/heartbeat.ts`: one import, one destructured field and one call to `publishInheritedExecutionWorkspaceFallbackNotice` after `prepareHeartbeatWorkspace` returns.
 - `server/src/services/recovery/stranded-notice.ts` (`buildStrandedRecoveryEscalationNotice`), inline: the pre-start failure sentence.
 - `server/src/services/recovery/service.ts` (`applyStrandedAssignedIssueEscalation`), inline: escalation comment gating and dedupe.
-- Tests: `server/src/services/heartbeat/workspace-preparation.test.ts`, `server/src/services/heartbeat/environment-selection.test.ts`, `server/src/__tests__/heartbeat-workspace-session.test.ts` and `server/src/services/recovery/stranded-notice.test.ts` gain cases.
+- Tests: `server/src/services/heartbeat/workspace-preparation.test.ts`, `server/src/services/heartbeat/environment-selection-reopen-failure.test.ts` (expanded in APP-6666 to cover `ExecutionWorkspaceReopenFailure` throw paths and the `workspace_rebuild` / `filesystem` fallback), `server/src/__tests__/heartbeat-workspace-session.test.ts` and `server/src/services/recovery/stranded-notice.test.ts` gain cases.
 
 ## Why `keep-minimal`
 

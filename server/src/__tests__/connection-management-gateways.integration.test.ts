@@ -258,33 +258,28 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
     } finally { provider = null; unregisterServerAdapter("paperclip_runner"); }
   });
 
-  it("reads only the authorized Anthropic account identity through actual agent authentication", async () => {
+  it("keeps Anthropic profile access disabled through actual agent authentication", async () => {
     const f = await fixture();
     const account = await aiConnectionService(server.db).save(f.companyId, f.userId, {
       provider: "anthropic", method: "subscription", ownership: "personal", name: "Account identity fixture",
       loginSessionId: "fixture", agentIds: [f.agentId], allAgents: false,
     }, "selected-identity-credential");
     let calls = 0;
-    provider = async (url, init) => {
-      calls++;
-      expect(url).toBe("https://api.anthropic.com/api/oauth/profile");
-      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer selected-identity-credential");
-      return Response.json({ account: { uuid: "private-seat", email: "avery@example.test" }, organization: { uuid: "private-org", name: "Example team" } });
-    };
+    provider = async () => { calls++; throw new Error("Unexpected HTTP request"); };
     const path = `/companies/${f.companyId}/ai-connections/${account.connectionId}/identity?grantId=${account.grantId}`;
     try {
       for (const token of [f.key.token, f.jwt]) {
         const response = await f.request("GET", path, undefined, token);
-        expect(response).toMatchObject({ status: 200, body: { ...account, status: "available", accountLabel: "avery@example.test", organizationLabel: "Example team" } });
+        expect(response).toMatchObject({ status: 200, body: { ...account, status: "unavailable", errorCode: "unsupported", accountLabel: null, organizationLabel: null } });
         for (const secret of ["selected-identity-credential", "private-seat", "private-org"]) expect(JSON.stringify(response)).not.toContain(secret);
       }
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
       expect((await f.request("GET", path.replace(f.companyId, f.foreignCompanyId))).status).toBe(403);
       expect((await f.request("GET", path.replace(account.grantId, randomUUID()))).status).toBe(404);
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
       await server.db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
       expect(await f.request("GET", path)).toMatchObject({ status: 200, body: { status: "unavailable", errorCode: "connection_unavailable", accountLabel: null } });
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
     } finally { provider = null; }
   });
 
