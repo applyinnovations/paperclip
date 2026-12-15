@@ -1,3 +1,4 @@
+import { assertNativeStartupAuthority, NativeStartupCancelled } from "./native-runtime/native-startup-authority.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -3185,6 +3186,9 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      if (issueId && agent.adapterType === "paperclip_runner" && !nativeDispatchMayHaveStarted()) {
+        await assertNativeStartupAuthority(db, { companyId: run.companyId, issueId, runId: run.id });
+      }
       await publishInheritedExecutionWorkspaceFallbackNotice(db, { fallback: inheritedWorkspaceFallback, companyId: agent.companyId,
         issueId, runId: run.id, persistedExecutionWorkspaceId: persistedExecutionWorkspace?.id, issuesSvc });
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
@@ -3986,6 +3990,7 @@ export function heartbeatService(
         }));
       } catch (err) {
         await persistUsageCaptureFailure?.();
+        if (err instanceof NativeStartupCancelled) throw err;
         const agentDirectoryDeferral = await deferRunForBusyAgentDirectory(db, {
           run, error: err, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
           schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
@@ -4200,6 +4205,18 @@ export function heartbeatService(
                 ? outerErr.reason
                 : "adopted_runner_authentication_timeout",
           }).catch(() => undefined);
+      } else if (outerErr instanceof NativeStartupCancelled) {
+        const finishedAt = new Date();
+        const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
+          finishedAt, errorCode: outerErr.code, error: outerErr.message,
+          resultJson: { cancelledByActorType: "system",
+            ...(!nativeDispatchMayHaveStarted() ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } : {}) },
+        });
+        if (cancelled.updated) {
+          await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt, error: outerErr.message });
+          await releaseIssueExecutionAndPromote(cancelled.run!, { suppressImmediateRecovery: true });
+          await finalizeAgentStatus(run.agentId, "cancelled");
+        }
       } else if (outerErr instanceof StaleExecutionContinuationError) {
         // The queued continuation became obsolete before adapter dispatch.
         // Use cancellation settlement so wakeup, issue ownership, agent state,

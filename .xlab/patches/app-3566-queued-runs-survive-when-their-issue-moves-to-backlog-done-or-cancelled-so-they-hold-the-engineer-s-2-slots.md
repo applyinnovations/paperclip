@@ -1,6 +1,6 @@
 # Withdraw queued runs when their issue moves to backlog, done or cancelled
 
-- Branch: `APP-3566-queued-runs-survive-when-their-issue-moves-to-backlog-done-or-cancelled-so-they-hold-the-engineer-s-2-slots`
+- Branch: `APP-3566-queued-runs-survive-when-their-issue-moves-to-backlog-done-or-cancelled-so-they-hold-the-engineer-s-2-slots` ([APP-7075](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7075-native-run-whose-task-is-closed-during-startup-ends-failed-native_restart_recovery_blocked-instead-of-cancelled))
 - Upstream status: Not yet offered; generic bug fix, upstream candidate
 - Disposition: upstream-pr
 
@@ -28,3 +28,12 @@ changes, all in existing seams:
   already do). Later comments on a backlog task still do.
 
 No migration.
+
+APP-7075 extends withdrawal through native startup. The queue checks closed
+tasks even for plugin comments posted after closure. The heartbeat checks the
+execution owner after environment acquisition. The session checks again at
+admission, binding and first-turn submission. A bind denial ends the attempt
+without a transport retry. The control plane records cancellation and keeps
+the normal lease cleanup path. Closed tasks pause workspace stop verification
+and hide that hold until reopened. Saved evidence stays intact. The GitHub
+plugin cannot enforce these checks inside the heartbeat or session executor.

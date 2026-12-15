@@ -1,3 +1,4 @@
+import { readSystemRecovery } from "./system-recovery-state.js";
 import { isPreDispatchReviewWait, neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -708,7 +709,11 @@ export async function listExecutionBlockersForIssues(
     wakeupRows = fetchedWakeups;
   }
 
-  const actionIssueIds = [...actionByIssue.keys()];
+  const actionIssueIds = [...actionByIssue.keys()].filter(id => {
+    const issue = conversationByIssue.get(id);
+    return !issue || !["done", "cancelled"].includes(issue.status)
+      || readSystemRecovery(actionByIssue.get(id)?.evidence)?.phase !== "verify_execution";
+  });
   if (!actionIssueIds.length) return result;
   const knownActionsById = new Map([...actionByIssue.values()].map((action) => [action.id, action]));
   const savedIdsByIssue = new Map<string, Set<string>>();

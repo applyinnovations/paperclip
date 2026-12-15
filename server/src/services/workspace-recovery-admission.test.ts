@@ -2027,6 +2027,20 @@ describe("automatic retained workspace recovery", () => {
     return { ...prepared, held };
   }
 
+  it.each(["done", "cancelled"])("pauses stop verification and hides its hold while the task is %s", async status => {
+    const { f, cleanup } = await stoppedEvidenceFixture();
+    try {
+      await recoverRetainedWorkspace(f.input);
+      const held = readSystemRecovery((await action(f.actionId)).evidence)!;
+      expect(held.failure?.code).toBe("agent_stop_unconfirmed");
+      await db.update(issues).set({ status, conversationAgentId: null, conversationUserId: null, conversationState: null }).where(eq(issues.id, f.issueId));
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+      expect((await retainedWorkspaceCandidates(db)).map(row => row.action.id)).not.toContain(f.actionId);
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+      expect(await getExecutionBlocker(db, f.companyId, f.issueId)).not.toBeNull();
+    } finally { cleanup(); }
+  });
+
   it("advances saved workspace recovery on new Stop evidence after executor cleanup", async () => {
     const { f, original, reset, deps, control, execution } = await stoppedEvidenceFixture();
     try {

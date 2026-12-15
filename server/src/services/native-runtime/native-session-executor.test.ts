@@ -9372,6 +9372,17 @@ describe("native startup cancellation fence", () => {
     expect(state.execute).toHaveBeenCalledTimes(mode === "current" ? 1 : 0);
   });
 
+  it.each(["paperclip_runner_attachment_staging_not_authorized", "paperclip_runner_file_handoff_not_authorized"])(
+    "settles a session bind denial without scheduling a transport retry (%s)", async code => {
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      state.execute.mockReset().mockRejectedValueOnce(new Error(code));
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates), execution, runnerInstanceId: "startup-denied",
+      })).rejects.toMatchObject({ code: "issue_execution_lock_changed" });
+      expect(updates.filter(entry => entry.table === nativeRunFinalizations).at(-1)?.values)
+        .toMatchObject({ phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null });
+    });
+
   it.each(["startupCancellation", "nativeCancellation"])("does not submit a turn when %s arrives during session opening", async (marker) => {
     const resultJson: Record<string, unknown> = {};
     const cancel = vi.fn(() => ({ cleanup: Promise.resolve() }));

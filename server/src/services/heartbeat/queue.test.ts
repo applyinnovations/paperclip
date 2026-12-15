@@ -784,6 +784,21 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { ...f, source, lease, successor, deps, queue: createHeartbeatQueue(db, deps) };
   }
 
+  it("drops a native comment wake created after the task finished", async () => {
+    const f = await fixture("queued");
+    await db.update(issues).set({ status: "done", completedAt: new Date(), executionRunId: null }).where(eq(issues.id, f.issue.id));
+    const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorAgentId: f.agent.id, body: "PR merged" }).returning();
+    const [queued] = await db.update(heartbeatRuns).set({ createdAt: new Date(), responsibleUserId: "queue-test-user",
+      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_commented", wakeCommentId: comment.id } })
+      .where(eq(heartbeatRuns.id, f.run.id)).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue({ ...f.agent, adapterType: "paperclip_runner" });
+    expect(await createHeartbeatQueue(db, deps).claimQueuedRun(queued)).toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued.id)))[0])
+      .toMatchObject({ status: "cancelled", startedAt: null, errorCode: "issue_closed_before_start" });
+  });
+
   it.each([
     ["issue_continuation_needed", "cancelled"], ["issue_recovery_action_restored", "cancelled"], ["issue_children_completed", "cancelled"],
     ["issue_commented", "running"],

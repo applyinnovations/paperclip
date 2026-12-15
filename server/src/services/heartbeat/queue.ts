@@ -1069,15 +1069,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
-    if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason) && continuedIssueId
-      && runContext.onboardingCompletion !== true) {
+    const agent = await getAgent(run.agentId);
+    if (!agent) {
+      await cancelRunInternal(
+        run.id,
+        "Cancelled because the agent no longer exists",
+      );
+      return null;
+    }
+    // A plugin comment can be queued even after the closing transition.
+    // Include native wakes here so the comment bypass cannot admit stale work.
+    const nativeStartup = !run.startedAt && (agent.adapterType === "paperclip_runner" || run.runtimeMode === "native");
+    if (continuedIssueId && runContext.onboardingCompletion !== true &&
+        (nativeStartup || (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason)))) {
       const [target] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
         .where(and(eq(issues.companyId, run.companyId), eq(issues.id, continuedIssueId)));
       const closedTask = Boolean(target && ["done", "cancelled"].includes(target.status));
       // Dropped quietly: the run is cancelled before it started and its wake is
       // skipped, the same as a continuation whose task closed. Nothing failed.
       const outcome = closedTask ? CLOSED_TASK_CONTINUATION
-        : target && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
+        : target && systemContinuationReason && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
           && await recoveryRunNoLongerNeeded(run, continuedIssueId, target) ? RECOVERY_NO_LONGER_NEEDED : null;
       if (outcome) {
         const closed = await cancelClosedTaskContinuation(run, continuedIssueId, outcome);
@@ -1133,14 +1144,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
-    const agent = await getAgent(run.agentId);
-    if (!agent) {
-      await cancelRunInternal(
-        run.id,
-        "Cancelled because the agent no longer exists",
-      );
-      return null;
-    }
     // Keep accepted work in the durable queue until setup completes.
     if (isAgentAwaitingSetup(agent)) return null;
     const invokability = companyAgents

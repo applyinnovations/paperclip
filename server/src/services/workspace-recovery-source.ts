@@ -2,7 +2,7 @@ import { hasMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-mi
 import { nativeEffectiveRunTerminalStateSql } from "./native-runtime/native-accepted-outcome.js";
 import { retiredReusableLeasePredecessors } from "./environment-lease-handoff.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
@@ -27,6 +27,14 @@ export function workspaceSourceBindingFailure(reason: WorkspaceSourceVerificatio
 
 export class WorkspaceSourceInspectionLimit extends Error {}
 
+// Pause stop verification while the task is closed. Keep the evidence so a
+// reopen still requires stop proof before another writer can take the files.
+export function workspaceVerificationEligible() {
+  return sql`(${issueRecoveryActions.evidence}#>>'{systemRecovery,phase}' is distinct from 'verify_execution'
+    or not exists (select 1 from ${issues} where ${issues.companyId} = ${issueRecoveryActions.companyId}
+      and ${issues.id} = ${issueRecoveryActions.sourceIssueId} and ${issues.status} in ('done', 'cancelled')))`;
+}
+
 // A resolved hold that a sibling's save settled has nothing left to recover,
 // so it is never selected again, even when it names a historical source.
 export function workspaceRecoverySourceEligible(includeCompleted = false) {
@@ -43,6 +51,7 @@ export function workspaceRecoverySourceEligible(includeCompleted = false) {
         and ${issueRecoveryActions.evidence}#>>'{historicalWorkspaceSource,runId}' = ${heartbeatRuns.id}::text))))`;
   return and(
     sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+    workspaceVerificationEligible(),
     includeCompleted ? sql`(${actionEligible} or ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete')` : actionEligible,
     sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issueRecoveryActions.sourceIssueId}::text`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,sourceRunId}' = ${heartbeatRuns.id}::text`,

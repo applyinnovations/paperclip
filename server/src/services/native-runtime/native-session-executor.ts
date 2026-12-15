@@ -1,3 +1,4 @@
+import { assertNativeStartupAuthority, nativeBindCancellation } from "./native-startup-authority.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
@@ -11471,7 +11472,9 @@ export async function executePaperclipNativeSession(input: {
       }
       return preparedInput;
     };
-    const stageAttachments = () => createRunPreparationTiming(runId, "native.controller")("attachment_staging", prepareAttachments);
+    // Eager attachment staging can fail before the session owns a coordinator.
+    const stageAttachments = () => createRunPreparationTiming(runId, "native.controller")("attachment_staging", prepareAttachments)
+      .catch(error => { throw nativeBindCancellation(error) ?? error; });
     return needsWarmRetirement
       ? await executePaperclipNativeSessionWithinScope(input, stageAttachments, false, ownDiagnosticLease)
       : await executePaperclipNativeSessionWithinScope(await stageAttachments(), undefined, false, ownDiagnosticLease);
@@ -13424,16 +13427,23 @@ async function executePaperclipNativeSessionAttempt(
             // A swarm turn's instruction is only the user's recorded request:
             // no wake attachments, queued messages or handoff text join it.
             prepareWakeAttachmentPrompt: isAntigravitySwarmExecution(input.execution) ? undefined : input.prepareAttachmentPrompt,
-            getFirstTurnQueuedInput: () => isAntigravitySwarmExecution(input.execution) ? Promise.resolve(null) : claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
-              logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
-              return null;
-            }),
+            getFirstTurnQueuedInput: async () => {
+              const queued = isAntigravitySwarmExecution(input.execution) ? null
+                : await claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
+                  logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
+                  return null;
+                });
+              // Staging may have outlived the task. Check again immediately before turn.start.
+              await assertNativeStartupAuthority(input.db, input.execution.binding);
+              return queued;
+            },
             getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
               companyId: input.execution.binding.companyId,
               runId: input.execution.binding.runId,
               issueId: input.execution.binding.issueId,
             }),
             onSessionAdmission: async () => {
+              if (!input.restartRecovery) await assertNativeStartupAuthority(input.db, input.execution.binding);
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // Invalidate prior stop evidence before a backend can spawn.
               await appendHeartbeatRunEvent(input.db, {
@@ -13796,6 +13806,7 @@ async function executePaperclipNativeSessionAttempt(
                   if (session.detachControllerForRestart) await detachActiveNativeSessionForRestart(active);
                   throw new NativeControllerDetachedForRestartError();
                 }
+                if (!input.restartRecovery) await assertNativeStartupAuthority(input.db, input.execution.binding);
                 try {
                   const admissionVerified = await recordNativeProviderPackAdmission(input.db, {
                     session,
@@ -13822,6 +13833,7 @@ async function executePaperclipNativeSessionAttempt(
                 try {
                   await admissionBackend?.providerAdmissionPersisted?.(active.admissionAbort!.signal);
                 } catch (admissionError) {
+                  if (nativeBindCancellation(admissionError)) throw admissionError;
                   if (active.cancelRequested || active.admissionAbort!.signal.aborted
                     || admissionBackend?.providerTurnNeverIssued?.() !== true) throw admissionError;
                   const beforeTurn = new NativeFailedBeforeProviderTurnError(sandboxProviderLeaseId(input.runnerExecutionTarget), admissionError);
@@ -14049,7 +14061,8 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
       }
-      const preTurnPluginFailureCode = turnStartedAtMs === null
+      const bindCancellation = turnStartedAtMs === null ? nativeBindCancellation(error) : null;
+      const preTurnPluginFailureCode = bindCancellation ? "native_retry_cancelled" : turnStartedAtMs === null
         ? (isRunnerRevisionMismatch(error)
           ? RUNNER_REVISION_MISMATCH_CODE
           : (findRetryableWorkspaceStorageSetupCode(error) ?? findPermanentWorkspaceProviderFailureCode(error)))
@@ -14085,7 +14098,8 @@ async function executePaperclipNativeSessionAttempt(
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
         await trace.finish("ok");
-        throw error;
+        if (bindCancellation && !settled) throw new NativeControllerDetachedForRestartError();
+        throw bindCancellation ?? error;
       }
       if (
         error instanceof NativeResultPendingFinalizationError ||

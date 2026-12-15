@@ -1,3 +1,5 @@
+import { eq } from "drizzle-orm";
+import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
@@ -11,7 +13,9 @@ import {
   createDb,
   environments,
   executionWorkspaces,
+  heartbeatRuns,
   issues,
+  nativeRunFinalizations,
   plugins,
   projects,
   projectWorkspaces,
@@ -143,7 +147,8 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     await expect(stat(pluginOnlyCwd)).rejects.toMatchObject({ code: "ENOENT" });
   }, 20_000);
 
-  it("allows Cloud starter-trial agents through plugin Runner heartbeat admission with proxy settings while still refusing preconfigured home", async () => {
+  it.each(["open", "cancelled during environment.acquire", "ownership transferred"] as const)(
+    "checks plugin Runner admission for a Cloud starter-trial task (%s)", async scenario => {
     const companyId = randomUUID();
     const userId = randomUUID();
     const environmentId = randomUUID();
@@ -183,7 +188,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
         workspaceProvider: { modes: ["shared_workspace", "isolated_workspace", "operator_branch"], strategies: ["project_primary", "git_worktree"] },
         entrypoints: { worker: "worker.js" },
         environmentDrivers: [{ driverKey: "tasks", displayName: "Tasks", supportsTasks: true, warmTaskVersion: 1, configSchema: { type: "object" } }] } });
-    await db.insert(environments).values({ id: environmentId, name: "Trial Tasks Env", driver: "plugin", status: "active",
+    await db.insert(environments).values({ id: environmentId, name: `Trial Tasks Env ${environmentId}`, driver: "plugin", status: "active",
       config: { pluginKey, driverKey: "tasks", driverConfig: {} } });
     await db.insert(agents).values([
       {
@@ -220,7 +225,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
         originKind: "onboarding_first_task",
         assigneeAgentId: trialAgentId,
         issueNumber: 1,
-        identifier: "TT-1",
+        identifier: `TT${companyId.slice(0, 4).toUpperCase()}-1`,
       },
       {
         id: preconfiguredIssueId,
@@ -229,7 +234,7 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
         status: "in_progress",
         assigneeAgentId: preconfiguredAgentId,
         issueNumber: 2,
-        identifier: "TT-2",
+        identifier: `TT${companyId.slice(0, 4).toUpperCase()}-2`,
       },
     ]);
 
@@ -245,10 +250,22 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
     setDefaultCloudTrialInferenceController(trialController);
 
     try {
+      const successorId = randomUUID();
       // 1. Eligible starter-trial agent passes plugin Runner admission and reaches execution with proxy env injected.
       const callEligible = vi.fn(async (_id: string, method: string) => {
         if (method === "workspaceOperation") return { workspacePath: pluginOnlyCwd };
-        if (method === "environmentAcquireLease") return { providerLeaseId: "trial-lease-1", metadata: { remoteCwd: "/workspace/trial" } };
+        if (method === "environmentAcquireLease") {
+          if (scenario !== "open") {
+            if (scenario === "ownership transferred") {
+              await db.insert(heartbeatRuns).values({ id: successorId, companyId, agentId: trialAgentId, issueId, status: "succeeded" });
+            }
+            await db.update(issues).set(scenario === "ownership transferred"
+              ? { executionRunId: successorId }
+              : { status: "cancelled", cancelledAt: new Date(), executionRunId: null })
+              .where(eq(issues.id, issueId));
+          }
+          return { providerLeaseId: "trial-lease-1", metadata: { remoteCwd: "/workspace/trial" } };
+        }
         if (method === "environmentReleaseLease") return undefined;
         throw new Error(`Unexpected task provider call: ${method}`);
       });
@@ -276,6 +293,18 @@ describeEmbeddedPostgres("heartbeat plugin environments", () => {
       }, { timeout: 10_000 });
       await heartbeatEligible.drainActiveRunExecutions();
       const finishedEligible = await heartbeatEligible.getRun(eligibleRun!.id);
+      if (scenario !== "open") {
+        expect(callEligible.mock.calls.some(([, method]) => method === "environmentAcquireLease")).toBe(true);
+        expect(finishedEligible).toMatchObject({ status: "cancelled", scheduledRetryAt: null,
+          resultJson: { cancellation: { expected: true, source: "control_plane" } },
+          errorCode: scenario === "ownership transferred" ? "issue_execution_lock_changed" : "issue_closed_before_start" });
+        expect(enteredEligible).not.toHaveBeenCalled();
+        const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(task.executionRunId).toBe(scenario === "ownership transferred" ? successorId : null);
+        expect(await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, eligibleRun!.id))).toEqual([]);
+        expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+        return;
+      }
       // Must NOT fail with configuration_incomplete / ai_connection_required; reaches execution with proxy settings.
       expect(finishedEligible?.errorCode).not.toBe("configuration_incomplete");
       expect(prepareSpy).toHaveBeenCalledOnce();
