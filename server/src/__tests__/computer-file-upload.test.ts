@@ -1,3 +1,5 @@
+import { downloadAuditRoutes } from "../middleware/download-audit.js";
+import { logger } from "../middleware/logger.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
@@ -206,6 +208,7 @@ describe("computer file upload routes", () => {
       downloadGrantSecret: "test-computer-upload-secret-0123456789abcdef",
     });
 
+    app.use(downloadAuditRoutes());
     app.use("/api", computerTransferDownloadRoutes(uploadService, activeStorage));
     app.use((req, _res, next) => {
       (req as unknown as { actor: Record<string, unknown> }).actor = currentActor;
@@ -510,10 +513,16 @@ describe("computer file upload routes", () => {
     expect(missingAgent.body).toEqual(crossCompany.body);
 
     // Download endpoint rejects unauthenticated / invalid bearer tokens
+    const warn = vi.spyOn(logger, "warn");
     const badDownload = await request(baseUrl)
       .get("/api/computer-transfers/00000000-0000-4000-8000-000000000000/content")
       .set("authorization", "Bearer invalid-token");
     expect(badDownload.status).toBe(404);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      objectType: "computer_transfer", authSource: "computer_grant", status: 404, outcome: "denied", bytes: 0,
+    }), "download audited");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("invalid-token");
+    warn.mockRestore();
   });
 
   it("rejects agents without a Paperclip Computer environment", async () => {

@@ -1,3 +1,4 @@
+import { captureDownload } from "./capture-download.js";
 import { Readable, type Stream } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -158,6 +159,7 @@ function loadRouteModules() {
 async function createApp(storage: StorageService, options?: { companyIds?: string[]; source?: string }) {
   const [{ errorHandler }, { issueRoutes }] = await loadRouteModules();
   const app = express();
+  app.use((await import("../middleware/download-audit.js")).downloadAuditRoutes());
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).actor = {
@@ -656,18 +658,26 @@ describe("issue attachment routes", () => {
   });
 
   it("serves video attachments inline with byte-range support", async () => {
+    const companyId = "22222222-2222-4222-8222-222222222222";
+    mockIssueService.getById.mockResolvedValueOnce({ ...await mockIssueService.getById(), companyId });
     const storage = createStorageService(Buffer.from("abcdef"));
     mockIssueService.getAttachmentById.mockResolvedValue({
       ...makeAttachment("video/mp4", "clip.mp4"),
-      byteSize: 6,
+      companyId, byteSize: 6,
     });
 
     const app = await createApp(storage);
+    const checkDownload = await captureDownload();
     const res = await request(app)
       .get("/api/attachments/attachment-1/content")
       .set("Range", "bytes=1-3");
 
     expect(res.status).toBe(206);
+    checkDownload({
+      objectType: "issue_attachment", objectId: "attachment-1", companyId,
+      actorType: "board", actorId: "local-board", bytes: 3, range: true,
+      issueId: "11111111-1111-4111-8111-111111111111",
+    }, ["clip.mp4", "abcdef"]);
     expect(res.headers["content-type"]).toContain("video/mp4");
     expect(res.headers["accept-ranges"]).toBe("bytes");
     expect(res.headers["content-range"]).toBe("bytes 1-3/6");
@@ -675,7 +685,7 @@ describe("issue attachment routes", () => {
     expect(res.headers["content-disposition"]).toBe('inline; filename="clip.mp4"');
     expect(Buffer.from(res.body).toString("utf8")).toBe("bcd");
     expect(storage.getObject).toHaveBeenCalledWith(
-      "company-1",
+      companyId,
       "issues/issue-1/clip.mp4",
       { range: { start: 1, end: 3 } },
     );

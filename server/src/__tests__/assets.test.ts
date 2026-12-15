@@ -1,3 +1,4 @@
+import { captureDownload } from "./capture-download.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import { Readable } from "node:stream";
@@ -95,6 +96,7 @@ function createStorageService(contentType = "image/png"): TestStorageService {
 async function createApp(storage: ReturnType<typeof createStorageService>) {
   const { assetRoutes } = await vi.importActual<typeof import("../routes/assets.js")>("../routes/assets.js");
   const app = express();
+  app.use((await import("../middleware/download-audit.js")).downloadAuditRoutes());
   app.use((req, _res, next) => {
     req.actor = {
       type: "board",
@@ -423,13 +425,18 @@ describe("GET /api/assets/:assetId/content", () => {
 
   it("reads only the requested storage range for a large asset", async () => {
     const storage = createStorageService("text/plain");
-    getAssetByIdMock.mockResolvedValue({ ...createAsset(), contentType: "text/plain", byteSize: 10 * 1024 * 1024 });
+    getAssetByIdMock.mockResolvedValue({ ...createAsset(), companyId: "11111111-1111-4111-8111-111111111111", contentType: "text/plain", byteSize: 10 * 1024 * 1024 });
     vi.mocked(storage.getObject).mockImplementation(async (_company, _key, options) => {
       expect(options).toEqual({ range: { start: 8192, end: 12288 } });
       return { stream: Readable.from(Buffer.alloc(4097, 65)), contentLength: 4097 };
     });
+    const checkDownload = await captureDownload();
     const res = await requestApp(await createApp(storage), baseUrl => request(baseUrl).get("/api/assets/asset-1/content").set("Range", "bytes=8192-12288"));
     expect(res.status).toBe(206);
+    checkDownload({
+      objectType: "asset", objectId: "asset-1", companyId: "11111111-1111-4111-8111-111111111111",
+      actorType: "board", actorId: "user-1", bytes: 4097, range: true,
+    }, ["logo.png", "AAAA"]);
     expect(res.headers["content-range"]).toBe("bytes 8192-12288/10485760");
     expect(res.headers["content-length"]).toBe("4097");
     expect(res.text).toBe("A".repeat(4097));

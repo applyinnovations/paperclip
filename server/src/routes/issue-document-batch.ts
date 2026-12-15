@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import type { Request, Response, Router } from "express";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
@@ -90,6 +91,7 @@ export function registerIssueDocumentBatchRoute(router: Router, db: Db, options:
       if (includeBody) {
         await options.recordReads(req, readable.filter(issue => byIssueId.has(issue.id)));
       }
+      describeDownload(res, { objectCount: docs.length });
       res.type("json").send(parts.join("") + "]}");
     } finally { settle(); }
   });
