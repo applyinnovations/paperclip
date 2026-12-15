@@ -1,3 +1,5 @@
+import { describeDownload } from "../middleware/download-context.js";
+import { loggableUuid, loggableOpaqueId } from "../middleware/loggable-id.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -98,6 +100,7 @@ import {
   validateExecutionReconciliation,
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
+import { retryChatRetryPreparationContention } from "../services/chat-channels/prepare-retry-contention.js";
 import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
@@ -3910,21 +3913,7 @@ const TASK_RETRY_ANSWER_ADMISSION_WAIT_MS = 5_000;
 // decision.explanation. Allowed decisions log nothing.
 export const TASKS_ASSIGN_DENIED_EVENT = "authz.tasks_assign.denied";
 
-const LOGGABLE_OPAQUE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
-// Ids in the assignment scope can come from the request (assigneeUserId and
-// some assigneeAgentId inputs are unvalidated strings), and actor.runId is
-// copied verbatim from X-Paperclip-Run-Id for agent keys. Only well-formed ids
-// enter the security event; anything else is logged as null.
-export function loggableUuid(value: string | null | undefined): string | null {
-  if (typeof value !== "string" || value !== value.trim() || !isUuidLike(value)) return null;
-  return value;
-}
-
-export function loggableOpaqueId(value: string | null | undefined): string | null {
-  if (typeof value !== "string" || !LOGGABLE_OPAQUE_ID_RE.test(value)) return null;
-  return value;
-}
+export { loggableUuid, loggableOpaqueId };
 
 function logTasksAssignDenied(
   actor: Request["actor"],
@@ -11232,9 +11221,14 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
-      const postCommitActivityPublications: ActivityPublication[] = [];
-      const postCommitIssueActions: IssuePostCommitAction[] = [];
-      const result = await db.transaction(async (tx) => {
+      const {
+        result,
+        postCommitActivityPublications,
+        postCommitIssueActions,
+      } = await retryChatRetryPreparationContention(async () => {
+        const postCommitActivityPublications: ActivityPublication[] = [];
+        const postCommitIssueActions: IssuePostCommitAction[] = [];
+        const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
           .from(issueRows)
@@ -11787,6 +11781,12 @@ export function issueRoutes(
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
         return { issue, recoveryAction, chatRetry };
+        });
+        return {
+          result,
+          postCommitActivityPublications,
+          postCommitIssueActions,
+        };
       });
       if (result.replayed) {
         res.json({
@@ -12066,6 +12066,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const keyParsed = issueDocumentKeySchema.safeParse(
       String(req.params.key ?? "")
@@ -12088,6 +12089,7 @@ export function issueRoutes(
       return;
     }
     await recordAgentChildTaskRead(db, req, issue);
+    describeDownload(res, { objectId: doc.id });
     if (!shouldIncludeDocumentAnnotations(req)) {
       res.json(doc);
       return;
@@ -12855,6 +12857,7 @@ export function issueRoutes(
   router.get("/issues/:id/documents/:key/revisions/:revisionId", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const key = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     const revisionId = z.string().uuid().safeParse(req.params.revisionId);
@@ -21132,6 +21135,7 @@ export function issueRoutes(
       "Issue not found",
     );
     if (!issue) return;
+    describeDownload(res, { issueId: issue.id });
     if (req.actor.type !== "board") {
       res
         .status(403)
@@ -21166,6 +21170,7 @@ export function issueRoutes(
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
       includePayload: parseBooleanQuery(req.query.includePayload),
     });
+    describeDownload(res, { objectCount: traces.length });
     res.json(traces);
   });
 
@@ -21181,6 +21186,7 @@ export function issueRoutes(
       parseBooleanQuery(req.query.includePayload) ||
       req.query.includePayload === undefined;
     const trace = await feedback.getFeedbackTraceById(traceId, includePayload);
+    if (trace) describeDownload(res, { companyId: trace.companyId, issueId: trace.issueId });
     if (!trace || !actorCanAccessCompany(req, trace.companyId)) {
       res.status(404).json({ error: "Feedback trace not found" });
       return;
@@ -21197,6 +21203,7 @@ export function issueRoutes(
       return;
     }
     const bundle = await feedback.getFeedbackTraceBundle(traceId);
+    if (bundle) describeDownload(res, { companyId: bundle.companyId, issueId: bundle.issueId });
     if (!bundle || !actorCanAccessCompany(req, bundle.companyId)) {
       res.status(404).json({ error: "Feedback trace not found" });
       return;
@@ -22704,6 +22711,7 @@ export function issueRoutes(
       "Attachment not found",
     );
     if (!attachment) return;
+    describeDownload(res, { issueId: attachment.issueId });
     const issue = await svc.getById(attachment.issueId);
     if (!issue) {
       res.status(404).json({ error: "Issue not found" });

@@ -1,3 +1,4 @@
+import { describeDownload } from "../../middleware/download-context.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { and, eq, isNull } from "drizzle-orm";
@@ -120,7 +121,15 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
     res.set("Cache-Control", "no-store");
     const match = /^Bearer ([A-Za-z0-9_-]{44,1024})$/.exec(req.get("Authorization") ?? "");
     const claims = match && verifyRunnerAttachmentGrant(match[1]!, env);
-    if (!claims) { res.status(404).end(); return; }
+    if (!claims) {
+      describeDownload(res, { denied: true });
+      res.status(404).end();
+      return;
+    }
+    describeDownload(res, {
+      companyId: claims.companyId, objectId: claims.attachmentId, issueId: claims.issueId,
+      runId: claims.runId, agentId: claims.agentId,
+    });
     try {
       const source = await authorizedSource(db, claims);
       if (!source || source.contentType !== claims.contentType || source.byteSize !== claims.byteSize
@@ -137,6 +146,7 @@ export function runnerAttachmentDownloadRoutes(db: Db, storage: StorageService, 
       if (!current || current.objectKey !== source.objectKey || current.byteSize !== claims.byteSize
         || current.contentType !== claims.contentType || current.sha256.toLowerCase() !== claims.sha256
         || Date.now() >= claims.expiresAt) {
+        describeDownload(res, { denied: Date.now() >= claims.expiresAt });
         res.status(404).end();
         return;
       }

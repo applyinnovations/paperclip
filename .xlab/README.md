@@ -513,6 +513,15 @@ What it does, so nobody has to:
 - Links the toolchain's `libstdc++` beside embedded Postgres' bundled ICU, as
   `ci.sh` does. Agent images ship nix-ld at the FHS loader path, so the
   Postgres binaries start as an ordinary user.
+- Restores the per-base-commit server TypeScript layer cache
+  (`server/node_modules/.cache/paperclip-typecheck/`, `.tsbuildinfo` + `dts/`
+  declarations, ~2.8 MiB zstd-compressed) from local cache or niks3 via
+  `.xlab/typecheck_cache.sh restore --fallback-ok` (substitute-only, walking up
+  to 10 first-parent ancestors of the merge base; set `XLAB_TYPECHECK_CACHE=0`
+  to bypass), skips the duplicate `@paperclipai/paperclip-runner
+  build:typescript` when `pr-check` prep just built it, and runs
+  `server/scripts/typecheck-layers.mjs --checkers 2` when cgroup memory is
+  `>= 10 GiB` (keeping `--singleThreaded` below 10 GiB; APP-4905).
 - Runs tests and typechecks with a clean environment (toolchain, cache and
   locale variables only), as on upstream's runners. Agent sandboxes export
   provider variables set to empty strings (`OPENAI_BASE_URL=` makes

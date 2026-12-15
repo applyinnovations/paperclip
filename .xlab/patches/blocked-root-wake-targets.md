@@ -1,6 +1,6 @@
 # Blocked roots name their wake target: `unblockDescriptor.wakeTarget`, prose-only self-wait guard, and dead-root metrics
 
-- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`
+- Branch: `APP-6686-build-unblockdescriptor-wake-targets-prose-wait-guard-and-dead-root-metrics-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic blocked-issue liveness behaviour with no deployment knowledge; additive optional field in an existing jsonb column
 
@@ -33,3 +33,9 @@ ever wake it, and the issue aged silently.
   debounced `blocked_roots_without_wake_target_burst` warn log (once per 30
   minutes per company, or at once when the set of roots grows).
   `paperclip_issues_blocked_by_attention` is unchanged.
+
+The issue monitor normalizes its timestamp during validation. Public MCP
+discovery and API search now render the input schema so that this transform
+cannot break the tool catalog. The issue detail fixture includes both
+`hasWakeTarget` and `wakeTargetKind`. The CI test map covers the catalog
+and the exact response when the corresponding sources change.

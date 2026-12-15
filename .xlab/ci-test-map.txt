@@ -16,6 +16,17 @@
 # Keep a rule to the suites that exercise the decision and mind the cost:
 # the rule below adds 37 files, about 4 minutes (upstream timings).
 
+# A new issue field can change the detail response and the MCP input catalog.
+server/src/services/issues.ts server/src/routes/issues.ts server/src/__tests__/fixtures/issue-detail-response.json -> server/src/__tests__/issue-detail-statements.test.ts
+packages/shared/src/validators/issue.ts server/src/routes/public-mcp.ts server/src/services/public-mcp/capabilities.ts server/src/services/public-mcp/expanded-capabilities.ts -> server/src/__tests__/public-mcp.test.ts
+
+# The recovery owner and the original failure determine who may resume a task.
+server/src/services/recovery/paused-owner-delegate.ts server/src/services/recovery/service.ts server/src/services/recovery/stranded-notice.ts -> server/src/__tests__/issue-recovery-actions.test.ts server/src/__tests__/paused-owner-recovery-delegate.test.ts
+server/src/services/continuation-cause.ts server/src/services/native-interruption-continuation.ts server/src/services/provider-artifact-wait.ts server/src/services/provider-artifact-recovery.ts server/src/services/fresh-continuation-fallback.ts -> server/src/services/fresh-continuation-fallback.test.ts server/src/services/provider-artifact-wait.test.ts server/src/services/continuation-cause.test.ts
+
+# Dot runner receipts can be pending when the operation first returns.
+server/src/services/dot-runner-broker.ts -> server/src/__tests__/dot-runner.test.ts
+
 # Manual checks and passive runner events share a durable quota history.
 server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
 server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts

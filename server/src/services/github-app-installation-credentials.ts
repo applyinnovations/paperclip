@@ -195,6 +195,10 @@ export function createGitHubAppInstallationTokenSource(deps: {
         },
       };
     },
+    /** Whether an App installation is configured for this company. Never contacts GitHub. */
+    configured(companyId: string): boolean {
+      return appFor(companyId).status === "found";
+    },
     /** Drop cached tokens, e.g. after GitHub rejects one: every profile of one company, or all. */
     invalidate(companyId?: string) {
       for (const [key, state] of states) {

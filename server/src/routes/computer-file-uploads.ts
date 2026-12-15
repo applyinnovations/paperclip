@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { Router, type Request } from "express";
 import { pipeline } from "node:stream/promises";
 import type { Db } from "@paperclipai/db";
@@ -44,11 +45,13 @@ export function computerTransferDownloadRoutes(
     const match = /^Bearer ([A-Za-z0-9_-]{44,2048})$/.exec(req.get("Authorization") ?? "");
     const grant = match ? uploadService.verifyLocalDownloadGrant(transferId, match[1]!) : null;
     if (!grant) {
+      describeDownload(res, { denied: true });
       res.status(404).end();
       return;
     }
 
     try {
+      describeDownload(res, { companyId: grant.companyId });
       const object = await storageService.getObject(grant.companyId, grant.objectKey);
       res.set("Content-Type", object.contentType ?? "application/octet-stream");
       if (object.contentLength !== undefined) {

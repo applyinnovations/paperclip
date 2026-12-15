@@ -32,7 +32,8 @@ export type RuntimeProviderAccess =
 export type RuntimeProviderAccessDeps = {
   runMcpServers?: () => readonly RunMcpServerConfig[];
   runMcpTokens?: { get(server: RunMcpServerConfig): Promise<{ token: string } | { reason: string }> };
-  githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">;
+  githubApp?: Pick<ReturnType<typeof githubAppInstallationTokenSource>, "resolve">
+    & Partial<Pick<ReturnType<typeof githubAppInstallationTokenSource>, "configured">>;
   githubSecrets?: { getByName(companyId: string, name: string): Promise<unknown> };
 };
 
@@ -72,18 +73,38 @@ export async function findRuntimeProviderAccess(
       if ("token" in token) return { kind: "run_mcp_server", serviceSlug, serverName: server.name };
     }
   }
-  if (serviceSlug === "github") {
-    // Every profile: a run identity context replaces runtime selection, and its
-    // export policy can deny credentials the App could still mint.
-    const identity = await runIdentityContextGitHubRoute(db, input);
-    if (identity === "denied") return null;
-    const profile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
-    // Down-scoped profiles only ever use the App.
-    if (profile === "write" && !await githubAppIsSelectedForWrite(db, identity ?? input, deps)) return null;
-    const app = await (deps.githubApp ?? githubAppInstallationTokenSource()).resolve(input.companyId, { profile });
-    if (app.status === "available") return { kind: "github_app", serviceSlug: "github" };
+  if (serviceSlug === "github" && (await findOperatorGitHubAppRoute(db, input, deps))?.tokenAvailable) {
+    return { kind: "github_app", serviceSlug: "github" };
   }
   return null;
+}
+
+/**
+ * The company's operator GitHub App is the GitHub route runtime selects for
+ * this agent: it is configured for the company and no personal or dedicated
+ * managed GitHub identity or company token secret comes first. Unlike
+ * `findRuntimeProviderAccess`, a configured App counts even when it cannot
+ * mint an installation token right now, so a transient GitHub or key fault is
+ * reported as a tooling fault, never as a reason to ask for a personal token.
+ */
+export async function findOperatorGitHubAppRoute(
+  db: Db,
+  input: { companyId: string; agentId: string; responsibleUserId?: string | null; runId?: string | null },
+  deps: RuntimeProviderAccessDeps = defaultDeps ?? {},
+): Promise<{ tokenAvailable: boolean } | null> {
+  // Non-minting and DB-free, so a company without the App never queries the run.
+  const source = deps.githubApp ?? githubAppInstallationTokenSource();
+  if (source.configured && !source.configured(input.companyId)) return null;
+  // Every profile: a run identity context replaces runtime selection, and its
+  // export policy can deny credentials the App could still mint.
+  const identity = await runIdentityContextGitHubRoute(db, input);
+  if (identity === "denied") return null;
+  const profile = await agentGitHubTokenProfile(db, input.companyId, input.agentId);
+  // Down-scoped profiles only ever use the App.
+  if (profile === "write" && !await githubAppIsSelectedForWrite(db, identity ?? input, deps)) return null;
+  const app = await source.resolve(input.companyId, { profile });
+  if (app.status === "not_applicable") return null;
+  return { tokenAvailable: app.status === "available" };
 }
 
 /**
@@ -145,7 +166,21 @@ export function runtimeProviderAccessDescription(access: RuntimeProviderAccess, 
 
 /** Agent-facing guidance: the provider is connected, so a failure is not a missing connection. */
 export function runtimeProviderAccessInstruction(access: RuntimeProviderAccess, serviceName: string) {
+  if (access.kind === "github_app") return operatorGitHubAppInstruction({ tokenAvailable: true }, serviceName);
   return `${runtimeProviderAccessDescription(access, serviceName)} Do not ask the user to connect it and do not request `
     + `a provider choice. If a ${serviceName} call failed, treat it as a runtime, MCP or credential fault: retry once, `
     + `then report the exact error on the task instead of requesting a connection.`;
+}
+
+/** Agent-facing guidance when the operator GitHub App is the company's GitHub route. */
+export function operatorGitHubAppInstruction(route: { tokenAvailable: boolean }, serviceName = "GitHub") {
+  return (route.tokenAvailable
+    ? `${runtimeProviderAccessDescription({ kind: "github_app", serviceSlug: "github" }, serviceName)}`
+    : `${serviceName} is managed for this company through the operator GitHub App; git and gh in your runs use it. `
+      + "The App could not issue an installation token just now.")
+    + ` Do not ask the board or the user to connect ${serviceName}, for a personal GitHub access token (PAT), or for `
+    + `a provider choice. If a ${serviceName}, git or gh call failed, treat it as a runtime, MCP or credential fault: `
+    + "retry once, then report the exact error on the task. If git or gh authentication still fails in your sandbox, "
+    + "block this task on a tooling issue for whoever maintains your runtime tooling (for example your CTO), "
+    + "never on a request for a personal token.";
 }

@@ -504,6 +504,19 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             pkg.write_text(json.dumps({"scripts": {"build": "tsc"}}), encoding="utf-8")
             self.assertIsNone(ci_scope.server_fast_build_command(pkg))
 
+    def test_server_fast_typecheck_command_strips_runner_and_plugin_sdk_prep(self):
+        cmd = ci_scope.server_fast_typecheck_command()
+        self.assertIsNotNone(cmd)
+        self.assertEqual(cmd, "node scripts/typecheck-layers.mjs")
+        self.assertNotIn("build:typescript", cmd)
+        self.assertNotIn("ensure-build-deps", cmd)
+
+    def test_server_fast_typecheck_command_falls_back_when_prefix_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = pathlib.Path(tmp) / "package.json"
+            pkg.write_text(json.dumps({"scripts": {"typecheck": "tsc --noEmit"}}), encoding="utf-8")
+            self.assertIsNone(ci_scope.server_fast_typecheck_command(pkg))
+
 
 if __name__ == "__main__":
     unittest.main()

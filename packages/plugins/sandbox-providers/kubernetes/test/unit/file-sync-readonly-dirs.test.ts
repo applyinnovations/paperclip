@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { performSyncIn, type PodStreamExec } from "../../src/file-sync.js";
+import { extractOverReadOnlyDirsScript } from "../../src/file-sync-readonly-dirs.js";
 
 // APP-4283: a directory syncIn into a sandbox that a previous syncIn already
 // populated must not fail on read-only directories, and must leave directories
@@ -159,5 +160,118 @@ describe("kubernetes directory syncIn over read-only directories", () => {
     expect(await modeOf(path.join(target, "local"))).toBe(0o555);
     expect(await modeOf(path.join(target, "scripts"))).toBe(0o555);
     expect(await modeOf(target)).toBe(0o555);
+  });
+
+  it("does not follow directory-to-symlink replacements when extract fails", async () => {
+    const remoteDir = await makeTmp("k8s-sandbox-");
+    const outsideDir = await makeTmp("k8s-outside-");
+    const host = await makeTmp("k8s-host-");
+    const target = path.join(remoteDir, "skills", "new-secret");
+    const skill = await makeSkill(host, "v1");
+    await syncSkill(skill, target, remoteDir);
+
+    await fs.chmod(outsideDir, 0o755);
+    const insideSibling = path.join(target, "inside_sibling");
+    await fs.mkdir(insideSibling);
+    await fs.chmod(insideSibling, 0o755);
+
+    // Pre-existing empty read-only dirs in the target that the archive replaces
+    // with symlinks (pointing outside the target and to an inside sibling dir)
+    // before hitting a file/non-empty-dir conflict on zzz_blocker.
+    await fs.mkdir(path.join(target, "aaa_old"));
+    await fs.chmod(path.join(target, "aaa_old"), 0o555);
+    await fs.mkdir(path.join(target, "aaa_old_inside"));
+    await fs.chmod(path.join(target, "aaa_old_inside"), 0o555);
+    await fs.mkdir(path.join(target, "local"));
+    await fs.chmod(path.join(target, "local"), 0o555);
+    await fs.mkdir(path.join(target, "zzz_blocker", "inner"), { recursive: true });
+    await fs.writeFile(path.join(target, "zzz_blocker", "inner", "x"), "x");
+    await fs.chmod(target, 0o555);
+
+    await fs.symlink(outsideDir, path.join(skill, "aaa_old"));
+    await fs.symlink(insideSibling, path.join(skill, "aaa_old_inside"));
+    await fs.writeFile(path.join(skill, "zzz_blocker"), "file");
+
+    await expect(syncSkill(skill, target, remoteDir)).rejects.toThrow(/exit 43.*extract failed/s);
+    expect((await fs.lstat(path.join(target, "aaa_old"))).isSymbolicLink()).toBe(true);
+    expect((await fs.lstat(path.join(target, "aaa_old_inside"))).isSymbolicLink()).toBe(true);
+    // Neither the outside directory nor the inside symlink target may be chmodded.
+    expect(await modeOf(outsideDir)).toBe(0o755);
+    expect(await modeOf(insideSibling)).toBe(0o755);
+    // Still-confined real directories retain failure-restoration semantics.
+    expect(await modeOf(path.join(target, "local"))).toBe(0o555);
+    expect(await modeOf(path.join(target, "scripts"))).toBe(0o555);
+    expect(await modeOf(target)).toBe(0o555);
+  });
+
+  it("does not follow an ancestor component replaced by a symlink on failure or success", async () => {
+    for (const tarExitCode of [1, 0]) {
+      const remoteDir = await makeTmp("k8s-sandbox-");
+      const outsideDir = await makeTmp("k8s-outside-");
+      const fakeBin = await makeTmp("k8s-fake-bin-");
+      const target = path.join(remoteDir, "skills", "new-secret");
+
+      await fs.mkdir(path.join(outsideDir, "child"), { recursive: true });
+      await fs.chmod(outsideDir, 0o755);
+      await fs.chmod(path.join(outsideDir, "child"), 0o755);
+
+      // `parent` is writable (0o755, so NOT recorded in `_pc_ro`), while
+      // `parent/child` is read-only (0o555, recorded). Replacing `parent` with
+      // a symlink leaves `parent/child` itself a non-symlink real directory on
+      // the outside, so a final-component-only `-L` check would still escape.
+      await fs.mkdir(path.join(target, "parent", "child"), { recursive: true });
+      await fs.chmod(path.join(target, "parent", "child"), 0o555);
+      await fs.chmod(path.join(target, "parent"), 0o755);
+      await fs.mkdir(path.join(target, "confined", "child"), { recursive: true });
+      await fs.chmod(path.join(target, "confined", "child"), 0o555);
+      await fs.chmod(path.join(target, "confined"), 0o555);
+
+      // Deterministic tar shim: replaces widened `parent/` (ancestor of
+      // `parent/child`) with a symlink to `outsideDir`, then exits with
+      // `tarExitCode` so both failure cleanup and success restoration run.
+      const fakeTar = path.join(fakeBin, "tar");
+      await fs.writeFile(
+        fakeTar,
+        [
+          "#!/bin/sh",
+          `rm -rf ${JSON.stringify(path.join(target, "parent"))}`,
+          `ln -s ${JSON.stringify(outsideDir)} ${JSON.stringify(path.join(target, "parent"))}`,
+          `exit ${tarExitCode}`,
+        ].join("\n") + "\n",
+      );
+      await fs.chmod(fakeTar, 0o755);
+
+      const script = [
+        `PATH=${JSON.stringify(`${fakeBin}:${process.env.PATH ?? ""}`)}; export PATH;`,
+        `_pc_root=$(realpath -- ${JSON.stringify(remoteDir)});`,
+        `exec 9<${JSON.stringify(target)};`,
+        ...extractOverReadOnlyDirsScript(0),
+        `exec 9>&-;`,
+      ].join("\n");
+
+      const result = await makeRealExec()(["/bin/sh", "-c", script], {});
+      expect(result.exitCode).toBe(tarExitCode === 0 ? 0 : 43);
+      expect((await fs.lstat(path.join(target, "parent"))).isSymbolicLink()).toBe(true);
+      expect(await modeOf(outsideDir)).toBe(0o755);
+      expect(await modeOf(path.join(outsideDir, "child"))).toBe(0o755);
+      expect(await modeOf(path.join(target, "confined"))).toBe(0o555);
+      expect(await modeOf(path.join(target, "confined", "child"))).toBe(0o555);
+    }
+  });
+
+  it("does not widen a pre-existing symlink pointing to an outside read-only directory", async () => {
+    const remoteDir = await makeTmp("k8s-sandbox-");
+    const outsideRo = await makeTmp("k8s-outside-ro-");
+    const host = await makeTmp("k8s-host-");
+    const target = path.join(remoteDir, "skills", "new-secret");
+    const skill = await makeSkill(host, "v1");
+    await syncSkill(skill, target, remoteDir);
+
+    await fs.chmod(outsideRo, 0o555);
+    await fs.symlink(outsideRo, path.join(target, "outside_link"));
+
+    await expect(syncSkill(await makeSkill(host, "v2"), target, remoteDir)).resolves.toBeDefined();
+    expect(await modeOf(outsideRo)).toBe(0o555);
+    expect(await modeOf(path.join(target, "scripts"))).toBe(0o555);
   });
 });
