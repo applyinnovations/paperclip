@@ -102,6 +102,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 // instrumentationReady before opening DB connections or constructing the
 // HTTP server, so trace coverage does not depend on incidental timing.
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
+import { acquireSingleReplicaLease } from "./services/single-replica-lease.js";
 import { controllerInstanceLeaseEnabled, registerControllerInstanceDb, registerControllerInstanceLeaseWork,
   stopControllerInstanceLease } from "./services/controller-instance-lease.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -845,6 +846,7 @@ async function startServerWithDatabaseTeardown(
     await Promise.all([...clients.map((client) => endDatabaseClient(client, 5)), closeLivenessDb(db, 5), closeCheckpointDb(db, 5), closeFileStorageDb(db, 5), closeDedicatedDbConnections(db, 5)]);
   };
   startupDatabase.close = closeDatabaseClients;
+  const writerBoot = await acquireSingleReplicaLease(db);
   installRunIntakeStallWatch(db);
   startupTimeline.mark("database");
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
@@ -1288,7 +1290,7 @@ async function startServerWithDatabaseTeardown(
   // another host or container prove this boot gone after it is replaced.
   registerControllerInstanceDb(db as any);
   const controllerInstanceLeaseWork = controllerInstanceLeaseEnabled()
-    ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
+    ? registerControllerInstanceLeaseWork(db as any, deliveryWork, { initialEpoch: writerBoot?.epoch }) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
 
   // GitHub never retries a failed webhook delivery. Ask it to redeliver the ones this

@@ -462,7 +462,7 @@ function markOpenTransactions(db: Db) {
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, singleReplicaLease: 1, checkpoint: 3, fileStorage: 2,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -507,7 +507,7 @@ export async function closeDedicatedDbConnections(db: Db, timeoutSeconds: number
   const set = dedicatedConnectionSets.get(db);
   if (!set) return;
   set.closed = true;
-  await endDedicatedConnections(set.idle.splice(0), timeoutSeconds);
+  await Promise.all([endDedicatedConnections(set.idle.splice(0), timeoutSeconds), closeSingleReplicaLeaseDb(db, timeoutSeconds)]);
 }
 
 export interface OwnedDatabaseListener {
@@ -612,6 +612,30 @@ export function controllerLeaseDb(db: Db): Db {
   return created;
 }
 
+// Session locks must never move to another backend through idle or lifetime rotation.
+const writerFactories = new WeakMap<Db, (onclose: () => void) => Db>();
+const writers = new WeakMap<Db, { client: Db; onStop: () => void }>();
+
+export function singleReplicaLeaseDb(db: Db, onLost: () => void, onStop: () => void): Db {
+  const factory = writerFactories.get(db);
+  if (!factory || dedicatedConnectionSets.get(db)?.closed) throw new Error("single_replica_requires_open_db");
+  // PostgreSQL lets the same session acquire a lock recursively.
+  if (writers.has(db)) throw new Error("single_replica_session_already_open");
+  const client = factory(() => {
+    if (writers.get(db)?.client === client) onLost();
+  });
+  writers.set(db, { client, onStop });
+  return client;
+}
+
+export async function closeSingleReplicaLeaseDb(db: Db, timeoutSeconds: number) {
+  const writer = writers.get(db);
+  if (!writer) return;
+  writers.delete(db);
+  writer.onStop();
+  await writer.client.$client.end({ timeout: timeoutSeconds });
+}
+
 const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
 const controllerInstanceLeaseDbs = new WeakMap<object, Db>();
 
@@ -701,8 +725,9 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
   return createDbClient(url, resolved);
 }
 
-function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
-  const sql = postgres(url, postgresJsOptions(resolved));
+function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet,
+  onclose?: () => void) {
+  const sql = postgres(url, { ...postgresJsOptions(resolved), onclose });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
@@ -739,6 +764,10 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   controllerLeaseDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, applicationName: "paperclip-legacy-controller-lease",
   }, db));
+  writerFactories.set(db, onclose => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.singleReplicaLease, applicationName: "paperclip-single-replica",
+    idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
+  }, db, undefined, onclose));
   controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
     ...(statementTimeoutMs !== null ? { statementTimeoutMs } : {}),
