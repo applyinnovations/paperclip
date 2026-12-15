@@ -185,7 +185,7 @@ fn valid_terminal_proposal(value: &Value) -> bool {
         && enum_field(
             value,
             "reportedWorkDisposition",
-            &["done", "blocked", "needs_review", "yielded"],
+            &["done", "blocked", "needs_review", "yielded", "cancelled"],
         )
         .is_some()
 }
@@ -219,7 +219,7 @@ fn reconcile_terminal(
         enum_field(
             value,
             "reportedWorkDisposition",
-            &["done", "blocked", "needs_review", "yielded"],
+            &["done", "blocked", "needs_review", "yielded", "cancelled"],
         )
         .map(str::to_owned)
     });
@@ -227,7 +227,7 @@ fn reconcile_terminal(
         enum_field(
             value,
             "reportedWorkDisposition",
-            &["done", "blocked", "needs_review", "yielded"],
+            &["done", "blocked", "needs_review", "yielded", "cancelled"],
         )
         .map(str::to_owned)
     });
@@ -236,9 +236,13 @@ fn reconcile_terminal(
             .or(proposed_disposition)
             .unwrap_or_else(|| "done".to_owned())
     } else {
+        // A run that did not succeed never reports a cancelled task: governed
+        // cancellation is only an accepted paperclip_finish outcome.
         result_disposition
-            .filter(|value| value != "done")
-            .or_else(|| proposed_disposition.filter(|value| value != "done"))
+            .filter(|value| value != "done" && value != "cancelled")
+            .or_else(|| {
+                proposed_disposition.filter(|value| value != "done" && value != "cancelled")
+            })
             .unwrap_or_else(|| "yielded".to_owned())
     };
     let harness_terminal_proposal = proposal.unwrap_or(Value::Null);
@@ -893,6 +897,39 @@ mod tests {
             terminal["harnessTerminalProposal"]["runTerminalState"],
             "succeeded"
         );
+    }
+
+    #[test]
+    fn cancelled_result_is_kept_on_success_and_never_a_failed_run_fallback() {
+        let success = ProcessExitFact {
+            exit_code: Some(0),
+            success: true,
+            signal: None,
+        };
+        let cancelled = json!({ "reportedWorkDisposition": "cancelled" });
+        let terminal =
+            reconcile_terminal(None, &success, Some(&cancelled), TerminalIntent::Natural);
+        assert_eq!(terminal["runTerminalState"], "succeeded");
+        assert_eq!(terminal["reportedWorkDisposition"], "cancelled");
+
+        let failure = ProcessExitFact {
+            exit_code: Some(7),
+            success: false,
+            signal: None,
+        };
+        let terminal = reconcile_terminal(
+            Some(json!({
+                "schema": "paperclip.prp.terminal.v1",
+                "turnTerminalState": "completed",
+                "runTerminalState": "succeeded",
+                "reportedWorkDisposition": "cancelled"
+            })),
+            &failure,
+            Some(&cancelled),
+            TerminalIntent::Natural,
+        );
+        assert_eq!(terminal["runTerminalState"], "failed");
+        assert_eq!(terminal["reportedWorkDisposition"], "yielded");
     }
 
     #[test]

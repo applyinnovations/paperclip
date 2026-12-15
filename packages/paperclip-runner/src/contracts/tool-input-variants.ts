@@ -38,10 +38,25 @@ function requestHumanInput(input: Input): string[] {
   return [`interactionKind: "questions" requires payload.questionSet: send payload: ${JSON.stringify(QUESTIONS_PAYLOAD_EXAMPLE)}${payload ? ", alongside the payload fields you already sent" : ""}.`];
 }
 
+const CANCELLED_DISPOSITIONS: ReadonlySet<unknown> = new Set(["cancelled", "canceled"]);
+
 function finish(input: Input): string[] {
-  return input.reportedWorkDisposition !== "yielded" && has(input, "continuation") && input.continuation !== null
-    ? ["continuation is only for reportedWorkDisposition: \"yielded\". Use continuation: null or omit it for done, completed, or needs_review."]
-    : [];
+  const problems: string[] = [];
+  const cancelled = CANCELLED_DISPOSITIONS.has(input.reportedWorkDisposition);
+  if (input.reportedWorkDisposition !== "yielded" && has(input, "continuation") && input.continuation !== null) {
+    problems.push("continuation is only for reportedWorkDisposition: \"yielded\". Use continuation: null or omit it for done, completed, needs_review, or cancelled.");
+  }
+  const cancellation = has(input, "cancellation") && input.cancellation !== null;
+  if (cancelled && !record(input.cancellation)) {
+    problems.push("reportedWorkDisposition: \"cancelled\" requires cancellation: { reason, evidence } with reason superseded, obsolete, duplicate or reconciled_already_done and evidence naming the superseding issue, pull request or commit.");
+  }
+  if (!cancelled && cancellation) {
+    problems.push("cancellation is only for reportedWorkDisposition: \"cancelled\". Use cancellation: null or omit it for done, completed, needs_review, or yielded.");
+  }
+  if (cancelled && Array.isArray(input.attentionRequests) && input.attentionRequests.length > 0) {
+    problems.push("reportedWorkDisposition: \"cancelled\" takes no attentionRequests. Send attentionRequests: [] or omit it.");
+  }
+  return problems;
 }
 
 const RULES: Readonly<Record<string, (input: Input) => string[]>> = {

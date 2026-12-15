@@ -5,7 +5,7 @@ export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
 /** Native Runner guidance; legacy adapters use their own skill/API completion paths. */
 export const PRP_COMPLETION_TOOL_DESCRIPTION =
-  "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
+  "Report completed work (done), work requiring review (needs_review), an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation), or that your own task should stop (cancelled with cancellation.reason superseded, obsolete, duplicate or reconciled_already_done, and cancellation.evidence naming the superseding issue, PR or commit). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
 export const PRP_BLOCK_TOOL_DESCRIPTION =
   "Report work that cannot continue because of a concrete blocker. Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation to resume through the saved workspace continuation. Identify the blocker, its owner, and the action needed to unblock it; use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and any required action in the final response, and end the turn without further tool calls.";
 const PRP_STOP_REPORTING_INSTRUCTION =
@@ -202,6 +202,25 @@ const waitContinuationSchema = waitContinuationProperties;
 
 const providerWaitContinuationSchema = waitContinuationProperties;
 
+export const PRP_CANCELLATION_REASONS = [
+  "superseded",
+  "obsolete",
+  "duplicate",
+  "reconciled_already_done",
+] as const;
+
+const cancellationSchema = {
+  type: "object",
+  description:
+    "Required when reportedWorkDisposition is cancelled, and only then. reason says why the task should stop; evidence names the superseding issue, pull request or commit.",
+  additionalProperties: false,
+  required: ["reason", "evidence"],
+  properties: {
+    reason: { enum: [...PRP_CANCELLATION_REASONS] },
+    evidence: { type: "string", minLength: 1 },
+  },
+} as const;
+
 const commonResultProperties = {
   schema: { type: "string", const: "paperclip.run_result.v1" },
   summary: {
@@ -231,8 +250,9 @@ export const PRP_COMPLETION_RESULT_OUTPUT_SCHEMA = {
   ],
   properties: {
     ...commonResultProperties,
-    reportedWorkDisposition: { enum: ["done", "needs_review", "yielded"] },
+    reportedWorkDisposition: { enum: ["done", "needs_review", "yielded", "cancelled"] },
     continuation: waitContinuationSchema,
+    cancellation: cancellationSchema,
   },
   allOf: [
     {
@@ -247,6 +267,11 @@ export const PRP_COMPLETION_RESULT_OUTPUT_SCHEMA = {
       if: { properties: { reportedWorkDisposition: { const: "yielded" } }, required: ["reportedWorkDisposition"] },
       then: { required: ["continuation"] },
       else: { not: { required: ["continuation"] } },
+    },
+    {
+      if: { properties: { reportedWorkDisposition: { const: "cancelled" } }, required: ["reportedWorkDisposition"] },
+      then: { required: ["cancellation"], properties: { attentionRequests: { maxItems: 0 } } },
+      else: { not: { required: ["cancellation"] } },
     },
   ],
 } as const;
@@ -400,7 +425,7 @@ export const PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA = {
   ],
   properties: {
     ...providerCommonResultProperties,
-    reportedWorkDisposition: { enum: ["done", "needs_review", "yielded", "completed"] },
+    reportedWorkDisposition: { enum: ["done", "needs_review", "yielded", "cancelled", "completed", "canceled"] },
     verification: providerVerificationCompatibilitySchema,
     attentionRequests: providerAttentionCompatibilitySchema,
     // Responses-compatible gateways can require every declared property in
@@ -410,8 +435,9 @@ export const PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA = {
       ...providerWaitContinuationSchema,
       type: ["object", "null"],
       description:
-        "For yielded, omit or use null to reuse this run's authorized published-review wait, eligible saved monitor, or repository-preparation continuation; the controller reads current task state. Otherwise provide a real response_wake or monitor with summary and idempotencyKey. Use null or omit for done, completed, or needs_review.",
+        "For yielded, omit or use null to reuse this run's authorized published-review wait, eligible saved monitor, or repository-preparation continuation; the controller reads current task state. Otherwise provide a real response_wake or monitor with summary and idempotencyKey. Use null or omit for done, completed, needs_review, or cancelled.",
     },
+    cancellation: { ...cancellationSchema, type: ["object", "null"] },
   },
   // Keep the provider-facing root a plain object with no root conditional:
   // some hosts render a root allOf or if/then as unknown or empty arguments.
@@ -497,6 +523,7 @@ export const PRP_COMPLETION_RESULT_ADVERTISED_INPUT_SCHEMA = {
     reportedWorkDisposition: PRP_COMPLETION_RESULT_OUTPUT_SCHEMA.properties.reportedWorkDisposition,
     attentionRequests: providerAttentionCompatibilitySchema,
     continuation: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.properties.continuation,
+    cancellation: PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA.properties.cancellation,
   },
 } as const;
 

@@ -644,6 +644,7 @@ fn admit_terminal_tool_authority(
         })?;
     let disposition = match reported_disposition {
         "complete" | "completed" => "done",
+        "canceled" => "cancelled",
         other => other,
     }
     .to_owned();
@@ -651,6 +652,11 @@ fn admit_terminal_tool_authority(
     let disposition_matches_operation = match operation_id {
         "paperclip_finish" => {
             matches!(disposition.as_str(), "done" | "needs_review")
+                || (disposition == "cancelled"
+                    && input.get("continuation").map_or(true, Value::is_null)
+                    && input
+                        .get("cancellation")
+                        .is_some_and(|cancellation| cancellation.is_object()))
                 || (disposition == "yielded"
                     && (input.get("continuation").map_or(true, Value::is_null)
                         || matches!(
@@ -962,10 +968,14 @@ fn terminal_events(
         Some("blocked") => "blocked",
         Some("paused" | "limited" | "usage_limited" | "budget_limited") => "yielded",
         Some("complete") => "done",
-        _ => state
-            .active_provider_result_disposition
-            .as_deref()
-            .unwrap_or(if succeeded { "done" } else { "needs_review" }),
+        // Governed cancellation is never a fallback for a run that did not
+        // succeed; report it for review instead.
+        _ => match state.active_provider_result_disposition.as_deref() {
+            Some("cancelled") if !succeeded => "needs_review",
+            Some(disposition) => disposition,
+            None if succeeded => "done",
+            None => "needs_review",
+        },
     };
     let provider = state.config.provider.as_str();
     let provider_name = facade_provider_name(provider);
@@ -1724,11 +1734,13 @@ impl CodexProviderState {
                 .active_provider_result_disposition
                 .as_deref()
                 .is_some_and(|disposition| {
-                    !matches!(disposition, "done" | "blocked" | "needs_review" | "yielded")
-                        || !matches!(
-                            self.config.provider.as_str(),
-                            "codex" | "opencode" | "cursor_cloud"
-                        )
+                    !matches!(
+                        disposition,
+                        "done" | "blocked" | "needs_review" | "yielded" | "cancelled"
+                    ) || !matches!(
+                        self.config.provider.as_str(),
+                        "codex" | "opencode" | "cursor_cloud"
+                    )
                 })
             || (matches!(
                 self.lifecycle.as_str(),
@@ -8297,6 +8309,38 @@ done
             Some("done")
         );
         assert!(state.validate().is_ok());
+    }
+
+    #[test]
+    fn terminal_tool_authority_admits_a_governed_cancellation_on_finish_only() {
+        let mut cancelled = valid_opencode_result();
+        cancelled["reportedWorkDisposition"] = json!("canceled");
+        cancelled["attentionRequests"] = json!([]);
+        cancelled["cancellation"] =
+            json!({ "reason": "superseded", "evidence": "APP-2 replaces this" });
+
+        let mut state = opencode_result_state();
+        admit_terminal_tool_authority(&mut state, "paperclip_finish", &cancelled, false).unwrap();
+        assert_eq!(
+            state.active_provider_result_disposition.as_deref(),
+            Some("cancelled")
+        );
+        assert!(state.validate().is_ok());
+
+        let mut missing = cancelled.clone();
+        missing.as_object_mut().unwrap().remove("cancellation");
+        let mut state = opencode_result_state();
+        assert!(
+            admit_terminal_tool_authority(&mut state, "paperclip_finish", &missing, false)
+                .unwrap_err()
+                .to_string()
+                .contains("incompatible work disposition")
+        );
+        let mut state = opencode_result_state();
+        assert!(
+            admit_terminal_tool_authority(&mut state, "paperclip_block", &cancelled, false)
+                .is_err()
+        );
     }
 
     #[test]

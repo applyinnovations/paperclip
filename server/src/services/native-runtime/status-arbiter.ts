@@ -19,6 +19,8 @@ export const EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST = "external_chat_res
 export const NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE = "native_blocker_superseded_by_queued_request";
 export const NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION =
   "The agent's turn failed again after Paperclip continued it automatically. The saved work is kept. Check the failed run, then Retry the task.";
+export const NATIVE_RUN_CANCELLED_ISSUE_CODE = "native_run_cancelled_issue";
+export const NATIVE_CANCEL_REFUSED_CODE = "native_cancel_refused";
 export const RETIRED_CASE_HANDOFF_SUPERSEDED_CODE = "retired_case_handoff_continuation_superseded";
 export const RETIRED_CASE_HANDOFF_ACTION =
   "Cases and case handoffs were retired; continue or reassign the task explicitly.";
@@ -160,7 +162,8 @@ export function supersedeStaleOwnerCompletion(
   agentId: string,
   runId?: string,
 ): NativeStatusDecision {
-  if (decision.statusAction !== "done" && decision.reasonCode !== COMPLETION_REVIEW_STAGE_REASON &&
+  if (decision.statusAction !== "done" && decision.statusAction !== "cancelled" &&
+      decision.reasonCode !== COMPLETION_REVIEW_STAGE_REASON &&
       decision.reasonCode !== EXECUTION_STAGE_HAND_BACK_REASON) return decision;
   const ownerSuperseded = !ownsNativeTaskCompletion(issue, agentId);
   if (!ownerSuperseded && !(runId && heldByAnotherRun(issue, runId))) return decision;
@@ -296,6 +299,13 @@ export function arbitrateNativeStatus(input: {
    * Another failure needs a person's Retry, never another automatic wake.
    */
   failedTurnContinuationUsed?: boolean;
+  /**
+   * The run's governed `cancelled` report passed every cancellation guardrail
+   * (native-cancel-guardrails.ts). The committer re-evaluates them under the issue lock.
+   */
+  nativeCancelAuthorized?: boolean;
+  /** The guardrail refusal for a `cancelled` report that was not authorized. */
+  nativeCancelRefusal?: string | null;
   agentId: string;
   priorIssueStatus: NativeAuthoritativeIssueStatus;
 }): NativeStatusDecision {
@@ -478,6 +488,37 @@ export function arbitrateNativeStatus(input: {
             "Resume the persisted native run without opening a second provider session.",
           agentId: input.agentId,
         },
+      ],
+    };
+  }
+  // A governed cancellation decides before governance gates and dependency
+  // blockers: its guardrails already refused live approvals and dependents,
+  // and an inherited, unstarted review stage is not a reason to keep the task.
+  if (input.assessment.reportedDisposition === "cancelled") {
+    if (input.nativeCancelAuthorized === true && !input.hasActivePauseHold && !input.isConversation) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "cancelled",
+        toStatus: "cancelled",
+        reasonCode: NATIVE_RUN_CANCELLED_ISSUE_CODE,
+        unblockDescriptor: null,
+        effects: [{ kind: "release_checkout" }],
+      };
+    }
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "preserve",
+      toStatus: input.priorIssueStatus,
+      reasonCode: NATIVE_CANCEL_REFUSED_CODE,
+      unblockDescriptor: null,
+      effects: [
+        { kind: "release_checkout" },
+        ...(input.isConversation ? [] : [{
+          kind: "record_recovery" as const,
+          cause: NATIVE_CANCEL_REFUSED_CODE,
+          nextAction: `${input.nativeCancelRefusal ?? "The task's cancellation guardrails no longer hold."} Resolve that, or continue the task and report its real outcome.`,
+          agentId: input.agentId,
+        }]),
       ],
     };
   }

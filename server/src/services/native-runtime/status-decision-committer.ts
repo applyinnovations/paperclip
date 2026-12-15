@@ -54,8 +54,12 @@ import {
   workAssessments,
   workspaceOperations,
 } from "@paperclipai/db";
+import { evaluateNativeCancelGuardrails } from "./native-cancel-guardrails.js";
+import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
+import { approvalService } from "../approvals.js";
 import {
   heldByAnotherRun,
+  NATIVE_RUN_CANCELLED_ISSUE_CODE,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   type NativeGovernanceGate,
   type NativeStatusDecision,
@@ -1780,6 +1784,12 @@ export async function commitNativeStatusDecision(input: {
   requireProviderFailureOwner?: { agentId: string; reviewContext: NativeReviewAssignmentContext | null };
   requireBoardResponseWaitSource?: NativeBoardResponseWaitSource;
   requireBoardResponseWaitOrigin?: NativeBoardResponseWaitOrigin;
+  /** A governed cancellation; its guardrails are re-evaluated under the issue lock. */
+  requireNativeCancel?: {
+    agentId: string;
+    cancellation: NativeEvidenceAssessment["cancellation"];
+    summary: string;
+  };
   reviewResponsePresentation?: {
     agentId: string;
     resultId: string;
@@ -1803,6 +1813,9 @@ export async function commitNativeStatusDecision(input: {
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
       || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
+  }
+  if (reasonCode === NATIVE_RUN_CANCELLED_ISSUE_CODE && !input.requireNativeCancel) {
+    throw new Error("native_cancel_authority_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
   // A stage reviewer closing the task with its own recorded final-stage
@@ -2140,6 +2153,33 @@ export async function commitNativeStatusDecision(input: {
         throw new NativeStatusRaceError();
       }
     }
+    // A governed cancellation re-checks every guardrail on the locked task. A
+    // change since the finalizer read it re-arbitrates instead of cancelling.
+    let nativeCancel: { reason: string; evidence: string; withdrawApprovalIds: string[] } | null = null;
+    if (reasonCode === NATIVE_RUN_CANCELLED_ISSUE_CODE) {
+      const expected = input.requireNativeCancel!;
+      if (input.decision.statusAction !== "cancelled" || input.decision.toStatus !== "cancelled" ||
+          originRun?.agentId !== expected.agentId || heldByAnotherRun(issue, input.runId)) {
+        throw new NativeStatusRaceError();
+      }
+      const [lockedRun] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        agentId: heartbeatRuns.agentId, nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+        .limit(1);
+      if (!lockedRun?.agentId) throw new NativeStatusRaceError();
+      let verdict: Awaited<ReturnType<typeof evaluateNativeCancelGuardrails>>;
+      try {
+        verdict = await evaluateNativeCancelGuardrails(tx as unknown as Db, {
+          run: { ...lockedRun, agentId: lockedRun.agentId }, issue, cancellation: expected.cancellation, lock: true,
+        });
+      } catch (error) {
+        if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+        throw error;
+      }
+      if (!verdict.ok) throw new NativeStatusRaceError();
+      nativeCancel = verdict;
+    }
     if (input.requirePreservedResultFinalization) {
       let current;
       try {
@@ -2458,7 +2498,7 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
-    if (input.decision.statusAction === "done" && issue.status !== "done" &&
+    if ((input.decision.statusAction === "done" || nativeCancel) && issue.status !== input.decision.toStatus &&
         issue.parentId && issue.originKind !== "task_watchdog") {
       // Serialize child notification creation with the parent's final pending-
       // result check. Lock before child writes can acquire an implicit parent
@@ -2490,6 +2530,31 @@ export async function commitNativeStatusDecision(input: {
     }
 
     const materialized: NativeMaterializedStatusEffect[] = [];
+    const cancelMaterialized: NativeMaterializedStatusEffect[] = [];
+    if (nativeCancel) {
+      // Approvals for a closed or merged pull request are dead; the
+      // cancellation withdraws them with its recorded reason.
+      const note = `Withdrawn: task cancelled (${nativeCancel.reason}). ${nativeCancel.evidence}`.slice(0, 2_000);
+      for (const approvalId of nativeCancel.withdrawApprovalIds) {
+        const withdrawn = await approvalService(tx as unknown as Db).cancel(approvalId, note);
+        if (!withdrawn) continue;
+        const { publication } = await persistActivity(tx as unknown as Db, {
+          companyId: input.companyId,
+          actorType: "agent",
+          actorId: originRun!.agentId!,
+          agentId: originRun!.agentId!,
+          runId: input.runId,
+          action: "approval.cancelled",
+          entityType: "approval",
+          entityId: approvalId,
+          issueId: input.issueId,
+          details: { issueId: input.issueId, reason: nativeCancel.reason, source: "native_run_cancelled_issue" },
+        });
+        publications.push(publication);
+        cancelMaterialized.push({ effectKind: "approval_withdrawn", targetType: "approval", targetId: approvalId,
+          payload: { reason: nativeCancel.reason } });
+      }
+    }
     const preMaterializedEffects = new Map(
       (input.preMaterializedEffects ?? []).map((effect) => [
         effect.effectKind,
@@ -2561,6 +2626,9 @@ export async function commitNativeStatusDecision(input: {
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,
           ...(handBack ? handBack.outcome.assigneePatch : {}),
+          // A cancelled task leaves its inherited execution policy intact and
+          // drops only the live stage, monitor and wait state.
+          ...(nativeCancel ? { executionState: null, monitorNextCheckAt: null, monitorWakeRequestedAt: null } : {}),
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2798,6 +2866,83 @@ export async function commitNativeStatusDecision(input: {
       }
     }
 
+    if (nativeCancel && issue.status !== "cancelled" && updated.status === "cancelled") {
+      // One attributed audit record of why the task stopped. It is also this
+      // run's reply on the task, so no separate final reply is published.
+      const reasonLabel = nativeCancel.reason.replaceAll("_", " ");
+      const summary = input.requireNativeCancel!.summary.trim();
+      const body = [`Cancelled (${reasonLabel}).`, "", `Evidence: ${nativeCancel.evidence}`,
+        ...(summary ? ["", summary] : [])].join("\n");
+      const comment = await issueService(tx as unknown as Db).addComment(input.issueId, body,
+        { agentId: originRun!.agentId!, runId: input.runId }, undefined, tx);
+      const { publication } = await persistActivity(tx as unknown as Db, {
+        companyId: input.companyId,
+        actorType: "agent",
+        actorId: originRun!.agentId!,
+        agentId: originRun!.agentId!,
+        runId: input.runId,
+        action: "issue.native_cancelled",
+        entityType: "issue",
+        entityId: input.issueId,
+        issueId: input.issueId,
+        details: {
+          reason: nativeCancel.reason,
+          evidence: nativeCancel.evidence,
+          summary: summary.slice(0, 2_000),
+          commentId: comment.id,
+          decisionId: decisionRow.id,
+          withdrawnApprovalIds: nativeCancel.withdrawApprovalIds,
+          identifier: updated.identifier ?? null,
+        },
+      });
+      publications.push(publication);
+      cancelMaterialized.push({ effectKind: "cancel_audit_comment", targetType: "issue_comment", targetId: comment.id,
+        payload: { reason: nativeCancel.reason } });
+      // The parent learns its child finished when every direct child is
+      // terminal. Dependents keep their blocker: the cancel guardrails
+      // refused open dependents, so no blocker-resolved wake is sent.
+      const parent = issue.parentId && issue.originKind !== "task_watchdog"
+        ? await issueService(tx as unknown as Db).getWakeableParentAfterChildCompletion(issue.parentId, {
+            issueId: input.issueId, summary: body,
+          })
+        : null;
+      if (parent) {
+        const childCompletion = {
+          completedChildIssueId: input.issueId,
+          nativeChildCompletionDecisionId: decisionRow.id,
+          childIssueIds: parent.childIssueIds,
+          childIssueSummaries: parent.childIssueSummaries,
+          onboardingCompletion: parent.onboardingCompletion,
+          childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
+        };
+        const wakeId = await enqueueWake({
+          tx: tx as unknown as Db,
+          originRunId: input.runId,
+          originOperation: "comment",
+          companyId: input.companyId,
+          issueId: parent.id,
+          agentId: parent.assigneeAgentId,
+          reason: "issue_children_completed",
+          idempotencyKey: `issue_children_completed:${parent.id}:${input.issueId}:${decisionRow.id}`,
+          payload: childCompletion,
+          contextSnapshot: childCompletion,
+        });
+        const reportDenial = await refusedWakePolicy(tx as unknown as Db, input.companyId, wakeId);
+        cancelMaterialized.push({
+          effectKind: "parent_wake",
+          targetType: "agent_wakeup_request",
+          targetId: wakeId,
+          ...(reportDenial ? { deliveryState: "skipped" as const } : {}),
+          payload: {
+            parentIssueId: parent.id,
+            completedChildIssueId: input.issueId,
+            nativeChildCompletionDecisionId: decisionRow.id,
+            ...(reportDenial ? { interactionPermissionDenials: { assignment: reportDenial } } : {}),
+          },
+        });
+      }
+    }
+    materialized.push(...cancelMaterialized);
     for (const [index, effect] of materialized.entries()) {
       await tx
         .insert(statusDecisionEffects)

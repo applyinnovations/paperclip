@@ -16,7 +16,7 @@
     },
     "runTerminalState": { "enum": ["succeeded", "failed", "cancelled"] },
     "reportedWorkDisposition": {
-      "enum": ["done", "blocked", "needs_review", "yielded"]
+      "enum": ["done", "blocked", "needs_review", "yielded", "cancelled"]
     },
     "workAssessmentId": { "type": "string", "minLength": 1 },
     "statusDecisionId": { "type": "string", "minLength": 1 },

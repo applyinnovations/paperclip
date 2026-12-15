@@ -3396,6 +3396,19 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    it("directs a refused cancelled patch to a governed paperclip_finish cancellation", async () => {
+      const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`).send({ status: "cancelled" });
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "cancelled" });
+      expect(res.body.error).toContain('reportedWorkDisposition "cancelled"');
+      expect(res.body.error).toContain("cancellation: { reason, evidence }");
+      expect(res.body.error).toContain("superseded, obsolete, duplicate or reconciled_already_done");
+      expect(res.body.error).toContain("paperclip_block");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["in_review", {}],
       ["in_review", { assigneeAgentId: ownerAgentId }],
