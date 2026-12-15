@@ -15,14 +15,14 @@ changes, all in existing seams:
 - `issues.update` (the block that already cancels queued runs on reassignment)
   also cancels never-started queued runs when the status moves into
   `backlog`, `done` or `cancelled`, with `errorCode: issue_status_changed` and
-  an error naming the transition. Running runs are untouched.
+  an error naming the transition. The update leaves active runs to their controllers.
 - The run-dispatch queued-run policy (`decideQueuedRunStaleness`) cancels a run
   queued before its issue entered `backlog`/`done`/`cancelled`
   (`issue_deferred` / `issue_terminal_status`). The entry time is
   `completedAt`/`cancelledAt`, or for backlog the latest `issue.updated`
-  activity that moved it there. Wakes queued after the move (a mention on a
-  closed task, an explicit resume) keep their existing exceptions. This
-  also drains runs queued before the fix.
+  activity that moved it there. The native queue also checks wakes that
+  arrive after the transition. The queue retains its delivery check for
+  unread user messages.
 - `shouldWakeAssigneeForIssueComment`: the comment carried by a PATCH that
   moves a task into backlog does not wake its assignee (as done/cancelled
   already do). Later comments on a backlog task still do.
