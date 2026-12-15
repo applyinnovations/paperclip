@@ -4100,6 +4100,22 @@ impl CodexCommandExecutor {
             }
             Some(_) => return Err(DurableRunnerError::invalid("invalid turn.reasoningMode")),
         };
+        let cyber_access_program = match payload.get("cyberAccessProgram") {
+            None => None,
+            Some(Value::String(program))
+                if matches!(
+                    program.as_str(),
+                    "standard" | "daybreakBlue" | "daybreakRed"
+                ) =>
+            {
+                Some(program.as_str())
+            }
+            Some(_) => {
+                return Err(DurableRunnerError::invalid(
+                    "invalid turn.cyberAccessProgram",
+                ))
+            }
+        };
         // `compact` starts the provider's on-demand context compaction as
         // this turn. It carries no user text, skills, or reasoning overrides.
         let compact = match payload.get("compact") {
@@ -4112,10 +4128,13 @@ impl CodexCommandExecutor {
             }
         };
         if compact
-            && (!skills.is_empty() || reasoning_mode.is_some() || payload.get("text").is_some())
+            && (!skills.is_empty()
+                || reasoning_mode.is_some()
+                || cyber_access_program.is_some()
+                || payload.get("text").is_some())
         {
             return Err(DurableRunnerError::invalid(
-                "a compaction turn.start cannot carry text, skills, or a reasoning mode",
+                "a compaction turn.start cannot carry text, skills, a reasoning mode, or a cyber access program",
             ));
         }
         self.restore_provider_if_needed()?;
@@ -4127,6 +4146,16 @@ impl CodexCommandExecutor {
         {
             return Err(DurableRunnerError::invalid(
                 "turn.reasoningMode requires OpenCode",
+            ));
+        }
+        if cyber_access_program.is_some()
+            && self
+                .state
+                .as_ref()
+                .is_none_or(|state| state.config.provider != "codex")
+        {
+            return Err(DurableRunnerError::invalid(
+                "turn.cyberAccessProgram requires Codex",
             ));
         }
         if self
@@ -4238,6 +4267,7 @@ impl CodexCommandExecutor {
                     CodexTurnOptions {
                         skills: &skills,
                         reasoning_mode,
+                        cyber_access_program,
                     },
                     payload.get("effort"),
                     run_id.as_deref(),
@@ -9144,6 +9174,25 @@ done
                     .ambiguous_turn_start_pending
             );
         }
+
+        for program in [
+            json!(null),
+            json!(true),
+            json!("bad"),
+            json!("daybreak_blue"),
+        ] {
+            let error = executor
+                .start_turn(
+                    &json!({"text": "must not reach the provider", "cyberAccessProgram": program}),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("cyberAccessProgram"));
+            assert!(executor.provider.is_none());
+        }
+        let compact_error = executor
+            .start_turn(&json!({"compact": true, "cyberAccessProgram": "daybreakBlue"}))
+            .unwrap_err();
+        assert!(compact_error.to_string().contains("cyber access program"));
 
         let error = executor
             .start_turn(&json!({"text": "must not reach the provider"}))

@@ -554,6 +554,7 @@ pub struct CodexSkillInput {
 pub struct CodexTurnOptions<'a> {
     pub skills: &'a [CodexSkillInput],
     pub reasoning_mode: Option<&'a str>,
+    pub cyber_access_program: Option<&'a str>,
 }
 
 impl CodexSkillInput {
@@ -2120,12 +2121,21 @@ impl CodexProvider {
         let CodexTurnOptions {
             skills,
             reasoning_mode,
+            cyber_access_program,
         } = options;
         if reasoning_mode.is_some_and(|mode| {
             self.config.provider != "opencode" || !matches!(mode, "default" | "disabled")
         }) {
             return Err(LocalRunnerError::invalid(
                 "turn.reasoningMode requires OpenCode and must be default or disabled",
+            ));
+        }
+        if cyber_access_program.is_some_and(|program| {
+            self.config.provider != "codex"
+                || !matches!(program, "standard" | "daybreakBlue" | "daybreakRed")
+        }) {
+            return Err(LocalRunnerError::invalid(
+                "turn.cyberAccessProgram requires Codex and must be standard, daybreakBlue, or daybreakRed",
             ));
         }
         if skills.len() > 64 || (self.config.provider != "codex" && !skills.is_empty()) {
@@ -2211,6 +2221,9 @@ impl CodexProvider {
         }
         if let Some(effort) = effort {
             turn_params_object.insert("effort".to_owned(), effort.clone());
+        }
+        if let Some(cyber_access_program) = cyber_access_program {
+            turn_params_object.insert("cyberAccessProgram".to_owned(), json!(cyber_access_program));
         }
         // Codex resolves an unset summary from the model, and current models
         // resolve it to "none", so reasoning items carry no text. Request the
@@ -7249,5 +7262,86 @@ mod notification_identity_tests {
         ] {
             assert!(classify_notification_thread(method, "root", &children, &params).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_turn_start_forwards_validated_cyber_access_program() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"cyber-thread"}}}' ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{"id":3,"result":{"turn":{"id":"cyber-turn-1"}}}'
+      printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"cyber-turn-1","status":"completed"}}}'
+      ;;
+  esac
+done
+"#;
+        let config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "cyber-fixture".to_owned(),
+            command: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            cwd: std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            model: Some("gpt-6-sol".to_owned()),
+            provider_session_id: None,
+            instructions: "Test only.".to_owned(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        let mut provider = CodexProvider::start(&config, None).unwrap();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let sent_capture = std::sync::Arc::clone(&sent);
+        provider.sent_frame_observer = Some(Box::new(move |frame| {
+            sent_capture.lock().unwrap().push(frame.clone());
+        }));
+        let err = provider
+            .start_turn_with_options_and_effort(
+                "Invalid program",
+                &config.cwd,
+                CodexTurnOptions {
+                    skills: &[],
+                    reasoning_mode: None,
+                    cyber_access_program: Some("invalidProgram"),
+                },
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cyberAccessProgram"));
+        assert!(sent.lock().unwrap().is_empty());
+
+        provider
+            .start_turn_with_options_and_effort(
+                "Run defensive security sweep",
+                &config.cwd,
+                CodexTurnOptions {
+                    skills: &[],
+                    reasoning_mode: None,
+                    cyber_access_program: Some("daybreakBlue"),
+                },
+                Some(&json!("medium")),
+                None,
+            )
+            .unwrap();
+        let frames = sent.lock().unwrap();
+        let turn_start = frames
+            .iter()
+            .find(|frame| frame.get("method").and_then(Value::as_str) == Some("turn/start"))
+            .expect("turn/start frame captured");
+        assert_eq!(
+            turn_start.pointer("/params/cyberAccessProgram"),
+            Some(&json!("daybreakBlue"))
+        );
+        assert_eq!(turn_start.pointer("/params/effort"), Some(&json!("medium")));
     }
 }

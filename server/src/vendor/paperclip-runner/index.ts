@@ -38,6 +38,7 @@ export type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
+  NativeCodexCyberAccessProgram,
   NativeExecutionInput,
   NativeExecutionInputV4,
   NativeExecutionInputV5,
