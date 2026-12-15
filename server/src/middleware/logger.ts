@@ -22,6 +22,7 @@ import {
   sanitizeLogErrorText,
   serializeLogError,
 } from "./error-serializer.js";
+import { responseLogErrorCode } from "./http-log-error-code.js";
 
 const sharedOpts = {
   translateTime: "SYS:HH:MM:ss",
@@ -212,8 +213,8 @@ export function createHttpLogger(baseLogger: Logger) {
         return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
           : res.headers && typeof res.headers === "object"
-            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>) }
-            : res;
+            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>), ...responseLogErrorCode(res.raw) }
+            : { ...res, ...responseLogErrorCode(res.raw) };
       },
     },
     customLogLevel(_req, res, err) {
