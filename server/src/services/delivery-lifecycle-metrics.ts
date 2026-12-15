@@ -39,6 +39,11 @@
  * `dead_tree`, `self_blocked`), blocker tree liveness, and whether all blocking
  * relations point to closed issues; `paperclip_issues_open_age_seconds_quantile`
  * tracks per-company open backlog p50 and p90 age.
+ * `paperclip_blocked_roots_without_wake_target` (with `_oldest_seconds`) counts
+ * agent-owned blocked roots that nothing will wake: no open blocker, no live
+ * tree, no pending human path, no monitor, and no recognized `unblockDescriptor`
+ * wake target, blocked for over 4 hours. Bursts are also logged (debounced) as
+ * `blocked_roots_without_wake_target_burst` with the root identifiers.
  * Approval telemetry (`paperclip_approvals_*`) covers two approval kinds with
  * strictly bounded labels (no issue, approval, PR, or user IDs):
  * - `board_stage`: human (Board) participants on issue execution review/approval
@@ -54,6 +59,14 @@ import type { Db } from "@paperclipai/db";
 import { Counter, Gauge, type Registry } from "@prometheus-io/client";
 import { parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
 import { executionIssueCondition } from "./issue-visibility.js";
+import { logger as defaultLogger } from "../middleware/logger.js";
+import {
+  UNBLOCK_GITHUB_URL_PATTERN,
+  UNBLOCK_MONITOR_ISO_PATTERN,
+  UNBLOCK_QUALIFIED_REF_PATTERN,
+  UNBLOCK_SHORT_REF_CONTEXT_PATTERN,
+  UNBLOCK_SHORT_REF_PATTERN,
+} from "./unblock-wake-target.js";
 
 export interface IssuePhaseRow {
   company_id: string;
@@ -114,6 +127,17 @@ export interface IssueBlockedAttentionRow {
   cnt: number;
 }
 
+export interface BlockedRootsWithoutWakeTargetRow {
+  company_id: string;
+  company: string;
+  cnt: number;
+  oldest_age_seconds: number;
+  /** Matching root issue ids, oldest first (bounded); used to detect a growing set. */
+  root_ids: string[];
+  /** Identifiers of the oldest matching roots, capped at 10. */
+  root_identifiers: string[];
+}
+
 export interface OpenIssueAgeQuantileRow {
   company_id: string;
   company: string;
@@ -155,6 +179,8 @@ export interface DeliveryLifecycleSnapshot {
   agents?: AgentStatusRow[];
   /** Open blocked issues grouped by blocker attention state. Optional for older snapshot sources. */
   blockedAttention?: IssueBlockedAttentionRow[];
+  /** Agent-owned blocked roots with no wake path, per company. Optional for older snapshot sources. */
+  blockedRootsWithoutWakeTarget?: BlockedRootsWithoutWakeTargetRow[];
   /** Per-company open issue age quantiles (p50/p90). Optional for older snapshot sources. */
   openIssueAgeQuantiles?: OpenIssueAgeQuantileRow[];
   approvalsPending?: ApprovalPendingRow[];
@@ -166,7 +192,14 @@ export interface DeliveryLifecycleMetricsOptions {
   now?: () => number;
   loadSnapshot?: () => Promise<DeliveryLifecycleSnapshot>;
   onError?: (error: unknown) => void;
+  /** Receives the debounced `blocked_roots_without_wake_target_burst` warn log. */
+  logger?: { warn: (obj: Record<string, unknown>, msg: string) => void };
 }
+
+/** Minimum time between repeated burst logs for an unchanged set of roots. */
+export const BLOCKED_ROOT_BURST_LOG_INTERVAL_MS = 30 * 60 * 1000;
+export const BLOCKED_ROOT_BURST_MAX_IDENTIFIERS = 10;
+const BLOCKED_ROOT_MAX_TRACKED_IDS = 1000;
 
 const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
 const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "scheduled_retry"]);
@@ -342,6 +375,145 @@ export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
     count(*)::int AS cnt
   FROM classified
   GROUP BY 1, 2, 3, 4, 5
+`;
+
+/**
+ * Agent-owned blocked roots that nothing will wake, per company: open,
+ * non-hidden, assigned to an agent (not a user), `blocked` for over 4 hours,
+ * with no unresolved Paperclip blocker (dependents of another blocked issue
+ * are excluded, so each dead chain counts once at its root), no live tree
+ * (no active/queued/retry run on the root, no active child), no pending
+ * interaction, approval, or execution stage, no active board-owned recovery
+ * action, no future issue monitor, a human-free unblock owner, and no
+ * recognized `unblock_descriptor` wake target (a valid structured
+ * `wakeTarget`, with routines confirmed active, or a GitHub issue/PR named in
+ * its `action`). The reference patterns are the same ones the server's
+ * `resolveUnblockWakeTarget` applies.
+ */
+export const BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY = sql`
+  WITH active_runs AS (
+    SELECT id, company_id, issue_id, native_issue_id
+    FROM heartbeat_runs
+    WHERE status IN ('running', 'queued', 'scheduled_retry')
+  ),
+  candidates AS (
+    SELECT
+      i.id,
+      i.company_id,
+      i.identifier,
+      i.execution_run_id,
+      coalesce(i.blocked_transition_at, i.updated_at) AS blocked_since,
+      i.unblock_descriptor->'wakeTarget' AS wt,
+      coalesce(i.unblock_descriptor->>'action', '') AS action
+    FROM issues i
+    WHERE i.status = 'blocked'
+      AND i.hidden_at IS NULL
+      AND i.assignee_agent_id IS NOT NULL
+      AND i.assignee_user_id IS NULL
+      AND coalesce(i.blocked_transition_at, i.updated_at) <= now() - interval '4 hours'
+      AND (i.monitor_next_check_at IS NULL OR i.monitor_next_check_at <= now())
+      AND coalesce(i.execution_state->>'status', '') <> 'pending'
+      AND (
+        i.unblock_descriptor IS NULL
+        OR (i.unblock_descriptor->'owner'->>'agentId') IS NOT NULL
+      )
+  ),
+  dead_roots AS (
+    SELECT c.*
+    FROM candidates c
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM issue_relations r
+        JOIN issues b ON b.id = r.issue_id AND b.company_id = r.company_id
+        WHERE r.company_id = c.company_id
+          AND r.related_issue_id = c.id
+          AND r.type = 'blocks'
+          AND b.status NOT IN ('done', 'cancelled')
+          AND b.hidden_at IS NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM active_runs ar
+        WHERE ar.company_id = c.company_id
+          AND (ar.issue_id = c.id OR ar.native_issue_id = c.id OR ar.id = c.execution_run_id)
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM issues child
+        WHERE child.company_id = c.company_id
+          AND child.parent_id = c.id
+          AND child.hidden_at IS NULL
+          AND (
+            child.status IN ('in_progress', 'in_review')
+            OR EXISTS (
+              SELECT 1
+              FROM active_runs ar
+              WHERE ar.company_id = child.company_id
+                AND (ar.issue_id = child.id OR ar.native_issue_id = child.id OR ar.id = child.execution_run_id)
+            )
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM issue_thread_interactions iti
+        WHERE iti.company_id = c.company_id
+          AND iti.issue_id = c.id
+          AND iti.status = 'pending'
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM issue_approvals ia
+        JOIN approvals a ON a.id = ia.approval_id AND a.company_id = ia.company_id
+        WHERE ia.company_id = c.company_id
+          AND ia.issue_id = c.id
+          AND a.status IN ('pending', 'revision_requested')
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM issue_recovery_actions ra
+        WHERE ra.company_id = c.company_id
+          AND ra.source_issue_id = c.id
+          AND ra.status IN ('active', 'escalated')
+          AND ra.owner_type = 'board'
+      )
+      AND NOT (
+        (
+          c.wt->>'kind' IN ('github_issue', 'github_pr')
+          AND coalesce(c.wt->>'repository', '') ~ '^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$'
+          AND jsonb_typeof(c.wt->'number') = 'number'
+          AND (c.wt->>'number') ~ '^[1-9][0-9]*$'
+        )
+        OR (
+          c.wt->>'kind' = 'routine'
+          AND coalesce(c.wt->>'routineId', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND EXISTS (
+            SELECT 1
+            FROM routines rt
+            WHERE rt.company_id = c.company_id
+              AND rt.id = (c.wt->>'routineId')::uuid
+              AND rt.status = 'active'
+          )
+        )
+        OR (
+          c.wt->>'kind' = 'monitor'
+          AND coalesce(c.wt->>'nextCheckAt', '') ~ ${UNBLOCK_MONITOR_ISO_PATTERN}
+          AND (c.wt->>'nextCheckAt') > to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        )
+        OR c.action ~* ${UNBLOCK_GITHUB_URL_PATTERN}
+        OR c.action ~* ${UNBLOCK_QUALIFIED_REF_PATTERN}
+        OR (c.action ~* ${UNBLOCK_SHORT_REF_CONTEXT_PATTERN} AND c.action ~* ${UNBLOCK_SHORT_REF_PATTERN})
+      )
+  )
+  SELECT
+    co.id::text AS company_id,
+    co.name AS company,
+    count(d.id)::int AS cnt,
+    coalesce(max(greatest(extract(epoch FROM now() - d.blocked_since), 0)), 0)::float8 AS oldest_age_seconds,
+    coalesce((array_agg(d.id::text ORDER BY d.blocked_since, d.id) FILTER (WHERE d.id IS NOT NULL))[1:${sql.raw(String(BLOCKED_ROOT_MAX_TRACKED_IDS))}], '{}') AS root_ids,
+    coalesce((array_agg(coalesce(d.identifier, d.id::text) ORDER BY d.blocked_since, d.id) FILTER (WHERE d.id IS NOT NULL))[1:${sql.raw(String(BLOCKED_ROOT_BURST_MAX_IDENTIFIERS))}], '{}') AS root_identifiers
+  FROM companies co
+  LEFT JOIN dead_roots d ON d.company_id = co.id
+  GROUP BY 1, 2
 `;
 
 export const ISSUE_OPEN_AGE_QUANTILES_QUERY = sql`
@@ -615,6 +787,7 @@ export async function queryDeliveryLifecycleSnapshot(
     openAgeQuantilesRes,
     approvalsPendingRes,
     approvalDecisionsRes,
+    blockedRootsWithoutWakeTargetRes,
   ] = await Promise.all([
     db.execute(sql`
       SELECT
@@ -676,6 +849,7 @@ export async function queryDeliveryLifecycleSnapshot(
     db.execute(ISSUE_OPEN_AGE_QUANTILES_QUERY),
     db.execute(APPROVALS_PENDING_QUERY),
     db.execute(APPROVAL_DECISIONS_QUERY),
+    db.execute(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY),
   ]);
   const policyNow = now();
 
@@ -743,6 +917,68 @@ export async function queryDeliveryLifecycleSnapshot(
     })),
     approvalsPending: normalizeApprovalPendingRows(extractRows<Record<string, unknown>>(approvalsPendingRes)),
     approvalDecisions: normalizeApprovalDecisionRows(extractRows<Record<string, unknown>>(approvalDecisionsRes)),
+    blockedRootsWithoutWakeTarget: normalizeBlockedRootsWithoutWakeTargetRows(
+      extractRows<Record<string, unknown>>(blockedRootsWithoutWakeTargetRes),
+    ),
+  };
+}
+
+function textArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map((entry) => String(entry));
+  // Some drivers return Postgres arrays as their text literal: {a,b}.
+  if (typeof value === "string" && value.startsWith("{") && value.endsWith("}")) {
+    const body = value.slice(1, -1);
+    return body ? body.split(",").map((entry) => entry.replace(/^"|"$/g, "")) : [];
+  }
+  return [];
+}
+
+function normalizeBlockedRootsWithoutWakeTargetRows(rows: Record<string, unknown>[]): BlockedRootsWithoutWakeTargetRow[] {
+  return rows.map((r) => ({
+    company_id: String(r.company_id),
+    company: String(r.company),
+    cnt: Number(r.cnt) || 0,
+    oldest_age_seconds: Number(r.oldest_age_seconds) || 0,
+    root_ids: textArray(r.root_ids),
+    root_identifiers: textArray(r.root_identifiers).slice(0, BLOCKED_ROOT_BURST_MAX_IDENTIFIERS),
+  }));
+}
+
+/**
+ * Debounces the `blocked_roots_without_wake_target_burst` warn log: at most
+ * once per interval per company for an unchanged set of roots, and at once
+ * when a root joins the set.
+ */
+export function createBlockedRootBurstLogger(
+  log: { warn: (obj: Record<string, unknown>, msg: string) => void },
+  intervalMs: number = BLOCKED_ROOT_BURST_LOG_INTERVAL_MS,
+) {
+  const lastByCompany = new Map<string, { at: number; rootIds: Set<string> }>();
+  return (rows: BlockedRootsWithoutWakeTargetRow[] | undefined, nowMs: number) => {
+    const seen = new Set<string>();
+    for (const row of rows ?? []) {
+      if (row.cnt <= 0) continue;
+      seen.add(row.company_id);
+      const last = lastByCompany.get(row.company_id);
+      const grew = !last || row.root_ids.some((id) => !last.rootIds.has(id));
+      if (!grew && nowMs - last.at < intervalMs) continue;
+      lastByCompany.set(row.company_id, { at: nowMs, rootIds: new Set(row.root_ids) });
+      log.warn(
+        {
+          event: "blocked_roots_without_wake_target_burst",
+          companyId: row.company_id,
+          company: row.company,
+          count: row.cnt,
+          oldestSeconds: Math.round(row.oldest_age_seconds),
+          rootIdentifiers: row.root_identifiers.slice(0, BLOCKED_ROOT_BURST_MAX_IDENTIFIERS),
+        },
+        "Agent-owned blocked roots have no wake target",
+      );
+    }
+    // A company that cleared its dead roots starts fresh on the next burst.
+    for (const companyId of lastByCompany.keys()) {
+      if (!seen.has(companyId)) lastByCompany.delete(companyId);
+    }
   };
 }
 
@@ -760,6 +996,7 @@ export function registerDeliveryLifecycleMetrics(
   let lastLoadedAt = -Infinity;
   let lastSuccessUnixSeconds: number | null = null;
   let inFlight: Promise<DeliveryLifecycleSnapshot | null> | null = null;
+  const logBlockedRootBurst = createBlockedRootBurstLogger(options.logger ?? defaultLogger);
 
   const refreshFailures = new Counter({
     name: "paperclip_delivery_metrics_refresh_failures_total",
@@ -780,6 +1017,11 @@ export function registerDeliveryLifecycleMetrics(
           cached = snap;
           lastLoadedAt = now();
           lastSuccessUnixSeconds = lastLoadedAt / 1000;
+          try {
+            logBlockedRootBurst(snap.blockedRootsWithoutWakeTarget, lastLoadedAt);
+          } catch (err) {
+            options.onError?.(err);
+          }
           return snap;
         })
         .catch((err) => {
@@ -1174,8 +1416,40 @@ export function registerDeliveryLifecycleMetrics(
     },
   });
 
+  const blockedRootsWithoutWakeTarget = new Gauge({
+    name: "paperclip_blocked_roots_without_wake_target",
+    help: "Agent-owned blocked root issues blocked over 4h with no open blocker, live tree, pending human path, monitor, or recognized unblockDescriptor wake target.",
+    labelNames: ["company_id", "company"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.blockedRootsWithoutWakeTarget) return;
+      for (const row of snap.blockedRootsWithoutWakeTarget) {
+        this.set({ company_id: row.company_id, company: row.company }, row.cnt);
+      }
+    },
+  });
+
+  const blockedRootsWithoutWakeTargetOldest = new Gauge({
+    name: "paperclip_blocked_roots_without_wake_target_oldest_seconds",
+    help: "Seconds the oldest agent-owned blocked root without a wake target has been blocked (0 when none).",
+    labelNames: ["company_id", "company"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.blockedRootsWithoutWakeTarget) return;
+      for (const row of snap.blockedRootsWithoutWakeTarget) {
+        this.set({ company_id: row.company_id, company: row.company }, row.cnt > 0 ? row.oldest_age_seconds : 0);
+      }
+    },
+  });
+
   void snapshotTimestamp;
   void agents;
+  void blockedRootsWithoutWakeTarget;
+  void blockedRootsWithoutWakeTargetOldest;
   registerApprovalMetrics(registry, getSnapshot);
 
   void issuesByPhase;
