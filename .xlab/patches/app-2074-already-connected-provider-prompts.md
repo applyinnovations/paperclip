@@ -1,6 +1,6 @@
 # Suppress and auto-resolve Connect prompts for providers the agent already reaches
 
-- Branch: `APP-2074-suppress-and-auto-resolve-connect-prompts-for-already-connected-providers-openai-github-grafana` ([#234](https://github.com/applyinnovations/paperclip/pull/234)); APP-5696 follow-up `APP-5696-build-auto-retire-superseded-ai-provider-connection_intent-cards-on-agent-config-change-and-harden-github-app-p`
+- Branch: `APP-2074-suppress-and-auto-resolve-connect-prompts-for-already-connected-providers-openai-github-grafana` ([#234](https://github.com/applyinnovations/paperclip/pull/234)); APP-5696 follow-up `APP-5696-build-auto-retire-superseded-ai-provider-connection_intent-cards-on-agent-config-change-and-harden-github-app-p` ([#418](https://github.com/applyinnovations/paperclip/pull/418))
 - Upstream status: Not yet offered. The runtime-access half depends on fork code (`run-mcp-server-tokens.md`, `github-app-installation-credentials.md`); the AI-card sweep and provider-question expiry are generic and could be offered on their own.
 - Disposition: keep-minimal
 
