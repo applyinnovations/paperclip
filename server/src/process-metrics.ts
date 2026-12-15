@@ -40,6 +40,9 @@
  * - `paperclip_run_sandbox_endpoint_unreachable_total`, runs failed with
  *   `runtime_endpoint_unreachable` because sandbox endpoints were unreachable
  *   or could not be probed before agent start, by `endpoint_check` (APP-3731).
+ * - `paperclip_build_info{commit,version,bootstrap_status,hosted_google_ai_login_supported}`,
+ *   always 1, the non-secret build metadata `/api/health` reports, for
+ *   release verifiers that cannot reach it (APP-6426, `build-info.ts`).
  * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
  *   registered and 0 while discovery keeps failing (the server starts anyway
  *   and retries), so alerting catches a provider that stays down.
@@ -69,6 +72,7 @@ import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-f
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { registerSandboxEndpointUnreachableMetrics } from "./services/sandbox-endpoint-unreachable.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
+import { registerBuildInfoMetrics, type BuildInfoSource } from "./build-info.js";
 import { registerOwnerReportMetrics } from "./services/ai-owner-report.js";
 import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
 import type { AiUsageStore } from "./services/ai-usage-store.js";
@@ -104,6 +108,8 @@ export interface ProcessMetricsSources {
   pluginJobScheduler?: () => SchedulerDiagnostics | null;
   /** Optional override for the unified AI usage store (defaults to the process-wide store). */
   aiUsageStore?: AiUsageStore;
+  /** Deployment settings for `paperclip_build_info`; omitted means no series. */
+  buildInfo?: BuildInfoSource;
 }
 
 export interface PluginStatusInfo {
@@ -274,6 +280,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerRunMcpUnavailableMetrics(registry);
   registerSandboxEndpointUnreachableMetrics(registry);
   registerAuthOidcMetrics(registry);
+  if (sources.buildInfo) registerBuildInfoMetrics(registry, sources.buildInfo);
   registerAiUsageMetrics(registry, sources.aiUsageStore);
   if (db) registerOwnerReportMetrics(registry, db);
 
