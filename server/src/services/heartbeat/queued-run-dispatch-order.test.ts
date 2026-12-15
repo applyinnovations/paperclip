@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  CROSS_PRIORITY_AGING_MS,
+  CROSS_PRIORITY_DISPATCH_SHARE,
   OLDEST_DISPATCH_SHARE,
   QUEUED_RUN_AGING_MS,
   RECOVERY_BACKLOG_AGE_MS,
   createQueuedRunDispatcher,
+  crossPriorityAgedCandidate,
   dispatchCountersFromStarts,
   dispatchHistoryStart,
+  hasQueuedRunCrossPriorityAged,
   queuedRunStartOf,
   RECOVERY_DISPATCH_SHARE,
   isRecoveryWakeReason,
@@ -597,5 +601,165 @@ describe("severity-first heartbeat queue dispatch (APP-5526)", () => {
     const readyLow = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(2) });
     const ordered = orderQueuedRunsForDispatch([blockedCritical, readyLow], { now, startsSinceRecovery: 0 });
     expect(ordered.map(entry => entry.id)).toEqual([readyLow.id, blockedCritical.id]);
+  });
+});
+
+describe("bounded 6h cross-priority anti-starvation share (APP-7366)", () => {
+  it("starts a 7h-old ready low assignment within CROSS_PRIORITY_DISPATCH_SHARE behind a continuous stream of high assignments", () => {
+    const agedLow = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(7 * 60) });
+    const high = Array.from({ length: 20 }, () => run({ wakeReason: "issue_assigned", priorityRank: 1, readinessRank: 0, createdAt: minutesAgo(1) }));
+    const queue = [agedLow, ...high];
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0, startsSinceCrossPriorityAged: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(hasQueuedRunCrossPriorityAged(agedLow, now)).toBe(true);
+    expect(crossPriorityAgedCandidate(queue, now)).toBe(agedLow);
+    expect(dispatchHistoryStart(queue, now)).toEqual(agedLow.createdAt);
+    expect(ordered.indexOf(agedLow)).toBe(CROSS_PRIORITY_DISPATCH_SHARE - 1);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+  });
+
+  it("drains starving medium and low runs oldest first across dispatch passes with continuous high arrivals", () => {
+    const starving = [
+      run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(9 * 60) }),
+      run({ wakeReason: "issue_commented", priorityRank: 2, readinessRank: 1, createdAt: minutesAgo(8 * 60) }),
+      run({ wakeReason: "issue_monitor_due", priorityRank: 3, readinessRank: 0, createdAt: minutesAgo(7 * 60) }),
+    ];
+    let queue: QueuedRunDispatchFacts[] = [...starving].reverse();
+    const started: QueuedRunDispatchFacts[] = [];
+    for (let step = 0; step < starving.length * CROSS_PRIORITY_DISPATCH_SHARE; step += 1) {
+      queue.push(run({ wakeReason: "issue_assigned", priorityRank: 1, readinessRank: 0, createdAt: minutesAgo(1) }));
+      const since = dispatchHistoryStart(queue, now);
+      const history = since
+        ? started.slice(-CROSS_PRIORITY_DISPATCH_SHARE).reverse().map(entry => ({ ...queuedRunStartOf(entry, now), startedAt: now }))
+        : [];
+      const input = { now, ...dispatchCountersFromStarts(queue, history, now) };
+      const next = createQueuedRunDispatcher(queue, input).next()!;
+      expect(queuedRunDispatchLine(queue, input)[0]).toBe(next);
+      started.push(next);
+      queue = queue.filter(entry => entry !== next);
+    }
+    expect(started.filter(entry => entry.priorityRank > 1)).toEqual(starving);
+    expect(started.filter((_, i) => (i + 1) % CROSS_PRIORITY_DISPATCH_SHARE === 0)).toEqual(starving);
+  });
+
+  it("does not promote ready medium or low runs before CROSS_PRIORITY_AGING_MS", () => {
+    const justUnder = run({
+      wakeReason: "issue_assigned",
+      priorityRank: 3,
+      readinessRank: 1,
+      createdAt: new Date(now.getTime() - CROSS_PRIORITY_AGING_MS + 60_000),
+    });
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) });
+    expect(hasQueuedRunCrossPriorityAged(justUnder, now)).toBe(false);
+    expect(crossPriorityAgedCandidate([justUnder, high], now)).toBeNull();
+    expect(dispatchHistoryStart([justUnder, high], now)).toBeNull();
+    const input = { now, startsSinceRecovery: 0, startsSinceCrossPriorityAged: CROSS_PRIORITY_DISPATCH_SHARE - 1 };
+    expect(orderQueuedRunsForDispatch([justUnder, high], input)).toEqual([high, justUnder]);
+    expect(queuedRunDispatchLine([justUnder, high], input)).toEqual([high, justUnder]);
+  });
+
+  it("never preempts critical work or explicit person requests in the active priority band, then serves the overdue run", () => {
+    const agedLow = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(7 * 60) });
+    const critical = run({ wakeReason: "issue_assigned", priorityRank: 0, createdAt: minutesAgo(1) });
+    const personHigh = { ...personRetry(), priorityRank: 1 };
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) });
+    const input = { now, startsSinceRecovery: 0, startsSinceCrossPriorityAged: CROSS_PRIORITY_DISPATCH_SHARE - 1 };
+    const queue = [agedLow, personHigh, high, critical];
+    expect(orderQueuedRunsForDispatch(queue, input)).toEqual([critical, personHigh, agedLow, high]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual([critical, personHigh, agedLow, high]);
+  });
+
+  it("prefers personTask over older agent work and never lets a lower-priority explicit person request self-block", () => {
+    const agedLowAgent = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(9 * 60) });
+    const agedLowPersonTask = run({ wakeReason: "issue_assigned", priorityRank: 3, personTask: true, readinessRank: 1, createdAt: minutesAgo(7 * 60) });
+    const high = Array.from({ length: 12 }, () => run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) }));
+    const queue = [agedLowAgent, agedLowPersonTask, ...high];
+    expect(crossPriorityAgedCandidate(queue, now)).toBe(agedLowPersonTask);
+    const input = { now, startsSinceRecovery: 0, startsSinceCrossPriorityAged: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(ordered.indexOf(agedLowPersonTask)).toBe(CROSS_PRIORITY_DISPATCH_SHARE - 1);
+    expect(ordered.indexOf(agedLowAgent)).toBe(2 * CROSS_PRIORITY_DISPATCH_SHARE - 1);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+
+    // An explicit person-requested low run waiting 7h behind high agent work must not hold itself back.
+    const agedLowExplicitPerson = run({ wakeReason: "task_retry", requestedByUser: true, priorityRank: 3, createdAt: minutesAgo(7 * 60) });
+    const personQueue = [agedLowExplicitPerson, ...high.slice(0, 8)];
+    const personOrdered = orderQueuedRunsForDispatch(personQueue, input);
+    expect(personOrdered.indexOf(agedLowExplicitPerson)).toBe(CROSS_PRIORITY_DISPATCH_SHARE - 1);
+    expect(queuedRunDispatchLine(personQueue, input)).toEqual(personOrdered);
+  });
+
+  it("does not let older aged system recovery starts reset or starve the cross-priority non-recovery share", () => {
+    const agedLowWork = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(7 * 60) });
+    const agedRecovery = Array.from({ length: 5 }, (_, i) =>
+      run({ wakeReason: "issue_continuation_needed", priorityRank: 3, createdAt: minutesAgo(10 * 60 - i * 5), sourceEndedAt: minutesAgo(10 * 60 + 2) }));
+    let queue: QueuedRunDispatchFacts[] = [agedLowWork, ...agedRecovery];
+    const started: QueuedRunDispatchFacts[] = [];
+    for (let step = 0; step < CROSS_PRIORITY_DISPATCH_SHARE + 2; step += 1) {
+      queue.push(run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) }));
+      const since = dispatchHistoryStart(queue, now);
+      const history = since
+        ? started.slice(-CROSS_PRIORITY_DISPATCH_SHARE).reverse().map(entry => ({ ...queuedRunStartOf(entry, now), startedAt: now }))
+        : [];
+      const input = { now, ...dispatchCountersFromStarts(queue, history, now) };
+      const next = createQueuedRunDispatcher(queue, input).next()!;
+      expect(queuedRunDispatchLine(queue, input)[0]).toBe(next);
+      started.push(next);
+      queue = queue.filter(entry => entry !== next);
+    }
+    expect(started.indexOf(agedRecovery[0]!)).toBe(RECOVERY_DISPATCH_SHARE - 1);
+    expect(started.indexOf(agedLowWork)).toBe(CROSS_PRIORITY_DISPATCH_SHARE - 1);
+  });
+
+  it("honors a simultaneous in-band oldest turn at most once without starving an overdue cross-priority run", () => {
+    const agedLow = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 1, createdAt: minutesAgo(7 * 60) });
+    const oldHigh = run({ wakeReason: "issue_assigned", priorityRank: 1, readinessRank: 1, createdAt: minutesAgo(120) });
+    const freshHigh = run({ wakeReason: "issue_assigned", priorityRank: 1, readinessRank: 0, createdAt: minutesAgo(1) });
+    const input = {
+      now,
+      startsSinceRecovery: 0,
+      startsSinceOldest: OLDEST_DISPATCH_SHARE - 1,
+      startsSinceCrossPriorityAged: CROSS_PRIORITY_DISPATCH_SHARE - 1,
+    };
+    const queue = [freshHigh, oldHigh, agedLow];
+    expect(orderQueuedRunsForDispatch(queue, input)).toEqual([oldHigh, agedLow, freshHigh]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual([oldHigh, agedLow, freshHigh]);
+
+    // If an even older high monitor becomes ready on the next pass, the overdue cross-priority run goes first.
+    const newlyReadyHigh = run({ wakeReason: "issue_monitor_due", priorityRank: 1, createdAt: minutesAgo(150) });
+    const history = [
+      queuedRunStartOf(oldHigh, now),
+      ...Array.from({ length: CROSS_PRIORITY_DISPATCH_SHARE - 1 }, (_, i) =>
+        queuedRunStartOf(run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(i + 1) }), now)),
+    ];
+    const nextQueue = [agedLow, newlyReadyHigh];
+    const nextInput = { now, ...dispatchCountersFromStarts(nextQueue, history, now) };
+    expect(nextInput.startsSinceCrossPriorityAged).toBe(CROSS_PRIORITY_DISPATCH_SHARE);
+    expect(orderQueuedRunsForDispatch(nextQueue, nextInput)).toEqual([agedLow, newlyReadyHigh]);
+    expect(queuedRunDispatchLine(nextQueue, nextInput)).toEqual([agedLow, newlyReadyHigh]);
+  });
+
+  it("ignores blocked and deferred runs, promotes clean continuations, and passes an unclaimed turn to the next eligible run", () => {
+    const blocked = run({ wakeReason: "issue_assigned", priorityRank: 3, readinessRank: 3, createdAt: minutesAgo(8 * 60) });
+    const deferred = run({ wakeReason: "issue_assigned", priorityRank: 2, shareDeferred: true, createdAt: minutesAgo(8 * 60) });
+    const stuck = run({ wakeReason: "issue_assigned", priorityRank: 3, createdAt: minutesAgo(7 * 60 + 30) });
+    const clean = run({ wakeReason: "issue_continuation_needed", priorityRank: 3, cleanContinuation: true, createdAt: minutesAgo(7 * 60) });
+    const younger = run({ wakeReason: "issue_assigned", priorityRank: 3, createdAt: minutesAgo(6 * 60 + 30) });
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) });
+
+    const dispatcher = createQueuedRunDispatcher([blocked, deferred, high, younger, clean, stuck], {
+      now,
+      startsSinceRecovery: 0,
+      startsSinceCrossPriorityAged: CROSS_PRIORITY_DISPATCH_SHARE - 1,
+    });
+    expect(dispatcher.next()).toBe(stuck);
+    // Unclaimed turn stays available for the next eligible aged run (clean continuation).
+    expect(dispatcher.next()).toBe(clean);
+    dispatcher.claimed(clean);
+    // Clean continuation spent the cross-priority turn, so high goes next.
+    expect(dispatcher.next()).toBe(high);
+    // Persisted start history agrees that the clean continuation served younger aged runs.
+    const counters = dispatchCountersFromStarts([younger, high], [queuedRunStartOf(clean, now)], now);
+    expect(counters.startsSinceCrossPriorityAged).toBe(0);
   });
 });

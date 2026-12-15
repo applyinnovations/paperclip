@@ -96,6 +96,30 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     expect((await agentQueuedRunLine(db, issueService(db), agent!, now))[0]).toBe(high);
   });
 
+  it("uses persisted starts to promote a 7h-old low assignment ahead of high work on the 6th start", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const starvingLow = await f.queue({ priority: "low", createdMinutesAgo: 7 * 60, wakeReason: "issue_assigned" });
+    const high = await f.queue({ priority: "high", createdMinutesAgo: 1, wakeReason: "issue_assigned" });
+
+    // Four completed starts plus the running one (5 starts total) came after the low assignment joined.
+    for (const age of [160, 140, 120, 100]) {
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+        createdAt: minutesAgo(age + 1), startedAt: minutesAgo(age), finishedAt: minutesAgo(age - 1),
+        contextSnapshot: { wakeReason: "issue_assigned" } });
+    }
+    const projections = await executionProjectionsForRuns(db, f.companyId, [starvingLow, high], now);
+    expect(projections.get(starvingLow)?.agentQueue?.position).toBe(1);
+    expect(projections.get(high)?.agentQueue?.position).toBe(2);
+
+    // Once the starving low run starts, the counter resets and high returns to position 1.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now })
+      .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "running")));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: now }).where(eq(heartbeatRuns.id, starvingLow));
+    const youngerLow = await f.queue({ priority: "low", createdMinutesAgo: 6 * 60 + 30, wakeReason: "issue_assigned" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([high, youngerLow]);
+  });
+
   it("does not claim a run waits on the limit while the agent has a free slot", async () => {
     const f = await fixture({ maxConcurrentRuns: 3, running: 2 });
     const runId = await f.queue({ priority: "high", createdMinutesAgo: 5 });

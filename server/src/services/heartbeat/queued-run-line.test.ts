@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  CROSS_PRIORITY_AGING_MS,
+  CROSS_PRIORITY_DISPATCH_SHARE,
   OLDEST_DISPATCH_SHARE,
   QUEUED_RUN_AGING_MS,
   RECOVERY_DISPATCH_SHARE,
@@ -20,12 +22,13 @@ function random(seed: number) {
   };
 }
 
-function queue(seed: number, size: number): QueuedRunDispatchFacts[] {
+function queue(seed: number, size: number, maxAgeMs = QUEUED_RUN_AGING_MS * 3): QueuedRunDispatchFacts[] {
   const next = random(seed);
   const pick = <T>(values: readonly T[]) => values[Math.floor(next() * values.length)]!;
   return Array.from({ length: size }, (_, index) => {
-    // Coarse ages so equal creation times and the aging boundary both occur.
-    const createdAt = new Date(now.getTime() - Math.floor(next() * 12) * (QUEUED_RUN_AGING_MS / 4));
+    // Coarse ages so equal creation times and aging boundaries both occur.
+    const stepMs = maxAgeMs / 12;
+    const createdAt = new Date(now.getTime() - Math.floor(next() * 12) * stepMs);
     return {
       id: `run-${index}`,
       createdAt,
@@ -49,6 +52,21 @@ describe("queuedRunDispatchLine", () => {
         now,
         startsSinceRecovery: seed % (RECOVERY_DISPATCH_SHARE + 1),
         startsSinceOldest: seed % (OLDEST_DISPATCH_SHARE + 1),
+        startsSinceCrossPriorityAged: seed % (CROSS_PRIORITY_DISPATCH_SHARE + 1),
+      };
+      expect(queuedRunDispatchLine(runs, input).map(run => run.id), `seed ${seed}`)
+        .toEqual(orderQueuedRunsForDispatch(runs, input).map(run => run.id));
+    }
+  });
+
+  it("matches the dispatcher across cross-priority 6h aging boundaries", () => {
+    for (let seed = 401; seed <= 800; seed += 1) {
+      const runs = queue(seed, 1 + (seed % 60), CROSS_PRIORITY_AGING_MS * 2);
+      const input = {
+        now,
+        startsSinceRecovery: seed % (RECOVERY_DISPATCH_SHARE + 1),
+        startsSinceOldest: seed % (OLDEST_DISPATCH_SHARE + 1),
+        startsSinceCrossPriorityAged: seed % (CROSS_PRIORITY_DISPATCH_SHARE + 1),
       };
       expect(queuedRunDispatchLine(runs, input).map(run => run.id), `seed ${seed}`)
         .toEqual(orderQueuedRunsForDispatch(runs, input).map(run => run.id));
@@ -56,7 +74,7 @@ describe("queuedRunDispatchLine", () => {
   });
 
   it("orders a 10,000-run queue without rescanning it per step", () => {
-    const runs = queue(7, 10_000);
+    const runs = queue(7, 10_000, CROSS_PRIORITY_AGING_MS * 2);
     const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
     const started = performance.now();
     const line = queuedRunDispatchLine(runs, input);
