@@ -1,6 +1,6 @@
-# Saved-input resume test steps its idle deadlines on the fake clock
+# Deferred receipt tests step their idle deadlines on the fake clock
 
-- Branch: `APP-3619-deferred-receipt-test-fake-clock` ([#306](https://github.com/applyinnovations/paperclip/pull/306))
+- Branch: `APP-3619-deferred-receipt-test-fake-clock` ([#306](https://github.com/applyinnovations/paperclip/pull/306)), `APP-3627-deferred-execution-receipt-work-step-the-fake-clock-through-the-executionwait-grace-in-three-paused-held-retry-` (APP-3627)
 - Upstream status: Not yet offered; test-only
 - Disposition: keep-minimal
 
@@ -13,6 +13,15 @@ The case now steps the fake clock to each armed deadline and through the 31 s id
 
 Result: the case runs in about 3.5 s (10/10 alone), and the full file runs in 190 s instead of 252 s, with no other case slower. Test-only, with no product change.
 
+## Paused and held Retry cases (APP-3627)
+
+Three more cases waited out the deferred Retry's `executionWait` grace (`updatedAt + 30 s`) at wall speed, about 30 s each (measured in APP-3623):
+
+- "releases real paused agent Retry into exactly one saved process execution" and "keeps a conversation Retry behind agent pause while ignoring retired Chat off values": the paused agent's refusal touches the wake and re-arms the grace, so after `resumeAgent` the Retry waits for that deadline.
+- "reactivates a held task Retry when the authorized subtree hold is released without wakeAgents": the case waits for the hold's grace re-check to go quiet before it releases the hold.
+
+Those waits now step the fake clock to the armed deadline (`stepToNextWake`), and only while the Retry has no run yet. Each of the three cases starts 30 s behind the database clock (`behindDatabaseClock`), so the real process run sits at about 0 s against its lease. Every assertion is unchanged. The budget variants of the first case do not wait on the grace and are untouched.
+
 ## Why `keep-minimal`
 
-It changes one test case. Offer it upstream if upstream carries the same case, or drop this record when an upstream intake replaces the case.
+It changes four test cases in one file. Offer it upstream if upstream carries the same cases, or drop this record when an upstream intake replaces them.

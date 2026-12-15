@@ -151,6 +151,20 @@ describe("deferred receipt durable dispatch", () => {
     expect(statements).toHaveLength(count);
     expect(reads).toHaveBeenCalledTimes(selected); expect(executes).toHaveBeenCalledTimes(executed);
   }
+  // Step the fake clock to the deadline the worker has armed instead of waiting
+  // it out at wall speed. A case that steps through a 30 s grace and then runs a
+  // real process starts with `Date` 30 s behind the database clock first (see
+  // `behindDatabaseClock`), so the run stays well inside its 60 s lease.
+  async function stepToNextWake() {
+    const next = coordinator.nextWakeAt();
+    if (next === null || next <= Date.now()) return;
+    await vi.advanceTimersByTimeAsync(next - Date.now());
+    await Promise.allSettled([...passes]); await immediate();
+  }
+  // Run leases expire on the database clock (`clock_timestamp() + 60 s`). Never
+  // move `Date` back after a step: the scoped-deadline scheduler keeps in-memory
+  // `Date.now()` stamps, so the offset is taken once, before any work is armed.
+  function behindDatabaseClock() { vi.setSystemTime(Date.now() - 30_000); }
   async function finish(issueId: string) {
     await issueService(db).update(issueId, { status: "done" });
     await waitForReal(async () => {
@@ -549,6 +563,10 @@ describe("deferred receipt durable dispatch", () => {
   });
 
   it.each(["budget", "project budget", "paused agent"] as const)("releases real %s Retry into exactly one saved process execution", async gate => {
+    // The paused agent's refusal re-arms the Retry's 30 s executionWait grace,
+    // and the resumed Retry waits for that deadline: step to it.
+    const step = gate === "paused agent";
+    if (step) behindDatabaseClock();
     const { f, lifecycle, budgets, policy, lifecycleWorker, request, read } = await blockedRetry(gate);
     // Keep the clock advancing with wall time through gate release and actual
     // child-process exit. Accelerate only after that execution has settled.
@@ -559,6 +577,7 @@ describe("deferred receipt durable dispatch", () => {
     await lifecycleWorker.process(f.agent.id);
     let runId: string | null = null;
     await waitForReal(async () => {
+      if (step && !(await read()).runId) await stepToNextWake();
       const wake = await read(); expect(wake.runId).toBeTruthy(); runId = wake.runId;
     }, { timeout: 40_000 });
     await waitForReal(async () => {
@@ -886,6 +905,8 @@ describe("deferred receipt durable dispatch", () => {
     await quiet();
   });
   it("keeps a conversation Retry behind agent pause while ignoring retired Chat off values", async () => {
+    // The refusal re-arms the Retry's 30 s executionWait grace: step to it.
+    behindDatabaseClock();
     await instanceSettingsService(db).updateExperimental({ enableAgentChat: false });
     const { f, lifecycle, lifecycleWorker, request, read } = await blockedRetry("paused agent", true);
     expect((await instanceSettingsService(db).getExperimental()).enableAgentChat).toBe(true);
@@ -894,6 +915,7 @@ describe("deferred receipt durable dispatch", () => {
     await lifecycleWorker.process(f.agent.id);
     let runId: string | null = null;
     await waitForReal(async () => {
+      if (!(await read()).runId) await stepToNextWake();
       const saved = await read(); expect(saved.runId).toBeTruthy(); runId = saved.runId;
     }, { timeout: 40_000 });
     await waitForReal(async () => {
@@ -1034,6 +1056,8 @@ describe("deferred receipt durable dispatch", () => {
     await quiet();
   });
   it("reactivates a held task Retry when the authorized subtree hold is released without wakeAgents", async () => {
+    // The hold's grace re-check goes quiet 30 s after the refusal: step to it.
+    behindDatabaseClock();
     const f = await fixture(), tree = issueTreeControlService(db);
     const actor = { actorType: "user" as const, actorId: f.actorId, userId: f.actorId };
     const hold = await tree.createHold(f.companyId, f.issue.id, { mode: "pause", actor });
@@ -1048,7 +1072,10 @@ describe("deferred receipt durable dispatch", () => {
       expect(wake.payload?.executionWait).toMatchObject({ reason: "issue_tree_hold_active" });
       expect(wake.runId).toBeNull();
     }, { timeout: 5_000 });
-    await waitForReal(() => { expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0); }, { timeout: 40_000 });
+    await waitForReal(async () => {
+      await stepToNextWake();
+      expect(coordinator.nextWakeAt()).toBeNull(); expect(idleWorkSnapshot().active).toBe(0);
+    }, { timeout: 40_000 });
     await tree.releaseHold(f.companyId, f.issue.id, hold.hold.id, { actor, reason: "Resume saved Retry" });
     let runId: string | null = null;
     await waitForReal(async () => {
