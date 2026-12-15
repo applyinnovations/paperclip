@@ -1136,6 +1136,7 @@ export class CodexAppServerDriver implements HarnessDriver {
       dynamicTools: this.#providerDynamicTools(),
       skillInputs: this.#options.skillInputs,
       reasoningEffort: this.#options.reasoningEffort,
+      cyberAccessProgram: this.#options.cyberAccessProgram,
       diagnosticEnvironment: this.#options.environment,
       dynamicToolHandler: this.#options.dynamicToolHandler,
       completionFeedback: this.#options.completionFeedback,

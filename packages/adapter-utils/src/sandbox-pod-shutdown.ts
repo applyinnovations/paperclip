@@ -151,14 +151,19 @@ export function clampLaunchTimeoutMsToSandboxPodShutdown(
  * attested lease expiry, or the provider's own shutdown time in the lease
  * metadata (the Kubernetes provider reports `shutdownAt`). Null when neither
  * is known. Set on the sandbox target as `podShutdownAt` by the server.
+ *
+ * A lease whose metadata says `renewShutdownTime: true` has its shutdown time
+ * pushed out while it is in use (APP-180), so its recorded `shutdownAt` is only
+ * the acquire-time deadline and is ignored; an attested expiry still applies.
  */
 export function resolveSandboxPodShutdownAt(
   leaseExpiresAt: Date | string | null | undefined,
   leaseMetadata: Record<string, unknown> | null | undefined,
 ): string | null {
+  const renewed = leaseMetadata?.renewShutdownTime === true;
   const candidates = [
     leaseExpiresAt instanceof Date ? leaseExpiresAt.getTime() : typeof leaseExpiresAt === "string" ? Date.parse(leaseExpiresAt) : Number.NaN,
-    typeof leaseMetadata?.shutdownAt === "string" ? Date.parse(leaseMetadata.shutdownAt) : Number.NaN,
+    !renewed && typeof leaseMetadata?.shutdownAt === "string" ? Date.parse(leaseMetadata.shutdownAt) : Number.NaN,
   ].filter((value) => Number.isFinite(value));
   return candidates.length > 0 ? new Date(Math.min(...candidates)).toISOString() : null;
 }

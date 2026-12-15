@@ -2,6 +2,7 @@ import {
   isPassiveOnlyAiUsageProvider,
   supportsAiConnectionUsage,
   type AiConnectionMetadata,
+  type ProviderRateLimitSnapshot,
   type AiConnectionUsage,
   type AiConnectionUsageLastGood,
   type AiConnectionUsageLimit,
@@ -27,11 +28,6 @@ const amount = (value: unknown): number | null => {
   }
   return number(value);
 };
-const balance = (value: unknown): number | null => {
-  if (typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value)) return signedNumber(Number(value));
-  return signedNumber(value);
-};
-
 function timestamp(value: unknown): string | null {
   if (typeof value !== "string" && typeof value !== "number") return null;
   const date = new Date(typeof value === "number" ? value * 1000 : value);
@@ -61,8 +57,35 @@ function overage(input: Partial<AiConnectionUsageOverage>): AiConnectionUsageOve
   };
 }
 
+export interface UsageCheckDiagnostics {
+  httpStatus?: number | null;
+  retryAfterMs?: number | null;
+  causeName?: string | null;
+  causeCode?: string | null;
+}
+
+// Both fields can contain arbitrary provider text. Only emit known constants.
+const safeNames = new Set(["Error", "TypeError", "SyntaxError", "RangeError", "TimeoutError", "AbortError", "AggregateError"]);
+const safeCodes = new Set([
+  "ABORT_ERR", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+  "EPIPE", "ENOTFOUND", "EAI_AGAIN", "EACCES", "ENOENT", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED",
+]);
+
+export function usageErrorDiagnostics(error: unknown) {
+  const { name, code, cause } = object(error);
+  // Node fetch wraps network errors in a TypeError.
+  const causeCode = [code, object(cause).code].find((value): value is string =>
+    typeof value === "string" && safeCodes.has(value));
+  return { causeName: typeof name === "string" && safeNames.has(name) ? name : null, causeCode: causeCode ?? null };
+}
+
 class ProbeFailure extends Error {
-  constructor(readonly code: NonNullable<AiConnectionUsage["errorCode"]>, readonly retryAfterMs: number | null = null) { super(code); }
+  constructor(
+    readonly code: NonNullable<AiConnectionUsage["errorCode"]>,
+    readonly retryAfterMs: number | null = null,
+    readonly httpStatus: number | null = null,
+  ) { super(code); }
 }
 
 /** Reads `Retry-After` as delta-seconds or an HTTP-date; null when absent or unusable. */
@@ -105,11 +128,11 @@ export async function readUsage(url: string, headers: Record<string, string>, re
     headers, redirect: "error", signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
     // 429 throttles this check only; it says nothing about the account's own limits.
-    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
+    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")), response.status);
     throw new ProbeFailure(response.status === 401 ? "authentication_required"
-      : response.status === 403 ? "permission_denied" : "provider_unavailable");
+      : response.status === 403 ? "permission_denied" : "provider_unavailable", null, response.status);
   }
   return readJsonBody(response);
 }
@@ -123,65 +146,6 @@ function requireToken(value: unknown): string {
   const token = string(value);
   if (!token?.trim()) throw new ProbeFailure("authentication_required");
   return token;
-}
-
-function codexLimits(body: ObjectValue): AiConnectionUsageLimit[] {
-  const limits: AiConnectionUsageLimit[] = [];
-  function add(id: string, label: string, scope: string | null, raw: unknown) {
-    const group = object(raw);
-    for (const key of ["primary_window", "secondary_window"]) {
-      if (!group[key] || typeof group[key] !== "object") continue;
-      const window = object(group[key]);
-      limits.push(limit({
-        id: `${id}.${key}`, label: `${label} · ${key === "primary_window" ? "Primary" : "Secondary"}`,
-        scope, windowDurationSeconds: number(window.limit_window_seconds),
-        resetsAt: timestamp(window.reset_at), usedPercent: number(window.used_percent),
-        // Admission describes the whole group; utilization belongs to this window.
-        allowed: bool(group.allowed), limitReached: number(window.used_percent) == null ? bool(group.limit_reached) : null, unit: "percent",
-      }));
-    }
-    if (limits.every((entry) => !entry.id.startsWith(`${id}.`)) && (bool(group.limit_reached) != null || bool(group.allowed) != null)) {
-      limits.push(limit({ id, label, scope, allowed: bool(group.allowed), limitReached: bool(group.limit_reached) }));
-    }
-  }
-  add("codex", "Codex", null, body.rate_limit);
-  if (body.code_review_rate_limit) add("code_review", "Code review", "code_review", body.code_review_rate_limit);
-  if (Array.isArray(body.additional_rate_limits)) {
-    body.additional_rate_limits.forEach((value, index) => {
-      const additional = object(value);
-      const id = string(additional.metered_feature) ?? `additional_${index}`;
-      add(id, string(additional.limit_name) ?? id, id, additional.rate_limit);
-    });
-  }
-  return limits;
-}
-
-async function codex(credential: string, request: typeof fetch): Promise<Observation> {
-  const auth = parseCredential(credential);
-  const tokens = object(auth.tokens);
-  const headers: Record<string, string> = { Authorization: `Bearer ${requireToken(tokens.access_token ?? auth.accessToken)}` };
-  const accountId = string(tokens.account_id ?? auth.accountId);
-  if (accountId) headers["ChatGPT-Account-Id"] = accountId;
-  const body = await readUsage("https://chatgpt.com/backend-api/wham/usage", headers, request);
-  const credits = object(body.credits);
-  const unlimited = bool(credits.unlimited);
-  const hasCredits = bool(credits.has_credits);
-  const spendControl = object(body.spend_control);
-  const spendLimit = object(spendControl.individual_limit);
-  const limits = codexLimits(body);
-  if (bool(spendControl.reached) != null) {
-    limits.push(limit({ id: "spend_control", label: "Workspace spend control", limitReached: bool(spendControl.reached),
-      usedPercent: number(spendLimit.used_percent), used: balance(spendLimit.used), limit: balance(spendLimit.limit),
-      remaining: balance(spendLimit.remaining), resetsAt: timestamp(spendLimit.reset_at),
-    }));
-  }
-  return {
-    source: "codex_wham", planType: string(body.plan_type), limits,
-    overage: body.credits == null ? null : overage({
-      available: unlimited === true ? true : hasCredits,
-      unlimited, balance: balance(credits.balance), unit: "credits",
-    }),
-  };
 }
 
 async function grok(credential: string, request: typeof fetch): Promise<Observation> {
@@ -241,7 +205,7 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
-const probes = { openai: codex, xai: grok, openrouter };
+const probes = { xai: grok, openrouter };
 const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
   unsupported: "This provider does not expose usage limits through this sign-in method.",
   connection_unavailable: "Reconnect or enable this AI connection before checking usage.",
@@ -264,17 +228,17 @@ export async function probeAiConnectionUsage(
   return (await probeAiConnectionUsageDetailed(metadata, credential, options)).usage;
 }
 
-/** Like probeAiConnectionUsage, plus the provider's raw Retry-After hint for the cache. */
+/** Like probeAiConnectionUsage, plus internal diagnostics and the retry hint for the cache. */
 export async function probeAiConnectionUsageDetailed(
   metadata: AiConnectionMetadata,
   credential: string,
   options: { request?: typeof fetch; signal?: AbortSignal } = {},
-): Promise<{ usage: ProbeResult; retryAfterMs: number | null }> {
+): Promise<UsageCheckDiagnostics & { usage: ProbeResult; retryAfterMs: number | null }> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
   if (metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
     return { usage: { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported }, retryAfterMs: null };
   }
-  if (isPassiveOnlyAiUsageProvider(metadata.provider, metadata.method)) {
+  if (isPassiveOnlyAiUsageProvider(metadata.provider, metadata.method) || metadata.provider === "google" || metadata.provider === "openai") {
     return {
       usage: { ...base, status: "unavailable", errorCode: "passive_telemetry_only", message: messages.passive_telemetry_only },
       retryAfterMs: null,
@@ -300,13 +264,36 @@ export async function probeAiConnectionUsageDetailed(
     const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
     return {
       usage: { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] },
+      ...(error instanceof ProbeFailure ? { httpStatus: error.httpStatus } : usageErrorDiagnostics(error)),
       retryAfterMs: error instanceof ProbeFailure ? error.retryAfterMs : null,
     };
   }
 }
 
 const SECOND = 1000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE;
-const OK_TTL = MINUTE;
+/** The client supplies all measurements. A reset or an admission denial alone
+ * does not establish a consumption percentage. */
+export function subscriptionUsageFromSnapshot(
+  identity: Pick<AiConnectionUsage, "connectionId" | "grantId" | "provider" | "method">,
+  snapshot: ProviderRateLimitSnapshot,
+): AiConnectionUsage {
+  return {
+    ...identity, status: "ok", checkedAt: snapshot.observedAt,
+    source: snapshot.provider === "openai" ? "codex_rpc" : "antigravity_cli",
+    planType: snapshot.planType ?? null,
+    limits: snapshot.windows.map((window) => limit({
+      id: window.id, label: window.label, observedAt: window.observedAt ?? snapshot.observedAt,
+      windowDurationSeconds: window.windowMinutes == null ? null : window.windowMinutes * 60,
+      usedPercent: window.usedPercent, resetsAt: window.resetsAt,
+      remaining: window.remainingAmount ?? null, unit: window.remainingAmount != null ? "requests" : "percent",
+      ...(window.disabled ? { disabled: true } : {}),
+      allowed: window.status === "rejected" ? false : window.status === "allowed" ? true : null,
+      limitReached: window.status === "rejected" || snapshot.limitReached?.windowId === window.id ? true : null,
+    })),
+    overage: null,
+  };
+}
+
 /** [first delay, maximum delay] per failure; Retry-After is clamped to the same range. */
 const backoff: Partial<Record<NonNullable<AiConnectionUsage["errorCode"]>, [number, number]>> = {
   rate_limited: [MINUTE, HOUR],
@@ -371,7 +358,10 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
       const lastGood: AiConnectionUsageLastGood = {
         stale: true, checkedAt: usage.checkedAt, source: usage.source, planType: usage.planType, limits: usage.limits, overage: usage.overage,
       };
-      store(key, { value: usage, expires: Math.min(at + OK_TTL, ...resets), failures: 0, lastGood });
+      const resultLifetime = usage.source === "antigravity_cli" || usage.source === "codex_rpc" ? 5 * MINUTE : MINUTE;
+      const received = Date.parse(usage.checkedAt);
+      const expires = Math.min(at, Number.isFinite(received) ? received : at) + resultLifetime;
+      store(key, { value: usage, expires: Math.min(expires, ...resets), failures: 0, lastGood });
       return usage;
     }
     // Unsupported or passive-only results never reached the provider; there is nothing to back off.

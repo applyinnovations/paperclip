@@ -41,6 +41,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
+import { recordClaudeOwnerReport } from "../services/ai-owner-report.js";
 import { aiConnectionLimits } from "../services/ai-connection-limits.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -291,6 +292,26 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       if (!connectionId.success || !grantId.success) throw unprocessable("Invalid connection or grant ID");
       res.setHeader("Cache-Control", "no-store");
       res.json(await service.probeUsage(companyId, responsibleUserForAiRequest(req)!, connectionId.data, grantId.data));
+    },
+  );
+  router.post(
+    "/companies/:companyId/ai-connections/:connectionId/claude-status-line",
+    managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/:connectionId/claude-status-line", { personal: true }),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertBoard(req);
+      assertCompanyAccess(req, companyId);
+      if (req.actor.source !== "board_key" || !req.actor.userId || req.actor.runId) {
+        throw forbidden("An authenticated Board CLI owner is required");
+      }
+      const connectionId = req.params.connectionId as string;
+      const changed = await recordClaudeOwnerReport(db, { companyId, connectionId, userId: req.actor.userId }, req.body);
+      if (changed) await logActivity(db, {
+        companyId, ...connectionRequestActor(req), action: "ai_connection.owner_reported_usage",
+        entityType: "tool_connection", entityId: connectionId,
+      });
+      res.setHeader("Cache-Control", "no-store");
+      res.status(204).end();
     },
   );
   router.get(

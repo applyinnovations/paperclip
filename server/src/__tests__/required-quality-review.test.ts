@@ -1,4 +1,5 @@
 import { readFile, readdir } from "node:fs/promises";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { randomUUID } from "node:crypto";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { eq, sql } from "drizzle-orm";
@@ -33,6 +34,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = "local-board";
     await db.insert(companies).values({ id: companyId, name: "Quality", issuePrefix: `Q${companyId.slice(0, 7)}` });
     await db.insert(agents).values({ id: agentId, companyId, name: "Writer", status: "idle", adapterType: "paperclip_runner" });
+    await grantTaskAssignment(db, companyId, agentId);
     const [task] = await db.insert(issues).values({ id: issueId, companyId, title: "Review outputs", status: "in_progress", assigneeAgentId: agentId,
       createdByUserId: userId, reviewPolicy: null,
       executionPolicy: required ? executionPolicyRecord({ requiredQualityReview: requirement }) : null }).returning();

@@ -40,6 +40,7 @@ export const PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS = {
   opencodePermissionMode: kept("OpenCode tool permissions, when OpenCode is the provider; dropped for another provider."),
   acpxPermissionMode: kept("ACP tool permissions, when ACPX is the provider; dropped for another provider."),
   search: kept("Codex web search, when Codex is the provider; dropped for another provider."),
+  cyberAccessProgram: kept("Codex receives the requested access program on each turn. A change can affect what the session may do."),
   lifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session.`),
   idleTimeoutMs: kept(NATIVE_LIFECYCLE),
   managedProfileId: kept("Managed agent profile."),
@@ -125,7 +126,7 @@ const ENVIRONMENT_CONFIG_EXCLUDED_KEYS = excludedKeys(ENVIRONMENT_CONFIG_SESSION
 const RUNTIME_CONFIG_EXCLUDED_KEYS = excludedKeys(AGENT_RUNTIME_CONFIG_SESSION_INPUTS);
 const SELECTED_ENVIRONMENT_EXCLUDED_KEYS = excludedKeys(SELECTED_ENVIRONMENT_SESSION_INPUTS);
 const ENVIRONMENT_SELECTION_EXCLUDED_KEYS = excludedKeys(ENVIRONMENT_SELECTION_SESSION_INPUTS);
-const CODEX_ONLY_KEYS = ["search"] as const;
+const CODEX_ONLY_KEYS = ["search", "cyberAccessProgram"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

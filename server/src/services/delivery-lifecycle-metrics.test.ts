@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
-import { agents, companies, createDb, heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
 import {
+  BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY,
   ISSUE_BLOCKED_ATTENTION_QUERY,
   ISSUE_OPEN_AGE_QUANTILES_QUERY,
   APPROVAL_DECISIONS_QUERY,
@@ -160,8 +162,8 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
 function sqlText(query: { queryChunks: unknown[] }): string {
   return query.queryChunks
     .map((chunk) => {
-      if (typeof chunk === "object" && chunk !== null && "value" in chunk) {
-        return (chunk as { value: string[] }).value.join("");
+      if (typeof chunk === "object" && chunk !== null && "value" in chunk && Array.isArray(chunk.value)) {
+        return chunk.value.join("");
       }
       if (typeof chunk === "object" && chunk !== null && "queryChunks" in chunk) {
         return sqlText(chunk as { queryChunks: unknown[] });
@@ -251,9 +253,8 @@ describe("delivery lifecycle metrics", () => {
 
   it("derives each agent's cap from parseHeartbeatPolicy, including concurrency windows and provider overrides", async () => {
     const fakeDb = {
-      execute: vi.fn(async (q: unknown) => {
-        const text = JSON.stringify(q);
-        if (!text.includes("runtime_config")) return [];
+      execute: vi.fn(async (q: { queryChunks: unknown[] }) => {
+        if (!sqlText(q).includes("runtime_config")) return [];
         return [
           {
             company_id: "c1", company: "Acme Corp", role: "engineer", agent: "Engineer", status: "idle",
@@ -373,17 +374,61 @@ describe("delivery lifecycle metrics", () => {
     expect(after).toContain('paperclip_issues_completed_total{company_id="c1",company="Acme Corp"} 40');
   });
 
-  it("throughput SQL includes genuine issue.child_created events and excludes reused children", async () => {
-    // Extract the actual Drizzle SQL string executed by queryDeliveryLifecycleSnapshot.
-    const sqlText = ISSUE_THROUGHPUT_QUERY.queryChunks
-      .map((chunk) => (typeof chunk === "object" && chunk !== null && "value" in chunk ? (chunk as { value: string[] }).value.join("") : ""))
-      .join("");
-    expect(sqlText).toContain("al.action = 'issue.created'");
-    expect(sqlText).toContain("al.action = 'issue.child_created'");
-    expect(sqlText).toContain("coalesce(al.details->>'createdByRequest', 'true') <> 'false'");
-    expect(sqlText).toContain("al.action IN ('issue.created', 'issue.child_created', 'issue.updated')");
+  it("never decreases terminal paperclip_runs_total series while letting active statuses fall", async () => {
+    let clock = 0;
+    let current: DeliveryLifecycleSnapshot = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 2 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 272 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "interrupted", cnt: 1 },
+      ],
+    };
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, {
+      refreshIntervalMs: 1_000,
+      now: () => clock,
+      loadSnapshot: async () => current,
+    });
 
-    // Verify queryDeliveryLifecycleSnapshot wires all seven SQL queries, including ISSUE_THROUGHPUT_QUERY and the two approval queries.
+    const first = await registry.metrics();
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 2');
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 272');
+    expect(first).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+
+    // Simulate a terminal run being reopened (e.g. workspace export retry): failed dips 272 -> 271,
+    // interrupted disappears (1 -> 0), while running rises 2 -> 3.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 3 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 271 },
+      ],
+    };
+    const second = await registry.metrics();
+    assertValidPrometheusExposition(second);
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 3');
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 272');
+    expect(second).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+
+    // Active statuses can decrease back down, and a new terminal failure still advances past the high-water mark.
+    clock += 2_000;
+    current = {
+      ...SAMPLE_SNAPSHOT,
+      runStatuses: [
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "running", cnt: 1 },
+        { company_id: "c1", company: "Acme Corp", role: "general", agent: "Code Reviewer", status: "failed", cnt: 273 },
+      ],
+    };
+    const third = await registry.metrics();
+    assertValidPrometheusExposition(third);
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="running"} 1');
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="failed"} 273');
+    expect(third).toContain('paperclip_runs_total{company_id="c1",company="Acme Corp",role="general",agent="Code Reviewer",status="interrupted"} 1');
+  });
+
+  it("loads throughput and lifecycle queries into the delivery snapshot", async () => {
     const executed: unknown[] = [];
     const fakeDb = {
       execute: vi.fn(async (q: unknown) => {
@@ -403,9 +448,11 @@ describe("delivery lifecycle metrics", () => {
     ]);
     expect(executed).toContain(APPROVALS_PENDING_QUERY);
     expect(executed).toContain(APPROVAL_DECISIONS_QUERY);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(9);
+    expect(executed).toContain(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(10);
     expect(snap.agents).toEqual([]);
     expect(snap.blockedAttention).toEqual([]);
+    expect(snap.blockedRootsWithoutWakeTarget).toEqual([]);
     expect(snap.openIssueAgeQuantiles).toEqual([]);
   });
 
@@ -551,7 +598,7 @@ describe("delivery lifecycle metrics", () => {
   });
 
   it("approval SQL measures waits from stage entry and uses append-only decision sources", () => {
-    const pending = sqlText(APPROVALS_PENDING_QUERY as never);
+    const pending = sqlText(APPROVALS_PENDING_QUERY);
     expect(pending).toContain("issues.status = 'in_review'");
     expect(pending).toContain("issues.execution_state->'currentParticipant'->>'type' = 'user'");
     expect(pending).toContain("'approval.resubmitted'");
@@ -560,7 +607,7 @@ describe("delivery lifecycle metrics", () => {
     expect(pending).toContain("entry.details->'executionState'->>'currentStageId'");
     expect(pending).not.toMatch(/issues\.created_at/);
 
-    const decisions = sqlText(APPROVAL_DECISIONS_QUERY as never);
+    const decisions = sqlText(APPROVAL_DECISIONS_QUERY);
     expect(decisions).toContain("FROM issue_execution_decisions d");
     expect(decisions).toContain("d.actor_user_id IS NOT NULL");
     expect(decisions).toContain("al.action IN ('approval.approved', 'approval.rejected', 'approval.revision_requested')");
@@ -579,8 +626,10 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(activityLog);
     await db.delete(issueRelations);
     await db.delete(issues);
+    await db.delete(projects);
     await db.delete(heartbeatRuns);
     await db.delete(agents);
     await db.delete(companies);
@@ -588,6 +637,82 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("counts completion events across writers while live phases follow reopen, hide and project moves", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const targetId = randomUUID();
+    const rest = randomUUID();
+    const native = randomUUID();
+    const plugin = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: "ACM" });
+    await db.insert(projects).values([
+      { id: projectId, companyId, name: "Web" },
+      { id: targetId, companyId, name: "Mobile" },
+    ]);
+    await db.insert(issues).values([rest, native, plugin].map((id) => ({
+      id, companyId, projectId, title: id, status: "done",
+    })));
+
+    const event = { companyId, actorId: "test", entityType: "issue" };
+    const update = (entityId: string, details: Record<string, unknown>) => ({
+      ...event, entityId, action: "issue.updated", details,
+    });
+    await db.insert(activityLog).values([
+      { ...event, entityId: rest, action: "issue.created" },
+      { ...event, entityId: native, action: "issue.child_created", details: { createdByRequest: true } },
+      { ...event, entityId: plugin, action: "issue.child_created", details: {} },
+      { ...event, entityId: native, action: "issue.child_created", details: { createdByRequest: false } },
+      update(rest, { status: "done", _previous: { status: "in_progress" } }),
+      update(native, { source: "native_status_decision", fromStatus: "in_progress", toStatus: "done" }),
+      update(plugin, { patch: { status: "done" }, _previous: { status: "in_progress" } }),
+    ]);
+    expect(await db.execute(ISSUE_THROUGHPUT_QUERY)).toMatchObject([
+      { company_id: companyId, created_events: 3, completed_events: 3 },
+    ]);
+
+    const server = await startProcessMetricsServer({
+      config: { port: 0, host: "127.0.0.1" },
+      sources: { db, deliveryLifecycle: { refreshIntervalMs: 0 }, pluginMetrics: new PluginMetricsBridge() },
+    });
+    try {
+      const { port } = server.address() as AddressInfo;
+      const labels = `company_id="${companyId}",company="Acme"`;
+      const phase = (project: string, status: string, count: number) =>
+        `paperclip_issues_by_phase{${labels},project="${project}",status="${status}",stage_type="none"} ${count}`;
+      const checkScrape = async (completed: number, phases: string[]) => {
+        const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        assertValidPrometheusExposition(body);
+        const lines = body.split("\n");
+        expect(lines).toContain(`paperclip_issues_created_total{${labels}} 3`);
+        expect(lines).toContain(`paperclip_issues_completed_total{${labels}} ${completed}`);
+        expect(lines.filter((line) => line.startsWith("paperclip_issues_by_phase{")).sort()).toEqual(phases.sort());
+      };
+      await checkScrape(3, [phase("Web", "done", 3)]);
+
+      await db.insert(activityLog).values([
+        update(rest, { status: "done", _previous: { status: "done" } }),
+        update(rest, { status: "done", previousStatus: "done" }),
+        update(native, { fromStatus: "done", toStatus: "done" }),
+        update(plugin, { patch: { status: "done" }, _previous: { status: "done" } }),
+        update(rest, { status: "in_progress", _previous: { status: "done" } }),
+      ]);
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, rest));
+      await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, native));
+      await db.update(issues).set({ projectId: targetId }).where(eq(issues.id, plugin));
+      await checkScrape(3, [phase("Web", "in_progress", 1), phase("Mobile", "done", 1)]);
+
+        await db.update(issues).set({ status: "done" }).where(eq(issues.id, rest));
+      await db.insert(activityLog).values(update(rest, {
+        status: "done", previousStatus: "in_progress", toStatus: "done", fromStatus: "in_progress",
+      }));
+      await checkScrape(4, [phase("Web", "done", 1), phase("Mobile", "done", 1)]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("ages queued runs from when they became runnable, counting a promoted retry from scheduled_retry_at", async () => {
@@ -743,5 +868,96 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     // Company with zero open issues reports explicit 0 for both quantiles.
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.5")).toBe(0);
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.9")).toBe(0);
+  });
+
+  it("keeps paperclip_runs_total terminal counts monotonic across native same-run resumes", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const resumingRunId = randomUUID();
+    const recoveringRunId = randomUUID();
+    const finalizingRunId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: `R${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Product Owner", role: "pm", status: "running", adapterType: "paperclip_runner" },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      // Prior terminal failures: one native terminal_failure, one legacy failed.
+      { companyId, agentId, runtimeMode: "native", status: "failed", nativePhase: "terminal_failure" },
+      { companyId, agentId, runtimeMode: "legacy", status: "failed" },
+      // Active native run about to hit a same-run resume loop.
+      { id: resumingRunId, companyId, agentId, runtimeMode: "native", status: "running", nativePhase: "observed" },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db, { refreshIntervalMs: 0 });
+    const labels = `company_id="${companyId}",company="Acme",role="pm",agent="Product Owner"`;
+    const readRunCount = (body: string, metric: "paperclip_runs_total" | "paperclip_runs_active", status: string): number => {
+      const match = body.match(new RegExp(`^${metric}\\{${labels},status="${status}"\\} (\\S+)$`, "m"));
+      return match ? Number(match[1]) : 0;
+    };
+
+    const scrape = async () => {
+      const body = await registry.metrics();
+      assertValidPrometheusExposition(body);
+      return {
+        failed: readRunCount(body, "paperclip_runs_total", "failed"),
+        succeeded: readRunCount(body, "paperclip_runs_total", "succeeded"),
+        running: readRunCount(body, "paperclip_runs_active", "running"),
+        scheduledRetry: readRunCount(body, "paperclip_runs_active", "scheduled_retry"),
+      };
+    };
+
+    // Baseline: 2 terminal failures, 1 running.
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 1, scheduledRetry: 0 });
+
+    // Attempt 1 transport interruption writes status="failed", nativePhase="retryable_failure".
+    // This is a pending same-run retry, NOT a terminal failure.
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "retryable_failure", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 0, scheduledRetry: 1 });
+
+    // Even a fresh registry (simulating a server restart mid-retry) must not count it as failed.
+    const restartedRegistry = new Registry();
+    registerDeliveryLifecycleMetrics(restartedRegistry, db, { refreshIntervalMs: 0 });
+    const restartedBody = await restartedRegistry.metrics();
+    expect(readRunCount(restartedBody, "paperclip_runs_total", "failed")).toBe(2);
+
+    // Attempt 2 resumes the same run (failed -> running): failed stays 2, no dip.
+    await db.update(heartbeatRuns)
+      .set({ status: "running", nativePhase: "observed", finishedAt: null })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 2, succeeded: 0, running: 1, scheduledRetry: 0 });
+
+    // Attempt 2 exhausts retries and reaches terminal_failure: failed advances +1 total (2 -> 3).
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "terminal_failure", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, resumingRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 0, scheduledRetry: 0 });
+
+    // A same-run resume that eventually succeeds never bumps or dips failed.
+    await db.insert(heartbeatRuns).values({
+      id: recoveringRunId, companyId, agentId, runtimeMode: "native", status: "failed", nativePhase: "retryable_failure",
+    });
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 0, scheduledRetry: 1 });
+    await db.update(heartbeatRuns)
+      .set({ status: "running", nativePhase: "observed" })
+      .where(eq(heartbeatRuns.id, recoveringRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 0, running: 1, scheduledRetry: 0 });
+    await db.update(heartbeatRuns)
+      .set({ status: "succeeded", nativePhase: "committed" })
+      .where(eq(heartbeatRuns.id, recoveringRunId));
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 1, running: 0, scheduledRetry: 0 });
+
+    // A native run in succeeded + retryable_failure (transient finalization failure) that later
+    // settles as failed/terminal_failure never bumps or dips succeeded.
+    await db.insert(heartbeatRuns).values({
+      id: finalizingRunId, companyId, agentId, runtimeMode: "native", status: "succeeded", nativePhase: "retryable_failure",
+    });
+    expect(await scrape()).toEqual({ failed: 3, succeeded: 1, running: 0, scheduledRetry: 1 });
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", nativePhase: "terminal_failure" })
+      .where(eq(heartbeatRuns.id, finalizingRunId));
+    expect(await scrape()).toEqual({ failed: 4, succeeded: 1, running: 0, scheduledRetry: 0 });
   });
 });

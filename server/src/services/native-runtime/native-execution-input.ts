@@ -6,6 +6,7 @@ import type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
+  NativeCodexCyberAccessProgram,
   NativeExecutionInputV5,
   NativeExecutionInputV6,
   NativeExecutionInputV8,
@@ -115,6 +116,7 @@ export interface BuildNativeExecutionInput {
   codexApprovalPolicy?: NativeCodexApprovalPolicy;
   codexReasoningEffort?: string;
   codexWebSearch?: "disabled";
+  codexCyberAccessProgram?: NativeCodexCyberAccessProgram;
   opencodePermissionMode?: NativeOpenCodePermissionMode;
   acpxPermissionMode?: NativeAcpxPermissionMode;
   acpxSessionMode?: "agent" | "plan" | "ask";
@@ -388,6 +390,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
             approvalPolicy: input.codexApprovalPolicy ?? "never",
             ...(input.codexReasoningEffort ? { reasoningEffort: input.codexReasoningEffort } : {}),
             ...(input.codexWebSearch ? { webSearch: input.codexWebSearch } : {}),
+            ...(input.codexCyberAccessProgram ? { cyberAccessProgram: input.codexCyberAccessProgram } : {}),
           },
     completionContract: {
       id: input.completionContract.id,

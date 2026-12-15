@@ -20,6 +20,11 @@ vi.mock("node:fs/promises", async importOriginal => {
     return home;
   } };
 });
+vi.mock("../../../../packages/paperclip-runner/src/drivers/acpx/installation-integrity.js", async importOriginal => {
+  const { withFakeAntigravityRuntime } = await import("../../__tests__/helpers/fake-antigravity-runtime.js");
+  return withFakeAntigravityRuntime(await importOriginal());
+});
+import { fakeAgy } from "../../__tests__/helpers/fake-antigravity-runtime.js";
 import { prepareAntigravityCredentialRecovery } from "./antigravity-runner-credentials.js";
 import { reconcileRetainedGoogleCleanup } from "../retained-google-credential-cleanup.js";
 
@@ -29,7 +34,7 @@ const credential = (token: string) => JSON.stringify({
 });
 afterEach(async () => {
   removal.failures = 0;
-  vi.unstubAllGlobals();
+  fakeAgy.reset();
   await Promise.all(homes.splice(0).map(home => rm(home, { recursive: true, force: true })));
 });
 
@@ -37,27 +42,21 @@ describe("retired Google verification ownership", () => {
   it("retries partial home removal without reusing an already handed-off token", async () => {
     const scope = { companyId: randomUUID(), accountKey: randomUUID() };
     const persistVerified = vi.fn().mockResolvedValue(undefined);
-    const request = vi.fn().mockResolvedValueOnce(Response.json({ access_token: "fixture-access", refresh_token: "fixture-latest" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email: "alice@example.test" }));
-    vi.stubGlobal("fetch", request);
+    fakeAgy.next({ rotate: "fixture-latest" });
     removal.failures = 1;
     await expect(prepareAntigravityCredentialRecovery({ originalCredential: credential("fixture-original"),
       refreshedCredential: credential("fixture-retired"), accountEmail: "alice@example.test", scope, persistVerified,
     })).rejects.toThrow("fixture partial home removal");
     await reconcileRetainedGoogleCleanup(scope);
     expect(persistVerified).toHaveBeenCalledOnce();
-    expect(request).toHaveBeenCalledTimes(2);
+    // The retried removal never refreshes the handed-off token again.
+    expect(fakeAgy.staged).toEqual(["fixture-retired"]);
     await expect(access(homes.at(-1)!)).rejects.toMatchObject({ code: "ENOENT" });
   });
   it("keeps the newest rotated token until verified encrypted replacement succeeds", async () => {
     const scope = { companyId: randomUUID(), accountKey: randomUUID() };
     const persistVerified = vi.fn().mockRejectedValueOnce(new Error("fixture encrypted replacement unavailable")).mockResolvedValue(undefined);
-    const request = vi.fn()
-      .mockResolvedValueOnce(Response.json({ access_token: "fixture-access", refresh_token: "fixture-latest" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email: "alice@example.test" }))
-      .mockResolvedValueOnce(Response.json({ access_token: "fixture-access", refresh_token: "fixture-retried" }))
-      .mockResolvedValueOnce(Response.json({ email_verified: true, email: "alice@example.test" }));
-    vi.stubGlobal("fetch", request);
+    fakeAgy.next({ rotate: "fixture-latest" }, { rotate: "fixture-retried" });
     await expect(prepareAntigravityCredentialRecovery({ originalCredential: credential("fixture-original"),
       refreshedCredential: credential("fixture-retired"), accountEmail: "alice@example.test", scope, persistVerified,
     })).rejects.toThrow("fixture encrypted replacement unavailable");
@@ -65,7 +64,7 @@ describe("retired Google verification ownership", () => {
     expect(await readFile(join(home, "antigravity-acp", "acp_token.json"), "utf8")).toBe(credential("fixture-latest"));
     expect(persistVerified).toHaveBeenNthCalledWith(1, credential("fixture-latest"));
     await reconcileRetainedGoogleCleanup(scope);
-    expect(new URLSearchParams(request.mock.calls[2][1].body).get("refresh_token")).toBe("fixture-latest");
+    expect(fakeAgy.staged).toEqual(["fixture-retired", "fixture-latest"]);
     expect(persistVerified).toHaveBeenNthCalledWith(2, credential("fixture-retried"));
     await expect(access(home)).rejects.toMatchObject({ code: "ENOENT" });
   });

@@ -914,3 +914,47 @@ it("reapplies explicit skills after recovery without persisting them into ordina
     } finally { await session.close({ reason: "fixture complete" }); }
   }
 });
+
+describe("authorized subscription reads", () => {
+  it("uses the running app-server without a turn and deduplicates the legacy default limit", async () => {
+    const transport = Object.assign(new FakeCodexTransport(), { localAccountReads: true as const });
+    const session = await makeDriver([transport]).openSession({ runId: "quota", normalizedSessionId: "quota", workingDirectory: WORKSPACE });
+    const rpc = vi.spyOn(transport, "request").mockImplementation(async (method) => {
+      if (method === "account/read") return { account: { type: "chatgpt", email: "user@example.test", private: "hidden" } };
+      if (method === "account/rateLimits/read") return {
+        rateLimits: { limitId: "codex", primary: { usedPercent: 99 } },
+        rateLimitsByLimitId: {
+          codex: { planType: "pro", primary: { windowDurationMins: 10_080, usedPercent: 6 } },
+          spark: { secondary: { usedPercent: 0.5, windowDurationMins: 120 } },
+        },
+      };
+      throw new Error("Unexpected provider command");
+    });
+    const signal = new AbortController().signal;
+    expect(await session.readSubscriptionIdentity?.(signal)).toEqual({ email: "user@example.test" });
+    const quota = await session.readSubscriptionQuota?.(signal);
+    expect(quota).toMatchObject({ provider: "openai", planType: "pro", windows: [
+      { id: "codex.primary", windowMinutes: 10080, usedPercent: 6 },
+      { id: "spark.secondary", windowMinutes: 120, usedPercent: 0.5 },
+    ] });
+    expect(JSON.stringify(quota)).not.toMatch(/hidden|example/);
+    expect(rpc.mock.calls).toEqual([["account/read", { refreshToken: false }], ["account/rateLimits/read", {}]]);
+    await expect(session.readSubscriptionQuota?.(AbortSignal.abort())).rejects.toThrow();
+    expect(rpc).toHaveBeenCalledTimes(2);
+    rpc.mockRestore();
+    await session.close({ reason: "test" });
+  });
+  it("never requests an email across the runner transport", async () => {
+    const read = vi.fn(async () => null);
+    const transport = Object.assign(new FakeCodexTransport(), { readSubscriptionQuota: read });
+    const session = await makeDriver([transport]).openSession({ runId: "remote-quota", normalizedSessionId: "remote-quota", workingDirectory: WORKSPACE });
+    const rpc = vi.spyOn(transport, "request");
+    const signal = new AbortController().signal;
+    expect(await session.readSubscriptionIdentity?.(signal)).toBeNull();
+    expect(await session.readSubscriptionQuota?.(signal)).toBeNull();
+    expect(read).toHaveBeenCalledOnce();
+    expect(rpc).not.toHaveBeenCalled();
+    rpc.mockRestore();
+    await session.close({ reason: "test" });
+  });
+});

@@ -11,6 +11,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBE
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { compactIdleWorktreesUnderPressure, DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
   worktreeDiskWatermarkService, type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
+import { withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
 import { purgeNativeWorkspaceSeedCache } from "../services/native-runtime/native-workspace-sync-retention.js";
@@ -101,6 +102,45 @@ describeDb("worktree disk watermark", () => {
     return { svc, expire };
   }
 
+  it("reclaims pressure artifacts and skips a held source without inheriting the caller's company", async () => {
+    const c = await company();
+    const r = await repo();
+    const busy = await workspace(c.id, { status: "done", idleHours: 6, cwd: r.cwd, repoUrl: r.remote });
+    const other = await company();
+    const free = await workspace(other.id, { status: "done", idleHours: 5 });
+    const events: string[] = [];
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxWipPerSweep: 0 },
+      readUsage: async () => usage(98),
+      reclaimUnderPressure: async () => { events.push("pressure"); return { removedEntries: 1, reclaimedBytes: 50 }; },
+      expire: async (_, row) => { events.push(row.id); return expired(); },
+    });
+    await withWorkspaceSourceLocks(db, { companyId: c.id, issueIds: [busy.issue.id] }, async () => {
+      const result = await svc.sweep();
+      expect(result.pressureReclaimed?.removedEntries).toBe(1);
+      expect(events).toEqual(["pressure", free.workspace.id]);
+      expect(result.skipped.workspace_source_busy).toBe(1);
+    });
+  });
+
+  it("skips a mismatched source and continues with the next workspace", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "watermark-owner-"));
+    dirs.push(home);
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    const c = await company();
+    const r = await repo();
+    const foreign = await materializeIsolatedTaskDirectory({ companyId: randomUUID(), issueId: randomUUID() });
+    await git(foreign, "init", "-b", "main");
+    await writeFile(path.join(foreign, "file"), "foreign");
+    await git(foreign, "add", ".");
+    await git(foreign, "commit", "-m", "base");
+    await workspace(c.id, { status: "done", idleHours: 7, cwd: foreign, repoUrl: r.remote });
+    const free = await workspace(c.id, { status: "done", idleHours: 6 });
+    const { svc, expire } = service({ maxWipPerSweep: 0 }, { usage: [98] });
+    expect((await svc.sweep()).skipped.workspace_source_company_mismatch).toBe(1);
+    expect(expire.mock.calls.map(call => call[1].id)).toEqual([free.workspace.id]);
+  });
+
   it("evicts idle worktrees above the high-water mark in status then LRU order and stops at the low-water mark", async () => {
     const c = await company();
     const [agent] = await db.insert(agents).values({ companyId: c.id, name: "Engineer", adapterType: "process" }).returning();
@@ -186,7 +226,8 @@ describeDb("worktree disk watermark", () => {
     const [writer] = await db.insert(agents).values({ companyId: c.id, name: "Engineer", adapterType: "process" }).returning();
     const r = await repo();
     await writeFile(path.join(r.cwd, "wip.txt"), "blocked mid-way\n");
-    await workspace(c.id, { status: "blocked", idleHours: 1, agentId: writer!.id, cwd: r.cwd, repoUrl: r.remote });
+    const live = await workspace(c.id, { status: "blocked", idleHours: 1, agentId: writer!.id, cwd: r.cwd, repoUrl: r.remote });
+    await db.insert(executionWorkspaces).values({ ...live.workspace, id: randomUUID(), status: "archived", closedAt: new Date() });
     const { svc, expire } = service({ idleEvictionMs: 0, wipGraceMs: 15 * 60 * 1000 }, { usage: [10] });
     const result = await svc.sweep();
     expect(expire).not.toHaveBeenCalled();

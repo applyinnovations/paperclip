@@ -41,6 +41,24 @@ export function resolveCodexLocalCliPolicy(config: unknown, options: { networkAc
   return { extraArgs, explicitSandbox, bypass };
 }
 
+export const CODEX_CYBER_ACCESS_PROGRAMS = [
+  "standard",
+  "daybreakBlue",
+  "daybreakRed",
+] as const;
+
+export type CodexCyberAccessProgram =
+  (typeof CODEX_CYBER_ACCESS_PROGRAMS)[number];
+
+export function isCodexCyberAccessProgram(
+  value: unknown,
+): value is CodexCyberAccessProgram {
+  return (
+    typeof value === "string" &&
+    (CODEX_CYBER_ACCESS_PROGRAMS as readonly string[]).includes(value)
+  );
+}
+
 export const CODEX_LOCAL_FAST_MODE_SUPPORTED_MODELS = [
   "gpt-6.3-astra",
   "gpt-6.2-sol",
@@ -276,6 +294,7 @@ Core fields:
 - instructionsFilePath (string, optional): absolute path to a markdown instructions file prepended to stdin prompt at runtime
 - model (string, optional): Codex model id
 - modelReasoningEffort (string, optional): reasoning effort override passed via -c model_reasoning_effort=...; GPT-6 Astra, GPT-6.1 Sol, GPT-6 Sol, and GPT-5.6 Sol/Terra support low|medium|high|xhigh|max|ultra; GPT-6 Luna and GPT-5.6 Luna support low|medium|high|xhigh|max
+- cyberAccessProgram (string, optional): requested OpenAI cyber access treatment ("standard", "daybreakBlue", or "daybreakRed"); authorization and model-tier eligibility remain server-owned (CLI passes -c daybreak=true for Daybreak programs; Paperclip Runner forwards turn/start cyberAccessProgram)
 - promptTemplate (string, optional): run prompt template
 - search (boolean, optional): run codex with --search
 - fastMode (boolean, optional): enable Codex Fast mode; supported on GPT-6 (astra/sol/luna), GPT-6.1 Sol, GPT-5.6 (sol/terra/luna), GPT-5.5, GPT-5.4 and passed through for manual model IDs

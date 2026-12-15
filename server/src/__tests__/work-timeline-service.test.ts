@@ -10,6 +10,7 @@ import {
   approvals,
   authUsers,
   companies,
+  principalPermissionGrants,
   companyMemberships,
   documents,
   documentRevisions,
@@ -66,6 +67,7 @@ describeEmbeddedPostgres("work timeline aggregation", () => {
     await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(authUsers);
+    await db.delete(principalPermissionGrants);
     await db.delete(companies);
   });
 

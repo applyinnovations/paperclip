@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, documents, heartbeatRuns, issueComments, issueThreadInteractions, issueWorkProducts, issues,
@@ -29,6 +30,7 @@ describe("agent interaction mutation boundaries", () => {
       { id: sender, companyId, name: "Sender", adapterType: "process", status: "idle", permissions: {} },
       { id: recipient, companyId, name: "Recipient", adapterType: "process", status: "idle", permissions: {} },
     ]);
+    await grantTaskAssignment(db, companyId, sender);
     await db.insert(issues).values({ id: issueId, companyId, title: "Original", status: "todo", assigneeAgentId: recipient });
     return { companyId, sender, recipient, issueId };
   }

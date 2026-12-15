@@ -91,6 +91,21 @@ describePostgres("new task for a manually paused assignee", () => {
     expect(await runs(f)).toHaveLength(0);
   }, 180_000);
 
+  it("leaves a manually paused assignee's task alone after an earlier finished run", async () => {
+    for (const status of ["succeeded", "cancelled"] as const) {
+      const f = await seed(["manual"], "in_progress");
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, scopeKind: "issue",
+        issueId: f.issueId, nativeIssueId: f.issueId, runtimeMode: "native", status, contextSnapshot: { issueId: f.issueId },
+        startedAt: new Date(Date.now() - 60_000), finishedAt: new Date() });
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      const [saved] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(saved.status).toBe("in_progress");
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
+      expect(await runs(f)).toHaveLength(1);
+    }
+  }, 180_000);
+
   it("explains a stopped task in plain words when the assignee cannot run", async () => {
     const f = await seed(["budget"], "in_progress");
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });

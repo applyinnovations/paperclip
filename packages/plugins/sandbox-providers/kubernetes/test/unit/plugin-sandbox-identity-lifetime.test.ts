@@ -65,7 +65,11 @@ import plugin from "../../src/plugin.js";
 
 const HOUR = 3_600_000;
 const MIN = 60_000;
-const CONFIG = { inCluster: true, backend: "sandbox-cr" };
+const CONFIG = {
+  inCluster: true, backend: "sandbox-cr",
+  egressMode: "proxy",
+  egressProxy: { url: "http://proxy:3128", enforcement: "observe" },
+};
 
 function acquire(extra: Record<string, unknown> = {}) {
   return plugin.definition.onEnvironmentAcquireLease!({

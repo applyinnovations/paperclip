@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL } from "../native-runtime/native-interaction-self-approval.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -286,6 +287,8 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
+  // The wake carried a response its own agent resolved; retrying refuses it again.
+  NATIVE_INTERACTION_SELF_APPROVAL,
 ]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
@@ -1193,27 +1196,36 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         },
       };
     }
-    const updated = await writeRunStatus(status, previousStatus, writer =>
-      previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
-        ? terminalizeLegacyExecution({
-            db: writer,
-            run: previousStatus,
-            status,
-            patch,
-            reconcileIfNeeded: true,
-          })
-        : writer
-            .update(heartbeatRuns)
-            .set({
+    const legacyTerminalization = Boolean(
+      previousStatus &&
+        previousStatus.runtimeMode === "legacy" &&
+        isHeartbeatRunTerminalStatus(status),
+    );
+    const write = () =>
+      writeRunStatus(status, previousStatus, writer =>
+        legacyTerminalization
+          ? terminalizeLegacyExecution({
+              db: writer,
+              run: previousStatus!,
               status,
-              ...patch,
-              ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
-              executionStatusDeliveryId: randomUUID(),
-              updatedAt: new Date(),
+              patch,
+              reconcileIfNeeded: true,
             })
-            .where(eq(heartbeatRuns.id, runId))
-            .returning()
-            .then((rows) => rows[0] ?? null));
+          : writer
+              .update(heartbeatRuns)
+              .set({
+                status,
+                ...patch,
+                ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson) } : {}),
+                executionStatusDeliveryId: randomUUID(),
+                updatedAt: new Date(),
+              })
+              .where(eq(heartbeatRuns.id, runId))
+              .returning()
+              .then((rows) => rows[0] ?? null));
+    const updated = legacyTerminalization
+      ? await retryTransientLockContention(write, LEGACY_TERMINALIZATION_LOCK_ATTEMPTS)
+      : await write();
 
     if (updated) {
       publishLiveEvent({

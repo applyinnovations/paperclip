@@ -321,4 +321,31 @@ describe("buildCodexExecArgs", () => {
     expect(custom.args.slice(-3)).toEqual(["-c", "features.apps=false", "-"]);
   });
 
+  it.each([
+    ["daybreakBlue", "daybreak=true"],
+    ["daybreakRed", "daybreak=true"],
+    ["standard", "daybreak=false"],
+  ])("passes -c %s override for cyberAccessProgram=%s", (cyberAccessProgram, expectedConfig) => {
+    const { args } = buildCodexExecArgs({ model: "gpt-6-sol", cyberAccessProgram });
+    expect(args).toEqual([
+      "exec",
+      "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--model",
+      "gpt-6-sol",
+      "-c",
+      expectedConfig,
+      "-c",
+      "features.apps=false",
+      "-",
+    ]);
+  });
+
+  it("omits -c daybreak when cyberAccessProgram is unset or empty", () => {
+    for (const config of [{ model: "gpt-6-sol" }, { model: "gpt-6-sol", cyberAccessProgram: "" }]) {
+      const { args } = buildCodexExecArgs(config);
+      expect(args.join(" ")).not.toContain("daybreak=");
+    }
+  });
+
 });

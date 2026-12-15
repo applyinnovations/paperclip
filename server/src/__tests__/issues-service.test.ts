@@ -39,6 +39,14 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import type { IssueBlockerAttention, IssueRelationIssueSummary } from "@paperclipai/shared";
+import { listPendingExecutionStageApprovalIssueIds } from "../services/execution-stage-approvals.js";
+import {
+  applyIssueExecutionPolicyTransition,
+  completionReviewStageEntry,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+  withRecordedExecutionDecision,
+} from "../services/issue-execution-policy.js";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import {
   clampIssueListLimit,
@@ -663,6 +671,72 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(rejected?.status === "rejected" && rejected.reason)
       .toMatchObject({ status: 409, details: { code: "issue_status_version_changed" } });
     expect(await svc.getById(issueId)).toMatchObject({ status: "todo", statusVersion: original.statusVersion + 1 });
+  });
+
+  it.each(["in_progress", "todo", "checkout"])("restarts code review after withdrawing a Board card via %s", async (status) => {
+    const companyId = randomUUID();
+    const reviewer = randomUUID();
+    const resolver = randomUUID();
+    const board = "board-approver";
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, reviewer);
+    await seedCodexCoder(db, companyId, resolver);
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: board, status: "active", membershipRole: "member",
+    });
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        { type: "review", requireReviewedSha: true, participants: [{ type: "agent", agentId: reviewer }] },
+        { type: "approval", participants: [{ type: "user", userId: board }] },
+      ],
+    })!;
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Rebase a reviewed PR", status: "in_progress", executionPolicy: { ...policy },
+    }).returning();
+    const boardQueue = () => listPendingExecutionStageApprovalIssueIds(db, companyId);
+    const submit = async (agentId: string) => {
+      const entry = completionReviewStageEntry((await svc.getById(issue.id))!, agentId);
+      if (entry.kind !== "starts") throw new Error(`Expected review entry, got ${entry.kind}`);
+      return (await svc.update(issue.id, entry.patch))!;
+    };
+    const approveHead = async (review: typeof issue, sha: string) => {
+      const result = applyIssueExecutionPolicyTransition({
+        issue: review, policy, requestedAssigneePatch: {}, actor: { agentId: reviewer },
+        decision: "approve", commentBody: `Reviewed-SHA: ${sha}`,
+      });
+      expect(result.decision?.outcome).toBe("approved");
+      const state = parseIssueExecutionState(result.patch.executionState)!;
+      return (await svc.update(issue.id, {
+        ...result.patch,
+        executionState: { ...withRecordedExecutionDecision(state, randomUUID()) },
+      }))!;
+    };
+
+    const initial = await submit(randomUUID());
+    const approved = await approveHead(initial, "a".repeat(40));
+    expect(approved.executionState).toMatchObject({
+      status: "pending", currentStageIndex: 1, completedStageIds: [policy.stages[0].id],
+    });
+    expect(await boardQueue()).toEqual([issue.id]);
+
+    // The plugin supplies only the work status and the replacement executor.
+    const withdrawn = status === "checkout"
+      ? await svc.checkout(issue.id, resolver, ["in_review"], null)
+      : await svc.update(issue.id, { status, assigneeUserId: null, assigneeAgentId: resolver });
+    expect(withdrawn?.executionState).toBeNull();
+    expect(await boardQueue()).toEqual([]);
+    const resubmitted = await submit(resolver);
+    expect(resubmitted).toMatchObject({
+      status: "in_review", assigneeAgentId: reviewer, assigneeUserId: null,
+      executionState: {
+        status: "pending", currentStageIndex: 0, currentStageType: "review", currentStageId: policy.stages[0].id,
+        currentParticipant: { agentId: reviewer }, returnAssignee: { agentId: resolver },
+        completedStageIds: [], cycleDecisionIds: [],
+      },
+    });
+    expect(await boardQueue()).toHaveLength(0);
+    await approveHead(resubmitted, "b".repeat(40));
+    expect(await boardQueue()).toEqual([issue.id]);
   });
 
   it("serializes fenced execution stage decisions under the task lock", async () => {

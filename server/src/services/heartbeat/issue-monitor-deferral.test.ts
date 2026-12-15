@@ -177,4 +177,39 @@ describe("issue monitor deferral state", () => {
     });
     expect((replaced.patch.executionState as Record<string, unknown> | undefined)?.monitorDeferral).toBeUndefined();
   });
+
+  it("drops a paused assignee's deferral on reassignment and keeps every other deferral", () => {
+    const policy = normalizeIssueExecutionPolicy({
+      mode: "normal", commentRequired: true, stages: [],
+      monitor: { nextCheckAt: scheduledAtIso, notes: "Watch external job", scheduledBy: "assignee" },
+    });
+    const owner = "22222222-2222-4222-8222-222222222222";
+    const replacement = "55555555-5555-4555-8555-555555555555";
+    const issueWith = (reason: string) => ({
+      status: "in_progress", assigneeAgentId: owner, assigneeUserId: null, executionPolicy: policy,
+      executionState: {
+        status: "idle", currentStageId: null, currentStageIndex: null, currentStageType: null, currentParticipant: null,
+        returnAssignee: null, reviewRequest: null, completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null,
+        monitor: { status: "scheduled", nextCheckAt: scheduledAtIso, lastTriggeredAt: null, attemptCount: 0,
+          notes: "Watch external job", scheduledBy: "assignee", clearedAt: null, clearReason: null },
+        monitorDeferral: { nextCheckAt: scheduledAtIso, deferredCount: 6, retryAt: "2026-04-11T13:30:00.000Z",
+          recoveryActionId: null, recoveryActionUpdatedAt: null, reason },
+      },
+      monitorNextCheckAt: new Date(scheduledAtIso), monitorAttemptCount: 0,
+      monitorNotes: "Watch external job", monitorScheduledBy: "assignee",
+    });
+    const reassign = (reason: string, assigneeAgentId: string) => applyIssueExecutionPolicyTransition({
+      issue: issueWith(reason), policy, previousPolicy: policy, requestedAssigneePatch: { assigneeAgentId },
+      actor: { agentId: null, userId: "user-1" }, monitorExplicitlyUpdated: false,
+    }).patch;
+
+    const moved = reassign("agent_not_invokable", replacement);
+    expect(moved.monitorNextCheckAt).toEqual(new Date(scheduledAtIso));
+    const movedState = moved.executionState as Record<string, unknown>;
+    expect(movedState.monitorDeferral).toBeUndefined();
+    expect(movedState.monitor).toMatchObject({ status: "scheduled", nextCheckAt: scheduledAtIso });
+
+    expect(reassign("agent_not_invokable", owner).executionState).toBeUndefined();
+    expect(reassign("monitor_dispatch_deferred", replacement).executionState).toBeUndefined();
+  });
 });

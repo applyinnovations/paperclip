@@ -55,7 +55,9 @@ console.log(JSON.stringify({
 }
 
 async function writeFakeSandboxCursorAgent(commandPath: string, capturePath: string): Promise<void> {
-  const script = `#!/usr/bin/env node
+  // The login shell can reset PATH. Only discovery of the fake Cursor
+  // executable is under test, so give it the current Node interpreter.
+  const script = `#!${process.execPath}
 const fs = require("node:fs");
 
 const payload = {

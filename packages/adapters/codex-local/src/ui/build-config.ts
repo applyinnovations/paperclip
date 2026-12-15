@@ -11,7 +11,10 @@ import {
   PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
-import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "../index.js";
+import {
+  DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX,
+  isCodexCyberAccessProgram,
+} from "../index.js";
 
 function parseCommaArgs(value: string): string[] {
   return value
@@ -207,6 +210,19 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
   );
   const configuredCodexPermissionMode =
     v.adapterSchemaValues?.codexPermissionMode ?? v.codexPermissionMode;
+  const configuredCyberAccessProgram =
+    typeof schemaValues.cyberAccessProgram === "string"
+      ? schemaValues.cyberAccessProgram.trim()
+      : "";
+  if (
+    provider === "codex"
+    && configuredCyberAccessProgram
+    && !isCodexCyberAccessProgram(configuredCyberAccessProgram)
+  ) {
+    throw new Error(
+      "Paperclip Runner Codex cyberAccessProgram must be standard, daybreakBlue, or daybreakRed.",
+    );
+  }
   if (
     provider === "codex"
     && configuredCodexPermissionMode !== undefined
@@ -221,6 +237,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     "model",
     "acpxAgent",
     "codexPermissionMode",
+    "cyberAccessProgram",
     "opencodePermissionMode",
     "acpxPermissionMode",
     "acpxSessionMode",
@@ -270,7 +287,10 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     ...(provider === "codex"
       ? { model: resolvePaperclipRunnerModel("codex", config.model),
           ...(v.search === false ? { search: false } : {}),
-          ...(configuredEffort ? { modelReasoningEffort: configuredEffort } : {}) }
+          ...(configuredEffort ? { modelReasoningEffort: configuredEffort } : {}),
+          ...(isCodexCyberAccessProgram(configuredCyberAccessProgram)
+            ? { cyberAccessProgram: configuredCyberAccessProgram }
+            : {}) }
       : {}),
     codexPermissionMode: "never",
     opencodePermissionMode: resolvePaperclipRunnerPermissionMode(

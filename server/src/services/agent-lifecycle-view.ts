@@ -3,6 +3,7 @@ import type {
   AgentLifecycleState,
   AgentLifecycleView,
 } from "@paperclipai/shared";
+import { sanitizeHarnessTestSummary } from "./agent-harness-test-summary.js";
 
 /**
  * The read-only lifecycle view an actor who can read the agent may see: the
@@ -37,6 +38,6 @@ export function presentAgentLifecycle(row: {
       verificationFailures: operation.verificationFailures,
       attempts: operation.attempts,
     } : null,
-    lastHarnessTest: operation?.lastHarnessTest ?? null,
+    lastHarnessTest: operation?.lastHarnessTest ? sanitizeHarnessTestSummary(operation.lastHarnessTest) : null,
   };
 }

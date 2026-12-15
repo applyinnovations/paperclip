@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import type { Request, Response } from "express";
 import type { SecretBindingTargetType } from "@paperclipai/shared";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
@@ -343,6 +344,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   notFoundBody: Record<string, unknown> = { error: notFoundMessage },
 ): Promise<T | null> {
   const resolved = await resource;
+  if (resolved) describeDownload(res, { companyId: resolved.companyId });
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || !dashboardConversationReadable(req.actor, resolved)) {
     res.status(404).json(notFoundBody);
     return null;

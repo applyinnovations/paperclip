@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { UsageCheckpoint } from "./ai-usage-checkpoint.js";
 import type {
   AiConnectionUsage,
   AiConnectionUsageLastGood,
@@ -29,6 +30,9 @@ interface WindowSample {
 interface StoredWindow {
   windowId: string;
   windowLabel: string;
+  admission?: AiUnifiedUsageWindowRecord["admission"];
+  remainingAmount?: number | null;
+  disabled?: boolean;
   usedPercent: number | null;
   resetAt: string | null;
   resetAtMs: number | null;
@@ -40,6 +44,7 @@ interface StoredWindow {
 }
 
 interface StoredAccount {
+  lastActivitySeconds?: number | null;
   provider: AiProvider;
   accountId: string;
   companySlug: string;
@@ -132,7 +137,7 @@ export function computeWindowForecast(input: {
   }
 
   let projectedRunoutAt: string | null = null;
-  if (usedPercent != null) {
+  if (usedPercent != null && effectiveRate != null && resetAtMs != null && resetAtMs > observedAtMs) {
     if (usedPercent >= 100) {
       projectedRunoutAt = new Date(observedAtMs).toISOString();
     } else if (effectiveRate != null && effectiveRate > 0) {
@@ -147,8 +152,6 @@ export function computeWindowForecast(input: {
   let headroomPercent: number | null = null;
   if (projectedUsedPercentAtReset != null) {
     headroomPercent = Math.max(0, round1(100 - projectedUsedPercentAtReset));
-  } else if (usedPercent != null) {
-    headroomPercent = Math.max(0, round1(100 - usedPercent));
   }
 
   return {
@@ -182,6 +185,17 @@ export interface RunObservationInput {
   snapshot: ProviderRateLimitSnapshot;
 }
 
+export type UsageConnection = Pick<StoredAccount, "provider" | "accountId" | "companySlug" | "lastActivitySeconds">;
+
+// WHAM names the same two Codex buckets primary_window / secondary_window.
+// Keep the runner IDs, including the scope on distinct metered features.
+function canonicalWindowId(provider: AiProvider, id: string): string {
+  if (provider !== "openai") return id;
+  if (id === "codex.primary_window") return "codex.primary";
+  if (id === "codex.secondary_window") return "codex.secondary";
+  return id;
+}
+
 export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   const maxAccounts = options.maxAccounts ?? DEFAULT_MAX_ACCOUNTS;
   const maxSamplesPerWindow = options.maxSamplesPerWindow ?? DEFAULT_MAX_SAMPLES_PER_WINDOW;
@@ -189,6 +203,8 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
   const now = options.now ?? Date.now;
   const accounts = new Map<string, StoredAccount>();
+  let changed: (() => void) | undefined;
+  let inventory = new Set<string>();
 
   function getOrCreateAccount(provider: AiProvider, rawAccountId: string, rawCompanySlug: string): StoredAccount {
     const accountId = sanitizeOpaqueAccountId(rawAccountId);
@@ -223,10 +239,10 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   function appendSample(window: StoredWindow, sample: WindowSample): void {
     const previous = window.samples[window.samples.length - 1];
     if (previous) {
-      const resetAdvanced = previous.resetAt != null && sample.resetAt != null && sample.resetAt > previous.resetAt + MINUTE_MS;
-      const crossedReset = previous.resetAt != null && sample.at >= previous.resetAt && sample.usedPercent < previous.usedPercent;
+      const resetChanged = previous.resetAt !== sample.resetAt;
+      const crossedReset = previous.resetAt != null && sample.at >= previous.resetAt;
       const sharpDrop = previous.usedPercent - sample.usedPercent >= RESET_DROP_THRESHOLD_PERCENT;
-      if (resetAdvanced || crossedReset || sharpDrop) {
+      if (resetChanged || crossedReset || sharpDrop) {
         window.samples = [];
       } else if (sample.at < previous.at) {
         return;
@@ -252,6 +268,9 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
     incoming: {
       windowId: string;
       windowLabel: string;
+      admission?: AiUnifiedUsageWindowRecord["admission"];
+      remainingAmount?: number | null;
+      disabled?: boolean;
       usedPercent: number | null;
       resetAt: string | null;
       observedAt: string;
@@ -260,6 +279,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       unavailableReason: string | null;
     },
   ): void {
+    incoming.windowId = canonicalWindowId(account.provider, incoming.windowId);
     const existing = account.windows.get(incoming.windowId);
     const resetAtMs = parseTimestampMs(incoming.resetAt);
 
@@ -271,8 +291,14 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       }
       existing.windowLabel = incoming.windowLabel || existing.windowLabel;
       existing.usedPercent = incoming.usedPercent;
-      existing.resetAt = incoming.resetAt ?? existing.resetAt;
-      existing.resetAtMs = resetAtMs ?? existing.resetAtMs;
+      existing.admission = incoming.admission;
+      existing.remainingAmount = incoming.remainingAmount;
+      existing.disabled = incoming.disabled;
+      if (incoming.usedPercent == null) existing.samples = [];
+      // Complete reports can omit a previously known deadline. Never carry it
+      // across a reset or into a different provider period.
+      existing.resetAt = incoming.resetAt;
+      existing.resetAtMs = resetAtMs;
       existing.observedAt = incoming.observedAt;
       existing.observedAtMs = incoming.observedAtMs;
       existing.source = incoming.source;
@@ -287,6 +313,9 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       windowId: incoming.windowId,
       windowLabel: incoming.windowLabel,
       usedPercent: incoming.usedPercent,
+      admission: incoming.admission,
+      remainingAmount: incoming.remainingAmount,
+      disabled: incoming.disabled,
       resetAt: incoming.resetAt,
       resetAtMs,
       observedAt: incoming.observedAt,
@@ -304,19 +333,23 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   function buildWindowRecord(account: StoredAccount, window: StoredWindow, at: number): AiUnifiedUsageWindowRecord {
     let status: AiUsageWindowStatus;
     let unavailableReason = window.unavailableReason;
-    if (window.usedPercent == null) {
-      status = "unavailable";
-      unavailableReason = unavailableReason ?? "missing_used_percent";
-    } else if ((window.resetAtMs != null && window.resetAtMs <= at) || at - window.observedAtMs > staleAfterMs) {
+    if ((window.resetAtMs != null && window.resetAtMs <= at) || at - window.observedAtMs > staleAfterMs) {
       status = "stale";
       unavailableReason = null;
+    } else if (window.disabled) {
+      status = "unavailable";
+      unavailableReason = "window_disabled";
+    } else if (window.usedPercent == null && window.remainingAmount == null) {
+      status = "unavailable";
+      unavailableReason = unavailableReason ?? "missing_used_percent";
+
     } else {
       status = "ok";
       unavailableReason = null;
     }
     const forecast = computeWindowForecast({
-      samples: window.samples,
-      usedPercent: window.usedPercent,
+      samples: status === "ok" && window.resetAtMs != null ? window.samples : [],
+      usedPercent: status === "ok" ? window.usedPercent : null,
       resetAtMs: window.resetAtMs,
       observedAtMs: window.observedAtMs,
     });
@@ -327,6 +360,9 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       windowId: window.windowId,
       windowLabel: window.windowLabel,
       usedPercent: window.usedPercent,
+      admission: window.admission,
+      remainingAmount: window.remainingAmount,
+      disabled: window.disabled,
       resetAt: window.resetAt,
       observedAt: window.observedAt,
       source: window.source,
@@ -346,7 +382,8 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       accountId: account.accountId,
       companySlug: account.companySlug,
       status,
-      unavailableReason: status === "ok" ? null : account.unavailableReason ?? (windows.length === 0 ? "no_observations" : "stale_observation"),
+      unavailableReason: account.unavailableReason ?? (status === "ok" ? null
+        : status === "stale" ? "stale_observation" : windows.length ? "missing_used_percent" : "no_observations"),
       lastObservedAt: account.lastObservedAt,
       lastCheckAt: account.lastCheckAt,
       lastCheckFailed: account.lastCheckFailed,
@@ -356,11 +393,69 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
   }
 
   return {
+    // Inventory includes passive subscriptions even before the first run.
+    // Only restore entries that still belong to an enabled connection.
+    syncConnections(connections: UsageConnection[], saved: UsageCheckpoint = []) {
+      const current = new Set<string>();
+      const byKey = new Map(saved.map(a => [accountKey(a.provider, a.accountId, a.companySlug), a]));
+      for (const connection of connections) {
+        const { provider, accountId, companySlug } = connection;
+        const key = accountKey(provider, sanitizeOpaqueAccountId(accountId), normalizeCompanySlug(companySlug));
+        const multipleGrants = current.has(key);
+        current.add(key);
+        const prior = byKey.get(key);
+        const existing = accounts.has(key);
+        const account = getOrCreateAccount(provider, accountId, companySlug);
+        // Activity comes only from the current inventory query. Never restore it
+        // from quota observations or refresh a quota timestamp because of it.
+        // The series has no grant label. Fail closed on ambiguous accounts.
+        account.lastActivitySeconds = multipleGrants ? null : connection.lastActivitySeconds;
+        if (!prior || existing) continue;
+        account.lastObservedAt = prior.lastObservedAt;
+        account.lastObservedAtMs = parseTimestampMs(prior.lastObservedAt);
+        account.lastCheckAt = prior.lastCheckAt;
+        account.lastCheckFailed = prior.lastCheckFailed;
+        account.checkFailureCount = prior.checkFailureCount;
+        account.unavailableReason = prior.unavailableReason;
+        for (const window of prior.windows) {
+          const observedAtMs = Date.parse(window.observedAt);
+          if (observedAtMs > now()) continue;
+          const id = canonicalWindowId(provider, window.windowId);
+          if ((account.windows.get(id)?.observedAtMs ?? -1) > observedAtMs) continue;
+          account.windows.set(id, {
+            ...window, windowId: id, observedAtMs, resetAtMs: parseTimestampMs(window.resetAt),
+            samples: window.samples.filter(s => s.at >= now() - historyWindowMs && s.at <= observedAtMs && s.resetAt === parseTimestampMs(window.resetAt)).slice(-maxSamplesPerWindow),
+          });
+        }
+      }
+      let removed = false;
+      for (const key of inventory) {
+        if (!current.has(key)) removed = accounts.delete(key) || removed;
+      }
+      inventory = current;
+      if (removed) changed?.();
+    },
+
+    onChange(listener: (() => void) | undefined) {
+      changed = listener;
+    },
+
+    checkpoint(): UsageCheckpoint {
+      return [...accounts.values()].filter(a => a.lastObservedAt || a.lastCheckAt).map(account => ({
+        provider: account.provider, accountId: account.accountId, companySlug: account.companySlug,
+        lastObservedAt: account.lastObservedAt, lastCheckAt: account.lastCheckAt,
+        lastCheckFailed: account.lastCheckFailed, checkFailureCount: account.checkFailureCount,
+        unavailableReason: account.unavailableReason,
+        windows: [...account.windows.values()].map(({ observedAtMs, resetAtMs, ...window }) => window),
+      }));
+    },
+
     recordCheckObservation(input: CheckObservationInput): AiUnifiedAccountUsageSummary | null {
       if (input.usage.status === "unsupported") return null;
       const account = getOrCreateAccount(input.provider, input.accountId, input.companySlug);
       const checkedAtMs = parseTimestampMs(input.usage.checkedAt) ?? now();
       const checkedAtIso = new Date(checkedAtMs).toISOString();
+      if (account.lastCheckAt && checkedAtMs < Date.parse(account.lastCheckAt)) return buildAccountSummary(account, now());
       account.lastCheckAt = checkedAtIso;
 
       if (input.usage.status === "ok") {
@@ -370,14 +465,25 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
           account.lastObservedAtMs = checkedAtMs;
           account.lastObservedAt = checkedAtIso;
         }
+        // The Google CLI returns the full set of supported buckets in one read.
+        if (input.provider === "google" && checkedAtMs >= (account.lastObservedAtMs ?? 0)) {
+          const reported = new Set(input.usage.limits.map(limit => limit.id));
+          for (const id of account.windows.keys()) if (!reported.has(id)) account.windows.delete(id);
+        }
         for (const limit of input.usage.limits) {
+          if (!/^[a-zA-Z0-9_.:-]{1,160}$/.test(limit.id)) continue;
+          const measuredAt = parseTimestampMs(limit.observedAt) ?? checkedAtMs;
+          if (measuredAt > checkedAtMs) continue;
           upsertWindow(account, {
             windowId: limit.id,
             windowLabel: limit.label,
-            usedPercent: limit.usedPercent,
+            usedPercent: limit.disabled ? null : limit.usedPercent,
+            admission: limit.allowed === false ? "rejected" : limit.allowed ? "allowed" : null,
+            remainingAmount: input.provider === "google" && !limit.disabled ? limit.remaining : null,
+            disabled: limit.disabled,
             resetAt: limit.resetsAt,
-            observedAt: checkedAtIso,
-            observedAtMs: checkedAtMs,
+            observedAt: new Date(measuredAt).toISOString(),
+            observedAtMs: measuredAt,
             source: "check",
             unavailableReason: limit.usedPercent == null ? "missing_used_percent" : null,
           });
@@ -388,6 +494,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
         account.unavailableReason = input.usage.errorCode ?? "check_failed";
       }
 
+      changed?.();
       return buildAccountSummary(account, now());
     },
 
@@ -402,18 +509,24 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       }
 
       for (const window of input.snapshot.windows) {
+        const measuredAt = parseTimestampMs(window.observedAt ?? null) ?? observedAtMs;
+        if (measuredAt > observedAtMs || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(window.id)) continue;
         upsertWindow(account, {
           windowId: window.id,
           windowLabel: window.label,
-          usedPercent: window.usedPercent,
+          usedPercent: window.disabled ? null : window.usedPercent,
+          admission: window.status,
+          remainingAmount: window.disabled ? null : window.remainingAmount,
+          disabled: window.disabled,
           resetAt: window.resetsAt,
-          observedAt: observedAtIso,
-          observedAtMs,
+          observedAt: new Date(measuredAt).toISOString(),
+          observedAtMs: measuredAt,
           source: "run",
           unavailableReason: window.usedPercent == null ? "missing_used_percent" : null,
         });
       }
 
+      changed?.();
       return buildAccountSummary(account, now());
     },
 
@@ -421,6 +534,13 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       const key = accountKey(provider, sanitizeOpaqueAccountId(rawAccountId), normalizeCompanySlug(rawCompanySlug));
       const account = accounts.get(key);
       return account ? buildAccountSummary(account, now()) : null;
+    },
+
+    listActivity() {
+      const at = now() / 1000;
+      return [...accounts.values()].flatMap(({ provider, accountId, companySlug, lastActivitySeconds }) =>
+        lastActivitySeconds != null && lastActivitySeconds > at - 86400 && lastActivitySeconds <= at
+          ? [{ provider, accountId, companySlug, lastActivitySeconds }] : []);
     },
 
     listAccounts(filter?: { companySlug?: string; provider?: AiProvider }): AiUnifiedAccountUsageSummary[] {
@@ -437,6 +557,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
 
     clear(): void {
       accounts.clear();
+      inventory.clear();
     },
 
     get size(): number {
@@ -454,11 +575,11 @@ export type AiUsageStore = ReturnType<typeof createAiUsageStore>;
  */
 export function unifiedAccountToLastGood(summary: AiUnifiedAccountUsageSummary | null): AiConnectionUsageLastGood | undefined {
   if (!summary || !summary.lastObservedAt) return undefined;
-  const usable = summary.windows.filter((window) => window.usedPercent != null);
+  const usable = summary.windows.filter((window) => window.usedPercent != null || window.remainingAmount != null);
   if (usable.length === 0) return undefined;
   return {
     stale: true,
-    checkedAt: summary.lastObservedAt,
+    checkedAt: new Date(Math.max(...usable.map(window => Date.parse(window.observedAt)))).toISOString(),
     source: usable.some((w) => w.source === "run") ? "runner_rate_limits" : "usage_check",
     planType: null,
     limits: usable.map((window) => ({
@@ -471,10 +592,12 @@ export function unifiedAccountToLastGood(summary: AiUnifiedAccountUsageSummary |
       remainingPercent: window.usedPercent == null ? null : Math.max(0, 100 - window.usedPercent),
       used: null,
       limit: null,
-      remaining: null,
-      unit: "percent",
-      limitReached: window.usedPercent == null ? null : window.usedPercent >= 100,
-      allowed: null,
+      observedAt: window.observedAt,
+      remaining: window.remainingAmount ?? null,
+      disabled: window.disabled,
+      unit: window.remainingAmount != null ? "requests" : "percent",
+      limitReached: window.admission === "rejected" ? true : window.usedPercent == null ? null : window.usedPercent >= 100,
+      allowed: window.admission === "rejected" ? false : window.admission === "allowed" ? true : null,
     })),
     overage: null,
   };
@@ -491,12 +614,14 @@ export function unifiedAccountToPassiveUsage(
   summary: AiUnifiedAccountUsageSummary | null,
 ): AiConnectionUsage | null {
   if (!summary || !summary.lastObservedAt) return null;
-  const usable = summary.windows.filter((window) => window.usedPercent != null);
+  const usable = summary.windows.filter((window) =>
+    window.status !== "stale"
+    && (window.usedPercent != null || window.remainingAmount != null || window.disabled || window.resetAt || window.admission));
   if (usable.length === 0) return null;
   return {
     ...identity,
     status: "ok",
-    checkedAt: summary.lastObservedAt,
+    checkedAt: new Date(Math.max(...usable.map(window => Date.parse(window.observedAt)))).toISOString(),
     source: "runner_rate_limits",
     planType: null,
     limits: usable.map((window) => ({
@@ -509,10 +634,12 @@ export function unifiedAccountToPassiveUsage(
       remainingPercent: window.usedPercent == null ? null : Math.max(0, 100 - window.usedPercent),
       used: null,
       limit: null,
-      remaining: null,
-      unit: "percent",
-      limitReached: window.usedPercent == null ? null : window.usedPercent >= 100,
-      allowed: null,
+      observedAt: window.observedAt,
+      remaining: window.remainingAmount ?? null,
+      disabled: window.disabled,
+      unit: window.remainingAmount != null ? "requests" : "percent",
+      limitReached: window.admission === "rejected" ? true : window.usedPercent == null ? null : window.usedPercent >= 100,
+      allowed: window.admission === "rejected" ? false : window.admission === "allowed" ? true : null,
     })),
     overage: null,
   };

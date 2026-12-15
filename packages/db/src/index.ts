@@ -19,6 +19,8 @@ export {
   livenessDb,
   controllerLeaseDb,
   controllerInstanceLeaseDb,
+  singleReplicaLeaseDb,
+  closeSingleReplicaLeaseDb,
   controllerInstanceLeaseDbWithoutStatementTimeout,
   closeLivenessDb,
   checkpointDb,
@@ -38,6 +40,7 @@ export {
   type MigrationBootstrapResult,
   type Db,
   afterTransactionCommit,
+  isInOpenTransaction,
 } from "./client.js";
 export {
   getEmbeddedPostgresTestSupport,

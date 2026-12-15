@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { createReadStream } from "node:fs";
 import { Router, type Request, type Response } from "express";
 import { ZodError } from "zod";
@@ -810,6 +811,7 @@ export function fileResourceRoutes(db: Db, opts: {
       throw error;
     }
     const issue = await serviceFor(req).getIssue(req.params.issueId);
+    describeDownload(res, { companyId: issue.companyId });
     const actor = getActorInfo(req);
     try {
       if (!hasCompanyAccess(req, issue.companyId)) {

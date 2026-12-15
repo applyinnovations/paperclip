@@ -200,10 +200,21 @@ pool settings):
 | Source | Connections |
 | --- | --- |
 | Main pool | `DATABASE_POOL_MAX` (driver default 10) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, optional single-replica writer 1 | 10 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 73 |
+| Total with defaults | 73 (74 with the optional writer) |
+
+Set `PAPERCLIP_SINGLE_REPLICA=true` only when the platform stops the old
+container and all copyback children before starting its replacement, with
+exclusive workspace storage. Stop all old writers before first enabling it.
+Every writer must use the same database and a direct or session-pinned
+PostgreSQL connection. Transaction pooling cannot preserve the session lock.
+The server keeps one connection open even while idle, which can prevent
+database suspension. It exits on session loss. Startup waits up to
+`PAPERCLIP_SINGLE_REPLICA_LOCK_TIMEOUT_MS` (default 30000) for the previous
+lock to clear before refusing to start. The new boot can resume interrupted
+copyback from older boots, including receipts saved before epochs were added.
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.

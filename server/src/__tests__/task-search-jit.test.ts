@@ -52,7 +52,8 @@ describe.skipIf(!support.supported && !externalUrl)("task search with PostgreSQL
     tempDb = externalUrl
       ? { connectionString: externalUrl, cleanup: async () => {} }
       : await startEmbeddedPostgresTestDatabase("paperclip-search-jit-");
-    db = createDb(tempDb.connectionString);
+    // The pool now defaults to JIT off. Start on to prove SET LOCAL is scoped.
+    db = createDb(tempDb.connectionString, { jit: true });
     await db.insert(companies).values({ id: companyId, name: "Search JIT", issuePrefix: prefix });
     await db.insert(issues).values([
       { companyId, title: "Sandbox callback bridge times out", identifier: `${prefix}-1` },

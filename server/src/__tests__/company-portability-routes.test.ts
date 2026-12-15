@@ -1,3 +1,4 @@
+import { captureDownload } from "./capture-download.js";
 import express from "express";
 import request from "supertest";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -118,6 +119,7 @@ async function loadCompanyRouteModules() {
 async function createApp(actor: Record<string, unknown>) {
   const [{ companyRoutes }, { errorHandler }] = await loadCompanyRouteModules();
   const app = express();
+  app.use((await import("../middleware/download-audit.js")).downloadAuditRoutes());
   app.use(express.json());
   app.use((req, _res, next) => {
     (req as any).actor = actor;
@@ -484,9 +486,14 @@ describe("company portability routes", () => {
     });
 
     for (const path of [`/api/companies/${companyId}/export`, `/api/companies/${companyId}/exports`]) {
+      const checkDownload = await captureDownload();
       const res = await request(app).post(path).send(exportRequest);
 
       expect(res.status).toBe(200);
+      checkDownload({
+        objectType: "company_export", objectId: companyId, companyId,
+        actorType: "board", actorId: "user-1", bytes: Buffer.byteLength(res.text),
+      });
       expect(res.body.rootPath).toBe("paperclip");
     }
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledTimes(2);

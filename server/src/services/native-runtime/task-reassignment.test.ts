@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "../../__tests__/helpers/task-assignment.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, and } from "drizzle-orm";
 import { activityLog, agents, authUsers, companyMemberships, companies, createDb, heartbeatRuns, issues, issueComments } from "@paperclipai/db";
@@ -22,6 +23,7 @@ describe("runner task reassignment", () => {
       { id: agentId, companyId, name: "Manager", role: "ceo", status: "active", adapterType: "paperclip_runner" },
       { id: nextId, companyId, name: "Engineer", role: "engineer", status: "active", adapterType: "paperclip_runner" },
     ]);
+    await grantTaskAssignment(db, companyId, agentId);
     await db.insert(issues).values([
       { id: issueId, companyId, title: "Coordinate", status: "in_progress", assigneeAgentId: agentId },
       { id: targetId, companyId, title: "Existing work", status, assigneeAgentId: agentId, description: "Keep the existing plan and context" },

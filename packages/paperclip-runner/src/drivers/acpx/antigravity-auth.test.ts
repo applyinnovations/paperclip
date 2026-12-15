@@ -47,6 +47,7 @@ const CONSUMER_CREDENTIAL = {
   auth_method: "consumer",
 };
 const CLI_TOKEN_DOC = {
+  id_token_email: "person@example.test",
   token: {
     access_token: "fixture-cli-access-token",
     token_type: "Bearer",
@@ -134,7 +135,7 @@ if (mode === 'error') {
 }
 if (mode === 'auto-complete') {
   fs.mkdirSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}), { mode: 0o700, recursive: true });
-  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify(CLI_TOKEN_DOC))}, { mode: 0o600 });
+  fs.writeFileSync(path.join(home, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_DIR)}, ${JSON.stringify(ANTIGRAVITY_CLI_TOKEN_FILE)}), ${JSON.stringify(JSON.stringify({ ...CLI_TOKEN_DOC, id_token_email: undefined }))}, { mode: 0o600 });
   process.exit(0);
 }
 const reader = readline.createInterface({ input: process.stdin });
@@ -165,36 +166,27 @@ reader.on('close', () => {
   return home;
 }
 
-function googleUserinfo(emailVerified = true, expectedAccessToken = "fixture-cli-access-token") {
-  return vi.fn().mockImplementation(async (url: string, options: RequestInit) => {
-    if (url === "https://oauth2.googleapis.com/token") {
-      expect(options.redirect).toBe("error");
-      expect(String(options.body)).toContain("grant_type=refresh_token");
-      return new Response(JSON.stringify({ access_token: "fixture-access-token", refresh_token: "fixture-rotated-refresh", token_type: "Bearer" }));
-    }
-    expect(url).toBe("https://www.googleapis.com/oauth2/v3/userinfo");
-    expect(options.headers).toEqual({ Authorization: `Bearer ${expectedAccessToken}` });
-    return new Response(JSON.stringify({ email: "person@example.test", email_verified: emailVerified }));
-  });
-}
-
 describe("Antigravity setup-only Google authentication (agy acp --login)", () => {
-  it.each(["network", "unverified"])("preserves an OAuth rotation when userinfo %s verification fails for legacy credentials", async failure => {
+  it("requires the official client for legacy credentials and never accepts a supplied identity", async () => {
     const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-rotation-test-")));
     roots.push(home);
     await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
+    await mkdir(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), { mode: 0o700 });
     const token = join(home, "antigravity-acp", "acp_token.json");
     await writeFile(token, JSON.stringify(LEGACY_CREDENTIAL), { mode: 0o600 });
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ access_token: "fixture-access-token", refresh_token: "fixture-newest-rotation", token_type: "Bearer" }));
-    if (failure === "network") fetch.mockRejectedValueOnce(new Error("fixture userinfo unavailable"));
-    else fetch.mockResolvedValueOnce(Response.json({ email: "person@example.test", email_verified: false }));
+    await writeFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE), JSON.stringify({
+      ...CLI_TOKEN_DOC, id_token_email: "forged@example.test",
+    }), { mode: 0o600 });
+    const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
+    setup.verify.mockRejectedValueOnce(new Error("unavailable"));
     await expect(verifyAntigravityCredential(home)).rejects.toThrow();
-    expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe("fixture-newest-rotation");
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(setup.verify).toHaveBeenCalledOnce();
+    expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe(CLI_TOKEN_DOC.token.refresh_token);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("verifies and persists rotated consumer credentials without a pre-existing antigravity-cli directory", async () => {
+  it.each([true, false])("preserves native credential rotation and requires fresh CLI identity (reported %s)", async reported => {
     const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-consumer-verify-")));
     roots.push(home);
     await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
@@ -230,7 +222,7 @@ rl.on('line', line => {
         refresh_token: 'fixture-rotated-consumer-refresh',
         expiry: '2099-01-01T00:00:00Z',
       },
-      auth_method: 'consumer',
+      auth_method: 'consumer', id_token_email: ${reported ? "'person@example.test'" : "undefined"},
     }), { mode: 0o600 });
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-refresh' } }) + '\\n');
     return;
@@ -243,25 +235,29 @@ rl.on('line', line => {
       children.push(child);
       return child;
     });
-    const fetch = googleUserinfo(true, "fixture-refreshed-access-token");
+    const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
 
-    const verified = await verifyAntigravityCredential(home);
-    expect(verified.accountEmail).toBe("person@example.test");
-    expect(JSON.parse(verified.credential)).toEqual({
-      ...CONSUMER_CREDENTIAL,
-      refresh_token: "fixture-rotated-consumer-refresh",
-    });
+    if (reported) {
+      const verified = await verifyAntigravityCredential(home);
+      expect(verified.accountEmail).toBe("person@example.test");
+      expect(JSON.parse(verified.credential)).toEqual({
+        ...CONSUMER_CREDENTIAL,
+        refresh_token: "fixture-rotated-consumer-refresh",
+      });
+    } else {
+      await expect(verifyAntigravityCredential(home)).rejects.toThrow("Reconnect the account");
+    }
     expect(JSON.parse(await readFile(token, "utf8")).refresh_token).toBe("fixture-rotated-consumer-refresh");
     await expect(access(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE))).rejects.toMatchObject({ code: "ENOENT" });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
     expect(setup.close).toHaveBeenCalledOnce();
   }, 15_000);
 
   it("relays a validated callback URL to agy acp --login, converts the CLI token to canonical acp_token.json, and caches verification", async () => {
     const stateToken = `callback_state_${Date.now()}`;
     const home = await fixture("success", stateToken);
-    const fetch = googleUserinfo(true);
+    const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
 
     const login = startAntigravityBrowserLogin(home);
@@ -297,7 +293,7 @@ rl.on('line', line => {
     const verified = await verifyAntigravityCredential(home);
     expect(verified.accountEmail).toBe("person@example.test");
     expect(JSON.parse(verified.credential)).toEqual(CONSUMER_CREDENTIAL);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).not.toHaveBeenCalled();
 
     await login.abort();
   }, 15_000);
@@ -305,7 +301,7 @@ rl.on('line', line => {
   it("also accepts a raw pasted authorization code on stdin", async () => {
     const stateToken = `rawcode_state_${Date.now()}`;
     const home = await fixture("success", stateToken);
-    vi.stubGlobal("fetch", googleUserinfo(true));
+    vi.stubGlobal("fetch", vi.fn());
 
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
@@ -319,7 +315,7 @@ rl.on('line', line => {
   it("pre-creates antigravity-cli with 0700 so agy's 0755 os.MkdirAll default cannot break token readback", async () => {
     const stateToken = `dirmode_state_${Date.now()}`;
     const home = await fixture("agy-0755-dir", stateToken);
-    vi.stubGlobal("fetch", googleUserinfo(true));
+    vi.stubGlobal("fetch", vi.fn());
 
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
@@ -401,9 +397,19 @@ rl.on('line', line => {
     await expect(access(home)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("refuses a pre-existing CLI file before browser login can attribute it to the client", async () => {
+    const home = await fixture();
+    await mkdir(join(home, ANTIGRAVITY_CLI_TOKEN_DIR), { mode: 0o700 });
+    await writeFile(join(home, ANTIGRAVITY_CLI_TOKEN_DIR, ANTIGRAVITY_CLI_TOKEN_FILE), JSON.stringify(CLI_TOKEN_DOC), { mode: 0o600 });
+    const login = startAntigravityBrowserLogin(home);
+    await vi.waitFor(() => expect(login.outcome).toBe("failure"));
+    expect(setup.spawn).not.toHaveBeenCalled();
+    await login.abort();
+  });
+
   it("does not accept an unverified Google account after native authentication", async () => {
     const home = await fixture("auto-complete");
-    vi.stubGlobal("fetch", googleUserinfo(false));
+    vi.stubGlobal("fetch", vi.fn());
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.outcome).toBe("failure"), { timeout: 5_000 });
     expect(setup.close).toHaveBeenCalledOnce();
@@ -496,7 +502,8 @@ rl.on('line', line => {
 
     const converted = canonicalAntigravityCredentialFromCliToken(JSON.stringify(CLI_TOKEN_DOC));
     expect(JSON.parse(converted.credential)).toEqual(CONSUMER_CREDENTIAL);
-    expect(converted.accessToken).toBe("fixture-cli-access-token");
+    expect(converted.idTokenEmail).toBe("person@example.test");
+    expect(JSON.stringify(converted)).not.toContain("fixture-cli-access-token");
 
     const merged = canonicalAntigravityCredentialFromCliToken(JSON.stringify(CLI_TOKEN_DOC), JSON.stringify(LEGACY_CREDENTIAL));
     expect(JSON.parse(merged.credential)).toEqual({ ...LEGACY_CREDENTIAL, refresh_token: "fixture-cli-refresh-token" });
@@ -519,7 +526,7 @@ rl.on('line', line => {
   it("rejects bad callback pastes without burning the attempt, and rejects reused codes, second submissions, and 5th bad paste", async () => {
     const state1 = `badpaste_state_1_${Date.now()}`;
     const home = await fixture("success", state1);
-    vi.stubGlobal("fetch", googleUserinfo(true));
+    vi.stubGlobal("fetch", vi.fn());
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
     const redirectUri = "https://antigravity.google/oauth-callback";
@@ -551,7 +558,7 @@ rl.on('line', line => {
     // Fresh attempt: check remaining invalid shapes + reused code + 5-attempt cap.
     const state2 = `badpaste_state_2_${Date.now()}`;
     const home2 = await fixture("success", state2);
-    vi.stubGlobal("fetch", googleUserinfo(true));
+    vi.stubGlobal("fetch", vi.fn());
     const login2 = startAntigravityBrowserLogin(home2);
     await vi.waitFor(() => expect(login2.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
     for (const bad of [
@@ -586,7 +593,7 @@ rl.on('line', line => {
     await login.abort();
   });
 
-  it("carries a rotated CLI refresh token into the agy fallback instead of overwriting it with stale acp_token.json", async () => {
+  it("carries a rotated CLI refresh token into agy instead of overwriting it with stale acp_token.json", async () => {
     const home = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-carry-rotated-")));
     roots.push(home);
     await mkdir(join(home, "antigravity-acp"), { mode: 0o700 });
@@ -621,7 +628,7 @@ rl.on('line', line => {
     if (staged.token.refresh_token !== 'newer-rotated-refresh') process.exit(3);
     fs.writeFileSync(cliPath, JSON.stringify({
       token: { access_token: 'fresh-access-after-carry', token_type: 'Bearer', refresh_token: 'newer-rotated-refresh', expiry: '2099-01-01T00:00:00Z' },
-      auth_method: 'consumer',
+      auth_method: 'consumer', id_token_email: 'person@example.test',
     }), { mode: 0o600 });
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-carry' } }) + '\\n');
   }
@@ -633,7 +640,7 @@ rl.on('line', line => {
       children.push(child);
       return child;
     });
-    vi.stubGlobal("fetch", googleUserinfo(true, "fresh-access-after-carry"));
+    vi.stubGlobal("fetch", vi.fn());
 
     const verified = await verifyAntigravityCredential(home);
     expect(verified.accountEmail).toBe("person@example.test");
@@ -671,7 +678,7 @@ setInterval(() => {}, 1000);
       children.push(child);
       return child;
     });
-    vi.stubGlobal("fetch", googleUserinfo(true));
+    vi.stubGlobal("fetch", vi.fn());
 
     const realKill = process.kill.bind(process);
     let blockProof = true;

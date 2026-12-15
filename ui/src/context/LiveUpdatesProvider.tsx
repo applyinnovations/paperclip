@@ -1383,6 +1383,7 @@ function buildRunStatusToast(
     errorCode === "workspace_busy" ||
     errorCode === "agent_directory_busy" ||
     errorCode === "workspace_runtime_updating" ||
+    errorCode === "runner_remote_provider_artifact_incompatible" ||
     errorCode === "runner_revision_mismatch"
   ) {
     return null;

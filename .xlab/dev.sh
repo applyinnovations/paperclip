@@ -173,7 +173,10 @@ clean_env() {
     COREPACK_ENABLE_AUTO_PIN npm_config_store_dir npm_config_cache npm_config_nodedir CARGO_HOME CARGO_TARGET_DIR
     NIX_LD NIX_LD_LIBRARY_PATH NIX_SSL_CERT_FILE SSL_CERT_FILE XLAB_GLIBC XLAB_LIBSTDCXX XLAB_DEV_SHELL
     PAPERCLIP_VITEST_MAX_WORKERS PAPERCLIP_TEST_POSTGRES_TEMPLATE PAPERCLIP_TYPECHECK_LOW_MEMORY
-    PAPERCLIP_TSC_EMIT_ONLY VITEST_MAX_WORKERS CI_WORKSPACE_CONCURRENCY)
+    PAPERCLIP_TSC_EMIT_ONLY VITEST_MAX_WORKERS CI_WORKSPACE_CONCURRENCY
+    XLAB_TYPECHECK_CACHE XLAB_TYPECHECK_CACHE_DIR XLAB_TYPECHECK_CACHE_SUBSTITUTERS
+    XLAB_TYPECHECK_CACHE_LOCAL_SAVE XLAB_TYPECHECK_MAX_ANCESTORS XLAB_TYPECHECK_NIX_STORE
+    XLAB_TYPECHECK_NIX_EXTRA_ARGS)
   local args=() name
   for name in "${keep[@]}"; do
     if [ -n "${!name+x}" ]; then args+=("$name=${!name}"); fi
@@ -367,6 +370,11 @@ cmd_pr_check() {
     log "pr-check [2/5]: .xlab Python unit tests"
     if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
+    fi
+    # Same pin gate as CI's test-affected check (APP-6685), without the
+    # multi-GiB outputHash probe: check-pin prints how to refresh the pin.
+    if [ -x "$root/.xlab/pnpm_cache.sh" ] && ! "$root/.xlab/pnpm_cache.sh" check-pin; then
+      rm -f "$pr_check_stamp_file"; log "pr-check FAILED: .xlab/pnpm-deps.json is stale"; return 1
     fi
   fi
   unset XLAB_PR_CHECK_STATIC_DONE
@@ -637,13 +645,20 @@ cmd_typecheck() {
   local status=0 rust_changed=false
   if changed_files | grep -qE "^${runner_dir}/runner/"; then rust_changed=true; fi
   for p in "${pkgs[@]}"; do
-    local filter=$p script=typecheck
+    local filter=$p script=typecheck pkg_rc=0
     [ -d "$p" ] && filter="./$p"
     if [ "$p" = "$runner_dir" ] || [ "$p" = @paperclipai/paperclip-runner ]; then
       $rust_changed || script=typecheck:typescript
     fi
+    if { [ "$p" = server ] || [ "$p" = @paperclipai/server ]; } && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/typecheck_cache.sh" ]; then
+      clean_env "$root/.xlab/typecheck_cache.sh" restore --fallback-ok || true
+    fi
     log "typecheck ${p} (${script})"
-    clean_env pnpm --filter "$filter" run "$script" || status=$?
+    clean_env pnpm --filter "$filter" run "$script" || pkg_rc=$?
+    if [ "$pkg_rc" -eq 0 ] && { [ "$p" = server ] || [ "$p" = @paperclipai/server ]; } && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/typecheck_cache.sh" ]; then
+      clean_env "$root/.xlab/typecheck_cache.sh" save --fallback-ok || true
+    fi
+    if [ "$pkg_rc" -ne 0 ]; then status=$pkg_rc; fi
   done
   return "$status"
 }

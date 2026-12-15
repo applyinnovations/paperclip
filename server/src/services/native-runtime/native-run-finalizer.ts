@@ -71,6 +71,7 @@ import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/
 import {
   arbitrateNativeStatus,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  ownsNativeTaskCompletion,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
@@ -180,7 +181,7 @@ export function resolveNativeFinalizerStatus(
 export { pendingNativeGovernance } from "./native-governance.js";
 
 export { executionStageApprovedByRun } from "./execution-stage-approval.js";
-import { executionStageApprovedByRun } from "./execution-stage-approval.js";
+import { executionStageApprovedByRun, executionStageDecisionByRun } from "./execution-stage-approval.js";
 
 async function acceptedInteractionFromRun(input: {
   db: Db;
@@ -1808,6 +1809,10 @@ export async function finalizeNativeRun(input: {
       ? { kind: "none" as const } : completionReviewStageEntry(authoritativeIssue, run.agentId);
     await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
     const stageApprovedByRun = await executionStageApprovedByRun(input.db, run, authoritativeIssue);
+    // Any stage decision this run recorded and handed off from, including an
+    // intermediate approval that started the next stage.
+    const recordedStageDecision = stageApprovedByRun ||
+      (!isConversation(authoritativeIssue) && await executionStageDecisionByRun(input.db, run, authoritativeIssue) !== null);
     // Fork APP-306: the same decision the issue route makes for a final approval.
     const stageApprovalOutcome = stageApprovedByRun
       ? finalStageApprovalOutcome(parseIssueExecutionState(authoritativeIssue.executionState)) : null;
@@ -1891,6 +1896,23 @@ export async function finalizeNativeRun(input: {
     if (!isConversation(authoritativeIssue)) {
       proposedDecision = supersedeStaleOwnerCompletion(proposedDecision, authoritativeIssue, run.agentId, run.id);
       if (!reviewContext) proposedDecision = supersedeHandedOffDecision(proposedDecision, authoritativeIssue);
+      // A stage reviewer that recorded its decision and handed the task on
+      // cannot move it or bind a reviewer card: the next stage's participant
+      // (a person or another agent) or the return assignee owns it now.
+      if (recordedStageDecision && !ownsNativeTaskCompletion(authoritativeIssue, run.agentId) &&
+          (proposedDecision.statusAction !== "preserve" ||
+            proposedDecision.effects.some(effect => effect.kind === "bind_reviewer" || effect.kind === "enqueue_continuation"))) {
+        proposedDecision = {
+          policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+          statusAction: "preserve",
+          toStatus: authoritativeStatus(authoritativeIssue.status),
+          reasonCode: "completion_owner_superseded",
+          unblockDescriptor: null,
+          // A failed workspace save still records its repair, so the run's saved work is not lost.
+          effects: proposedDecision.effects.filter(effect =>
+            effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed"),
+        };
+      }
     }
     if (proposedDecision.statusAction === "done" && !isConversation(authoritativeIssue) &&
         reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
@@ -1899,7 +1921,10 @@ export async function finalizeNativeRun(input: {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     }
-    if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
+    // A run closing the task with its own recorded final-stage approval
+    // delivered the review; the deliverable is the implementer's.
+    if ((proposedDecision.statusAction === "done" && !stageApprovedByRun) ||
+        proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
         const priorRunComments = await input.db
           .select({
@@ -2019,6 +2044,7 @@ export async function finalizeNativeRun(input: {
             ? planWait?.source : undefined,
         requireNoPendingChildCompletion: decision.statusAction === "done" && !reviewContext
           ? childCompletionRecipient : undefined,
+        ...(decision.statusAction === "done" ? { executionStageApprovedByRun: stageApprovedByRun } : {}),
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
           : undefined,

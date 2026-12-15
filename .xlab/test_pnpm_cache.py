@@ -9,12 +9,18 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / ".xlab") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / ".xlab"))
+
+from ci_failure_digest import ERROR_HINT_RE  # noqa: E402
+
 SCRIPT = REPO_ROOT / ".xlab" / "pnpm_cache.sh"
 DEV_SH = REPO_ROOT / ".xlab" / "dev.sh"
 CI_SH = REPO_ROOT / ".xlab" / "ci.sh"
@@ -425,6 +431,71 @@ exit 2
         self.assertIn("WARNING: .xlab/pnpm-deps.json is stale", res.stderr)
         self.assertIn("sha256-NewComputedHash1234567890=", res.stderr)
 
+    def test_check_pin_passes_when_current_and_fails_when_stale(self):
+        manifests_sha = self.run_cmd("manifests-sha256").stdout.strip()
+        lock_sha = self.run_cmd("lockfile-sha256").stdout.strip()
+        real_hash = "sha256-BaUzRijrN2mLm8V9LVX3IXFAR2yKmAKXG1YbUJ6LlyI="
+        log_file = self.install_fake_nix(out_path="/nix/store/unused")
+        env = {"PATH": f"{self.fake_bin}:{os.environ['PATH']}"}
+
+        self.write_meta(manifests_sha=manifests_sha, lock_sha=lock_sha, output_hash=real_hash)
+        res_ok = self.run_cmd("check-pin", "--probe", extra_env=env)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("pin is current", res_ok.stderr)
+        self.assertFalse(log_file.exists(), "a current pin must not probe")
+
+        # A placeholder outputHash is as stale as a manifests mismatch.
+        self.write_meta(manifests_sha=manifests_sha, lock_sha=lock_sha, output_hash=FAKE_HASH)
+        self.assertEqual(self.run_cmd("check-pin", extra_env=env).returncode, 1)
+
+        # Without --probe (dev.sh pr-check): fail with refresh instructions, no nix.
+        (self.repo / "packages" / "shared" / "package.json").write_text(
+            '{"name":"@p/shared","version":"2.0.0"}\n', encoding="utf-8"
+        )
+        res_stale = self.run_cmd("check-pin", extra_env=env)
+        self.assertEqual(res_stale.returncode, 1)
+        self.assertIn("STALE PIN", res_stale.stderr)
+        self.assertIn(".xlab/pnpm_cache.sh compute-hash --write", res_stale.stderr)
+        self.assertEqual(res_stale.stdout, "")
+        self.assertFalse(log_file.exists(), "check-pin without --probe must not run nix")
+
+    def test_check_pin_probe_prints_refreshed_meta_json(self):
+        lock_sha = self.run_cmd("lockfile-sha256").stdout.strip()
+        manifests_sha = self.run_cmd("manifests-sha256").stdout.strip()
+        self.write_meta(manifests_sha="0" * 64, lock_sha="0" * 64, output_hash=FAKE_HASH)
+        self.install_fake_nix(
+            out_path="/nix/store/unused",
+            build_stderr="error: hash mismatch\n  specified: sha256-AAA\n  got:    sha256-NewComputedHash1234567890=\n",
+            build_exit=1,
+        )
+        res = self.run_cmd("check-pin", "--probe", extra_env={"PATH": f"{self.fake_bin}:{os.environ['PATH']}"})
+        self.assertEqual(res.returncode, 1, res.stderr)
+        self.assertIn("STALE PIN", res.stderr)
+        self.assertEqual(
+            json.loads(res.stdout),
+            {
+                "lockfileSha256": lock_sha,
+                "manifestsSha256": manifests_sha,
+                "outputHash": "sha256-NewComputedHash1234567890=",
+                "pnpmVersion": "9.15.9",
+                "storeVersion": "v3",
+                "system": "x86_64-linux",
+            },
+        )
+        # The digest shows hint-matching lines instead of the tail when any
+        # exist, so the gate's own messages must not look like errors.
+        for line in (res.stderr + res.stdout).splitlines():
+            self.assertIsNone(ERROR_HINT_RE.search(line), line)
+
+    def test_check_pin_probe_failure_still_fails(self):
+        self.write_meta(manifests_sha="0" * 64, lock_sha="0" * 64, output_hash=FAKE_HASH)
+        self.install_fake_nix(out_path="/nix/store/unused", build_stderr="network unreachable", build_exit=1)
+        res = self.run_cmd("check-pin", "--probe", extra_env={"PATH": f"{self.fake_bin}:{os.environ['PATH']}"})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("did not produce a hash", res.stderr)
+        self.assertIn("network unreachable", res.stderr)
+        self.assertEqual(res.stdout, "")
+
 
 class RepoPnpmCacheContractTests(unittest.TestCase):
     def test_pnpm_deps_metadata_schema(self):
@@ -472,6 +543,12 @@ class RepoPnpmCacheContractTests(unittest.TestCase):
         self.assertIn(". .xlab/pnpm_install.sh", ci_text)
         # Tekton keeps the store on the 20Gi /tmp scratch volume, off the 10Gi checkout.
         self.assertIn("default_store_dir=/tmp/ci-pnpm-store", ci_text)
+        # ...unless the pin is current: then the store sits in the checkout so
+        # pnpm hard-links node_modules instead of copying 3.6GiB (APP-6685).
+        self.assertIn("if .xlab/pnpm_cache.sh check-fresh 2>/dev/null; then", ci_text)
+        # The stale-pin gate runs in change-scoped PR checks (APP-6685).
+        self.assertIn("run_step_logged pnpm-pin \"$pin_log\" .xlab/pnpm_cache.sh check-pin --probe", ci_text)
+        self.assertIn('"$root/.xlab/pnpm_cache.sh" check-pin', DEV_SH.read_text(encoding="utf-8"))
         self.assertIn("default_store_dir=$PWD/.xlab/.cache/pnpm-store", ci_text)
         self.assertIn('export npm_config_store_dir="${npm_config_store_dir:-$default_store_dir}"', ci_text)
         # A restore problem never becomes the CI failure: the step is guarded
@@ -828,6 +905,70 @@ with pathlib.Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
             any(c["tool"] == "pnpm" and c["args"] == ["install", "--frozen-lockfile", "--prefer-offline"] for c in disabled_calls)
         )
 
+    def test_ci_sh_changed_scope_fails_on_stale_pin_and_prints_refreshed_json(self):
+        """test-affected fails visibly on a stale .xlab/pnpm-deps.json (APP-6685)."""
+        repo, bin_dir, _ = self._make_ci_repo()
+        shutil.copy2(SCRIPT, repo / ".xlab" / "pnpm_cache.sh")
+        (repo / ".xlab" / "pnpm_cache.sh").chmod(0o755)
+        (repo / ".xlab" / "test_dummy.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        meta = repo / ".xlab" / "pnpm-deps.json"
+        meta.write_text(
+            json.dumps({"lockfileSha256": "0" * 64, "manifestsSha256": "0" * 64, "outputHash": FAKE_HASH}) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        nix_calls = repo.parent / "nix-calls"
+        self._write_exec(
+            bin_dir / "nix",
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(nix_calls)!r}\n"
+            "echo 'error: hash mismatch in fixed-output derivation' >&2\n"
+            "echo '  got:    sha256-RefreshedPinHash0123456789abcdefghijklmnopq=' >&2\nexit 1\n",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["CI_TEST_SCOPE"] = "changed"
+        env["CI_BASE_REF"] = "HEAD"
+        for name in ("XLAB_GLIBC", "npm_config_store_dir", "XLAB_PNPM_CACHE", "XLAB_PNPM_PIN_CHECK",
+                     "XLAB_PNPM_CACHE_ROOT", "XLAB_PNPM_DEPS_META"):
+            env.pop(name, None)
+
+        res = subprocess.run(["bash", str(repo / ".xlab" / "ci.sh")], cwd=repo, env=env, capture_output=True, text=True)
+        out = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, out)
+        self.assertIn("::: pnpm-pin failed", out)
+        self.assertIn("Failed step: pnpm-pin", out)
+        digest = out.split("=== CI FAILURE DIGEST ===", 1)[1]
+        self.assertIn("STALE PIN", digest)
+        self.assertIn('"outputHash": "sha256-RefreshedPinHash0123456789abcdefghijklmnopq="', digest)
+        self.assertIn(".xlab/pnpm_cache.sh compute-hash --write", digest)
+        self.assertIn("pnpmDepsProbe", nix_calls.read_text(encoding="utf-8"))
+
+        # A current pin passes the gate without probing.
+        manifests = subprocess.run(
+            ["bash", str(repo / ".xlab" / "pnpm_cache.sh"), "manifests-sha256"],
+            cwd=repo, env=env, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        meta.write_text(
+            json.dumps({"lockfileSha256": "0" * 64, "manifestsSha256": manifests,
+                        "outputHash": "sha256-BaUzRijrN2mLm8V9LVX3IXFAR2yKmAKXG1YbUJ6LlyI="}) + "\n",
+            encoding="utf-8",
+        )
+        nix_calls.unlink()
+        res_ok = subprocess.run(["bash", str(repo / ".xlab" / "ci.sh")], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertIn("::: pnpm-pin done", res_ok.stdout, res_ok.stdout + res_ok.stderr)
+        self.assertFalse(nix_calls.exists())
+
+        # XLAB_PNPM_PIN_CHECK=0 skips the gate.
+        meta.write_text(json.dumps({"manifestsSha256": "0" * 64, "outputHash": FAKE_HASH}) + "\n", encoding="utf-8")
+        res_off = subprocess.run(
+            ["bash", str(repo / ".xlab" / "ci.sh")], cwd=repo, env={**env, "XLAB_PNPM_PIN_CHECK": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertNotIn("::: pnpm-pin", res_off.stdout, res_off.stdout + res_off.stderr)
+
     def test_ci_sh_takes_offline_fast_path_after_exact_restore(self):
         """CI installs like `dev.sh install` after an exact niks3 restore (APP-3537)."""
         repo, bin_dir, log_file = self._make_ci_repo()
@@ -914,7 +1055,9 @@ pathlib.Path(os.environ["XLAB_PNPM_RESTORE_STATUS_FILE"]).write_text(status + "\
         # Verify prefetch computes the exact FOD store path without `nix eval`
         # and enforces max-jobs=0 + fallback=false when not already in /nix/store.
         meta = json.loads(META_FILE.read_text(encoding="utf-8"))
-        self.assertEqual(meta["outputHash"], "sha256-INdHVhRJpkASKKiIP1dz+wjpUpwullTHnUwVHZNNErU=")
+        # Not the exact value: every lockfile change refreshes it (APP-6685).
+        self.assertRegex(meta["outputHash"], SRI_SHA256_RE)
+        self.assertNotEqual(meta["outputHash"], FAKE_HASH)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             status_file = tmp / "prefetch.status"
@@ -953,21 +1096,25 @@ pathlib.Path(os.environ["XLAB_PNPM_RESTORE_STATUS_FILE"]).write_text(status + "\
             self.assertIn("--option max-jobs 0", logged)
             self.assertIn("--option fallback false", logged)
 
-            # Also verify the real pinned outputHash resolves to the exact published store path.
-            fod_check = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    f'source <(sed "/^sub=/,\\$d" {str(SCRIPT)!r}); fod_out_path {meta["outputHash"]!r}',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(fod_check.returncode, 0, fod_check.stderr)
-            self.assertEqual(
-                fod_check.stdout.strip(),
-                "/nix/store/jcdhf760ciqxzc7p60nw2a559y05hvpj-paperclip-pnpm-deps",
-            )
+            # Also verify real outputHashes resolve to the store paths `nix build`
+            # produced for them (fixed vectors: the pin itself changes with the lockfile).
+            for output_hash, store_path in (
+                ("sha256-INdHVhRJpkASKKiIP1dz+wjpUpwullTHnUwVHZNNErU=",
+                 "/nix/store/jcdhf760ciqxzc7p60nw2a559y05hvpj-paperclip-pnpm-deps"),
+                ("sha256-o1gRIQGjyKBb+NG2vL8NsLLcWaNLG7ZfFd2MOdrrObs=",
+                 "/nix/store/76lf10qklpz0kn51marzqsi9x14xr5pp-paperclip-pnpm-deps"),
+            ):
+                fod_check = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f'source <(sed "/^sub=/,\\$d" {str(SCRIPT)!r}); fod_out_path {output_hash!r}',
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(fod_check.returncode, 0, fod_check.stderr)
+                self.assertEqual(fod_check.stdout.strip(), store_path)
 
     def test_postinstall_fast_runs_hooks_respects_optional_and_repairs_links(self):
         if shutil.which("node") is None:

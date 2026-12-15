@@ -6,6 +6,7 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK, readDependencyWakeCircuit } from "./dependency-wake-circuit-breaker.js";
 import { INTERACTION_DELIVERY_DENIED, isInteractionDeliveryDeniedRun } from "../agent-interaction-delivery.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL, isSelfResolvedInteractionFor } from "../native-runtime/native-interaction-self-approval.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { OWNER_UNPROVABLE_CAUSE } from "./owner-gone-attestation.js";
 import { promoteDeferredWorkIntents } from "../work-intent-outbox.js";
@@ -230,6 +231,13 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import {
+  buildUnavailableOwnerNoticeSeed,
+  resolveUnavailableOwnerDelegate,
+  wakePausedOwnerRecoveryDelegate,
+  type PausedOwnerDelegateWakeInput,
+  type ResolvedRecoveryDelegate,
+} from "./paused-owner-delegate.js";
 import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js";
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import {
@@ -239,6 +247,7 @@ import {
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
+import { resolveDurableUnblockWakeTarget } from "../unblock-wake-target.js";
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
@@ -255,6 +264,7 @@ const strandedAgentFields = {
   name: agents.name,
   reportsTo: agents.reportsTo,
   status: agents.status,
+  pauseReason: agents.pauseReason,
   lifecycleState: agents.lifecycleState,
   lifecycleHolds: agents.lifecycleHolds,
 };
@@ -318,6 +328,7 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    oncePerIdempotencyKey?: boolean;
     withoutSuccessorOfRunId?: string;
   };
   allowRunCoalescing?: boolean;
@@ -657,6 +668,9 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
 
 const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   INTERACTION_DELIVERY_DENIED,
+  // The wake carried a response its own agent resolved; every retry of it is
+  // refused the same way before the agent starts.
+  NATIVE_INTERACTION_SELF_APPROVAL,
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
@@ -1732,6 +1746,9 @@ export function recoveryService(
     pass?: RecoveryPassReads,
   ) {
     if (issue.monitorNextCheckAt) return true;
+    // A blocked issue whose descriptor names a GitHub issue/PR, an active
+    // routine, or a future monitor waits on that target, not on nothing.
+    if (issue.status === "blocked" && await resolveDurableUnblockWakeTarget(db, issue)) return true;
     if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
       await hasExternalReviewWait(issue, pass)) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&
@@ -1776,6 +1793,13 @@ export function recoveryService(
       if (activeConversation) return true;
     }
 
+    return hasIssueLevelWait(issue);
+  }
+
+  // A review, approval or blocker can own the next wake independently of any
+  // run. A paused owner must pass the stricter passive receipt checks above
+  // before a Board response or chat thread can count as a wait.
+  async function hasIssueLevelWait(issue: RecoveryIssue) {
     if (issue.status !== "in_review") {
       const rawExecutionState = parseObject(issue.executionState);
       if (
@@ -2238,6 +2262,9 @@ export function recoveryService(
         status: issueThreadInteractions.status,
         continuationPolicy: issueThreadInteractions.continuationPolicy,
         sourceRunId: issueThreadInteractions.sourceRunId,
+        createdByAgentId: issueThreadInteractions.createdByAgentId,
+        resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+        resolvedByUserId: issueThreadInteractions.resolvedByUserId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
       })
@@ -2276,11 +2303,17 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          eq(heartbeatRuns.agentId, agentId),
+          // A response is consumed once, by whichever agent ran with it. The
+          // issue may since have moved to another owner (a review stage), who
+          // must not be woken with a response another agent already used.
+          interactionId ? sql`true` : eq(heartbeatRuns.agentId, agentId),
           eq(heartbeatRuns.status, "succeeded"),
           sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
           interactionId
-            ? sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`
+            ? or(
+                sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`,
+                sql`${heartbeatRuns.contextSnapshot} -> 'interactionIds' @> jsonb_build_array(${interactionId}::text)`,
+              )
             : sql`true`,
           or(
             gte(heartbeatRuns.createdAt, since),
@@ -2873,11 +2906,14 @@ export function recoveryService(
   function resolveStrandedRecoveryRouting(input: {
     issue: RecoveryIssue;
     latestRun: LatestIssueRun;
+    unavailableOwner?: ResolvedRecoveryDelegate | null;
   }) {
     const originalAgentId =
       input.issue.assigneeAgentId ?? input.latestRun?.agentId ?? null;
     return {
       returnOwnerAgentId: originalAgentId,
+      delegateAgentId: input.unavailableOwner?.delegateAgentId ?? null,
+      delegateAgentName: input.unavailableOwner?.delegateAgentName ?? null,
     };
   }
 
@@ -2981,6 +3017,7 @@ export function recoveryService(
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
     nextActionOverride?: string;
+    unavailableOwner?: ResolvedRecoveryDelegate | null;
   }, database: DbOrTransaction = db) {
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
@@ -2989,6 +3026,7 @@ export function recoveryService(
     const routing = resolveStrandedRecoveryRouting({
       issue: input.issue,
       latestRun: input.latestRun,
+      unavailableOwner: input.unavailableOwner,
     });
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
@@ -3023,6 +3061,14 @@ export function recoveryService(
           recoveryCause,
           successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
         }),
+        ...(input.unavailableOwner
+          ? {
+              delegateAgentId: routing.delegateAgentId,
+              delegateAgentName: routing.delegateAgentName,
+              ownerAgentStatus: input.unavailableOwner.ownerAgentStatus,
+              ownerPauseReason: input.unavailableOwner.ownerPauseReason,
+            }
+          : {}),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
       },
@@ -4508,12 +4554,14 @@ export function recoveryService(
     latestRun: LatestIssueRun;
     comment?: string;
     notice?: StrandedRecoveryNoticeSeed | null;
+    nextActionOverride?: string;
+    unavailableOwner?: ResolvedRecoveryDelegate | null;
     recoveryCause?: StrandedRecoveryCause;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
   }) {
     const publications: ActivityPublication[] = [];
     const postCommitActions: IssuePostCommitAction[] = [];
-    const updated = await db.transaction(async (tx) => {
+    const escalation = await db.transaction(async (tx) => {
       // Recovery observes candidates before asynchronous policy checks. Serialize
       // its effects with operator decisions; a stale observation grants no new
       // authority to block, assign, or create a recovery action for this task.
@@ -4552,11 +4600,14 @@ export function recoveryService(
 
       return applyStrandedAssignedIssueEscalation(input, tx, publications, postCommitActions);
     });
-    if (updated) {
+    if (escalation?.updated) {
       for (const publication of publications) publishActivity(publication);
       await executeIssuePostCommitActions(db, postCommitActions);
+      if (escalation.delegateWake) {
+        await wakePausedOwnerRecoveryDelegate(db, deps.enqueueWakeup, escalation.delegateWake);
+      }
     }
-    return updated;
+    return escalation?.updated ?? null;
   }
 
   async function applyStrandedAssignedIssueEscalation(
@@ -4564,31 +4615,46 @@ export function recoveryService(
     tx: DbTransaction,
     publications: ActivityPublication[],
     postCommitActions: IssuePostCommitAction[],
-  ) {
+  ): Promise<{ updated: typeof issues.$inferSelect; delegateWake: PausedOwnerDelegateWakeInput | null } | null> {
     // Bind implicit settings and policy reads to the held connection as well.
     const transactionIssuesSvc = issueService(tx as unknown as Db);
     if (isStrandedIssueRecoveryIssue(input.issue)) {
-      return escalateStrandedRecoveryIssueInPlace({
+      const updated = await escalateStrandedRecoveryIssueInPlace({
         issue: input.issue,
         previousStatus: input.previousStatus,
         latestRun: input.latestRun,
       }, { tx, publications, postCommitActions });
+      return updated ? { updated, delegateWake: null } : null;
     }
 
     const recoveryCause = resolveStrandedRecoveryCause(
       input.latestRun,
       input.recoveryCause,
     );
+    const resolvedNextActionOverride =
+      input.nextActionOverride ??
+      (recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined);
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
       previousStatus: input.previousStatus,
       latestRun: input.latestRun,
       recoveryCause,
       successfulRunHandoffEvidence: input.successfulRunHandoffEvidence,
-      // A review that can never complete carries its own, cause-specific fix.
-      nextActionOverride:
-        recoveryCause === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON ? input.notice?.nextAction : undefined,
+      // A review that can never complete, or a paused/non-invokable owner,
+      // carries its own, cause-specific fix instead of offering dead Retry.
+      nextActionOverride: resolvedNextActionOverride,
+      unavailableOwner: input.unavailableOwner,
     }, tx);
+    if (
+      input.unavailableOwner &&
+      resolvedNextActionOverride &&
+      recoveryAction.nextAction !== resolvedNextActionOverride &&
+      parseObject(recoveryAction.evidence?.recoveryBudget).state !== "exhausted"
+    ) {
+      recoveryAction.nextAction = resolvedNextActionOverride;
+      await tx.update(issueRecoveryActions).set({ nextAction: recoveryAction.nextAction })
+        .where(and(eq(issueRecoveryActions.companyId, input.issue.companyId), eq(issueRecoveryActions.id, recoveryAction.id)));
+    }
     const executionBlocker = await getExecutionBlocker(tx as unknown as Db, input.issue.companyId, input.issue.id);
     const retryOffered = !(executionBlocker && executionBlocker.canRetry === false);
     if (!retryOffered && /\bretry\b/i.test(recoveryAction.nextAction ?? "")) {
@@ -4619,7 +4685,7 @@ export function recoveryService(
       companyGuard: input.issue.companyId,
     }, tx, publications, postCommitActions);
     if (!updated) return null;
-    if (isProviderQuotaWait) return updated;
+    if (isProviderQuotaWait) return { updated, delegateWake: null };
     const sourceAssigneePreserved =
       updated.assigneeAgentId === input.issue.assigneeAgentId &&
       updated.assigneeUserId === input.issue.assigneeUserId;
@@ -4674,7 +4740,9 @@ export function recoveryService(
           input.successfulRunHandoffEvidence.missingDisposition,
       });
     }
-    const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
+    const versionFailure = !input.unavailableOwner && isClaudeCodeVersionFailure(input.latestRun)
+      ? describeClaudeCodeVersionFailure(input.latestRun)
+      : null;
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
@@ -4683,6 +4751,7 @@ export function recoveryService(
       recoveryCause,
       recoveryActionId: recoveryAction.id,
       retryOffered,
+      preferSeedOverRunError: Boolean(input.unavailableOwner),
       continuesAutomatically: Boolean(input.latestRun) && recoveryAction.kind === STRANDED_KIND
         && recoveryAction.ownerType === "board" && input.latestRun?.agentId === input.issue.assigneeAgentId
         && strandedRunCauseIsTemporary({
@@ -4698,6 +4767,13 @@ export function recoveryService(
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner
           ? { id: recoveryOwner.id, name: recoveryOwner.name }
+          : null,
+      delegate:
+        input.unavailableOwner?.delegateAgentId
+          ? {
+              id: input.unavailableOwner.delegateAgentId,
+              name: input.unavailableOwner.delegateAgentName,
+            }
           : null,
       sourceRun: input.latestRun
         ? {
@@ -4839,7 +4915,41 @@ export function recoveryService(
       );
     }
 
-    return updated;
+    const delegateWake: PausedOwnerDelegateWakeInput | null =
+      input.unavailableOwner?.delegateAgentId && input.unavailableOwner.ownerAgentId
+        ? {
+            issue: {
+              id: updated.id,
+              companyId: updated.companyId,
+              identifier: updated.identifier,
+              title: updated.title,
+              status: updated.status,
+              projectId: updated.projectId,
+              parentId: updated.parentId,
+              assigneeAgentId: updated.assigneeAgentId,
+              assigneeUserId: updated.assigneeUserId,
+              responsibleUserId: updated.responsibleUserId,
+            },
+            recoveryAction: {
+              id: recoveryAction.id,
+              cause: recoveryAction.cause,
+              fingerprint: recoveryAction.fingerprint,
+              nextAction: recoveryAction.nextAction,
+            },
+            owner: {
+              id: input.unavailableOwner.ownerAgentId,
+              name: input.unavailableOwner.ownerAgentName,
+              status: input.unavailableOwner.ownerAgentStatus,
+              pauseReason: input.unavailableOwner.ownerPauseReason,
+            },
+            delegate: {
+              id: input.unavailableOwner.delegateAgentId,
+              name: input.unavailableOwner.delegateAgentName,
+            },
+          }
+        : null;
+
+    return { updated, delegateWake };
   }
 
   async function persistAdapterFailureRecoveryClassification(
@@ -5325,12 +5435,19 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
+      // A pause is not a failure. Open work of a person-paused agent waits for
+      // resume whatever its last run did, and a saved wait (monitor, review,
+      // approval, pending wake interaction) still owns a paused owner's next
+      // wake. Escalating either would clear that wait and open a Board action.
       if (
         agent?.status === "paused" &&
         agent.companyId === issue.companyId &&
-        agent.lifecycleHolds.includes("manual") &&
-        (issue.status === "todo" || issue.status === "in_progress") &&
-        !latestRun
+        issue.status !== "in_review" &&
+        ((agent.lifecycleHolds.includes("manual") &&
+          (issue.status === "todo" || issue.status === "in_progress")) ||
+          Boolean(issue.monitorNextCheckAt) ||
+          (await hasIssueLevelWait(issue)) ||
+          (await hasPendingWakeInteraction(db, issue.companyId, issue.id)))
       ) {
         result.skipped += 1;
         continue;
@@ -5355,13 +5472,20 @@ export function recoveryService(
             result.skipped += 1;
           }
         } else {
+          const unavailableOwner = await resolveUnavailableOwnerDelegate(db, issue.companyId, agent);
+          const ownerNotice = buildUnavailableOwnerNoticeSeed({
+            ownerName: agent && agent.companyId === issue.companyId ? agent.name : null,
+            ownerStatus: unavailableOwner.ownerAgentStatus,
+            ownerPauseReason: unavailableOwner.ownerPauseReason,
+            delegateName: unavailableOwner.delegateAgentName,
+          });
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: issue.status as StrandedPreviousStatus,
             latestRun,
-            comment:
-              `${agent && agent.companyId === issue.companyId ? agent.name : "The assigned agent"} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
-              "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.",
+            notice: ownerNotice,
+            nextActionOverride: ownerNotice.nextAction,
+            unavailableOwner,
           });
           if (updated) {
             result.escalated += 1;
@@ -5405,7 +5529,14 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      if (issue.status !== "in_review" && latestRun && !isTerminalIssueRun(latestRun)) {
+      // A pending review stage reads its participant's own runs below; any other
+      // unfinished latest run (including one that finishes between the read
+      // above and the live-path check) is re-read on the next sweep instead of
+      // feeding a stale `running` snapshot to the continuation decisions below.
+      if (
+        latestRun && !isTerminalIssueRun(latestRun)
+        && (issue.status !== "in_review" || !pendingExecutionState || latestRun.agentId === agentId)
+      ) {
         result.skipped += 1;
         continue;
       }
@@ -5541,12 +5672,16 @@ export function recoveryService(
       // A temporary hold (accounting still settling) only delays the task's
       // start or continuation; it is not a reason to escalate. Leave the task
       // as it is: settling accounting wakes this recovery again, which then
-      // admits it. A reached hard stop still goes to the board.
+      // admits it. A hard stop needs the board only if work must resume.
       if (budgetBlock && !(await isBoardOwnedBudgetBlock(db, issue.companyId, budgetBlock))) {
         result.skipped += 1;
         continue;
       }
       if (budgetBlock) {
+        if (latestRun?.status === "succeeded" && (await hasPersistedDurableWaitPath(issue, latestRun, pass))) {
+          result.skipped += 1;
+          continue;
+        }
         const classification = classifyContinuationFailure(latestRun);
         if (
           classification.kind === "deliberate_wait_without_target" ||
@@ -5560,6 +5695,26 @@ export function recoveryService(
             result.skipped += 1;
           }
         } else {
+          const unavailableOwner = !agentInvokable
+            ? await resolveUnavailableOwnerDelegate(db, issue.companyId, agent)
+            : null;
+          const budgetNotice = unavailableOwner
+            ? issue.status === "in_review"
+              ? buildExecutionReviewParticipantUnavailableNoticeSeed({
+                  owner: {
+                    name: agent && agent.companyId === issue.companyId ? agent.name : null,
+                    status: unavailableOwner.ownerAgentStatus,
+                    pauseReason: unavailableOwner.ownerPauseReason ?? "budget",
+                  },
+                  delegateName: unavailableOwner.delegateAgentName,
+                })
+              : buildUnavailableOwnerNoticeSeed({
+                  ownerName: agent && agent.companyId === issue.companyId ? agent.name : null,
+                  ownerStatus: unavailableOwner.ownerAgentStatus,
+                  ownerPauseReason: unavailableOwner.ownerPauseReason ?? "budget",
+                  delegateName: unavailableOwner.delegateAgentName,
+                })
+            : null;
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: issue.status as StrandedPreviousStatus,
@@ -5568,6 +5723,9 @@ export function recoveryService(
               issue.status === "in_review"
                 ? EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
                 : undefined,
+            notice: budgetNotice,
+            nextActionOverride: budgetNotice?.nextAction,
+            unavailableOwner,
             // Name the actual gate: unpriced or unrecorded usage is not spend over the limit.
             comment:
               `Paperclip cannot safely continue automatic recovery because the budget does not allow new work: ${budgetBlock.reason} ` +
@@ -5718,10 +5876,15 @@ export function recoveryService(
         ? (acceptedContinuationInteraction.resolvedAt ??
           acceptedContinuationInteraction.updatedAt)
         : null;
+      // A response this agent resolved itself (it accepted a confirmation as
+      // reviewer and now owns the issue) is not deliverable to it: the
+      // interaction bridge refuses it as a self-approval on every attempt.
+      // Recover the issue as if no response were waiting.
       if (
         acceptedContinuationInteraction &&
         acceptedInteractionResolvedAt &&
-        !pendingExecutionState
+        !pendingExecutionState &&
+        !isSelfResolvedInteractionFor(acceptedContinuationInteraction, agentId)
       ) {
         const legacyReviewParkAttempts =
           await summarizeRecentContinuationRetries(
@@ -5938,11 +6101,28 @@ export function recoveryService(
           !isTerminalIssueRun(participantLatestRun)
         ) {
           if (!agentInvokable) {
+            const deadlock = findUnreachableExecutionStageForIssue(issue);
+            const unavailableOwner = deadlock
+              ? null
+              : await resolveUnavailableOwnerDelegate(db, issue.companyId, agent);
+            const reviewNotice = buildExecutionReviewParticipantUnavailableNoticeSeed({
+              deadlock,
+              owner: unavailableOwner
+                ? {
+                    name: agent && agent.companyId === issue.companyId ? agent.name : null,
+                    status: unavailableOwner.ownerAgentStatus,
+                    pauseReason: unavailableOwner.ownerPauseReason,
+                  }
+                : null,
+              delegateName: unavailableOwner?.delegateAgentName ?? null,
+            });
             const updated = await escalateStrandedAssignedIssue({
               issue,
               previousStatus: "in_review",
               latestRun: participantLatestRun,
-              notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
+              notice: reviewNotice,
+              nextActionOverride: reviewNotice.nextAction,
+              unavailableOwner,
               recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             });
             if (updated) {
@@ -6014,11 +6194,28 @@ export function recoveryService(
         }
 
         if (!agentInvokable) {
+          const deadlock = findUnreachableExecutionStageForIssue(issue);
+          const unavailableOwner = deadlock
+            ? null
+            : await resolveUnavailableOwnerDelegate(db, issue.companyId, agent);
+          const reviewNotice = buildExecutionReviewParticipantUnavailableNoticeSeed({
+            deadlock,
+            owner: unavailableOwner
+              ? {
+                  name: agent && agent.companyId === issue.companyId ? agent.name : null,
+                  status: unavailableOwner.ownerAgentStatus,
+                  pauseReason: unavailableOwner.ownerPauseReason,
+                }
+              : null,
+            delegateName: unavailableOwner?.delegateAgentName ?? null,
+          });
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantUnavailableNoticeSeed({ deadlock: findUnreachableExecutionStageForIssue(issue) }),
+            notice: reviewNotice,
+            nextActionOverride: reviewNotice.nextAction,
+            unavailableOwner,
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
           });
           if (updated) {
@@ -6329,29 +6526,37 @@ export function recoveryService(
           continue;
         }
 
+        // Progress on the last run does not mean the parent owns the next step.
+        if (isPluginManagedIssueLifecycle(issue)) {
+          result.skipped += 1;
+          continue;
+        }
+        const [activeRoutine, openChildren] = await Promise.all([
+          db
+            .select({ id: routines.id })
+            .from(routines)
+            .where(
+              and(
+                eq(routines.companyId, issue.companyId),
+                eq(routines.parentIssueId, issue.id),
+                eq(routines.status, "active"),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null),
+          openChildIssues(issue),
+        ]);
+        if (activeRoutine || openChildren.length > 0) {
+          result.skipped += 1;
+          continue;
+        }
+
         if (!isProductiveContinuationRun(successfulRun)) {
-          if (
-            activeRecoveryAction ||
-            isPluginManagedIssueLifecycle(issue) ||
-            Boolean(issue.conversationAgentId)
-          ) {
+          if (activeRecoveryAction || issue.conversationAgentId) {
             result.skipped += 1;
             continue;
           }
-          const [activeRoutine, openChildren, queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
-            db
-              .select({ id: routines.id })
-              .from(routines)
-              .where(
-                and(
-                  eq(routines.companyId, issue.companyId),
-                  eq(routines.parentIssueId, issue.id),
-                  eq(routines.status, "active"),
-                ),
-              )
-              .limit(1)
-              .then((rows) => rows[0] ?? null),
-            openChildIssues(issue),
+          const [queuedWake, pendingInteraction, recentRuns, automaticAttempts] = await Promise.all([
             hasQueuedIssueWake(issue.companyId, issue.id, agentId),
             db
               .select({ id: issueThreadInteractions.id })
@@ -6382,7 +6587,7 @@ export function recoveryService(
               .limit(10),
             taskAutomaticAttempts(db, issue.companyId, issue.id, recoveryNow),
           ]);
-          if (activeRoutine || openChildren.length > 0 || queuedWake || pendingInteraction) {
+          if (queuedWake || pendingInteraction) {
             result.skipped += 1;
             continue;
           }

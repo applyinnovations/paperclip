@@ -143,6 +143,8 @@ const PENDING_STATUS: IssueExecutionState["status"] = "pending";
 const CHANGES_REQUESTED_STATUS: IssueExecutionState["status"] = "changes_requested";
 const MONITOR_INVALID_MESSAGE = "Monitor can only be scheduled on issues assigned to an agent in in_progress or in_review";
 const MONITOR_BOUNDS_EXHAUSTED_MESSAGE = "Monitor bounds are already exhausted";
+/** Monitor deferral reason recorded while the monitor's assignee cannot be invoked. */
+export const ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON = "agent_not_invokable";
 const REVIEWED_SHA_REQUIRED_MESSAGE =
   `This review stage requires the reviewed commit. Add a line \`${REVIEWED_SHA_TRAILER_KEY}: <sha>\` to the ` +
   "approval comment, where <sha> is the full 40-character lowercase hexadecimal commit id you reviewed " +
@@ -2050,9 +2052,22 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
     });
   }
 
+  // A deferral for an assignee that could not run belongs to that assignee; a
+  // new assignee starts from the saved schedule, without the old backoff.
+  const rawExecutionState =
+    input.issue.executionState && typeof input.issue.executionState === "object" && !Array.isArray(input.issue.executionState)
+      ? (input.issue.executionState as Record<string, unknown>)
+      : null;
+  const rawDeferral = rawExecutionState?.monitorDeferral;
+  const dropAgentHoldDeferral =
+    assigneeAgentId !== (input.issue.assigneeAgentId ?? null) &&
+    Boolean(rawDeferral) && typeof rawDeferral === "object" &&
+    (rawDeferral as Record<string, unknown>).reason === ISSUE_MONITOR_AGENT_HOLD_DEFERRAL_REASON;
+
   if (stagePatch.executionState !== undefined || !monitorStatesEqual(currentMonitorState, targetMonitorState)) {
     const nextExecutionState = executionStateWithMonitor(stageState, targetMonitorState);
     const previousDeferral =
+      !dropAgentHoldDeferral &&
       !input.monitorExplicitlyUpdated &&
       targetMonitorState?.status === "scheduled" &&
       currentMonitorState?.status === "scheduled" &&
@@ -2067,6 +2082,9 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
       nextExecutionState && previousDeferral !== undefined
         ? { ...nextExecutionState, monitorDeferral: previousDeferral }
         : nextExecutionState;
+  } else if (dropAgentHoldDeferral && rawExecutionState) {
+    const { monitorDeferral: _staleDeferral, ...withoutDeferral } = rawExecutionState;
+    patch.executionState = withoutDeferral;
   }
 
   return patch;
@@ -2215,6 +2233,20 @@ export function completionReviewStageEntry(issue: IssueLike, actorAgentId: strin
   const state = patch.executionState as IssueExecutionState | null | undefined;
   if (patch.status !== "in_review" || state?.status !== "pending" || !state.currentParticipant) return { kind: "none" };
   return { kind: "starts", patch, state };
+}
+
+/**
+ * Whether approving the active pending stage would start another required
+ * stage instead of completing the policy. Uses the same advancement predicate
+ * as the stage transition, so decision guidance cannot drift from enforcement.
+ */
+export function isActiveIntermediateExecutionStage(policyInput: unknown, stateInput: unknown): boolean {
+  const policy = normalizeIssueExecutionPolicy(policyInput ?? null);
+  const state = parseIssueExecutionState(stateInput);
+  if (!policy || state?.status !== PENDING_STATUS) return false;
+  const currentStage = findStageById(policy, state.currentStageId);
+  if (!currentStage) return false;
+  return nextPendingStageAfter(policy, currentStage, buildCompletedState(state, currentStage)) !== null;
 }
 
 export function applyIssueMonitorPolicyTransition(input: TransitionInput): TransitionResult {

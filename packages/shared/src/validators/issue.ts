@@ -910,6 +910,60 @@ function withCreateIssueStatusDefault<T extends z.ZodRawShape>(
   }, schema);
 }
 
+/** `owner/repo`, as GitHub spells a repository. */
+export const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/;
+
+const githubRepositorySchema = z.string().trim().max(200).regex(GITHUB_REPOSITORY_PATTERN, {
+  message: "repository must be owner/repo",
+});
+const githubNumberSchema = z.number().int().positive().max(2_147_483_647);
+const githubUrlSchema = z.string().trim().url().max(2_000).refine(
+  (value) => /^https:\/\/github\.com\//i.test(value),
+  { message: "url must be a https://github.com/ URL" },
+);
+
+/**
+ * The concrete event that wakes a blocked issue's owner. Monitor times are
+ * normalized to canonical UTC ISO strings so stored values sort as text.
+ */
+export const issueUnblockWakeTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("github_issue"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+    waitKind: z.enum(["provider_request", "evidence"]).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("github_pr"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("routine"),
+    routineId: z.string().guid(),
+    ownerAgentId: z.string().guid().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("monitor"),
+    nextCheckAt: z.string().trim().datetime({ offset: true })
+      .transform((value) => new Date(value).toISOString()),
+  }).strict(),
+]);
+
+export const issueUnblockDescriptorSchema = z
+  .object({
+    owner: z.union([
+      z.object({ agentId: z.string().guid() }).strict(),
+      z.object({ userId: z.string().trim().min(1) }).strict(),
+      z.literal("board"),
+    ]),
+    action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
+    wakeTarget: issueUnblockWakeTargetSchema.optional(),
+  })
+  .strict();
+
 const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
@@ -917,18 +971,7 @@ const createIssueBaseSchema = z.object({
   visibility: z.enum(["open", "private"]).optional().default("open"),
   parentId: z.string().guid().optional().nullable(),
   blockedByIssueIds: z.array(z.string().guid()).optional(),
-  unblockDescriptor: z
-    .object({
-      owner: z.union([
-        z.object({ agentId: z.string().guid() }).strict(),
-        z.object({ userId: z.string().trim().min(1) }).strict(),
-        z.literal("board"),
-      ]),
-      action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
-    })
-    .strict()
-    .optional()
-    .nullable(),
+  unblockDescriptor: issueUnblockDescriptorSchema.optional().nullable(),
   /**
    * Inherit the project and workspace strategy of this issue. The new task never
    * shares the source issue's realized workspace; it gets its own from the project base.

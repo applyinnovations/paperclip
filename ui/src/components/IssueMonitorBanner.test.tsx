@@ -243,6 +243,7 @@ it.each([
   ["provider_limit_wait", "Provider usage limit"],
   ["runtime_update_wait", "Waiting for computer update"],
   ["runner_revision_wait", "Waiting for Runner update"],
+  ["provider_artifact_wait", "Waiting for provider update"],
 ] as const)("keeps the %s retry wait visible when a run is present", (reason, expectedTitle) => {
   const issue = waitingIssue(reason);
   expect(hasVisibleMonitorSurface(issue, true)).toBe(true);

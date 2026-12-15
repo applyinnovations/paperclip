@@ -177,6 +177,7 @@ Set `PAPERCLIP_METRICS_PORT` to serve Prometheus metrics at `GET /metrics` on a 
 - `paperclip_plugin_worker_resident_memory_bytes{plugin_id}`: RSS of each plugin worker child process, read from `/proc` on Linux. Sandbox providers run transfers in these workers, so this memory counts toward the container but not toward the server's own RSS.
 - `paperclip_plugin_worker_memory_bytes{plugin_id,pool}`: each running plugin worker's last self-reported `process.memoryUsage()` (`pool` is `rss`, `heap_total`, `heap_used`, `external` or `array_buffers`). Worker memory limits and sampling are configured with `PAPERCLIP_PLUGIN_WORKER_MAX_OLD_SPACE_MB`, `PAPERCLIP_PLUGIN_WORKER_MAX_RSS_MB` and `PAPERCLIP_PLUGIN_WORKER_MEMORY_SAMPLE_MS` (see `doc/plugins/PLUGIN_SPEC.md`, "Memory limits").
 - `paperclip_sandbox_transfers_active`, `paperclip_sandbox_transfers_queued`, `paperclip_sandbox_transfers_limit`
+- `paperclip_build_info{commit,version,bootstrap_status,hosted_google_ai_login_supported}`: always `1`, labelled with the same public build metadata `/api/health` reports (`bootstrap_status` is `ready`, `bootstrap_pending` or `unknown` when the database read fails), so release checks can confirm the running commit without reaching `/api/health`. The server also logs one structured `info` line with `event: "paperclip_build_info"` and the same fields plus `deploymentMode` once startup recovery completes, whether or not the metrics port is set.
 
 ## Sentry Error Monitoring
 

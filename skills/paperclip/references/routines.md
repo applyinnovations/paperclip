@@ -70,6 +70,7 @@ Controls what happens when a trigger fires while the previous run issue is still
 | Policy | Behaviour |
 |--------|-----------|
 | `coalesce_if_active` **(default)** | New run is marked `coalesced` and linked to the existing active run — no new issue created |
+| `coalesce_if_pending` | Debounces triggers into at most one running and one pending issue regardless of payload; an orphaned `todo` issue absorbs the trigger and wakes its assignee |
 | `skip_if_active` | New run is marked `skipped` and linked to the existing active run — no new issue created |
 | `always_enqueue` | Always create a new issue regardless of active runs |
 

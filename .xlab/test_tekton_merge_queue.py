@@ -33,19 +33,11 @@ TEKTON = REPO / ".tekton"
 
 sys.path.insert(0, str(HERE))
 import ci_scope  # noqa: E402
+import gitfixture  # noqa: E402
 import xlab_test_git  # noqa: E402
 
 REAL_GIT = xlab_test_git.real_git()
-GIT_ENV = {
-    **os.environ,
-    "GIT_AUTHOR_NAME": "t",
-    "GIT_AUTHOR_EMAIL": "t@t",
-    "GIT_COMMITTER_NAME": "t",
-    "GIT_COMMITTER_EMAIL": "t@t",
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": os.devnull,
-    "FORK_GUARD_NO_FETCH": "1",
-}
+GIT_ENV = gitfixture.git_env({**os.environ, "FORK_GUARD_NO_FETCH": "1"})
 
 REQUIRED_CHECK_MANIFESTS = (
     "pull-request.yaml",
@@ -81,6 +73,17 @@ def run_git(cwd, *args):
 
 
 class TektonMergeQueueContractTest(unittest.TestCase):
+    def test_fork_guard_has_room_for_its_queue_and_script_budgets(self):
+        text = (TEKTON / "fork-guard.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: guard\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "guard would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
+
     def test_required_check_manifests_use_merge_queue_cel_and_contracts(self):
         expressions = {}
         for filename in REQUIRED_CHECK_MANIFESTS:
@@ -116,6 +119,20 @@ class TektonMergeQueueContractTest(unittest.TestCase):
         # Both required checks must share the exact same trigger expression.
         self.assertEqual(expressions["pull-request.yaml"], expressions["fork-guard.yaml"])
 
+    def test_checks_task_has_room_for_the_existing_script_and_queue_budgets(self):
+        # An omitted task timeout gives each TaskRun the controller's 60m
+        # default even when the containing PipelineRun allows much longer.
+        text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")
+        pipeline = re.search(r"^    pipeline: (\d+)m$", text, re.M)
+        task = re.search(r"^      - name: checks\n        timeout: (\d+)m$", text, re.M)
+        script = re.search(r"timeout --kill-after=1m (\d+)m\s", text)
+        self.assertIsNotNone(pipeline)
+        self.assertIsNotNone(task, "checks would inherit Tekton's 60 minute default")
+        self.assertIsNotNone(script)
+        # Allow three hours pending, a five-minute clone and kill grace.
+        self.assertGreaterEqual(int(task[1]), 180 + 5 + int(script[1]) + 1)
+        self.assertLessEqual(int(task[1]), int(pipeline[1]))
+
     def test_pull_request_and_fork_guard_use_origin_ci_base(self):
         pr_text = (TEKTON / "pull-request.yaml").read_text(encoding="utf-8")
         self.assertIn("CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base", pr_text)
@@ -134,6 +151,8 @@ class MergeQueueBaseRefResolutionTest(unittest.TestCase):
         self.root = pathlib.Path(tmp.name)
         self.origin = self.root / "origin.git"
         run_git(self.root, "init", "--quiet", "--bare", str(self.origin))
+        # Local receive-pack does not inherit the client’s Git configuration.
+        run_git(self.origin, "config", "--local", "receive.autoGC", "false")
 
         # Build a realistic seed repo with xlab containing .xlab/fork_guard.py,
         # .xlab/fork-guard-denylist.txt, pnpm-workspace.yaml, and a package.

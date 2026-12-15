@@ -764,8 +764,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it("escalates an unchanged paused-assignee snapshot and publishes its committed notice", async () => {
-    const { companyId, coderId, sourceIssue } = await seedCompany();
+  it("escalates an unchanged paused-assignee snapshot, publishes its notice and wakes only the manager", async () => {
+    const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     const observed = (await issueService(db).update(sourceIssue.id, { status: "todo" }))!;
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
     const enqueueWakeup = vi.fn(async () => null);
@@ -773,9 +773,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(result).toMatchObject({ escalated: 1, issueIds: [observed.id] });
     expect(await db.select().from(issues).where(eq(issues.id, observed.id)))
       .toMatchObject([{ status: "blocked", assigneeAgentId: coderId }]);
-    expect(await db.select().from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, observed.id)))
-      .toMatchObject([{ status: "active", previousOwnerAgentId: coderId }]);
+    const actions = await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, observed.id));
+    expect(actions).toMatchObject([{ status: "active", previousOwnerAgentId: coderId,
+      evidence: { delegateAgentId: managerId } }]);
     expect(await db.select().from(issueComments)
       .where(eq(issueComments.issueId, observed.id))).toHaveLength(1);
     expect(await db.select().from(activityLog)
@@ -783,7 +784,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
     expect(await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    const action = actions[0]!;
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      reason: "issue_paused_owner_recovery_delegate",
+      idempotencyKey: `issue_paused_owner_recovery_delegate:${action.id}:${action.fingerprint}`,
+      payload: expect.objectContaining({ issueId: observed.id, recoveryActionId: action.id }),
+      issueStateGuard: { statuses: ["blocked"], assigneeAgentId: coderId, oncePerIdempotencyKey: true },
+    }));
   });
 
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {
@@ -1942,12 +1950,15 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     const escalationComments = comments.filter((comment) =>
       noticeMetadataReferencesRecoveryAction(comment.metadata, actionRows[0]!.id),
     );
-    expect(escalationComments).toHaveLength(1);
-    expect(escalationComments[0]?.presentation).toMatchObject({
-      kind: "system_notice",
-      tone: "danger",
-      title: "Workspace validation failed",
-    });
+    expect(escalationComments.map(comment => comment.metadata?.sourceRunId).sort())
+      .toEqual([firstLatestRun.id, secondLatestRun.id].sort());
+    for (const comment of escalationComments) {
+      expect(comment.presentation).toMatchObject({
+        kind: "system_notice",
+        tone: "danger",
+        title: "Workspace validation failed",
+      });
+    }
     expect(enqueueWakeup).not.toHaveBeenCalled();
   });
 
@@ -2013,12 +2024,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(afterSecond?.status).toBe("blocked");
 
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id));
-    expect(comments).toHaveLength(1);
-    // Dedupe for structured notices is metadata-based: the short body no longer
-    // carries the `Recovery action: \`id\`` marker line.
-    expect(comments[0]?.body).not.toContain("Recovery action:");
-    expect(noticeMetadataReferencesRecoveryAction(comments[0]?.metadata, actionRows[0]!.id)).toBe(true);
-    expect(comments[0]?.presentation).toMatchObject({ kind: "system_notice", tone: "danger" });
+    // Distinct runs each leave a notice on the same recovery action.
+    expect(comments.map(comment => comment.metadata?.sourceRunId).sort())
+      .toEqual([firstLatestRun.id, secondLatestRun.id].sort());
+    for (const comment of comments) {
+      expect(comment.body).not.toContain("Recovery action:");
+      expect(noticeMetadataReferencesRecoveryAction(comment.metadata, actionRows[0]!.id)).toBe(true);
+      expect(comment.presentation).toMatchObject({ kind: "system_notice", tone: "danger" });
+    }
   });
 
   it("does not create nested recovery artifacts when issue-backed fallback work itself fails", async () => {
@@ -2288,12 +2301,11 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id));
     await seedLiveOwnerRun(f);
     await request(f.agent).patch(`/api/issues/${f.sourceIssueId}`).send({ status: "todo" }).expect(200);
-    await vi.waitFor(async () => {
-      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
-      expect(wakes).toEqual(expect.arrayContaining([expect.objectContaining({
-        agentId: f.coderId, payload: expect.objectContaining({ issueId: f.sourceIssueId }),
-      })]));
-    }, { timeout: 5_000 });
+    const [resumed] = await db.select().from(issues).where(eq(issues.id, f.sourceIssueId));
+    expect(resumed).toMatchObject({ status: "todo", assigneeAgentId: f.coderId });
+    // A running assignee moving its own issue should not wake itself again.
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    expect(wakes).toHaveLength(0);
   });
 
   async function seedReconciledDelivery() {

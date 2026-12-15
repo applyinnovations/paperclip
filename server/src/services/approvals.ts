@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { approvalComments, approvals, issueApprovals, issues } from "@paperclipai/db";
 import type { IssuePriority } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { createAgentLifecycle } from "./agent-lifecycle.js";
 
@@ -166,12 +167,14 @@ export function approvalRecords(db: Db) {
       return sortApprovalsForList(enriched, status);
     },
 
-    getById: (id: string) =>
-      db
+    getById: async (id: string) => {
+      if (!isUuidShaped(id)) return null;
+      return db
         .select()
         .from(approvals)
         .where(eq(approvals.id, id))
-        .then((rows) => rows[0] ?? null),
+        .then((rows) => rows[0] ?? null);
+    },
 
     findOpenHireApprovalForAgent: async (companyId: string, agentId: string) => {
       const rows = await db
