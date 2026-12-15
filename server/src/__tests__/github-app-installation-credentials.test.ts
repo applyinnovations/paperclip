@@ -110,6 +110,15 @@ describe("GitHub App installation tokens", () => {
     expect(github.calls).toHaveLength(0);
   });
 
+  it("reports which companies have an App configured without contacting GitHub", () => {
+    const github = githubStub();
+    const source = createGitHubAppInstallationTokenSource({ env: ENV, fetchImpl: github.fetchImpl, readPrivateKey: async () => PEM });
+    expect(source.configured(COMPANY)).toBe(true);
+    expect(source.configured("other-company")).toBe(false);
+    expect(createGitHubAppInstallationTokenSource({ env: {} }).configured(COMPANY)).toBe(false);
+    expect(github.calls).toHaveLength(0);
+  });
+
   it.each([
     ["an unreadable private key", { readPrivateKey: async () => "not a pem" }],
     ["an uninstalled or revoked App", { tokenStatus: 404 }],

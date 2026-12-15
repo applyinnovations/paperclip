@@ -29,6 +29,7 @@ import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { agentIdentityService } from "../services/agent-identity.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { retireSupersededAiConnectionIntentsAfterAgentUpdate } from "../services/superseded-ai-connection-intents.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { assertCloudTrialInferenceEligible } from "../services/cloud-trial-inference.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -6250,6 +6251,7 @@ export function agentRoutes(
       entityId: agent.id,
       details: summarizeAgentUpdateDetails(patchData),
     });
+    await retireSupersededAiConnectionIntentsAfterAgentUpdate(db, existing, agent, { wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts) });
 
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
