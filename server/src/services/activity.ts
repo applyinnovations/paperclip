@@ -5,7 +5,7 @@ import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -30,6 +30,7 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATIO
 import { logger } from "../middleware/logger.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { ISSUE_USER_HANDOFF_ACTION } from "./issue-participation.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 
@@ -430,7 +431,8 @@ export function activityService(db: Db) {
     list: async (filters: ActivityFilters) => {
       const conditions = [eq(activityLog.companyId, filters.companyId), await skillAccessService(db).activityCondition(filters.companyId),
         dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`];
+        sql<boolean>`${activityLog.entityType} <> 'case'`,
+        ne(activityLog.action, ISSUE_USER_HANDOFF_ACTION)];
       const limit = normalizeActivityLimit(filters.limit);
 
       if (filters.agentId) {
@@ -511,6 +513,7 @@ export function activityService(db: Db) {
             ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
             eq(activityLog.entityType, "issue"),
             eq(activityLog.entityId, issueId),
+            ne(activityLog.action, ISSUE_USER_HANDOFF_ACTION),
           ),
         );
       const projectBranchBase = db

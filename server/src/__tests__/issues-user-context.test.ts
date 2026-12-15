@@ -6,12 +6,14 @@ function makeIssue(overrides?: Partial<{
   originKind: string | null;
   createdByUserId: string | null;
   assigneeUserId: string | null;
+  status: string;
   createdAt: Date;
   updatedAt: Date;
 }>) {
   return {
     createdByUserId: null,
     assigneeUserId: null,
+    status: "todo",
     createdAt: new Date("2026-03-06T10:00:00.000Z"),
     updatedAt: new Date("2026-03-06T11:00:00.000Z"),
     ...overrides,
@@ -84,6 +86,8 @@ describe("deriveIssueUserContext", () => {
         myLastCommentAt: null,
         myLastReadAt: null,
         lastExternalCommentAt: new Date("2026-03-06T14:59:00.000Z"),
+        assigneeUserAssignedAt: new Date("2026-03-06T10:00:00.000Z"),
+        assigneeUserAssignedByUserId: "user-1",
       },
     );
 
@@ -123,5 +127,82 @@ describe("deriveIssueUserContext", () => {
     expect(context.myLastTouchAt?.toISOString()).toBe("2026-03-06T10:00:00.000Z");
     expect(context.lastExternalCommentAt?.toISOString()).toBe("2026-03-06T11:00:00.000Z");
     expect(context.isUnreadForMe).toBe(true);
+  });
+
+  describe("handoff to a human (APP-3845)", () => {
+    const assignedAt = new Date("2026-03-06T12:00:00.000Z");
+    const noStats = { myLastCommentAt: null, myLastReadAt: null, lastExternalCommentAt: null };
+
+    it("is unread when someone else assigned it and the assignee has not read it since", () => {
+      for (const assignedBy of [null, "user-2"]) {
+        const context = deriveIssueUserContext(
+          makeIssue({ assigneeUserId: "user-1" }),
+          "user-1",
+          { ...noStats, assigneeUserAssignedAt: assignedAt, assigneeUserAssignedByUserId: assignedBy },
+        );
+        expect(context.isUnreadForMe).toBe(true);
+        // The assignment is not the assignee's own touch.
+        expect(context.myLastTouchAt).toBeNull();
+      }
+    });
+
+    it("falls back to createdAt and human creator when loaded handoff fields are absent", () => {
+      const legacyAgent = deriveIssueUserContext(
+        makeIssue({ assigneeUserId: "user-1", createdByAgentId: "agent-1" }),
+        "user-1",
+        noStats,
+      );
+      expect(legacyAgent.isUnreadForMe).toBe(true);
+      expect(legacyAgent.myLastTouchAt).toBeNull();
+
+      const legacySelf = deriveIssueUserContext(
+        makeIssue({ assigneeUserId: "user-1", createdByUserId: "user-1" }),
+        "user-1",
+        noStats,
+      );
+      expect(legacySelf.isUnreadForMe).toBe(false);
+      expect(legacySelf.myLastTouchAt?.toISOString()).toBe("2026-03-06T10:00:00.000Z");
+    });
+
+    it("is read once the assignee reads, comments, or archives after the assignment", () => {
+      const issue = makeIssue({ assigneeUserId: "user-1" });
+      const handoff = { ...noStats, assigneeUserAssignedAt: assignedAt, assigneeUserAssignedByUserId: null };
+      expect(deriveIssueUserContext(issue, "user-1", { ...handoff, myLastReadAt: new Date("2026-03-06T12:00:01.000Z") }).isUnreadForMe).toBe(false);
+      expect(deriveIssueUserContext(issue, "user-1", { ...handoff, myLastCommentAt: new Date("2026-03-06T12:00:01.000Z") }).isUnreadForMe).toBe(false);
+      expect(deriveIssueUserContext(issue, "user-1", { ...handoff, inboxArchivedAt: new Date("2026-03-06T12:00:01.000Z") }).isUnreadForMe).toBe(false);
+      // A read or archive before a later reassignment does not clear it.
+      expect(deriveIssueUserContext(issue, "user-1", { ...handoff, myLastReadAt: new Date("2026-03-06T11:00:00.000Z") }).isUnreadForMe).toBe(true);
+      expect(deriveIssueUserContext(issue, "user-1", { ...handoff, inboxArchivedAt: new Date("2026-03-06T11:00:00.000Z") }).isUnreadForMe).toBe(true);
+    });
+
+    it("is read when the user assigned it to themselves, or the issue is closed", () => {
+      expect(deriveIssueUserContext(
+        makeIssue({ assigneeUserId: "user-1" }),
+        "user-1",
+        { ...noStats, assigneeUserAssignedAt: assignedAt, assigneeUserAssignedByUserId: "user-1" },
+      ).isUnreadForMe).toBe(false);
+      for (const status of ["done", "cancelled"]) {
+        expect(deriveIssueUserContext(
+          makeIssue({ assigneeUserId: "user-1", status }),
+          "user-1",
+          { ...noStats, assigneeUserAssignedAt: assignedAt, assigneeUserAssignedByUserId: null },
+        ).isUnreadForMe).toBe(false);
+      }
+    });
+
+    it("counts a later external comment on a handoff the assignee has read", () => {
+      const context = deriveIssueUserContext(
+        makeIssue({ assigneeUserId: "user-1" }),
+        "user-1",
+        {
+          myLastCommentAt: null,
+          myLastReadAt: new Date("2026-03-06T13:00:00.000Z"),
+          lastExternalCommentAt: new Date("2026-03-06T14:00:00.000Z"),
+          assigneeUserAssignedAt: assignedAt,
+          assigneeUserAssignedByUserId: null,
+        },
+      );
+      expect(context.isUnreadForMe).toBe(true);
+    });
   });
 });
