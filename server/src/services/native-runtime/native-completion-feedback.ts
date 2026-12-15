@@ -9,6 +9,7 @@ import { findSupersededExternalReviewRequests } from "./superseded-external-revi
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { resolveNativeBlockerOwner } from "./blocker-owner.js";
 import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
+import { assertBlockerWakeTarget, assertResponseWakeWaitAuthority } from "./native-wait-authority-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
 import { configuredReviewGuidance } from "./configured-review-guidance.js";
@@ -181,6 +182,7 @@ export async function nativeCompletionFeedback(
     | undefined;
   const getDependencyReadiness = () =>
     (dependencyReadinessPromise ??= issueService(db).getDependencyReadiness(issue.id, db));
+  let selfOwnedAgentBlocker = false;
   if (result.reportedWorkDisposition === "blocked" && result.blocker?.owner.kind === "agent") {
     // Dependency-gated blocks follow the execution prompt by naming the
     // dependency's agent descriptively; the dependency edge owns the wake and
@@ -199,6 +201,7 @@ export async function nativeCompletionFeedback(
           'paperclip_block does not reassign this task or wake another agent. To wait on another agent\'s prerequisite work and resume this task afterward, create or link a dependency task with create_task and set_dependencies, then call paperclip_block. To hand this task over to another agent, use reassign_task. If a person must decide or intervene, call paperclip_block with blocker.owner.kind "user".',
         );
       }
+      selfOwnedAgentBlocker = true;
     }
   }
   const signals = normalizePrpResultSignals(result);
@@ -419,6 +422,7 @@ export async function nativeCompletionFeedback(
   if (readiness.unresolvedBlockerCount > 0) {
     return `Completion report accepted; this task still has unresolved dependencies. Explain the blockers on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }
+  if (!isConversation(issue)) assertBlockerWakeTarget({ run, issue, result, selfOwnedAgentBlocker });
   const unfinishedWork = !result.completionClaim.objectiveSatisfied || result.completionClaim.remainingWork.some(work => work.blocksCompletion);
   if (result.reportedWorkDisposition === "blocked" && result.blocker?.owner.kind === "system" &&
       result.blocker.scope === "current_track" && result.blocker.reasonCode === "repository_checkout_pending" &&
@@ -447,13 +451,12 @@ export async function nativeCompletionFeedback(
     !isConversation(issue) &&
     result.reportedWorkDisposition === "yielded" &&
     result.continuation?.kind === "response_wake" &&
-    unfinishedWork &&
     signals.actionableAttentionRequests.length === 0
   ) {
     const pause = await issueTreeControlService(db).getActivePauseHoldGate(
       run.companyId, issue.id,
     );
-    if (pause) {
+    if (pause && unfinishedWork) {
       return "Completion report accepted; this task is paused. Wait for the recorded pause to be released before continuing.";
     }
     const chatWait = await resolveExternalChatResponseWaitAuthorization({
@@ -461,13 +464,15 @@ export async function nativeCompletionFeedback(
       binding: { companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId },
     });
     // Conversation turns and revoked chat authority retain their own lifecycle.
-    if (chatWait === "not_applicable") {
+    if (chatWait === "not_applicable" && unfinishedWork) {
       const repository = await pendingTaskRepository(db, { companyId: run.companyId, issueId: issue.id, workspaceId: issue.executionWorkspaceId });
       if (repository) throw new Error(repositoryYieldCorrection);
       throw new Error(
         "The response_wake report includes an unfinished objective or blocking remaining work without a pending wait condition. Answering a user comment does not pause the task. Continue the authorized work, or report the concrete blocker or required question. Do not repeat completed work.",
       );
     }
+    // A paused tree is released by a person, which wakes the task.
+    if (chatWait === "not_applicable" && !pause) await assertResponseWakeWaitAuthority(db, { run, issue, result });
   }
   // An approval request can be a governed action card, so only a review
   // request duplicates the configured stage.

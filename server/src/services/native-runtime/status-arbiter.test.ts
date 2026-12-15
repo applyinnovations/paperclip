@@ -256,7 +256,15 @@ describe("native status authority", () => {
       toStatus: "in_progress",
       effects: [],
     });
+    // Without a verified wait authority the wait is not silent: one bounded
+    // correction continuation, then a recovery step.
     expect(arbitrate({ assessment: passive })).toMatchObject({
+      reasonCode: "response_wake_wait_authority_missing",
+      toStatus: "in_progress",
+      effects: [expect.objectContaining({ kind: "enqueue_continuation", continuationKind: "same_agent",
+        idempotencyKey: "native-completion-incomplete" })],
+    });
+    expect(arbitrate({ assessment: passive, isConversation: true })).toMatchObject({
       reasonCode: "response_wake_waiting_for_input",
       toStatus: "in_progress",
       effects: [],
@@ -476,8 +484,8 @@ describe("native status authority", () => {
     ).toEqual(
       expect.objectContaining({
         statusAction: "in_progress",
-        reasonCode: "response_wake_waiting_for_input",
-        effects: [],
+        reasonCode: "response_wake_wait_authority_missing",
+        effects: [expect.objectContaining({ kind: "enqueue_continuation" })],
       }),
     );
     expect(arbitrate({ terminalState: "cancelled" })).toEqual(

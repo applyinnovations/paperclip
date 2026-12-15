@@ -1756,8 +1756,7 @@ export async function finalizeNativeRun(input: {
       }),
       (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
       (assessment.reportedDisposition === "yielded" &&
-      assessment.continuation?.kind === "response_wake" &&
-      assessment.hasBlockingRemainingWork))
+      assessment.continuation?.kind === "response_wake"))
         ? issueTreeControlService(input.db).getActivePauseHoldGate(
             run.companyId, authoritativeIssue.id,
           )
