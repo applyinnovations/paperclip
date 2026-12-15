@@ -3334,7 +3334,15 @@ describe("AI connection recovery delivery", () => {
       if (scenario === "disabled") await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, f.current.connectionId));
       await satisfiedConnectionIntentService(db).sweepPending();
       const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId));
-      expect(card.status).toBe("pending");
+      if (scenario === "other provider") {
+        // The agent is bound to anthropic, so the openai repair card is
+        // superseded and retired without recording a connectionId or delivery.
+        expect(card).toMatchObject({ status: "expired", resolvedByUserId: null, resolvedByAgentId: null,
+          result: { outcome: "expired", reason: expect.stringContaining("AI configuration changed") } });
+        expect("connectionId" in (card.result as object)).toBe(false);
+      } else {
+        expect(card.status).toBe("pending");
+      }
       expect(await db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, f.interactionId))).toEqual([]);
     },
   );
