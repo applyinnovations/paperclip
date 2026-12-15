@@ -30,7 +30,12 @@ const deniedRequests = [
   { method: "GET", path: "/api/issues/task-1/monitor/check-now" },
   { method: "POST", path: "/api/issues/task-1/monitor/check-now/extra" },
   { method: "POST", path: "/api/issues/task-1/recovery-actions/resolve" },
+  { method: "POST", path: "/api/issues/task-1/execution-decisions" },
+  { method: "POST", path: "/api/issues/task-1/execution-decisions/decision-1" },
+  { method: "POST", path: "/api/issues/task-1/execution-decisions/decision-1/other" },
   { method: "GET", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha" },
+  { method: "PATCH", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha" },
+  { method: "DELETE", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha" },
   { method: "POST", path: "/api/issues/task-1/execution-decisions/decision-1/reviewed-sha/extra" },
   { method: "GET", path: "/api/issues/task-1/execution-decisions" },
 ];
