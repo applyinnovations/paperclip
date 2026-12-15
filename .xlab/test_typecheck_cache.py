@@ -290,6 +290,21 @@ class TypecheckCacheUnitTests(unittest.TestCase):
         sp = self._run("out-path", self.sha1).stdout.strip()
         self.assertRegex(sp, STORE_PATH_RE)
 
+        # Verify NAR hash/size integrity and export-cache visibility (nix path-info --all --sigs).
+        subprocess.run(
+            ["nix", "--store", str(builder_store), "store", "verify", "--no-trust", sp],
+            check=True,
+            capture_output=True,
+        )
+        path_info = subprocess.run(
+            ["nix", "--store", str(builder_store), "path-info", "--all", "--sigs"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn(sp, path_info)
+        self.assertNotIn("nix-cache.xlab-1:", path_info)
+
         # Sign and export to a local binary cache directory, then serve it over HTTP.
         sec_key = self.base / "sec.key"
         pub_key = self.base / "pub.key"

@@ -179,7 +179,7 @@ extract_cache_archive() {
 }
 
 configured_substituters() {
-  if [ -n "${XLAB_TYPECHECK_CACHE_SUBSTITUTERS:-}" ]; then
+  if [ "${XLAB_TYPECHECK_CACHE_SUBSTITUTERS+set}" = set ]; then
     printf '%s' "$XLAB_TYPECHECK_CACHE_SUBSTITUTERS"
     return 0
   fi
@@ -205,7 +205,7 @@ realise_store_path() {
   mapfile -t args < <(nix_store_args)
   args+=(--realise "$sp" --option max-jobs 0 --option fallback false --option connect-timeout 5)
   if [ -n "$subs" ]; then
-    args+=(--option substituters "$subs")
+    args+=(--option substituters "$subs" --option extra-substituters "")
   fi
   if [ -n "${XLAB_TYPECHECK_NIX_EXTRA_ARGS:-}" ]; then
     # shellcheck disable=SC2206
@@ -527,9 +527,46 @@ payload = {
 pathlib.Path(out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 PY
   chmod 444 "$phys/$archive_name" "$phys/metadata.json" || return $?
+  # Canonicalize timestamps to epoch 1 (matching Nix's canonicalisePathMetaData)
+  # before locking directory permissions and registering via --load-db.
+  # Nix 2.34.0 (used by Tekton nix-v1) has a bug in `nix-store --register-validity`
+  # where canonicalisePathMetaData is called with logical printStorePath instead
+  # of localStore->toRealPath, breaking `--store <local-root>`; `--load-db`
+  # skips that buggy canonicalise call while validating and registering the exact
+  # NAR hash and size into SQLite.
+  python3 -I - "$phys/$archive_name" "$phys/metadata.json" "$phys" <<'PY' || return $?
+import os, sys
+for p in sys.argv[1:]:
+    os.utime(p, (1, 1))
+PY
   chmod 555 "$phys" || return $?
 
-  if ! printf '%s\n\n0\n' "$sp" | nix-store "${store_args[@]}" --register-validity; then
+  local nar_meta nar_hash nar_size
+  if ! nar_meta=$(python3 -I - "$phys" <<'PY'
+import hashlib, subprocess, sys
+proc = subprocess.Popen(["nix-store", "--dump", sys.argv[1]], stdout=subprocess.PIPE)
+assert proc.stdout is not None
+h = hashlib.sha256()
+size = 0
+while True:
+    chunk = proc.stdout.read(65536)
+    if not chunk:
+        break
+    h.update(chunk)
+    size += len(chunk)
+rc = proc.wait()
+if rc != 0:
+    sys.exit(rc)
+print(f"{h.hexdigest()}\t{size}")
+PY
+  ); then
+    chmod -R u+w "$phys" 2>/dev/null || true
+    rm -rf "$phys"
+    return 1
+  fi
+  IFS=$'\t' read -r nar_hash nar_size <<<"$nar_meta"
+
+  if ! printf '%s\n%s\n%s\n\n0\n' "$sp" "$nar_hash" "$nar_size" | nix-store "${store_args[@]}" --load-db; then
     chmod -R u+w "$phys" 2>/dev/null || true
     rm -rf "$phys"
     return 1
