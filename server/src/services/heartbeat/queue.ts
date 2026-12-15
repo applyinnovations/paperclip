@@ -811,7 +811,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        if (proof.kind === "unresolved" && stage === "claim") {
+          logger.warn(
+            {
+              runId: current.id,
+              agentId: current.agentId,
+              companyId: current.companyId,
+              issueId,
+              reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+            },
+            "claimQueuedRun: queued run deferred because chat-control recovery proof is unresolved",
+          );
+          return null;
+        }
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped
@@ -1565,8 +1577,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
               if (lockedRun.invocationSource === "automation") {
                 const admission = readChatControlRecoveryAdmission(lockedRun);
-                if (admission === "invalid")
+                if (admission === "invalid") {
+                  logger.warn(
+                    {
+                      runId: lockedRun.id,
+                      agentId: lockedRun.agentId,
+                      companyId: lockedRun.companyId,
+                      issueId,
+                      reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+                    },
+                    "claimQueuedRun: queued run deferred because chat-control recovery admission is invalid",
+                  );
                   return { kind: "stale" as const, run: null };
+                }
                 const proof = await readChatControlRecoveryStop(
                   tx as unknown as Db,
                   {
@@ -1577,8 +1600,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   },
                   true,
                 );
-                if (proof.kind === "unresolved")
+                if (proof.kind === "unresolved") {
+                  logger.warn(
+                    {
+                      runId: lockedRun.id,
+                      agentId: lockedRun.agentId,
+                      companyId: lockedRun.companyId,
+                      issueId,
+                      reason: CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+                    },
+                    "claimQueuedRun: queued run deferred because chat-control recovery proof is unresolved",
+                  );
                   return { kind: "stale" as const, run: null };
+                }
                 if (proof.kind === "stopped") {
                   const error =
                     "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the task.";
