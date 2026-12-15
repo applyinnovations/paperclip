@@ -1604,6 +1604,91 @@ describe("agent live run routes", () => {
       expect(mockLogActivity).not.toHaveBeenCalled();
     });
 
+    it("retries chat retry staging on 55P03 lock contention and dispatches once", async () => {
+      const fixture = createFailedChatRetryDb();
+      let attempts = 0;
+      mockChatRunRetries.prepareFailedChatRunRetry.mockImplementation(
+        async () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw Object.assign(new Error("Failed query"), {
+              cause: Object.assign(
+                new Error('could not obtain lock on row in relation "agents"'),
+                { code: "55P03" },
+              ),
+            });
+          }
+          fixture.order.push("stage");
+          return { actionId: retryActionId, issueId: failedChatIssueId };
+        },
+      );
+      mockChatRunRetries.processFailedChatRunRetry.mockImplementation(
+        async () => {
+          fixture.order.push("dispatch");
+          return {
+            actionId: retryActionId,
+            issueId: failedChatIssueId,
+            runId: null,
+            status: "deferred",
+          };
+        },
+      );
+      const res = await requestApp(
+        await createApp(fixture.db, undefined, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+        (url) =>
+          request(url)
+            .post(`/api/agents/${routeAgentId}/wakeup`)
+            .send(retryBody),
+      );
+      expect(res.status).toBe(202);
+      expect(fixture.order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "stage",
+        "commit",
+        "dispatch",
+      ]);
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        2,
+      );
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).toHaveBeenCalledExactlyOnceWith(retryActionId);
+    });
+
+    it("returns retryable 409 when 55P03 contention exhausts chat retry staging attempts", async () => {
+      const fixture = createFailedChatRetryDb();
+      mockChatRunRetries.prepareFailedChatRunRetry.mockRejectedValue(
+        Object.assign(
+          new Error('could not obtain lock on row in relation "agents"'),
+          { code: "55P03" },
+        ),
+      );
+      const res = await requestApp(
+        await createApp(fixture.db, undefined, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+        (url) =>
+          request(url)
+            .post(`/api/agents/${routeAgentId}/wakeup`)
+            .send(retryBody),
+      );
+      expect(res.status).toBe(409);
+      expect(res.body.details).toMatchObject({
+        code: "chat_retry_busy",
+        retryable: true,
+      });
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        6,
+      );
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).not.toHaveBeenCalled();
+    });
+
     it("does not use generic retry when the selected chat run lost its binding", async () => {
       const fixture = createFailedChatRetryDb(false);
       const res = await requestApp(

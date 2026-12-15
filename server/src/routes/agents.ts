@@ -1,4 +1,5 @@
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
+import { retryChatRetryPreparationContention } from "../services/chat-channels/prepare-retry-contention.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -6729,14 +6730,22 @@ export function agentRoutes(
             code: "chat_failed_run_retry_requires_authorized_context",
           });
         }
-        const retry = await db.transaction((tx) =>
-          options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
-            companyId: agent.companyId,
-            issueId: issueId!,
-            agentId: agent.id,
-            failedRunId: failedRun.id,
-            initiatedByUserId: req.actor.userId!,
-          }),
+        const retry = await retryChatRetryPreparationContention(
+          () =>
+            db.transaction((tx) =>
+              options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
+                companyId: agent.companyId,
+                issueId: issueId!,
+                agentId: agent.id,
+                failedRunId: failedRun.id,
+                initiatedByUserId: req.actor.userId!,
+              }),
+            ),
+          {
+            exhaustedMessage:
+              "Chat retry is temporarily busy due to concurrent lock contention. Try again.",
+            exhaustedCode: "chat_retry_busy",
+          },
         );
         let receipt;
         try {
