@@ -165,8 +165,11 @@ function recoveryTurns(input: QueuedRunDispatchInput) {
   let sinceAged = input.startsSinceAgedRecovery ?? sinceRecovery;
   return {
     inBandDue: () => sinceRecovery >= RECOVERY_DISPATCH_SHARE - 1,
-    agedDue: (priority: number, personWaiting: boolean) =>
-      sinceAged >= RECOVERY_DISPATCH_SHARE - 1 && priority !== CRITICAL_PRIORITY_RANK && !personWaiting,
+    // A simultaneous oldest-work turn can delay recovery once. Older tasks
+    // becoming ready between passes must not keep deferring an overdue turn.
+    agedDue: (priority: number, personWaiting: boolean, oldestDue: boolean) =>
+      sinceAged >= (oldestDue ? RECOVERY_DISPATCH_SHARE : RECOVERY_DISPATCH_SHARE - 1)
+      && priority !== CRITICAL_PRIORITY_RANK && !personWaiting,
     claimed(run: QueuedRunDispatchFacts, waiting: QueuedRunDispatchFacts | undefined) {
       const recovery = countsAsRecoveryStart(run);
       sinceRecovery = recovery ? 0 : sinceRecovery + 1;
@@ -241,12 +244,12 @@ export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
     next(): T | null {
       if (!remaining.length) return null;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
-      if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
       const topPriority = highestReadyPriorityRank(remaining);
-      if (topPriority !== null && turns.agedDue(topPriority, remaining.some(holdsRecoveryShare))) {
+      if (topPriority !== null && turns.agedDue(topPriority, remaining.some(holdsRecoveryShare), oldest !== null)) {
         const aged = oldestReadyQueuedRun(remaining, run => isSystemRecoveryRun(run) && hasQueuedRunAged(run, input.now));
         if (aged) return remaining.splice(remaining.indexOf(aged), 1)[0]!;
       }
+      if (oldest) return remaining.splice(remaining.indexOf(oldest), 1)[0]!;
       if (topPriority !== null && turns.inBandDue()
         && !remaining.some(run => run.priorityRank === topPriority && holdsRecoveryShare(run))) {
         const inBand = (run: T) => run.priorityRank === topPriority && isSystemRecoveryRun(run);
@@ -367,7 +370,10 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
       ? (() => { const person = band.oldestPersonWaiting(); return person >= 0 ? person : band.oldestWork(); })()
       : -1;
     let pick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
-    if (pick < 0 && band && turns.agedDue(firstRun.priorityRank, readyPeople > 0)) pick = oldestRecovery();
+    if (band && turns.agedDue(firstRun.priorityRank, readyPeople > 0, pick >= 0)) {
+      const aged = oldestRecovery();
+      if (aged >= 0) pick = aged;
+    }
     if (pick < 0 && band && band.readyPeople === 0 && turns.inBandDue()) {
       pick = band.oldestRecovery();
       if (pick < 0) pick = band.firstRecovery();

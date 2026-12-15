@@ -101,8 +101,9 @@ spend a turn.
 
 - **Oldest-run share.** After three other starts, the longest-waiting eligible
   run aged at least 60 minutes in the highest ready priority gets a turn.
-  Tasks people wait on take precedence over other agent work. This share
-  goes first if both are due together.
+  Tasks people wait on take precedence over other agent work. When both
+  shares first come due together, this share goes first. It can delay
+  an aged recovery by at most one start.
 - **Recovery share.** Every fourth start can serve system recovery in the
   highest ready priority unless a person requested work in that band.
   Once a system recovery has waited 60 minutes, the oldest eligible one can

@@ -547,6 +547,23 @@ describe("severity-first heartbeat queue dispatch (APP-5526)", () => {
     expect(queuedRunDispatchLine(queue, input)).toEqual([oldWork, aged, fresh]);
   });
 
+  it("allows only one competing oldest turn when older monitors become ready between passes", () => {
+    const aged = { ...backlogRecovery(200), priorityRank: 3 };
+    const first = run({ wakeReason: "issue_monitor_due", priorityRank: 1, createdAt: minutesAgo(90) });
+    const newlyReady = run({ wakeReason: "issue_monitor_due", priorityRank: 1, createdAt: minutesAgo(120) });
+    const history = [1, 2, 3].map(age => queuedRunStartOf(run({ wakeReason: "issue_assigned", createdAt: minutesAgo(age) }), now));
+    const input = { now, ...dispatchCountersFromStarts([aged, first], history, now) };
+    expect(orderQueuedRunsForDispatch([aged, first], input)[0]).toBe(first);
+
+    // A second monitor was held. It is older than the previous one, so the
+    // oldest-work counter will be due again on this newly rebuilt pass.
+    history.unshift(queuedRunStartOf(first, now));
+    const queue = [aged, newlyReady];
+    const next = { now, ...dispatchCountersFromStarts(queue, history, now) };
+    expect(orderQueuedRunsForDispatch(queue, next)).toEqual([aged, newlyReady]);
+    expect(queuedRunDispatchLine(queue, next)).toEqual([aged, newlyReady]);
+  });
+
   it("ignores blocked, backed-off and clean continuations, then uses the original queue age when a hold clears", () => {
     const held = { ...backlogRecovery(160), priorityRank: 3, readinessRank: 3 };
     const deferred = { ...backlogRecovery(170), priorityRank: 2, shareDeferred: true };
