@@ -12,7 +12,13 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { once } from "node:events";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import {
+  isWorkspaceFinalizationHoldDeadlineError,
+  NativeWorkspaceFinalizationOwnershipLostError,
+  withNativeWorkspaceFinalizationOwnership,
+} from "./native-workspace-finalization-ownership.js";
+import { WorkspaceLockLeaseLost } from "./native-workspace-lock-keepalive.js";
+import { assertAgentRunSlotFree } from "../heartbeat/run-slot-admission.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -44,7 +50,7 @@ import {
   statusDecisions,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
+import { attemptNativeWorkspaceFinalization, resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
@@ -1380,6 +1386,304 @@ describe("native workspace finalization recovery", () => {
     expect(unrelatedRunAfter.status).toBe("running");
     const [heldRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
     expect(heldRunAfter.runnerProfileJson).toEqual({ preserved: "workspace descriptor" });
+  });
+
+  it("bounds repeated workspace_lock_lease_lost:hold_deadline finalization retries to maxAttempts and releases the agent concurrency slot", async () => {
+    const slotAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: slotAgentId,
+      companyId,
+      name: "Hold Deadline Slot Agent",
+      role: "engineer",
+      adapterType: "paperclip_runner",
+      status: "running",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    });
+
+    const issueId = randomUUID();
+    const queuedIssueId = randomUUID();
+    const contractId = randomUUID();
+    const runId = randomUUID();
+    const queuedRunId = randomUUID();
+    const resultId = randomUUID();
+    const workspaceId = randomUUID();
+
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      mode: "isolated_workspace",
+      strategyType: "local_directory",
+      name: "Slow copyback workspace",
+      cwd: path.join(workspaceRoot, `hold-deadline-${runId}`),
+    });
+    await db.insert(issues).values([
+      {
+        id: issueId,
+        companyId,
+        title: "Result-bearing task hitting hold_deadline",
+        status: "in_progress",
+        workMode: "standard",
+        assigneeAgentId: slotAgentId,
+        executionWorkspaceId: workspaceId,
+      },
+      {
+        id: queuedIssueId,
+        companyId,
+        title: "Queued critical task behind slow copyback",
+        status: "todo",
+        workMode: "standard",
+        assigneeAgentId: slotAgentId,
+      },
+    ]);
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId,
+      issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "native-workspace-finalizer-test-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { objective: "Finish task and save workspace" },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: runId,
+        companyId,
+        agentId: slotAgentId,
+        status: "running",
+        invocationSource: "assignment",
+        runtimeMode: "native",
+        issueId,
+        nativeIssueId: issueId,
+        completionContractId: contractId,
+        completionContractSha256: `contract-${contractId}`,
+        nativePhase: "retryable_failure",
+        contextSnapshot: { issueId },
+        resultJson: { prpRunTerminalState: "succeeded" },
+      },
+      {
+        id: queuedRunId,
+        companyId,
+        agentId: slotAgentId,
+        status: "queued",
+        invocationSource: "assignment",
+        runtimeMode: "native",
+        issueId: queuedIssueId,
+        nativeIssueId: queuedIssueId,
+        contextSnapshot: { issueId: queuedIssueId },
+      },
+    ]);
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId,
+      issueId,
+      runId,
+      turnId: "turn-1",
+      completionContractId: contractId,
+      schemaStatus: "accepted",
+      resultJson: {
+        result: { kind: "finish", summary: "PR pushed and green", evidence: [] },
+        terminal: { state: "succeeded" },
+      },
+      canonicalSha256: `sha256:canonical-${resultId}`,
+      serverFingerprint: `sha256:fp-${resultId}`,
+    });
+    // Upgrade-safe cutover shape: existing run stuck in retryable_failure after attempt 1
+    // (exactly as observed live on APP-7260 before this fix).
+    await db.insert(nativeRunFinalizations).values({
+      companyId,
+      issueId,
+      runId,
+      resultId,
+      phase: "retryable_failure",
+      attempt: 1,
+      failureCode: "native_workspace_sync_out_failed",
+      failureDetail: {
+        workspaceFinalizeAttempt: 1,
+        originalFailureCode: "native_workspace_sync_out_failed",
+        recoveryOwner: { kind: "agent", agentId: slotAgentId },
+      },
+      nextAttemptAt: null,
+    });
+    await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId: issueId,
+      kind: "active_run_watchdog",
+      ownerType: "agent",
+      ownerAgentId: slotAgentId,
+      returnOwnerAgentId: slotAgentId,
+      cause: "native_workspace_sync_out_failed",
+      fingerprint: nativeSha256({ runId, failureCode: "native_workspace_sync_out_failed" }),
+      evidence: { runId, workspaceFinalizeAttempt: 1, originalFailureCode: "native_workspace_sync_out_failed" },
+      nextAction: "Retry workspace export and merge from the retained sandbox; do not submit another provider turn.",
+      wakePolicy: { kind: "resume_native_run", runId },
+      maxAttempts: 3,
+      supersedeOnIdentityChange: true,
+    });
+
+    const [queuedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
+    await expect(assertAgentRunSlotFree(db, queuedRun!)).rejects.toThrow("The agent already runs as many runs at once as it allows.");
+
+    const onWorkspaceSettled = vi.fn(async () => {});
+    const work = nativeWorkspaceFinalizationWork(db, {
+      onWorkspaceSettled,
+      attempt: async () => {
+        throw new NativeWorkspaceFinalizationOwnershipLostError({
+          cause: new WorkspaceLockLeaseLost("hold_deadline"),
+        });
+      },
+    });
+
+    // Attempt 2: increments workspaceFinalizeAttempt and recovery attemptCount to 2/3, remains retryable.
+    const [attempt2Entry] = await work.load({ companyId, runId });
+    expect(attempt2Entry).toBeDefined();
+    expect(await work.check(attempt2Entry!)).toEqual(expect.objectContaining({ id: runId }));
+    const [coordAfter2] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(coordAfter2).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_workspace_sync_out_failed",
+      failureDetail: expect.objectContaining({
+        workspaceFinalizeAttempt: 2,
+        failureCause: "workspace_lock_lease_lost:hold_deadline",
+      }),
+    });
+    const actionAfter2 = await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId);
+    expect(actionAfter2).toMatchObject({
+      status: "active",
+      cause: "native_workspace_sync_out_failed",
+      attemptCount: 2,
+      maxAttempts: 3,
+    });
+    expect(onWorkspaceSettled).not.toHaveBeenCalled();
+
+    // Attempt 3: exhausts maxAttempts (3/3), reaches terminal_failure, fails the run, and releases the slot.
+    await db.update(nativeRunFinalizations).set({ nextAttemptAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+    const [attempt3Entry] = await work.load({ companyId, runId });
+    expect(attempt3Entry).toBeDefined();
+    expect(await work.check(attempt3Entry!)).toBeNull();
+
+    const [coordAfter3] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    expect(coordAfter3).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "native_workspace_sync_out_retry_exhausted",
+      nextAttemptAt: null,
+      failureDetail: expect.objectContaining({
+        workspaceFinalizeAttempt: 3,
+        failureCause: "workspace_lock_lease_lost:hold_deadline",
+        recoveryOwner: { kind: "board" },
+      }),
+    });
+    const [runAfter3] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(runAfter3).toMatchObject({
+      status: "failed",
+      errorCode: "native_workspace_sync_out_retry_exhausted",
+      nativePhase: "terminal_failure",
+    });
+    expect(runAfter3.finishedAt).toBeInstanceOf(Date);
+    expect(runAfter3.error).toContain("workspace_lock_lease_lost:hold_deadline");
+
+    const [issueAfter3] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issueAfter3.status).toBe("blocked");
+
+    const actionAfter3 = await issueRecoveryActionService(db).getActiveForIssue(companyId, issueId);
+    expect(actionAfter3).toMatchObject({
+      ownerType: "board",
+      cause: "native_workspace_sync_out_retry_exhausted",
+      wakePolicy: null,
+      evidence: expect.objectContaining({ runId, workspaceFinalizeAttempt: 3 }),
+    });
+    expect(onWorkspaceSettled).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      companyId,
+      agentId: slotAgentId,
+      succeeded: false,
+    });
+
+    // The agent's maxConcurrentRuns: 1 slot is now free for queued runs on unrelated issues.
+    await expect(assertAgentRunSlotFree(db, queuedRun!)).resolves.toBeUndefined();
+    expect(await work.load({ companyId, runId })).toEqual([]);
+  });
+
+  it("converts a real Postgres hold_deadline lease expiry into bounded finalization failures and frees the lock fence", async () => {
+    const workspaceId = randomUUID();
+    const binding = {
+      pluginId: randomUUID(),
+      projectId,
+      executionWorkspaceId: workspaceId,
+      projectWorkspaceId: randomUUID(),
+      sourceRevision: "fixture-revision",
+      workspaceRef: "provider:slow-hold-deadline",
+    };
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      projectId,
+      name: "Slow hold-deadline plugin workspace",
+      providerType: "plugin",
+      providerRef: binding.workspaceRef,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      branchName: "task-branch",
+      metadata: { workspaceProvider: binding },
+    });
+    const seeded = await seedRun({ executionWorkspaceId: workspaceId, title: "Real hold_deadline lock expiry" });
+
+    // 1) Directly verify withNativeWorkspaceFinalizationOwnership preserves hold_deadline cause
+    //    even after closing the dedicated lock connection on expiry, and releases OWNER_KEY.
+    let directError: unknown;
+    try {
+      await withNativeWorkspaceFinalizationOwnership(
+        { db, companyId, runId: seeded.runId, maxHoldMs: 50 },
+        async (ownership) => {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          await ownership.assertHeld();
+          return "unreachable";
+        },
+      );
+    } catch (error) {
+      directError = error;
+    }
+    expect(directError).toBeInstanceOf(NativeWorkspaceFinalizationOwnershipLostError);
+    expect(isWorkspaceFinalizationHoldDeadlineError(directError)).toBe(true);
+    const [runAfterDirect] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(runAfterDirect.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toBeUndefined();
+
+    // 2) Verify attemptNativeWorkspaceFinalization converts real hold_deadline expiry into a
+    //    durable failed outcome instead of throwing an unhandled rejection into worker backoff.
+    const planSpy = vi.spyOn(pluginWorkspaces, "resolvePluginWorkspaceFinalization").mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return { kind: "inspect", binding, taskLease: null };
+    });
+    try {
+      const outcome = await attemptNativeWorkspaceFinalization({
+        db,
+        runId: seeded.runId,
+        maxHoldMs: 50,
+      });
+      expect(outcome).toEqual({
+        kind: "failed",
+        operation: {
+          stderrExcerpt: "workspace_lock_lease_lost:hold_deadline",
+          metadata: {
+            workspaceSync: {
+              code: "workspace_sync_out_failed",
+              cause: "workspace_lock_lease_lost:hold_deadline",
+            },
+          },
+        },
+      });
+      const [runAfterAttempt] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+      expect(runAfterAttempt.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toBeUndefined();
+    } finally {
+      planSpy.mockRestore();
+    }
   });
 
 });

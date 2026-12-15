@@ -13,7 +13,7 @@ import os from "node:os";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, workspaceOperations, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { currentNativeWorkspaceRecoveryResult } from "./native-workspace-recovery-binding.js";
-import { withBoundedLockLease } from "./native-workspace-lock-keepalive.js";
+import { WorkspaceLockLeaseLost, withBoundedLockLease } from "./native-workspace-lock-keepalive.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   currentNativeControllerIdentity,
@@ -27,6 +27,13 @@ import { verifySingleReplicaLeaseHeld } from "../single-replica-lease.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 
 const OWNER_KEY = "nativeWorkspaceFinalizationOwner";
+const DEFAULT_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS = 5 * 60_000;
+
+function workspaceFinalizationLockMaxHoldMs(override?: number): number {
+  if (override !== undefined && Number.isFinite(override) && override > 0) return Math.floor(override);
+  const value = Number(process.env.PAPERCLIP_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS;
+}
 
 export function nativeWorkspaceFinalizationLockKey(companyId: string, runId: string): string {
   return `native-workspace-finalization:${companyId}:${runId}`;
@@ -81,6 +88,22 @@ export class NativeWorkspaceFinalizationOwnershipLostError extends Error {
   }
 }
 
+export function workspaceLockLeaseLostReason(error: unknown): WorkspaceLockLeaseLost["reason"] | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current && typeof current === "object"; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof WorkspaceLockLeaseLost) return current.reason;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+export function isWorkspaceFinalizationHoldDeadlineError(error: unknown): boolean {
+  return workspaceLockLeaseLostReason(error) === "hold_deadline";
+}
+
 function readOwner(value: unknown): Owner | null {
   if (!value || typeof value !== "object") return null;
   const owner = value as Partial<Owner>;
@@ -111,7 +134,9 @@ export function nativeWorkspaceFinalizationOwnerCanUpgrade(profile: Record<strin
 export async function withNativeWorkspaceFinalizationOwnership<T>(
   input: { db: Db; companyId: string; runId: string; retainedRepairActionId?: string; remoteWorkspaceId?: string;
     /** The run's own live heartbeat; every other caller yields to it. */
-    liveHeartbeat?: boolean },
+    liveHeartbeat?: boolean;
+    /** Optional override for the lock hold cap (defaults to `PAPERCLIP_WORKSPACE_FINALIZATION_LOCK_MAX_HOLD_MS` or 5 minutes). */
+    maxHoldMs?: number },
   action: (ownership: NativeWorkspaceFinalizationOwnership) => Promise<T>,
 ): Promise<{ acquired: false; reason: NativeWorkspaceFinalizationWaitReason } | { acquired: true; value: T }> {
   // Its release wakes the workers again.
@@ -147,6 +172,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
   const runKey = nativeWorkspaceFinalizationLockKey(input.companyId, input.runId);
   let claimed = false;
   let ownerWork: Promise<unknown> | undefined;
+  let leaseLost: WorkspaceLockLeaseLost | null = null;
   const finishAcquisition = beginRunPhase("execution.workspace_ownership_wait");
   try {
     return await withDedicatedDbConnection(input.db, (dedicated) => dedicated.transaction(async (lock) => {
@@ -158,7 +184,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
       } as const;
       // A probe resets PostgreSQL's idle clock. Cap elapsed ownership as well,
       // even when the server disables its idle timeout.
-      const maxHoldMs = 5 * 60_000;
+      const maxHoldMs = workspaceFinalizationLockMaxHoldMs(input.maxHoldMs);
       const idleMs = Math.min(Number(rows[0].idle_timeout_ms) || maxHoldMs, maxHoldMs);
       await lock.execute(sql`select set_config('idle_in_transaction_session_timeout', ${idleMs + "ms"}, true),
         set_config('statement_timeout', ${maxHoldMs + "ms"}, true)`);
@@ -382,7 +408,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
                 if (result?.id !== automaticResultId) throw new Error("task_replaced");
               }
             } catch (cause) {
-              throw new NativeWorkspaceFinalizationOwnershipLostError({ cause });
+              throw new NativeWorkspaceFinalizationOwnershipLostError({ cause: leaseLost ?? cause });
             }
           },
         };
@@ -407,10 +433,18 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         ownerWork = running;
         return running;
       }, { label: "workspace_finalization", maxHoldMs, details: { runId: input.runId },
-        onLost: () => dedicated.$client.end({ timeout: 0 }) });
+        onLost: (error) => {
+          leaseLost = error;
+          return dedicated.$client.end({ timeout: 0 });
+        } });
     }), { applicationName: "paperclip-workspace-finalization-lock" });
   } catch (error) {
     finishAcquisition(true);
+    // Rolling back over the closed lock socket can replace the original lease
+    // loss with a driver connection error; preserve the exact lease-loss cause.
+    if (leaseLost) {
+      throw new NativeWorkspaceFinalizationOwnershipLostError({ cause: leaseLost });
+    }
     throw error;
   } finally {
     finishAcquisition();

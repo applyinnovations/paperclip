@@ -7,7 +7,12 @@ import { onNativeWorkspaceFinalizationRelease, type NativeWorkspaceFinalizationS
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { measureRunPhase, withRunWorkspaceFinalizationTiming } from "../execution-preparation-timing.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
-import { attemptNativeWorkspaceFinalization, recordNativeWorkspaceFinalizationFailure } from "./native-workspace-finalizer.js";
+import { isWorkspaceFinalizationHoldDeadlineError } from "./native-workspace-finalization-ownership.js";
+import {
+  attemptNativeWorkspaceFinalization,
+  holdDeadlineWorkspaceFinalizationFailure,
+  recordNativeWorkspaceFinalizationFailure,
+} from "./native-workspace-finalizer.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
 type AttemptInput = Parameters<typeof attemptNativeWorkspaceFinalization>[0];
@@ -77,9 +82,15 @@ export function nativeWorkspaceFinalizationWork(db: Db, options: {
     const due = entry(row);
     if (due.dueAt > Date.now()) return due;
     if (signal?.aborted) throw new Error("Native workspace finalization stopped");
-    const outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
-      db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,
-    }));
+    let outcome: Awaited<ReturnType<typeof attemptNativeWorkspaceFinalization>>;
+    try {
+      outcome = await measureRunPhase("execution.workspace_finalize", () => (options.attempt ?? attemptNativeWorkspaceFinalization)({
+        db, runId: current.id, environmentRuntime: options.environmentRuntime, pluginWorkerManager: options.pluginWorkerManager,
+      }));
+    } catch (error) {
+      if (!isWorkspaceFinalizationHoldDeadlineError(error)) throw error;
+      outcome = holdDeadlineWorkspaceFinalizationFailure();
+    }
     if (outcome.kind === "retry") return { ...due, dueAt: outcome.retryAt.getTime() };
     if (outcome.kind === "waiting") {
       // A pending stop proof rechecks on its own; the board action stays visible meanwhile.

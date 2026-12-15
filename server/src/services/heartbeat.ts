@@ -300,6 +300,7 @@ import {
 } from "./chat-completion-delivery.js";
 
 import {
+  isWorkspaceFinalizationHoldDeadlineError,
   NativeWorkspaceFinalizationBusyError,
   NativeWorkspaceFinalizationOwnershipLostError,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
@@ -4089,10 +4090,13 @@ export function heartbeatService(
           return;
         }
         if (err instanceof NativeWorkspaceFinalizationBusyError
-          || err instanceof NativeWorkspaceFinalizationOwnershipLostError) {
+          || (err instanceof NativeWorkspaceFinalizationOwnershipLostError
+            && !isWorkspaceFinalizationHoldDeadlineError(err))) {
           // Another exact owner is finishing copyback, or this owner lost its
           // lock connection. Preserve the accepted result and let reconciliation
           // inspect durable ownership; neither case consumes an export retry.
+          // Hold-deadline lease losses are routed through NativeWorkspaceFinalizeScheduledError
+          // so bounded retries still exhaust and release the concurrency slot.
           logger.info({ runId: run.id, reason: err.message }, "native workspace finalization deferred to its durable owner");
           return;
         }
