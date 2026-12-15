@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { agentQueuedRunLine, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
 import { queuedRunDispatchClass } from "./heartbeat/queued-run-dispatch-order.js";
+import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
 import { issueService } from "./issues.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -64,6 +65,34 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     // The position is the dispatch line itself, not a client-side sort.
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([critical, medium, personRetry, lowOld]);
+  });
+
+  it("uses persisted starts for an aged recovery at the admission cap and frees a place when it starts", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const oldest = await f.queue({ priority: "low", createdMinutesAgo: 180, wakeReason: "issue_continuation_needed" });
+    for (const age of [150, 120]) {
+      await f.queue({ priority: "medium", createdMinutesAgo: age, wakeReason: "issue_recovery_action_restored" });
+    }
+    const high = await f.queue({ priority: "high", createdMinutesAgo: 1, wakeReason: "issue_assigned" });
+    expect(await agentRecoveryQueueIsFull(db, f.companyId, f.agentId)).toBe(true);
+
+    // Two completed starts and the running one came after the low wake joined.
+    // A newer recovery start used the ordinary share but did not serve the oldest wake.
+    for (const [age, wakeReason] of [[110, "issue_assigned"], [100, "issue_continuation_needed"]] as const) {
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+        createdAt: minutesAgo(age + 1), startedAt: minutesAgo(age), finishedAt: minutesAgo(age - 1),
+        contextSnapshot: { wakeReason } });
+    }
+    const projections = await executionProjectionsForRuns(db, f.companyId, [oldest, high], now);
+    expect(projections.get(oldest)?.agentQueue?.position).toBe(1);
+    expect(projections.get(high)?.agentQueue?.position).toBe(2);
+
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now })
+      .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "running")));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: now }).where(eq(heartbeatRuns.id, oldest));
+    expect(await agentRecoveryQueueIsFull(db, f.companyId, f.agentId)).toBe(false);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect((await agentQueuedRunLine(db, issueService(db), agent!, now))[0]).toBe(high);
   });
 
   it("does not claim a run waits on the limit while the agent has a free slot", async () => {

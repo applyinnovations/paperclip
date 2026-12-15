@@ -216,8 +216,8 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   const personTaskIds = await listPersonTreeIssueIds(db, agent.companyId, startedTaskIds);
   const recentStarts = startRows.map(row => ({ ...row, personOrigin: personStarts.has(row.id),
     personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)) }));
-  const { startsSinceRecovery, startsSinceOldest } = dispatchCountersFromStarts(facts, recentStarts, now);
-  return { facts, dispatchInput: { now, startsSinceRecovery, startsSinceOldest }, personOriginChecked };
+  const counters = dispatchCountersFromStarts(facts, recentStarts, now);
+  return { facts, dispatchInput: { now, ...counters }, personOriginChecked };
 }
 
 /** At most this many agents' lines are computed for one projection read. */
