@@ -19,6 +19,7 @@ import {
   formatUnreachableExecutionStage,
   type UnreachableExecutionStage,
 } from "../issue-execution-policy.js";
+import { buildUnavailableOwnerNextAction } from "./paused-owner-delegate.js";
 
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
@@ -428,8 +429,29 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(input?: {
 
 export function buildExecutionReviewParticipantUnavailableNoticeSeed(input?: {
   deadlock?: UnreachableExecutionStage | null;
+  owner?: {
+    name: string | null;
+    status: string | null;
+    pauseReason: string | null;
+  } | null;
+  delegateName?: string | null;
 }): StrandedRecoveryNoticeSeed {
   if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
+  if (input?.owner) {
+    const nextAction = buildUnavailableOwnerNextAction({
+      ownerName: input.owner.name,
+      ownerStatus: input.owner.status,
+      ownerPauseReason: input.owner.pauseReason,
+      delegateName: input.delegateName ?? null,
+      isReview: true,
+    });
+    return {
+      body: nextAction,
+      title: "Review recovery stalled",
+      tone: "danger",
+      nextAction,
+    };
+  }
   return {
     body:
       "The reviewer for this task cannot take work right now, so the review could not continue. " +
@@ -449,7 +471,9 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  preferSeedOverRunError?: boolean;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
+  delegate?: { id: string; name: string | null } | null;
   sourceRun: {
     id: string;
     agentId?: string | null;
@@ -458,30 +482,34 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const preferSeed = input.preferSeedOverRunError === true && Boolean(input.seed);
+  const scanNotice = preferSeed ? undefined : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
-  const seed = workspaceScan ? {
-    ...workspaceScan,
-    body: retriesItself
-      ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
-      : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
-    tone: "danger" as const,
-  } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
+  const seed = preferSeed
+    ? input.seed
+    : workspaceScan ? {
+      ...workspaceScan,
+      body: retriesItself
+        ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
+        : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
+      tone: "danger" as const,
+    } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
   const fallbackBody = input.fallbackBody?.trim();
   const honest = (text: string) => input.retryOffered === false ? withoutRetryInstruction(text) : text;
   const baseBody = seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY);
   // APP-3029: a run that failed before the agent started carries its cause and
   // remediation in its error. Put it in the body so the block explains itself.
-  const preStartFailure = !workspaceScan && !SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""]
+  const preStartFailure = !preferSeed && !workspaceScan && !SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""]
     && PRE_START_FAILURE_CODES.has(input.sourceRun?.errorCode?.trim() ?? "")
     ? input.sourceRun?.errorSummary?.trim() : null;
   const body = honest(preStartFailure
     ? `${baseBody}\n\nThe latest run failed before the agent started: ${preStartFailure}`
     : baseBody);
   const title =
+    (preferSeed ? seed?.title : undefined) ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[input.sourceRun?.errorCode?.trim() ?? ""] ??
     seed?.title ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[input.recoveryCause ?? ""] ??
@@ -496,6 +524,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
           // A pre-dispatch provider outage needs no board decision, only Retry.
           input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you",
         ),
+    ...(input.delegate ? [agentLinkRow("Delegate", input.delegate)] : []),
     keyValueRow(
       "Next action",
       honest(seed?.nextAction ?? (input.recoveryOwner
