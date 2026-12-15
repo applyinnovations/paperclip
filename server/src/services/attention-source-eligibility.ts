@@ -169,6 +169,7 @@ async function listUnkeyedFailedRunsWithNewerRun(db: Db, companyId: string, unke
         where ${heartbeatRuns.companyId} = ${companyId}
           and ${heartbeatRuns.agentId} = probe.agent_id
           and ${heartbeatRuns.createdAt} > probe.oldest_created_at::timestamptz
+          and ${heartbeatRuns.issueId} is null and ${heartbeatRuns.nativeIssueId} is null
           and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId', '') = ''
         order by ${heartbeatRuns.createdAt} desc
         limit 1
@@ -193,6 +194,10 @@ async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedR
     failedRuns.map((run) => sql`(${run.id}::uuid, ${run.agentId}::uuid, ${run.issueId}::text, ${new Date(run.createdAt.getTime() + 1).toISOString()}::timestamptz)`),
     sql`, `,
   );
+  // Keep each indexed lookup separate. Explicit bindings override legacy context,
+  // which can contain a stale task id or a value that cannot be cast to UUID.
+  const boundId = sql`case when failed.issue_id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then failed.issue_id::uuid end`;
+  const legacy = sql`${heartbeatRuns.issueId} is null and ${heartbeatRuns.nativeIssueId} is null`;
   const runIssueId = sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`;
   const runTaskId = sql`(${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
   const newerRunExists = (match: SQL) => sql`exists (
@@ -205,8 +210,10 @@ async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedR
   const rows = await db.execute(sql`
     select failed.id
     from (values ${failed}) as failed (id, agent_id, issue_id, newer_from)
-    where ${newerRunExists(sql`${runIssueId} = failed.issue_id`)}
-      or ${newerRunExists(sql`${runTaskId} = failed.issue_id and ${runIssueId} is null`)}
+    where ${newerRunExists(sql`${heartbeatRuns.issueId} = ${boundId}`)}
+      or ${newerRunExists(sql`${heartbeatRuns.issueId} is null and ${heartbeatRuns.nativeIssueId} = ${boundId}`)}
+      or ${newerRunExists(sql`${legacy} and ${runIssueId} = failed.issue_id`)}
+      or ${newerRunExists(sql`${legacy} and ${runTaskId} = failed.issue_id and ${runIssueId} is null`)}
   `) as unknown as Array<{ id: string }>;
   return rows.map((row) => row.id);
 }

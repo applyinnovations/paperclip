@@ -2355,7 +2355,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 ),
             inlineResolvable: Boolean(issueId),
             entryRule: "latest failed/timed_out run has a Bounded retry exhausted lifecycle event.",
-            exitRule: "A newer run exists for the same issue/agent pair or the row is dismissed.",
+            exitRule: issueId
+              ? "The issue is done or cancelled, the same agent retries it, a newer run on it succeeds for any agent, or you dismiss the item."
+              : "The same agent starts a newer run without an issue, or you dismiss the item.",
             dedupKey,
             severity: "high",
             activityAt: toIso(run.finishedAt ?? run.updatedAt ?? run.createdAt),

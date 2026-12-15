@@ -21,7 +21,7 @@ export type ListAttentionExhaustedRunsOptions = {
  * `boundTaskId ?? readRunIssueId(contextSnapshot)` so SQL pre-filtering matches
  * the JS fallback on every JSONB value shape.
  */
-function resolvedRunIssueTextSql() {
+export function resolvedRunIssueTextSql() {
   return sql<string | null>`coalesce(
     ${heartbeatRuns.issueId}::text,
     ${heartbeatRuns.nativeIssueId}::text,
