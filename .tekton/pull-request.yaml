@@ -98,6 +98,8 @@ spec:
           # not xlab.
           - name: ADDITIONAL_REFSPECS
             value: +refs/heads/xlab:refs/remotes/origin/ci-base
+          # Only the clone step can read the private git workspace.
+          - { name: PREFETCH_MERGE_INPUTS, value: "true" }
           # Fail fast before Nix evaluation or pnpm install on:
           #   1. Automated Paperclip WIP autosave commits (workspace-wip-persistence.ts),
           #      which must exit non-zero so WIP never passes the required merge gate.
@@ -122,6 +124,21 @@ spec:
                 echo "error: rebase onto or merge origin/xlab so test-affected can run scoped checks" >&2
                 exit 1
               fi
+              # Run the affected checks on the combined tree. PaC still
+              # reports the original revision. Never push this local commit.
+              export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+              head="$(git rev-parse --verify HEAD)"
+              base="$(git rev-parse --verify refs/remotes/origin/ci-base)"
+              if ! git merge-base --is-ancestor "$base" "$head"; then
+                if ! tree="$(git merge-tree --write-tree "$base" "$head")"; then
+                  printf '%s\n' "$tree" >&2
+                  echo "error: cannot merge $head into $base offline. Refresh the branch against xlab." >&2
+                  exit 1
+                fi
+                candidate="$(git -c user.name=CI -c user.email=ci@example.invalid commit-tree "$tree" -p "$base" -p "$head" -m 'Local proposed merge for test-affected')"
+                git -c advice.detachedHead=false checkout --quiet --detach "$candidate"
+              fi
+              echo "test-affected head=$head base=$base tree=$(git rev-parse 'HEAD^{tree}')"
               CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 145m \
                 nix develop path:./.xlab --command .xlab/ci.sh || {
                 status=$?

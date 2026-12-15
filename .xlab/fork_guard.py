@@ -398,6 +398,35 @@ def check_patches(merge_base, head, changed, intake):
     return problems
 
 
+def check_intake_scope(base, head, upstream):
+    """Examine only fork commits unique to this intake, never upstream history.
+
+    A merge of upstream and the target may include conflict resolutions.
+    Additional product edits must explain a compatibility requirement. Review
+    still checks that explanation and the actual merge resolution.
+    """
+    problems = []
+    commits = out("rev-list", "--reverse", head, "--not", base, upstream).splitlines()
+    for commit in commits:
+        parents = out("show", "-s", "--format=%P", commit).split()
+        subject = out("show", "-s", "--format=%s", commit)
+        if re.match(r"^(feat|feature)(\([^)]*\))?!?:", subject, re.I):
+            problems.append(f"{commit[:12]}: land features separately after the checkpoint passes")
+            continue
+        if len(parents) > 1:
+            if len(parents) == 2 and any(is_ancestor(p, base) or is_ancestor(p, upstream) for p in parents):
+                continue
+            problems.append(f"{commit[:12]}: unrelated merge on the checkpoint branch")
+            continue
+        if parents and all(is_fork_path(p) for p in changed_paths(parents[0], commit)):
+            continue
+        reason = out("show", "-s", "--format=%(trailers:key=Intake-Compatibility,valueonly)", commit)
+        if not reason:
+            problems.append(f"{commit[:12]}: explain the required fix in an Intake-Compatibility: trailer "
+                            "or move this change to a separate PR")
+    return problems
+
+
 def cmd_check(base, head):
     merge_base = out("merge-base", base, head)
     changed = changed_paths(merge_base, head)
@@ -408,7 +437,11 @@ def cmd_check(base, head):
     recorded = any(PATCH_FILE_RE.match(p) for p in changed)
     precomputed_hits = scan_name_hits(merge_base, head, patterns) if patched else ([], [])
     has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
-    needs_upstream = touched_migrations or has_name_hits or (bool(patched) and not recorded)
+    # A folded patch record must not switch off intake detection. Also
+    # inspect merges that bring in upstream without updating the marker.
+    new_merges = out("rev-list", "--merges", "--max-count=1", head, "--not", base)
+    needs_upstream = (touched_migrations or has_name_hits or (bool(patched) and not recorded)
+                      or ".xlab/upstream-checkpoint.json" in changed or bool(new_merges))
 
     if needs_upstream:
         fetch_upstream_tags()
@@ -429,6 +462,8 @@ def cmd_check(base, head):
         ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
         ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
+    if intake:
+        rules.append(("intake scope", check_intake_scope(base, head, reference.rev)))
     for rule, problems in rules:
         if problems:
             failed = True

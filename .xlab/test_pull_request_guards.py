@@ -128,6 +128,9 @@ class PullRequestGuardScriptTests(unittest.TestCase):
                 commit_cmd.extend(["-m", commit_body])
             subprocess.run(commit_cmd, check=True, env=git_env)
 
+            subprocess.run([REAL_GIT, "-C", str(repo), "update-ref", "refs/remotes/origin/ci-base", "HEAD"],
+                           check=True, env=git_env)
+
             # Use the native git binary directly and stub `nix` to record calls.
             os.symlink(REAL_GIT, stub_bin / "git")
 
@@ -159,6 +162,49 @@ python3 -c 'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"arg
                 nix_call = json.loads(nix_marker.read_text(encoding="utf-8")) if nix_marker.exists() else None
                 results.append((shell_cmd, proc, nix_call, elapsed))
         return results
+
+    def test_affected_uses_offline_merge_result_or_fails_before_nix(self):
+        self.assertIn('name: PREFETCH_MERGE_INPUTS, value: "true"', PR_MANIFEST.read_text())
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
+                repo = pathlib.Path(tmp)
+                env = dict(_git_env(), PATH=f"{repo}:{os.environ['PATH']}")
+                def git(*args):
+                    return subprocess.check_output([REAL_GIT, *args], cwd=repo, env=env, text=True).strip()
+                git("init", "-q", "-b", "xlab")
+                (repo / ".xlab").mkdir()
+                (repo / ".xlab/ci.sh").write_text(CI_SH.read_text())
+                (repo / ".xlab/ci_scope.py").touch()
+                (repo / "pr").write_text("original")
+                git("add", ".")
+                git("commit", "-qm", "common")
+                git("switch", "-qc", "pr")
+                (repo / "pr").write_text("proposed")
+                git("commit", "-qam", "change")
+                head = git("rev-parse", "HEAD")
+                git("switch", "-q", "xlab")
+                (repo / ("pr" if conflict else "base")).write_text("landed")
+                git("add", ".")
+                git("commit", "-qm", "target advances")
+                base = git("rev-parse", "HEAD")
+                git("update-ref", "refs/remotes/origin/ci-base", base)
+                git("checkout", "-q", "--detach", head)
+                stub = repo / "nix"
+                stub.write_text("#!/bin/sh\nset -eu\ntouch invoked\ntest \"$(cat base)\" = landed\ntest \"$(cat pr)\" = proposed\n")
+                stub.chmod(0o755)
+                proc = subprocess.run(["sh", "-eu", "-c", self.script], cwd=repo, env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual((repo / "invoked").exists(), not conflict, proc.stderr)
+                if conflict:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(git("rev-parse", "HEAD"), head)
+                    self.assertIn("cannot merge", proc.stderr)
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(git("show", "-s", "--format=%P"), f"{base} {head}")
+                    self.assertEqual(git("diff", "--name-only", base, "HEAD"), "pr")
+                    self.assertIn(f"head={head} base={base}", proc.stdout)
+                self.assertEqual(git("rev-parse", "refs/heads/pr"), head)
 
     def test_stale_branch_missing_ci_scope_fails_fast_without_nix(self):
         legacy_ci_sh = '#!/usr/bin/env bash\ngit diff --name-only "$CI_BASE_REF" HEAD\n'

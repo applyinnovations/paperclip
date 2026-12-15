@@ -75,6 +75,11 @@ follow-up to offer it.
    When a test fails only in our CI, fix that environment first.
    A PR stacked on another PR's branch gets both checks too, run against
    `xlab`: it is tested as the whole stack it would bring in.
+   If the target has advanced, Tekton constructs an offline merge in its
+   disposable checkout. It logs the reviewed head, fetched target and tested
+   tree. Conflicts fail before Nix. The fork guard still examines the original
+   commit history. A later target move requires a fresh check on the combined
+   tree. Only the post-merge full suite qualifies a release.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
@@ -234,6 +239,15 @@ endpoint line has day `1`). The run:
    trial-merges the commit into `xlab` and opens the PR into `xlab`, labelled
    `upstream` plus `needs-review: db-migration`, `needs-review: conflict`
    and/or `needs-review: ci-config`.
+
+Keep the checkpoint limited to the upstream merge and required compatibility
+work. Explain each additional product commit with an `Intake-Compatibility:`
+Git trailer naming the upstream change it repairs. The trusted guard excludes
+commits already in the target or upstream, rejects folded feature commits and
+checks for the trailer. Review the merge resolution itself for hidden additions.
+Run `/test-full` on that isolated head before landing it. After merge, qualify
+the checkpoint on `xlab` before bringing discretionary work into the release.
+If the baseline fails, land fixes separately and qualify the corrected SHA.
 
 The PR body is the **factual intake report**. It covers:
 
