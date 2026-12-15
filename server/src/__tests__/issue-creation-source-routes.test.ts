@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
@@ -43,6 +44,7 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
       { id: engineerAgentId, companyId, name: "Engineer", role: "engineer", adapterType: "codex_local", status: "active" },
       { id: foreignAgentId, companyId: otherCompanyId, name: "Other QA", role: "qa", adapterType: "codex_local", status: "active" },
     ]);
+    await grantTaskAssignment(db, companyId, qaAgentId);
     await db.insert(issues).values([
       { id: sourceId, companyId, title: "Verify Tailscale fix", identifier: "PAP-168", issueNumber: 168, status: "in_progress", assigneeAgentId: qaAgentId, createdByAgentId: engineerAgentId },
       { id: conversationId, companyId, title: "Chat with QA", identifier: "PAP-170", issueNumber: 170, status: "in_review", assigneeAgentId: qaAgentId, conversationAgentId: qaAgentId, conversationUserId: "board-user", conversationState: "waiting" },

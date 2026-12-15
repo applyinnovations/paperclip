@@ -37,6 +37,12 @@
  *   answered 502, by plugin, endpoint and reason (rpc_timeout, worker_error...).
  * - `paperclip_run_mcp_unavailable_total`, run-MCP servers found unavailable
  *   when a run started, by server name and reason (APP-2382).
+ * - `paperclip_run_sandbox_endpoint_unreachable_total`, runs failed with
+ *   `runtime_endpoint_unreachable` because sandbox endpoints were unreachable
+ *   or could not be probed before agent start, by `endpoint_check` (APP-3731).
+ * - `paperclip_build_info{commit,version,bootstrap_status,hosted_google_ai_login_supported}`,
+ *   always 1, the non-secret build metadata `/api/health` reports, for
+ *   release verifiers that cannot reach it (APP-6426, `build-info.ts`).
  * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
  *   registered and 0 while discovery keeps failing (the server starts anyway
  *   and retries), so alerting catches a provider that stays down.
@@ -46,6 +52,8 @@
  *   provider an explicit environment probe last found unhealthy (APP-6667).
  *   A run checks only its own provider, so an unused provider's broken
  *   binary shows up here instead of failing runs.
+ * - `paperclip_ai_owner_report_*`, informational status-line observations from
+ *   the connection owner, with the same bounded labels as quota readings.
  * - `paperclip_ai_usage_*`, unified AI provider quota utilization, reset time,
  *   freshness, check failure counts/state, and burn-rate projections labelled
  *   by `provider`, opaque `account_id` (never email), `company_slug`, and
@@ -60,6 +68,7 @@ import { createServer, type Server } from "node:http";
 import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
+import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
@@ -67,7 +76,10 @@ import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
+import { registerSandboxEndpointUnreachableMetrics } from "./services/sandbox-endpoint-unreachable.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
+import { registerBuildInfoMetrics, type BuildInfoSource } from "./build-info.js";
+import { registerOwnerReportMetrics } from "./services/ai-owner-report.js";
 import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
 import { registerProviderPackMetrics } from "./services/native-runtime/provider-pack-probe-metrics.js";
 import type { AiUsageStore } from "./services/ai-usage-store.js";
@@ -103,6 +115,8 @@ export interface ProcessMetricsSources {
   pluginJobScheduler?: () => SchedulerDiagnostics | null;
   /** Optional override for the unified AI usage store (defaults to the process-wide store). */
   aiUsageStore?: AiUsageStore;
+  /** Deployment settings for `paperclip_build_info`; omitted means no series. */
+  buildInfo?: BuildInfoSource;
 }
 
 export interface PluginStatusInfo {
@@ -156,6 +170,22 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
       this.set(process.memoryUsage().arrayBuffers);
     },
   });
+
+  const db = sources.db;
+  if (db) {
+    for (const [name, field, help] of [
+      ["paperclip_workspace_source_gate_age_seconds", "ageSeconds", "Age of the current in-process gate for each workspace source."],
+      ["paperclip_workspace_source_lock_waiters", "waiters", "Acquisitions queued at each in-process workspace source gate."],
+    ] as const) {
+      new Gauge({
+        name, help, labelNames: ["key"], registers: [registry],
+        collect() {
+          this.reset();
+          for (const gate of workspaceSourceGateStats(db)) this.set({ key: gate.key }, gate[field]);
+        },
+      });
+    }
+  }
 
   const readRss = sources.readProcessRssBytes ?? readProcRssBytes;
   const pluginWorkers = sources.pluginWorkers;
@@ -255,9 +285,12 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
+  registerSandboxEndpointUnreachableMetrics(registry);
   registerAuthOidcMetrics(registry);
+  if (sources.buildInfo) registerBuildInfoMetrics(registry, sources.buildInfo);
   registerAiUsageMetrics(registry, sources.aiUsageStore);
   registerProviderPackMetrics(registry);
+  if (db) registerOwnerReportMetrics(registry, db);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);

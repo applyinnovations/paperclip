@@ -134,6 +134,7 @@ describeDatabase("PUT /api/agents/:id/grants", () => {
   it("lets the board replace an agent's grants with one scoped grant, audited", async () => {
     const before = await grantKeys(intakeId);
     expect(before).toContain("tasks:assign");
+    expect((await canAssignTo(intakeId)).allowed).toBe(true);
     expect((await canAssignTo(otherId)).allowed).toBe(true);
 
     const res = await request(appFor(boardActor(ownerUserId)))
@@ -149,10 +150,10 @@ describeDatabase("PUT /api/agents/:id/grants", () => {
     });
     expect(await grantKeys(intakeId)).toEqual(["tasks:assign_scope"]);
 
-    // Task assignment by a standard-trust agent is default-open: grants are
-    // consulted only when the target is protected or private. Pin that here so
-    // a change to it is deliberate (see the PR for the APP-550 decision).
-    expect((await canAssignTo(otherId)).allowed).toBe(true);
+    // The replacement confines even ordinary assignments to the named target.
+    expect((await canAssignTo(reliabilityId)).allowed).toBe(true);
+    expect((await canAssignTo(intakeId)).allowed).toBe(false);
+    expect((await canAssignTo(otherId)).allowed).toBe(false);
     const protectedPolicy = { canCreateAgents: false, authorizationPolicy: { assignmentPolicy: { mode: "protected" } } };
     await db.update(agents).set({ permissions: protectedPolicy }).where(eq(agents.id, reliabilityId));
     await db.update(agents).set({ permissions: protectedPolicy }).where(eq(agents.id, otherId));

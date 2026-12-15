@@ -83,7 +83,7 @@ The model catalog lists choices. Your Google account and plan determine which mo
 
 ### Refreshing subscription quota
 
-The subscription owner can request a refresh while a signed-in Antigravity session is active. The runner invokes Google's [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) in that session's isolated profile. A refresh never sends a prompt or starts a new agent turn. Gemini API keys are ineligible. If the runtime is absent or the response format is unsupported, check the time of the last observation.
+The [manual quota pilot](../../doc/connections/AI-CONNECTIONS.md) is off by default. The original owner can request a refresh only for the verified grant selected by the operator, while a signed-in Antigravity session is active. The runner invokes Google's [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) in that session's isolated profile. A refresh never sends a prompt or starts a new agent turn. Gemini API keys are ineligible. If the runtime is absent or the response format is unsupported, check the time of the last observation.
 
 Gemini and Claude/GPT have separate five-hour and weekly windows. The runner converts a [remaining fraction](https://antigravity.google/docs/cli/statusline/) to percentage used with `100 × (1 − remaining_fraction)`. Counts stay in their native units. Missing or disabled readings have no percentage. A missing reset or Unix epoch placeholder means the reset is unknown.
 

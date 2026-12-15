@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_INCOMPATIBLE_CODE, preTurnArtifactError, requiresProviderPack } from "../provider-artifact-wait.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
@@ -12480,6 +12481,7 @@ async function executePaperclipNativeSessionAttempt(
   let firstAgentEventRecorded = false;
   let firstTokenRecorded = false;
   const observeDeliverableText = createNativeDeliverableTextObservation();
+  let selectedPackDigest: string | undefined;
   let providerUsageLimitObserved = false;
   // Antigravity runs on a Gemini API key exactly when one is bound; otherwise
   // on a Google sign-in (the same rule its credential preparation applies).
@@ -13218,6 +13220,7 @@ async function executePaperclipNativeSessionAttempt(
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       onDiagnosticLease: ownDiagnosticLease,
+      onPackSelected: digest => { selectedPackDigest = digest; },
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
@@ -14049,7 +14052,12 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
       }
-      const preTurnPluginFailureCode = turnStartedAtMs === null
+      // Only a new bootstrap can be replayed. A persisted Runner still owns its exact identity.
+      const preTurnArtifact = turnStartedAtMs === null
+        && attemptLaunchesFreshBootstrap(input.restartRecovery) && !retainedTransition && !remoteWarmRecovery
+        && !providerUsageLimitObserved && nativeSessionFailureSourceCode(error,
+          attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved())) === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE;
+      const preTurnPluginFailureCode = preTurnArtifact ? PROVIDER_ARTIFACT_INCOMPATIBLE_CODE : turnStartedAtMs === null
         ? (isRunnerRevisionMismatch(error)
           ? RUNNER_REVISION_MISMATCH_CODE
           : (findRetryableWorkspaceStorageSetupCode(error) ?? findPermanentWorkspaceProviderFailureCode(error)))
@@ -14085,6 +14093,12 @@ async function executePaperclipNativeSessionAttempt(
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
         await trace.finish("ok");
+        if (settled && preTurnArtifact) {
+          throw await preTurnArtifactError(input.db, input.execution.binding, error,
+            target?.kind === "remote" ? target.environmentId ?? null : null,
+            requiresProviderPack(target?.kind === "remote", input.execution.provider.kind),
+            input.runnerRemoteProviderPackPath, selectedPackDigest);
+        }
         throw error;
       }
       if (
@@ -14631,6 +14645,7 @@ async function executePaperclipNativeSessionAttempt(
               statusVersion: failureBlockStatusVersion,
             } } : {}),
             coordinatorAttempt: attempt,
+            ...(sourceFailureCode === PROVIDER_ARTIFACT_INCOMPATIBLE_CODE ? { providerArtifactReplayDenied: true } : {}),
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             ...(pluginTaskError ? { pluginTaskError } : {}),
@@ -17382,6 +17397,7 @@ export async function createRunnerdBackend(input: {
   runnerRemoteBinaryPath?: string | null;
   runnerRemoteCodexPath?: string | null;
   runnerRemoteCodexNpmSpec?: string | null;
+  onPackSelected?: (digest: string) => void;
   runnerRemoteProviderPackPath?: string | null;
   trace?: NativeRunTrace;
   toolTrace?: NativeToolTrace;
@@ -18136,10 +18152,7 @@ async function createRunnerdBackendWithinSessionClaim(
         "paperclip-runner",
       )
     : null;
-  const requiresRemoteProviderPack =
-    remoteTarget !== null &&
-    (input.execution.provider.kind === "opencode" ||
-      input.execution.provider.kind === "acpx");
+  const requiresRemoteProviderPack = requiresProviderPack(remoteTarget !== null, input.execution.provider.kind);
   const artifactStorage = remoteTarget?.transport === "sandbox" && input.controllerPersistence
     && input.execution.provider.kind === "opencode" ? durableNativeHarnessStorage() : null;
   const providerArtifactsSignal = (stop?: AbortSignal) => {
@@ -18372,6 +18385,14 @@ async function createRunnerdBackendWithinSessionClaim(
       })
     : Promise.resolve();
 
+  if (expectedProviderPackManifest) input.onPackSelected?.(expectedProviderPackManifest.digest);
+  const verifiedPack = async (digest: string) => {
+    input.onPackSelected?.(digest);
+    if (!requiresRemoteProviderPack || !remoteTarget?.environmentId) return;
+    const { recoverProviderArtifacts } = await import("../provider-artifact-recovery.js");
+    await recoverProviderArtifacts(input.db, { companyId: input.execution.binding.companyId,
+      environmentId: remoteTarget.environmentId, verifiedDigest: digest, verifiedAgentId: input.execution.binding.agentId });
+  };
   const packProvider = toPackProvider(input.execution.provider);
   const verifyRemoteProviderPack = async (packRoot: string) => {
     if (providerPackVerified && packRoot === activeRemoteProviderPackRoot) return;
@@ -18382,6 +18403,7 @@ async function createRunnerdBackendWithinSessionClaim(
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
       ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
     providerPackVerified = true;
+    await verifiedPack(expectedProviderPackManifest.digest);
   };
 
   const remoteNativeArtifacts = remoteTarget && remoteCommandRunner && remoteBinary && remoteRuntimeRoot
@@ -18482,6 +18504,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = manifest;
         activeRemoteProviderPackRoot = installation.root;
         providerPackVerified = true;
+        await verifiedPack(manifest.digest);
         return true;
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") throw error;
@@ -18568,6 +18591,7 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = prepared.manifest;
       }
       activeRemoteProviderPackRoot = prepared.root;
+      await verifiedPack(prepared.manifest.digest);
       providerPackVerified = true;
     }
     remotePrepared = true;

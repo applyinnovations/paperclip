@@ -1,4 +1,5 @@
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_INTERACTION_SELF_APPROVAL } from "../native-runtime/native-interaction-self-approval.js";
 import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
@@ -286,6 +287,8 @@ export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
   // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
   ANTIGRAVITY_SWARM_UNAVAILABLE,
+  // The wake carried a response its own agent resolved; retrying refuses it again.
+  NATIVE_INTERACTION_SELF_APPROVAL,
 ]);
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never

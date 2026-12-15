@@ -80,6 +80,7 @@ import {
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
   detectClaudeLoginRequired,
+  hasClaudeUnauthorizedStatus,
   extractClaudeRetryNotBefore,
   isClaudeMaxTurnsResult,
   isClaudeProviderQuotaError,
@@ -1069,10 +1070,10 @@ async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterEx
         stdout: proc.stdout,
         stderr: proc.stderr,
       });
-      // A process killed by a signal (OOM kill: exit 137, SIGKILL/SIGTERM) never
-      // reached an auth decision. Classifying it claude_auth_required revokes the
-      // account for every agent that shares it (APP-199).
-      const loginMeta = wasClaudeProcessKilled(proc)
+      // A killed process can leave misleading login text in its output (APP-199).
+      // Only retain a structured 401 that preceded an intentional cleanup.
+      const cleanupAfter401 = proc.terminalResultCleanup?.terminalResultSeen && hasClaudeUnauthorizedStatus(parsed);
+      const loginMeta = wasClaudeProcessKilled(proc) && !cleanupAfter401
         ? { ...detectedLogin, requiresLogin: false }
         : detectedLogin;
       const errorMeta =

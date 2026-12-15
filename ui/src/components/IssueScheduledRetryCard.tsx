@@ -38,6 +38,7 @@ export function IssueScheduledRetryCard({
   if (scheduledRetry.scheduledRetryReason === "workspace_busy"
     || scheduledRetry.scheduledRetryReason === "environment_provider_wait"
     || scheduledRetry.scheduledRetryReason === "runtime_update_wait"
+    || scheduledRetry.scheduledRetryReason === "provider_artifact_wait"
     || scheduledRetry.scheduledRetryReason === "runner_revision_wait") return null;
 
   const continuation = isContinuationReason(scheduledRetry.scheduledRetryReason);

@@ -2,10 +2,10 @@ import type { RoutineTrigger } from "@paperclipai/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { routinesApi } from "@/api/routines";
 import { responsibilitiesApi } from "@/api/responsibilities";
-import { EMPTY_ROUTINE_FORM_DRAFT } from "./RoutineEditDialog";
-import { PartialRoutineSaveError, buildRoutineResponsibilityChoices, routineFieldsChanged, routineFieldsPayload, syncRoutineResponsibility, syncRoutineSchedule } from "./routine-form";
+import { EMPTY_ROUTINE_FORM_DRAFT, ROUTINE_CONCURRENCY_OPTIONS } from "./RoutineEditDialog";
+import { PartialRoutineSaveError, buildRoutineResponsibilityChoices, routineFieldsChanged, routineFieldsPayload, routineToDraft, syncRoutineResponsibility, syncRoutineSchedule } from "./routine-form";
 import { resolveRoutineAddress, routineEditPath, routinePath } from "./routine-routes";
-import { routinePausedNotice, routineStatusDetail, webhookHealth, webhookStatusKey } from "./routine-summary";
+import { customRunRules, routinePausedNotice, routineStatusDetail, webhookHealth, webhookStatusKey } from "./routine-summary";
 
 vi.mock("@/api/routines", () => ({ routinesApi: { createTrigger: vi.fn(), updateTrigger: vi.fn() } }));
 vi.mock("@/api/responsibilities", () => ({ responsibilitiesApi: { link: vi.fn(), unlink: vi.fn(), get: vi.fn() } }));
@@ -17,8 +17,42 @@ describe("routine form saving", () => {
 
   it("only sends the fields the form edits", () => {
     const payload = routineFieldsPayload({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "  Digest  ", env: {} });
-    expect(payload).toEqual({ title: "Digest", description: null, projectId: null, assigneeAgentId: null, variables: [], env: null });
+    expect(payload).toEqual({
+      title: "Digest",
+      description: null,
+      projectId: null,
+      assigneeAgentId: null,
+      concurrencyPolicy: "coalesce_if_active",
+      variables: [],
+      env: null,
+    });
     expect(routineFieldsChanged({ ...EMPTY_ROUTINE_FORM_DRAFT, title: "A" }, { ...EMPTY_ROUTINE_FORM_DRAFT, title: "A", schedule: null })).toBe(false);
+    expect(routineFieldsChanged(
+      { ...EMPTY_ROUTINE_FORM_DRAFT, title: "A", concurrencyPolicy: "coalesce_if_pending" },
+      { ...EMPTY_ROUTINE_FORM_DRAFT, title: "A", concurrencyPolicy: "coalesce_if_active" },
+    )).toBe(true);
+  });
+
+  it("loads and describes coalesce_if_pending in the routine form and summary", () => {
+    const draft = routineToDraft({
+      title: "Alert intake",
+      description: null,
+      projectId: null,
+      assigneeAgentId: null,
+      responsibleUserId: null,
+      concurrencyPolicy: "coalesce_if_pending",
+      variables: [],
+      env: null,
+      triggers: [],
+    });
+    expect(draft.concurrencyPolicy).toBe("coalesce_if_pending");
+    expect(ROUTINE_CONCURRENCY_OPTIONS.find((option) => option.value === "coalesce_if_pending")?.description).toMatch(/one running and one pending/i);
+    expect(customRunRules({
+      concurrencyPolicy: "coalesce_if_pending",
+      catchUpPolicy: "skip_missed",
+      activityGatePolicy: "always",
+      activityGateScope: "company",
+    })).toEqual(["Debounces triggers into at most one running and one pending task"]);
   });
 
   it("creates, changes and removes the schedule the form opened with", async () => {

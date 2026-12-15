@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
@@ -123,6 +124,7 @@ describeEmbeddedPostgres("issues.scope visibility and lifecycle", () => {
       .insert(agents)
       .values({ companyId, name: "Coordinator", role: "engineer", adapterType: "process" })
       .returning();
+      await grantTaskAssignment(ctx.db, companyId, agent!.id);
     const [project] = await ctx.db
       .insert(projects)
       .values({ companyId, name: "Web App" })

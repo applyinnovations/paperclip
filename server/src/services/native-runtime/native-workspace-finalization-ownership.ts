@@ -23,6 +23,8 @@ import {
 import { currentWorkspaceWorker, requestWorkspaceWorkerStopProof, type WorkspaceWorker, type WorkspaceWorkerStopProof } from "./native-workspace-platform-proof.js";
 import { currentProcessGroupId, proveCopybackOwnerGone, proveLocalWorkspaceOwnerStopped, type LocalWorkspaceOwnerStop } from "./native-workspace-owner-stop-proof.js";
 import { currentDeploymentIdentity, proveOwnerGone } from "../owner-proof.js";
+import { verifySingleReplicaLeaseHeld } from "../single-replica-lease.js";
+import { currentControllerProcessStamp } from "../controller-process-identity.js";
 
 const OWNER_KEY = "nativeWorkspaceFinalizationOwner";
 
@@ -43,6 +45,7 @@ const joinedOwnerTokens = new Set<string>();
 type Owner = {
   token: string;
   controllerBootId?: string;
+  serverBootEpoch?: number;
   hostname: string;
   pid: number;
   processStartedAt: string;
@@ -167,6 +170,17 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         if (!run) throw new Error("native_workspace_finalization_binding_missing");
         const rawPrior = run.profile?.[OWNER_KEY];
         const prior = readOwner(rawPrior);
+        const lease = await verifySingleReplicaLeaseHeld(input.db);
+        if (lease.held && lease.bootId === identity.bootId) owner.serverBootEpoch = lease.epoch;
+        // Older receipts predate the epoch. Only the exclusive writer may
+        // replace another boot without an independent physical stop proof.
+        const singleReplicaProof = prior && prior.controllerBootId !== identity.bootId
+          && lease.held && lease.bootId === identity.bootId
+          && (prior.serverBootEpoch == null || (Number.isSafeInteger(prior.serverBootEpoch)
+            && prior.serverBootEpoch > 0 && prior.serverBootEpoch < lease.epoch))
+          ? { reason: "single_replica_lease", bootId: lease.bootId, epoch: lease.epoch,
+              priorBootId: prior.controllerBootId ?? null, priorHostname: prior.hostname }
+          : null;
         let automaticResultId: string | undefined;
         const currentRecoveryResult = async (db: Db) => {
           if (!run.issueId) return null;
@@ -216,27 +230,43 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Rechecking the same physical owner is not a new recovery attempt.
             if (existing?.cause === NATIVE_WORKSPACE_OWNER_UNVERIFIED && existing.fingerprint === fingerprint) {
               if (!existing.evidence?.workspaceOwnerStop) {
-                await input.db.update(issueRecoveryActions).set({ nextAction, updatedAt: new Date(),
-                  evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
-                }).where(and(
-                  eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
-                  eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
-                  inArray(issueRecoveryActions.status, ["active", "escalated"]),
-                  sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
-                  sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
-                ));
+                const existingState = (existing.evidence?.workspaceOwnerRecovery as { state?: unknown } | undefined)?.state;
+                const transitioningToOperatorRequired = existingState !== "operator_required";
+                if (existing.nextAction !== nextAction || transitioningToOperatorRequired) {
+                  await input.db.transaction(async (tx) => {
+                    if (transitioningToOperatorRequired) {
+                      await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                    }
+                    await tx.update(issueRecoveryActions).set({
+                      nextAction,
+                      updatedAt: new Date(),
+                      evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
+                    }).where(and(
+                      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
+                      eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
+                      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+                      sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
+                      sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
+                    ));
+                  });
+                }
               }
               return { acquired: false, reason: waitReason() } as const;
             }
-            if (run.issueId) await recovery.upsertSourceScoped({
-              companyId: input.companyId, sourceIssueId: run.issueId,
-              kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
-              cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
-              fingerprint,
-              evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
-              nextAction,
-              wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
-            });
+            if (run.issueId) {
+              await input.db.transaction(async (tx) => {
+                await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+                  companyId: input.companyId, sourceIssueId: run.issueId!,
+                  kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
+                  cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
+                  fingerprint,
+                  evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
+                  nextAction,
+                  wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
+                });
+              });
+            }
             return { acquired: false, reason: waitReason() } as const;
           };
           // The harness checks the exact owned deployment, including orphaned children.
@@ -246,7 +276,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             return { acquired: false, reason: input.retainedRepairActionId ? "owner_unverified"
               : activeRunOwners.get(runKey)?.db === input.db ? "owner_active" : "busy" } as const;
           }
-          if (prior?.worker) {
+          if (!singleReplicaProof && prior?.worker) {
             // A restart onto a newer deployment of a volume-backed service is
             // proof by itself: the platform stopped the old deployment first.
             const replaced = await proveOwnerGone({ kind: "local", scope: "native_workspace_finalization", generation: null,
@@ -266,7 +296,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           const knownJoinedHere = prior.controllerBootId === identity.bootId
             && prior.pid === identity.pid && joinedOwnerTokens.has(prior.token)
             && !activeOwnerTokens.has(prior.token);
-          if (!platformProof && !deploymentProof && !knownJoinedHere) {
+          if (!singleReplicaProof && !platformProof && !deploymentProof && !knownJoinedHere) {
             // Shared prover: the receipt's PID space, or this host for older receipts.
             if ((await proveCopybackOwnerGone(prior)).verdict !== "gone") return requireStopVerification();
             // A dead parent may have orphaned tar/Git children. Only a durable
@@ -296,6 +326,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         // only our token even if the server committed but its response was lost.
         const claimOwner = async (db: Db) => {
           signal.throwIfAborted();
+          currentControllerProcessStamp();
           activeOwnerTokens.add(owner.token);
           activeRunOwners.set(runKey, { token: owner.token, db: input.db });
           claimed = true;
@@ -309,7 +340,9 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         };
         // A stop proof (platform or local) shows the old worker exited, not that its
         // task is still current. Revalidate after the proof and atomically with the CAS.
-        const claimedRun = platformProof || localProof || deploymentProof ? await input.db.transaction(async tx => {
+        const stopDetails = singleReplicaProof ? { singleReplicaProof } : platformProof ? { proof: platformProof }
+          : deploymentProof ? { deploymentProof } : localProof ? { localProof } : null;
+        const claimedRun = stopDetails ? await input.db.transaction(async tx => {
           const result = await currentRecoveryResult(tx as unknown as Db);
           if (!result) return null;
           const claimedRun = await claimOwner(tx as unknown as Db);
@@ -324,10 +357,10 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           claimed = false;
           return { acquired: false, reason: "binding_changed" } as const;
         }
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await logActivity(input.db, {
+        if (stopDetails && run.issueId) await logActivity(input.db, {
           companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
           action: "issue.workspace_owner_stop_verified", entityType: "issue", entityId: run.issueId,
-          runId: input.runId, details: platformProof ? { proof: platformProof } : deploymentProof ? { deploymentProof } : { localProof },
+          runId: input.runId, details: stopDetails,
         });
         if (prior) joinedOwnerTokens.delete(prior.token);
         const ownership: NativeWorkspaceFinalizationOwnership = {
@@ -337,6 +370,11 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
               // A failed transaction is never transparently reconnected by the DB client.
               signal.throwIfAborted();
               await lock.execute(sql`select 1`);
+              if (owner.serverBootEpoch != null) {
+                const currentLease = await verifySingleReplicaLeaseHeld(input.db);
+                if (!currentLease.held || currentLease.bootId !== identity.bootId || currentLease.epoch !== owner.serverBootEpoch)
+                  throw new Error("single_replica_lease_lost");
+              }
               const [current] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(owned).limit(1);
               if (!current) throw new Error("owner_replaced");
               if (automaticResultId) {
@@ -349,7 +387,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
           },
         };
         await ownership.assertHeld();
-        if ((platformProof || localProof || deploymentProof) && run.issueId) await input.db.update(issueRecoveryActions).set({
+        if (stopDetails && run.issueId) await input.db.update(issueRecoveryActions).set({
           evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"resuming"}'::jsonb)`,
           updatedAt: new Date(),
         }).where(and(

@@ -356,4 +356,41 @@ describe("resolveSandboxPodShutdownAt", () => {
     expect(resolveSandboxPodShutdownAt(undefined, { shutdownAt: "soon" })).toBeNull();
     expect(resolveSandboxPodShutdownAt(null, { shutdownAt: 123 })).toBeNull();
   });
+
+  // APP-6910: a renewable Kubernetes lease keeps pushing its shutdown time out
+  // (APP-180), so the acquire-time `shutdownAt` must not cap the run.
+  it("ignores the recorded shutdown time of a renewable lease with no attested expiry", () => {
+    expect(resolveSandboxPodShutdownAt(null, { shutdownAt: "2026-11-30T04:00:00.000Z", renewShutdownTime: true }))
+      .toBeNull();
+    expect(resolveSandboxPodShutdownAt(undefined, { shutdownAt: "2026-11-30T04:00:00.000Z", renewShutdownTime: true }))
+      .toBeNull();
+  });
+
+  it("still honors an attested expiry on a renewable lease", () => {
+    expect(resolveSandboxPodShutdownAt(new Date("2026-11-30T05:00:00.000Z"), {
+      shutdownAt: "2026-11-30T04:00:00.000Z",
+      renewShutdownTime: true,
+    })).toBe("2026-11-30T05:00:00.000Z");
+    expect(resolveSandboxPodShutdownAt("2026-11-30T03:30:00.000Z", {
+      shutdownAt: "2026-11-30T04:00:00.000Z",
+      renewShutdownTime: true,
+    })).toBe("2026-11-30T03:30:00.000Z");
+  });
+
+  it("applies the recorded shutdown time when the lease is not renewable", () => {
+    expect(resolveSandboxPodShutdownAt(null, { shutdownAt: "2026-11-30T04:00:00.000Z", renewShutdownTime: false }))
+      .toBe("2026-11-30T04:00:00.000Z");
+    // Only a literal `true` marks a renewable lease.
+    expect(resolveSandboxPodShutdownAt(null, { shutdownAt: "2026-11-30T04:00:00.000Z", renewShutdownTime: "true" }))
+      .toBe("2026-11-30T04:00:00.000Z");
+    expect(resolveSandboxPodShutdownAt("2026-11-30T05:00:00.000Z", {
+      shutdownAt: "2026-11-30T04:00:00.000Z",
+      renewShutdownTime: false,
+    })).toBe("2026-11-30T04:00:00.000Z");
+  });
+
+  it("is null for a non-renewable lease with neither an expiry nor a shutdown time", () => {
+    expect(resolveSandboxPodShutdownAt(null, { renewShutdownTime: false })).toBeNull();
+    expect(resolveSandboxPodShutdownAt(null, {})).toBeNull();
+  });
 });

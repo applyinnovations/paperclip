@@ -267,6 +267,11 @@ function stripClaudeStreamEventLines(stdout: string): string {
     .join("\n");
 }
 
+export function hasClaudeUnauthorizedStatus(parsed: Record<string, unknown> | null): boolean {
+  return parsed !== null &&
+    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
+}
+
 export function detectClaudeLoginRequired(input: {
   parsed: Record<string, unknown> | null;
   stdout: string;
@@ -298,8 +303,7 @@ export function detectClaudeLoginRequired(input: {
   const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
   const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
   const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
-  const unauthorizedStatus = parsed !== null &&
-    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
+  const unauthorizedStatus = hasClaudeUnauthorizedStatus(parsed);
 
   return {
     requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,

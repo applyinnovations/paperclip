@@ -371,6 +371,22 @@ if $run_static; then
   step xlab-scripts env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'
 fi
 
+# A pull request whose pnpm manifests (pnpm-lock.yaml, pnpm-workspace.yaml,
+# .npmrc, package.json files, patches/) no longer match .xlab/pnpm-deps.json
+# fails here, before the docs-only fast-skip, and the failure prints the
+# refreshed file to commit. A stale pin on xlab stops devshell-cache from
+# publishing the pnpm store, and every later run then reinstalls about 7 GB
+# from the registry; between 5 and 14 Dec 2026 only a push-pipeline warning
+# said so (APP-6685).
+if [ "$scope" = changed ] && [ "${XLAB_PNPM_PIN_CHECK:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
+  pin_log=$(mktemp /tmp/ci-pnpm-pin.XXXXXX)
+  if ! run_step_logged pnpm-pin "$pin_log" .xlab/pnpm_cache.sh check-pin --probe; then
+    ci_failed_logs+=("$pin_log")
+    ci_failed_repro_cmds+=(".xlab/pnpm_cache.sh compute-hash --write")
+    exit 1
+  fi
+fi
+
 scope_mode=full
 tests=()
 tc_packages=()
@@ -479,13 +495,20 @@ fi
 . .xlab/pnpm_install.sh
 if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x .xlab/pnpm_cache.sh ]; then
   # In Tekton (nix-v1) the checkout is a 10Gi emptyDir and /tmp is the 20Gi
-  # scratch volume. A PR that changes pnpm-lock.yaml restores the old store
-  # and then fetches its own packages on top; with the Rust release build that
-  # pushed the checkout past 10Gi and the kubelet evicted the pod. Keep the
-  # store on scratch there. pnpm then copies into node_modules instead of
-  # hardlinking (about 3.6GiB, still inside the checkout's budget).
+  # scratch volume. A store restored from a stale pin holds the old packages
+  # and pnpm fetches the PR's own on top; with the Rust release build that
+  # pushed the checkout past 10Gi and the kubelet evicted the pod (APP-1766).
+  # Keep such a store on scratch; pnpm then copies into node_modules (about
+  # 3.6GiB) instead of hardlinking. With a current pin the store is exact (or
+  # a fresh registry install when niks3 lacks it), about the size of those
+  # copies, so put it in the checkout and let pnpm hardlink: that saves
+  # writing 3.6GiB of node_modules on every run (APP-6685).
   if $fhs_ci; then
-    default_store_dir=/tmp/ci-pnpm-store
+    if .xlab/pnpm_cache.sh check-fresh 2>/dev/null; then
+      default_store_dir=$PWD/.xlab/.cache/pnpm-store
+    else
+      default_store_dir=/tmp/ci-pnpm-store
+    fi
   else
     default_store_dir=$PWD/.xlab/.cache/pnpm-store
   fi
@@ -555,7 +578,11 @@ partition_changed_tests() {
     # runner.
     case $file in
       packages/paperclip-runner/*)
-        runner_pkg_tests+=("${file#packages/paperclip-runner/}")
+        if [[ "$file" == *.mjs ]] && grep -qE "from ['\"]node:test['\"]" "$file"; then
+          root_node_tests+=("$file")
+        else
+          runner_pkg_tests+=("${file#packages/paperclip-runner/}")
+        fi
         continue
         ;;
       tests/runner-e2e/*)
@@ -755,12 +782,20 @@ run_scoped_static_and_build() {
 
   if $run_static; then
     if [ ${#tc_packages[@]} -gt 0 ]; then
-      if [ "$mode" = parallel ] && [ -n "$server_fast_typecheck_cmd" ]; then
-        local other_tc_filters=() has_server_tc=false pkg
+      local has_server_tc=false pkg
+      for pkg in "${tc_packages[@]}"; do
+        if [ "$pkg" = "@paperclipai/server" ]; then
+          has_server_tc=true
+          break
+        fi
+      done
+      if $has_server_tc && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x .xlab/typecheck_cache.sh ]; then
+        XLAB_TYPECHECK_CACHE_LOCAL_SAVE=0 .xlab/typecheck_cache.sh restore --fallback-ok --base "${diff_base:-HEAD}" || true
+      fi
+      if $has_server_tc && [ -n "$server_fast_typecheck_cmd" ] && [ "$needs_plugin_sdk_deps" = true ] && [ "$needs_runner_ts_deps" = true ] && [ "$needs_runner_rust" != true ]; then
+        local other_tc_filters=()
         for pkg in "${tc_packages[@]}"; do
-          if [ "$pkg" = "@paperclipai/server" ]; then
-            has_server_tc=true
-          else
+          if [ "$pkg" != "@paperclipai/server" ]; then
             other_tc_filters+=(--filter "$pkg")
           fi
         done
@@ -770,14 +805,12 @@ run_scoped_static_and_build() {
             rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
           }
         fi
-        if $has_server_tc; then
-          step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
-            bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
-            rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
-          }
-        fi
+        step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+          bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
+          rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
+        }
       else
-        local tc_filters=() pkg
+        local tc_filters=()
         for pkg in "${tc_packages[@]}"; do
           tc_filters+=(--filter "$pkg")
         done
@@ -949,6 +982,9 @@ if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
   done
 else
   if $run_static; then
+    if [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x .xlab/typecheck_cache.sh ]; then
+      XLAB_TYPECHECK_CACHE_LOCAL_SAVE=0 .xlab/typecheck_cache.sh restore --fallback-ok --base "${diff_base:-HEAD}" || true
+    fi
     step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
       pnpm -r --workspace-concurrency="$workspace_concurrency" typecheck
   fi

@@ -75,6 +75,11 @@ follow-up to offer it.
    When a test fails only in our CI, fix that environment first.
    A PR stacked on another PR's branch gets both checks too, run against
    `xlab`: it is tested as the whole stack it would bring in.
+   If the target has advanced, Tekton constructs an offline merge in its
+   disposable checkout. It logs the reviewed head, fetched target and tested
+   tree. Conflicts fail before Nix. The fork guard still examines the original
+   commit history. A later target move requires a fresh check on the combined
+   tree. Only the post-merge full suite qualifies a release.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
@@ -234,6 +239,15 @@ endpoint line has day `1`). The run:
    trial-merges the commit into `xlab` and opens the PR into `xlab`, labelled
    `upstream` plus `needs-review: db-migration`, `needs-review: conflict`
    and/or `needs-review: ci-config`.
+
+Keep the checkpoint limited to the upstream merge and required compatibility
+work. Explain each additional product commit with an `Intake-Compatibility:`
+Git trailer naming the upstream change it repairs. The trusted guard excludes
+commits already in the target or upstream, rejects folded feature commits and
+checks for the trailer. Review the merge resolution itself for hidden additions.
+Run `/test-full` on that isolated head before landing it. After merge, qualify
+the checkpoint on `xlab` before bringing discretionary work into the release.
+If the baseline fails, land fixes separately and qualify the corrected SHA.
 
 The PR body is the **factual intake report**. It covers:
 
@@ -471,10 +485,22 @@ What it does, so nobody has to:
 - Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
   from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
   never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
-  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
-  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
-  cache miss or unreachable `niks3` logs one line and falls back to plain
-  `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`; in
+  Tekton, where the checkout volume is only 10Gi, it uses `/tmp/ci-pnpm-store`
+  instead when the pin is stale, at the cost of copying `node_modules` rather
+  than hard-linking it). Any cache miss or unreachable `niks3` logs one line
+  and falls back to plain `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass
+  the restore step.
+- The store is the one pinned in `.xlab/pnpm-deps.json`, and
+  `devshell-cache` builds and publishes it only while that pin matches
+  `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, the `package.json` files
+  and `patches/`. A pull request that changes any of them must refresh the
+  pin in the same change: `test-affected` (and `.xlab/dev.sh pr-check`) fail
+  with `STALE PIN` otherwise, and `test-affected` prints the refreshed file
+  to commit. Where `/nix` has 12 GiB free you can write it yourself with
+  `.xlab/pnpm_cache.sh compute-hash --write` (about 4 minutes). Until the
+  change merges and `devshell-cache` publishes the new store, its own runs
+  install from the registry.
 - Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of
   `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
   `patches/` changed since the last install in this checkout, whether the
@@ -487,6 +513,15 @@ What it does, so nobody has to:
 - Links the toolchain's `libstdc++` beside embedded Postgres' bundled ICU, as
   `ci.sh` does. Agent images ship nix-ld at the FHS loader path, so the
   Postgres binaries start as an ordinary user.
+- Restores the per-base-commit server TypeScript layer cache
+  (`server/node_modules/.cache/paperclip-typecheck/`, `.tsbuildinfo` + `dts/`
+  declarations, ~2.8 MiB zstd-compressed) from local cache or niks3 via
+  `.xlab/typecheck_cache.sh restore --fallback-ok` (substitute-only, walking up
+  to 10 first-parent ancestors of the merge base; set `XLAB_TYPECHECK_CACHE=0`
+  to bypass), skips the duplicate `@paperclipai/paperclip-runner
+  build:typescript` when `pr-check` prep just built it, and runs
+  `server/scripts/typecheck-layers.mjs --checkers 2` when cgroup memory is
+  `>= 10 GiB` (keeping `--singleThreaded` below 10 GiB; APP-4905).
 - Runs tests and typechecks with a clean environment (toolchain, cache and
   locale variables only), as on upstream's runners. Agent sandboxes export
   provider variables set to empty strings (`OPENAI_BASE_URL=` makes

@@ -367,6 +367,34 @@ class ForkGuardTest(unittest.TestCase):
         name = f"master@{self.unreleased()[:12]}"
         self.assertIn(f"upstream intake of {name}; no patch record is required", result.stdout)
 
+    def test_checkpoint_with_feature_and_patch_record_fails(self):
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        self.write(self.fork, "src/feature.ts", "export const feature = 1;")
+        self.record("feature")
+        self.commit(self.fork, "feat(APP-999): add independent functionality")
+        self.assertFails(self.check(), "intake scope", "land features separately")
+
+    def test_checkpoint_only_requires_explanation_for_local_product_changes(self):
+        git(self.fork, "merge", "--quiet", "--no-edit", self.unreleased())
+        self.write(self.fork, ".xlab/upstream-checkpoint.json", "{}")
+        self.commit(self.fork, "record checkpoint")
+        self.assertPasses(self.check())
+        self.write(self.fork, "src/app.ts", "export const a = 2;")
+        self.commit(self.fork, "fix: adapt interface")
+        self.assertFails(self.check(), "intake scope", "Intake-Compatibility:")
+        git(self.fork, "commit", "--amend", "--quiet", "-m", "fix: adapt interface",
+            "-m", "Intake-Compatibility: upstream no longer supports the previous interface")
+        self.assertPasses(self.check())
+
+    def test_feature_already_on_target_is_not_a_folded_feature(self):
+        git(self.fork, "switch", "-q", "xlab")
+        self.write(self.fork, "src/current.ts", "export const current = 1;")
+        self.commit(self.fork, "feat: previously integrated")
+        git(self.fork, "switch", "-q", "pr")
+        git(self.fork, "merge", "-q", "--ff-only", "xlab")
+        git(self.fork, "merge", "-q", "--no-edit", self.unreleased())
+        self.assertPasses(self.check())
+
     def test_bare_checkpoint_branch_as_intake_passes(self):
         # Like the intake's intake/checkpoint-YYYYMMDD PR head: the commit itself.
         git(self.fork, "checkout", "--quiet", "-B", "pr", self.unreleased())

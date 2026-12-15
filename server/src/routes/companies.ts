@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { createHash, randomUUID } from "node:crypto";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
@@ -532,6 +533,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       sharedOnly: parseBooleanQuery(req.query.sharedOnly),
       includePayload: parseBooleanQuery(req.query.includePayload),
     });
+    describeDownload(res, { objectCount: traces.length });
     res.json(traces);
   });
 

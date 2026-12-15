@@ -101,14 +101,49 @@ const support = await getEmbeddedPostgresTestSupport();
   const createQuestion = (input = providerQuestion()) => issueThreadInteractionService(db).create({ id: issueId, companyId }, input, { agentId, runId: claims.run_id });
 
   describe("GitHub tool request (connection_intent without purpose)", () => {
-    it("still creates the card when GitHub really is not connected", async () => {
-      for (const state of ["not_applicable", "unavailable"] as const) {
-        githubApp = state;
+    it("still creates the card when the company has no operator GitHub App", async () => {
+      for (const toolNames of [undefined, ["create_pull_request"]]) {
         await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
-        const result = await connectionIntentService(db).request(claims, "github");
+        const result = await connectionIntentService(db).request(claims, "github", toolNames ? { toolNames } : {});
         expect(result).toMatchObject({ state: "needs_user_action", service: "github" });
         expect(await cards()).toHaveLength(1);
       }
+      expect(await suppressed()).toHaveLength(0);
+    });
+
+    // APP-5696 (APP-4579, APP-4606): a company that manages GitHub through its
+    // operator App must never get a board card asking for a personal token.
+    for (const state of ["available", "unavailable"] as const) {
+      for (const toolNames of [undefined, ["create_pull_request"]]) {
+        it(`never asks the board for a personal GitHub token when the App is configured (token ${state}${toolNames ? ", with toolNames" : ""})`, async () => {
+          githubApp = state;
+          const result = await connectionIntentService(db).request(claims, "github", toolNames ? { toolNames } : {});
+          expect(result).toMatchObject({ state: "ready", service: "github", connectionId: null, interactionId: null });
+          expect(result.instruction).toContain("operator GitHub App");
+          expect(result.instruction).toContain("personal GitHub access token (PAT)");
+          expect(result.instruction).toContain("block this task on a tooling issue");
+          if (state === "unavailable") expect(result.instruction).toContain("could not issue an installation token");
+          expect(await cards()).toHaveLength(0);
+          expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "github", runtimeAccess: "github_app",
+            githubAppTokenAvailable: state === "available",
+            reason: state === "available" ? "provider_already_connected" : "operator_github_app_managed" });
+        });
+      }
+    }
+
+    it("refuses a GitHub provider-choice question while the App is configured, even if it cannot mint a token", async () => {
+      githubApp = "unavailable";
+      await expect(createQuestion(providerQuestion("github"))).rejects.toMatchObject({ status: 409,
+        details: { code: "interaction_provider_already_connected", serviceSlug: "github" } });
+      expect(await cards()).toHaveLength(0);
+      expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "github", runtimeAccess: "github_app" });
+    });
+
+    it("does not suppress the card when the App source reports no App for this company", async () => {
+      setRuntimeProviderAccessDepsForTests({
+        githubApp: { configured: () => false, resolve: async () => ({ status: "unavailable", error: "GitHub Apps file is invalid" }) },
+      });
+      expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "needs_user_action" });
       expect(await suppressed()).toHaveLength(0);
     });
 
@@ -122,8 +157,12 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "github", runtimeAccess: "github_app", reason: "provider_already_connected" });
     });
 
+    // A card created before the company configured its App (or before this
+    // release) is retired once the App issues a token.
+    const pendingGitHubCard = async () => (await connectionIntentService(db).request(claims, "github")).interactionId!;
+
     it("retires a pending card once GitHub works and wakes the agent once", async () => {
-      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      const interactionId = await pendingGitHubCard();
       await satisfiedConnectionIntentService(db).sweepPending();
       expect((await cards())[0]!.status).toBe("pending");
 
@@ -148,7 +187,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
 
     it("does not wake the agent if the access disappeared before delivery", async () => {
-      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      const interactionId = await pendingGitHubCard();
       githubApp = "available";
       await satisfiedConnectionIntentService(db).sweepPending();
       githubApp = "unavailable";

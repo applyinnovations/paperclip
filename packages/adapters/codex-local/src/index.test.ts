@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   CODEX_CHATGPT_MODEL_REJECTION_RE,
+  CODEX_CYBER_ACCESS_PROGRAMS,
   CODEX_LOCAL_COMPATIBILITY_FALLBACK_MODEL,
   codexChatGptRetirementForModel,
   codexCliVersionAtLeast,
   codexLocalReasoningEffortsForModel,
   DEFAULT_CODEX_LOCAL_MODEL,
+  isCodexCyberAccessProgram,
   isCodexLocalFastModeSupported,
   minimumCodexCliVersionForModel,
   models,
@@ -192,5 +194,15 @@ describe("codex local adapter metadata", () => {
     expect(normalizeCodexModel("future-model")).toBe("future-model");
     expect(normalizeCodexModel("")).toBe("");
     expect(normalizeCodexModel(null)).toBe("");
+  });
+
+  it("recognizes valid Codex cyber access programs and rejects unknown values", () => {
+    expect(CODEX_CYBER_ACCESS_PROGRAMS).toEqual(["standard", "daybreakBlue", "daybreakRed"]);
+    for (const value of CODEX_CYBER_ACCESS_PROGRAMS) {
+      expect(isCodexCyberAccessProgram(value)).toBe(true);
+    }
+    for (const invalid of ["", "daybreak", "daybreak_blue", "blue", true, null, undefined]) {
+      expect(isCodexCyberAccessProgram(invalid)).toBe(false);
+    }
   });
 });

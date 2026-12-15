@@ -78,7 +78,7 @@ import { lockToolConnectionRuntimeInputs, toolAccessService } from "./tool-acces
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { captureRunIdentity } from "./run-identity.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
-import { findRuntimeProviderAccess, runtimeProviderAccessInstruction } from "./runtime-provider-access.js";
+import { findOperatorGitHubAppRoute, findRuntimeProviderAccess, operatorGitHubAppInstruction, runtimeProviderAccessInstruction } from "./runtime-provider-access.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 
 type ConnectionRunClaims = Pick<RuntimeToolsTokenClaims, "sub" | "company_id" | "run_id" | "responsible_user_id">;
@@ -375,6 +375,42 @@ export function connectionIntentService(db: Db) {
     const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
     const binding = saved ?? options.fallback;
     return binding && aiBindingMatchesService(binding.provider, serviceSlug) ? { agent, binding, adapterConfig: agent.adapterConfig, requiresAdoption: !saved } : null;
+  }
+
+  /** The agent an AI card repairs, including a legacy agent whose failed run implies its binding. */
+  async function managedAgentForAiIntent(
+    companyId: string,
+    payload: { requestingAgentId: string; agentSetup?: true; agentSetupOperationId?: string },
+    sourceRunId: string | null | undefined,
+    serviceSlug: string,
+    client = db,
+  ) {
+    const managed = await managedAgent(companyId, payload.requestingAgentId, serviceSlug, { sourceRunId, agentSetup: payload.agentSetup, agentSetupOperationId: payload.agentSetupOperationId }, client);
+    if (managed || !sourceRunId) return managed;
+    const [source] = await client.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, payload.requestingAgentId),
+    ));
+    const [agent] = await client.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, companyId)));
+    if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection && agent && !agent.runtimeConfig.aiConnection) {
+      return managedAgent(companyId, agent.id, serviceSlug, { fallback: aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, source) }, client);
+    }
+    return null;
+  }
+
+  /**
+   * A pending AI card the agent's current AI configuration no longer serves:
+   * opening or completing it fails with "The agent’s AI configuration changed".
+   * A card whose run is still live is left alone, because that run's own
+   * failure can still make the card's implied binding apply.
+   */
+  async function aiIntentIsSuperseded(companyId: string, intent: { payload: unknown; sourceRunId?: string | null }, client = db) {
+    const payload = connectionIntentPayloadSchema.safeParse(intent.payload).data;
+    if (payload?.purpose !== "ai") return false;
+    const [source] = intent.sourceRunId ? await client.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, companyId),
+    )) : [];
+    if (!payload.agentSetup && source && ["queued", "scheduled_retry", "running"].includes(source.status)) return false;
+    return !await managedAgentForAiIntent(companyId, payload, intent.sourceRunId, intentCatalogSlug(payload), client);
   }
 
   async function usableConnectionForAgent(input: {
@@ -868,6 +904,10 @@ export function connectionIntentService(db: Db) {
       responsibleUserId: run.responsibleUserId, runId: run.id });
     // Search stays read-only; creating the question is what gets refused and logged.
     if (runtime) return { version: 1, query, results: [], instruction: runtimeProviderAccessInstruction(runtime, targetName) };
+    // A company that manages GitHub through its operator App never gets a provider choice for it.
+    const githubApp = targetService === "github" ? await findOperatorGitHubAppRoute(db, { companyId: run.companyId, agentId: agent.id,
+      responsibleUserId: run.responsibleUserId, runId: run.id }) : null;
+    if (githubApp) return { version: 1, query, results: [], instruction: operatorGitHubAppInstruction(githubApp, targetName) };
     const question = aggregatorProviderQuestion(targetService, targetName, alternatives);
     const latest = previous[0];
     if (latest && (latest.status === "pending" || !options.retryProviderChoice)) {
@@ -1110,6 +1150,26 @@ export function connectionIntentService(db: Db) {
     // example Grafana) are already connected without a tool connection row. A
     // card would ask the board to connect something that works; the agent's
     // failure is a runtime, MCP or credential fault instead.
+    if (!options.purpose && !accessRequest && !options.connectionId) {
+      const target = upstreamService ?? { slug: app.slug, name: app.name };
+      // A company that manages GitHub through its operator App never asks the
+      // board for a personal token, whatever tools were named and even while
+      // the App cannot mint a token: that is a sandbox tooling fault.
+      const githubApp = target.slug === "github" ? await findOperatorGitHubAppRoute(db, { companyId: context.run.companyId,
+        agentId: context.agent.id, responsibleUserId: context.run.responsibleUserId, runId: context.run.id }) : null;
+      if (githubApp) {
+        await logActivity(db, {
+          companyId: context.run.companyId, actorType: "agent", actorId: context.agent.id,
+          agentId: context.agent.id, runId: context.run.id,
+          action: "connection.request_suppressed", entityType: "issue", entityId: context.issue.id,
+          details: { serviceSlug: target.slug, requestedService: app.slug, runtimeAccess: "github_app",
+            githubAppTokenAvailable: githubApp.tokenAvailable, ...(options.toolNames?.length ? { toolNames: options.toolNames.slice(0, 20) } : {}),
+            reason: githubApp.tokenAvailable ? "provider_already_connected" : "operator_github_app_managed" },
+        });
+        return { version: 1, service: app.slug, state: "ready", connectionId: null, interactionId: null,
+          instruction: operatorGitHubAppInstruction(githubApp, target.name) };
+      }
+    }
     if (!options.purpose && !accessRequest && !options.connectionId && !options.toolNames?.length) {
       const target = upstreamService ?? { slug: app.slug, name: app.name };
       const runtime = await findRuntimeProviderAccess(db, { companyId: context.run.companyId, agentId: context.agent.id, serviceSlug: target.slug,
@@ -1258,17 +1318,7 @@ export function connectionIntentService(db: Db) {
           readyConnectionId: inboxes.find(inbox => inbox.id === interactionId)?.connectionId ?? null },
       };
     }
-    let managed = payload.purpose === "ai" ? await managedAgent(loaded.issue.companyId, payload.requestingAgentId, app.slug, { sourceRunId: loaded.interaction.sourceRunId, agentSetup: payload.agentSetup, agentSetupOperationId: payload.agentSetupOperationId }) : null;
-    if (payload.purpose === "ai" && !managed) {
-      const [source] = await db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, loaded.interaction.sourceRunId!), eq(heartbeatRuns.companyId, loaded.issue.companyId),
-        eq(heartbeatRuns.agentId, payload.requestingAgentId),
-      ));
-      const [agent] = await db.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId)));
-      if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection && agent && !agent.runtimeConfig.aiConnection) {
-        managed = await managedAgent(loaded.issue.companyId, agent.id, app.slug, { fallback: aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, source) });
-      }
-    }
+    const managed = payload.purpose === "ai" ? await managedAgentForAiIntent(loaded.issue.companyId, payload, loaded.interaction.sourceRunId, app.slug) : null;
     if (payload.purpose === "ai" && !managed) throw conflict("The agent’s AI configuration changed. Start a new execution.");
     const inventory = await connectionInventory(loaded.issue.companyId);
     let usableAiConnection = managed ? await usableConnectionForAgent({
@@ -1664,6 +1714,7 @@ export function connectionIntentService(db: Db) {
       const saved = aiConnectionBindingSchema.safeParse(agent?.runtimeConfig.aiConnection).data;
       return !!saved && !aiBindingMatchesService(saved.provider, serviceSlug);
     },
+    aiIntentIsSuperseded,
     search,
     request,
     requestChatHandoff,

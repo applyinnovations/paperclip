@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   DEDICATED_CONNECTION_IDLE_MAX,
+  DEFAULT_DEDICATED_DB_APPLICATION_NAME,
   closeDedicatedDbConnections,
   createDb,
   withDedicatedDbConnection,
@@ -10,7 +11,6 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./test-embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
-const APPLICATION_NAME = "paperclip-workspace-finalization-lock";
 
 type Session = { pid: number; backendStart: string };
 
@@ -59,9 +59,22 @@ describe.skipIf(!support.supported)("withDedicatedDbConnection connection reuse"
 
   async function openDedicatedSessions(): Promise<Session[]> {
     const rows = await observer.execute<{ pid: number; backend_start: string }>(sql`select pid, backend_start::text as backend_start
-      from pg_stat_activity where application_name = ${APPLICATION_NAME} and datname = current_database()`);
+      from pg_stat_activity where application_name = ${DEFAULT_DEDICATED_DB_APPLICATION_NAME} and datname = current_database()`);
     return rows.map(row => ({ pid: Number(row.pid), backendStart: String(row.backend_start) }));
   }
+
+  it("labels each checkout and clears its name before reusing the same backend", async () => {
+    const db = owner();
+    const inspect = (connection: Db) => connection.$client`select pg_backend_pid() as pid, current_setting('application_name') as name`;
+    const [first] = await withDedicatedDbConnection(db, inspect, { applicationName: "paperclip-workspace-source-lock" });
+    expect(first!.name).toBe("paperclip-workspace-source-lock");
+    const [idle] = await observer.$client`select application_name from pg_stat_activity where pid = ${first!.pid}`;
+    expect(idle!.application_name).toBe(DEFAULT_DEDICATED_DB_APPLICATION_NAME);
+    const [next] = await withDedicatedDbConnection(db, inspect, { applicationName: "paperclip-workspace-finalization-lock" });
+    expect(next).toMatchObject({ pid: first!.pid, name: "paperclip-workspace-finalization-lock" });
+    const [last] = await withDedicatedDbConnection(db, inspect);
+    expect(last).toMatchObject({ pid: first!.pid, name: DEFAULT_DEDICATED_DB_APPLICATION_NAME });
+  });
 
   it("reuses a bounded set of physical connections across 200 sequential calls", async () => {
     const db = owner();

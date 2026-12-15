@@ -57,8 +57,35 @@ function overage(input: Partial<AiConnectionUsageOverage>): AiConnectionUsageOve
   };
 }
 
+export interface UsageCheckDiagnostics {
+  httpStatus?: number | null;
+  retryAfterMs?: number | null;
+  causeName?: string | null;
+  causeCode?: string | null;
+}
+
+// Both fields can contain arbitrary provider text. Only emit known constants.
+const safeNames = new Set(["Error", "TypeError", "SyntaxError", "RangeError", "TimeoutError", "AbortError", "AggregateError"]);
+const safeCodes = new Set([
+  "ABORT_ERR", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH",
+  "EPIPE", "ENOTFOUND", "EAI_AGAIN", "EACCES", "ENOENT", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "CERT_HAS_EXPIRED",
+]);
+
+export function usageErrorDiagnostics(error: unknown) {
+  const { name, code, cause } = object(error);
+  // Node fetch wraps network errors in a TypeError.
+  const causeCode = [code, object(cause).code].find((value): value is string =>
+    typeof value === "string" && safeCodes.has(value));
+  return { causeName: typeof name === "string" && safeNames.has(name) ? name : null, causeCode: causeCode ?? null };
+}
+
 class ProbeFailure extends Error {
-  constructor(readonly code: NonNullable<AiConnectionUsage["errorCode"]>, readonly retryAfterMs: number | null = null) { super(code); }
+  constructor(
+    readonly code: NonNullable<AiConnectionUsage["errorCode"]>,
+    readonly retryAfterMs: number | null = null,
+    readonly httpStatus: number | null = null,
+  ) { super(code); }
 }
 
 /** Reads `Retry-After` as delta-seconds or an HTTP-date; null when absent or unusable. */
@@ -101,11 +128,11 @@ export async function readUsage(url: string, headers: Record<string, string>, re
     headers, redirect: "error", signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
     // 429 throttles this check only; it says nothing about the account's own limits.
-    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")));
+    if (response.status === 429) throw new ProbeFailure("rate_limited", parseRetryAfter(response.headers.get("retry-after")), response.status);
     throw new ProbeFailure(response.status === 401 ? "authentication_required"
-      : response.status === 403 ? "permission_denied" : "provider_unavailable");
+      : response.status === 403 ? "permission_denied" : "provider_unavailable", null, response.status);
   }
   return readJsonBody(response);
 }
@@ -201,12 +228,12 @@ export async function probeAiConnectionUsage(
   return (await probeAiConnectionUsageDetailed(metadata, credential, options)).usage;
 }
 
-/** Like probeAiConnectionUsage, plus the provider's raw Retry-After hint for the cache. */
+/** Like probeAiConnectionUsage, plus internal diagnostics and the retry hint for the cache. */
 export async function probeAiConnectionUsageDetailed(
   metadata: AiConnectionMetadata,
   credential: string,
   options: { request?: typeof fetch; signal?: AbortSignal } = {},
-): Promise<{ usage: ProbeResult; retryAfterMs: number | null }> {
+): Promise<UsageCheckDiagnostics & { usage: ProbeResult; retryAfterMs: number | null }> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
   if (metadata.provider === "github" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
     return { usage: { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported }, retryAfterMs: null };
@@ -237,6 +264,7 @@ export async function probeAiConnectionUsageDetailed(
     const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
     return {
       usage: { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] },
+      ...(error instanceof ProbeFailure ? { httpStatus: error.httpStatus } : usageErrorDiagnostics(error)),
       retryAfterMs: error instanceof ProbeFailure ? error.retryAfterMs : null,
     };
   }

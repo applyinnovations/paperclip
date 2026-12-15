@@ -181,12 +181,15 @@ describe("session fingerprint keeps sessions across non-thread changes", () => {
     expect(await freshness(next)).toMatchObject({ reset: false, changedCategories: [] });
   });
 
-  it("drops Codex-only search for another provider but keeps it for Codex", async () => {
+  it.each([
+    { key: "search", value: false },
+    { key: "cyberAccessProgram", value: "standard" },
+  ])("drops $key for another provider but keeps it for Codex", async ({ key, value }) => {
     const opencode = { provider: "opencode", opencodePermissionMode: "allow" };
     const saved = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig(opencode) });
-    const next = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig({ ...opencode, search: false }) });
+    const next = await buildEffectiveRunSessionConfigMetadata({ ...baseInput, ...withAdapterConfig({ ...opencode, [key]: value }) });
     expect(next.fingerprint).toBe(saved.fingerprint);
-    expect((await freshness(withAdapterConfig({ search: false }))).reset).toBe(true);
+    expect((await freshness(withAdapterConfig({ [key]: value }))).reset).toBe(true);
   });
 });
 

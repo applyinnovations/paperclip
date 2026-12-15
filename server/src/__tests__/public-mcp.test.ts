@@ -1,3 +1,4 @@
+import { captureDownload } from "./capture-download.js";
 import { applyPendingMigrations } from "@paperclipai/db";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -942,7 +943,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const args = { taskId: f.issue.id, requestId: randomUUID(), filename: "demo.mp4", contentType: "video/mp4", byteSize: bytes.length, sha256 };
       const prepared = await f.call("paperclip_get_upload_url", args);
       const url = new URL(prepared.url as string);
-      const app = express(); app.use(f.transfers.router);
+      const app = express(); app.use((await import("../middleware/download-audit.js")).downloadAuditRoutes());
+      app.use(f.transfers.router);
       const put = (body = bytes) => request(app).put(url.pathname + url.search).set("Content-Type", args.contentType).send(body);
       const responses = await Promise.all([put(), put()]);
       expect(responses.map(v => v.status)).toEqual([200, 200]);
@@ -954,8 +956,13 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       expect((await put(Buffer.from("conflicting bytes"))).status).toBe(403);
       const download = await f.call("paperclip_get_download_url", { attachmentId: attachment.id });
       const downloadUrl = new URL(download.url as string);
+      const checkDownload = await captureDownload();
       const content = await request(app).get(downloadUrl.pathname + downloadUrl.search).buffer(true);
       expect(content.status).toBe(200);
+      checkDownload({
+        objectType: "mcp_file", objectId: attachment.id, companyId: f.company.id, issueId: f.issue.id,
+        actorType: "mcp", actorId: f.actor.userId, bytes: bytes.length,
+      }, [downloadUrl.searchParams.get("ticket")!, args.filename, bytes.toString("base64")]);
       expect(createHash("sha256").update(content.body as Buffer).digest("hex")).toBe(sha256);
       const tickets = await db.select().from(mcpFileTickets).where(eq(mcpFileTickets.grantId, (await oauth.authenticate(f.tokens.access_token)).grant.id));
       expect(JSON.stringify(tickets)).not.toContain(url.searchParams.get("ticket"));
@@ -964,7 +971,13 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const other = await fixture();
       await expect(createPublicMcpExecutor(db, oauth, f.dispatch, f.transfers)(other.tokens.access_token, "paperclip_get_download_url", { companyId: other.company.id, attachmentId: attachment.id })).rejects.toThrow();
       await oauth.revokeConnection((await oauth.authenticate(f.tokens.access_token)).grant.id, f.actor.userId!);
-      expect((await request(app).get(downloadUrl.pathname + downloadUrl.search)).status).not.toBe(200);
+      const warn = vi.spyOn((await import("../middleware/logger.js")).logger, "warn");
+      const revoked = await request(app).get(downloadUrl.pathname + downloadUrl.search);
+      expect(revoked.status).not.toBe(200);
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        outcome: "denied", status: revoked.status, objectId: attachment.id, companyId: f.company.id, bytes: 0,
+      }), "download audited");
+      warn.mockRestore();
       expect((await put()).status).not.toBe(200);
     } finally { await f.cleanup(); }
   });
@@ -1195,8 +1208,23 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const rpc = (method: string, params?: unknown) => request(app).post("/mcp/paperclip").timeout({ response: 5000, deadline: 7000 }).set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream").send({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) });
     expect((await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } })).body.result.serverInfo.name).toBe("paperclip");
     const catalog = await rpc("tools/list");
+    expect(catalog.body.error).toBeUndefined();
     expect(catalog.body.result.tools).toHaveLength(publicMcpCapabilities.length);
     expect(catalog.body.result.tools.find((t: { name: string }) => t.name === "paperclip_create_task").annotations.readOnlyHint).toBe(false);
+    const block = catalog.body.result.tools.find((t: { name: string }) => t.name === "paperclip_block_task");
+    // Monitor timestamps are normalized after parsing. Both catalogs must still describe the input.
+    expect(block.inputSchema.properties.unblockDescriptor.properties.wakeTarget.oneOf).toContainEqual(
+      expect.objectContaining({
+        properties: expect.objectContaining({ nextCheckAt: expect.objectContaining({ type: "string", format: "date-time" }) }),
+      }),
+    );
+    const search = await rpc("tools/call", {
+      name: "paperclip_search_api", arguments: { companyId: f.company.id, query: block.name },
+    });
+    expect(search.body.result.isError).toBe(false);
+    expect(search.body.result.structuredContent.operations).toContainEqual(
+      expect.objectContaining({ operationId: block.name, inputSchema: block.inputSchema }),
+    );
     const result = await rpc("tools/call", { name: "paperclip_list_agents", arguments: { companyId: f.company.id } });
     expect(JSON.stringify(result.body)).not.toContain("hidden");
     expect(result.body.result.structuredContent.agents[0].name).toBe("Engineer");
@@ -1398,7 +1426,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       .send({ jsonrpc: "2.0", id: 1, method, params: { ...params, ...extra } });
     expect((await rpc("server/discover")).body.result).toMatchObject({ resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, events: {} } });
     expect((await rpc("events/list")).body.result.events.map((e: { name: string }) => e.name)).toEqual(publicMcpEventDefinitions.map(e => e.name));
-    expect((await rpc("tools/list")).body.result.tools).toHaveLength(publicMcpCapabilities.length);
+    const catalog = await rpc("tools/list");
+    expect(catalog.body.error).toBeUndefined();
+    expect(catalog.body.result.tools).toHaveLength(publicMcpCapabilities.length);
     expect((await rpc("tools/call", { name: "paperclip_connection", arguments: {} }, { "Mcp-Name": "=?base64?cGFwZXJjbGlwX2Nvbm5lY3Rpb24=?=" })).body.result.structuredContent.companyId).toBe(f.company.id);
     expect((await rpc("events/list", {}, { "Mcp-Method": "tools/list" })).body.error.code).toBe(-32020);
     expect((await rpc("events/list", { _meta: {} })).body.error.code).toBe(-32602);

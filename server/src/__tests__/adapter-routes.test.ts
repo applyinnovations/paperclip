@@ -547,6 +547,11 @@ describe("adapter routes", () => {
         meta: { visibleWhen: { key: "provider", value: "codex" } },
       }),
       expect.objectContaining({
+        key: "cyberAccessProgram",
+        default: "",
+        meta: { visibleWhen: { key: "provider", value: "codex" } },
+      }),
+      expect.objectContaining({
         key: "opencodePermissionMode",
         default: "allow",
         meta: { visibleWhen: { key: "provider", value: "opencode" } },

@@ -24,6 +24,7 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { inboxDismissalRoutes } from "../routes/inbox-dismissals.js";
 import { inboxDismissalService } from "../services/inbox-dismissals.ts";
+import { publishLiveEvent } from "../services/live-events.js";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.ts";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
@@ -151,6 +152,7 @@ describeEmbeddedPostgres("inbox dismissals", () => {
     const agentResponse = await request(agentApp).get(`/api/companies/${companyId}/sidebar-badges`).expect(200);
     expect(agentResponse.body).toMatchObject({ inbox: 0, unreadIssueIds: [] });
     await db.insert(issueReadStates).values({ companyId, issueId, userId: "local-board", lastReadAt: replyAt });
+    publishLiveEvent({ companyId, type: "activity.logged", payload: { entityType: "issue", action: "issue.read_marked" } });
     const read = await request(app).get(`/api/companies/${companyId}/sidebar-badges`).expect(200);
     expect(read.body).toMatchObject({ inbox: 0, unreadIssueIds: [] });
   });

@@ -133,6 +133,8 @@
     "sampleBlockerIdentifier": null,
     "sampleStalledBlockerIdentifier": null,
     "blockingTreeLive": false,
+    "hasWakeTarget": false,
+    "wakeTargetKind": null,
     "directBlockerIssueId": null,
     "terminalBlockerIssueId": null,
     "terminalBlocker": null

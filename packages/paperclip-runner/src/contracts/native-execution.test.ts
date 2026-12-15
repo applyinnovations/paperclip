@@ -203,6 +203,24 @@ describe("NativeExecutionInputV1", () => {
     for (const webSearch of [true, false, "live", "cached", null]) {
       expect(() => parseNativeExecutionInput({ ...withEffort, provider: { ...withEffort.provider, webSearch } })).toThrow("webSearch");
     }
+    for (const cyberAccessProgram of ["standard", "daybreakBlue", "daybreakRed"] as const) {
+      const withCyber = parseNativeExecutionInput({
+        ...withEffort,
+        provider: { ...withEffort.provider, cyberAccessProgram },
+      });
+      expect(withCyber.provider).toHaveProperty("cyberAccessProgram", cyberAccessProgram);
+      expect(parseNativeExecutionInput(JSON.parse(JSON.stringify(withCyber)))).toEqual(withCyber);
+    }
+    for (const cyberAccessProgram of [true, false, "daybreak", "daybreak_blue", "", null]) {
+      expect(() => parseNativeExecutionInput({
+        ...withEffort,
+        provider: { ...withEffort.provider, cyberAccessProgram },
+      })).toThrow("cyberAccessProgram");
+    }
+    expect(() => parseNativeExecutionInput({
+      ...current,
+      provider: { kind: "codex", model: "gpt-6-sol", approvalPolicy: "on-request", cyberAccessProgram: "daybreakBlue" },
+    })).toThrow("input.provider");
 
     expect(() => parseNativeExecutionInput({
       ...withEffort,

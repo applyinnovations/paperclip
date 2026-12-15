@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { getCallSites } from "node:util";
 import path from "node:path";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
@@ -10,7 +11,7 @@ import { WorkspaceLockLeaseLost, withBoundedLockLease } from "./native-runtime/n
 import { WORKSPACE_SOURCE_KEY_LIMIT } from "./workspace-source-key-limit.js";
 import { logger } from "../middleware/logger.js";
 import {
-  beginWorkspaceSourceHolder, claimWorkspaceSourceHold, endWorkspaceSourceHolder,
+  type WorkspaceSourceHoldWrites, beginWorkspaceSourceHolder, claimWorkspaceSourceHold, endWorkspaceSourceHolder,
   markWorkspaceSourceHoldsLost, releaseWorkspaceSourceHolds,
 } from "./workspace-source-holds.js";
 
@@ -19,6 +20,9 @@ type SourceLockScope = {
   db: Db; companyId: string; keys: Set<string>; transaction: SourceTransaction | null; active: boolean;
   /** In-process gates this scope owns, released when the scope ends. */
   gates: string[];
+  stage: "gated" | "connecting" | "acquiring" | "leased" | "lost";
+  caller: string;
+  writes: WorkspaceSourceHoldWrites;
   /** Aborts when the scope's lease is lost; work under it must stop. */
   lease: AbortSignal | null;
   /** Set when the lease was lost. Work that outlives that is fenced: its
@@ -57,6 +61,23 @@ export function inWorkspaceSweep() { return sweepScope.getStore()?.active === tr
 
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
+
+async function claimHold(scope: SourceLockScope, key: string) {
+  // The advisory lock is ours; an earlier holder that lost it may still be
+  // running, and then the source is not.
+  assertActive(scope);
+  const claim = await claimWorkspaceSourceHold(key, scope.holderId, scope.writes);
+  assertActive(scope);
+  if (!claim.claimed) {
+    logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
+    throw new WorkspaceSourceQuarantined(key, claim.reason);
+  }
+  if (claim.tookOverFrom) {
+    logger.warn({ key, previous: claim.tookOverFrom, proof: claim.proof }, "workspace source hold taken over from a holder proven stopped");
+  }
+  if (!scope.holds.includes(key)) scope.holds.push(key);
+  scope.keys.add(key);
+}
 
 async function acquireQueuedSourceLocks(db: Db, transaction: SourceTransaction, keys: string[], wait: WorkspaceSourceLockWait) {
   wait.signal?.throwIfAborted();
@@ -133,7 +154,29 @@ function workspaceSourceLockIdleTimeoutMs() { return envMs("PAPERCLIP_WORKSPACE_
 // Postgres advisory locks are exclusive per transaction, so two scopes in one
 // process can never hold a key together. Queue them here first: a waiter then
 // holds no database connection, and only the gate owner reaches Postgres.
-type Gate = { owner: SourceLockScope; wake: Set<() => void> };
+type Gate = {
+  owner: SourceLockScope;
+  wake: Set<() => void>;
+  claimedAt: number;
+  warning: ReturnType<typeof setInterval>;
+};
+
+// Capture only a code location, never arguments or the full stack. Skip lock
+// wrappers (including AsyncLocalStorage.exit) to identify anonymous callers.
+function sourceLockCaller() {
+  const frame = getCallSites(10).find(site => site.scriptName && !site.scriptName.startsWith("node:")
+    && !/workspace-source-lock\.[jt]s$/.test(site.scriptName));
+  return frame ? `${path.basename(frame.scriptName)}:${frame.lineNumber} ${frame.functionName}`.trim() : "workspace_source";
+}
+
+function ownerDetails(scope: SourceLockScope) {
+  return { holderId: scope.holderId, caller: scope.caller, stage: scope.stage };
+}
+
+function assertActive(scope: SourceLockScope) {
+  if (!scope.active) throw scope.lost ?? new IsolatedRepositorySourceBusy("workspace_source_busy");
+}
+
 const gatesByDb = new WeakMap<Db, Map<string, Gate>>();
 
 function gatesFor(db: Db) {
@@ -143,10 +186,21 @@ function gatesFor(db: Db) {
 }
 
 function tryClaimGate(scope: SourceLockScope, key: string): Gate | null {
+  // A detached nested waiter can wake after its parent released all gates.
+  // Never attach another gate to a scope whose finally has already run.
+  assertActive(scope);
   const gates = gatesFor(scope.db);
   const gate = gates.get(key);
   if (gate) return gate.owner === scope ? null : gate;
-  gates.set(key, { owner: scope, wake: new Set() });
+  const claimedAt = performance.now();
+  const wake = new Set<() => void>();
+  const warning = setInterval(() => {
+    logger.warn({ key, ...ownerDetails(scope), heldMs: performance.now() - claimedAt, waiters: wake.size },
+      "workspace source gate held for a long time");
+  }, 5 * 60_000);
+  warning.unref?.();
+  gates.set(key, { owner: scope, wake, claimedAt, warning });
+  logger.debug({ key, ...ownerDetails(scope) }, "workspace source gate claimed");
   scope.gates.push(key);
   return null;
 }
@@ -177,12 +231,22 @@ export function workspaceSourceLockWaiters(db: Db): number {
   return waiting;
 }
 
+/** One live gate per key on this server database. No historical label values. */
+export function workspaceSourceGateStats(db: Db) {
+  const now = performance.now();
+  return Array.from(gatesFor(db), ([key, gate]) => ({
+    key, ageSeconds: (now - gate.claimedAt) / 1000, waiters: gate.wake.size,
+  }));
+}
+
 function releaseGates(scope: SourceLockScope) {
   const gates = gatesFor(scope.db);
   for (const key of scope.gates.splice(0)) {
     const gate = gates.get(key);
     if (gate?.owner !== scope) continue;
     gates.delete(key);
+    clearInterval(gate.warning);
+    logger.debug({ key, ...ownerDetails(scope), heldMs: performance.now() - gate.claimedAt }, "workspace source gate released");
     for (const wake of [...gate.wake]) wake();
   }
 }
@@ -288,18 +352,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
         }
         await transaction.execute(sql`select set_config('lock_timeout', ${previous?.lock_timeout ?? "0"}, true)`);
       }
-      // The advisory lock is ours; an earlier holder that lost it may still be
-      // running, and then the source is not.
-      const claim = await claimWorkspaceSourceHold(key, scope.holderId);
-      if (!claim.claimed) {
-        logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
-        throw new WorkspaceSourceQuarantined(key, claim.reason);
-      }
-      if (claim.tookOverFrom) {
-        logger.warn({ key, previous: claim.tookOverFrom, proof: claim.proof }, "workspace source hold taken over from a holder proven stopped");
-      }
-      if (!scope.holds.includes(key)) scope.holds.push(key);
-      scope.keys.add(key);
+      await claimHold(scope, key);
     }
   };
   const waited = async <R>(work: () => Promise<R>): Promise<R> => {
@@ -326,29 +379,48 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     const nonblocking = tryOnly || !onlyProjectKeys || alreadyHasProject;
     const transaction = held.transaction;
     await waited(async () => { await gate(held, nonblocking); await acquire(held, transaction, nonblocking); });
+    assertActive(held);
     return action(transaction);
   }
   const scope: SourceLockScope = {
     db, companyId: input.companyId, transaction: null, keys: new Set<string>(), active: true, gates: [], lease: null, lost: null, work: null,
+    caller: sourceLockCaller(), stage: "gated", writes: { cancelled: false, pending: new Set() },
     holderId: randomUUID(), holds: [], markingLost: null,
   };
   beginWorkspaceSourceHolder(scope.holderId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await waited(() => gate(scope, tryOnly));
-    return await withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
+    // Charge checkout, BEGIN, all advisory locks, filesystem holds and session
+    // setup to the original wait budget. Driver cancellation alone cannot
+    // settle an unresponsive checkout, so fail the caller independently.
+    const remaining = deadline.busyAt - Date.now();
+    if (remaining <= 0) throw busy();
+    scope.stage = "connecting";
+    const connectionAbort = new AbortController();
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = busy();
+        scope.active = false;
+        logger.warn({ keys, ...ownerDetails(scope), waitedMs: Date.now() - startedAt }, "workspace source acquisition timed out");
+        reject(error);
+        // Do not drop the advisory lock underneath an already submitted
+        // rename/unlink. A late filesystem completion could otherwise replace
+        // or delete the next owner's fence. The gate itself releases at once.
+        scope.writes.cancelled = true;
+        if (scope.writes.pending.size) {
+          void Promise.allSettled(scope.writes.pending).then(() => connectionAbort.abort(error));
+        } else connectionAbort.abort(error);
+      }, Math.min(remaining, 2_147_483_647));
+    });
+    const operation = withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
+      assertActive(scope);
+      scope.stage = "acquiring";
       scope.transaction = transaction;
       try {
         if (wait) {
           await waited(() => acquireQueuedSourceLocks(db, transaction, keys, wait));
-          for (const key of keys) {
-            const claim = await claimWorkspaceSourceHold(key, scope.holderId);
-            if (!claim.claimed) {
-              logger.warn({ key, reason: claim.reason, previous: claim.previous }, "workspace source is quarantined: an earlier holder lost its lock and has not stopped");
-              throw new WorkspaceSourceQuarantined(key, claim.reason);
-            }
-            if (!scope.holds.includes(key)) scope.holds.push(key);
-            scope.keys.add(key);
-          }
+          for (const key of keys) await claimHold(scope, key);
         } else {
           await waited(() => acquire(scope, transaction, tryOnly));
         }
@@ -363,15 +435,20 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
           ? Math.min(serverIdleMs, workspaceSourceLockIdleTimeoutMs()) : workspaceSourceLockIdleTimeoutMs();
         await transaction.execute(sql`select set_config('idle_in_transaction_session_timeout', ${`${idleTimeoutMs}ms`}, true),
           set_config('statement_timeout', ${`${maxHoldMs}ms`}, true)`);
+        assertActive(scope);
+        if (Date.now() >= deadline.busyAt) throw busy();
+        clearTimeout(timer);
+        scope.stage = "leased";
         const ancestry = [...(sourceLockAncestry.getStore() ?? []).filter(owner => owner.active), scope];
         return await withBoundedLockLease(transaction, idleTimeoutMs, signal => {
           scope.lease = signal;
           return scope.work = sourceLockAncestry.run(ancestry, () => sourceLocks.run(scope, () => action(transaction)));
         }, {
-          label: "workspace_source", details: { keys: [...scope.keys] }, maxHoldMs,
+          label: "workspace_source", details: { keys: [...scope.keys], ...ownerDetails(scope) }, maxHoldMs,
           onLost: async error => {
             // Fence first: nothing under this scope may join or assert it now.
             scope.lost = error;
+            scope.stage = "lost";
             scope.active = false;
             // Closing the socket makes Postgres roll back and drop the advisory
             // locks; queries the abandoned work still sends then fail. Its hold
@@ -383,14 +460,17 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
       } finally {
         // The work has stopped (or never started) and the advisory locks are
         // still held: drop the hold records before they are released.
-        if (!scope.lost) await releaseWorkspaceSourceHolds(scope.holds, scope.holderId);
+        scope.active = false;
+        if (!scope.lost) await releaseWorkspaceSourceHolds(scope.holds, scope.holderId, scope.writes);
       }
-    }), { applicationName: "paperclip-workspace-source-lock" });
+    }), { applicationName: "paperclip-workspace-source-lock", signal: connectionAbort.signal });
+    return await Promise.race([operation, expired]);
   } catch (error) {
     // Rolling back over the closed connection fails too; report the loss.
     if (scope.lost) throw scope.lost;
     throw error;
   } finally {
+    clearTimeout(timer);
     scope.active = false;
     if (scope.lost && scope.work) settleWhenStopped(scope, scope.work);
     else {
@@ -465,7 +545,9 @@ export async function retainCurrentWorkspaceSource(cwd: string): Promise<void> {
   const scope = heldScope();
   if (!scope) return;
   const identities = await workspaceSourceIdentities(scope.companyId, cwd);
-  await withWorkspaceSourceLocks(scope.db, { companyId: scope.companyId, ...identities }, async () => undefined, true);
+  // Foreground preparation can wait for its first project while holding the
+  // issue lock. The lock manager keeps sweeps and reverse ordering nonblocking.
+  await withWorkspaceSourceLocks(scope.db, { companyId: scope.companyId, ...identities }, async () => undefined);
 }
 
 export async function assertCurrentWorkspaceSourceHeld(cwd: string): Promise<void> {

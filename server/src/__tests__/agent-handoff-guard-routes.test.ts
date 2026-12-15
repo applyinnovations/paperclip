@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
@@ -32,6 +33,7 @@ describePostgres("agent hand-off guard: CI reruns never go to a user", () => {
       companyId, principalType: "user", principalId: boardUserId, status: "active", membershipRole: "owner",
     });
     await db.insert(agents).values({ id: agentId, companyId, name: "Engineer", role: "engineer", adapterType: "codex_local", status: "active" });
+    await grantTaskAssignment(db, companyId, agentId);
     await db.insert(issues).values({
       id: workId, companyId, title: "Build the feature", identifier: "HOG-1", issueNumber: 1, status: "in_progress", assigneeAgentId: agentId,
     });

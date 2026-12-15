@@ -30,6 +30,7 @@ import {
   type IssueStatus,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { logger } from "../middleware/logger.js";
 import { runAfterResponse } from "./run-after-response.js";
 import {
@@ -893,6 +894,7 @@ export async function getPendingExecutionStageApproval(
   stageId: string,
   readCondition?: SQL<boolean>,
 ): Promise<Approval | null> {
+  if (!isUuidShaped(issueId)) return null;
   const [row] = await db
     .select({ id: issues.id, companyId: issues.companyId })
     .from(issues)

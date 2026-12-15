@@ -1,3 +1,4 @@
+import { logger } from "../middleware/logger.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -1111,40 +1112,245 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(response.body.canManageConnections).toBe(manager);
   });
 
-  it("gates active Google reads behind the pilot and retains a count-only report when disabled", async () => {
-    const owner = "google-quota-owner";
+  it.each(["manual", "background"])("warns once per %s HTTP check across shared backoff hits", async checkKind => {
+    const key = "echoed-credential-secret";
+    const account = await service.save(companyId, "alice", {
+      provider: "openrouter", method: "api_key", ownership: "personal", name: "Quota " + checkKind,
+      apiKey: key, agentIds: [], allAgents: true,
+    }, key);
+    const target = (await service.listUsageTargets()).find(t => t.connectionId === account.connectionId)!;
+    const manual = () => service.probeUsage(companyId, "alice", account.connectionId, account.grantId);
+    const background = () => service.probeBackgroundUsageTarget(target);
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("Authorization: secret " + key, { status: 429, headers: { "Retry-After": "120" } }));
+    try {
+      const result = await (checkKind === "manual" ? manual() : background());
+      expect(result.errorCode).toBe("rate_limited");
+      expect(result).not.toHaveProperty("httpStatus");
+      await manual();
+      await background();
+      expect(request).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        provider: "openrouter", method: "api_key", companySlug: "ait", connectionId: account.connectionId,
+        grantId: account.grantId, checkKind, status: "error", errorCode: "rate_limited",
+        httpStatus: 429, retryAfterMs: 120000,
+      }), "AI usage check failed");
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Authorization|secret|@/);
+    } finally { request.mockRestore(); warn.mockRestore(); }
+  });
+
+  it("logs only safe fields for a failed live subscription read", async () => {
+    const owner = "quota-failure-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const account = await service.save(companyId, owner, { provider: "google", method: "subscription", ownership: "personal",
-      name: "Google quota", loginSessionId: "fixture", agentIds: [], allAgents: true }, "test-only", undefined, undefined, undefined, "a@example.test");
+    const account = await service.save(companyId, owner, {
+      provider: "openai", method: "subscription", ownership: "personal", name: "Failed quota",
+      loginSessionId: "fixture", agentIds: [], allAgents: true,
+    }, JSON.stringify({ tokens: { access_token: "read-secret", account_id: "failed-quota" } }));
+    const client = await liveCodexReader(account.grantId, owner);
+    client.read.mockRejectedValue(Object.assign(new Error("Authorization: secret owner@example.test"), {
+      code: "rate_limited", retryAfterMs: 45000,
+    }));
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const check = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
+      await check();
+      await check();
+      expect(client.read).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+        provider: "openai", method: "subscription", companySlug: "ait", connectionId: account.connectionId,
+        grantId: account.grantId, checkKind: "manual", status: "unavailable", errorCode: "rate_limited",
+        retryAfterMs: 45000, causeName: "Error",
+      }), "AI usage check failed");
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/Authorization|secret|@/);
+    } finally { client.release(); warn.mockRestore(); }
+  });
+
+  it.each(["personal", "shared"] as const)("limits the Google usage pilot to one owner-only %s grant", async ownership => {
+    const { aiConnectionUsageCache } = await import("../services/ai-connection-usage.js");
+    const owner = "google-quota-owner-" + ownership;
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "google", method: "subscription", ownership,
+      name: "Google quota " + ownership, loginSessionId: "fixture", agentIds: [], allAgents: true }, "test-only", undefined, undefined, undefined, "a@example.test");
+    const member = { companyId, grantId: account.grantId, subjectType: "user" as const, subjectId: owner };
+    if (ownership === "shared") await db.insert(connectionGrantMembers).values(member);
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
     const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
     const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
-    const read = vi.fn(async () => ({
+    const snapshot = () => ({
       schema: "paperclip.provider.rate_limits.v1" as const, provider: "google" as const,
       observedAt: new Date().toISOString(), credits: null, limitReached: null,
       windows: [{ id: "group.weekly", label: "Weekly", shortLabel: "Weekly", windowMinutes: null,
         usedPercent: null, remainingAmount: 3, resetsAt: null, status: null }],
-    }));
+    });
+    const read = vi.fn(async () => snapshot());
     const release = registerSubscriptionReader({ companyId, provider: "google",
       accountIdentity: `${grant.id}:${owner}:${secret.id}:${secret.aiSessionEpoch}` }, { readSubscriptionQuota: read });
     const check = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
     const pilot = process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
+    const previousScope = process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+    const scope = [companyId, account.connectionId, account.grantId].join(":");
+    const observe = aiConnectionUsageCache.observe.bind(aiConnectionUsageCache);
+    const cache = vi.spyOn(aiConnectionUsageCache, "observe");
     try {
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
       expect(await check()).toMatchObject({ status: "unavailable" });
       expect(read).not.toHaveBeenCalled();
+      // This value enabled every connection on pre-scope servers.
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "true";
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "scoped-v1";
+      delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      for (const invalid of [
+        "*", scope + " ", scope + "," + scope, otherCompanyId + ":" + account.connectionId + ":" + account.grantId,
+        companyId + ":" + randomUUID() + ":" + account.grantId, companyId + ":" + account.connectionId + ":" + randomUUID(),
+      ]) {
+        process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = invalid;
+        expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      }
+      expect(cache).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
+      // Revoking the scope during a live read must prevent both storage and delivery.
+      read.mockImplementationOnce(async () => {
+        delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+        return snapshot();
+      });
+      expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       expect(await check()).toMatchObject({ status: "ok", source: "antigravity_cli", limits: [{ usedPercent: null, remaining: 3 }] });
-      expect((await check()).limits[0]?.remaining).toBe(3);
+      expect(await check()).toMatchObject({ source: "antigravity_cli", limits: [{ remaining: 3 }] });
+      cache.mockImplementationOnce(async (key, probe) => {
+        const cached = await observe(key, probe);
+        delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+        return cached;
+      });
+      expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      const calls = cache.mock.calls.length;
+      expect(await check()).toMatchObject({ source: "runner_rate_limits", limits: [{ remaining: 3 }] });
+      expect(cache).toHaveBeenCalledTimes(calls);
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "false";
       expect(await check()).toMatchObject({ status: "ok", limits: [{ usedPercent: null, remaining: 3 }] });
-      expect(read).toHaveBeenCalledOnce();
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "scoped-v1";
+      if (ownership === "shared") {
+        const visible = async (user: string) => (await service.usageSummary(companyId, user)).some(a => a.accountId === account.connectionId);
+        expect(await visible(owner)).toBe(true);
+        const [another] = await db.insert(connectionGrants).values({
+          companyId, connectionId: account.connectionId, kind: "user", subjectUserId: "bob", createdByUserId: "bob",
+        }).returning();
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        expect(await visible("bob")).toBe(false);
+        await db.delete(connectionGrants).where(eq(connectionGrants.id, another.id));
+        await db.insert(connectionGrantMembers).values({ ...member, subjectId: "bob" });
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        expect(await service.probeUsage(companyId, "bob", account.connectionId)).toMatchObject({ limits: [] });
+        expect(await visible("bob")).toBe(false);
+        await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, grant.id));
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        await db.insert(connectionGrantMembers).values({ ...member, subjectId: "bob" });
+        expect(await service.probeUsage(companyId, "bob", account.connectionId)).toMatchObject({ limits: [] });
+        expect(await visible("bob")).toBe(false);
+      } else {
+        await db.update(connectionGrants).set({ createdByUserId: "bob" }).where(eq(connectionGrants.id, grant.id));
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      }
+      expect(cache).toHaveBeenCalledTimes(calls);
+      expect(read).toHaveBeenCalledTimes(2);
     } finally {
+      cache.mockRestore();
       release();
+      if (previousScope === undefined) delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+      else process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = previousScope;
       if (pilot === undefined) delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
       else process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = pilot;
     }
+  });
+
+  it("isolates authenticated Claude status-line reports from quota enforcement, other users and grants", async () => {
+    const { Registry } = await import("@prometheus-io/client");
+    const { registerOwnerReportMetrics } = await import("../services/ai-owner-report.js");
+    const { aiUsageStore } = await import("../services/ai-usage-store.js");
+    const owner = "owner-of-a-private-claude-profile";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "admin" });
+    const account = await service.save(companyId, owner, { provider: "anthropic", method: "subscription",
+      ownership: "shared", name: "Own Claude status line", loginSessionId: "fixture", agentIds: [], allAgents: true }, "fixture-report-only");
+    const { connectionId, grantId } = account;
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = req.header("x-agent")
+        ? { type: "agent", agentId, companyId, onBehalfOfUserId: owner }
+        : { type: "board", userId: req.header("x-test-user") ?? owner, companyIds: [companyId],
+          source: req.header("x-session") ? "session" : "board_key", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db));
+    app.use((error: { status?: number; message: string }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(error.status ?? 500).json({ error: error.message });
+    });
+    const url = `/api/companies/${companyId}/ai-connections/${connectionId}/claude-status-line`;
+    const registry = new Registry();
+    registerOwnerReportMetrics(registry, db);
+    const observedAt = Math.floor(Date.now() / 1000);
+    const body = { grantId, observedAt, five_hour: { used_percentage: 0, resets_at: observedAt + 300 },
+      seven_day: { used_percentage: 23.5 } };
+    const audience = (subjectId: string) => ({ companyId, grantId, subjectType: "user" as const, subjectId });
+    // No audience on a company grant means all users. Never accept that as owner-only.
+    await request(app).post(url).send(body).expect(404);
+    await db.insert(connectionGrantMembers).values(audience(owner));
+    await request(app).post(url).set("x-session", "true").send(body).expect(403);
+    expect([403, 404]).toContain((await request(app).post(url).set("x-agent", "true").send(body)).status);
+    expect([403, 404]).toContain((await request(app).post(url).set("x-test-user", "bob").send(body)).status);
+    expect([403, 404]).toContain((await request(app).post(url.replace(companyId, otherCompanyId)).send(body)).status);
+    await request(app).post(url).send({ ...body, grantId: randomUUID() }).expect(404);
+    for (const invalid of [{ observedAt: observedAt - 61 }, { observedAt: observedAt + 60 },
+      { five_hour: { used_percentage: 101 } }, { five_hour: { used_percentage: null } },
+      { five_hour: { used_percentage: 1, resets_at: observedAt - 1 } },
+      { five_hour: { used_percentage: 1, resets_at: observedAt + 86400 } },
+      { provider: "google" }, { account_id: "spoofed" }, { five_hour: { used_percentage: 1, extra: true } }]) {
+      await request(app).post(url).send({ ...body, ...invalid }).expect(422);
+    }
+    await request(app).post(url).send(body).expect(204);
+    await request(app).post(url).send(body).expect(204);
+    const metrics = await registry.metrics();
+    expect(metrics).toMatch(/paperclip_ai_owner_report_used_percent\{[^}]*window_id="claude.five_hour"[^}]*\} 0/);
+    expect(metrics).toMatch(/paperclip_ai_owner_report_used_percent\{[^}]*window_id="claude.seven_day"[^}]*\} 23.5/);
+    expect(metrics).toContain(`account_id="${connectionId}"`);
+    expect(metrics).toContain('company_slug="ait"');
+    expect(metrics).not.toContain(owner);
+    expect(metrics).not.toContain(grantId);
+    expect(aiUsageStore.getAccount("anthropic", connectionId, "ait")?.windows ?? []).toHaveLength(0);
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue((observedAt + 120) * 1000);
+      await request(app).post(url).send({ ...body, observedAt: observedAt + 120 }).expect(204);
+      expect(await registry.metrics()).toContain(`} ${observedAt}\n`);
+      now.mockReturnValue((observedAt + 300) * 1000);
+      expect(await registry.metrics()).not.toContain("claude.five_hour");
+      expect(await registry.metrics()).toContain("claude.seven_day");
+      now.mockReturnValue((observedAt + 1800) * 1000);
+      expect(await registry.metrics()).not.toContain("claude.seven_day");
+    } finally { now.mockRestore(); }
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.entityId, connectionId),
+      eq(activityLog.action, "ai_connection.owner_reported_usage")));
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit[0]!.details)).not.toContain("used_percentage");
+    await db.insert(connectionGrantMembers).values(audience("bob"));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    await request(app).post(url).send(body).expect(404);
+    await db.delete(connectionGrantMembers).where(and(eq(connectionGrantMembers.grantId, grantId), eq(connectionGrantMembers.subjectId, "bob")));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    await request(app).post(url).send(body).expect(204);
+    await db.update(connectionGrants).set({ status: "revoked", revokedAt: new Date() }).where(eq(connectionGrants.id, grantId));
+    expect(await registry.metrics()).not.toContain("claude.seven_day");
+    expect([403, 404]).toContain((await request(app).post(url).send(body)).status);
   });
 
   it("reads only the authorized active subscription without secret or HTTP fallback", async () => {
@@ -1285,6 +1491,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await tools.replaceConnectionGrantMembers(account.connectionId, account.grantId, ["alice"], { actorType: "user", actorId: "alice" });
     const client = await liveCodexReader(account.grantId, "alice", [100]);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ rate_limit: { allowed: false, primary_window: { used_percent: 100 } }, credits: { has_credits: false, unlimited: false } })));
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
     try {
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -1314,7 +1521,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       fetchSpy.mockClear();
       expect(await service.probeUsage(companyId, owner, apiAccount.connectionId)).toMatchObject({ status: "unsupported" });
       expect(fetchSpy).not.toHaveBeenCalled();
-    } finally { client.release(); fetchSpy.mockRestore(); }
+      await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, apiAccount.connectionId));
+      expect(await service.probeUsage(companyId, owner, apiAccount.connectionId)).toMatchObject({ errorCode: "connection_unavailable" });
+      expect(warn).not.toHaveBeenCalled();
+    } finally { warn.mockRestore(); client.release(); fetchSpy.mockRestore(); }
   });
 
   it("does not retry a shared subscription bearer to confirm authentication failure (APP-199)", async () => {

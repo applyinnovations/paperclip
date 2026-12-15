@@ -57,7 +57,7 @@ export type SearchCandidateCaps = {
  * Returns `undefined` when every token exceeds the cap (fall back to full search).
  */
 async function probeRareTokenCandidateSuperset(
-  db: Db,
+  db: Pick<Db, "execute">,
   companyId: string,
   taskSearch: TaskSearch,
   options?: {
@@ -169,7 +169,7 @@ type SearchPageRow = {
  *    `created_at > t_cutoff`.
  */
 async function executeSearchTierPage(
-  db: Db,
+  db: Pick<Db, "execute">,
   params: {
     companyId: string;
     leadingWithClause: SQL;
@@ -463,7 +463,7 @@ function buildCandidateContextMatchCtes(
 }
 
 async function selectLiteralOrFuzzyOrderPage(
-  db: Db,
+  db: Pick<Db, "execute">,
   params: {
     whereClause: SQL;
     literalMatchesCtes: SQL;
@@ -510,7 +510,7 @@ async function selectLiteralOrFuzzyOrderPage(
  * tiering or canonical last-activity subqueries).
  */
 async function selectSearchOrderCandidatePage(
-  db: Db,
+  db: Pick<Db, "execute">,
   params: {
     companyId: string;
     taskSearch: TaskSearch;
@@ -802,7 +802,7 @@ async function selectSearchOrderCandidatePage(
  *   rows to Node.
  */
 export async function selectSearchCandidatePage(
-  db: Db,
+  db: Pick<Db, "execute">,
   params: {
     companyId: string;
     taskSearch: TaskSearch;

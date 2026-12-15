@@ -14,6 +14,7 @@ export const AI_USAGE_METRIC_NAMES = [
   "paperclip_ai_usage_window_disabled",
   "paperclip_ai_usage_reset_timestamp_seconds",
   "paperclip_ai_usage_last_observed_timestamp_seconds",
+  "paperclip_ai_usage_last_activity_timestamp_seconds",
   "paperclip_ai_usage_check_failures_total",
   "paperclip_ai_usage_check_failing",
   "paperclip_ai_usage_report_status",
@@ -103,6 +104,21 @@ export function registerAiUsageMetrics(registry: Registry, store: AiUsageStore =
             );
           }
         }
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_ai_usage_last_activity_timestamp_seconds",
+    help: "Last owner-attributed subscription token activity within 24 hours, in Unix seconds. Omitted when unknown.",
+    labelNames: ["provider", "account_id", "company_slug"],
+    registers: [registry],
+    collect() {
+      this.reset();
+      for (const activity of store.listActivity()) {
+        this.set({
+          provider: activity.provider, account_id: activity.accountId, company_slug: activity.companySlug,
+        }, activity.lastActivitySeconds);
       }
     },
   });

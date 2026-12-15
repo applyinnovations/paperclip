@@ -11,6 +11,8 @@ import { createFreshIssueRunStore, createPostgresWakeQueueAdapter, createWakeAdm
 import { createReleaseIssueExecution } from "../../modules/wake-queue/application/use-cases.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./run-admission.js";
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
@@ -1684,6 +1686,115 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(cancelled, { suppressImmediateRecovery: true });
     expect(deps.treeControlSvc.getActivePauseHoldGate).not.toHaveBeenCalled();
     expect(deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("releases the agent concurrency slot when a running run enters operator_required recovery while fencing the held issue", async () => {
+    const { company, agent: baseAgent, issue: heldIssue, run: heldRun } = await fixture("running");
+    const [agent] = await db.update(agents).set({
+      adapterType: "paperclip_runner",
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    }).where(eq(agents.id, baseAgent.id)).returning();
+
+    const abandonedOwner = {
+      token: randomUUID(),
+      hostname: "other-k8s-pod",
+      pid: 4242,
+      processStartedAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      nativeIssueId: heldIssue.id,
+      issueId: heldIssue.id,
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: abandonedOwner },
+    }).where(eq(heartbeatRuns.id, heldRun.id));
+    await db.update(issues).set({
+      executionRunId: heldRun.id,
+      checkoutRunId: heldRun.id,
+    }).where(eq(issues.id, heldIssue.id));
+
+    // Queue a duplicate run on the held issue and an unrelated run on a second issue.
+    const [duplicateWake] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "assignment", reason: "issue_commented", status: "queued",
+    }).returning();
+    const [duplicateHeldRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "queued", invocationSource: "assignment",
+      wakeupRequestId: duplicateWake.id, responsibleUserId: "queue-test-user",
+      issueId: heldIssue.id, contextSnapshot: { issueId: heldIssue.id, wakeReason: "issue_commented" },
+      createdAt: new Date(Date.now() - 2_000),
+    }).returning();
+
+    const [unrelatedIssue] = await db.insert(issues).values({
+      companyId: company.id, title: "Unrelated queued issue", status: "todo", assigneeAgentId: agent.id,
+    }).returning();
+    const [unrelatedWake] = await db.insert(agentWakeupRequests).values({
+      companyId: company.id, agentId: agent.id, source: "assignment", reason: "issue_assigned", status: "queued",
+    }).returning();
+    const [unrelatedRun] = await db.insert(heartbeatRuns).values({
+      companyId: company.id, agentId: agent.id, status: "queued", invocationSource: "assignment",
+      wakeupRequestId: unrelatedWake.id, responsibleUserId: "queue-test-user",
+      issueId: unrelatedIssue.id, contextSnapshot: { issueId: unrelatedIssue.id, wakeReason: "issue_assigned" },
+      createdAt: new Date(Date.now() - 1_000),
+    }).returning();
+
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+
+    // Before entering operator_required recovery, the single concurrency slot is full.
+    expect(await queue.countRunningRunsForAgent(agent.id)).toBe(1);
+    await expect(assertAgentRunSlotFree(db, unrelatedRun)).rejects.toBeInstanceOf(AgentRunSlotsFull);
+    expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+
+    // Entering operator_required emits queuedRunDispatch and frees the agent slot immediately.
+    let dispatchNotifications = 0;
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
+      dispatchNotifications += 1;
+    });
+    try {
+      expect(await withNativeWorkspaceFinalizationOwnership(
+        { db, companyId: company.id, runId: heldRun.id },
+        async () => "unexpected",
+      )).toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(dispatchNotifications).toBeGreaterThanOrEqual(1));
+    } finally {
+      stop();
+    }
+
+    expect(await queue.countRunningRunsForAgent(agent.id)).toBe(0);
+    await expect(assertAgentRunSlotFree(db, unrelatedRun)).resolves.toBeUndefined();
+
+    // Unrelated queued work claims and starts; the held issue stays fenced against duplicate runs.
+    const claimed = await queue.startNextQueuedRunForAgent(agent.id);
+    expect(claimed.map(run => run.id)).toEqual([unrelatedRun.id]);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(unrelatedRun.id);
+
+    const [reloadedHeldRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, heldRun.id));
+    const [reloadedDuplicateRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, duplicateHeldRun.id));
+    const [reloadedUnrelatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unrelatedRun.id));
+    const [reloadedHeldIssue] = await db.select().from(issues).where(eq(issues.id, heldIssue.id));
+    const activeActions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, heldIssue.id));
+
+    expect(reloadedHeldRun.status).toBe("running");
+    expect(reloadedDuplicateRun.status).toBe("queued");
+    expect(reloadedUnrelatedRun.status).toBe("running");
+    expect(reloadedHeldIssue.executionRunId).toBe(heldRun.id);
+    expect(reloadedHeldIssue.checkoutRunId).toBe(heldRun.id);
+    expect(activeActions).toEqual([
+      expect.objectContaining({
+        cause: "native_workspace_finalization_owner_unverified",
+        status: "active",
+        resolvedAt: null,
+        evidence: expect.objectContaining({
+          runId: heldRun.id,
+          workspaceOwnerRecovery: { state: "operator_required" },
+        }),
+      }),
+    ]);
+
+    // Even if the unrelated run finishes, the held issue itself still blocks a duplicate run.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, unrelatedRun.id));
+    expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, duplicateHeldRun.id)))[0].status).toBe("queued");
   });
 });
 

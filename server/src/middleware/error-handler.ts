@@ -13,6 +13,7 @@ import {
   secretSensitiveRouteFamily,
 } from "./http-log-policy.js";
 import { SecretSensitiveRequestError } from "./secret-sensitive-request-error.js";
+import { setResponseLogErrorCode } from "./http-log-error-code.js";
 import {
   collectSensitiveStringValues,
   redactSensitiveValueOccurrences,
@@ -266,6 +267,7 @@ export function errorHandler(
     const secretSensitiveServerError =
       err.status >= 500 &&
       isSecretSensitiveHttpRequest(req.method, req.originalUrl);
+    if (!secretSensitiveServerError) setResponseLogErrorCode(res, responseDetails?.code, responseDetails);
     res.status(err.status).json(
       secretSensitiveServerError
         ? { error: "Internal server error" }
@@ -405,6 +407,7 @@ export function errorHandler(
   if (isObjectJournalBusyError(rootError)) {
     if (!res.headersSent) {
       res.set("Retry-After", "2");
+      setResponseLogErrorCode(res, rootError.code);
       res.status(503).json({ error: rootError.message, code: rootError.code });
     } else {
       res.end();
@@ -419,6 +422,7 @@ export function errorHandler(
   if (providerRefusal) {
     if (!res.headersSent) {
       res.set("Retry-After", "30");
+      setResponseLogErrorCode(res, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE);
       res.status(503).json({ error: providerRefusal.message, code: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
@@ -431,6 +435,7 @@ export function errorHandler(
       "File storage was unavailable for a request");
     if (!res.headersSent) {
       res.set("Retry-After", "30");
+      setResponseLogErrorCode(res, STORAGE_UNAVAILABLE_CODE);
       res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
     } else {
       res.end();
