@@ -5,6 +5,7 @@ import {
   RECOVERY_BACKLOG_AGE_MS,
   createQueuedRunDispatcher,
   dispatchCountersFromStarts,
+  dispatchHistoryStart,
   queuedRunStartOf,
   RECOVERY_DISPATCH_SHARE,
   isRecoveryWakeReason,
@@ -463,33 +464,115 @@ describe("severity-first heartbeat queue dispatch (APP-5526)", () => {
     expect(ordered.slice(7).map(entry => entry.id)).toEqual([agedMed.id, agedLow.id]);
   });
 
-  it("keeps crashed critical and high recovery ahead of fresh medium/low work and scopes recovery share to the highest ready priority", () => {
-    const criticalBacklog = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 0,
-      createdAt: minutesAgo(50), sourceEndedAt: minutesAgo(180) });
-    const highRecovery = run({ wakeReason: "issue_continuation_needed", priorityRank: 1,
-      createdAt: minutesAgo(5), sourceEndedAt: minutesAgo(6) });
-    const freshMedium = run({ wakeReason: "issue_assigned", priorityRank: 2, createdAt: minutesAgo(1) });
-    const agedLowRecovery = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 3,
-      createdAt: minutesAgo(300), sourceEndedAt: minutesAgo(310) });
-
-    // Even with recovery share due, aged low recovery cannot jump ahead of critical/high/medium;
-    // critical backlog recovery runs first, then high recovery, then fresh medium, then aged low recovery.
-    const queue = [agedLowRecovery, freshMedium, highRecovery, criticalBacklog];
-    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1, startsSinceOldest: 0 };
+  it("keeps the critical band's own recovery cadence while older low-priority recovery waits", () => {
+    const low = { ...backlogRecovery(120), priorityRank: 3 };
+    const work = Array.from({ length: 6 }, () => run({ wakeReason: "issue_assigned", priorityRank: 0 }));
+    const critical = Array.from({ length: 2 }, () => ({ ...backlogRecovery(5), priorityRank: 0 }));
+    const queue = [low, ...work, ...critical];
+    const input = { now, startsSinceRecovery: 0 };
     const ordered = orderQueuedRunsForDispatch(queue, input);
-    expect(queuedRunDispatchLine(queue, input).map(entry => entry.id)).toEqual(ordered.map(entry => entry.id));
-    expect(ordered.map(entry => entry.id)).toEqual([criticalBacklog.id, highRecovery.id, freshMedium.id, agedLowRecovery.id]);
+    expect(ordered).toEqual([...work.slice(0, 3), critical[0], ...work.slice(3), critical[1], low]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
   });
 
-  it("never lets lower-priority recovery steal a recovery-share turn from higher-priority fresh work", () => {
-    const highWork = Array.from({ length: 6 }, (_, i) =>
-      run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(10 - i) }));
-    const agedMedRecovery = run({ wakeReason: "issue_recovery_action_restored", priorityRank: 2,
-      createdAt: minutesAgo(240), sourceEndedAt: minutesAgo(250) });
-    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1, startsSinceOldest: 0 };
-    const ordered = orderQueuedRunsForDispatch([...highWork, agedMedRecovery], input);
-    expect(ordered.slice(0, 6).every(entry => entry.priorityRank === 1)).toBe(true);
-    expect(ordered[6]!.id).toBe(agedMedRecovery.id);
+  it("does not give a fresh critical recovery credit for starts before it was queued", () => {
+    const low = { ...backlogRecovery(120), priorityRank: 3 };
+    const critical = { ...backlogRecovery(5), priorityRank: 0 };
+    const work = run({ wakeReason: "issue_assigned", priorityRank: 0 });
+    const history = [10, 20, 30].map(age => ({ ...queuedRunStartOf(work, now), startedAt: minutesAgo(age) }));
+    const queue = [low, work, critical];
+    const input = { now, ...dispatchCountersFromStarts(queue, history, now) };
+    expect(input.startsSinceAgedRecovery).toBe(3);
+    expect(input.startsSinceRecovery).toBe(0);
+    expect(orderQueuedRunsForDispatch(queue, input)).toEqual([work, critical, low]);
+  });
+
+  it("keeps a fresh lower-priority wake in its band even when its source ended hours ago", () => {
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1 });
+    const fresh = { ...backlogRecovery(59), priorityRank: 3 };
+    expect(dispatchHistoryStart([fresh, high], now)).toBeNull();
+    expect(orderQueuedRunsForDispatch([fresh, high], { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1 })).toEqual([high, fresh]);
+  });
+
+  it("starts a 35-hour-old low recovery fourth behind a stream of high assignments", () => {
+    const aged = run({ wakeReason: "issue_continuation_needed", priorityRank: 3, createdAt: minutesAgo(35 * 60) });
+    const high = Array.from({ length: 40 }, () => run({ wakeReason: "issue_assigned", priorityRank: 1, createdAt: minutesAgo(1) }));
+    const queue = [aged, ...high];
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(ordered.indexOf(aged)).toBe(RECOVERY_DISPATCH_SHARE - 1);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+    expect(dispatchHistoryStart(queue, now)).toEqual(aged.createdAt);
+  });
+
+  it.each(["issue_assigned", "issue_recovery_action_restored"])(
+    "drains a full recovery queue oldest first across dispatch passes with fresh high %s arrivals", wakeReason => {
+      const old = [160, 120, 60].map((age, i) => ({ ...backlogRecovery(age), priorityRank: i === 1 ? 2 : 3 }));
+      let queue: QueuedRunDispatchFacts[] = [...old].reverse();
+      const started: QueuedRunDispatchFacts[] = [];
+      for (let step = 0; step < old.length * RECOVERY_DISPATCH_SHARE; step += 1) {
+        queue.push(run({ wakeReason, priorityRank: 1, createdAt: minutesAgo(1) }));
+        const since = dispatchHistoryStart(queue, now);
+        const history = since ? started.slice(-RECOVERY_DISPATCH_SHARE).reverse()
+          .map(entry => ({ ...queuedRunStartOf(entry, now), startedAt: now })) : [];
+        const input = { now, ...dispatchCountersFromStarts(queue, history, now) };
+        const next = createQueuedRunDispatcher(queue, input).next()!;
+        expect(queuedRunDispatchLine(queue, input)[0]).toBe(next);
+        started.push(next);
+        queue = queue.filter(entry => entry !== next);
+      }
+      expect(started.filter(entry => entry.priorityRank > 1)).toEqual(old);
+      expect(started.filter((_, i) => (i + 1) % RECOVERY_DISPATCH_SHARE === 0)).toEqual(old);
+    },
+  );
+
+  it("holds the cross-band turn for critical work and explicit requests, then serves the overdue recovery", () => {
+    const aged = { ...backlogRecovery(90), priorityRank: 3 };
+    const critical = run({ wakeReason: "issue_assigned", priorityRank: 0 });
+    const person = { ...personRetry(), priorityRank: 1 };
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1 });
+    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1 };
+    const queue = [aged, person, high, critical];
+    expect(orderQueuedRunsForDispatch(queue, input)).toEqual([critical, person, aged, high]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual([critical, person, aged, high]);
+  });
+
+  it("honors an oldest-work turn due at the same time without losing the recovery turn", () => {
+    const aged = { ...backlogRecovery(90), priorityRank: 3 };
+    const oldWork = run({ wakeReason: "issue_assigned", priorityRank: 1, readinessRank: 1, createdAt: minutesAgo(80) });
+    const fresh = run({ wakeReason: "issue_assigned", priorityRank: 1 });
+    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1, startsSinceOldest: OLDEST_DISPATCH_SHARE - 1 };
+    const queue = [fresh, oldWork, aged];
+    expect(orderQueuedRunsForDispatch(queue, input)).toEqual([oldWork, aged, fresh]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual([oldWork, aged, fresh]);
+  });
+
+  it("ignores blocked, backed-off and clean continuations, then uses the original queue age when a hold clears", () => {
+    const held = { ...backlogRecovery(160), priorityRank: 3, readinessRank: 3 };
+    const deferred = { ...backlogRecovery(170), priorityRank: 2, shareDeferred: true };
+    const clean = run({ wakeReason: "issue_continuation_needed", priorityRank: 3, cleanContinuation: true, createdAt: minutesAgo(180) });
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1 });
+    const queue = [held, deferred, clean, high];
+    const input = { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1 };
+    expect(dispatchHistoryStart(queue, now)).toBeNull();
+    expect(orderQueuedRunsForDispatch(queue, input)[0]).toBe(high);
+    expect(queuedRunDispatchLine(queue, input).at(-1)).toBe(held);
+
+    held.readinessRank = 1;
+    expect(dispatchHistoryStart(queue, now)).toEqual(held.createdAt);
+    expect(orderQueuedRunsForDispatch(queue, input)[0]).toBe(held);
+    expect(queuedRunDispatchLine(queue, input)[0]).toBe(held);
+  });
+
+  it("keeps an unclaimed turn available for the next eligible recovery across priorities", () => {
+    const high = run({ wakeReason: "issue_assigned", priorityRank: 1 });
+    const stuck = { ...backlogRecovery(95), priorityRank: 3 };
+    const other = backlogRecovery(90);
+    const dispatcher = createQueuedRunDispatcher([high, other, stuck], { now, startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1 });
+    expect(dispatcher.next()).toBe(stuck);
+    expect(dispatcher.next()).toBe(other);
+    dispatcher.claimed(other);
+    expect(dispatcher.next()).toBe(high);
   });
 
   it("still keeps dependency-blocked critical runs behind ready low runs", () => {

@@ -63,7 +63,9 @@ queued run chosen by `server/src/services/heartbeat/queued-run-dispatch-order.ts
 The "place in line" a waiting task shows uses the same facts and order
 (`queued-run-line.ts`).
 
-Runs fall into four tiers, started in this order:
+Ready runs normally start in order of task priority (critical, high, medium,
+low, then unlinked). Runs with unresolved dependencies come last. Within each
+priority, the dispatcher uses four tiers.
 
 1. **Person.** A run a person asked for (an assignment, comment, chat message
    or Retry by a board user, itself or through its source chain), and any other
@@ -82,30 +84,40 @@ run queued because its source run hit the tool-call loop limit
 succeeded, is not itself such a continuation, and the run is not a failure retry
 (no `retryOfRunId`, `retryReason` or `previousRunId`). It takes its task's tier,
 so a person's task that continues its own work stays with that person's work.
-Its start still uses up the recovery share, so recovery-reason starts do not
-increase. Later hops of a loop chain and every failure retry stay in the
-recovery tiers. The provenance check is in `queued-run-provenance.ts`. The
+Its start counts against the ordinary recovery share. Later hops of a loop
+chain and every failure retry stay in the recovery tiers. The provenance
+check is in `queued-run-provenance.ts`. The
 dispatch query and the place-in-line query both read its
 `QUEUED_RUN_ORDER_CONTEXT_KEYS`, so they see the same context fields.
 
-Within a tier, runs are ordered by readiness (in progress first), then task
-priority, then age, oldest first. A newer run on a person's tree never passes
-another person's equally ranked task that has waited longer.
+Within a tier, runs are ordered by readiness (in progress first), then age
+(oldest first). An interruption older than 30 minutes is backlog. The wait
+for a reserved turn starts when the recovery joins the queue, even if the
+interruption happened much earlier.
 
-Fairness bounds:
+Each agent has its own queue and recent start history. The dispatcher
+reconstructs both shares from actual starts, so an unsuccessful claim cannot
+spend a turn.
 
-- **Oldest-run share.** Every `OLDEST_DISPATCH_SHARE` (4th) start goes to the
-  longest-waiting ready run that has waited past `QUEUED_RUN_AGING_MS`
-  (60 minutes), preferring runs people wait on. So even while a deep tree keeps
-  adding in-progress or higher-priority work, another person's new task starts
-  within 60 minutes plus 4 x (aged person-tier runs queued before it + 1)
-  starts.
-- **Recovery share.** Recovery takes every `RECOVERY_DISPATCH_SHARE` (4th)
-  start from lower-tier work. It is held only while a run a person asked for is
-  ready, not for the rest of a person's tree, so a deep tree cannot hold
-  recovery indefinitely.
-- **Scope.** Queues are per agent, and agents belong to one company, so tree
-  priority never moves one agent's or company's runs ahead of another's.
+- **Oldest-run share.** After three other starts, the longest-waiting eligible
+  run aged at least 60 minutes in the highest ready priority gets a turn.
+  Tasks people wait on take precedence over other agent work. This share
+  goes first if both are due together.
+- **Recovery share.** Every fourth start can serve system recovery in the
+  highest ready priority unless a person requested work in that band.
+  Once a system recovery has waited 60 minutes, the oldest eligible one can
+  take this turn across noncritical priorities. A newer recovery counts
+  against the ordinary share but cannot keep postponing an older one.
+  With fresh high-priority agent assignments arriving continuously, an aged
+  low-priority recovery takes the fourth start.
+- **Holds.** Critical work and ready person requests prevent promotion across
+  priorities. The rest of a person's task tree does not hold recovery's turn.
+  Dependency-blocked and temporarily deferred claims cannot use a reserved
+  turn. When the hold clears, the original queue age still applies.
+
+The soft admission cap remains three queued recovery runs per agent. A start
+or removal frees a place for the next pending recovery. Normal claim checks
+still apply to every offered run.
 
 Tree membership is read in one recursive query per dispatch pass, walking each
 queued task's parent chain by the `(company_id, id)` unique index and stopping
