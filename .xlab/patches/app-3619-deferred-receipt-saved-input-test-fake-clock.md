@@ -1,6 +1,6 @@
 # Deferred receipt tests step their idle deadlines on the fake clock
 
-- Branch: `APP-3619-deferred-receipt-test-fake-clock` ([#306](https://github.com/applyinnovations/paperclip/pull/306)), `APP-3627-deferred-execution-receipt-work-step-the-fake-clock-through-the-executionwait-grace-in-three-paused-held-retry-` (APP-3627)
+- Branch: `APP-3619-deferred-receipt-test-fake-clock` ([#306](https://github.com/applyinnovations/paperclip/pull/306)), `APP-3627-deferred-execution-receipt-work-step-the-fake-clock-through-the-executionwait-grace-in-three-paused-held-retry-` ([#432](https://github.com/applyinnovations/paperclip/pull/432))
 - Upstream status: Not yet offered; test-only
 - Disposition: keep-minimal
 
