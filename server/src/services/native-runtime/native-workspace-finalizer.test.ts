@@ -8,7 +8,8 @@ import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { nativeSha256 } from "./canonical.js";
 import { resumeNativeWorkspaceAfterOwnerStop } from "./native-workspace-owner-recovery.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { once } from "node:events";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
@@ -709,6 +710,16 @@ describe("native workspace finalization recovery", () => {
       .toEqual({ acquired: true, value: "resumed" });
   });
 
+  function fixtureProcessStart(pid: number) {
+    // Nix shells may supply getconf only on PATH. Use the real host clock
+    // rate while the process reader still obtains the child's birth from /proc.
+    if (process.platform === "linux" && !existsSync("/usr/bin/getconf") && !existsSync("/bin/getconf")) {
+      const clockTicksPerSecond = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
+      return readProcessStartedAt(pid, { linuxProcessStart: { clockTicksPerSecond } });
+    }
+    return readProcessStartedAt(pid);
+  }
+
   it("never steals pending copyback from an orphan child after its controller is killed", async () => {
     const seeded = await seedRun({ executionWorkspaceId: randomUUID(), title: "Orphan copyback child" });
     const output = path.join(workspaceRoot, "orphan-copyback.txt");
@@ -719,7 +730,7 @@ describe("native workspace finalization recovery", () => {
     const childPid = Number(String(chunk).trim());
     expect(childPid).toBeGreaterThan(0);
     try {
-      const startedAt = await readProcessStartedAt(parent.pid!);
+      const startedAt = await fixtureProcessStart(parent.pid!);
       const exited = once(parent, "close");
       parent.kill("SIGKILL"); await exited;
       process.kill(childPid, 0); // The copyback child outlived the exact controller.
@@ -743,7 +754,7 @@ describe("native workspace finalization recovery", () => {
       issueId: seeded.issueId, phase: "workspace_finalize", status: "succeeded" });
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     await once(child, "spawn");
-    const startedAt = await readProcessStartedAt(child.pid!);
+    const startedAt = await fixtureProcessStart(child.pid!);
     expect(startedAt).toBeTruthy();
     const exited = once(child, "close");
     child.kill("SIGTERM"); await exited;
