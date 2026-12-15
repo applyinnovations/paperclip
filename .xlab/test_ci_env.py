@@ -15,6 +15,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import gitfixture  # noqa: E402
 import xlab_test_git
 
 CI_SH = HERE / "ci.sh"
@@ -65,15 +66,7 @@ class CiEnvHygieneTests(unittest.TestCase):
             xlab.mkdir(parents=True)
             stub_bin.mkdir()
 
-            git_env = {
-                **os.environ,
-                "GIT_AUTHOR_NAME": "Test",
-                "GIT_AUTHOR_EMAIL": "test@example.com",
-                "GIT_COMMITTER_NAME": "Test",
-                "GIT_COMMITTER_EMAIL": "test@example.com",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-            }
+            git_env = gitfixture.git_env(os.environ)
             subprocess.run([real_git, "init", "--quiet", "-b", "xlab", str(repo)], check=True, env=git_env)
             for fname in ("ci.sh", "ci_scope.py", "ci_test_map.py", "ci_failure_digest.py", "pnpm_install.sh"):
                 shutil.copy2(HERE / fname, xlab / fname)

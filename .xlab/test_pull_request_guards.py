@@ -41,6 +41,7 @@ CI_SCOPE_PY = HERE / "ci_scope.py"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import gitfixture  # noqa: E402
 import xlab_test_git  # noqa: E402
 
 REAL_GIT = xlab_test_git.real_git()
@@ -52,18 +53,6 @@ SERVER_TYPECHECK_PREFIX = (
     "pnpm --filter @paperclipai/paperclip-runner run build:typescript && "
     "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && "
 )
-
-
-def _git_env():
-    return {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-    }
 
 
 def extract_pull_request_script(manifest_path=PR_MANIFEST):
@@ -112,7 +101,7 @@ class PullRequestGuardScriptTests(unittest.TestCase):
             repo = base / "repo"
             stub_bin = base / "bin"
             stub_bin.mkdir()
-            git_env = _git_env()
+            git_env = gitfixture.git_env(os.environ)
 
             subprocess.run([REAL_GIT, "init", "--quiet", "-b", "pr-branch", str(repo)], check=True, env=git_env)
             xlab = repo / ".xlab"
@@ -168,7 +157,7 @@ python3 -c 'import json, os, sys; open(sys.argv[1], "w").write(json.dumps({{"arg
         for conflict in (False, True):
             with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
                 repo = pathlib.Path(tmp)
-                env = dict(_git_env(), PATH=f"{repo}:{os.environ['PATH']}")
+                env = dict(gitfixture.git_env(os.environ), PATH=f"{repo}:{os.environ['PATH']}")
                 def git(*args):
                     return subprocess.check_output([REAL_GIT, *args], cwd=repo, env=env, text=True).strip()
                 git("init", "-q", "-b", "xlab")
@@ -330,7 +319,7 @@ class ChangedHookTimeoutTests(unittest.TestCase):
             env_dump = base / "vitest-env.json"
             xlab.mkdir(parents=True)
             stub_bin.mkdir()
-            git_env = _git_env()
+            git_env = gitfixture.git_env(os.environ)
 
             subprocess.run([REAL_GIT, "init", "--quiet", "-b", "xlab", str(repo)], check=True, env=git_env)
             for fname in ("ci.sh", "ci_scope.py", "ci_test_map.py", "ci_failure_digest.py", "pnpm_install.sh"):

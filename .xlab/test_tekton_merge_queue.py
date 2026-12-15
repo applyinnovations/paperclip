@@ -33,19 +33,11 @@ TEKTON = REPO / ".tekton"
 
 sys.path.insert(0, str(HERE))
 import ci_scope  # noqa: E402
+import gitfixture  # noqa: E402
 import xlab_test_git  # noqa: E402
 
 REAL_GIT = xlab_test_git.real_git()
-GIT_ENV = {
-    **os.environ,
-    "GIT_AUTHOR_NAME": "t",
-    "GIT_AUTHOR_EMAIL": "t@t",
-    "GIT_COMMITTER_NAME": "t",
-    "GIT_COMMITTER_EMAIL": "t@t",
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_CONFIG_GLOBAL": os.devnull,
-    "FORK_GUARD_NO_FETCH": "1",
-}
+GIT_ENV = gitfixture.git_env({**os.environ, "FORK_GUARD_NO_FETCH": "1"})
 
 REQUIRED_CHECK_MANIFESTS = (
     "pull-request.yaml",
@@ -159,6 +151,8 @@ class MergeQueueBaseRefResolutionTest(unittest.TestCase):
         self.root = pathlib.Path(tmp.name)
         self.origin = self.root / "origin.git"
         run_git(self.root, "init", "--quiet", "--bare", str(self.origin))
+        # Local receive-pack does not inherit the client’s Git configuration.
+        run_git(self.origin, "config", "--local", "receive.autoGC", "false")
 
         # Build a realistic seed repo with xlab containing .xlab/fork_guard.py,
         # .xlab/fork-guard-denylist.txt, pnpm-workspace.yaml, and a package.

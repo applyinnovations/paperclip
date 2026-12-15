@@ -19,6 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import gitfixture  # noqa: E402
 from xlab_test_git import real_git  # noqa: E402
 
 REAL_GIT = real_git()
@@ -41,16 +42,13 @@ def _write(path, text, executable=False):
 
 
 def _git(repo, *args, check=True, env=None):
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
     return subprocess.run(
         [REAL_GIT, *args],
         cwd=repo,
         check=check,
         capture_output=True,
         text=True,
-        env=merged_env,
+        env=gitfixture.git_env({**os.environ, **(env or {})}),
     )
 
 
@@ -304,7 +302,7 @@ def _install_mock_toolchain(bin_dir, log_file, state_file):
 
 
 def _base_env(bin_dir):
-    env = os.environ.copy()
+    env = gitfixture.git_env(os.environ)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["XLAB_GLIBC"] = "1"
     env["FORK_GUARD_NO_FETCH"] = "1"
@@ -337,7 +335,7 @@ class PrCheckFastSkipTest(unittest.TestCase):
         (cache / "failed-tests.txt").write_text("server/src/__tests__/old.test.ts\n", encoding="utf-8")
 
         # Run WITHOUT XLAB_GLIBC / cargo to verify fast-skip does not even need Nix.
-        no_nix_env = os.environ.copy()
+        no_nix_env = gitfixture.git_env(os.environ)
         no_nix_env.pop("XLAB_GLIBC", None)
         no_nix_env["FORK_GUARD_NO_FETCH"] = "1"
         res = subprocess.run(
@@ -854,17 +852,13 @@ class FailedTestExtractionAndRetryTest(unittest.TestCase):
 
 class PrePushHookAndInstallTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        self.repo = _create_sandbox_repo(gitfixture.fixture_dir(self) / "repo")
         _write(self.repo / ".xlab/doc.md", "# change\n")
         _git(self.repo, "add", ".xlab/doc.md")
         _git(self.repo, "commit", "-m", "feat: regular commit")
         self.head = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
-        self.env = os.environ.copy()
+        self.env = gitfixture.git_env(os.environ)
         self.env["FORK_GUARD_NO_FETCH"] = "1"
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def _run_hook(self, stdin_text=None, extra_env=None):
         env = self.env.copy()
@@ -880,6 +874,17 @@ class PrePushHookAndInstallTest(unittest.TestCase):
             text=True,
             env=env,
         )
+
+    def test_fixture_commits_and_hooks_disable_background_maintenance(self):
+        # Exercise the environments used by both the setup commits and the hook.
+        # A detached maintenance process can still write .git during cleanup.
+        args = ("config", "--bool", "--get", "maintenance.auto")
+        setup = _git(self.repo, *args, check=False)
+        hook = subprocess.run([REAL_GIT, *args], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True)
+        for caller, result in (("setup", setup), ("hook", hook)):
+            with self.subTest(caller=caller):
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, "false"))
 
     def test_blocks_without_stamp(self):
         res = self._run_hook()
@@ -1176,7 +1181,7 @@ class TmpdirPreservationTest(unittest.TestCase):
             outer_tmp.mkdir()
             nix_tmp.mkdir()
 
-            env = os.environ.copy()
+            env = gitfixture.git_env(os.environ)
             env["XLAB_DEV_OUTER_TMPDIR"] = str(outer_tmp)
             env["TMPDIR"] = str(nix_tmp)
             env["FORK_GUARD_NO_FETCH"] = "1"
