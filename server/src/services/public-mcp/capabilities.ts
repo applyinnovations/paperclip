@@ -20,6 +20,11 @@ import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, com
 import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
 import { expandedMcpCapabilities } from "./expanded-capabilities.js";
 
+/** Describe caller arguments before Zod applies defaults and transforms such as monitor timestamp normalization. */
+export function publicMcpInputSchema(capability: Capability) {
+  return z.toJSONSchema(capability.schema, { io: "input" }) as { type: "object"; properties: Record<string, unknown> };
+}
+
 /** Internal HTTP dispatch reuses domain authorization, validation, audit and scheduling.
  * Neither an arbitrary path nor an actor is accepted from the MCP client.
  * Each invocation has its own Express request and verified actor.
@@ -193,7 +198,7 @@ export const publicMcpCapabilities: Capability[] = [
 publicMcpCapabilities.push({
   name: "paperclip_search_api", description: "Search the allowed Paperclip work and configuration API operations and their exact argument schemas. These are the same authorized operations as the named tools; other REST endpoints are not callable.",
   schema: z.object({ ...company, query: z.string().max(200).default("") }).strict(),
-  run: async (_p, a) => ({ operations: publicMcpCapabilities.filter(c => !["paperclip_search_api", "paperclip_call_api"].includes(c.name) && String(a.query).toLowerCase().split(/\s+/).every(word => (c.name + " " + c.description).toLowerCase().includes(word))).slice(0, 40).map(c => ({ operationId: c.name, description: c.description, scope: c.configure ? "paperclip:configure" : c.write ? "paperclip:write" : "paperclip:read", inputSchema: z.toJSONSchema(c.schema) })) }),
+  run: async (_p, a) => ({ operations: publicMcpCapabilities.filter(c => !["paperclip_search_api", "paperclip_call_api"].includes(c.name) && String(a.query).toLowerCase().split(/\s+/).every(word => (c.name + " " + c.description).toLowerCase().includes(word))).slice(0, 40).map(c => ({ operationId: c.name, description: c.description, scope: c.configure ? "paperclip:configure" : c.write ? "paperclip:write" : "paperclip:read", inputSchema: publicMcpInputSchema(c) })) }),
 }, {
   name: "paperclip_call_api", write: true, destructive: true, description: "Call an operation returned by paperclip_search_api using its exact arguments, including companyId and requestId for writes. Same permissions, company checks and retry identity as the named tool. No arbitrary URLs, headers or additional REST operations.",
   schema: z.object({ ...company, operationId: z.string().min(1).max(100), arguments: z.record(z.string(), z.unknown()) }).strict(),

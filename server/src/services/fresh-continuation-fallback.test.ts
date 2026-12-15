@@ -34,6 +34,7 @@ import { FRESH_CONTINUATION_WINDOW_MS } from "./fresh-continuation-fallback.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createSystemRecovery } from "./system-recovery-state.js";
 import { requestTaskRetry } from "./task-retry.js";
+import { PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { terminalizeLegacyExecution } from "./legacy-execution-recovery.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { taskAutomaticAttempts } from "./recovery/task-automatic-attempts.js";
@@ -228,6 +229,44 @@ suite("fresh-continuation fallback", () => {
     await deliver();
     expect(await successors(f.runId)).toHaveLength(0);
     expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+  }, 60_000);
+
+  it.each([
+    { providerArtifact: { escalatedReason: "distinct_digests" } },
+    { providerArtifactReplayDenied: true },
+    { providerArtifactAutoRecovery: { attemptedDigest: "new-digest" } },
+    { providerSessionEstablished: true },
+  ])("keeps a protected artifact hold even if the error contains the legacy OpenCode marker (%j)", async evidence => {
+    const code = "runner_remote_provider_artifact_incompatible";
+    const f = await unfinishedRun({ runtime: "native", errorCode: code, holdCause: code,
+      error: `${code}: OpenCode executable is missing from the provider pack` });
+    const hold = await evidenceOf(f.actionId!);
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold.evidence, ...evidence } })
+      .where(eq(issueRecoveryActions.id, hold.id));
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await evidenceOf(hold.id)).toMatchObject({ status: "active", evidence });
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+  }, 60_000);
+
+  it.each([
+    { scheduledRetryReason: PROVIDER_ARTIFACT_WAIT_RETRY_REASON },
+    { resultJson: { providerArtifactFailure: { failureCheck: "executable" } } },
+    { contextSnapshot: { providerArtifactWait: { failedDigests: ["failed-pack"] } } },
+  ])("respects a recorded artifact wait on the run despite a legacy launch message (%j)", async marker => {
+    const code = "runner_remote_provider_artifact_incompatible";
+    const f = await unfinishedRun({ runtime: "native", errorCode: code, holdCause: code,
+      error: `${code}: OpenCode executable is missing from the provider pack` });
+    await db.update(heartbeatRuns).set({
+      ...marker,
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned", ...marker.contextSnapshot },
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    expect(await evidenceOf(f.actionId!)).toMatchObject({ status: "active" });
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
   }, 60_000);
 
   // Staging: the person had already pressed Retry, and the automatic successor
