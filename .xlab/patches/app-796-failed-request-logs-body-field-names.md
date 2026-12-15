@@ -1,6 +1,6 @@
 # Failed-request access logs record body field names, not values (`reqBodyKeys`) (APP-795)
 
-- Branch: `APP-796-build-log-body-field-names-not-values-on-failed-http-access-log-lines` ([#147](https://github.com/applyinnovations/paperclip/pull/147)); `APP-4820-build-log-the-api-error-code-on-paperclip-4xx-5xx-request-logs` (APP-4820)
+- Branch: `APP-796-build-log-body-field-names-not-values-on-failed-http-access-log-lines` ([#147](https://github.com/applyinnovations/paperclip/pull/147)); `APP-4820-build-log-the-api-error-code-on-paperclip-4xx-5xx-request-logs` ([#434](https://github.com/applyinnovations/paperclip/pull/434))
 - Upstream status: Not yet offered; generic, upstream candidate (extends upstream's tool-call body redaction, paperclipai/paperclip#22635)
 - Disposition: upstream-pr
 
