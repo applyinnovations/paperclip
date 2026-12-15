@@ -6,6 +6,7 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
+import { readBlockedRootWakeTargetKinds } from "./unblock-wake-target.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
@@ -3682,7 +3683,12 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null };
+> & {
+  executionRunId?: string | null;
+  /** Read for wake-target diagnostics when present; fetched otherwise. */
+  unblockDescriptor?: unknown;
+  monitorNextCheckAt?: Date | string | null;
+};
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -3902,6 +3908,8 @@ function createIssueBlockerAttention(
     sampleStalledBlockerIdentifier:
       input.sampleStalledBlockerIdentifier ?? null,
     blockingTreeLive: input.blockingTreeLive ?? false,
+    hasWakeTarget: input.hasWakeTarget ?? false,
+    wakeTargetKind: input.wakeTargetKind ?? null,
     directBlockerIssueId: input.directBlockerIssueId ?? null,
     terminalBlockerIssueId: input.terminalBlockerIssueId ?? null,
     terminalBlocker: input.terminalBlocker ?? null,
@@ -4987,6 +4995,20 @@ async function readIssueBlockerAttentionBatch(
           : null,
       }),
     );
+  }
+
+  // Wake targets are reported beside, not folded into, tree liveness: a root
+  // waiting on an open provider issue is not live, but it is not ownerless.
+  const wakeTargetKinds = await readBlockedRootWakeTargetKinds(
+    dbOrTx,
+    companyId,
+    roots.filter((root) => attentionMap.has(root.id)),
+  );
+  for (const [rootId, wakeTargetKind] of wakeTargetKinds) {
+    const attention = attentionMap.get(rootId);
+    if (!attention) continue;
+    attention.hasWakeTarget = wakeTargetKind !== null;
+    attention.wakeTargetKind = wakeTargetKind;
   }
 
   return result();

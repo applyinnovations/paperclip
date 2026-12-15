@@ -247,6 +247,7 @@ import {
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
+import { resolveDurableUnblockWakeTarget } from "../unblock-wake-target.js";
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
@@ -1745,6 +1746,9 @@ export function recoveryService(
     pass?: RecoveryPassReads,
   ) {
     if (issue.monitorNextCheckAt) return true;
+    // A blocked issue whose descriptor names a GitHub issue/PR, an active
+    // routine, or a future monitor waits on that target, not on nothing.
+    if (issue.status === "blocked" && await resolveDurableUnblockWakeTarget(db, issue)) return true;
     if (issue.status === "in_review" && latestRun?.status === "succeeded" &&
       await hasExternalReviewWait(issue, pass)) return true;
     if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.agentId === issue.assigneeAgentId &&

@@ -43,7 +43,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, isMonitorOnlyExecutionPolicyBody, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssueExecutionState, IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import type { IssueExecutionState, IssuePrivacyConstraints, IssueUnblockDescriptor, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
   childCreatedByRequest,
@@ -83,6 +83,11 @@ import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboar
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { shouldWakeAssigneeLeavingBlocked } from "../services/issue-unblock-wake.js";
+import {
+  isActiveCompanyRoutine,
+  resolveUnblockWakeTarget,
+  structuredUnblockWakeTarget,
+} from "../services/unblock-wake-target.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
@@ -1190,6 +1195,47 @@ function hasScheduledMonitor(input: {
     return true;
   const policy = normalizeIssueExecutionPolicy(input.executionPolicy ?? null);
   return Boolean(policy?.monitor?.nextCheckAt);
+}
+
+function isSelfOwnedUnblockDescriptor(
+  descriptor: { owner: IssueUnblockDescriptor["owner"] },
+  agentIds: Array<string | null | undefined>,
+) {
+  const owner = descriptor.owner;
+  return owner !== "board" && "agentId" in owner && agentIds.some((id) => Boolean(id) && id === owner.agentId);
+}
+
+const PROSE_ONLY_SELF_WAIT_MESSAGE =
+  "A self-owned block needs a concrete wake target; a prose-only unblockDescriptor never wakes anyone. " +
+  "Either (a) add a real blocker with `blockedByIssueIds`, " +
+  "(b) attach `unblockDescriptor.wakeTarget` naming a GitHub issue/PR " +
+  "(`{ kind: \"github_issue\" | \"github_pr\", repository: \"owner/repo\", number }`) or an active routine " +
+  "(`{ kind: \"routine\", routineId }`), or name the GitHub issue/PR in `unblockDescriptor.action` " +
+  "(`owner/repo#N` or its URL), or (c) keep the task `in_progress` and schedule an issue monitor " +
+  "(`set_task_monitor`, or `executionPolicy: { monitor: { nextCheckAt, notes } }`).";
+
+/**
+ * Why an agent's self-owned blocked wait has no usable wake target, or null
+ * when it names one: a GitHub issue/PR, an active same-company routine, or a
+ * monitor.
+ */
+async function agentSelfWaitWakeTargetError(
+  db: Db,
+  input: { companyId: string; descriptor: { action: string; wakeTarget?: unknown }; monitorScheduled: boolean },
+): Promise<{ error: string; code: string; details?: Record<string, unknown> } | null> {
+  const structured = structuredUnblockWakeTarget(input.descriptor);
+  if (structured?.kind === "routine") {
+    if (await isActiveCompanyRoutine(db, input.companyId, structured.routineId)) return null;
+    return {
+      error:
+        "unblockDescriptor.wakeTarget.routineId must name an active routine in this company. " +
+        "Resume the routine, pick an active one, or keep the task `in_progress` with an issue monitor.",
+      code: "unblock_wake_routine_inactive",
+      details: { routineId: structured.routineId },
+    };
+  }
+  if (resolveUnblockWakeTarget({ unblockDescriptor: input.descriptor }) || input.monitorScheduled) return null;
+  return { error: PROSE_ONLY_SELF_WAIT_MESSAGE, code: "prose_only_self_wait" };
 }
 
 function successfulRunHandoffStateFromActivity(row: {
@@ -16786,9 +16832,16 @@ export function issueRoutes(
       }
       const enteringBlocked =
         existing.status !== "blocked" && updateFields.status === "blocked";
+      // An agent that blocks itself (or rewrites its own block) must name what
+      // will wake it, so a self-owned prose-only wait cannot age silently.
+      const agentSelfBlockWrite =
+        req.actor.type === "agent" &&
+        nextStatus === "blocked" &&
+        !workflowDescriptor &&
+        (enteringBlocked || updateFields.unblockDescriptor !== undefined);
       // The workflow-built descriptor is itself the unblock path; only a
       // caller-requested block needs evidence that it can be unblocked.
-      if (enteringBlocked && !workflowDescriptor) {
+      if ((enteringBlocked && !workflowDescriptor) || agentSelfBlockWrite) {
         const requestedBlockerIds = Array.isArray(req.body.blockedByIssueIds)
           ? [...new Set(req.body.blockedByIssueIds as string[])]
           : null;
@@ -16837,6 +16890,8 @@ export function issueRoutes(
             .then((rows) => rows[0] ?? null),
         ]);
         if (
+          enteringBlocked &&
+          !workflowDescriptor &&
           !hasUnresolvedBlocker &&
           !pendingInteraction &&
           !pendingApproval &&
@@ -16847,6 +16902,35 @@ export function issueRoutes(
               "Entering blocked requires unresolved blockers, a pending interaction/approval, or unblockDescriptor",
           });
           return;
+        }
+        if (
+          agentSelfBlockWrite &&
+          !hasUnresolvedBlocker &&
+          !pendingInteraction &&
+          !pendingApproval &&
+          descriptor &&
+          isSelfOwnedUnblockDescriptor(descriptor, [
+            req.actor.agentId,
+            (updateFields.assigneeAgentId === undefined
+              ? existing.assigneeAgentId
+              : updateFields.assigneeAgentId) as string | null | undefined,
+          ])
+        ) {
+          const wakeTargetError = await agentSelfWaitWakeTargetError(db, {
+            companyId: existing.companyId,
+            descriptor,
+            monitorScheduled: hasScheduledMonitor({
+              existingMonitorNextCheckAt: existing.monitorNextCheckAt ?? null,
+              patchMonitorNextCheckAt: updateFields.monitorNextCheckAt,
+              executionPolicy: updateFields.executionPolicy,
+            }),
+          });
+          if (wakeTargetError) {
+            throw unprocessable(wakeTargetError.error, {
+              code: wakeTargetError.code,
+              ...wakeTargetError.details,
+            });
+          }
         }
       }
       if (
