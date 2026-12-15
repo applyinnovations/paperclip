@@ -1,7 +1,9 @@
 # Failed-request access logs record body field names, not values (`reqBodyKeys`) (APP-795)
 
-- Branch: `APP-796-build-log-body-field-names-not-values-on-failed-http-access-log-lines` ([#147](https://github.com/applyinnovations/paperclip/pull/147))
+- Branch: `APP-796-build-log-body-field-names-not-values-on-failed-http-access-log-lines` ([#147](https://github.com/applyinnovations/paperclip/pull/147)); `APP-4820-build-log-the-api-error-code-on-paperclip-4xx-5xx-request-logs` ([#434](https://github.com/applyinnovations/paperclip/pull/434))
 - Upstream status: Not yet offered; generic, upstream candidate (extends upstream's tool-call body redaction, paperclipai/paperclip#22635)
 - Disposition: upstream-pr
 
 Every access-log line with status >= 400 on a generic route carried the full request body through `redactSensitive`, which strips only credential-shaped keys, so issue titles, descriptions, comment and document bodies reached the logs. Both generic `customProps` branches in `server/src/middleware/logger.ts` now log `reqBodyKeys`, the top-level field names only, via one small `requestBodyKeys` helper. Fully redacted routes (MCP, private webhooks, muse, dot principal, agent commentary/observability, and upstream's tool-call routes) keep `reqBody: "[REDACTED]"`. `reqParams`, route path and `errorContext` are unchanged. Drop when upstream stops logging generic failed-request bodies.
+
+APP-4820 adds the response's error code to the same failed-request line: when `server/src/middleware/error-handler.ts` sends a 4xx/5xx carrying a `code`, the access log's `res` records it as `res.errorCode`, and for an error that names an execution stage also `res.errorStageType` / `res.errorStageReason` (for example `422 execution_stage_unreachable`, `review`, `executor_is_only_participant`). The values live in a new seam, `server/src/middleware/http-log-error-code.ts`, which keeps only identifier-shaped strings (no free text, messages or bodies); `logger.ts` merges them into its `res` serializer, and fully redacted routes and secret-sensitive 5xx responses still log no code. Drop with the rest of this record when upstream logs the error code itself.
