@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isIssueExecutionStageApprovalPayload } from "@paperclipai/shared";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, reachableManager, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { buildUnavailableOwnerNextAction } from "./recovery/paused-owner-delegate.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -1859,12 +1860,69 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             providerLimit.state = queuedRetry.state;
             providerLimit.retryAt = queuedRetry.retryAt;
           }
+          const evidence = readRecord(recovery.evidence);
+          const evidenceDelegateId = typeof evidence.delegateAgentId === "string" && evidence.delegateAgentId.trim().length > 0
+            ? evidence.delegateAgentId.trim()
+            : null;
+          const evidenceDelegateName = typeof evidence.delegateAgentName === "string" && evidence.delegateAgentName.trim().length > 0
+            ? evidence.delegateAgentName.trim()
+            : null;
+          const evidenceOwnerStatus = typeof evidence.ownerAgentStatus === "string" && evidence.ownerAgentStatus.trim().length > 0
+            ? evidence.ownerAgentStatus.trim()
+            : null;
+          const evidenceOwnerPauseReason = typeof evidence.ownerPauseReason === "string" && evidence.ownerPauseReason.trim().length > 0
+            ? evidence.ownerPauseReason.trim()
+            : null;
+          const ownerAgentId = recovery.returnOwnerAgentId ?? recovery.previousOwnerAgentId ?? sourceIssue.assigneeAgentId ?? null;
+          const ownerAgent = ownerAgentId ? companyAgentMap.get(ownerAgentId) : undefined;
+          let delegateAgentId = evidenceDelegateId;
+          let delegateAgentName = evidenceDelegateName
+            ?? (evidenceDelegateId ? companyAgentMap.get(evidenceDelegateId)?.name ?? null : null);
+          if (
+            !delegateAgentId &&
+            !summaryOnly &&
+            ownerAgent &&
+            (ownerAgent.status === "paused" ||
+              ownerAgent.status === "terminated" ||
+              ownerAgent.status === "pending_approval" ||
+              evidenceOwnerStatus === "paused")
+          ) {
+            const liveManager = reachableManager(ownerAgent, companyAgentMap);
+            if (liveManager && liveManager.id !== ownerAgent.id) {
+              delegateAgentId = liveManager.id;
+              delegateAgentName = companyAgentMap.get(liveManager.id)?.name ?? null;
+            }
+          }
+          const ownerAgentStatus = evidenceOwnerStatus ?? (ownerAgent?.status === "paused" ? "paused" : null);
+          const ownerPauseReason = evidenceOwnerPauseReason ?? (ownerAgent?.status === "paused" ? ownerAgent.pauseReason : null);
+          const displayNextAction =
+            !providerLimit &&
+            ownerAgent?.status === "paused" &&
+            /\bpress\s+retry\b/i.test(recovery.nextAction)
+              ? buildUnavailableOwnerNextAction({
+                  ownerName: ownerAgent.name,
+                  ownerStatus: ownerAgent.status,
+                  ownerPauseReason: ownerAgent.pauseReason,
+                  delegateName: delegateAgentName,
+                  isReview: recovery.cause === "execution_review_participant_recovery",
+                })
+              : recovery.nextAction;
           const recoveryIssue = recovery.recoveryIssueId ? getExecutionIssue(recovery.recoveryIssueId) : null;
           const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
             imageIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
           }
+          const recoveryWhyNow = delegateAgentName
+            ? `${ownerAgent?.name ? `${ownerAgent.name} is ${ownerAgentStatus === "paused" ? "paused" : "unavailable"}` : "Owner is unavailable"}; ${delegateAgentName} can reassign the task or you can resume the owner.`
+            : ownerAgentStatus === "paused"
+              ? `${ownerAgent?.name ? `${ownerAgent.name} is paused` : "Assigned agent is paused"}; resume the agent or reassign the task.`
+              : recovery.status === "escalated"
+                ? "Recovery action escalated to a human owner."
+                : "Recovery action is assigned to a human owner.";
+          const recoveryDetailText = delegateAgentName && !displayNextAction.includes(delegateAgentName)
+            ? `${displayNextAction} Delegate: ${delegateAgentName}.`
+            : displayNextAction;
           add(createItem({
             companyId,
             sourceKind: "recovery_action",
@@ -1873,7 +1931,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               kind: "recovery_action",
               id: recovery.id,
               companyId,
-              title: recovery.nextAction,
+              title: displayNextAction,
               identifier: null,
               status: recovery.status,
               href: recoveryIssue ? issueHref(prefix, recoveryIssue) : sourceIssue ? issueHref(prefix, sourceIssue) : null,
@@ -1884,11 +1942,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 ownerUserId: recovery.ownerUserId,
                 sourceIssueId: recovery.sourceIssueId,
                 recoveryIssueId: recovery.recoveryIssueId,
+                ...(delegateAgentId ? { delegateAgentId, delegateAgentName } : {}),
+                ...(ownerAgentStatus ? { ownerAgentStatus } : {}),
+                ...(ownerPauseReason ? { ownerPauseReason } : {}),
               },
             },
-            whyNow: recovery.status === "escalated"
-              ? "Recovery action escalated to a human owner."
-              : "Recovery action is assigned to a human owner.",
+            whyNow: recoveryWhyNow,
             // PAP-749 Rule 7: resolving, reassigning or cancelling a recovery
             // also sets the task's next status, so the card links to the recovery
             // control on the task instead of offering verbs it cannot complete.
@@ -1905,7 +1964,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(recovery.updatedAt),
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
             ...issueContext(sourceIssue),
-            detail: genericDetail(recovery.nextAction, []),
+            detail: genericDetail(recoveryDetailText, []),
           }), {
             issueId: recovery.sourceIssueId,
             ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
