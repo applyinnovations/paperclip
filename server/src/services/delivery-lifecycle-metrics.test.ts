@@ -5,6 +5,7 @@ import { Registry } from "@prometheus-io/client";
 import { eq } from "drizzle-orm";
 import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
 import {
+  BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY,
   ISSUE_BLOCKED_ATTENTION_QUERY,
   ISSUE_OPEN_AGE_QUANTILES_QUERY,
   APPROVAL_DECISIONS_QUERY,
@@ -447,9 +448,11 @@ describe("delivery lifecycle metrics", () => {
     ]);
     expect(executed).toContain(APPROVALS_PENDING_QUERY);
     expect(executed).toContain(APPROVAL_DECISIONS_QUERY);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(9);
+    expect(executed).toContain(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(10);
     expect(snap.agents).toEqual([]);
     expect(snap.blockedAttention).toEqual([]);
+    expect(snap.blockedRootsWithoutWakeTarget).toEqual([]);
     expect(snap.openIssueAgeQuantiles).toEqual([]);
   });
 

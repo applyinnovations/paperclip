@@ -6,6 +6,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUAT
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
+import { hasResidualResponseWakeAuthority, unbackedResponseWakeDecision } from "./response-wake-authority.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS } from "./native-agent-blocker.js";
 import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
@@ -947,6 +948,11 @@ export function arbitrateNativeStatus(input: {
     input.assessment.continuation?.kind === "response_wake" &&
     !unfinishedResponseWait
   ) {
+    // Governance, external chat, Board-comment and plan waits settled above.
+    // Without another verified wake path this would rest as a silent wait.
+    if (!hasResidualResponseWakeAuthority(input)) {
+      return { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, ...unbackedResponseWakeDecision(input) };
+    }
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "in_progress",

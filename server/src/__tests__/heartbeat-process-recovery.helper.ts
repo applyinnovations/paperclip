@@ -15,7 +15,7 @@ import * as workspacePreparation from "../services/heartbeat/workspace-preparati
 import { nativeWorkspaceSyncInternals } from "../services/native-runtime/native-workspace-sync.js";
 import { ensureNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { readNativePlanWait, hasCommittedNativePlanWait } from "../services/native-runtime/native-plan-wait.js";
-import { hasCommittedNativeConversationTurnWait } from "../services/native-runtime/native-response-wake-wait.js";
+import { hasCommittedNativeConversationTurnWait, hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { buildQuestionResponseDeliveryEnvelope } from "../services/question-response-delivery.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
@@ -16036,31 +16036,23 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     }
   });
 
-  it("parks a native response_wake that no response admitted instead of waking the same agent again", async () => {
+  it("does not park a native response_wake that no verified wait backs as a silent wait", async () => {
+    // An assignment wake has no Board comment, card, chat, plan or dependency
+    // to deliver a response. The settlement must not rest as a silent
+    // response_wake_waiting_for_input wait that recovery treats as durable.
     const fixture = await seedNativePassiveBoardResponse("response_wake", { assignmentWake: true });
     expect(await readNativeBoardResponseWaitSource(db, fixture)).toBeNull();
     await finalizeNativeRun({ db, runId: fixture.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    const heartbeat = heartbeatService(db);
-    for (let sweep = 0; sweep < 3; sweep += 1) {
-      await heartbeat.dispatchPendingNativeStatusWakeups({ companyId: fixture.companyId });
-      const recovery = await heartbeat.reconcileStrandedAssignedIssues();
-      expect(recovery.continuationRequeued + recovery.escalated).toBe(0);
-    }
     expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, fixture.runId))).toEqual([
-      expect.objectContaining({ reasonCode: "response_wake_waiting_for_input", toStatus: "in_progress", applicationState: "applied" }),
+      expect.objectContaining({ reasonCode: "response_wake_wait_authority_missing", toStatus: "in_progress", applicationState: "applied" }),
     ]);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId))).toHaveLength(1);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, fixture.companyId))).toHaveLength(1);
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
-    expect(await db.select().from(issues).where(eq(issues.id, fixture.issueId))).toEqual([
-      expect.objectContaining({ status: "in_progress", assigneeAgentId: fixture.agentId }),
-    ]);
+    expect(await db.select().from(statusDecisionEffects).where(and(
+      eq(statusDecisionEffects.companyId, fixture.companyId),
+      eq(statusDecisionEffects.effectKind, "enqueue_continuation"),
+    ))).toHaveLength(1);
+    expect(await hasCommittedNativeResponseWakeWait(db, fixture)).toBe(false);
     expect(await executionProjectionForRun(db, fixture.companyId, fixture.runId))
-      .toMatchObject({ phase: "waiting_for_answer", label: "Waiting for a reply" });
-    expect(mockAdapterExecute).not.toHaveBeenCalled();
-    await db.update(issues).set({ status: "done" }).where(eq(issues.id, fixture.issueId));
-    expect(await executionProjectionForRun(db, fixture.companyId, fixture.runId))
-      .toMatchObject({ phase: "completed", label: "Completed" });
+      .not.toMatchObject({ phase: "waiting_for_answer" });
   });
 
   it.each([

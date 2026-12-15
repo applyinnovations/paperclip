@@ -791,6 +791,8 @@ export type {
   IssueBlockedInboxAttention,
   IssueUnblockDescriptor,
   IssueUnblockOwner,
+  IssueUnblockWakeTarget,
+  IssueUnblockWakeTargetKind,
   IssueBlockedInboxIssueRef,
   IssueBlockedInboxOwner,
   IssueBlockedInboxOwnerType,

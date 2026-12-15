@@ -44,7 +44,8 @@ describe("Plan-mode response wait settlement", () => {
   });
 
   it("leaves Standard-mode and conversation waits unchanged", () => {
-    expect(arbitrate({}).reasonCode).toBe("response_wake_waiting_for_input");
+    expect(arbitrate({ isConversation: true }).reasonCode).toBe("response_wake_waiting_for_input");
+    expect(arbitrate({}).reasonCode).toBe("response_wake_wait_authority_missing");
     expect(arbitrate({ boardResponseWaitAuthorized: true }).reasonCode).toBe("board_response_waiting");
     expect(arbitrate({ planNotProduced: true, isConversation: true }).reasonCode).not.toBe(PLAN_NOT_PRODUCED_REASON);
   });
