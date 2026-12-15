@@ -113,6 +113,7 @@ export abstract class CodexSessionState {
   readonly goalReason: string | null;
   readonly skillInputs: NonNullable<CodexAppServerDriverOptions["skillInputs"]>;
   readonly reasoningEffort: string | undefined;
+  readonly cyberAccessProgram: CodexAppServerDriverOptions["cyberAccessProgram"];
   readonly diagnosticEnvironment: NodeJS.ProcessEnv;
   readonly dynamicTools: readonly Readonly<Record<string, unknown>>[];
   readonly completionFeedback: CodexAppServerDriverOptions["completionFeedback"];
@@ -241,6 +242,7 @@ export abstract class CodexSessionState {
     goalReason: string | null;
     skillInputs?: CodexAppServerDriverOptions["skillInputs"];
     reasoningEffort?: string;
+    cyberAccessProgram?: CodexAppServerDriverOptions["cyberAccessProgram"];
     diagnosticEnvironment?: NodeJS.ProcessEnv;
     dynamicTools: readonly Readonly<Record<string, unknown>>[];
     completionFeedback?: CodexAppServerDriverOptions["completionFeedback"];
@@ -267,6 +269,7 @@ export abstract class CodexSessionState {
     this.goalReason = input.goalReason;
     this.skillInputs = structuredClone(input.skillInputs ?? []);
     this.reasoningEffort = input.reasoningEffort;
+    this.cyberAccessProgram = input.cyberAccessProgram;
     this.diagnosticEnvironment = input.diagnosticEnvironment ?? {};
     this.dynamicTools = input.dynamicTools;
     this.dynamicToolHandler = input.dynamicToolHandler;

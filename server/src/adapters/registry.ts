@@ -693,6 +693,20 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
         meta: { visibleWhen: { key: "provider", value: "codex" } },
       },
       {
+        key: "cyberAccessProgram",
+        label: "Codex cyber access program",
+        type: "select" as const,
+        default: "",
+        options: [
+          { value: "", label: "Default (automatic)" },
+          { value: "standard", label: "Standard" },
+          { value: "daybreakBlue", label: "Daybreak Blue" },
+          { value: "daybreakRed", label: "Daybreak Red" },
+        ],
+        hint: "Request an authorized OpenAI cyber program for Codex turns (for example Daybreak Blue on an eligible model such as gpt-6-sol). Authorization and model eligibility remain server-owned.",
+        meta: { visibleWhen: { key: "provider", value: "codex" } },
+      },
+      {
         key: "opencodePermissionMode",
         label: "OpenCode permission mode",
         type: "select" as const,

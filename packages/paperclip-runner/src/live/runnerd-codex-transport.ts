@@ -5,6 +5,10 @@ import { readProviderFailure } from "../contracts/provider-failure.generated.js"
 import { isSandboxDiskFullFailure } from "../contracts/sandbox-disk-full.js";
 import { confirmAntigravityProbeNativeRetirement } from "../drivers/acpx/antigravity-probe-retirement.js";
 import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../drivers/acpx/grok-web-search.js";
+import {
+  NATIVE_CODEX_CYBER_ACCESS_PROGRAMS,
+  type NativeCodexCyberAccessProgram,
+} from "../contracts/native-execution.js";
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
@@ -8236,6 +8240,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       !this.supportsTurnReasoning()
       || (reasoningMode !== "default" && reasoningMode !== "disabled")
     )) throw new Error("turn.reasoningMode requires an OpenCode/OpenRouter model and must be default or disabled");
+    const cyberAccessProgram = params.cyberAccessProgram;
+    if (cyberAccessProgram !== undefined && (
+      (this.options.provider ?? "codex") !== "codex"
+      || typeof cyberAccessProgram !== "string"
+      || !(NATIVE_CODEX_CYBER_ACCESS_PROGRAMS as readonly string[]).includes(cyberAccessProgram)
+    )) throw new Error("turn.cyberAccessProgram requires Codex and must be standard, daybreakBlue, or daybreakRed");
     const skills = resolveRunnerdCodexSkillInputs(
       input.filter((item) => item.type === "skill"),
       this.options.runtimeContext ?? null,
@@ -8275,6 +8285,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ...(compactionPayload ?? { text: message }),
           ...(this.options.recordTimingReceipt ? {performance:true} : {}),
           ...((this.options.provider ?? "codex") === "codex" && params.effort !== undefined ? { effort: params.effort } : {}),
+          ...(cyberAccessProgram === undefined ? {} : { cyberAccessProgram }),
           ...(reasoningMode === undefined ? {} : { reasoningMode }),
           ...(skills.length ? { skills } : {}),
           ...(!compactionTurn && this.#providerStartedTurns() ? { providerStartedTurns: true } : {}),
@@ -9832,6 +9843,7 @@ export async function probeNativeRunnerEnvironment(options: {
   provider: "codex" | "opencode" | "acpx";
   model: string | null;
   reasoningEffort?: string;
+  cyberAccessProgram?: NativeCodexCyberAccessProgram;
   /** Verify native session identity/model and cleanup without a billable turn. */
   admissionOnly?: boolean;
   environment: NodeJS.ProcessEnv;
@@ -9929,6 +9941,9 @@ export async function probeNativeRunnerEnvironment(options: {
     },
     ...(options.model ? { model: options.model } : {}),
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.provider === "codex" && options.cyberAccessProgram
+      ? { cyberAccessProgram: options.cyberAccessProgram }
+      : {}),
     conversationMode: "direct",
     requestedCollaborationMode: "plan",
     approvalPolicy: "never",
