@@ -26,6 +26,8 @@ import { registerGooglePendingRevocationWork } from "./services/google-pending-r
 import { registerGoogleTechnicalInformationWork } from "./services/google-technical-information-work.js";
 import { registerHeartbeatRunRetentionWork } from "./services/heartbeat-run-retention-work.js";
 import { heartbeatRunRetentionService } from "./services/heartbeat-run-retention.js";
+import { registerHeartbeatRunEventRetentionWork } from "./services/heartbeat-run-event-retention-work.js";
+import { heartbeatRunEventRetentionService } from "./services/heartbeat-run-event-retention.js";
 import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migration-work.js";
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
@@ -1631,6 +1633,20 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(heartbeatRunRetentionWork.ready);
     server.on("close", heartbeatRunRetentionWork.stop);
   }
+  const heartbeatRunEventRetentionWork = config.heartbeatRunEventRetentionDays > 0
+    ? registerHeartbeatRunEventRetentionWork(
+      deliveryWork,
+      heartbeatRunEventRetentionService(db as any, {
+        retentionDays: config.heartbeatRunEventRetentionDays,
+        verboseRetentionHours: config.heartbeatRunEventVerboseRetentionHours,
+      }),
+      () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
+    )
+    : null;
+  if (heartbeatRunEventRetentionWork) {
+    trackHeartbeatSchedulerWork(heartbeatRunEventRetentionWork.ready);
+    server.on("close", heartbeatRunEventRetentionWork.stop);
+  }
   const executionSchedule = executionControlSchedule(db);
   const workspaceRecoveryRuntime = environmentRuntimeService(db, { pluginWorkerManager });
   const nativeRunnerEvidenceRetentionWorker = config.nativeHarnessBackupExpirationEnabled
@@ -2642,6 +2658,7 @@ async function startServerWithDatabaseTeardown(
     await preDrain.run("google_pending_revocation_stop", () => googlePendingRevocationWork.stop());
     await preDrain.run("google_technical_information_stop", () => googleTechnicalInformationWork.stop());
     if (heartbeatRunRetentionWork) await preDrain.run("heartbeat_run_retention_stop", () => heartbeatRunRetentionWork.stop());
+    if (heartbeatRunEventRetentionWork) await preDrain.run("heartbeat_run_event_retention_stop", () => heartbeatRunEventRetentionWork.stop());
     await preDrain.run("skill_version_retention_dispose", async () => {
       await skillVersionRetentionWorker?.dispose();
     });
