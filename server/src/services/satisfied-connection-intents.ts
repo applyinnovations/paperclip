@@ -13,8 +13,9 @@ import { logger } from "../middleware/logger.js";
 import { createToolGatewayService } from "./tool-gateway.js";
 import { isAiAuthenticationRepairable, isAiConnectionConfigurationFailure } from "./ai-auth-failure.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
-import { findRuntimeProviderAccess, runtimeProviderAccessDescription, runtimeProviderAccessInstruction, type RuntimeProviderAccess } from "./runtime-provider-access.js";
+import { findOperatorGitHubAppRoute, findRuntimeProviderAccess, operatorGitHubAppInstruction, runtimeProviderAccessDescription, runtimeProviderAccessInstruction, type RuntimeProviderAccess } from "./runtime-provider-access.js";
 import type { heartbeatService } from "./heartbeat.js";
+import { restoreTaskBlockedOnSupersededAiIntent, retireSupersededAiIntentLocked } from "./superseded-ai-connection-intents.js";
 
 type ProviderChoiceWakeup = Pick<ReturnType<typeof heartbeatService>, "wakeup">["wakeup"];
 
@@ -177,11 +178,15 @@ export function providerChoiceQuestionServices(payload: unknown): string[] {
  */
 export async function findConnectedProviderForQuestion(db: Db, input: {
   companyId: string; agentId: string; responsibleUserId: string | null; runId?: string | null; payload: unknown;
-}): Promise<{ serviceSlug: string; access: RuntimeProviderAccess | { kind: "tool_connection"; connectionId: string } } | null> {
+}): Promise<{ serviceSlug: string; access: RuntimeProviderAccess | { kind: "tool_connection"; connectionId: string }; instruction?: string } | null> {
   for (const serviceSlug of providerChoiceQuestionServices(input.payload)) {
     const runtime = await findRuntimeProviderAccess(db, { companyId: input.companyId, agentId: input.agentId, serviceSlug,
       responsibleUserId: input.responsibleUserId, runId: input.runId ?? null });
     if (runtime) return { serviceSlug, access: runtime };
+    // The operator GitHub App manages GitHub even while it cannot mint a token.
+    const githubApp = serviceSlug === "github" ? await findOperatorGitHubAppRoute(db, { companyId: input.companyId,
+      agentId: input.agentId, responsibleUserId: input.responsibleUserId, runId: input.runId ?? null }) : null;
+    if (githubApp) return { serviceSlug, access: { kind: "github_app", serviceSlug: "github" }, instruction: operatorGitHubAppInstruction(githubApp) };
     if (!input.responsibleUserId) continue;
     const connection = await connectionIntentService(db).usableConnectionForAgent({ companyId: input.companyId,
       agentId: input.agentId, responsibleUserId: input.responsibleUserId, serviceSlug });
@@ -241,6 +246,7 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
       // Rotate past unavailable cards so they cannot starve a later ready one.
       afterId = candidates.length === 50 ? candidates[49]!.id : null;
       let satisfied = 0;
+      let superseded = 0;
       let failed = 0;
       for (const candidate of candidates) {
         const publications: ActivityPublication[] = [];
@@ -272,7 +278,8 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
             const connection = continues ? await findSatisfiedConnection(txDb, task, intent)
               : ["done", "cancelled"].includes(task.status) ? null : await findAvailableConnection(txDb, task, intent);
             const runtime = connection || !continues ? null : await findRuntimeAccessForIntent(txDb, task, intent);
-            if (!connection && !runtime) return false;
+            // Backfill: an AI card the agent's changed AI configuration no longer serves.
+            if (!connection && !runtime) return await retireSupersededAiIntentLocked(txDb, task, intent, publications) ? "superseded" as const : false;
             await notifyIssueReviewState(tx, candidate);
             const now = new Date();
             // Retire the obsolete request without inventing a human approval.
@@ -306,14 +313,18 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
             return true;
           });
           for (const publication of publications) publishActivity(publication);
-          if (updated) satisfied += 1;
+          if (updated === "superseded") {
+            superseded += 1;
+            await restoreTaskBlockedOnSupersededAiIntent(db, { companyId: candidate.companyId, issueId: candidate.issueId,
+              interactionId: candidate.id }, { wakeup: deps.wakeup });
+          } else if (updated) satisfied += 1;
         } catch (error) {
           failed += 1;
           logger.warn({ err: error, interactionId: candidate.id }, "Could not reconcile an already available connection");
         }
       }
       const questions = await sweepProviderChoiceQuestions();
-      return { scanned: candidates.length + questions.scanned, satisfied: satisfied + questions.satisfied, failed: failed + questions.failed };
+      return { scanned: candidates.length + questions.scanned, satisfied: satisfied + questions.satisfied, superseded, failed: failed + questions.failed };
     },
   };
 
@@ -357,9 +368,9 @@ export function satisfiedConnectionIntentService(db: Db, deps: { wakeup?: Provid
             });
           },
         } : {});
-        const instruction = found.access.kind === "tool_connection"
+        const instruction = found.instruction ?? (found.access.kind === "tool_connection"
           ? `${found.serviceSlug} is already connected through an installed connection. Use its tools; do not ask for a provider choice.`
-          : runtimeProviderAccessInstruction(found.access, found.serviceSlug);
+          : runtimeProviderAccessInstruction(found.access, found.serviceSlug));
         await logActivity(db, { companyId: issue.companyId, actorType: "system", actorId: "connection-reconciliation",
           action: "issue.thread_interaction_withdrawn", entityType: "issue", entityId: issue.id,
           details: { interactionId: withdrawn.id, interactionKind: withdrawn.kind, interactionStatus: withdrawn.status,
