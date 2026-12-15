@@ -43,6 +43,8 @@
  * - `paperclip_auth_oidc_ready{provider_id}`, 1 when the configured OIDC provider is
  *   registered and 0 while discovery keeps failing (the server starts anyway
  *   and retries), so alerting catches a provider that stays down.
+ * - `paperclip_ai_owner_report_*`, informational status-line observations from
+ *   the connection owner, with the same bounded labels as quota readings.
  * - `paperclip_ai_usage_*`, unified AI provider quota utilization, reset time,
  *   freshness, check failure counts/state, and burn-rate projections labelled
  *   by `provider`, opaque `account_id` (never email), `company_slug`, and
@@ -67,6 +69,7 @@ import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-f
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { registerSandboxEndpointUnreachableMetrics } from "./services/sandbox-endpoint-unreachable.js";
 import { registerAuthOidcMetrics } from "./auth/oidc-status.js";
+import { registerOwnerReportMetrics } from "./services/ai-owner-report.js";
 import { registerAiUsageMetrics } from "./services/ai-usage-metrics.js";
 import type { AiUsageStore } from "./services/ai-usage-store.js";
 
@@ -272,6 +275,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerSandboxEndpointUnreachableMetrics(registry);
   registerAuthOidcMetrics(registry);
   registerAiUsageMetrics(registry, sources.aiUsageStore);
+  if (db) registerOwnerReportMetrics(registry, db);
 
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);
