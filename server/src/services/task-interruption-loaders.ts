@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_WAIT_RETRY_REASON, PROVIDER_ARTIFACT_WAIT_KEY } from "./provider-artifact-wait.js";
 import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -194,6 +195,8 @@ export async function loadLatestInterruptionRuns(
       rejectedModel: sql<string | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
         then ${boundedJsonString(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'provider'->'model'`, 200)} end`,
       scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      artifactEnvironmentName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${PROVIDER_ARTIFACT_WAIT_RETRY_REASON}
+        then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${PROVIDER_ARTIFACT_WAIT_KEY}->'environmentName'`, 200)} end`,
       environmentProviderWaitName: sql<string | null>`case when ${heartbeatRuns.scheduledRetryReason} = ${ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON}
         then ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->${ENVIRONMENT_PROVIDER_WAIT_KEY}->'environmentName'`, 200)} end`,
       // Candidate only: the coordinator also pushes nextAttemptAt forward while

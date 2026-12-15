@@ -2484,6 +2484,11 @@ async function startServerWithDatabaseTeardown(
     throw err;
   }
 
+  trackHeartbeatSchedulerWork(startupTimeline.background("provider_artifact_recovery", async () => {
+    const { recoverProviderArtifacts } = await import("./services/provider-artifact-recovery.js");
+    await recoverProviderArtifacts(db as any);
+  }));
+
   if (deploymentListenUrl !== null) {
     const qualification = await startupTimeline.precondition("cloud_configuration", () => qualifyCloudConfigurationForCurrentImage(db as any, {
       bundledManifestsReady: app.locals.bundledPluginManifestsReady,

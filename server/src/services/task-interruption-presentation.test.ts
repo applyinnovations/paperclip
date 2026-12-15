@@ -807,3 +807,11 @@ describe("missing low-trust boundary setup failure", () => {
     expect(presentation).toMatchObject({ state: "working", canRetry: false });
   });
 });
+
+it("shows an automatic provider update wait without manual Retry", () => {
+  expect(projectTaskInterruption({ ...issue, status: "in_progress" }, { agent, paused: false, question: false, approval: false,
+    run: { ...run, status: "scheduled_retry", scheduledRetryReason: "provider_artifact_wait", errorCode: null,
+      resultJson: null, artifactEnvironmentName: "Sandbox" } })).toMatchObject({
+    state: "working", canRetry: false, retryWait: { reason: "provider_artifact_wait", message: expect.stringContaining("Sandbox") },
+  });
+});

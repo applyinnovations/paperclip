@@ -753,6 +753,7 @@ const plugin = definePlugin({
       : null;
 
     const leaseMetadata: KubernetesLeaseMetadata = {
+      image,
       namespace,
       jobName,
       podName,
@@ -874,6 +875,7 @@ const plugin = definePlugin({
 
     const leaseMetadata: KubernetesLeaseMetadata = {
       namespace,
+      ...(typeof params.leaseMetadata?.image === "string" ? { image: params.leaseMetadata.image } : {}),
       jobName: params.providerLeaseId,
       podName: check.podName,
       // Keep the recorded UID; a legacy lease adopts the UID just verified.
