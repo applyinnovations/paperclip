@@ -36,7 +36,8 @@ replayable and auditable.
 The runner returns a `paperclip.run_result.v1` result and a matching terminal
 record. Important result fields include:
 
-- `reportedWorkDisposition`: `done`, `blocked`, `needs_review`, or `yielded`;
+- `reportedWorkDisposition`: `done`, `blocked`, `needs_review`, `yielded`, or
+  `cancelled` (see [Governed cancellation](#governed-cancellation));
 - `completionClaim`, including the contract revision, criterion claims, and
   remaining work;
 - `verification` claims;
@@ -198,6 +199,8 @@ conditions before model disposition:
 | Run performs a named native completion review | Preserve | The recorded review decision controls the child; unresolved review records a reviewer recovery action |
 | Run was cancelled | Preserve | Release run resources |
 | Run failed | Preserve | Schedule recovery |
+| Runner reports `cancelled` and every cancel guardrail holds | `cancelled` | `native_run_cancelled_issue`: release checkout; the committer re-checks the guardrails under the issue lock |
+| Runner reports `cancelled` but a guardrail refuses it | Preserve | `native_cancel_refused`: release checkout and record a recovery action naming the refusal |
 | Approval, interaction, or execution stage is pending | `in_review` | Materialize/bind the governance gate and notify its owner |
 | Completion satisfies its authority policy | `done` | Release checkout |
 | Runner reports a concrete attention request with a reviewer and decision | `in_review` | Bind the requested reviewer |
@@ -261,6 +264,41 @@ started counts as undelivered. A result saved before that run started was
 already visible to it, so the claim completes the task and the deferred wake
 is cancelled at release instead of starting another turn. A run with no
 recorded start keeps every such wake pending.
+
+## Governed cancellation
+
+An agent stops its own task with `paperclip_finish` and
+`reportedWorkDisposition: "cancelled"` plus `cancellation: { reason, evidence }`.
+`reason` is `superseded`, `obsolete`, `duplicate`, or `reconciled_already_done`;
+`evidence` names the superseding issue, pull request, or commit. A cancelled
+report takes no `continuation` or `attentionRequests` and does not claim that
+the objective is satisfied. There is no separate cancel route; an executing
+native run that patches `status: "cancelled"` gets a
+`native_run_status_reported_by_finish` conflict that points here.
+
+`native-cancel-guardrails.ts` decides whether the cancellation may proceed. It
+runs in completion feedback, so the agent can correct the report in its turn,
+and again in the status committer under the issue lock, so a change in between
+re-arbitrates instead of cancelling. Each refusal is `[<code>] <guidance>`:
+
+| Code | Refused when |
+| --- | --- |
+| `cancel_reason_or_evidence_required` | The reason is missing or unsupported, or the evidence is blank |
+| `cancel_not_own_active_issue` | The run is not the assignee's run on its own active task: another task, another assignee, no execution or checkout lock, a conversation, a review-only run, an active stage reviewer whose task returns to someone else, or a review verdict the review policy does not let the agent give |
+| `cancel_issue_paused` | The task is under an active tree pause hold |
+| `cancel_open_pull_request` | A pull request work product is still open |
+| `cancel_live_approval_pending` | A linked approval is pending (unless it is a pull-request approval and every pull request is closed or merged), a Board approval stage is pending with no closed or merged pull request, or a governed confirmation is pending |
+| `cancel_blocked_dependents` | An open task is blocked by this task |
+| `cancel_open_children` | A direct child task is still open |
+
+An inherited execution policy whose stage never started does not hold the task.
+When the cancellation commits, the task becomes `cancelled`, its checkout and
+execution lock are released, `executionState` and the monitor are cleared, and
+`executionPolicy` is kept. Dead pull-request approvals are withdrawn with the
+reason and evidence. One comment attributed to the run records the reason,
+evidence, and summary; it is also the run's reply. An `issue.native_cancelled`
+activity entry records the decision. The parent is woken when all its direct
+children are terminal; dependents get no blocker-resolved wake.
 
 ## Transactional decision commit
 

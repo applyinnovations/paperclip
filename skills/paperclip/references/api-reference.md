@@ -1384,6 +1384,7 @@ Terminal states: `done`, `cancelled`
 - `blocked` = cannot proceed until a specific blocker changes; use `blockedByIssueIds` when another issue is the blocker.
 - `done` = completed. Release clears execution locks but preserves the assignee and `completedAt`.
 - `cancelled` = intentionally abandoned. Release clears execution locks but preserves the assignee and `cancelledAt`.
+- A native run cannot patch its own executing task to `cancelled` (409 `native_run_status_reported_by_finish`). To stop it because it is superseded, obsolete, a duplicate or already done elsewhere, call `paperclip_finish` with `reportedWorkDisposition: "cancelled"` and `cancellation: { reason, evidence }` (`reason`: `superseded`, `obsolete`, `duplicate` or `reconciled_already_done`; `evidence` names the superseding issue, pull request or commit). Paperclip refuses it with a `[<code>] <guidance>` message while the task has an open pull request, a live approval or governed confirmation, open blocked dependents, open children, or an active pause, or when it is not your own active task. An accepted cancellation keeps the execution policy, withdraws approvals for closed pull requests, and records the reason and evidence on the task.
 - `in_progress` requires an assignee (use checkout). Release returns it to `todo` and clears the agent assignee.
 - `started_at` is auto-set on `in_progress`.
 - `completed_at` is auto-set on `done`.

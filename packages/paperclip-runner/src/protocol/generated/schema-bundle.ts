@@ -3914,7 +3914,8 @@ export const terminalSchema = {
         "done",
         "blocked",
         "needs_review",
-        "yielded"
+        "yielded",
+        "cancelled"
       ]
     },
     "workAssessmentId": {
@@ -4640,7 +4641,8 @@ export const resultSchema = {
         "done",
         "blocked",
         "needs_review",
-        "yielded"
+        "yielded",
+        "cancelled"
       ]
     },
     "summary": {
@@ -4873,6 +4875,28 @@ export const resultSchema = {
         "additionalProperties": true
       }
     },
+    "cancellation": {
+      "type": "object",
+      "required": [
+        "reason",
+        "evidence"
+      ],
+      "properties": {
+        "reason": {
+          "enum": [
+            "superseded",
+            "obsolete",
+            "duplicate",
+            "reconciled_already_done"
+          ]
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
     "continuation": {
       "type": "object",
       "required": [
@@ -4928,6 +4952,20 @@ export const resultSchema = {
       "then": {
         "required": [
           "continuation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "reportedWorkDisposition": {
+            "const": "cancelled"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "cancellation"
         ]
       }
     }

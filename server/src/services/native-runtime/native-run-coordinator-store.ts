@@ -79,7 +79,7 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
     typeof terminal.runTerminalState !== "string" ||
     !["succeeded", "failed", "cancelled"].includes(terminal.runTerminalState) ||
     typeof terminal.reportedWorkDisposition !== "string" ||
-    !["done", "blocked", "needs_review", "yielded"].includes(
+    !["done", "blocked", "needs_review", "yielded", "cancelled"].includes(
       terminal.reportedWorkDisposition,
     )
   ) {

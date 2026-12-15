@@ -1688,7 +1688,10 @@ fn validate_reserved_terminal_value(
     let disposition_matches = match operation_id {
         PRP_BLOCK_TOOL_NAME => disposition == Some("blocked"),
         PRP_COMPLETION_TOOL_NAME => {
-            matches!(disposition, Some("done" | "needs_review" | "yielded"))
+            matches!(
+                disposition,
+                Some("done" | "needs_review" | "yielded" | "cancelled")
+            )
         }
         _ => false,
     };
@@ -2192,6 +2195,26 @@ impl AcpxProviderSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reserved_finish_accepts_a_governed_cancellation_that_block_rejects() {
+        use super::*;
+        let mut result = json!({
+            "schema": "paperclip.run_result.v1",
+            "reportedWorkDisposition": "cancelled",
+            "summary": "Superseded by APP-2.",
+            "completionClaim": {
+                "contractRevision": "1", "objectiveSatisfied": false,
+                "criteria": [], "remainingWork": []
+            },
+            "evidence": [], "verification": [], "attentionRequests": [], "artifacts": [],
+            "cancellation": { "reason": "superseded", "evidence": "APP-2" }
+        });
+        validate_reserved_terminal_value(PRP_COMPLETION_TOOL_NAME, &result).unwrap();
+        assert!(validate_reserved_terminal_value(PRP_BLOCK_TOOL_NAME, &result).is_err());
+        result.as_object_mut().unwrap().remove("cancellation");
+        assert!(validate_reserved_terminal_value(PRP_COMPLETION_TOOL_NAME, &result).is_err());
+    }
+
     #[test]
     fn dormant_goals_accept_known_inactive_statuses_and_reject_active_or_unknown() {
         use super::*;

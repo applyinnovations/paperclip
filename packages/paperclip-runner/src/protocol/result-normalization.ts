@@ -125,6 +125,9 @@ export function normalizeLegacyPrpStructuredRunResult(value: unknown): unknown {
   if (normalized.continuation === null) {
     delete normalized.continuation;
   }
+  if (normalized.cancellation === null) {
+    delete normalized.cancellation;
+  }
   // Provider tool-callers do not consistently echo constant discriminator
   // fields even when they are present in the advertised JSON schema. The
   // transport already selected the semantic-result tool, so adding its
@@ -139,6 +142,16 @@ export function normalizeLegacyPrpStructuredRunResult(value: unknown): unknown {
   const signals = normalizePrpResultSignals(source);
   if (["complete", "completed"].includes(String(normalized.reportedWorkDisposition))) {
     normalized.reportedWorkDisposition = "done";
+  }
+  if (normalized.reportedWorkDisposition === "canceled") {
+    normalized.reportedWorkDisposition = "cancelled";
+  }
+  const cancellation = normalized.cancellation;
+  if (cancellation && typeof cancellation === "object" && !Array.isArray(cancellation)) {
+    const evidence = (cancellation as Record<string, unknown>).evidence;
+    normalized.cancellation = typeof evidence === "string"
+      ? { ...cancellation, evidence: evidence.trim() }
+      : { ...cancellation };
   }
   const completionClaim = record(normalized.completionClaim);
   if (Array.isArray(completionClaim.criteria)) {

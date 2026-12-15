@@ -341,7 +341,7 @@ export function codexToolAcceptsDisposition(
     return disposition === "blocked";
   }
   if (tool === CODEX_COMPLETION_TOOL_NAME) {
-    return disposition === "done" || disposition === "needs_review" || disposition === "yielded";
+    return disposition === "done" || disposition === "needs_review" || disposition === "yielded" || disposition === "cancelled";
   }
   return false;
 }

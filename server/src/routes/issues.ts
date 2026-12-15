@@ -15752,9 +15752,11 @@ export function issueRoutes(
   function nativeRunStatusReportedByFinish(requestedStatus: unknown, { entersConfiguredReviewStage = false } = {}) {
     return conflict(
       "This run owns the task's execution, so it cannot change the task status directly; doing so would end its access to the task before it reports. " +
-        (entersConfiguredReviewStage
-          ? configuredReviewGuidance + ' To wait on a scheduled monitor, report "yielded" with continuation.kind "monitor". '
-          : "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. ") +
+        (requestedStatus === "cancelled"
+          ? "To stop this task because it is superseded, obsolete, a duplicate or already done elsewhere, report it with paperclip_finish: reportedWorkDisposition \"cancelled\" and cancellation: { reason, evidence }, with reason superseded, obsolete, duplicate or reconciled_already_done and evidence naming the superseding issue, pull request or commit. Paperclip checks the cancellation guardrails and cancels the task from that report. "
+          : entersConfiguredReviewStage
+            ? configuredReviewGuidance + ' To wait on a scheduled monitor, report "yielded" with continuation.kind "monitor". '
+            : "Report the outcome with paperclip_finish instead: reportedWorkDisposition \"needs_review\" for review, \"done\" when complete, or \"yielded\" with continuation.kind \"monitor\" to wait on a scheduled monitor. ") +
         "Use paperclip_block for a blocker. Paperclip sets the task status from that report.",
       { code: "native_run_status_reported_by_finish", requestedStatus },
     );

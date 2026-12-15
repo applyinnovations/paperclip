@@ -336,6 +336,7 @@ function runResultEntry(
   const disposition = rawDisposition === "blocked"
     || rawDisposition === "needs_review"
     || rawDisposition === "yielded"
+    || rawDisposition === "cancelled"
     ? rawDisposition
     : "done";
   return {
@@ -392,7 +393,7 @@ function runTerminalEntry(
     || !rawRunState
     || !["succeeded", "failed", "cancelled"].includes(rawRunState)
     || !rawDisposition
-    || !["done", "blocked", "needs_review", "yielded"].includes(rawDisposition)
+    || !["done", "blocked", "needs_review", "yielded", "cancelled"].includes(rawDisposition)
   ) return null;
   const stopReason = record(payload.stopReason);
   return {

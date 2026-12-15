@@ -76,7 +76,9 @@ import {
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
+  NATIVE_RUN_CANCELLED_ISSUE_CODE,
 } from "./status-arbiter.js";
+import { evaluateNativeCancelGuardrails } from "./native-cancel-guardrails.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
@@ -1754,7 +1756,8 @@ export async function finalizeNativeRun(input: {
         issueId: authoritativeIssue.id,
         runId: run.id,
       }),
-      (terminalState === "failed" || (terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") ||
+      (terminalState === "failed" ||
+      (terminalState === "succeeded" && (result.reportedWorkDisposition === "blocked" || result.reportedWorkDisposition === "cancelled")) ||
       (assessment.reportedDisposition === "yielded" &&
       assessment.continuation?.kind === "response_wake" &&
       assessment.hasBlockingRemainingWork))
@@ -1803,6 +1806,12 @@ export async function finalizeNativeRun(input: {
       }, authoritativeIssue) : null;
     if (supersededMonitorWait && supersededMonitorWait.resultId !== resultRow.id) throw new NativeStatusRaceError();
     const qualityReview = await readRequiredQualityReview(input.db, authoritativeIssue);
+    // A governed cancellation is authorized by its guardrails; the committer
+    // evaluates them again under the issue lock.
+    const nativeCancel = terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
+      assessment.reportedDisposition === "cancelled"
+      ? await evaluateNativeCancelGuardrails(input.db, { run, issue: authoritativeIssue, cancellation: assessment.cancellation ?? null })
+      : null;
     // The configured review stage a completion would start, decided as the
     // issue route decides `status: "done"`. Review runs keep their own path.
     const reviewStage = isConversation(authoritativeIssue) || reviewContext
@@ -1842,6 +1851,8 @@ export async function finalizeNativeRun(input: {
       hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
         && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
       failureRetryCount: executionFailureRetryCount(run),
+      nativeCancelAuthorized: nativeCancel?.ok === true,
+      nativeCancelRefusal: nativeCancel && !nativeCancel.ok ? nativeCancel.message : null,
       // Only the task's current owner may turn its own failed continuation
       // into a blocker; the committer rechecks that under the issue lock.
       failedTurnContinuationUsed: terminalState === "failed" && ownsProviderFailureDecision && !reviewContext
@@ -2044,6 +2055,8 @@ export async function finalizeNativeRun(input: {
             ? planWait?.source : undefined,
         requireNoPendingChildCompletion: decision.statusAction === "done" && !reviewContext
           ? childCompletionRecipient : undefined,
+        requireNativeCancel: decision.reasonCode === NATIVE_RUN_CANCELLED_ISSUE_CODE
+          ? { agentId: run.agentId, cancellation: assessment.cancellation ?? null, summary: assessment.summary } : undefined,
         ...(decision.statusAction === "done" ? { executionStageApprovedByRun: stageApprovedByRun } : {}),
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
