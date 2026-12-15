@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -70,11 +71,88 @@ class Publish(unittest.TestCase):
             "POST", f"/api/companies/{company}/ai-connections/{connection}/claude-status-line",
             body=json.dumps({"grantId": grant, "observedAt": NOW, **self.windows}),
             headers={"Content-Type": "application/json", "Authorization": "Bearer fixture-only"})
-        cache = (self.root / "claude-statusline.cache").read_text()
+        cache = next(self.root.glob("claude-statusline-*.cache")).read_text()
         self.assertRegex(cache, r"^[a-f0-9]{64} 1800000000\n$")
         self.windows["five_hour"]["used_percentage"] = 1
         self.render()
         self.assertEqual(self.client.call_count, 2)
+
+    def test_rejects_entire_list_before_io_for_any_invalid_target(self):
+        original = self.binding
+        second = [str(uuid4()) for _ in range(3)]
+        with patch("os.open") as open_file:
+            for args in ([], original + second[:2], original + second[:2] + ["invalid"],
+                         original + [second[0], original[1].upper(), second[2]],
+                         original + [second[0], second[1], original[2]],
+                         original + [second[0], second[1].replace("-", ""), second[2]],
+                         [str(uuid4()) for _ in range(15)]):
+                self.binding = args
+                output = self.render()
+                self.assertIn("report unavailable", output)
+                self.assertEqual(output.count("5h 0% used"), 1)
+                for value in args:
+                    self.assertNotIn(value, output)
+            open_file.assert_not_called()
+        self.client.assert_not_called()
+
+    def test_shared_plan_four_parallel_targets_with_one_render_and_independent_caches(self):
+        targets = [[str(uuid4()) for _ in range(3)] for _ in range(4)]
+        targets[1][0] = targets[0][0]  # Two distinct connections in one company.
+        self.binding = sum(targets, [])
+        barrier = threading.Barrier(4, timeout=1)
+        self.connection.request.side_effect = lambda *a, **kw: barrier.wait()
+        output = self.render()
+        self.assertEqual(output.count("5h 0% used"), 1)
+        self.assertNotIn("unavailable", output)
+        self.assertEqual(self.client.call_count, 4)
+        posts = {call.args[1]: json.loads(call.kwargs["body"])
+                 for call in self.connection.request.call_args_list}
+        self.assertEqual(posts, {
+            f"/api/companies/{company}/ai-connections/{connection}/claude-status-line":
+            {"grantId": grant, "observedAt": NOW, **self.windows}
+            for company, connection, grant in targets
+        })
+        self.assertEqual(len(list(self.root.glob("claude-statusline-*.cache"))), 4)
+        self.connection.request.side_effect = None
+        self.binding = sum(targets[::-1], [])
+        self.render()
+        self.binding = targets[1]
+        self.render()
+        self.assertEqual(self.client.call_count, 4)
+        self.windows["seven_day"]["used_percentage"] = 16
+        self.render()
+        self.assertEqual(self.client.call_count, 5)
+        self.assertIn(targets[1][1], self.connection.request.call_args.args[1])
+
+    def test_single_failure_does_not_expose_ids_or_retry_successful_binding(self):
+        other = [str(uuid4()) for _ in range(3)]
+        self.binding += other
+        def fail_one(method, path, **kwargs):
+            if other[1] in path:
+                raise OSError("private " + path)
+        self.connection.request.side_effect = fail_one
+        output = self.render()
+        self.assertIn("report unavailable (1 of 2)", output)
+        for value in self.binding:
+            self.assertNotIn(value, output)
+        self.connection.request.side_effect = None
+        self.assertNotIn("unavailable", self.render())
+        self.assertEqual(self.client.call_count, 3)
+        self.assertIn(other[1], self.connection.request.call_args.args[1])
+
+    def test_blocked_worker_cannot_extend_the_shared_deadline(self):
+        release = threading.Event()
+        finished = threading.Event()
+        def stalled(*_):
+            release.wait(timeout=2)
+            finished.set()
+        publish = module["publish_all"]
+        with patch.dict(publish.__globals__, {"SEND_DEADLINE_SECONDS": 0.05, "publish": stalled}):
+            try:
+                self.assertEqual(publish([self.binding], self.windows, NOW), 1)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(timeout=2))
 
     def test_absent_or_malformed_signal_never_reads_auth(self):
         with patch("os.open") as open_file:

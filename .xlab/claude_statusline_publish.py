@@ -7,13 +7,17 @@ import json
 import os
 from pathlib import Path
 import pwd
+import queue
 import runpy
 import stat
 import sys
+import threading
 import time
 from uuid import UUID
 
 
+MAX_TARGETS = 4
+SEND_DEADLINE_SECONDS = 2.0
 HOST = "paperclip.xlab.now"
 ORIGIN = f"https://{HOST}"
 RENDERER = runpy.run_path(str(Path(__file__).resolve().with_name("claude_statusline.py")))
@@ -79,8 +83,20 @@ def send(directory, path, body):
         connection.close()
 
 
+def bindings(values):
+    # Validate the entire explicit list before any file or network access.
+    if not 3 <= len(values) <= MAX_TARGETS * 3 or len(values) % 3:
+        raise ValueError()
+    ids = [UUID(value) for value in values]
+    if any(str(uid) != raw.lower() or uid.version not in range(1, 9) for raw, uid in zip(values, ids)):
+        raise ValueError()
+    if len(set(ids[1::3])) != len(ids) // 3 or len(set(ids[2::3])) != len(ids) // 3:
+        raise ValueError()
+    return [tuple(map(str, ids[i:i + 3])) for i in range(0, len(ids), 3)]
+
+
 def publish(binding, windows, now):
-    company, connection, grant = (str(UUID(value)) for value in binding)
+    company, connection, grant = binding
     path = f"/api/companies/{company}/ai-connections/{connection}/claude-status-line"
     root = Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".paperclip"
     directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
@@ -91,7 +107,8 @@ def publish(binding, windows, now):
         # Rendering may run many times per response. A private cache stores a
         # fingerprint and time only. Suppress duplicate redraws for five minutes.
         digest = hashlib.sha256(json.dumps([path, grant, windows]).encode()).hexdigest()
-        with private_file(directory, "claude-statusline.cache", writable=True) as cache:
+        target = hashlib.sha256("/".join(binding).encode()).hexdigest()
+        with private_file(directory, f"claude-statusline-{target}.cache", writable=True) as cache:
             fcntl.flock(cache.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             previous = cache.read(128).split()
             if (len(previous) == 2 and previous[0] == digest.encode()
@@ -103,6 +120,31 @@ def publish(binding, windows, now):
             cache.truncate()
     finally:
         os.close(directory)
+
+
+def publish_all(targets, windows, now):
+    # One short-lived CLI invocation, one wall-clock budget including DNS.
+    # Daemon workers cannot hold the status line open during interpreter exit.
+    results = queue.Queue()
+
+    def worker(target):
+        try:
+            publish(target, windows, now)
+        except Exception:
+            results.put(False)
+        else:
+            results.put(True)
+
+    deadline = time.monotonic() + SEND_DEADLINE_SECONDS
+    for target in targets:
+        threading.Thread(target=worker, args=(target,), daemon=True).start()
+    successes = 0
+    for _ in targets:
+        try:
+            successes += results.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+    return len(targets) - successes
 
 
 def main():
@@ -120,7 +162,12 @@ def main():
         return
     if windows:
         try:
-            publish(sys.argv[1:], windows, now)
+            targets = bindings(sys.argv[1:])
+            failed = publish_all(targets, windows, now)
+            if failed:
+                line += " | Paperclip report unavailable"
+                if len(targets) > 1:
+                    line += f" ({failed} of {len(targets)})"
         except Exception:
             # Never print exception details, credentials, input or responses.
             line += " | Paperclip report unavailable"
