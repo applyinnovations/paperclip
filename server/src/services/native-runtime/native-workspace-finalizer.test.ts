@@ -1109,4 +1109,118 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
+  it("emits queuedRunDispatch when entering or returning to operator_required, stays quiet on recheck, and completes resumed copyback alongside unrelated running work", async () => {
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const seeded = await seedRun({ executionWorkspaceId: randomUUID(), title: "Held finalization with concurrent work" });
+    const abandonedOwner = {
+      token: randomUUID(),
+      hostname: "other-host",
+      pid: 9001,
+      processStartedAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+    await db.update(heartbeatRuns).set({
+      status: "running",
+      nativePhase: "workspace_finalizing",
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: abandonedOwner, preserved: "workspace descriptor" },
+    }).where(eq(heartbeatRuns.id, seeded.runId));
+    await db.update(issues).set({
+      executionRunId: seeded.runId,
+      checkoutRunId: seeded.runId,
+    }).where(eq(issues.id, seeded.issueId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "workspace_finalizing",
+    }).where(eq(nativeRunFinalizations.runId, seeded.runId));
+
+    // 1) Creating a new operator_required recovery action emits queuedRunDispatch after commit.
+    const observedStates: Array<Promise<unknown>> = [];
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
+      observedStates.push(
+        db.select({ evidence: issueRecoveryActions.evidence })
+          .from(issueRecoveryActions)
+          .where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId))
+          .then(rows => (rows[0]?.evidence?.workspaceOwnerRecovery as { state?: unknown } | undefined)?.state),
+      );
+    });
+    let actionId!: string;
+    try {
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(observedStates).toHaveLength(1));
+      expect(await Promise.all(observedStates)).toEqual(["operator_required"]);
+      const [created] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, seeded.issueId));
+      actionId = created.id;
+
+      // 2) An idempotent recheck already in operator_required does not fire a spurious wakeup.
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      expect(observedStates).toHaveLength(1);
+
+      // 3) Transitioning an existing action back from resuming -> operator_required emits queuedRunDispatch again.
+      await db.update(issueRecoveryActions).set({
+        evidence: { runId: seeded.runId, owner: abandonedOwner, workspaceOwnerRecovery: { state: "resuming" } },
+      }).where(eq(issueRecoveryActions.id, actionId));
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => "unexpected"))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      await vi.waitFor(() => expect(observedStates).toHaveLength(2));
+      expect(await Promise.all(observedStates)).toEqual(["operator_required", "operator_required"]);
+    } finally {
+      stop();
+    }
+
+    // 4) Start an unrelated running issue on the same maxConcurrentRuns: 1 agent, then resume copyback.
+    const unrelatedIssueId = randomUUID();
+    const unrelatedRunId = randomUUID();
+    await db.insert(issues).values({
+      id: unrelatedIssueId,
+      companyId,
+      title: "Unrelated active task on same agent",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: agentId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: unrelatedRunId,
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "assignment",
+      runtimeMode: "native",
+      issueId: unrelatedIssueId,
+      nativeIssueId: unrelatedIssueId,
+      contextSnapshot: { issueId: unrelatedIssueId },
+    });
+    await db.update(issues).set({ executionRunId: unrelatedRunId, checkoutRunId: unrelatedRunId })
+      .where(eq(issues.id, unrelatedIssueId));
+
+    const [finalizationBefore] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, seeded.runId));
+    const wakeCountBefore = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).length;
+    const receipt = await resumeNativeWorkspaceAfterOwnerStop({
+      db,
+      companyId,
+      issueId: seeded.issueId,
+      actionId,
+      runId: seeded.runId,
+      ownerToken: abandonedOwner.token,
+      controllerAndCopybackStopped: true,
+      stopEvidence: "Platform confirmed old pod exited cleanly.",
+      actorId: "operator",
+    });
+    expect(receipt).toEqual({ runId: seeded.runId, resultId: finalizationBefore.resultId, status: "queued" });
+
+    const copybackFile = path.join(workspaceRoot, `concurrent-${seeded.runId}`);
+    expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId: seeded.runId }, async () => {
+      await fs.writeFile(copybackFile, "resumed while unrelated work runs");
+      return "copyback-complete";
+    })).toEqual({ acquired: true, value: "copyback-complete" });
+    expect(await fs.readFile(copybackFile, "utf8")).toBe("resumed while unrelated work runs");
+
+    // No new agent turn was created and the unrelated running issue remains undisturbed.
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+      .toHaveLength(wakeCountBefore);
+    const [unrelatedRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unrelatedRunId));
+    expect(unrelatedRunAfter.status).toBe("running");
+    const [heldRunAfter] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(heldRunAfter.runnerProfileJson).toEqual({ preserved: "workspace descriptor" });
+  });
+
 });
