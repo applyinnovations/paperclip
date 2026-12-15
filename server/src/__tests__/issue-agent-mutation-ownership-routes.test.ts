@@ -2594,6 +2594,119 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockLogActivity).not.toHaveBeenCalled();
     });
 
+    it("retries the entire recovery-resolution transaction on 55P03 lock contention without duplicating recovery actions", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(new Error("Failed query"), {
+        cause: Object.assign(
+          new Error('could not obtain lock on row in relation "agents"'),
+          { code: "55P03" },
+        ),
+      });
+      let prepareAttempt = 0;
+      mockChatRunRetries.prepareFailedChatRunRetry.mockImplementation(
+        async () => {
+          prepareAttempt += 1;
+          if (prepareAttempt <= 2) {
+            throw lockError;
+          }
+          order.push("stage");
+          expect(mockIssueService.update).not.toHaveBeenCalled();
+          expect(
+            mockIssueRecoveryActionService.resolveActiveForIssue,
+          ).not.toHaveBeenCalled();
+          return { actionId: chatRetryActionId, issueId };
+        },
+      );
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.issue).toMatchObject({
+        id: issueId,
+        status: "todo",
+        activeRecoveryAction: null,
+      });
+      expect(res.body.recoveryAction).toMatchObject({
+        id: recoveryActionId,
+        status: "resolved",
+      });
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "stage",
+        "commit",
+        "dispatch",
+      ]);
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        3,
+      );
+      expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).toHaveBeenCalledExactlyOnceWith(chatRetryActionId);
+      expect(mockLogActivity).toHaveBeenCalledTimes(2);
+    });
+
+    it("returns retryable 409 when 55P03 contention exhausts all recovery-resolution retries", async () => {
+      const { db, order } = setupChatRecovery();
+      const lockError = Object.assign(
+        new Error('could not obtain lock on row in relation "agents"'),
+        { code: "55P03" },
+      );
+      mockChatRunRetries.prepareFailedChatRunRetry.mockRejectedValue(lockError);
+
+      const res = await request(
+        await createApp(boardActor(), db, {
+          chatRunRetries: mockChatRunRetries,
+        }),
+      )
+        .post(`/api/issues/${issueId}/recovery-actions/resolve`)
+        .send(retryRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(409);
+      expect(res.body.details).toMatchObject({
+        code: "recovery_resolution_busy",
+        retryable: true,
+      });
+      expect(mockChatRunRetries.prepareFailedChatRunRetry).toHaveBeenCalledTimes(
+        6,
+      );
+      expect(order).toEqual([
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+        "begin",
+        "rollback",
+      ]);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(
+        mockIssueRecoveryActionService.resolveActiveForIssue,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockChatRunRetries.processFailedChatRunRetry,
+      ).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
     it("does not dispatch staged retry if the recovery-resolution transaction aborts", async () => {
       const { db, order } = setupChatRecovery();
       mockIssueRecoveryActionService.resolveActiveForIssue.mockResolvedValue(

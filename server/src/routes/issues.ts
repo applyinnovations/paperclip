@@ -100,6 +100,7 @@ import {
   validateExecutionReconciliation,
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
+import { retryChatRetryPreparationContention } from "../services/chat-channels/prepare-retry-contention.js";
 import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
@@ -11220,9 +11221,14 @@ export function issueRoutes(
       }
       const actor = getActorInfo(req);
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
-      const postCommitActivityPublications: ActivityPublication[] = [];
-      const postCommitIssueActions: IssuePostCommitAction[] = [];
-      const result = await db.transaction(async (tx) => {
+      const {
+        result,
+        postCommitActivityPublications,
+        postCommitIssueActions,
+      } = await retryChatRetryPreparationContention(async () => {
+        const postCommitActivityPublications: ActivityPublication[] = [];
+        const postCommitIssueActions: IssuePostCommitAction[] = [];
+        const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
           .from(issueRows)
@@ -11775,6 +11781,12 @@ export function issueRoutes(
         if (!recoveryAction) throw notFound("Active recovery action not found");
 
         return { issue, recoveryAction, chatRetry };
+        });
+        return {
+          result,
+          postCommitActivityPublications,
+          postCommitIssueActions,
+        };
       });
       if (result.replayed) {
         res.json({
