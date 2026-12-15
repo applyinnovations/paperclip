@@ -1,3 +1,4 @@
+import { lastSubscriptionActivitySeconds } from "./ai-usage-activity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyLoginSessionChanged } from "./login-cleanup-notifications.js";
 import type { ConnectionManagementContext } from "./connection-management.js";
@@ -446,6 +447,7 @@ export function aiConnectionService(db: Db) {
         connection: toolConnections,
         companyIssuePrefix: companies.issuePrefix,
         companyName: companies.name,
+        lastActivitySeconds: lastSubscriptionActivitySeconds,
       })
       .from(connectionGrants)
       .innerJoin(toolConnections, and(eq(toolConnections.id, connectionGrants.connectionId),
@@ -462,6 +464,7 @@ export function aiConnectionService(db: Db) {
       );
 
     const targets: Array<{
+      lastActivitySeconds: number | null;
       companyId: string;
       companySlug: string;
       connectionId: string;
@@ -476,6 +479,7 @@ export function aiConnectionService(db: Db) {
       if (!parsed.success) continue;
       if (!supportsAiConnectionUsage(parsed.data.provider, parsed.data.method)) continue;
       targets.push({
+        lastActivitySeconds: entry.lastActivitySeconds,
         companyId: entry.grant.companyId,
         companySlug: normalizeCompanySlug({
           issuePrefix: entry.companyIssuePrefix,

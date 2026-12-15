@@ -2,10 +2,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, companies, agents, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
+import { createDb, companies, companyMemberships, agents, heartbeatRuns, costEvents, activityLog, aiSubscriptions, aiSubscriptionPrices, aiSubscriptionConnections, companySecrets, toolApplications, toolConnections, connectionGrants, connectionGrantMembers } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { monthlySubscriptionCents, subscriptionPlan, subscriptionPriceSchema } from "@paperclipai/shared";
 import { subscriptionService, type SubscriptionActor, type SubscriptionConnection } from "../services/subscriptions.js";
+import { aiConnectionService } from "../services/ai-connections.js";
 import { subscriptionCostReport } from "../services/subscription-report.js";
 import { refreshSubscriptionConnection } from "../services/subscription-refresh.js";
 import { subscriptionCredentialIdentity, probeSubscriptionIdentity, subscriptionIdentityKey } from "../services/subscription-identity.js";
@@ -62,6 +63,69 @@ async function event(companyId: string, subscriptionId: string | null, billingTy
     costCents: Number(amount), inputTokens: 100, cachedInputTokens: 40, outputTokens: 10, receiptHash: "normalized", occurredAt });
   return agentId;
 }
+
+describe("subscription activity for quota coverage", () => {
+  it("uses only recent owner receipts for the exact connection and grant", async () => {
+    const companyId = await company();
+    const shared = await connection(companyId, token(), "openai", null);
+    const personal = await connection(companyId);
+    const subscriptionId = await verifiedConnection(shared);
+    expect(await verifiedConnection(personal)).toBe(subscriptionId);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner.userId });
+    await db.update(toolConnections).set({
+      config: { ai: { provider: "openai", method: "subscription" }, aiIsolatedSubscription: true },
+      healthStatus: "ok",
+    }).where(eq(toolConnections.companyId, companyId));
+    await db.update(connectionGrants).set({
+      createdByUserId: owner.userId, createdAt: new Date(Date.now() - 48 * 3_600_000),
+    }).where(eq(connectionGrants.companyId, companyId));
+    const member = { companyId, grantId: shared.grantId, subjectType: "user" as const, subjectId: owner.userId };
+    await db.insert(connectionGrantMembers).values(member);
+    const [agent] = await db.insert(agents).values({ companyId, name: "Worker", role: "engineer", adapterType: "codex_local" }).returning();
+    async function run(user: string, grantId = shared.grantId, connectionId = shared.connectionId) {
+      const [row] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: agent.id, responsibleUserId: user,
+        contextSnapshot: { aiConnection: { grantId, connectionId, subscriptionId, provider: "openai" } },
+      }).returning();
+      return row.id;
+    }
+    const valid = await run(owner.userId);
+    const at = Date.now() - 60_000;
+    const receipt = {
+      companyId, agentId: agent.id, heartbeatRunId: valid, subscriptionId, inputTokens: 1, costCents: 0,
+      provider: "openai", model: "fixture", biller: "openai", billingType: "subscription_included", occurredAt: new Date(at + 1000),
+    };
+    const read = async (connectionId: string) =>
+      (await aiConnectionService(db).listUsageTargets()).find(t => t.connectionId === connectionId)?.lastActivitySeconds;
+    await db.insert(costEvents).values([
+      { ...receipt, occurredAt: new Date(at - 24 * 3_600_000) }, { ...receipt, occurredAt: new Date(at + 3_600_000) },
+      { ...receipt, inputTokens: 0 }, { ...receipt, billingType: "metered_api" }, { ...receipt, provider: "google" },
+      { ...receipt, responsibleUserId: other.userId }, { ...receipt, heartbeatRunId: await run(other.userId) },
+      { ...receipt, heartbeatRunId: await run(owner.userId, personal.grantId) },
+      { ...receipt, heartbeatRunId: await run(owner.userId, shared.grantId, personal.connectionId) },
+      { ...receipt, subscriptionId: null }, { ...receipt, companyId: await company() },
+    ]);
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.insert(costEvents).values([
+      { ...receipt, occurredAt: new Date(at - 1000) },
+      { ...receipt, occurredAt: new Date(at), inputTokens: 0, cachedInputTokens: 4 },
+    ]);
+    expect(await read(shared.connectionId)).toBe(at / 1000);
+    expect(await read(personal.connectionId)).toBeNull();
+    await db.insert(costEvents).values({
+      ...receipt, billingType: "subscription_overage", inputTokens: 0, outputTokens: 1,
+      heartbeatRunId: await run(owner.userId, personal.grantId, personal.connectionId),
+    });
+    expect(await read(personal.connectionId)).toBe((at + 1000) / 1000);
+    expect(await read(shared.connectionId)).toBe(at / 1000);
+    await db.insert(connectionGrantMembers).values({ ...member, subjectId: other.userId });
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, shared.grantId));
+    expect(await read(shared.connectionId)).toBeNull();
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+    expect(await read(personal.connectionId)).toBeNull();
+  });
+});
 
 describe("subscription identity and price rules", () => {
   it.each(["anthropic", "openai", "google"] as const)("does not verify a %s billing seat from local claims or contact an OAuth endpoint", async provider => {

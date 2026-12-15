@@ -56,6 +56,7 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_ai_usage_window_disabled",
   "paperclip_ai_usage_reset_timestamp_seconds",
   "paperclip_ai_usage_last_observed_timestamp_seconds",
+  "paperclip_ai_usage_last_activity_timestamp_seconds",
   "paperclip_ai_usage_check_failures_total",
   "paperclip_ai_usage_check_failing",
   "paperclip_ai_usage_report_status",

@@ -9,7 +9,7 @@ import {
   type AiUsagePollTarget,
 } from "./ai-usage-poller.js";
 import { logger } from "../middleware/logger.js";
-import { createAiUsageStore } from "./ai-usage-store.js";
+import { aiUsageStore, createAiUsageStore } from "./ai-usage-store.js";
 
 function target(overrides: Partial<AiUsagePollTarget> = {}): AiUsagePollTarget {
   return {
@@ -155,6 +155,33 @@ describe("ai-usage-poller", () => {
     expect(warn).toHaveBeenCalledWith(fields, "background AI usage poll failed to list connections");
   });
 
+  it("updates passive subscription activity from inventory without a provider request", async () => {
+    vi.useFakeTimers();
+    const { db, service } = mockInventory();
+    const t = target({ provider: "openai", method: "subscription" });
+    const metadata = { provider: t.provider, method: t.method };
+    type Target = Awaited<ReturnType<typeof service.listUsageTargets>>[number];
+    const row = {} as Target["row"];
+    const lastActivitySeconds = Date.now() / 1000 - 60;
+    vi.spyOn(service, "listUsageTargets")
+      .mockResolvedValueOnce([{ ...t, metadata, row, lastActivitySeconds }])
+      .mockResolvedValueOnce([{ ...t, metadata, row, lastActivitySeconds: null }]);
+    const probe = vi.spyOn(service, "probeBackgroundUsageTarget");
+    const poller = await startConfiguredAiUsagePoller(db, { PAPERCLIP_AI_USAGE_POLL_INITIAL_DELAY_MS: "0" });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(aiUsageStore.listActivity()).toEqual([
+        { companySlug: t.companySlug, accountId: t.connectionId, provider: t.provider, lastActivitySeconds },
+      ]);
+      await vi.advanceTimersByTimeAsync(DEFAULT_AI_USAGE_POLL_INTERVAL_MS);
+      expect(aiUsageStore.listActivity()).toEqual([]);
+      expect(probe).not.toHaveBeenCalled();
+    } finally {
+      await poller?.stop();
+      aiUsageStore.clear();
+    }
+  });
+
   it("leaves cached and fresh service results to the service logger", async () => {
     vi.useFakeTimers();
     const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -163,7 +190,7 @@ describe("ai-usage-poller", () => {
     const metadata = { provider: t.provider, method: t.method };
     type Target = Awaited<ReturnType<typeof service.listUsageTargets>>[number];
     const row = {} as Target["row"]; // Only the mocked probe consumes the database row.
-    vi.spyOn(service, "listUsageTargets").mockResolvedValue([{ ...t, metadata, row }]);
+    vi.spyOn(service, "listUsageTargets").mockResolvedValue([{ ...t, metadata, row, lastActivitySeconds: null }]);
     const probe = vi.spyOn(service, "probeBackgroundUsageTarget").mockResolvedValue({
       ...t, status: "error", errorCode: "provider_unavailable", checkedAt: new Date().toISOString(),
       limits: [], overage: null, planType: null, source: null,
