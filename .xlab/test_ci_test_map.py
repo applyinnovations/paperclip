@@ -117,6 +117,7 @@ class CommittedMapTest(unittest.TestCase):
             native + "native-stage-reviewer-finish.test.ts",
         }
         legacy = suites + "ai-legacy-compatibility.test.ts"
+        fingerprint = {services + "heartbeat/session-fingerprint-inputs.test.ts"}
         queue = {
             services + "heartbeat/queued-run-dispatch-order.test.ts",
             services + "heartbeat/queued-run-line.test.ts",
@@ -124,6 +125,9 @@ class CommittedMapTest(unittest.TestCase):
             services + "execution-projection-agent-queue.test.ts",
         }
         cases = {
+            "server/src/adapters/registry.ts": fingerprint,
+            "packages/adapter-utils/src/paperclip-runner-permissions.ts": fingerprint,
+            services + "heartbeat/session-fingerprint-inputs.ts": fingerprint,
             services + "heartbeat/queued-run-dispatch-order.ts": queue,
             services + "heartbeat/queued-run-line.ts": queue,
             services + "heartbeat/queue.ts": queue,
