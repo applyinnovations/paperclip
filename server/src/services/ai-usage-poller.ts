@@ -221,8 +221,8 @@ export async function startConfiguredAiUsagePoller(
 
   async function loadTargets() {
     const targets = await service.listUsageTargets();
-    const inventory = targets.map(({ companySlug, connectionId, metadata }) => ({
-      companySlug, accountId: connectionId, provider: metadata.provider,
+    const inventory = targets.map(({ companySlug, connectionId, metadata, lastActivitySeconds }) => ({
+      companySlug, accountId: connectionId, provider: metadata.provider, lastActivitySeconds,
     }));
     if (directory && !flush) flush = await startUsageCheckpoint(directory, aiUsageStore, inventory);
     else aiUsageStore.syncConnections(inventory);
