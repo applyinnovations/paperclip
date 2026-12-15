@@ -200,12 +200,16 @@ async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedR
   const legacy = sql`${heartbeatRuns.issueId} is null and ${heartbeatRuns.nativeIssueId} is null`;
   const runIssueId = sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`;
   const runTaskId = sql`(${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
-  const newerRunExists = (match: SQL) => sql`exists (
-    select 1 from ${heartbeatRuns}
+  // Ask for the newest match so Postgres can stop at the timestamp bound
+  // even when most of the company's retained runs belong to one issue.
+  const newerRunExists = (match: SQL) => sql`(
+    select true from ${heartbeatRuns}
     where ${heartbeatRuns.companyId} = ${companyId}
       and (${heartbeatRuns.agentId} = failed.agent_id or ${heartbeatRuns.status} = 'succeeded')
       and ${heartbeatRuns.createdAt} >= failed.newer_from
       and ${match}
+    order by ${heartbeatRuns.createdAt} desc
+    limit 1
   )`;
   const rows = await db.execute(sql`
     select failed.id
