@@ -1,6 +1,6 @@
 # Opt-in Prometheus process metrics (`PAPERCLIP_METRICS_PORT`)
 
-- Branch: `feat/APP-195-process-metrics`
+- Branch: `feat/APP-195-process-metrics` · [APP-7061 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7061-build-workspace-source-in-process-gate-held-for-hours-with-no-db-lock-behind-it-strands-every-run-on-the-paperc)
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic Prometheus process metrics; upstream's admin metrics endpoint (#21708) does not replace it
 
@@ -13,3 +13,5 @@ Upstream split `doc/DEVELOPING.md` into focused docs (#21670). The env-var notes
 ## AI Usage Metrics Label Rule Update (APP-6361)
 
 The original `/metrics` "no company labels" rule is relaxed for unified AI provider usage metrics (`paperclip_ai_usage_*`), which carry low-cardinality `company_slug` and opaque `account_id` (never email addresses or user PII) labels so per-company quota alerting and dashboards work on `/metrics`. See `.xlab/patches/app-6361-ai-usage-prometheus-metrics.md`.
+
+APP-7061 exports `paperclip_workspace_source_gate_age_seconds` and `paperclip_workspace_source_lock_waiters` by source key. Scrapes include only gates held on the server database.

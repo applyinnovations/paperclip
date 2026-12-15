@@ -57,6 +57,7 @@ import { createServer, type Server } from "node:http";
 import { plugins, type Db } from "@paperclipai/db";
 import { ne } from "drizzle-orm";
 import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/client";
+import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
@@ -153,6 +154,22 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
       this.set(process.memoryUsage().arrayBuffers);
     },
   });
+
+  const db = sources.db;
+  if (db) {
+    for (const [name, field, help] of [
+      ["paperclip_workspace_source_gate_age_seconds", "ageSeconds", "Age of the current in-process gate for each workspace source."],
+      ["paperclip_workspace_source_lock_waiters", "waiters", "Acquisitions queued at each in-process workspace source gate."],
+    ] as const) {
+      new Gauge({
+        name, help, labelNames: ["key"], registers: [registry],
+        collect() {
+          this.reset();
+          for (const gate of workspaceSourceGateStats(db)) this.set({ key: gate.key }, gate[field]);
+        },
+      });
+    }
+  }
 
   const readRss = sources.readProcessRssBytes ?? readProcRssBytes;
   const pluginWorkers = sources.pluginWorkers;
