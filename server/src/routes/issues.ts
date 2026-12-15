@@ -9091,6 +9091,14 @@ export function issueRoutes(
       read: () => Promise<T>,
     ): Promise<T> => (timing ? timing.time(phase, read) : read());
     const compactView = view === "compact" || view === "index" || view === "rows";
+    // Compact projections drop the execution policy unless the caller opted in.
+    const executionPolicyFields = (issue: { executionPolicy?: unknown; executionState?: unknown }) =>
+      listFilters.includeExecutionPolicy === true
+        ? {
+            executionPolicy: (issue.executionPolicy ?? null) as CompactIssue["executionPolicy"],
+            executionState: (issue.executionState ?? null) as CompactIssue["executionState"],
+          }
+        : {};
     const canReadCompanyScope = options.canReadCompanyScope ?? await time("access", () => actorCanReadCompanyScope(req, companyId));
     // Pagination describes the raw query page. An actor whose rows are filtered
     // after the query (for example a low-trust agent) gets no pagination: the
@@ -9232,7 +9240,11 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) => ({ ...toCompactIssue(issue), listProjection: "index" as const }));
+      const body = result.map((issue) => ({
+        ...toCompactIssue(issue),
+        ...executionPolicyFields(issue),
+        listProjection: "index" as const,
+      }));
       return {
         kind: "compact",
         body,
@@ -9275,7 +9287,7 @@ export function issueRoutes(
           activeRecoveryAction: recoveryActionByIssue.get(issue.id) ?? null,
           interruption: interruptions.get(issue.id) ?? null,
           successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        }), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
+        }), ...executionPolicyFields(issue), ...(view === "rows" ? { listProjection: "rows" as const } : {}) }),
       );
       return {
         kind: "compact",
@@ -9737,6 +9749,9 @@ export function issueRoutes(
       includeBlockedBy:
         req.query.includeBlockedBy === "true" ||
         req.query.includeBlockedBy === "1",
+      includeExecutionPolicy:
+        req.query.includeExecutionPolicy === "true" ||
+        req.query.includeExecutionPolicy === "1",
       includeBlockedInboxAttention:
         req.query.includeBlockedInboxAttention === "true" ||
         req.query.includeBlockedInboxAttention === "1",

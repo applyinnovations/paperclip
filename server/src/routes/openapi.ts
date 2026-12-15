@@ -4851,6 +4851,8 @@ registry.registerPath({
       afterId: z.string().uuid().optional().describe("Cursor paging: return rows after this task UUID; requires sortField=id, sortDir=asc and no offset. Use X-Paperclip-Next-After-Id (call_api: pagination.nextAfterId)."),
       channel: z.string().max(140).optional().describe("Filter by channel UUID, exact path ('build/auth' or '#build/auth'), or subtree prefix ('build/' or 'build/*'). Inaccessible private channels are excluded."),
       kvLabel: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe("Filter by key-value label expression ('key', 'key=value', or 'key=v1|v2'). Repeat to combine with AND."),
+      includeBlockedBy: z.boolean().optional().describe("true or 1 adds each row's readable blockedBy summaries."),
+      includeExecutionPolicy: z.boolean().optional().describe("true or 1 returns each row's stored executionPolicy and executionState (review/approval stages) in every view; they are null or absent otherwise. Read-only: it grants no decision authority."),
     }).passthrough(),
   },
   responses: {
