@@ -402,15 +402,30 @@ export function connectionIntentService(db: Db) {
    * opening or completing it fails with "The agent’s AI configuration changed".
    * A card whose run is still live is left alone, because that run's own
    * failure can still make the card's implied binding apply.
+   * Setup cards follow their own lifecycle in `requestForQueuedAgentSetup`,
+   * and an agent with no saved `aiConnection` binding whose adapter still
+   * matches the card's provider is awaiting binding rather than superseded.
    */
   async function aiIntentIsSuperseded(companyId: string, intent: { payload: unknown; sourceRunId?: string | null }, client = db) {
     const payload = connectionIntentPayloadSchema.safeParse(intent.payload).data;
-    if (payload?.purpose !== "ai") return false;
+    if (payload?.purpose !== "ai" || payload.agentSetup) return false;
     const [source] = intent.sourceRunId ? await client.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, intent.sourceRunId), eq(heartbeatRuns.companyId, companyId),
     )) : [];
-    if (!payload.agentSetup && source && ["queued", "scheduled_retry", "running"].includes(source.status)) return false;
-    return !await managedAgentForAiIntent(companyId, payload, intent.sourceRunId, intentCatalogSlug(payload), client);
+    if (source && ["queued", "scheduled_retry", "running"].includes(source.status)) return false;
+    const serviceSlug = intentCatalogSlug(payload);
+    if (await managedAgentForAiIntent(companyId, payload, intent.sourceRunId, serviceSlug, client)) return false;
+    const [agent] = await client.select({
+      status: agents.status,
+      adapterType: agents.adapterType,
+      adapterConfig: agents.adapterConfig,
+      runtimeConfig: agents.runtimeConfig,
+    }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, payload.requestingAgentId)));
+    if (agent && agent.status !== "terminated" && !agent.runtimeConfig.aiConnection && !isAgentUsingCloudTrialInference(agent.runtimeConfig)) {
+      const inferred = aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig);
+      if (inferred && aiBindingMatchesService(inferred.provider, serviceSlug)) return false;
+    }
+    return true;
   }
 
   async function usableConnectionForAgent(input: {

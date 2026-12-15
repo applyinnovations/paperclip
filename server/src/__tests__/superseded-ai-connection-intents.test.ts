@@ -144,6 +144,29 @@ describe("AI reconnect cards superseded by an agent's AI configuration change", 
     expect((await cardRow(live.interactionId)).status).toBe("pending");
   });
 
+  it("leaves agentSetup cards and same-provider unbound agents pending, while retiring unbound agents switched to another adapter", async () => {
+    const setupCard = await failedRunCard("Setup");
+    await db.update(issueThreadInteractions).set({
+      payload: { version: 1, purpose: "ai", serviceSlug: "openai", serviceName: "OpenAI",
+        requestingAgentId: setupCard.agentId, requestingAgentName: "Setup engineer", phase: "requested", agentSetup: true },
+    }).where(eq(issueThreadInteractions.id, setupCard.interactionId));
+
+    const unboundSame = await failedRunCard("Unbound same");
+    await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, unboundSame.agentId));
+
+    const unboundSwitched = await failedRunCard("Unbound switched");
+    await db.update(agents).set({ adapterType: "claude_local", runtimeConfig: {} }).where(eq(agents.id, unboundSwitched.agentId));
+
+    await satisfiedConnectionIntentService(db).sweepPending();
+
+    expect((await cardRow(setupCard.interactionId)).status).toBe("pending");
+    expect((await cardRow(unboundSame.interactionId)).status).toBe("pending");
+    expect(await cardRow(unboundSwitched.interactionId)).toMatchObject({
+      status: "expired",
+      result: { outcome: "expired", reason: expect.stringContaining("AI configuration changed") },
+    });
+  });
+
   /** Block the task on the card's failed run, as heartbeat recovery does for an AI configuration failure. */
   async function blockOnObsoleteRepair(card: Awaited<ReturnType<typeof failedRunCard>>) {
     await db.update(heartbeatRuns).set({ errorCode: "configuration_incomplete",
