@@ -25,6 +25,9 @@ server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.t
 server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
 server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
 
+# Exercise controller handoff and orphan re-adoption on recovery changes.
+server/src/services/recovery/**/*.ts server/src/services/heartbeat.ts server/src/services/heartbeat/*recovery*.ts server/src/services/heartbeat/*restart*.ts server/src/services/hot-restart.ts server/src/services/native-runtime/native-restart-recovery.ts server/src/__tests__/helpers/native-restart-fixture.ts -> server/src/__tests__/heartbeat-native-restart-suspension.test.ts
+
 # Heading and tool line numbers are part of the runner's generated source anchors.
 skills/paperclip/SKILL.md skills/paperclip/references/*.md packages/mcp-server/src/tools.ts -> packages/paperclip-runner/test/capability-contract.test.mjs
 
