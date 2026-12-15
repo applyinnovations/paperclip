@@ -34,6 +34,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
+import { PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
@@ -643,7 +644,19 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: run.errorCode ?? "person_owned" };
   }
   if (!input.explicitWake) {
-    if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run)))
+    // Older controllers misreported missing OpenCode launch inputs as a bad pack.
+    // Only the live native interruption can repair that gap. A stamped artifact
+    // wait or a Runner refusal still belongs to the dedicated recovery policy.
+    const legacyLaunchGap = input.trigger === "recovery_refused" && run.runtimeMode === "native"
+      && run.status === "failed" && run.nativePhase === "terminal_failure"
+      && isLegacyLaunchUnpreparedFailure(run.errorCode, run)
+      && run.scheduledRetryReason !== PROVIDER_ARTIFACT_WAIT_RETRY_REASON
+      && !run.contextSnapshot?.[PROVIDER_ARTIFACT_WAIT_KEY] && !run.resultJson?.providerArtifactFailure
+      && ownedHolds.some(hold => hold.kind === "active_run_watchdog" && hold.cause === run.errorCode
+        && ["active", "escalated"].includes(hold.status) && !hold.wakePolicy)
+      && !holds.some(({ evidence }) => evidence.providerArtifact || evidence.providerArtifactAutoRecovery
+        || evidence.providerArtifactReplayDenied || evidence.providerSessionEstablished === true);
+    if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !legacyLaunchGap && !continuationCauseIsSystemOwned(run)))
       return { kind: "person_owned", reason: run.errorCode! };
     // A Stop a person (or an agent acting on the task) asked for is never undone
     // by an unsolicited background sweep.

@@ -1,6 +1,6 @@
 # Restore the local and nightly regression suite after the upstream intake
 
-- Branch: `fix/restore-paperclip-test-suite`
+- Branch: `fix/restore-paperclip-test-suite`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431))
 - Upstream status: Not yet offered
 - Disposition: keep-minimal
 - Review-by: 2027-03-14
@@ -35,3 +35,9 @@ terminal cleanup from unrelated process deaths.
 
 The test map covers the cross-module behaviour that changed-file selection
 missed. Recheck these fixtures and remove superseded changes on intake.
+
+The Dot Runner broker can return a pending receipt under load. The
+integration test waits for the original write request to be rejected,
+then waits for acceptance of the assignment before issuing dependent
+tools. It checks each request by ID without repeating a mutation. Broker
+changes now select this test through the CI test map.

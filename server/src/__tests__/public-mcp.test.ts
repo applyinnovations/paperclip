@@ -1195,8 +1195,23 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const rpc = (method: string, params?: unknown) => request(app).post("/mcp/paperclip").timeout({ response: 5000, deadline: 7000 }).set("Authorization", `Bearer ${f.tokens.access_token}`).set("Accept", "application/json, text/event-stream").send({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) });
     expect((await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } })).body.result.serverInfo.name).toBe("paperclip");
     const catalog = await rpc("tools/list");
+    expect(catalog.body.error).toBeUndefined();
     expect(catalog.body.result.tools).toHaveLength(publicMcpCapabilities.length);
     expect(catalog.body.result.tools.find((t: { name: string }) => t.name === "paperclip_create_task").annotations.readOnlyHint).toBe(false);
+    const block = catalog.body.result.tools.find((t: { name: string }) => t.name === "paperclip_block_task");
+    // Monitor timestamps are normalized after parsing. Both catalogs must still describe the input.
+    expect(block.inputSchema.properties.unblockDescriptor.properties.wakeTarget.oneOf).toContainEqual(
+      expect.objectContaining({
+        properties: expect.objectContaining({ nextCheckAt: expect.objectContaining({ type: "string", format: "date-time" }) }),
+      }),
+    );
+    const search = await rpc("tools/call", {
+      name: "paperclip_search_api", arguments: { companyId: f.company.id, query: block.name },
+    });
+    expect(search.body.result.isError).toBe(false);
+    expect(search.body.result.structuredContent.operations).toContainEqual(
+      expect.objectContaining({ operationId: block.name, inputSchema: block.inputSchema }),
+    );
     const result = await rpc("tools/call", { name: "paperclip_list_agents", arguments: { companyId: f.company.id } });
     expect(JSON.stringify(result.body)).not.toContain("hidden");
     expect(result.body.result.structuredContent.agents[0].name).toBe("Engineer");
@@ -1398,7 +1413,9 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       .send({ jsonrpc: "2.0", id: 1, method, params: { ...params, ...extra } });
     expect((await rpc("server/discover")).body.result).toMatchObject({ resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {}, events: {} } });
     expect((await rpc("events/list")).body.result.events.map((e: { name: string }) => e.name)).toEqual(publicMcpEventDefinitions.map(e => e.name));
-    expect((await rpc("tools/list")).body.result.tools).toHaveLength(publicMcpCapabilities.length);
+    const catalog = await rpc("tools/list");
+    expect(catalog.body.error).toBeUndefined();
+    expect(catalog.body.result.tools).toHaveLength(publicMcpCapabilities.length);
     expect((await rpc("tools/call", { name: "paperclip_connection", arguments: {} }, { "Mcp-Name": "=?base64?cGFwZXJjbGlwX2Nvbm5lY3Rpb24=?=" })).body.result.structuredContent.companyId).toBe(f.company.id);
     expect((await rpc("events/list", {}, { "Mcp-Method": "tools/list" })).body.error.code).toBe(-32020);
     expect((await rpc("events/list", { _meta: {} })).body.error.code).toBe(-32602);

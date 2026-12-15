@@ -1339,8 +1339,20 @@ describe("durable Dot Runner integration", () => {
         expect(observed.filter(event => event.eventType === "turn.started")).toHaveLength(0);
         expect(JSON.stringify(work)).not.toContain(root);
         expect((work.tools as Array<{ operationId: string }>).some(tool => tool.operationId === "register_deliverable")).toBe(provider === "openai_dot");
-        expect(await f.broker.operation(f.principal, assignment!.id, randomUUID(), "tool", { name: "write_document", arguments: {} })).toMatchObject({ status: "rejected" });
-        await f.broker.operation(f.principal, assignment!.id, randomUUID(), "accept", {});
+        // The broker can acknowledge a pending operation. Settle its original receipt
+        // before changing assignment state or issuing dependent tools.
+        const expectReceipt = async (requestId: string, status: "rejected" | "accepted") => {
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, requestId), `Dot receipt ${requestId}`)
+              .toMatchObject({ status });
+          }, { timeout: 5000 });
+        };
+        const earlyWriteId = randomUUID();
+        await f.broker.operation(f.principal, assignment!.id, earlyWriteId, "tool", { name: "write_document", arguments: {} });
+        await expectReceipt(earlyWriteId, "rejected");
+        const acceptId = randomUUID();
+        await f.broker.operation(f.principal, assignment!.id, acceptId, "accept", {});
+        await expectReceipt(acceptId, "accepted");
         if (provider === "openai_dot") {
           const readId = randomUUID();
           await f.broker.operation(f.principal, assignment!.id, readId, "tool", { name: "read_current_wake_comments", arguments: {} });
