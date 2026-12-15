@@ -527,6 +527,8 @@ export function createOwnedDatabaseListener(db: Db): OwnedDatabaseListener {
 
 export type DedicatedDbConnectionOptions = {
   admitWithoutWaiting?: boolean;
+  /** Retire the checked-out connection on cancellation, including during session setup. */
+  signal?: AbortSignal;
   /** `application_name` for the connection, `paperclip-<subsystem>`. */
   applicationName?: string;
 };
@@ -541,17 +543,21 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
   const hold: DedicatedConnectionHold = { set, active: true };
   let dedicated: Db | undefined;
   let completed = false;
+  const retire = () => { void dedicated?.$client.end({ timeout: 0 }).catch(() => undefined); };
   try {
+    options.signal?.throwIfAborted();
     while (!dedicated && set.idle.length) {
       const candidate = set.idle.pop()!;
       if (!set.ended.has(candidate)) dedicated = candidate;
     }
     dedicated ??= set.create();
     const connection = dedicated;
+    options.signal?.addEventListener("abort", retire, { once: true });
     // One pool serves multiple subsystems. Label the physical session for
     // this checkout only, including time spent waiting for advisory locks.
     const named = applicationName !== DEFAULT_DEDICATED_DB_APPLICATION_NAME;
     if (named) await connection.$client`select set_config('application_name', ${applicationName}, false)`;
+    options.signal?.throwIfAborted();
     const result = await heldDedicatedConnections.run([...(heldDedicatedConnections.getStore() ?? []), hold], () => action(connection));
     // An action may already have committed. Retire a session that cannot
     // be reset without turning a successful action into a retryable failure.
@@ -559,6 +565,7 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
       .then(() => true, () => false));
     return result;
   } finally {
+    options.signal?.removeEventListener("abort", retire);
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
