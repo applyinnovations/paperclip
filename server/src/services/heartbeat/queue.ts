@@ -200,7 +200,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, assertAgentRunSlotFree, runOccupiesConcurrencySlotSql } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -662,6 +662,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         and(
           eq(heartbeatRuns.agentId, agentId),
           eq(heartbeatRuns.status, "running"),
+          runOccupiesConcurrencySlotSql(),
         ),
       );
     return Number(count ?? 0);

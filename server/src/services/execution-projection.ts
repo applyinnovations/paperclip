@@ -24,6 +24,7 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { runOccupiesConcurrencySlotSql } from "./heartbeat/run-slot-admission.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import {
   executionRunColumns,
@@ -236,6 +237,7 @@ export async function executionProjectionsForRuns(
           eq(heartbeatRuns.companyId, companyId),
           inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
           eq(heartbeatRuns.status, "running"),
+          runOccupiesConcurrencySlotSql(),
         ))
         .groupBy(heartbeatRuns.agentId))
       : Promise.resolve([]),

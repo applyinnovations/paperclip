@@ -14,6 +14,7 @@ import {
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
 import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
+import { runOccupiesConcurrencySlotSql } from "./run-slot-admission.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
 
@@ -254,7 +255,12 @@ export async function agentQueueLinesForRuns(
       ? Promise.resolve(preloaded.runningByAgent)
       : db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          inUuidArray(heartbeatRuns.agentId, agentIds),
+          eq(heartbeatRuns.status, "running"),
+          runOccupiesConcurrencySlotSql(),
+        ))
         .groupBy(heartbeatRuns.agentId)
         .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),
   ]);

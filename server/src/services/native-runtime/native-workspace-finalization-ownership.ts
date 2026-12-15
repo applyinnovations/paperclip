@@ -216,27 +216,43 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
             // Rechecking the same physical owner is not a new recovery attempt.
             if (existing?.cause === NATIVE_WORKSPACE_OWNER_UNVERIFIED && existing.fingerprint === fingerprint) {
               if (!existing.evidence?.workspaceOwnerStop) {
-                await input.db.update(issueRecoveryActions).set({ nextAction, updatedAt: new Date(),
-                  evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
-                }).where(and(
-                  eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
-                  eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
-                  inArray(issueRecoveryActions.status, ["active", "escalated"]),
-                  sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
-                  sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
-                ));
+                const existingState = (existing.evidence?.workspaceOwnerRecovery as { state?: unknown } | undefined)?.state;
+                const transitioningToOperatorRequired = existingState !== "operator_required";
+                if (existing.nextAction !== nextAction || transitioningToOperatorRequired) {
+                  await input.db.transaction(async (tx) => {
+                    if (transitioningToOperatorRequired) {
+                      await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                    }
+                    await tx.update(issueRecoveryActions).set({
+                      nextAction,
+                      updatedAt: new Date(),
+                      evidence: sql`jsonb_set(coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb), '{workspaceOwnerRecovery}', '{"state":"operator_required"}'::jsonb)`,
+                    }).where(and(
+                      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, existing.id),
+                      eq(issueRecoveryActions.fingerprint, fingerprint), eq(issueRecoveryActions.cause, NATIVE_WORKSPACE_OWNER_UNVERIFIED),
+                      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+                      sql`${issueRecoveryActions.evidence}->'workspaceOwnerStop' is null`,
+                      sql`(${issueRecoveryActions.nextAction} is distinct from ${nextAction} or ${issueRecoveryActions.evidence}#>>'{workspaceOwnerRecovery,state}' is distinct from 'operator_required')`,
+                    ));
+                  });
+                }
               }
               return { acquired: false, reason: waitReason() } as const;
             }
-            if (run.issueId) await recovery.upsertSourceScoped({
-              companyId: input.companyId, sourceIssueId: run.issueId,
-              kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
-              cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
-              fingerprint,
-              evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
-              nextAction,
-              wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
-            });
+            if (run.issueId) {
+              await input.db.transaction(async (tx) => {
+                await notifyQueuedRunDispatch(tx, { companyId: input.companyId });
+                await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+                  companyId: input.companyId, sourceIssueId: run.issueId!,
+                  kind: "active_run_watchdog", ownerType: "board", returnOwnerAgentId: run.agentId,
+                  cause: NATIVE_WORKSPACE_OWNER_UNVERIFIED,
+                  fingerprint,
+                  evidence: { runId: input.runId, owner: rawPrior, workspaceOwnerRecovery: { state: "operator_required" } },
+                  nextAction,
+                  wakePolicy: null, maxAttempts: 1, supersedeOnIdentityChange: true,
+                });
+              });
+            }
             return { acquired: false, reason: waitReason() } as const;
           };
           // The harness checks the exact owned deployment, including orphaned children.
