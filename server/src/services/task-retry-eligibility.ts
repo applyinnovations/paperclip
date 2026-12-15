@@ -7,6 +7,7 @@ const UNSTARTED_SUPERSEDED_RUN_CODES = [
   "issue_closed_before_start",
   "issue_execution_lock_changed",
   "issue_disposition_repair_superseded",
+  "blocker_stall_no_longer_active",
 ];
 const PRE_DISPATCH_SUPPRESSED_REPAIR_CODE = "legacy_disposition_repair_suppressed";
 

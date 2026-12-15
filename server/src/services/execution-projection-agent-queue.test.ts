@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { ISSUE_BLOCKER_CANCELLED_WAKE_REASON, ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { agentQueuedRunLine, agentQueueLinesForRuns, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
@@ -366,5 +367,119 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     clearAgentQueueLineCache();
     expect((await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId)?.agentQueue)
       .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+  });
+
+  it("ranks blocker-stall and blocker-cancelled wakes as dispatch-ready (rank 2) while keeping ordinary blocked runs at rank 3", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId: f.companyId,
+      title: "Unresolved blocker",
+      status: "blocked",
+      priority: "high",
+    });
+
+    const makeBlockedRun = async (input: {
+      priority: "critical" | "high" | "medium" | "low";
+      wakeReason: string;
+      createdMinutesAgo: number;
+    }) => {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId: f.companyId,
+        title: `Blocked ${input.wakeReason}`,
+        assigneeAgentId: f.agentId,
+        status: "blocked",
+        priority: input.priority,
+      });
+      await db.insert(issueRelations).values({
+        companyId: f.companyId,
+        issueId: blockerId,
+        relatedIssueId: issueId,
+        type: "blocks",
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: f.companyId,
+        agentId: f.agentId,
+        status: "queued",
+        issueId,
+        createdAt: minutesAgo(input.createdMinutesAgo),
+        contextSnapshot: { issueId, wakeReason: input.wakeReason },
+      });
+      return { issueId, runId };
+    };
+
+    const makeReadyRun = async (input: {
+      status: "in_progress" | "todo";
+      priority: "high" | "low";
+      createdMinutesAgo: number;
+    }) => {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId: f.companyId,
+        title: `Ready ${input.status} ${input.priority}`,
+        assigneeAgentId: f.agentId,
+        status: input.status,
+        priority: input.priority,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId: f.companyId,
+        agentId: f.agentId,
+        status: "queued",
+        issueId,
+        createdAt: minutesAgo(input.createdMinutesAgo),
+        contextSnapshot: { issueId, wakeReason: "issue_assigned" },
+      });
+      return { issueId, runId };
+    };
+
+    const highInProgress = await makeReadyRun({ status: "in_progress", priority: "high", createdMinutesAgo: 5 });
+    const highTodo = await makeReadyRun({ status: "todo", priority: "high", createdMinutesAgo: 10 });
+    const highBlockerStalled = await makeBlockedRun({ priority: "high", wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON, createdMinutesAgo: 20 });
+    const highBlockerCancelled = await makeBlockedRun({ priority: "high", wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON, createdMinutesAgo: 15 });
+    const lowReady = await makeReadyRun({ status: "todo", priority: "low", createdMinutesAgo: 25 });
+    const criticalOrdinaryBlocked = await makeBlockedRun({ priority: "critical", wakeReason: "issue_assigned", createdMinutesAgo: 30 });
+
+    const runRows = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "queued")));
+    const allIssueIds = [
+      highInProgress.issueId, highTodo.issueId, highBlockerStalled.issueId,
+      highBlockerCancelled.issueId, lowReady.issueId, criticalOrdinaryBlocked.issueId,
+    ];
+    const readiness = await issueService(db).listDependencyReadiness(f.companyId, allIssueIds);
+    const issueRows = await db.select({ id: issues.id, status: issues.status, priority: issues.priority, createdByUserId: issues.createdByUserId })
+      .from(issues).where(eq(issues.companyId, f.companyId));
+    const { facts } = await queuedRunDispatchFacts(db, {
+      agent: { id: f.agentId, companyId: f.companyId },
+      queuedRuns: runRows,
+      dependencyReadiness: readiness,
+      issueById: new Map(issueRows.map(row => [row.id, row])),
+      now,
+    });
+    const rankById = new Map(facts.map(entry => [entry.id, entry.readinessRank]));
+    expect(rankById.get(highInProgress.runId)).toBe(0);
+    expect(rankById.get(highTodo.runId)).toBe(1);
+    expect(rankById.get(highBlockerStalled.runId)).toBe(2);
+    expect(rankById.get(highBlockerCancelled.runId)).toBe(2);
+    expect(rankById.get(criticalOrdinaryBlocked.runId)).toBe(3);
+
+    // High exception wakes drain behind high in_progress/todo, ahead of low ready work;
+    // ordinary dependency-blocked critical work still stays behind ready low work.
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([
+      highInProgress.runId,
+      highTodo.runId,
+      highBlockerStalled.runId,
+      highBlockerCancelled.runId,
+      lowReady.runId,
+      criticalOrdinaryBlocked.runId,
+    ]);
   });
 });

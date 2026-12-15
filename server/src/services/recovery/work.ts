@@ -9,6 +9,7 @@ import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
 import { recoveryActionSweepCondition } from "./blocker-stall-wakeups.js";
+import { listCompaniesWithQueuedBlockerExceptionRuns } from "./blocker-stall-run-pruning.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
 
@@ -407,11 +408,21 @@ export function registerIssueRecoveryWork(
                 and dependent.hidden_at is null)`,
             )).orderBy(asc(issueRelations.companyId)).limit(PAGE_SIZE)
           : kind === "actions"
-          ? await db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
-            .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
-              scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
-              cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined))
-            .orderBy(asc(issueRecoveryActions.companyId)).limit(PAGE_SIZE)
+          ? await Promise.all([
+              db.selectDistinct({ id: issueRecoveryActions.companyId, companyId: issueRecoveryActions.companyId })
+                .from(issueRecoveryActions).where(and(recoveryActionSweepCondition(),
+                  scope ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
+                  cursor ? gt(issueRecoveryActions.companyId, cursor) : undefined))
+                .orderBy(asc(issueRecoveryActions.companyId)).limit(PAGE_SIZE),
+              listCompaniesWithQueuedBlockerExceptionRuns(db, {
+                companyId: scope?.companyId,
+                afterCompanyId: cursor,
+                limit: PAGE_SIZE,
+              }),
+            ]).then(([actionRows, queuedRows]) =>
+              [...new Map([...actionRows, ...queuedRows].map(row => [row.id, row])).values()]
+                .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+                .slice(0, PAGE_SIZE))
           : await db.selectDistinct({ id: issues.companyId, companyId: issues.companyId }).from(issues).where(and(
               inArray(issues.status, ["todo", "blocked"]), isNull(issues.assigneeAgentId), isNull(issues.assigneeUserId),
               isNotNull(issues.createdByAgentId),
