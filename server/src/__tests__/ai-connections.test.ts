@@ -1168,37 +1168,106 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     } finally { client.release(); warn.mockRestore(); }
   });
 
-  it("gates active Google reads behind the pilot and retains a count-only report when disabled", async () => {
-    const owner = "google-quota-owner";
+  it.each(["personal", "shared"] as const)("limits the Google usage pilot to one owner-only %s grant", async ownership => {
+    const { aiConnectionUsageCache } = await import("../services/ai-connection-usage.js");
+    const owner = "google-quota-owner-" + ownership;
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
-    const account = await service.save(companyId, owner, { provider: "google", method: "subscription", ownership: "personal",
-      name: "Google quota", loginSessionId: "fixture", agentIds: [], allAgents: true }, "test-only", undefined, undefined, undefined, "a@example.test");
+    const account = await service.save(companyId, owner, { provider: "google", method: "subscription", ownership,
+      name: "Google quota " + ownership, loginSessionId: "fixture", agentIds: [], allAgents: true }, "test-only", undefined, undefined, undefined, "a@example.test");
+    const member = { companyId, grantId: account.grantId, subjectType: "user" as const, subjectId: owner };
+    if (ownership === "shared") await db.insert(connectionGrantMembers).values(member);
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
     const secretId = grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")!.secretId;
     const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, secretId));
-    const read = vi.fn(async () => ({
+    const snapshot = () => ({
       schema: "paperclip.provider.rate_limits.v1" as const, provider: "google" as const,
       observedAt: new Date().toISOString(), credits: null, limitReached: null,
       windows: [{ id: "group.weekly", label: "Weekly", shortLabel: "Weekly", windowMinutes: null,
         usedPercent: null, remainingAmount: 3, resetsAt: null, status: null }],
-    }));
+    });
+    const read = vi.fn(async () => snapshot());
     const release = registerSubscriptionReader({ companyId, provider: "google",
       accountIdentity: `${grant.id}:${owner}:${secret.id}:${secret.aiSessionEpoch}` }, { readSubscriptionQuota: read });
     const check = () => service.probeUsage(companyId, owner, account.connectionId, account.grantId);
     const pilot = process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
+    const previousScope = process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+    const scope = [companyId, account.connectionId, account.grantId].join(":");
+    const observe = aiConnectionUsageCache.observe.bind(aiConnectionUsageCache);
+    const cache = vi.spyOn(aiConnectionUsageCache, "observe");
     try {
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
       expect(await check()).toMatchObject({ status: "unavailable" });
       expect(read).not.toHaveBeenCalled();
+      // This value enabled every connection on pre-scope servers.
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "true";
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "scoped-v1";
+      delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      for (const invalid of [
+        "*", scope + " ", scope + "," + scope, otherCompanyId + ":" + account.connectionId + ":" + account.grantId,
+        companyId + ":" + randomUUID() + ":" + account.grantId, companyId + ":" + account.connectionId + ":" + randomUUID(),
+      ]) {
+        process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = invalid;
+        expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      }
+      expect(cache).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
+      // Revoking the scope during a live read must prevent both storage and delivery.
+      read.mockImplementationOnce(async () => {
+        delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+        return snapshot();
+      });
+      expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       expect(await check()).toMatchObject({ status: "ok", source: "antigravity_cli", limits: [{ usedPercent: null, remaining: 3 }] });
-      expect((await check()).limits[0]?.remaining).toBe(3);
+      expect(await check()).toMatchObject({ source: "antigravity_cli", limits: [{ remaining: 3 }] });
+      cache.mockImplementationOnce(async (key, probe) => {
+        const cached = await observe(key, probe);
+        delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+        return cached;
+      });
+      expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      const calls = cache.mock.calls.length;
+      expect(await check()).toMatchObject({ source: "runner_rate_limits", limits: [{ remaining: 3 }] });
+      expect(cache).toHaveBeenCalledTimes(calls);
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "false";
       expect(await check()).toMatchObject({ status: "ok", limits: [{ usedPercent: null, remaining: 3 }] });
-      expect(read).toHaveBeenCalledOnce();
+      process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = "scoped-v1";
+      if (ownership === "shared") {
+        const visible = async (user: string) => (await service.usageSummary(companyId, user)).some(a => a.accountId === account.connectionId);
+        expect(await visible(owner)).toBe(true);
+        const [another] = await db.insert(connectionGrants).values({
+          companyId, connectionId: account.connectionId, kind: "user", subjectUserId: "bob", createdByUserId: "bob",
+        }).returning();
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        expect(await visible("bob")).toBe(false);
+        await db.delete(connectionGrants).where(eq(connectionGrants.id, another.id));
+        await db.insert(connectionGrantMembers).values({ ...member, subjectId: "bob" });
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        expect(await service.probeUsage(companyId, "bob", account.connectionId)).toMatchObject({ limits: [] });
+        expect(await visible("bob")).toBe(false);
+        await db.delete(connectionGrantMembers).where(eq(connectionGrantMembers.grantId, grant.id));
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+        await db.insert(connectionGrantMembers).values({ ...member, subjectId: "bob" });
+        expect(await service.probeUsage(companyId, "bob", account.connectionId)).toMatchObject({ limits: [] });
+        expect(await visible("bob")).toBe(false);
+      } else {
+        await db.update(connectionGrants).set({ createdByUserId: "bob" }).where(eq(connectionGrants.id, grant.id));
+        expect(await check()).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      }
+      expect(cache).toHaveBeenCalledTimes(calls);
+      expect(read).toHaveBeenCalledTimes(2);
     } finally {
+      cache.mockRestore();
       release();
+      if (previousScope === undefined) delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
+      else process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = previousScope;
       if (pilot === undefined) delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT;
       else process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT = pilot;
     }

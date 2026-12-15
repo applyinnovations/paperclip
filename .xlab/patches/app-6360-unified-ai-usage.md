@@ -12,6 +12,13 @@ status line is available for interactive sessions. There is no background
 subscription probe. A recovery administrator cannot widen an audience that
 the creator has restricted to their own account.
 
+The Google pilot requires `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=scoped-v1`
+and an exact `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE` company, connection
+and grant tuple. A legacy server ignores the versioned value on rollback.
+Only the original sole owner can request fresh or cached results. Disabling
+the pilot preserves that owner's existing passive observations and counts.
+See [deployment settings](../../doc/connections/AI-CONNECTIONS.md).
+
 - **Unified Account + Window Store (`server/src/services/ai-usage-store.ts`):** Canonical record per `(provider, opaque accountId, companySlug)` and `windowId` (email-like IDs are SHA-256 hashed), merging passive Paperclip Runner run reports (`recordAgentProviderRateLimits`, supporting `openai`, `anthropic`, and `google`) and on-demand checks with newest-observation-wins semantics, 24h rolling history, automatic window-reset detection, and server-side 1h/6h burn rate, projected usage at reset, projected run-out time, and headroom calculations. Exposes `GET /companies/:companyId/ai-connections/usage`.
 - **Public-API-only background poller (`server/src/services/ai-usage-poller.ts`, wired in `server/src/index.ts`):** Re-entrancy-guarded periodic poller (default 10m via `PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS`, 15s initial delay, disabled in tests) restricted strictly to documented public APIs (`supportsBackgroundAiUsagePolling` -> `openrouter` `/api/v1/key` only; never polls consumer OAuth / undocumented endpoints `openai`, `anthropic`, `google`, or `xai`).
 

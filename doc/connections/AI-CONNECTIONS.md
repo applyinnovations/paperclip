@@ -275,11 +275,27 @@ percentage points, so 0.5 means 0.5%.
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
-Google's explicit read is off by default. Enable
-`PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=true` on the server only after checking
-signed-in JSON output for the installed version against the supported schema.
-Disabling it leaves previously recorded observations available and prevents
-new command dispatch. This feature excludes Gemini API keys.
+Google's manual quota pilot is off by default. Before activation, confirm
+the signed-in account and the installed official client's zero-turn JSON
+schema in the intended owner's runtime. Configure both server settings
+through the reviewed deployment.
+
+- Set `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=scoped-v1`.
+- Set `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE` to exactly
+  `<company-uuid>:<connection-uuid>:<grant-uuid>` using the three full
+  lowercase IDs for that single verified grant. Lists and wildcards are invalid.
+
+Only the original grant creator may request a read. A shared grant must
+name that user as its sole member. A second active grant on the same
+connection makes the account ambiguous and blocks reporting. The server
+rechecks authorization for fresh, cached and concurrent responses. The
+pilot excludes Gemini API keys and never starts background polling.
+
+Remove either setting to stop manual reads. Previously recorded reports,
+including count-only windows, remain available as passive observations to
+the authorized owner. The legacy value `true` is disabled in scoped builds.
+Older builds ignore `scoped-v1`, so rolling back the binary leaves the pilot
+off. Never restore the legacy setting during a rollback.
 
 Grok's endpoint, optional fields, and
 USD-cent units follow its official
