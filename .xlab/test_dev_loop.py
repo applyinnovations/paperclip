@@ -1172,6 +1172,167 @@ class PlannedBuildGateTest(unittest.TestCase):
         self.assertTrue(all(c["emit_only"] == "1" for c in full_builds))
 
 
+class FastServerTypecheckAndCacheHookTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = _create_sandbox_repo(pathlib.Path(self.tmp.name) / "repo")
+        self.bin_dir = pathlib.Path(self.tmp.name) / "bin"
+        self.log_file = pathlib.Path(self.tmp.name) / "calls.jsonl"
+        self.state_file = pathlib.Path(self.tmp.name) / "state.json"
+        _install_mock_toolchain(self.bin_dir, self.log_file, self.state_file)
+        self.env = _base_env(self.bin_dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _read_calls(self):
+        if not self.log_file.exists():
+            return []
+        return [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_resolve_typecheck_low_memory_thresholds_and_overrides(self):
+        import dev_loop
+
+        # Explicit caller setting always wins.
+        self.assertEqual(
+            dev_loop.resolve_typecheck_low_memory({"PAPERCLIP_TYPECHECK_LOW_MEMORY": "1"}, memory_limit=None),
+            ("1", False),
+        )
+        self.assertEqual(
+            dev_loop.resolve_typecheck_low_memory({"PAPERCLIP_TYPECHECK_LOW_MEMORY": "0"}, memory_limit=4 * 1024 ** 3),
+            ("0", True),
+        )
+        # Below 10 GiB (e.g. 8 GiB sandbox) stays single-threaded.
+        self.assertEqual(
+            dev_loop.resolve_typecheck_low_memory({}, memory_limit=8 * 1024 ** 3),
+            ("1", False),
+        )
+        # 12 GiB sandbox and unlimited workstations use --checkers 2.
+        self.assertEqual(
+            dev_loop.resolve_typecheck_low_memory({}, memory_limit=12 * 1024 ** 3),
+            ("0", True),
+        )
+        self.assertEqual(
+            dev_loop.resolve_typecheck_low_memory({}, memory_limit=None),
+            ("0", True),
+        )
+
+    def test_pr_check_skips_duplicate_runner_build_and_wires_typecheck_cache(self):
+        # Add plugin-sdk and paperclip-runner workspace packages so server
+        # triggers needs_plugin_sdk_deps and needs_runner_ts_deps in scoped mode.
+        _git(self.repo, "checkout", "xlab")
+        _write(
+            self.repo / "packages/plugins/sdk/package.json",
+            json.dumps({"name": "@paperclipai/plugin-sdk", "scripts": {"typecheck": "echo ok", "build": "echo ok"}}) + "\n",
+        )
+        _write(
+            self.repo / "packages/paperclip-runner/package.json",
+            json.dumps({"name": "@paperclipai/paperclip-runner", "scripts": {"build:typescript": "echo ok", "typecheck:typescript": "echo ok", "typecheck": "echo ok", "build": "echo ok"}}) + "\n",
+        )
+        _write(
+            self.repo / "pnpm-workspace.yaml",
+            'packages:\n  - "server"\n  - "packages/*"\n  - "packages/plugins/*"\n  - "!packages/plugins/sandbox-providers/**"\n',
+        )
+        _write(
+            self.repo / "server/package.json",
+            json.dumps({
+                "name": "@paperclipai/server",
+                "dependencies": {
+                    "@paperclipai/shared": "workspace:*",
+                    "@paperclipai/plugin-sdk": "workspace:*",
+                },
+                "devDependencies": {
+                    "@paperclipai/paperclip-runner": "workspace:*",
+                },
+                "scripts": {
+                    "typecheck": "pnpm --filter @paperclipai/paperclip-runner run build:typescript && pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && node scripts/typecheck-layers.mjs",
+                    "build": "echo ok",
+                },
+            }) + "\n",
+        )
+        # Stub .xlab/typecheck_cache.sh to record restore/save invocations in calls.jsonl.
+        _write(
+            self.repo / ".xlab/typecheck_cache.sh",
+            textwrap.dedent(f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, sys
+                with pathlib.Path({str(self.log_file)!r}).open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({{"tool": "typecheck_cache", "args": sys.argv[1:]}}) + "\\n")
+            """),
+            executable=True,
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "chore: seed server deps and typecheck prefix")
+        base_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "update-ref", "refs/remotes/origin/xlab", "HEAD")
+
+        # Server-only change on feature branch.
+        _git(self.repo, "checkout", "-B", "feat/server-only")
+        _write(self.repo / "server/src/app.ts", "export const ok = true;\n")
+        _write(
+            self.repo / ".xlab/patches/server-tc-fast.md",
+            "# Server fast typecheck\n\n- Branch: `feat/server-only`\n- Disposition: keep-minimal\n- Upstream status: Not yet offered\n\nFixture.\n",
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "feat: server change")
+
+        # 1) With PAPERCLIP_TYPECHECK_LOW_MEMORY=0: uses fast typecheck-layers.mjs --checkers 2,
+        # runs runner build:typescript exactly once (prep only), and runs restore before + save after.
+        env_fast = {**self.env, "PAPERCLIP_TYPECHECK_LOW_MEMORY": "0"}
+        res = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env_fast,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        calls = self._read_calls()
+        runner_builds = [
+            c for c in calls
+            if c["tool"] == "pnpm" and "@paperclipai/paperclip-runner" in c["args"] and "build:typescript" in c["args"]
+        ]
+        self.assertEqual(len(runner_builds), 1, f"expected 1 runner build:typescript, got {runner_builds}")
+        server_pnpm_tc = [
+            c for c in calls
+            if c["tool"] == "pnpm" and "@paperclipai/server" in c["args"] and "typecheck" in c["args"]
+        ]
+        self.assertEqual(server_pnpm_tc, [], "must bypass server pnpm typecheck wrapper when prep already ran")
+        layer_calls = [
+            c for c in calls
+            if c["tool"] == "node" and c["args"][:1] == ["scripts/typecheck-layers.mjs"]
+        ]
+        self.assertEqual(layer_calls, [{"tool": "node", "args": ["scripts/typecheck-layers.mjs", "--checkers", "2"]}])
+
+        tc_cache_calls = [c["args"] for c in calls if c["tool"] == "typecheck_cache"]
+        self.assertEqual(
+            tc_cache_calls,
+            [
+                ["restore", "--fallback-ok", "--base", base_sha],
+                ["save", "--fallback-ok", "--base", base_sha],
+            ],
+        )
+
+        # 2) With PAPERCLIP_TYPECHECK_LOW_MEMORY=1: still skips duplicate runner build,
+        # but omits --checkers 2 so single-threaded mode is preserved.
+        self.log_file.unlink()
+        env_low = {**self.env, "PAPERCLIP_TYPECHECK_LOW_MEMORY": "1"}
+        res_low = subprocess.run(
+            [str(self.repo / ".xlab/dev.sh"), "pr-check"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env_low,
+        )
+        self.assertEqual(res_low.returncode, 0, res_low.stderr)
+        calls_low = self._read_calls()
+        layer_calls_low = [
+            c["args"] for c in calls_low
+            if c["tool"] == "node" and c["args"][:1] == ["scripts/typecheck-layers.mjs"]
+        ]
+        self.assertEqual(layer_calls_low, [["scripts/typecheck-layers.mjs"]])
+
+
 class TmpdirPreservationTest(unittest.TestCase):
     def test_restores_outer_tmpdir_and_cleans_empty_nix_shell_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
