@@ -15,6 +15,7 @@ import {
   PRP_COMPLETION_TOOL_DESCRIPTION,
 } from "./completion-result.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-driver-values.js";
+import { codexToolAcceptsDisposition } from "../drivers/codex/codex-boundaries.js";
 import { toolInputVariantError } from "./tool-input-variants.js";
 
 const baseResult = {
@@ -332,5 +333,69 @@ describe("semantic result conflict feedback", () => {
       expect(message).toContain("Do not call paperclip_finish or paperclip_block again in this turn");
       expect(message).toContain("end the turn");
     }
+  });
+});
+
+describe("governed cancelled disposition", () => {
+  const canonical = new Ajv2020({ allErrors: true, strict: false }).compile(PRP_COMPLETION_RESULT_OUTPUT_SCHEMA);
+  const provider = new Ajv2020({ allErrors: true, strict: false }).compile(PRP_COMPLETION_RESULT_PROVIDER_INPUT_SCHEMA);
+  const cancelled = {
+    ...structuredClone(baseResult),
+    reportedWorkDisposition: "cancelled",
+    completionClaim: { ...structuredClone(baseResult.completionClaim), objectiveSatisfied: false,
+      criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }] },
+    cancellation: { reason: "superseded", evidence: "APP-12 replaces this task" },
+  };
+
+  it("accepts a cancellation with a supported reason and evidence", () => {
+    for (const reason of ["superseded", "obsolete", "duplicate", "reconciled_already_done"]) {
+      const report = { ...cancelled, cancellation: { ...cancelled.cancellation, reason } };
+      expect(canonical(report), reason).toBe(true);
+      expect(provider(report), reason).toBe(true);
+      expect(toolInputVariantError("paperclip_finish", report), reason).toBeNull();
+    }
+  });
+
+  it("requires cancellation on cancelled and refuses it on every other disposition", () => {
+    const { cancellation: _omit, ...missing } = cancelled;
+    expect(canonical(missing)).toBe(false);
+    expect(toolInputVariantError("paperclip_finish", missing)).toContain("requires cancellation: { reason, evidence }");
+    expect(toolInputVariantError("paperclip_finish", { ...cancelled, cancellation: null }))
+      .toContain("requires cancellation: { reason, evidence }");
+    for (const disposition of ["done", "needs_review", "yielded"]) {
+      const report = { ...cancelled, reportedWorkDisposition: disposition };
+      expect(canonical(report), disposition).toBe(false);
+      expect(toolInputVariantError("paperclip_finish", report), disposition)
+        .toContain("cancellation is only for reportedWorkDisposition: \"cancelled\"");
+    }
+    expect(toolInputVariantError("paperclip_finish", { ...baseResult, cancellation: null })).toBeNull();
+  });
+
+  it("refuses an unsupported reason, blank evidence, a continuation or attention requests", () => {
+    expect(canonical({ ...cancelled, cancellation: { reason: "because", evidence: "APP-12" } })).toBe(false);
+    expect(provider({ ...cancelled, cancellation: { reason: "because", evidence: "APP-12" } })).toBe(false);
+    expect(canonical({ ...cancelled, cancellation: { reason: "obsolete", evidence: "" } })).toBe(false);
+    const continued = { ...cancelled, continuation: { kind: "response_wake", summary: "s", idempotencyKey: "k" } };
+    expect(canonical(continued)).toBe(false);
+    expect(toolInputVariantError("paperclip_finish", continued)).toContain("continuation is only for reportedWorkDisposition: \"yielded\"");
+    const attention = { ...cancelled, attentionRequests: [{ kind: "review", summary: "Review", ownerClass: "human" }] };
+    expect(canonical(attention)).toBe(false);
+    expect(toolInputVariantError("paperclip_finish", attention)).toContain("takes no attentionRequests");
+  });
+
+  it("normalizes the American spelling, trims evidence and drops a null cancellation", () => {
+    expect(normalizeLegacyPrpStructuredRunResult({ ...cancelled, reportedWorkDisposition: "canceled",
+      cancellation: { reason: "duplicate", evidence: "  Duplicate of APP-11 \n" } })).toMatchObject({
+      reportedWorkDisposition: "cancelled", cancellation: { reason: "duplicate", evidence: "Duplicate of APP-11" },
+    });
+    expect(normalizeLegacyPrpStructuredRunResult({ ...baseResult, cancellation: null })).not.toHaveProperty("cancellation");
+    expect(canonical(normalizeLegacyPrpStructuredRunResult({ ...cancelled, reportedWorkDisposition: "canceled" }))).toBe(true);
+  });
+
+  it("documents cancelled on paperclip_finish only", () => {
+    expect(PRP_COMPLETION_TOOL_DESCRIPTION).toContain("cancelled with cancellation.reason");
+    expect(PRP_BLOCK_TOOL_DESCRIPTION).not.toContain("cancelled");
+    expect(codexToolAcceptsDisposition("paperclip_finish", "cancelled")).toBe(true);
+    expect(codexToolAcceptsDisposition("paperclip_block", "cancelled")).toBe(false);
   });
 });
