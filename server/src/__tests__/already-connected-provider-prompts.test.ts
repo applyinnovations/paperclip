@@ -15,11 +15,12 @@ import {
   issueComments,
   issueThreadInteractions,
   issues,
+  runIdentityContexts,
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
 } from "@paperclipai/db";
-import { questionSetToAskUserQuestionsPayload } from "@paperclipai/shared";
+import { LOW_TRUST_REVIEW_PRESET, questionSetToAskUserQuestionsPayload } from "@paperclipai/shared";
 import type { RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -239,8 +240,73 @@ const support = await getEmbeddedPostgresTestSupport();
 
     // A run identity context routes every token profile through the run's
     // credential export policy, which can refuse a token the App could mint.
+    const withIdentityContext = async (runId = claims.run_id!) => {
+      const [context] = await db.insert(runIdentityContexts).values({ companyId, runId, revision: 1, responsibleUserId: owner,
+        cause: "instruction", correlationId: `dispatch-${runId}` }).returning();
+      await db.update(heartbeatRuns).set({ activeIdentityContextId: context!.id }).where(eq(heartbeatRuns.id, runId));
+    };
+
+    // APP-7112: every run now carries an identity context, so treating any context
+    // as "not the App" left GitHub cards pending although runtime used the App.
+    for (const profile of ["write", "review"] as const) {
+      it(`treats GitHub as connected for a ${profile}-profile run whose identity context exports credentials`, async () => {
+        githubApp = "available";
+        await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, agentId));
+        await withIdentityContext();
+        expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "ready", interactionId: null });
+        expect(await cards()).toHaveLength(0);
+      });
+    }
+
+    it("retires a card asked by an ended run with an identity context once the App works", async () => {
+      await withIdentityContext();
+      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, claims.run_id!));
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect((await cards())[0]!.status).toBe("pending");
+
+      githubApp = "available";
+      expect(await satisfiedConnectionIntentService(db).sweepPending()).toMatchObject({ satisfied: 1 });
+      expect((await cards())[0]).toMatchObject({ id: interactionId, status: "expired", result: { outcome: "expired", connectionId: null } });
+    });
+
+    it("keeps the card when the identity context's export policy refuses the run", async () => {
+      await withIdentityContext();
+      const { interactionId } = await connectionIntentService(db).request(claims, "github");
+      await db.update(issues).set({ sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined", sourceIssueId: issueId } })
+        .where(eq(issues.id, issueId));
+      githubApp = "available";
+      await satisfiedConnectionIntentService(db).sweepPending();
+      expect(await cards()).toEqual([expect.objectContaining({ id: interactionId, status: "pending" })]);
+    });
+
+    // APP-7250: the APP-5696 operator-App route follows the same identity-context
+    // policy, so a configured App that cannot mint a token still never asks the
+    // board for a PAT on an exporting run, while a refused run gets the card.
+    it("routes an exporting identity-context run to the operator App even when it cannot mint a token", async () => {
+      githubApp = "unavailable";
+      await withIdentityContext();
+      const result = await connectionIntentService(db).request(claims, "github");
+      expect(result).toMatchObject({ state: "ready", service: "github", interactionId: null });
+      expect(result.instruction).toContain("could not issue an installation token");
+      expect((await suppressed())[0]?.details).toMatchObject({ serviceSlug: "github", reason: "operator_github_app_managed" });
+
+      await db.update(issues).set({ sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined", sourceIssueId: issueId } })
+        .where(eq(issues.id, issueId));
+      expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "needs_user_action", service: "github" });
+      expect(await cards()).toHaveLength(1);
+    });
+
+    it("keeps the card when the identity context's responsible user has a managed GitHub identity", async () => {
+      githubApp = "available";
+      await installManagedGitHubNeedingReconnect();
+      await withIdentityContext();
+      expect(await connectionIntentService(db).request(claims, "github")).toMatchObject({ state: "needs_user_action", service: "github" });
+    });
+
     for (const profile of ["review", "read-only"] as const) {
-      it(`keeps a ${profile}-profile card when the asking run has an identity context, even with the App available`, async () => {
+      it(`keeps a ${profile}-profile card when the asking run's identity context cannot be read, even with the App available`, async () => {
         githubApp = "available";
         await db.update(agents).set({ permissions: { githubTokenProfile: profile } }).where(eq(agents.id, agentId));
         await db.update(heartbeatRuns).set({ activeIdentityContextId: randomUUID() }).where(eq(heartbeatRuns.id, claims.run_id!));

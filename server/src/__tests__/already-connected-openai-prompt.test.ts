@@ -102,6 +102,42 @@ describe("OpenAI reconnect cards for an account that works again", () => {
       .where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!))).toHaveLength(1);
   });
 
+  // APP-7112 (APP-780): the agent ran successfully on the task after the card's
+  // failed run, and the task is now blocked on a dependency, not on this card.
+  it("retires a blocked task's card that a later successful run superseded, without continuing the task", async () => {
+    const userId = "superseded-openai-card";
+    const { id, issueId, runId, account, card } = await failedRunCard(userId, "Superseded card");
+    await db.update(issues).set({ status: "blocked", responsibleUserId: userId }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({
+      errorCode: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "ai_connection_unavailable" } },
+    }).where(eq(heartbeatRuns.id, runId));
+    const cardRow = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.interactionId!)))[0]!;
+    const laterRun = (status: "failed" | "succeeded", offsetMs: number) => db.insert(heartbeatRuns).values({ companyId, agentId: id, status,
+      responsibleUserId: userId, contextSnapshot: { issueId }, createdAt: new Date(Date.now() + offsetMs) });
+
+    // A later run that also failed is no evidence that the account works.
+    await laterRun("failed", 1_000);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await cardRow()).status).toBe("pending");
+
+    // A later success alone is not enough: the account must be usable now.
+    await laterRun("succeeded", 2_000);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect((await cardRow()).status).toBe("pending");
+
+    await service.save(companyId, userId, { provider: "openai", method: "api_key", ownership: "personal", name: "Superseded card account", connectionId: account.connectionId, apiKey: "fixture", agentIds: [id], allAgents: false }, `fixture-${userId}-key`);
+    await satisfiedConnectionIntentService(db).sweepPending();
+    expect(await cardRow()).toMatchObject({
+      status: "expired", resolvedByUserId: null,
+      result: { outcome: "expired", connectionId: account.connectionId },
+    });
+    // The card never owned the current block: nothing continues or unblocks the task.
+    expect(await db.select().from(connectionIntentDeliveries)
+      .where(eq(connectionIntentDeliveries.interactionId, card!.interactionId!))).toHaveLength(0);
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status).toBe("blocked");
+  });
+
   it("does not leave an AI card pending on a closed task", async () => {
     const { issueId, card } = await failedRunCard("closed-openai-card", "Closed card");
     await issueThreadInteractionService(db).expirePendingInteractionsForTerminalIssue({ id: issueId, companyId, status: "done" });
