@@ -39,8 +39,10 @@ export function sidebarBadgeService(db: Db) {
         approvalReadCondition?: SQL<boolean>;
         issueReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
+        recordTiming?: (phase: "approvals" | "runs", duration: number) => void;
       },
     ): Promise<SidebarBadges> => {
+      const approvalsStart = performance.now();
       const [storedApprovalsCount, executionStageApprovalIssueIds] = await Promise.all([
         db
           .select({ id: approvals.id, updatedAt: approvals.updatedAt })
@@ -62,6 +64,8 @@ export function sidebarBadgeService(db: Db) {
       ]);
       const actionableApprovals = storedApprovalsCount + executionStageApprovalIssueIds.length;
 
+      extra?.recordTiming?.("approvals", performance.now() - approvalsStart);
+      const runsStart = performance.now();
       const recentRuns = db
         .select({
           id: heartbeatRuns.id,
@@ -128,6 +132,7 @@ export function sidebarBadgeService(db: Db) {
         ? (await getHeartbeatRunReadDecisions(db, authorization, extra.actor, failures.map((row) => ({ ...row, companyId })))).filter(Boolean).length
         : failures.length;
 
+      extra?.recordTiming?.("runs", performance.now() - runsStart);
       const joinRequests = (extra?.joinRequests ?? []).filter((row) =>
         !isDismissed(
           extra?.dismissals ?? new Map(),
@@ -137,7 +142,7 @@ export function sidebarBadgeService(db: Db) {
       ).length;
       // A pending approval is one inbox item, not also an unread issue.
       const approvalIssueIds = new Set(executionStageApprovalIssueIds);
-      const unreadIssueIds = extra?.unreadIssueIds?.filter((id) => !approvalIssueIds.has(id));
+      const unreadIssueIds = extra?.unreadIssueIds?.filter((id) => !approvalIssueIds.has(id)).sort();
       const unreadTouchedIssues = unreadIssueIds?.length ?? extra?.unreadTouchedIssues ?? 0;
       return {
         inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues,

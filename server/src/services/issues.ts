@@ -8615,28 +8615,32 @@ export function issueService(db: Db) {
       // Rank the visible Mine set before counting unread, just like the inbox.
       // This projection never reads descriptions, run payloads, or recovery details.
       const participated = mineParticipationIssueIds(db, companyId, userId);
-      const eligible = db.select({ id: issues.id, updatedAt: issues.updatedAt })
-        .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
+      // Project the fields used by unreadForUserCondition. Filtering the
+      // limited subquery keeps correlated unread checks bounded to 100 rows.
+      const ranked = db.select({
+        id: issues.id,
+        status: issues.status,
+        createdAt: issues.createdAt,
+        createdByUserId: issues.createdByUserId,
+        createdByAgentId: issues.createdByAgentId,
+        originKind: issues.originKind,
+        assigneeUserId: issues.assigneeUserId,
+        assigneeAgentId: issues.assigneeAgentId,
+        conversationAgentId: issues.conversationAgentId,
+        executionState: issues.executionState,
+      }).from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
         nonChatAndPassiveChannelCondition(companyId, userId),
         nonPluginOperationIssueCondition(),
-        // Done and cancelled issues count only with an open human action.
         inboxVisibleForUserCondition(companyId, userId),
         inboxActiveForUserCondition(companyId, userId),
         readCondition,
-      )).orderBy(asc(issues.id)).as("issues");
-      const rows = await db.select({ id: eligible.id }).from(eligible)
-        .orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(eligible.updatedAt), desc(eligible.id)).limit(100);
-      if (rows.length === 0) return [];
-      // Keep correlated predicates in WHERE (as in the list's user stats).
-      // A single-table Drizzle SELECT projection unqualifies nested columns.
-      return db.select({ id: issues.id }).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, rows.map((row) => row.id)),
-        unreadForUserCondition(companyId, userId),
-        readCondition,
-      )).then((unread) => unread.map((row) => row.id));
+      )).orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(issues.updatedAt), desc(issues.id))
+        .limit(100).as("issues");
+      return db.select({ id: ranked.id }).from(ranked)
+        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }))
+        .then((unread) => unread.map((row) => row.id));
     },
 
     list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions) => {

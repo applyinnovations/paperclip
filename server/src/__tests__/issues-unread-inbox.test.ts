@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { eq, inArray, sql, type SQL } from "drizzle-orm";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { activityLog, agents, approvals, issueApprovals, issueComments, issueInboxArchives, issueReadStates, issues, issueThreadInteractions, issueAccessGrants, projectAccessMembers, projects } from "@paperclipai/db";
 import { INBOX_MINE_ACTIVE_ISSUE_STATUS_FILTER, INBOX_MINE_ISSUE_STATUS_FILTER } from "@paperclipai/shared";
+import { logActivity } from "../services/activity-log.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { issueService } from "../services/issues.js";
@@ -16,6 +18,44 @@ const readable = sql<boolean>`true`;
 
 describeEmbeddedPostgres("Mine unread badge", () => {
   const ctx = useEmbeddedPostgres("paperclip-mine-unread-");
+
+  it("shares badge reads, revalidates stable ETags and refreshes after activity", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Badge polls");
+    const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+    await ctx.db.insert(issues).values([...ids].reverse().map(id => ({
+      id, companyId, title: id, createdByUserId: userId, createdAt: old, updatedAt: old,
+    })));
+    await ctx.db.insert(issueComments).values(ids.map(issueId => ({ companyId, issueId, body: "Reply", createdAt: commentAt })));
+    const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
+    const url = `/api/companies/${companyId}/sidebar-badges`;
+    const selects = vi.spyOn(ctx.db, "select");
+    try {
+      const [first, second] = await Promise.all([request(app).get(url).expect(200), request(app).get(url).expect(200)]);
+      expect(first.body.unreadIssueIds).toEqual(ids);
+      const tag = first.headers.etag;
+      expect(tag).toBeTruthy();
+      expect(second.headers.etag).toBe(tag);
+      for (const phase of ["access", "approvals", "runs", "joins", "unread", "dismissals"]) {
+        expect(first.headers["server-timing"]).toMatch(new RegExp(`badges_${phase};dur=[0-9]+[.][0-9]`));
+      }
+      const count = selects.mock.calls.length;
+      expect(count).toBeGreaterThan(0);
+      selects.mockClear();
+      const poll = () => request(app).get(url).set("If-None-Match", tag);
+      await poll().expect(304).expect("ETag", tag);
+      expect(selects).not.toHaveBeenCalled();
+      publishLiveEvent({ companyId, type: "heartbeat.run.status" });
+      await poll().expect(304).expect("ETag", tag);
+      expect(selects).toHaveBeenCalledTimes(count);
+      await ctx.db.insert(issueReadStates).values({ companyId, issueId: ids[0]!, userId, lastReadAt: newer });
+      await logActivity(ctx.db, { companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: ids[0]!, action: "issue.read_marked" });
+      const changed = await poll().expect(200);
+      expect(changed.headers.etag).not.toBe(tag);
+      expect(changed.body.unreadIssueIds).toEqual(ids.slice(1));
+    } finally {
+      selects.mockRestore();
+    }
+  });
 
   it("ranks all visible Mine tasks before unread with canonical activity and exact ID ties", async () => {
     const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Mine top100");
@@ -100,6 +140,7 @@ describeEmbeddedPostgres("Mine unread badge", () => {
     const app = routeApp(ctx.db, actor, sidebarBadgeRoutes), url = `/api/companies/${companyId}/sidebar-badges`;
     expect((await request(app).get(url).expect(200)).body.unreadIssueIds.sort()).toEqual([visible, denied].sort());
     await ctx.db.insert(issueReadStates).values({ companyId, issueId: visible, userId, lastReadAt: newer });
+    await logActivity(ctx.db, { companyId, actorType: "user", actorId: userId, entityType: "issue", entityId: visible!, action: "issue.read_marked" });
     expect((await request(app).get(url).expect(200)).body.unreadIssueIds).toEqual([denied]);
     await request(app).get(`/api/companies/${randomUUID()}/sidebar-badges`).expect(403);
   });
