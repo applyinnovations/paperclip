@@ -6,6 +6,7 @@ import {
   arbitrateNativeStatus,
   NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION,
   NATIVE_RUN_FAILED_RETRY_CAUSE,
+  supersedeStaleOwnerCompletion,
 } from "./status-arbiter.js";
 
 function assessment(
@@ -50,6 +51,39 @@ function arbitrate(
 }
 
 describe("native status authority", () => {
+  it("cancels only an authorized governed cancellation, ahead of gates and blockers", () => {
+    const cancelled = assessment({ reportedDisposition: "cancelled", objectiveClaimSatisfied: false, objectiveSatisfied: false,
+      allCriteriaSatisfied: false, cancellation: { reason: "obsolete", evidence: "APP-9 merged" } });
+    const cancel = { statusAction: "cancelled", toStatus: "cancelled", reasonCode: "native_run_cancelled_issue",
+      unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true })).toMatchObject(cancel);
+    // An inherited, unstarted stage or a stale dependency read does not keep a task the guardrails let go.
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true, priorIssueStatus: "in_review",
+      governanceGate: { kind: "execution_stage", id: "stage" }, hasUnresolvedIssueBlockers: true })).toMatchObject(cancel);
+    // Refused guardrails, a pause, a conversation or a run that did not succeed never cancel.
+    expect(arbitrate({ assessment: cancelled, nativeCancelRefusal: "[cancel_open_children] Open children." }))
+      .toMatchObject({ statusAction: "preserve", toStatus: "in_progress", reasonCode: "native_cancel_refused",
+        effects: [{ kind: "release_checkout" }, { kind: "record_recovery", cause: "native_cancel_refused",
+          nextAction: expect.stringContaining("[cancel_open_children]") }] });
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true, hasActivePauseHold: true }))
+      .toMatchObject({ reasonCode: "native_cancel_refused" });
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true, isConversation: true }))
+      .toMatchObject({ statusAction: "preserve", effects: [{ kind: "release_checkout" }] });
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true, terminalState: "failed" }))
+      .not.toMatchObject({ toStatus: "cancelled" });
+    expect(arbitrate({ assessment: cancelled, nativeCancelAuthorized: true, priorIssueStatus: "done" }))
+      .toMatchObject({ toStatus: "done", reasonCode: "terminal_status_preserved" });
+  });
+  it("does not let a reassigned owner or superseded run cancel", () => {
+    const decision = arbitrate({ assessment: assessment({ reportedDisposition: "cancelled",
+      cancellation: { reason: "duplicate", evidence: "APP-11" } }), nativeCancelAuthorized: true });
+    const issue = { status: "in_progress", assigneeAgentId: "agent", assigneeUserId: null, executionRunId: "run" };
+    expect(supersedeStaleOwnerCompletion(decision, issue, "agent", "run")).toBe(decision);
+    expect(supersedeStaleOwnerCompletion(decision, { ...issue, assigneeAgentId: "other" }, "agent", "run"))
+      .toMatchObject({ statusAction: "preserve", reasonCode: "completion_owner_superseded" });
+    expect(supersedeStaleOwnerCompletion(decision, { ...issue, executionRunId: "newer" }, "agent", "run"))
+      .toMatchObject({ statusAction: "preserve", reasonCode: "completion_run_superseded" });
+  });
   it("completes a reviewer's done report from its own recorded final-stage approval", () => {
     // Retained live failure: the reviewer approved its stage, then cited free-text
     // evidence; the report was graded as incomplete and the task reopened.
