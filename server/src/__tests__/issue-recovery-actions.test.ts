@@ -765,7 +765,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   );
 
   it("escalates an unchanged paused-assignee snapshot and publishes its committed notice", async () => {
-    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     const observed = (await issueService(db).update(sourceIssue.id, { status: "todo" }))!;
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
     const enqueueWakeup = vi.fn(async () => null);
@@ -783,7 +783,12 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
     expect(await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+    // APP-6874 wakes the paused owner's reachable manager delegate (never the paused owner).
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+    expect(enqueueWakeup).toHaveBeenCalledWith(
+      managerId,
+      expect.objectContaining({ reason: "issue_paused_owner_recovery_delegate" }),
+    );
   });
 
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {
@@ -1005,8 +1010,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   ] as const)(
     "routes %s recovery through the cause-keyed playbook",
     async (errorCode, explicitCause) => {
-      const { coderId, sourceIssue } = await seedCompany();
-      const enqueueWakeup = vi.fn(async () => null);
+      const { managerId, coderId, sourceIssue } = await seedCompany();
+      const enqueueWakeup = vi.fn(async () => ({ id: randomUUID() }) as never);
       const recovery = recoveryService(db, { enqueueWakeup });
       const latestRun = {
         id: randomUUID(),
@@ -1035,20 +1040,39 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         .select()
         .from(issueRecoveryActions)
         .where(eq(issueRecoveryActions.sourceIssueId, sourceIssue.id));
-      expect(action).toMatchObject({
-        ownerType: "board",
-        ownerAgentId: null,
-        previousOwnerAgentId: coderId,
-        returnOwnerAgentId: coderId,
-        evidence: expect.objectContaining({
-          routingPolicy: "board_escalation_no_takeover_v1",
-        }),
-        wakePolicy: expect.objectContaining({
-          type: "board_escalation",
-          preservesSourceAssignee: true,
-        }),
-      });
-      expect(enqueueWakeup).not.toHaveBeenCalled();
+      if (errorCode === "process_lost") {
+        expect(action).toMatchObject({
+          ownerType: "agent",
+          ownerAgentId: managerId,
+          previousOwnerAgentId: coderId,
+          returnOwnerAgentId: coderId,
+          evidence: expect.objectContaining({
+            routingPolicy: "agent_runtime_recovery_no_takeover_v1",
+            runtimeOutageGroup: "runtime_process_lost",
+          }),
+          wakePolicy: expect.objectContaining({
+            type: "runtime_recovery_owner",
+            preservesSourceAssignee: true,
+          }),
+        });
+        expect(action?.recoveryIssueId).toBeTruthy();
+        expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      } else {
+        expect(action).toMatchObject({
+          ownerType: "board",
+          ownerAgentId: null,
+          previousOwnerAgentId: coderId,
+          returnOwnerAgentId: coderId,
+          evidence: expect.objectContaining({
+            routingPolicy: "board_escalation_no_takeover_v1",
+          }),
+          wakePolicy: expect.objectContaining({
+            type: "board_escalation",
+            preservesSourceAssignee: true,
+          }),
+        });
+        expect(enqueueWakeup).not.toHaveBeenCalled();
+      }
     },
   );
 
