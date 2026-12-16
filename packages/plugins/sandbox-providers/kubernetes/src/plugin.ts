@@ -1100,6 +1100,7 @@ const plugin = definePlugin({
       name: params.providerLeaseId,
       backend: leaseBackend,
       podName,
+      podUid: leasePodUid(params.leaseMetadata),
     });
     return { providerLeaseId: params.providerLeaseId, state };
   },

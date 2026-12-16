@@ -430,6 +430,152 @@ describe("onEnvironmentInspectLease", () => {
     })).resolves.toEqual({ providerLeaseId: "pc-abc", state: "active" });
   });
 
+  describe("Sandbox CR present with a recorded pod UID", () => {
+    const inspect = (metadata: Record<string, unknown>) => plugin.definition.onEnvironmentInspectLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(metadata),
+    });
+    function clientsWithPod(pod: unknown) {
+      const deleteNamespacedCustomObject = vi.fn().mockResolvedValue({});
+      const readNamespacedPod = pod instanceof Error
+        ? vi.fn().mockRejectedValue(pod)
+        : vi.fn().mockResolvedValue(pod);
+      h.clients = {
+        custom: {
+          getNamespacedCustomObject: vi.fn().mockResolvedValue(readySandboxCr("pc-abc-pod")),
+          deleteNamespacedCustomObject,
+        },
+        core: { readNamespacedPod },
+        batch: {},
+      };
+      return { deleteNamespacedCustomObject, readNamespacedPod };
+    }
+
+    it("reports active while the recorded pod is still running", async () => {
+      const { deleteNamespacedCustomObject, readNamespacedPod } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-original" },
+        status: { phase: "Running", containerStatuses: [{ name: "agent", state: { running: {} } }] },
+      });
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "active" });
+      expect(readNamespacedPod).toHaveBeenCalledWith({ namespace: "paperclip-acme", name: "pc-abc-pod" });
+      expect(deleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("reports active without a recorded pod UID, even when the pod looks replaced", async () => {
+      const { deleteNamespacedCustomObject, readNamespacedPod } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-replacement" },
+        status: { phase: "Running" },
+      });
+
+      await expect(inspect({ podUid: null }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "active" });
+      expect(readNamespacedPod).not.toHaveBeenCalled();
+      expect(deleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("reports active while the recorded pod is terminating with its agent container still held", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-original", deletionTimestamp: "2026-12-15T07:12:20Z" },
+        status: { phase: "Running", containerStatuses: [{ name: "agent", state: { running: {} } }] },
+      });
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "active" });
+      expect(deleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("reports active when the pod carries no UID to compare", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({ metadata: { name: "pc-abc-pod" }, status: { phase: "Running" } });
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "active" });
+      expect(deleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("reports destroyed and deletes the orphaned Sandbox CR once the evicted pod was replaced under the same name", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-replacement" },
+        status: { phase: "Running", containerStatuses: [{ name: "agent", state: { running: {} } }] },
+      });
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+      expect(deleteNamespacedCustomObject).toHaveBeenCalledWith(expect.objectContaining({
+        namespace: "paperclip-acme",
+        plural: "sandboxes",
+        name: "pc-abc",
+        propagationPolicy: "Foreground",
+      }));
+    });
+
+    it("reports destroyed when the recorded pod is gone while the Sandbox CR remains", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod(notFound());
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+      expect(deleteNamespacedCustomObject).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports destroyed when the recorded pod terminally failed with no running container", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-original" },
+        status: {
+          phase: "Failed",
+          containerStatuses: [{ name: "agent", state: { terminated: { reason: "Evicted" } } }],
+        },
+      });
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+      expect(deleteNamespacedCustomObject).toHaveBeenCalledTimes(1);
+    });
+
+    it("falls back to the Sandbox name when no pod name was recorded", async () => {
+      const { readNamespacedPod } = clientsWithPod({
+        metadata: { name: "pc-abc", uid: "pod-uid-replacement" },
+        status: { phase: "Running" },
+      });
+
+      await expect(inspect({ podName: null, podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+      expect(readNamespacedPod).toHaveBeenCalledWith({ namespace: "paperclip-acme", name: "pc-abc" });
+    });
+
+    it("still reports destroyed when the orphaned Sandbox CR is already being deleted (404)", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-replacement" },
+        status: { phase: "Running" },
+      });
+      deleteNamespacedCustomObject.mockRejectedValue(notFound());
+
+      await expect(inspect({ podUid: "pod-uid-original" }))
+        .resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+    });
+
+    it("propagates a non-404 pod lookup error instead of claiming destruction", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod(Object.assign(new Error("forbidden"), { code: 403 }));
+
+      await expect(inspect({ podUid: "pod-uid-original" })).rejects.toThrow("forbidden");
+      expect(deleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("propagates a non-404 Sandbox CR delete error instead of leaking the CR behind a destroyed receipt", async () => {
+      const { deleteNamespacedCustomObject } = clientsWithPod({
+        metadata: { name: "pc-abc-pod", uid: "pod-uid-replacement" },
+        status: { phase: "Running" },
+      });
+      deleteNamespacedCustomObject.mockRejectedValue(Object.assign(new Error("delete forbidden"), { code: 403 }));
+
+      await expect(inspect({ podUid: "pod-uid-original" })).rejects.toThrow("delete forbidden");
+    });
+  });
+
   it("propagates non-404 API errors instead of claiming destruction", async () => {
     h.clients = {
       custom: {
