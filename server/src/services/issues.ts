@@ -2903,7 +2903,24 @@ export async function listIssueDependencyReadinessMap(
 
 
   const blockerRows = await (lockSources ? blockerQuery.for("update", { noWait: true }) : blockerQuery);
+  return applyBlockerRowsToReadiness(dbOrTx, companyId, readinessMap, blockerRows, lockSources);
+}
 
+type DependencyBlockerRow = {
+  issueId: string;
+  blockerIssueId: string;
+  /** `null` when the blocker is missing or belongs to another company: never resolved. */
+  blockerStatus: string | null;
+  blockerExecutionWorkspaceId: string | null;
+};
+
+async function applyBlockerRowsToReadiness(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  readinessMap: Map<string, IssueDependencyReadiness>,
+  blockerRows: DependencyBlockerRow[],
+  lockSources = false,
+) {
   // Collect issue/workspace pairs of "done" blockers — these are the only ones
   // subject to the workspace-finalize barrier. Blockers that aren't done already
   // mark the dependent as not-ready and don't need a finalize check.
@@ -2964,6 +2981,45 @@ export async function listIssueDependencyReadinessMap(
   return readinessMap;
 }
 
+/**
+ * Readiness of `issueId` as if its blockers were exactly `blockerIssueIds`,
+ * with the same rules as `listIssueDependencyReadinessMap` (a cancelled or open
+ * blocker stays unresolved, a `done` blocker whose workspace has not finalized
+ * is `pending_finalize`). A request that replaces an issue's blockers and moves
+ * it on in one write is judged by the blockers it sets, not the ones it
+ * replaces. An id that is missing or belongs to another company counts as
+ * unresolved, so it can never pass this check.
+ */
+export async function evaluateCandidateDependencyReadiness(
+  dbOrTx: Pick<Db, "select">,
+  companyId: string,
+  issueId: string,
+  blockerIssueIds: readonly string[],
+) {
+  const uniqueBlockerIssueIds = [...new Set(blockerIssueIds.filter(Boolean))];
+  const readinessMap = new Map([[issueId, createIssueDependencyReadiness(issueId)]]);
+  if (uniqueBlockerIssueIds.length === 0) return { ...readinessMap.get(issueId)!, missingBlockerIssueIds: [] as string[] };
+  const found = await dbOrTx
+    .select({ id: issues.id, status: issues.status, executionWorkspaceId: issues.executionWorkspaceId })
+    .from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, uniqueBlockerIssueIds)));
+  const foundById = new Map(found.map((row) => [row.id, row]));
+  const rows: DependencyBlockerRow[] = uniqueBlockerIssueIds.map((blockerIssueId) => {
+    const blocker = foundById.get(blockerIssueId);
+    return {
+      issueId,
+      blockerIssueId,
+      blockerStatus: blocker?.status ?? null,
+      blockerExecutionWorkspaceId: blocker?.executionWorkspaceId ?? null,
+    };
+  });
+  await applyBlockerRowsToReadiness(dbOrTx, companyId, readinessMap, rows);
+  return {
+    ...readinessMap.get(issueId)!,
+    missingBlockerIssueIds: uniqueBlockerIssueIds.filter((blockerIssueId) => !foundById.has(blockerIssueId)),
+  };
+}
+
 async function listUnresolvedBlockerDetails(
   dbOrTx: Pick<Db, "select">,
   companyId: string,
@@ -2999,26 +3055,6 @@ async function listUnresolvedBlockerDetails(
   });
 }
 
-async function listUnresolvedBlockerIssueIds(
-  dbOrTx: Pick<Db, "select">,
-  companyId: string,
-  blockerIssueIds: string[],
-) {
-  const uniqueBlockerIssueIds = [...new Set(blockerIssueIds.filter(Boolean))];
-  if (uniqueBlockerIssueIds.length === 0) return [];
-  return dbOrTx
-    .select({ id: issues.id })
-    .from(issues)
-    .where(
-      and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, uniqueBlockerIssueIds),
-        // Cancelled blockers intentionally remain unresolved until the relation changes.
-        ne(issues.status, "done"),
-      ),
-    )
-    .then((rows) => rows.map((row) => row.id));
-}
 async function getProjectDefaultGoalId(
   db: ProjectGoalReader,
   companyId: string,
@@ -10086,7 +10122,14 @@ export function issueService(db: Db) {
     getDependencyReadiness: async (
       issueId: string,
       dbOrTx: any = db,
-      options: { lockSources?: boolean } = {},
+      options: {
+        lockSources?: boolean;
+        /**
+         * Judge the issue as if these were its blockers (see
+         * evaluateCandidateDependencyReadiness): for a request that sets them.
+         */
+        blockerIssueIds?: readonly string[];
+      } = {},
     ) => {
       const issue = await dbOrTx
         .select({ id: issues.id, companyId: issues.companyId })
@@ -10096,6 +10139,9 @@ export function issueService(db: Db) {
           (rows: Array<{ id: string; companyId: string }>) => rows[0] ?? null,
         );
       if (!issue) throw notFound("Issue not found");
+      if (options.blockerIssueIds) {
+        return evaluateCandidateDependencyReadiness(dbOrTx, issue.companyId, issueId, options.blockerIssueIds);
+      }
       const readiness = await listIssueDependencyReadinessMap(
         dbOrTx,
         issue.companyId,
@@ -12356,24 +12402,28 @@ export function issueService(db: Db) {
         throw unprocessable("in_progress issues require an assignee");
       }
       if (patch.status === "in_progress") {
-        const dependencyReadiness =
-          blockedByIssueIds === undefined
-            ? (
-                await listIssueDependencyReadinessMap(
-                  dbOrTx,
-                  existing.companyId,
-                  [id],
-                )
-              ).get(id)
-            : null;
-        const unresolvedBlockerIssueIds =
+        // Supplied blockers are judged by the same rules as stored ones,
+        // `pending_finalize` included. Missing or cross-company ids are left
+        // to the relation validation below, which rejects them.
+        const candidateReadiness =
           blockedByIssueIds !== undefined
-            ? await listUnresolvedBlockerIssueIds(
+            ? await evaluateCandidateDependencyReadiness(
                 dbOrTx,
                 existing.companyId,
+                id,
                 blockedByIssueIds,
               )
-            : (dependencyReadiness?.unresolvedBlockerIssueIds ?? []);
+            : null;
+        const dependencyReadiness = candidateReadiness ?? (
+          await listIssueDependencyReadinessMap(
+            dbOrTx,
+            existing.companyId,
+            [id],
+          )
+        ).get(id);
+        const missingBlockerIssueIds = new Set(candidateReadiness?.missingBlockerIssueIds ?? []);
+        const unresolvedBlockerIssueIds = (dependencyReadiness?.unresolvedBlockerIssueIds ?? [])
+          .filter((blockerIssueId) => !missingBlockerIssueIds.has(blockerIssueId));
         if (unresolvedBlockerIssueIds.length > 0) {
           const unresolvedBlockers = await listUnresolvedBlockerDetails(
             dbOrTx,

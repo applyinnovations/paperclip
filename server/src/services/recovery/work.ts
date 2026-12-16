@@ -39,7 +39,7 @@ export function registerIssueRecoveryWork(
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
     /** Owners of open issues whose blocker was cancelled (APP-1133). Omitted by older test owners. */
-    cancelledBlockers?(scope: { companyId: string }): Promise<{ failed: number; more: boolean }>;
+    cancelledBlockers?(scope: { companyId: string }): Promise<{ failed: number; more: boolean; retryAt?: number | null }>;
     recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
@@ -452,7 +452,9 @@ export function registerIssueRecoveryWork(
       // An undelivered notice or wake must be retried, not dropped with the entry.
       if (result.failed > 0) throw new Error("Cancelled blocker notice remains undelivered");
       // A capped pass leaves more dependents: come back at once.
-      return result.more ? Date.now() : null;
+      if (result.more) return Date.now();
+      // A wake the queue deferred is tried again later (APP-6399), as a held-back stall is.
+      return typeof result.retryAt === "number" ? result.retryAt : null;
     })
     : null;
   const dependencies = register(DELIVERY_QUEUES.resolvedDependencies, ["blocked"], async scope => {

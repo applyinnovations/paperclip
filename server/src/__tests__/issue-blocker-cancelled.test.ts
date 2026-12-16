@@ -190,6 +190,94 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(otherAfterClose.items.filter(item => item.dedupKey === `cancelled-blocker:${blocker.id}`)).toEqual([]);
   });
 
+  // APP-6399: on 2026-12-13 six blockers were cancelled while every agent was
+  // paused; the notices recorded no agent to wake, the retry only looked an
+  // hour back, and no dependent was woken after the agents resumed 9.5h later.
+  it("wakes an agent owner paused at notice time exactly once after it resumes, hours later", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.owner));
+    const blocker = await f.issue({ status: "todo" });
+    const dependent = await f.issue({ assigneeAgentId: f.owner, status: "blocked" });
+    await f.blocks(blocker, dependent);
+    const cancelledBlocker = await cancel(blocker.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+
+    // Paused: one notice, no wake, and the notice says why.
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 1, woken: 0, deferred: 0, failed: 0, more: false, retryAt: null });
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 0, woken: 0 });
+    expect(calls).toHaveLength(0);
+    const key = issueBlockerCancelledWakeKey({ dependentIssueId: dependent.id, cancelledBlockerIssueId: blocker.id,
+      cancelledBlockerStatusVersion: cancelledBlocker!.statusVersion });
+    const [notice] = await db.select().from(activityLog).where(eq(activityLog.action, ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION));
+    expect(notice).toMatchObject({ entityId: dependent.id, details: { key, wakeAgentId: null,
+      wakeDeferredReason: "agent_not_invokable" } });
+
+    // Ten hours later the agent is resumed.
+    await db.update(activityLog).set({ createdAt: new Date(Date.now() - 10 * 60 * 60_000) })
+      .where(eq(activityLog.id, notice!.id));
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.owner));
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 0, woken: 1, deferred: 0, failed: 0 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ agentId: f.owner, input: { idempotencyKey: key,
+      payload: { issueId: dependent.id, cancelledBlockerIssueId: blocker.id } } });
+
+    // Once the wake row exists, a repeated sweep is a no-op.
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 0, woken: 0, deferred: 0 });
+    expect(calls).toHaveLength(1);
+    expect(await comments(dependent.id)).toHaveLength(1);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION)))
+      .toHaveLength(1);
+  });
+
+  it("never wakes or loops on a backlog, user-owned, unassigned or terminated-agent dependent", async () => {
+    const f = await fixture();
+    const userId = `user-${randomUUID()}`;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@paperclip.test`,
+      createdAt: new Date(), updatedAt: new Date() });
+    const terminated = randomUUID();
+    await db.insert(agents).values({ id: terminated, companyId: f.companyId, name: "Gone", role: "engineer",
+      status: "terminated", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    const blocker = await f.issue({ status: "todo" });
+    const dependents = [
+      await f.issue({ assigneeAgentId: f.owner, status: "backlog" }),
+      await f.issue({ assigneeUserId: userId, status: "blocked" }),
+      await f.issue({ status: "todo" }),
+      await f.issue({ assigneeAgentId: terminated, status: "blocked" }),
+    ];
+    for (const dependent of dependents) await f.blocks(blocker, dependent);
+    await cancel(blocker.id);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 4, woken: 0, deferred: 0, more: false, retryAt: null });
+    await db.update(activityLog).set({ createdAt: new Date(Date.now() - 10 * 60 * 60_000) })
+      .where(eq(activityLog.action, ISSUE_BLOCKER_CANCELLED_NOTICE_ACTION));
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId, maxNotices: 1 }))
+      .toMatchObject({ notices: 0, woken: 0, deferred: 0, more: false, retryAt: null });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("retries a wake the queue deferred, and asks to be checked again", async () => {
+    const f = await fixture();
+    const blocker = await f.issue({ status: "todo" });
+    const dependent = await f.issue({ assigneeAgentId: f.owner, status: "blocked" });
+    await f.blocks(blocker, dependent);
+    await cancel(blocker.id);
+    const deferring = vi.fn(async () => null);
+    const before = Date.now();
+    const first = await notifyDependentsOfCancelledBlockers(db, deferring as never, { companyId: f.companyId });
+    expect(first).toMatchObject({ notices: 1, woken: 0, deferred: 1, failed: 0 });
+    expect(first.retryAt).toBeGreaterThan(before);
+    const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+    expect(await notifyDependentsOfCancelledBlockers(db, enqueueWakeup as never, { companyId: f.companyId }))
+      .toMatchObject({ notices: 0, woken: 1, deferred: 0, retryAt: null });
+    expect(calls).toHaveLength(1);
+    expect(await comments(dependent.id)).toHaveLength(1);
+  });
+
   it("re-points every open dependent to replacementIssueId in the cancel's transaction", async () => {
     const f = await fixture();
     const blocker = await f.issue({ status: "todo" });

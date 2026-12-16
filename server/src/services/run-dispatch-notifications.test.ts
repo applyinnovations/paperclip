@@ -6,7 +6,7 @@ vi.mock("./delivery-work-notifications.js", async importOriginal => ({
   notifyDeliveryWork: async (_transaction: object, queue: string, hint?: string) => { signals.push([queue, hint]); },
 }));
 
-const { notifyAgentConfigurationDispatch, notifyRunDispatch } = await import("./run-dispatch-notifications.js");
+const { notifyAgentConfigurationDispatch, notifyAgentStatusDispatch, notifyRunDispatch } = await import("./run-dispatch-notifications.js");
 
 const TASK_QUEUES = ["stranded-assignments", "assigned-work-invariant", "resolved-dependencies", "stale-issue-locks"];
 const company = JSON.stringify({ companyId: "company-1" });
@@ -21,6 +21,13 @@ describe("run dispatch notifications", () => {
       ["native-process-sessions", company], ["execution-replacement", company], ["queued-run-dispatch", company],
     ]);
     expect(signals.filter(([queue]) => TASK_QUEUES.includes(queue))).toEqual([]);
+  });
+
+  // APP-6399: resuming a paused agent must deliver the issue_blocker_cancelled
+  // wakes held back while it was paused, without waiting for another write.
+  it("wakes the cancelled-blockers queue for the company on an agent status change", async () => {
+    await notifyAgentStatusDispatch({}, { companyId: "company-1", agentId: "agent-1" });
+    expect(signals).toContainEqual(["cancelled-blockers", company]);
   });
 
   it("still wakes every task queue with the company hint for a company run dispatch", async () => {

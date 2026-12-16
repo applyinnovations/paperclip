@@ -13,6 +13,10 @@
  * - an agent assignee that takes wakes is woken with the dependent's id, the
  *   cancelled blocker and the remaining blockers. Admission is once per key
  *   under the dependent's row lock, so a repeated sweep never wakes twice.
+ *   An agent that is paused (or otherwise not invokable) at notice time is
+ *   woken once it can be: the sweep keeps matching a noticed dependent whose
+ *   current agent assignee is invokable and has no wake row for the key
+ *   (APP-6399). Resuming an agent notifies this queue (agent-lifecycle.ts).
  * A user-owned or unassigned dependent gets an Inbox card instead
  * (`attention.ts`); the card is derived from the same state.
  *
@@ -20,7 +24,7 @@
  * (issue route, issues service, plugin host, native runtime, tree cancel) is
  * covered, within the worker's reconstruction interval at the latest.
  */
-import { and, eq, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { activityLog, agents, agentWakeupRequests, issueRelations, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_CANCELLED_WAKE_REASON, type IssueBlockerCancelledWakeContext } from "@paperclipai/shared";
@@ -43,8 +47,15 @@ import { logger } from "../../middleware/logger.js";
 export const BLOCKER_CANCELLED_WAKEABLE_STATUSES = ["todo", "in_progress", "in_review", "blocked"];
 const NON_INVOKABLE_AGENT_STATUSES = ["paused", "terminated", "pending_approval"];
 const MAX_NOTICES_PER_PASS = 200;
-/** A noticed wake that did not reach the queue is retried for this long. */
-const WAKE_RETRY_WINDOW_MS = 60 * 60_000;
+/**
+ * A noticed wake that did not reach the queue is retried for this long after
+ * the notice. It bounds retries of a wake the queue keeps refusing; a paused
+ * agent is not retried at all (it is filtered out) until it is resumed, which
+ * on 2026-12-13 took 9.5 hours (APP-6399).
+ */
+const WAKE_RETRY_WINDOW_MS = 7 * 24 * 60 * 60_000;
+/** A wake the queue deferred (returned no request) is tried again after this. */
+export const BLOCKER_CANCELLED_WAKE_RETRY_MS = 5 * 60_000;
 const ACTOR_ID = "issue-blocker-cancelled";
 
 export type BlockerCancelledWakeup = (agentId: string, input: {
@@ -95,11 +106,18 @@ async function readPending(db: Db, opts: { companyId?: string | null; cancelledI
       isNull(issues.hiddenAt),
       or(
         sql`not exists (${notice})`,
-        // Noticed with an agent to wake, but no wake row with this key yet.
-        sql`exists (${notice} and notice.details->>'wakeAgentId' is not null
-          and notice.created_at > ${new Date(Date.now() - WAKE_RETRY_WINDOW_MS).toISOString()}::timestamptz)
-          and not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRelations.companyId}
+        // Noticed, no wake row with this key yet, and the dependent's current
+        // agent assignee can be woken now. Whether that agent could be woken at
+        // notice time does not matter: one paused then is woken once resumed.
+        and(
+          inArray(issues.status, BLOCKER_CANCELLED_WAKEABLE_STATUSES),
+          sql`exists (select 1 from ${agents} wake_owner where wake_owner.id = ${issues.assigneeAgentId}
+            and wake_owner.company_id = ${issueRelations.companyId}
+            and wake_owner.status not in (${sql.join(NON_INVOKABLE_AGENT_STATUSES.map(status => sql`${status}`), sql`, `)}))`,
+          sql`exists (${notice} and notice.created_at > ${new Date(Date.now() - WAKE_RETRY_WINDOW_MS).toISOString()}::timestamptz)`,
+          sql`not exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRelations.companyId}
             and w.idempotency_key = ${key})`,
+        ),
       ),
     ))
     .orderBy(issueRelations.id)
@@ -110,21 +128,23 @@ type PendingRow = Awaited<ReturnType<typeof readPending>>[number];
 
 export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup: BlockerCancelledWakeup,
   opts: { companyId?: string | null; cancelledIssueId?: string | null; maxNotices?: number } = {}) {
-  const result = { notices: 0, woken: 0, deferred: 0, failed: 0, more: false };
+  const result = { notices: 0, woken: 0, deferred: 0, failed: 0, more: false, retryAt: null as number | null };
   const maxNotices = opts.maxNotices ?? MAX_NOTICES_PER_PASS;
   const pending = await readPending(db, opts, maxNotices);
   result.more = pending.length >= maxNotices;
   if (pending.length === 0) return result;
   const issuesSvc = issueService(db);
   const access = authorizationService(db);
-  const agentAcceptsWakes = new Map<string, boolean>();
-  const acceptsWakes = async (agentId: string) => {
-    if (!agentAcceptsWakes.has(agentId)) {
+  /** Why an agent cannot be woken now, or null when it can. */
+  const agentWakeBlock = new Map<string, "agent_missing" | "agent_not_invokable" | "agent_takes_no_wakes" | null>();
+  const wakeBlockOf = async (agentId: string) => {
+    if (!agentWakeBlock.has(agentId)) {
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
-      agentAcceptsWakes.set(agentId, Boolean(agent) && !NON_INVOKABLE_AGENT_STATUSES.includes(agent!.status)
-        && parseHeartbeatPolicy(agent!).wakeOnDemand);
+      agentWakeBlock.set(agentId, !agent ? "agent_missing"
+        : NON_INVOKABLE_AGENT_STATUSES.includes(agent.status) ? "agent_not_invokable"
+        : !parseHeartbeatPolicy(agent).wakeOnDemand ? "agent_takes_no_wakes" : null);
     }
-    return agentAcceptsWakes.get(agentId)!;
+    return agentWakeBlock.get(agentId)!;
   };
   const agentCanReadBlocker = async (agentId: string, row: PendingRow) => (await access.decide({
     actor: { type: "agent", agentId, companyId: row.companyId, onBehalfOfUserId: row.responsibleUserId },
@@ -139,8 +159,9 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
       const blockerIssueIds = (await db.select({ id: issueRelations.issueId }).from(issueRelations).where(and(
         eq(issueRelations.companyId, row.companyId), eq(issueRelations.type, "blocks"),
         eq(issueRelations.relatedIssueId, row.dependentId)))).map(edge => edge.id).sort();
-      const wakeAgentId = row.assigneeAgentId && BLOCKER_CANCELLED_WAKEABLE_STATUSES.includes(row.dependentStatus)
-        && await acceptsWakes(row.assigneeAgentId) ? row.assigneeAgentId : null;
+      const wakeable = Boolean(row.assigneeAgentId) && BLOCKER_CANCELLED_WAKEABLE_STATUSES.includes(row.dependentStatus);
+      const wakeBlock = wakeable ? await wakeBlockOf(row.assigneeAgentId!) : null;
+      const wakeAgentId = wakeable && !wakeBlock ? row.assigneeAgentId : null;
 
       if (!row.noticed) {
         const publications: ActivityPublication[] = [];
@@ -173,6 +194,8 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
             agentId: wakeAgentId, details: {
               key: row.key, cancelledBlockerIssueId: row.blockerId, cancelledBlockerIdentifier: openToCompany ? row.blockerIdentifier : null,
               cancelledBlockerStatusVersion: row.blockerStatusVersion, blockerIssueIds, wakeAgentId,
+              // The agent owner could not be woken at notice time; the sweep wakes it once it can.
+              ...(wakeBlock ? { wakeDeferredReason: wakeBlock } : {}),
               ownerKind: row.assigneeAgentId ? "agent" : row.assigneeUserId ? "user" : "unassigned",
             },
           }, publications);
@@ -181,6 +204,13 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
         for (const publication of publications) publishActivity(publication);
         if (!posted) continue;
         result.notices += 1;
+        if (wakeBlock) {
+          // Logged once, at notice time. The agent's resume or reconfiguration
+          // notifies this queue, and the next pass wakes it.
+          logger.warn({ companyId: row.companyId, dependentId: row.dependentId, cancelledBlockerIssueId: row.blockerId,
+            agentId: row.assigneeAgentId, reason: wakeBlock },
+          "cancelled blocker wake deferred: the dependent's agent cannot be woken now");
+        }
       }
 
       if (!wakeAgentId) continue;
@@ -206,13 +236,23 @@ export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup:
           oncePerIdempotencyKey: true },
       });
       if (wake) result.woken += 1;
-      else result.deferred += 1;
+      else {
+        result.deferred += 1;
+        logger.warn({ companyId: row.companyId, dependentId: row.dependentId, cancelledBlockerIssueId: row.blockerId,
+          agentId: wakeAgentId, reason: "wake_not_admitted", retryInMs: BLOCKER_CANCELLED_WAKE_RETRY_MS },
+        "cancelled blocker wake deferred: the wake queue admitted no request");
+      }
     } catch (err) {
       // The next pass retries: the notice or the wake row is still missing.
-      logger.warn({ err, companyId: row.companyId, issueId: row.dependentId, cancelledBlockerIssueId: row.blockerId },
+      logger.warn({ err, companyId: row.companyId, dependentId: row.dependentId, cancelledBlockerIssueId: row.blockerId,
+        reason: "notify_failed" },
         "failed to notify the owner of an issue whose blocker was cancelled");
       result.failed += 1;
     }
   }
+  // A capped pass that changed nothing would only find the same rows again.
+  if (result.notices === 0 && result.woken === 0) result.more = false;
+  // A deferred wake is tried again without waiting for another write.
+  if (result.deferred > 0) result.retryAt = Date.now() + BLOCKER_CANCELLED_WAKE_RETRY_MS;
   return result;
 }

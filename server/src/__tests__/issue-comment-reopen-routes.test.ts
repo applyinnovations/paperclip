@@ -2125,6 +2125,61 @@ describe("issue comment reopen routes", () => {
     expect(patch.status).toBe("todo");
   });
 
+  // APP-6399: an owner or the Flow Coordinator clearing or re-pointing a
+  // cancelled blocker and moving the issue to todo in one PATCH got 409,
+  // because the resume guards read the blockers being replaced.
+  describe("clearing or replacing blockers and resuming in one PATCH", () => {
+    const cancelledBlockerId = "33333333-3333-4333-8333-333333333331";
+    const doneBlockerId = "33333333-3333-4333-8333-333333333332";
+    const peerAgentId = "44444444-4444-4444-8444-444444444444";
+    beforeEach(() => {
+      mockIssueService.getById.mockResolvedValue(makeIssue("blocked"));
+      mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+      // Stored: one cancelled blocker. The request's own blockers are all done.
+      mockIssueService.getDependencyReadiness.mockImplementation(async (_id: string, _db?: unknown,
+        options: { blockerIssueIds?: string[] } = {}) => options.blockerIssueIds
+        ? { issueId: "11111111-1111-4111-8111-111111111111", blockerIssueIds: options.blockerIssueIds,
+            unresolvedBlockerIssueIds: [], unresolvedBlockerCount: 0, pendingFinalizeBlockerIssueIds: [],
+            cancelledBlockerIssueIds: [], allBlockersDone: true, isDependencyReady: true, missingBlockerIssueIds: [] }
+        : { issueId: "11111111-1111-4111-8111-111111111111", blockerIssueIds: [cancelledBlockerId],
+            unresolvedBlockerIssueIds: [cancelledBlockerId], unresolvedBlockerCount: 1, pendingFinalizeBlockerIssueIds: [],
+            cancelledBlockerIssueIds: [cancelledBlockerId], allBlockersDone: false, isDependencyReady: false });
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(makeIssue("blocked"), patch));
+      // The Flow Coordinator writes another agent's issue through the shared visible-issue write rule.
+      mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
+        allowed: input.action !== "tasks:manage_active_checkouts",
+        action: input.action,
+        reason: input.action === "issue:comment" || input.action === "issue:mutate"
+          ? "allow_visible_issue_write" : "deny_missing_grant",
+        explanation: "Allowed by the shared visible-issue write rule.",
+      }));
+    });
+
+    const cases = [
+      ["the owner", "22222222-2222-4222-8222-222222222222", [] as string[]],
+      ["a peer agent", peerAgentId, [] as string[]],
+      ["the owner re-pointing to a done blocker", "22222222-2222-4222-8222-222222222222", [doneBlockerId]],
+    ] as const;
+    for (const [who, agentId, blockedByIssueIds] of cases) {
+      for (const resume of [false, true]) {
+        it(`moves the issue to todo in one write for ${who}${resume ? " with resume: true" : ""}`, async () => {
+          const res = await request(await installActor(createApp(), agentActor(agentId)))
+            .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+            .send({ blockedByIssueIds, status: "todo", comment: "Cancelled blocker cleared; continuing.",
+              ...(resume ? { resume: true } : {}) });
+
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+          expect(mockIssueService.update).toHaveBeenCalledTimes(1);
+          expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({ status: "todo", blockedByIssueIds });
+          expect(mockIssueService.getDependencyReadiness).toHaveBeenCalledWith(
+            "11111111-1111-4111-8111-111111111111", undefined, { blockerIssueIds: blockedByIssueIds });
+          expect(mockIssueService.getDependencyReadiness).not.toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111");
+        });
+      }
+    }
+  });
+
   it("does not implicitly reopen closed issues via POST comments when no agent is assigned", async () => {
     mockIssueService.getById.mockResolvedValue({
       ...makeIssue("done"),

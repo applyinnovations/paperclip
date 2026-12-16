@@ -7694,6 +7694,16 @@ export function issueRoutes(
     return false;
   }
 
+  /** Dependency readiness for a resume: the request's own blockers when it sets them, else the stored ones. */
+  function readResumeDependencyReadiness(
+    issue: { id: string },
+    candidateBlockedByIssueIds: readonly string[] | undefined,
+  ) {
+    return candidateBlockedByIssueIds
+      ? svc.getDependencyReadiness(issue.id, undefined, { blockerIssueIds: candidateBlockedByIssueIds })
+      : svc.getDependencyReadiness(issue.id);
+  }
+
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
@@ -7707,6 +7717,12 @@ export function issueRoutes(
        * decide (APP-1133). Resuming still needs a re-point or clear first.
        */
       closing?: boolean;
+      /**
+       * The blockers the same request sets (`blockedByIssueIds`). A request
+       * that clears or replaces blockers and moves the issue on in one write
+       * is judged by the blockers it sets, not the ones it replaces (APP-6399).
+       */
+      candidateBlockedByIssueIds?: readonly string[];
     } = {},
   ) {
     if (
@@ -7755,7 +7771,7 @@ export function issueRoutes(
     }
 
     if (issue.status === "blocked") {
-      const readiness = await svc.getDependencyReadiness(issue.id);
+      const readiness = await readResumeDependencyReadiness(issue, options.candidateBlockedByIssueIds);
       const cancelledBlockerIds = new Set(readiness.cancelledBlockerIssueIds ?? []);
       const unresolvedBlockerIds = readiness.unresolvedBlockerIssueIds ?? [];
       const onlyCancelledBlockersRemain = unresolvedBlockerIds.length > 0
@@ -16260,10 +16276,16 @@ export function issueRoutes(
       ) {
         return;
       }
+      // A request that sets blockers is judged by them, not the stored ones,
+      // so clearing or replacing a blocker and resuming is one write (APP-6399).
+      const candidateBlockedByIssueIds = Array.isArray(req.body.blockedByIssueIds)
+        ? (req.body.blockedByIssueIds as string[])
+        : undefined;
       if (
         resumeRequested === true &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
           resumeIntent: true,
+          candidateBlockedByIssueIds,
         }))
       )
         return;
@@ -16277,7 +16299,7 @@ export function issueRoutes(
         req.actor.type === "agent" &&
         reopenRequested === true
       ) {
-        if (!(await assertExplicitResumeIntentAllowed(req, res, existing)))
+        if (!(await assertExplicitResumeIntentAllowed(req, res, existing, { candidateBlockedByIssueIds })))
           return;
       }
       await assertIssueEnvironmentSelection(
@@ -16330,6 +16352,7 @@ export function issueRoutes(
         agentStatusTransitionRequiresResumeAuthority &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
           closing: isClosedIssueStatus(updateFields.status as string),
+          candidateBlockedByIssueIds,
         }))
       ) {
         return;
@@ -16381,7 +16404,7 @@ export function issueRoutes(
         : null;
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
-          ? (await svc.getDependencyReadiness(existing.id))
+          ? (await readResumeDependencyReadiness(existing, candidateBlockedByIssueIds))
               .unresolvedBlockerCount > 0
           : false;
       if (
