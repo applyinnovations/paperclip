@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
@@ -86,7 +86,14 @@ export async function rehomeStrandedLegacyWorkspaceTasks(db: Db, wake: RehomeWak
 }
 
 /** Which recovery pass owes a wake: the evidence key it records it under, and how the woken run starts. */
-export type PendingRecoveryWake = { key: string; actorId: string; forceFreshSession: boolean };
+export type PendingRecoveryWake = {
+  key: string;
+  actorId: string;
+  forceFreshSession: boolean;
+  allowReview?: boolean;
+  priorityOrder?: boolean;
+  readyAt?: SQL;
+};
 // A session saved in the shared workspace never resumes in the new one.
 const REHOME_WAKE: PendingRecoveryWake = { key: "legacyWorkspaceRehome", actorId: "legacy-workspace-rehome", forceFreshSession: true };
 
@@ -100,24 +107,29 @@ const wakeRetryAt = (key: string) => sql`coalesce(${wakeField(key, "wakeRetryAt"
  */
 export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, scope: { companyId?: string; issueId?: string },
   kind: PendingRecoveryWake) {
+  const due = kind.readyAt ? sql`greatest(${kind.readyAt}, ${wakeRetryAt(kind.key)})` : wakeRetryAt(kind.key);
   const pendingIn = and(
+    kind.readyAt ? sql`${kind.readyAt} is not null` : undefined,
     scope.companyId ? eq(issueRecoveryActions.companyId, scope.companyId) : undefined,
     scope.issueId ? eq(issueRecoveryActions.sourceIssueId, scope.issueId) : undefined,
     eq(issueRecoveryActions.kind, STRANDED_KIND), eq(issueRecoveryActions.status, "resolved"),
     sql`${wakeField(kind.key, "wake")} = 'pending'`);
   const pending = await db.select({ actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
-    issueId: issueRecoveryActions.sourceIssueId, agentId: issues.assigneeAgentId,
+    issueId: issueRecoveryActions.sourceIssueId, agentId: kind.allowReview ? issueRecoveryActions.returnOwnerAgentId : issues.assigneeAgentId,
     wakeFailures: sql<number>`coalesce(${wakeField(kind.key, "wakeFailures")}::int, 0)`,
   }).from(issueRecoveryActions)
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
     // A wake that was refused waits for its retry time, so it cannot hold up the others.
-    .where(and(pendingIn, sql`${wakeRetryAt(kind.key)} <= ${Date.now()}::bigint`))
-    .orderBy(wakeRetryAt(kind.key), issueRecoveryActions.id).limit(PAGE_SIZE);
+    .where(and(pendingIn, sql`${due} <= ${Date.now()}::bigint`))
+    .orderBy(wakeRetryAt(kind.key), ...(kind.priorityOrder
+      ? [sql`case ${issues.priority} when 'critical' then 0 when 'high' then 1 when 'medium' then 2 else 3 end`]
+      : []), issueRecoveryActions.id).limit(PAGE_SIZE);
   for (const row of pending) {
     // A task that changed since the settlement no longer owes this wake.
     const [task] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.issueId)));
-    const owed = task?.status === "todo" && Boolean(task.assigneeAgentId) && task.assigneeAgentId === row.agentId;
+    const owed = (task?.status === "todo" || (kind.allowReview && task?.status === "in_review"))
+      && Boolean(task.assigneeAgentId) && task.assigneeAgentId === row.agentId;
     // The wake's identity is its recovery action: a run already created for it
     // (a crash after the wake committed, before this record changed) is the
     // delivery, so the continuation never runs twice.
@@ -137,6 +149,13 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
     try {
       // Only a created run settles the wake; a refusal (for example a paused
       // company or disabled on-demand wakes) returns null and is retried.
+      // Another acquisition can trip the circuit during delivery of this page.
+      if (!accepted && kind.readyAt) {
+        const [ready] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+          .where(and(pendingIn, eq(issueRecoveryActions.companyId, row.companyId), eq(issueRecoveryActions.id, row.actionId),
+            sql`${due} <= ${Date.now()}::bigint`));
+        if (!ready) continue;
+      }
       if (!accepted) accepted = Boolean(await wake(row.agentId!, {
         source: "automation", triggerDetail: "system", reason: "issue_recovery_action_restored",
         payload: { issueId: row.issueId, recoveryActionId: row.actionId, mutation: "recovery_action_resolution" },
@@ -144,7 +163,7 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
         contextSnapshot: { issueId: row.issueId, taskId: row.issueId, wakeReason: "issue_recovery_action_restored",
           source: "issue.recovery_action_resolution", recoveryActionId: row.actionId,
           ...(kind.forceFreshSession ? { forceFreshSession: true } : {}) },
-        issueStateGuard: { statuses: ["todo"], assigneeAgentId: row.agentId! },
+        issueStateGuard: { statuses: [task!.status], assigneeAgentId: row.agentId! },
       }));
     } catch (error) {
       logger.warn({ err: error, issueId: row.issueId }, "Recovery wake failed; it stays pending");
@@ -163,7 +182,7 @@ export async function deliverPendingRecoveryWakes(db: Db, wake: RehomeWakeup, sc
       array[${kind.key}::text, 'wakeFailures'], ${JSON.stringify(failures)}::jsonb),
       array[${kind.key}::text, 'wakeRetryAt'], ${JSON.stringify(retryAt)}::jsonb)` }).where(owner);
   }
-  const [next] = await db.select({ at: sql<string>`min(${wakeRetryAt(kind.key)})` }).from(issueRecoveryActions).where(pendingIn);
+  const [next] = await db.select({ at: sql<string>`min(${due})` }).from(issueRecoveryActions).where(pendingIn);
   return next?.at === null || next?.at === undefined ? null : Math.max(Number(next.at), Date.now());
 }
 

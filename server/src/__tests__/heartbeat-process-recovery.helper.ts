@@ -6305,7 +6305,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     const leaseRecordQueryFailure: LeaseFault = input => leaseFaultError("database",
       { companyId: input.companyId, environmentId: input.environment.id, heartbeatRunId: input.heartbeatRunId! });
 
-    function failLeaseAcquisition(times: number, fault: LeaseFault = daytonaCreate502) {
+    function failLeaseAcquisition(times: number, fault: LeaseFault = daytonaCreate502, beforeRefusal?: () => Promise<void>) {
       let remaining = times;
       const acquisitions = { refused: 0, delegated: 0 };
       const originalFactory = environmentOrchestrator.environmentRunOrchestrator;
@@ -6315,6 +6315,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           if (remaining > 0) {
             remaining -= 1;
             acquisitions.refused += 1;
+            await beforeRefusal?.();
             throw fault(input);
           }
           acquisitions.delegated += 1;
@@ -6538,6 +6539,56 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
         expect(await waitForValue(async () => (await runsFor(agentId)).find(run => run.status === "succeeded") ?? null, 10_000))
           .not.toBeNull();
         expect(lease.acquisitions.delegated).toBe(1);
+      } finally {
+        lease.restore();
+        mockAdapterExecute.mockClear();
+      }
+    }, 90_000);
+
+    it("records a fresh provider hold after a retry exhausts the wait again", async () => {
+      const { companyId, agentId, issueId } = await seedQueuedIssueRunFixture();
+      let retainBlock = false;
+      const lease = failLeaseAcquisition(100, daytonaAcquisitionDeadline, async () => {
+        if (retainBlock) await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+      });
+      try {
+        const heartbeat = heartbeatService(db);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        for (let attempt = 0; attempt < BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS; attempt += 1) {
+          await promoteLatestScheduledRetry(heartbeat, agentId);
+        }
+        await expireProviderWait(agentId);
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const exhausted = await runsFor(agentId);
+        expect(exhausted.map(run => run.errorCode)).toEqual(
+          Array(BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS + 2).fill("environment_provider_unavailable"));
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+
+        await waitForValue(async () => {
+          const [row] = await db.select().from(issues).where(eq(issues.id, issueId));
+          return row?.status === "blocked" ? row : null;
+        });
+        const [first] = await selectRecoveryActionsForIssue(issueId);
+        await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+          .where(eq(issueRecoveryActions.id, first.id));
+        const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "responsible-user",
+          idempotencyKey: randomUUID(), observedRunId: exhausted.at(-1)!.id });
+        expect(receipt.accepted).toBe(true);
+        await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+        await heartbeat.drainActiveRunExecutions();
+        for (let attempt = 0; attempt < BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS; attempt += 1) {
+          await promoteLatestScheduledRetry(heartbeat, agentId);
+        }
+        await expireProviderWait(agentId);
+        // A recovery retry can retain the original block through its final probe.
+        retainBlock = true;
+        await promoteLatestScheduledRetry(heartbeat, agentId);
+        const latest = (await runsFor(agentId)).at(-1)!;
+        expect(latest.errorCode).toBe("environment_provider_unavailable");
+        expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("blocked");
+        expect((await selectRecoveryActionsForIssue(issueId)).filter(action => action.status === "active"))
+          .toMatchObject([{ ownerType: "system", cause: "environment_provider_unavailable", evidence: { latestRunId: latest.id } }]);
       } finally {
         lease.restore();
         mockAdapterExecute.mockClear();

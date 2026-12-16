@@ -1,3 +1,4 @@
+import { pendingProviderWake } from "./provider-lease-signal.js";
 /**
  * Wake the issues waiting on a stalled one (`issue_blocker_stalled`).
  *
@@ -103,6 +104,7 @@ export function recoveryActionSweepCondition() {
     // Likewise a task continued once its workspace's writer let go.
     and(eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.evidence}#>>'{releasedWorkspaceWriter,wake}' = 'pending'`),
+    pendingProviderWake,
   )!;
 }
 

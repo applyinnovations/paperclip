@@ -23,6 +23,7 @@ import { and, eq } from "drizzle-orm";
 import { remoteExecutionHasReleased } from "./remote-execution-termination.js";
 import { remoteRecoveryLeaseMismatch, type RemoteRecoveryLeaseMismatchField } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
+import { recordProviderLease } from "./recovery/provider-lease-signal.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -256,7 +257,9 @@ export function environmentRunOrchestrator(
       // Restart-chaos EP1 only; disarmed (always in production) this is one null check.
       injectLeaseAcquisitionFault({ companyId: input.companyId, environmentId: input.environment.id,
         heartbeatRunId: input.heartbeatRunId, issueId: input.issueId });
-      return await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
+      const lease = await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
+      await recordProviderLease(db, input.companyId, input.environment.id, true);
+      return lease;
     } catch (err) {
       // Lease acquisition precedes any provider work, so a failure without a
       // definite non-transient status (HTTP 5xx/429, errno, acquisition
@@ -265,6 +268,8 @@ export function environmentRunOrchestrator(
       // stopped-worker refusals keep their own, more specific classifications.
       const transient = findReusableSandboxResumeError(err) || findPluginWorkerUnavailableError(err)
         ? null : readTransientLeaseAcquisitionFailure(err, { id: input.heartbeatRunId, companyId: input.companyId });
+      if (transient || err instanceof EnvironmentProviderUnavailableError || (err as { code?: unknown } | null)?.code === "provider_timeout")
+        await recordProviderLease(db, input.companyId, input.environment.id, false);
       throw new EnvironmentRunError(
         "lease_acquire_failed",
         `Failed to acquire lease for environment "${input.environment.name}" (${input.environment.driver}): ${err instanceof Error ? err.message : String(err)}`,

@@ -1,3 +1,5 @@
+import { recoverProviderHolds } from "./provider-recovery.js";
+import { pendingProviderWake, watchProviderHolds } from "./provider-lease-signal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeStrandedTerminalBlocker, type TerminalBlockerAutoWakeup } from "./terminal-blocker-auto-wake.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -3029,7 +3031,37 @@ export function recoveryService(
     };
   }
 
+  // Release handles open assignments. A retry can instead finish while its
+  // source is still blocked, outside both release and the assignment sweep.
+  async function repairProviderWaitHold(issueId: string, run: typeof heartbeatRuns.$inferSelect) {
+    if (!isPreDispatchEnvironmentProviderFailure(run)) return;
+    await db.transaction(async tx => {
+      const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId),
+        eq(issues.id, issueId))).for("update");
+      if (!issue || issue.status !== "blocked" || issue.hiddenAt || issue.assigneeUserId
+          || issue.assigneeAgentId !== run.agentId || issue.unblockDescriptor || issue.executionRunId) return;
+      const actions = issueRecoveryActionService(tx);
+      if (await actions.getActiveForIssue(run.companyId, issueId)) return;
+      const [latest] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), or(eq(heartbeatRuns.issueId, issueId),
+          eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`)))
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (latest?.id !== run.id) return;
+      const [prior] = await tx.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId)))
+        .orderBy(desc(issueRecoveryActions.createdAt)).limit(1);
+      if (prior?.status !== "resolved" || prior.cause !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+          || prior.evidence.latestRunId === run.id) return;
+      const action = await ensureSourceScopedStrandedRecoveryAction({ issue, latestRun: run, createOnly: true,
+        previousStatus: prior.evidence.previousStatus === "in_review" ? "in_review" : "todo" }, tx);
+      await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "task-recovery",
+        action: "issue.provider_wait_exhausted", entityType: "issue", entityId: issueId, runId: run.id,
+        details: { recoveryActionId: action.id } });
+    });
+  }
+
   async function ensureSourceScopedStrandedRecoveryAction(input: {
+    createOnly?: boolean;
     issue: RecoveryIssue;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
@@ -3060,6 +3092,7 @@ export function recoveryService(
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
+      createOnly: input.createOnly,
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
       recoveryIssueId: runtimeRecovery?.issue.recoveryIssue.id ?? null,
@@ -3135,7 +3168,7 @@ export function recoveryService(
             : recoveryCause === "provider_quota"
               ? "The AI provider's usage limit was reached. The same agent continues the task once the limit resets."
               : isEnvironmentProviderWait
-              ? "The sandbox service was unavailable, so no agent work started. Press Retry once it is available again."
+              ? "No agent work started. Paperclip continues the task when the sandbox service recovers. You can also press Retry."
               : recoveryCause === "codex_output_inactivity_monitor"
                 ? "The agent stopped responding, so this attempt was ended. Press Retry to start it again from the saved work."
                 : recoveryCause === "workspace_validation_failed"
@@ -3205,6 +3238,7 @@ export function recoveryService(
       lastAttemptAt: now,
     });
 
+    if (isEnvironmentProviderWait) watchProviderHolds(db, input.issue.companyId, true);
     return action;
   }
 
@@ -4115,9 +4149,10 @@ export function recoveryService(
           eq(issues.companyId, issueRecoveryActions.companyId),
         ),
       )
-      .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      .where(and(or(inArray(issueRecoveryActions.status, ["active", "escalated"]), pendingProviderWake),
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
 
+    const providerRetryAt = await recoverProviderHolds(db, deps.enqueueWakeup, opts?.companyId, rows);
     let sourceBlockRetryAt: number | null = null;
     const result = {
       requeued: 0,
@@ -4127,6 +4162,7 @@ export function recoveryService(
       issueIds: [] as string[],
     };
     for (const { action, issue } of rows) {
+      if (action.status === "resolved") continue;
       // Only the board's stop confirmation, or the resource's own release, settles this request:
       // the reserved resource stays reserved however the task ends.
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
@@ -4306,7 +4342,7 @@ export function recoveryService(
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
-    const retryAts = [stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
+    const retryAts = [providerRetryAt, stalls.retryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
     return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
@@ -8093,6 +8129,7 @@ export function recoveryService(
     buildRunOutputSilence,
     buildRunOutputSilences,
     escalateStrandedRecoveryIssueInPlace,
+    repairProviderWaitHold,
     escalateStrandedAssignedIssue,
     recordWatchdogDecision,
     scanSilentActiveRuns,

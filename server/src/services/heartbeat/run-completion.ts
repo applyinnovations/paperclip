@@ -132,7 +132,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
   Pick<HeartbeatRetryDependencies, "finalizeAgentStatus">,
   Pick<ReturnType<typeof createHeartbeatQueue>, "enqueueWakeup"> {
   issuesSvc: Pick<ReturnType<typeof issueService>, "addComment">;
-  recovery: Pick<ReturnType<typeof recoveryService>, "reconcileLegacyContinuation" | "reconcileResolvedDependencyWakeBackstop">;
+  recovery: Pick<ReturnType<typeof recoveryService>, "repairProviderWaitHold" | "reconcileLegacyContinuation" | "reconcileResolvedDependencyWakeBackstop">;
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
   runLogStore: Pick<ReturnType<typeof getRunLogStore>, "finalize">;
@@ -2159,6 +2159,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "failed to release issue execution after heartbeat setup failure",
         );
       });
+      if (setupFailureIssueId && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+          && storageWait?.outcome === "retry_exhausted") {
+        await recovery.repairProviderWaitHold(setupFailureIssueId, livenessRun);
+      }
       await handleIssueReviewPathDisposition(livenessRun).catch(
         (reviewPathError) => {
           logger.error(

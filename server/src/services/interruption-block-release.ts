@@ -46,7 +46,7 @@ async function blockEntryNear(db: Db, task: Task, blockedAt: number): Promise<Bl
   return entry;
 }
 
-async function latestBlockEntry(db: Db, task: Task): Promise<BlockEntry | undefined> {
+export async function latestBlockEntry(db: Db, task: Task): Promise<BlockEntry | undefined> {
   const blockedAt = task.blockedTransitionAt?.getTime();
   const near = blockedAt === undefined ? undefined : await blockEntryNear(db, task, blockedAt);
   if (near) return near;

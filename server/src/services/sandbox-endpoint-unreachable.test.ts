@@ -231,6 +231,7 @@ function completionDeps(db: Db): HeartbeatRunCompletionDependencies {
     enqueueWakeup: vi.fn(),
     issuesSvc: { addComment: vi.fn() },
     recovery: {
+      repairProviderWaitHold: vi.fn(),
       reconcileLegacyContinuation: vi.fn(),
       reconcileResolvedDependencyWakeBackstop: vi.fn(),
     },
