@@ -1,6 +1,6 @@
-# Requested-file heuristic: ignore "build issue", "N-file" modifiers and dash clauses
+# Requested-file heuristic: ignore "build issue", "N-file" modifiers, dash clauses and tool-purpose clauses
 
-- Branch: `APP-6805-paperclip-avoid-false-positive-file-deliverable-requirement-on-noun-modifier-build-issue-n-file-prose` ([#386](https://github.com/applyinnovations/paperclip/pull/386))
+- Branch: `APP-6805-paperclip-avoid-false-positive-file-deliverable-requirement-on-noun-modifier-build-issue-n-file-prose` ([#386](https://github.com/applyinnovations/paperclip/pull/386)), `APP-7606-paperclip-avoid-false-positive-file-deliverable-requirement-on-tool-script-needs-to-write-file-diagnostic-prose`
 - Upstream status: Not yet offered; generic, upstream candidate (the heuristic's file exists upstream)
 - Disposition: upstream-pr — generic false-positive fix in the native requested-file heuristic
 
@@ -11,3 +11,5 @@
 - **Dash clause breaks.** Clauses split only on `;`, `,` and `but`, so a verb before an em dash bound to nouns after it. An em dash (`—`) and a spaced en dash (` – `) now break clauses. An unspaced en dash, as in a range like `1–3`, does not.
 
 Tests (`native-deliverable-feedback.test.ts`): the APP-6796 sentence and brief, with deployment names neutralised; `build issue`/`build pipeline`/`build-job`; `multi-file`/`single-file`; both dash forms. All ten fail before the fix. The new positive controls (`Build a CSV file`, `Create a report file`, `Create a build pipeline config file`, `Export the build log as a file`, `Write a multi-file summary as report.pdf`, a request after a dash) pass, and every existing case is unchanged.
+
+**Tool-purpose clauses (APP-7606).** An escalation brief with no file output (APP-7406) described a script: "`bump_image.py ...` in deployments needs `skopeo inspect` on that digest to write paperclip-image-proof.json, but the runtime gets `denied` ...". `to write <file>` there says what the script does, but the heuristic read it as a request and rejected `done`. `describesToolPurpose` now skips a creation verb reached through `<subject> needs|requires|uses|calls|runs|invokes|executes|relies on|depends on ... to <verb>` (and verbs coordinated with it by `and`/`or`). It still counts when the clause starts with an imperative (`Run the script to write report.json`, `Use the service that requires auth to generate report.json`), when the object is the agent (`The board needs you to write report.json`, `... requires the agent to ...`), or when the subject is a person, the task or a determiner (`my needs`). Tests: the neutralised APP-7406 sentence and brief plus five similar descriptions fail before the fix; nine positive controls pass.

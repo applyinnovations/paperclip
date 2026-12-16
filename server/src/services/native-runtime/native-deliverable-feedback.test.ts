@@ -81,6 +81,16 @@ describe("explicit file output requirements", () => {
     "Write a multi-file summary as report.pdf.",
     "Close the build issue, then create a report file.",
     "Close the build issue — then create a report file.",
+    // APP-7606: imperative or agent-addressed purpose clauses still request a file.
+    "Run the script to write report.json.",
+    "Please write proof.json.",
+    "Generate report.json and attach it.",
+    "Run the script to generate report.csv and attach it.",
+    "Please create out.json.",
+    "Use the service that requires auth to generate report.json.",
+    "The board needs you to write report.json.",
+    "This task requires the agent to write report.json.",
+    "The pipeline requires a token; write manifest.json with the result.",
   ])("recognizes an explicit output request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
@@ -170,6 +180,13 @@ describe("explicit file output requirements", () => {
     "Make the single-file fix and push it.",
     "Prepare the release notes — the CSV export already landed.",
     "Prepare the release notes – the CSV export already landed.",
+    // APP-7606: a tool/script/service described as needing something "to write <file>".
+    "`scripts/bump_image.py app <image>` in deployments needs `skopeo inspect` on that digest to write proof.json, but the runtime gets `denied: unsupported credentials` from the registry (skopeo is only available via nix shell).",
+    "The pipeline requires X to generate manifest.json.",
+    "The service uses Y to write state.json.",
+    "The release job runs the bump script to write image-proof.json.",
+    "The script depends on skopeo to create digest.json and write proof.json.",
+    "The CLI calls the registry API to produce manifest.json.",
   ])("does not require a file for a text or source-review request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });
@@ -185,6 +202,17 @@ describe("explicit file output requirements", () => {
       "### Action",
       "1. Confirm `APP-3537` has no active run and cancel it with a brief closing reason referencing `#353`.",
       "2. Mark this Delivery coordination issue `done`.",
+    ].join("\n");
+    expect(explicitlyRequestsFileOutput(brief)).toBe(false);
+  });
+
+  it("does not require a file for the APP-7406 escalation brief", () => {
+    const brief = [
+      "Escalate the blocked image promotion to the platform owner.",
+      "",
+      "`scripts/bump_image.py app <image>` in deployments needs `skopeo inspect` on that digest to write app-image-proof.json, but the Release Manager runtime gets `denied: unsupported credentials` from the registry (skopeo is only available via nix shell).",
+      "",
+      "Coordinate the credential fix and mark this issue `done` once the owner has picked it up.",
     ].join("\n");
     expect(explicitlyRequestsFileOutput(brief)).toBe(false);
   });
