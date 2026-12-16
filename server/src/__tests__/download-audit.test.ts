@@ -46,6 +46,25 @@ it("reports both tenants even when getAccessibleResource masks a cross-company r
   expect(JSON.stringify(warn.mock.calls)).not.toContain("sensitive-error");
 });
 
+it("starts and stops the audit heartbeat with a numeric interval handle", () => {
+  vi.spyOn(globalThis, "setInterval").mockReturnValueOnce(1 as unknown as ReturnType<typeof setInterval>);
+  const clear = vi.spyOn(globalThis, "clearInterval").mockImplementationOnce(() => {});
+
+  const stop = startDownloadAuditHeartbeat();
+  stop();
+  expect(clear).toHaveBeenCalledExactlyOnceWith(1);
+});
+
+it("unrefs the audit heartbeat so it does not keep Node running", () => {
+  const interval = vi.spyOn(globalThis, "setInterval");
+  const stop = startDownloadAuditHeartbeat();
+  try {
+    expect(interval.mock.results[0].value.hasRef()).toBe(false);
+  } finally {
+    stop();
+  }
+});
+
 it("counts completions and thrown denials once per five-minute window, including idle windows", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   const stop = startDownloadAuditHeartbeat();
