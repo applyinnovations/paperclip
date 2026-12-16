@@ -1,3 +1,4 @@
+import { artifactRecoveryWake } from "./provider-artifact-wait.js";
 import { settleOperatorContainedNativeOwner } from "./native-runtime/native-failed-run-owner-release.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -685,11 +686,12 @@ export async function deliverReconciledExecutions(
         }
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        const artifactWake = artifactRecoveryWake(action);
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
-          reason: "issue_recovery_action_restored",
-          idempotencyKey: `execution-reconciliation:${action.id}`,
+          reason: artifactWake?.reason ?? "issue_recovery_action_restored",
+          idempotencyKey: artifactWake?.idempotencyKey ?? `execution-reconciliation:${action.id}`,
           payload: { issueId: task.id, recoveryActionId: action.id },
           requestedByActorType: "system",
           requestedByActorId: "execution-recovery",
@@ -700,7 +702,7 @@ export async function deliverReconciledExecutions(
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
             forceFreshSession: true,
-            wakeReason: "issue_recovery_action_restored",
+            wakeReason: artifactWake?.reason ?? "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),

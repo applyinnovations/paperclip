@@ -35,6 +35,8 @@ class IntakePushTest(unittest.TestCase):
         # Fork: master behind upstream, xlab at the base plus a patch.
         self.fork = self.dir / "fork.git"
         git(self.dir, "init", "--quiet", "--bare", str(self.fork))
+        # Local receive-pack does not inherit the client’s Git configuration.
+        git(self.fork, "config", "--local", "receive.autoGC", "false")
         git(self.up, "push", "--quiet", str(self.fork), f"{self.base}:refs/heads/master", f"{self.base}:refs/heads/xlab")
         self.plan = self.dir / "plan"
         self.plan.mkdir()

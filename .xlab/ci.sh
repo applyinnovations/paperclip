@@ -782,12 +782,20 @@ run_scoped_static_and_build() {
 
   if $run_static; then
     if [ ${#tc_packages[@]} -gt 0 ]; then
-      if [ "$mode" = parallel ] && [ -n "$server_fast_typecheck_cmd" ]; then
-        local other_tc_filters=() has_server_tc=false pkg
+      local has_server_tc=false pkg
+      for pkg in "${tc_packages[@]}"; do
+        if [ "$pkg" = "@paperclipai/server" ]; then
+          has_server_tc=true
+          break
+        fi
+      done
+      if $has_server_tc && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x .xlab/typecheck_cache.sh ]; then
+        XLAB_TYPECHECK_CACHE_LOCAL_SAVE=0 .xlab/typecheck_cache.sh restore --fallback-ok --base "${diff_base:-HEAD}" || true
+      fi
+      if $has_server_tc && [ -n "$server_fast_typecheck_cmd" ] && [ "$needs_plugin_sdk_deps" = true ] && [ "$needs_runner_ts_deps" = true ] && [ "$needs_runner_rust" != true ]; then
+        local other_tc_filters=()
         for pkg in "${tc_packages[@]}"; do
-          if [ "$pkg" = "@paperclipai/server" ]; then
-            has_server_tc=true
-          else
+          if [ "$pkg" != "@paperclipai/server" ]; then
             other_tc_filters+=(--filter "$pkg")
           fi
         done
@@ -797,14 +805,12 @@ run_scoped_static_and_build() {
             rc=$?; record_static_failure "typecheck" "$rc"; return "$rc"
           }
         fi
-        if $has_server_tc; then
-          step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
-            bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
-            rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
-          }
-        fi
+        step "typecheck @paperclipai/server" env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
+          bash -euo pipefail -c 'cd server && eval "$1"' _ "$server_fast_typecheck_cmd" || {
+          rc=$?; record_static_failure "typecheck @paperclipai/server" "$rc"; return "$rc"
+        }
       else
-        local tc_filters=() pkg
+        local tc_filters=()
         for pkg in "${tc_packages[@]}"; do
           tc_filters+=(--filter "$pkg")
         done
@@ -976,6 +982,9 @@ if [ "$scope" = changed ] && [ "$scope_mode" = scoped ]; then
   done
 else
   if $run_static; then
+    if [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x .xlab/typecheck_cache.sh ]; then
+      XLAB_TYPECHECK_CACHE_LOCAL_SAVE=0 .xlab/typecheck_cache.sh restore --fallback-ok --base "${diff_base:-HEAD}" || true
+    fi
     step typecheck env PAPERCLIP_TYPECHECK_LOW_MEMORY=1 \
       pnpm -r --workspace-concurrency="$workspace_concurrency" typecheck
   fi

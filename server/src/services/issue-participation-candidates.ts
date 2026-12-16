@@ -12,6 +12,7 @@ import {
   directHumanCommentIndexPrefixCondition,
   directHumanCommentPostIndexCondition,
   humanCreatedIssueCondition,
+  inboxActiveForUserCondition,
   pendingUserRequestInteractionCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -431,6 +432,7 @@ export async function selectParticipationCandidates(
       FROM ${issues}
       ${inboxArchivedByUserId ? sql`LEFT JOIN user_archives _mine_arch ON _mine_arch.issue_id = ${issues.id}` : sql``}
       WHERE ${issues.id} = ANY(ARRAY(SELECT id FROM participant_ids))
+        ${inboxArchivedByUserId ? sql`AND ${inboxActiveForUserCondition(companyId, inboxArchivedByUserId)}` : sql``}
         AND ${and(...baseConditions)}
     )
   `;

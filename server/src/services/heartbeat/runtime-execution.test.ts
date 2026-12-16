@@ -30,6 +30,7 @@ import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "..
 import { executePaperclipNativeSession, NativeCancellationPendingRecoveryError, NativeControllerDetachedForRestartError, nativeSessionFailureSourceCode, nativeSessionFailureDisposition } from "../native-runtime/native-session-executor.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
 import { NativeWorkspaceFinalizationBusyError, NativeWorkspaceFinalizationOwnershipLostError } from "../native-runtime/native-workspace-finalization-ownership.js";
+import { WorkspaceLockLeaseLost } from "../native-runtime/native-workspace-lock-keepalive.js";
 import { resumeNativeWorkspaceFinalization } from "../native-runtime/native-workspace-finalizer.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../native-runtime/runtime-mode.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
@@ -623,6 +624,104 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       expect(revokeHeartbeatRunGatewayTokens).not.toHaveBeenCalled();
       expect(input.instructions.releaseInstructionCopy).toHaveBeenCalledOnce();
     } else expectCleanup(input);
+  });
+
+  it("counts live-heartbeat hold_deadline ownership loss toward bounded workspace finalization retries", async () => {
+    const { input, run } = await fixture(true);
+    const issue = input.task.issueRef!;
+    const workspaceId = randomUUID();
+    const storage = await createPluginWorkspaceFixture(db, input.agent.companyId);
+    const binding = {
+      pluginId: storage.pluginId,
+      projectId: storage.input.projectId,
+      executionWorkspaceId: workspaceId,
+      projectWorkspaceId: storage.input.projectWorkspaceId,
+      sourceRevision: "revision",
+      workspaceRef: "provider:hold-deadline-live",
+    };
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId: input.agent.companyId,
+      projectId: binding.projectId,
+      projectWorkspaceId: binding.projectWorkspaceId,
+      sourceIssueId: issue.id,
+      name: "Live hold-deadline workspace",
+      providerType: "plugin",
+      providerRef: binding.workspaceRef,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      branchName: "task-branch",
+      metadata: { workspaceProvider: binding },
+    }).returning();
+    input.workspace.persistedExecutionWorkspace = workspace;
+    await input.workspace.workspaceOperationRecorder.attachExecutionWorkspaceId(workspace.id);
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: run.companyId,
+      issueId: issue.id,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "runtime-execution-test-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { objective: "Live hold deadline" },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    const [updatedRun] = await db.update(heartbeatRuns).set({
+      nativeIssueId: issue.id,
+      completionContractId: contractId,
+      completionContractSha256: `contract-${contractId}`,
+      contextSnapshot: { issueId: issue.id },
+      resultJson: { prpRunTerminalState: "succeeded" },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    input.run = updatedRun;
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: run.companyId,
+      issueId: issue.id,
+      runId: run.id,
+      turnId: "turn-1",
+      completionContractId: contractId,
+      schemaStatus: "accepted",
+      resultJson: {
+        result: { kind: "finish", summary: "Done", evidence: [] },
+        terminal: { state: "succeeded" },
+      },
+      canonicalSha256: `sha256:canonical-${resultId}`,
+      serverFingerprint: `sha256:fp-${resultId}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id,
+      companyId: run.companyId,
+      issueId: issue.id,
+      resultId,
+      phase: "workspace_finalizing",
+      attempt: 1,
+    });
+    const holdDeadlineError = new NativeWorkspaceFinalizationOwnershipLostError({
+      cause: new WorkspaceLockLeaseLost("hold_deadline"),
+    });
+    vi.mocked(executePaperclipNativeSession).mockRejectedValueOnce(holdDeadlineError);
+    await expect(executeHeartbeatRuntime(db, input)).rejects.toMatchObject({
+      name: "NativeWorkspaceFinalizeScheduledError",
+      terminalFailure: false,
+      reasonCode: "workspace_sync_out_failed",
+    });
+    expect(input.effects.onNativeWorkspaceFinalizeScheduled).toHaveBeenCalledOnce();
+    const [coord] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    expect(coord).toMatchObject({
+      phase: "retryable_failure",
+      failureCode: "native_workspace_sync_out_failed",
+      failureDetail: expect.objectContaining({
+        workspaceFinalizeAttempt: 1,
+        failureCause: "workspace_lock_lease_lost:hold_deadline",
+      }),
+    });
   });
 
   it("dispatches native execution with the selected session and persists its usage", async () => {

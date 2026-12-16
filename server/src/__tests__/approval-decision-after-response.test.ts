@@ -3,6 +3,8 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
+const APPROVAL_ID = "00000000-0000-4000-8000-0000000000aa";
+
 const mockApprovalService = vi.hoisted(() => ({
   list: vi.fn(),
   getById: vi.fn(),
@@ -110,7 +112,7 @@ describe("approval decisions respond before their wakeups", () => {
   });
 
   const approval = {
-    id: "approval-slow-wake",
+    id: APPROVAL_ID,
     companyId: "company-1",
     type: "hire_agent",
     payload: {},
@@ -124,7 +126,7 @@ describe("approval decisions respond before their wakeups", () => {
     mockHeartbeatService.wakeup.mockReturnValue(new Promise(() => {}));
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-slow-wake/approve")
+      .post(`/api/approvals/${APPROVAL_ID}/approve`)
       .send({})
       .timeout(2_000);
 
@@ -132,7 +134,7 @@ describe("approval decisions respond before their wakeups", () => {
     expect(res.body.status).toBe("approved");
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ action: "approval.approved", entityId: "approval-slow-wake" }),
+      expect.objectContaining({ action: "approval.approved", entityId: APPROVAL_ID }),
     );
     await vi.waitFor(() => {
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -153,7 +155,7 @@ describe("approval decisions respond before their wakeups", () => {
     mockIssueApprovalService.listIssuesForApproval.mockReturnValue(new Promise(() => {}));
 
     const res = await request(await createApp())
-      .post("/api/approvals/approval-slow-wake/reject")
+      .post(`/api/approvals/${APPROVAL_ID}/reject`)
       .send({})
       .timeout(2_000);
 
@@ -161,10 +163,10 @@ describe("approval decisions respond before their wakeups", () => {
     expect(res.body.status).toBe("rejected");
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ action: "approval.rejected", entityId: "approval-slow-wake" }),
+      expect.objectContaining({ action: "approval.rejected", entityId: APPROVAL_ID }),
     );
     await vi.waitFor(() => {
-      expect(mockIssueApprovalService.listIssuesForApproval).toHaveBeenCalledWith("approval-slow-wake");
+      expect(mockIssueApprovalService.listIssuesForApproval).toHaveBeenCalledWith(APPROVAL_ID);
     });
   });
 });

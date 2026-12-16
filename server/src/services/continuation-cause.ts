@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_INCOMPATIBLE_CODE } from "./provider-artifact-wait.js";
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
@@ -41,7 +42,7 @@ export function isPersonOwnedFailureCode(code: string | null | undefined): boole
 }
 
 export const AUTOMATIC_CONTINUATION_WAKE_REASONS = [
-  "issue_continuation_needed", "issue_assignment_recovery", "issue_recovery_action_restored", "transient_failure_retry",
+  "issue_continuation_needed", "issue_assignment_recovery", "provider_artifact_digest_changed", "issue_recovery_action_restored", "transient_failure_retry",
 ] as const;
 
 export const PERMANENT_FAILURE_CODES = [
@@ -61,6 +62,7 @@ export const PERMANENT_FAILURE_CODES = [
  * unbounded loop.
  */
 export const DEDICATED_WAIT_RETRY_FAILURE_CODES = [
+  PROVIDER_ARTIFACT_INCOMPATIBLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   STORAGE_UNAVAILABLE_CODE,
@@ -81,7 +83,7 @@ export const RESTART_CLASS_FAILURE_CODES = [
  * and retry it within the run.
  */
 export const LEGACY_LAUNCH_UNPREPARED_FAILURE = {
-  code: "runner_remote_provider_artifact_incompatible",
+  code: PROVIDER_ARTIFACT_INCOMPATIBLE_CODE,
   /** The stable part of the message. The stored error may carry a prefix, a
    * suffix or redaction, so match it anywhere, together with the code. */
   marker: "OpenCode executable is missing from the provider pack",

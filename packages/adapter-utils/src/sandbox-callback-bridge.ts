@@ -190,6 +190,11 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "GET", path: /^\/api\/issues\/[^/]+$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/heartbeat-context$/ },
   { method: "GET", path: /^\/api\/issues\/[^/]+\/diagnostics\/wakes$/ },
+  // Read-only blocker views. The controllers check issue read authority and
+  // filter linked issues to those the actor may read; dependency writes stay denied.
+  { method: "GET", path: /^\/api\/issues\/[^/]+\/diagnostics\/blockers$/ },
+  { method: "GET", path: /^\/api\/issues\/[^/]+\/diagnostics\/subtree$/ },
+  { method: "GET", path: /^\/api\/issues\/[^/]+\/dependencies$/ },
   { method: "POST", path: /^\/api\/issues\/[^/]+\/monitor\/check-now$/ },
   // The controller still checks company membership and issue read authority.
   { method: "GET", path: /^\/api\/issues\/[^/]+\/activity$/ },

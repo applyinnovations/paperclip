@@ -1,3 +1,4 @@
+import { PROVIDER_ARTIFACT_WAIT_KEY, type ProviderArtifactWait } from "../provider-artifact-wait.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -147,7 +148,7 @@ export interface HeartbeatRetryDependencies {
     agentId: string,
     outcome: "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out",
     failureReason?: string | null,
-    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
+    options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean; providerArtifactError?: Record<string, unknown> },
   ) => Promise<void>;
   getWorktreeExecutionCutoff: () => Promise<Date | null>;
   applyRunDispatchPostCommitEffects: (effects: PostCommitEffect[]) => void;
@@ -517,6 +518,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       wakeReason?: string;
       maxAttempts?: number;
       delayMs?: number;
+      providerArtifactWait?: ProviderArtifactWait;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
     },
@@ -819,6 +821,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...contextSnapshot,
+        ...(opts?.providerArtifactWait ? { [PROVIDER_ARTIFACT_WAIT_KEY]: opts.providerArtifactWait } : {}),
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         ...(opts?.preserveWakeContext

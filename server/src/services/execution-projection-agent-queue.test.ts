@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { agentQueuedRunLine, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
+import { agentQueuedRunLine, agentQueueLinesForRuns, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
+import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { queuedRunDispatchClass } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
 import { issueService } from "./issues.js";
@@ -93,6 +94,30 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     expect(await agentRecoveryQueueIsFull(db, f.companyId, f.agentId)).toBe(false);
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     expect((await agentQueuedRunLine(db, issueService(db), agent!, now))[0]).toBe(high);
+  });
+
+  it("uses persisted starts to promote a 7h-old low assignment ahead of high work on the 6th start", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const starvingLow = await f.queue({ priority: "low", createdMinutesAgo: 7 * 60, wakeReason: "issue_assigned" });
+    const high = await f.queue({ priority: "high", createdMinutesAgo: 1, wakeReason: "issue_assigned" });
+
+    // Four completed starts plus the running one (5 starts total) came after the low assignment joined.
+    for (const age of [160, 140, 120, 100]) {
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "succeeded",
+        createdAt: minutesAgo(age + 1), startedAt: minutesAgo(age), finishedAt: minutesAgo(age - 1),
+        contextSnapshot: { wakeReason: "issue_assigned" } });
+    }
+    const projections = await executionProjectionsForRuns(db, f.companyId, [starvingLow, high], now);
+    expect(projections.get(starvingLow)?.agentQueue?.position).toBe(1);
+    expect(projections.get(high)?.agentQueue?.position).toBe(2);
+
+    // Once the starving low run starts, the counter resets and high returns to position 1.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: now })
+      .where(and(eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "running")));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: now }).where(eq(heartbeatRuns.id, starvingLow));
+    const youngerLow = await f.queue({ priority: "low", createdMinutesAgo: 6 * 60 + 30, wakeReason: "issue_assigned" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([high, youngerLow]);
   });
 
   it("does not claim a run waits on the limit while the agent has a free slot", async () => {
@@ -280,5 +305,90 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     await other.queue({ priority: "critical", createdMinutesAgo: 50 });
     const projection = (await executionProjectionsForRuns(db, f.companyId, [mine], now)).get(mine);
     expect(projection?.agentQueue).toMatchObject({ position: 1, queuedCount: 1, runningCount: 1 });
+  });
+
+  it("excludes running runs in operator_required workspace-owner recovery from agent queue capacity", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 0 });
+    const heldIssueId = randomUUID();
+    const heldRunId = randomUUID();
+    await db.insert(issues).values({
+      id: heldIssueId,
+      companyId: f.companyId,
+      title: "Held copyback task",
+      assigneeAgentId: f.agentId,
+      status: "in_progress",
+      priority: "high",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: heldRunId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      issueId: heldIssueId,
+      startedAt: minutesAgo(30),
+      createdAt: minutesAgo(30),
+      contextSnapshot: { issueId: heldIssueId },
+    });
+    const queuedRunId = await f.queue({ priority: "medium", createdMinutesAgo: 5 });
+
+    // Before entering operator_required recovery, the running run occupies the single slot.
+    expect((await agentQueueLinesForRuns(db, f.companyId, [{ id: queuedRunId, agentId: f.agentId }], now)).get(queuedRunId))
+      .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+    expect((await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId)?.agentQueue)
+      .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+    expect(await listUndispatchedQueuedRuns(db, { companyId: f.companyId })).toEqual([]);
+
+    // Entering operator_required without workspaceOwnerStop frees the concurrency slot across projection, queue line, and liveness.
+    const actionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: actionId,
+      companyId: f.companyId,
+      sourceIssueId: heldIssueId,
+      kind: "active_run_watchdog",
+      status: "escalated",
+      ownerType: "board",
+      cause: "native_workspace_finalization_owner_unverified",
+      fingerprint: `fp-${heldRunId}`,
+      evidence: { runId: heldRunId, workspaceOwnerRecovery: { state: "operator_required" } },
+      nextAction: "Confirm previous server stopped",
+    });
+    clearAgentQueueLineCache();
+
+    expect((await agentQueueLinesForRuns(db, f.companyId, [{ id: queuedRunId, agentId: f.agentId }], now)).get(queuedRunId))
+      .toBeUndefined();
+    const freedProjection = (await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId);
+    expect(freedProjection).toMatchObject({ phase: "queued", label: "Queued", cause: null });
+    expect(freedProjection?.agentQueue).toBeUndefined();
+    expect((await listUndispatchedQueuedRuns(db, { companyId: f.companyId })).map(run => run.runId))
+      .toEqual([queuedRunId]);
+
+    // Transitioning out of operator_required (resuming) or recording workspaceOwnerStop re-occupies the slot.
+    await db.update(issueRecoveryActions).set({
+      evidence: { runId: heldRunId, workspaceOwnerRecovery: { state: "resuming" } },
+    }).where(eq(issueRecoveryActions.id, actionId));
+    clearAgentQueueLineCache();
+    expect((await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId)?.agentQueue)
+      .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+
+    await db.update(issueRecoveryActions).set({
+      evidence: {
+        runId: heldRunId,
+        workspaceOwnerRecovery: { state: "operator_required" },
+        workspaceOwnerStop: { actorId: "operator", confirmedAt: now.toISOString() },
+      },
+    }).where(eq(issueRecoveryActions.id, actionId));
+    clearAgentQueueLineCache();
+    expect((await agentQueueLinesForRuns(db, f.companyId, [{ id: queuedRunId, agentId: f.agentId }], now)).get(queuedRunId))
+      .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+
+    // A resolved recovery action does not exclude the running run from slot capacity.
+    await db.update(issueRecoveryActions).set({
+      status: "resolved",
+      resolvedAt: now,
+      evidence: { runId: heldRunId, workspaceOwnerRecovery: { state: "operator_required" } },
+    }).where(eq(issueRecoveryActions.id, actionId));
+    clearAgentQueueLineCache();
+    expect((await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId)?.agentQueue)
+      .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
   });
 });

@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { userDisplayName } from "../services/user-display-name.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
@@ -3374,6 +3375,7 @@ export function accessRoutes(
 
   async function getInviteLogoAsset(companyId: string | null): Promise<{
     companyId: string | null;
+    id: string | null;
     objectKey: string;
     contentType: string | null;
     byteSize: number | null;
@@ -3383,6 +3385,7 @@ export function accessRoutes(
     const logoAsset = await db
       .select({
         companyId: companies.id,
+        id: assets.id,
         objectKey: assets.objectKey,
         contentType: assets.contentType,
         byteSize: assets.byteSize,
@@ -3397,6 +3400,7 @@ export function accessRoutes(
     if (!logoAsset?.objectKey) return null;
     return {
       companyId: logoAsset.companyId,
+      id: logoAsset.id,
       objectKey: logoAsset.objectKey,
       contentType: logoAsset.contentType,
       byteSize: logoAsset.byteSize,
@@ -3583,19 +3587,24 @@ export function accessRoutes(
 
   router.get("/invites/:token/logo", async (req, res, next) => {
     const token = (req.params.token as string).trim();
-    if (!token) throw notFound("Invite not found");
+    if (!token) {
+      describeDownload(res, { denied: true });
+      throw notFound("Invite not found");
+    }
     const invite = await db
       .select()
       .from(invites)
       .where(eq(invites.tokenHash, hashToken(token)))
       .then((rows) => rows[0] ?? null);
     const inviteJoinRequest = await resolveAcceptedInviteJoinRequest(db, req, invite);
+    describeDownload(res, { companyId: invite?.companyId });
     if (
       !invite ||
       invite.revokedAt ||
       inviteExpired(invite) ||
       (invite.acceptedAt && !inviteJoinRequest)
     ) {
+      describeDownload(res, { denied: true });
       throw notFound("Invite not found");
     }
 
@@ -3604,6 +3613,7 @@ export function accessRoutes(
       throw notFound("Invite logo not found");
     }
     const companyId = logoAsset.companyId;
+    describeDownload(res, { objectId: logoAsset.id });
 
     const storage = getStorageService();
     const logoHead = await storage.headObject(companyId, logoAsset.objectKey);

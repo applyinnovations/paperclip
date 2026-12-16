@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { inboxDismissals, joinRequests } from "@paperclipai/db";
+import { createSidebarBadgeReader } from "../services/sidebar-badge-cache.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
 import { accessService } from "../services/access.js";
 import { collapseDuplicatePendingHumanJoinRequests } from "../lib/join-request-dedupe.js";
@@ -31,20 +32,20 @@ export function sidebarBadgeRoutes(db: Db) {
   const access = accessService(db);
   const issues = issueService(db);
 
-  router.get("/companies/:companyId/sidebar-badges", async (req, res) => {
-    const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+  const readBadges = createSidebarBadgeReader();
+
+  async function visibleJoins(companyId: string, actor: Express.Request["actor"]) {
     let canApproveJoins = false;
-    if (req.actor.type === "board") {
+    if (actor.type === "board") {
       canApproveJoins =
-        req.actor.source === "local_implicit" ||
-        Boolean(req.actor.isInstanceAdmin) ||
-        (await access.canUser(companyId, req.actor.userId, "joins:approve"));
-    } else if (req.actor.type === "agent" && req.actor.agentId) {
-      canApproveJoins = await access.hasPermission(companyId, "agent", req.actor.agentId, "joins:approve");
+        actor.source === "local_implicit" ||
+        Boolean(actor.isInstanceAdmin) ||
+        (await access.canUser(companyId, actor.userId, "joins:approve"));
+    } else if (actor.type === "agent" && actor.agentId) {
+      canApproveJoins = await access.hasPermission(companyId, "agent", actor.agentId, "joins:approve");
     }
 
-    const visibleJoinRequests = canApproveJoins
+    return canApproveJoins
       ? collapseDuplicatePendingHumanJoinRequests(
         await db
           .select({
@@ -64,41 +65,65 @@ export function sidebarBadgeRoutes(db: Db) {
         createdAt,
       }))
       : [];
+  }
 
-    const dismissedAtByKey =
-      req.actor.type === "board" && req.actor.userId
-        ? await db
-          .select({
-            itemKey: inboxDismissals.itemKey,
-            kind: inboxDismissals.kind,
-            dismissedAt: inboxDismissals.dismissedAt,
-            snoozedUntil: inboxDismissals.snoozedUntil,
-          })
-          .from(inboxDismissals)
-          .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, req.actor.userId)))
-          .then(buildDismissedAtByKey)
-        : new Map<string, number>();
+  function dismissals(companyId: string, actor: Express.Request["actor"]) {
+    return actor.type === "board" && actor.userId
+      ? db
+        .select({
+          itemKey: inboxDismissals.itemKey,
+          kind: inboxDismissals.kind,
+          dismissedAt: inboxDismissals.dismissedAt,
+          snoozedUntil: inboxDismissals.snoozedUntil,
+        })
+        .from(inboxDismissals)
+        .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, actor.userId)))
+        .then(buildDismissedAtByKey)
+      : Promise.resolve(new Map<string, number>());
+  }
 
-    // Company health alerts belong in All, not the personal inbox badge.
-    // These IDs reconcile optimistic archives in the board UI. An agent's
-    // responsible user does not grant it access to that user's task collection.
-    const issueReadCondition = await issueReadSqlCondition(db, req.actor);
-    const currentUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
-    const unreadIssueIds = currentUserId
-      ? await issues.unreadInboxIssueIds(companyId, currentUserId, issueReadCondition)
-      : [];
-    const badges = await svc.get(companyId, {
-      currentUserId: req.actor.type === "board"
-        ? req.actor.userId ?? null
-        : req.actor.onBehalfOfUserId ?? null,
-      dismissals: dismissedAtByKey,
-      joinRequests: visibleJoinRequests,
-      unreadIssueIds,
-      approvalReadCondition: await approvalReadSqlCondition(db, req.actor),
-      issueReadCondition,
-      actor: req.actor,
+  router.get("/companies/:companyId/sidebar-badges", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const actor = req.actor;
+    const durations = { access: 0, joins: 0, dismissals: 0, unread: 0, approvals: 0, runs: 0 };
+    async function measure<T>(phase: keyof typeof durations, read: () => Promise<T>) {
+      const start = performance.now();
+      const value = await read();
+      durations[phase] = performance.now() - start;
+      return value;
+    }
+
+    const { badges, source } = await readBadges(companyId, actor, async () => {
+      const [[issueReadCondition, approvalReadCondition], joinRequests, dismissedAtByKey] = await Promise.all([
+        measure("access", () => Promise.all([issueReadSqlCondition(db, actor), approvalReadSqlCondition(db, actor)])),
+        measure("joins", () => visibleJoins(companyId, actor)),
+        measure("dismissals", () => dismissals(companyId, actor)),
+      ]);
+      // An agent's responsible user does not grant access to their Mine collection.
+      const userId = actor.type === "board" ? actor.userId : null;
+      const unreadIssueIds = userId
+        ? await measure("unread", () => issues.unreadInboxIssueIds(companyId, userId, issueReadCondition))
+        : [];
+      return svc.get(companyId, {
+        currentUserId: actor.type === "board" ? actor.userId ?? null : actor.onBehalfOfUserId ?? null,
+        dismissals: dismissedAtByKey,
+        joinRequests,
+        unreadIssueIds,
+        approvalReadCondition,
+        issueReadCondition,
+        actor,
+        recordTiming: (phase, duration) => { durations[phase] = duration; },
+      });
     });
 
+    // Only the computing request incurs query time. Express handles weak
+    // ETags and If-None-Match for the deterministic JSON on every path.
+    res.set("Cache-Control", "private, no-cache");
+    res.append("Server-Timing", [
+      `badges_cache;desc="${source}"`,
+      ...Object.entries(durations).map(([phase, ms]) => `badges_${phase};dur=${ms.toFixed(1)}`),
+    ].join(", "));
     res.json({ ...badges, unreadIssueIds: badges.unreadIssueIds ?? [] });
   });
 

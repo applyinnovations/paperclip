@@ -91,7 +91,7 @@ const staleUnfinishedFinalizerOwner = sql`exists (select 1 from native_run_final
  * saved by older releases carry no marker and are due immediately. A live
  * finalizer lease makes the re-arm due at its expiry (stopProofRearmDueAt). */
 export function stopProofRearmPendingCondition() {
-  return sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+  return sql`((${issueRecoveryActions.status} in ('active', 'escalated') or ${retainedFileHoldCondition()})
     and ${exhaustedStopProofWait}
     and not ${staleUnfinishedFinalizerOwner}
     and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
@@ -128,7 +128,7 @@ const capturePolicyVersion = sql`case when jsonb_typeof(${issueRecoveryActions.e
  * retried under the current policy (isCapturePolicyRearmable). Saves exhausted
  * by older releases carry no version and are due at once, with no migration. */
 export function capturePolicyRearmPendingCondition() {
-  return sql`(${issueRecoveryActions.status} in ('active', 'escalated')
+  return sql`((${issueRecoveryActions.status} in ('active', 'escalated') or ${retainedFileHoldCondition()})
     and ${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'
     and ${issueRecoveryActions.evidence}#>>'{systemRecovery,phase}' = 'preserve_files'
     and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' in (${list(CAPTURE_POLICY_REARM_CODES)})
@@ -172,7 +172,12 @@ export function retainedSourceFallbackPendingCondition() {
         and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' in (${list(PERMANENT_SOURCE_RETRY_CLASSES)})
         and exists (select 1 from heartbeat_runs source where source.company_id = ${issueRecoveryActions.companyId}
           and source.id = ${sourceRunId}
-          and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'))
+          and (source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
+            or (${issueRecoveryActions.cause} = ${NATIVE_NO_REPLAY_HOLD_CAUSE}
+              and source.runner_profile_json->'remoteWorkspace' is null
+              and source.runner_profile_json#>>'{nativeWorkspaceSync,state}' = 'prepared'
+              and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,code}' = 'source_unavailable'
+              and ${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'use_alternative_strategy'))))
       or (${retainedFileHoldCondition()}
         and ${issueRecoveryActions.evidence}#>>'{${sql.raw(SUPERSEDED_WORKSPACE_EXPORT_KEY)},schema}' = ${SUPERSEDED_WORKSPACE_EXPORT_SCHEMA}
         and ${issueRecoveryActions.evidence}#>>'{${sql.raw(SUPERSEDED_WORKSPACE_EXPORT_KEY)},runId}' = ${issueRecoveryActions.evidence}->>'runId'

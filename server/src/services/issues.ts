@@ -6,6 +6,7 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
+import { readBlockedRootWakeTargetKinds } from "./unblock-wake-target.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
@@ -2016,6 +2017,8 @@ export interface IssueFilters {
   excludeRoutineExecutions?: boolean;
   includePluginOperations?: boolean;
   includeBlockedBy?: boolean;
+  /** Select the stored execution policy and state, which list rows otherwise leave null. */
+  includeExecutionPolicy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
   hasPlanDocument?: boolean;
@@ -3680,7 +3683,12 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null };
+> & {
+  executionRunId?: string | null;
+  /** Read for wake-target diagnostics when present; fetched otherwise. */
+  unblockDescriptor?: unknown;
+  monitorNextCheckAt?: Date | string | null;
+};
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -3900,6 +3908,8 @@ function createIssueBlockerAttention(
     sampleStalledBlockerIdentifier:
       input.sampleStalledBlockerIdentifier ?? null,
     blockingTreeLive: input.blockingTreeLive ?? false,
+    hasWakeTarget: input.hasWakeTarget ?? false,
+    wakeTargetKind: input.wakeTargetKind ?? null,
     directBlockerIssueId: input.directBlockerIssueId ?? null,
     terminalBlockerIssueId: input.terminalBlockerIssueId ?? null,
     terminalBlocker: input.terminalBlocker ?? null,
@@ -4985,6 +4995,20 @@ async function readIssueBlockerAttentionBatch(
           : null,
       }),
     );
+  }
+
+  // Wake targets are reported beside, not folded into, tree liveness: a root
+  // waiting on an open provider issue is not live, but it is not ownerless.
+  const wakeTargetKinds = await readBlockedRootWakeTargetKinds(
+    dbOrTx,
+    companyId,
+    roots.filter((root) => attentionMap.has(root.id)),
+  );
+  for (const [rootId, wakeTargetKind] of wakeTargetKinds) {
+    const attention = attentionMap.get(rootId);
+    if (!attention) continue;
+    attention.hasWakeTarget = wakeTargetKind !== null;
+    attention.wakeTargetKind = wakeTargetKind;
   }
 
   return result();
@@ -8591,28 +8615,32 @@ export function issueService(db: Db) {
       // Rank the visible Mine set before counting unread, just like the inbox.
       // This projection never reads descriptions, run payloads, or recovery details.
       const participated = mineParticipationIssueIds(db, companyId, userId);
-      const eligible = db.select({ id: issues.id, updatedAt: issues.updatedAt })
-        .from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
+      // Project the fields used by unreadForUserCondition. Filtering the
+      // limited subquery keeps correlated unread checks bounded to 100 rows.
+      const ranked = db.select({
+        id: issues.id,
+        status: issues.status,
+        createdAt: issues.createdAt,
+        createdByUserId: issues.createdByUserId,
+        createdByAgentId: issues.createdByAgentId,
+        originKind: issues.originKind,
+        assigneeUserId: issues.assigneeUserId,
+        assigneeAgentId: issues.assigneeAgentId,
+        conversationAgentId: issues.conversationAgentId,
+        executionState: issues.executionState,
+      }).from(participated).innerJoin(issues, eq(issues.id, sql`"mine_participants"."id"`)).where(and(
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
         nonChatAndPassiveChannelCondition(companyId, userId),
         nonPluginOperationIssueCondition(),
-        // Done and cancelled issues count only with an open human action.
         inboxVisibleForUserCondition(companyId, userId),
         inboxActiveForUserCondition(companyId, userId),
         readCondition,
-      )).orderBy(asc(issues.id)).as("issues");
-      const rows = await db.select({ id: eligible.id }).from(eligible)
-        .orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(eligible.updatedAt), desc(eligible.id)).limit(100);
-      if (rows.length === 0) return [];
-      // Keep correlated predicates in WHERE (as in the list's user stats).
-      // A single-table Drizzle SELECT projection unqualifies nested columns.
-      return db.select({ id: issues.id }).from(issues).where(and(
-        eq(issues.companyId, companyId),
-        inArray(issues.id, rows.map((row) => row.id)),
-        unreadForUserCondition(companyId, userId),
-        readCondition,
-      )).then((unread) => unread.map((row) => row.id));
+      )).orderBy(desc(issueCanonicalLastActivityAtExpr(companyId)), desc(issues.updatedAt), desc(issues.id))
+        .limit(100).as("issues");
+      return db.select({ id: ranked.id }).from(ranked)
+        .where(unreadForUserCondition(companyId, userId, undefined, { alreadyTouched: true }))
+        .then((unread) => unread.map((row) => row.id));
     },
 
     list: async (companyId: string, filters?: IssueFilters, options?: IssueListOptions) => {
@@ -8841,6 +8869,13 @@ export function issueService(db: Db) {
         originFingerprint: isCompactProjection ? sql<IssueRow["originFingerprint"]>`''` : issueListSelect.originFingerprint,
         monitorNotes: isCompactProjection ? sql<IssueRow["monitorNotes"]>`null` : issueListSelect.monitorNotes,
         unblockDescriptor: isCompactProjection ? sql<IssueRow["unblockDescriptor"]>`null` : issueListSelect.unblockDescriptor,
+        // Opt-in: read straight from the issue row, so no extra query or join.
+        executionPolicy: filters?.includeExecutionPolicy === true
+          ? sql<IssueRow["executionPolicy"]>`${issues.executionPolicy}`.mapWith(issues.executionPolicy)
+          : sql<IssueRow["executionPolicy"]>`null`,
+        executionState: filters?.includeExecutionPolicy === true
+          ? sql<IssueRow["executionState"]>`${issues.executionState}`.mapWith(issues.executionState)
+          : sql<IssueRow["executionState"]>`null`,
         displayStatus: options?.omitDisplayStatus
           ? sql<IssueDisplayStatus>`${issues.status}`
           : issueListSelect.displayStatus,

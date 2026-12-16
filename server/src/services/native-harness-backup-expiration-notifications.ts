@@ -9,8 +9,9 @@ export function nativeHarnessBackupScopeHint(scope: NativeHarnessBackupExpiratio
     runId: scope.runId, issueId: scope.issueId, agentId: scope.agentId, sessionId: scope.sessionId });
 }
 
-export function notifyNativeHarnessBackupExpiration(tx: object, scope?: NativeHarnessBackupExpirationScope) {
-  return notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeHarnessBackupExpiration, scope ? nativeHarnessBackupScopeHint(scope) : "*");
+export async function notifyNativeHarnessBackupExpiration(tx: object, scope?: NativeHarnessBackupExpirationScope) {
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeHarnessBackupExpiration, scope ? nativeHarnessBackupScopeHint(scope) : "*");
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeCheckpointExpiration);
 }
 
 const listeners = new WeakMap<object, Set<(scope: NativeHarnessBackupExpirationScope) => void>>();

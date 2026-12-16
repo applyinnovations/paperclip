@@ -69,12 +69,24 @@ async function readHold(key: string): Promise<ReadHold> {
   return { record: null, corrupt: true };
 }
 
-async function writeHold(record: WorkspaceSourceHoldRecord): Promise<void> {
+/** Only the final filesystem operations can alter a successor's record. */
+export type WorkspaceSourceHoldWrites = { cancelled: boolean; pending: Set<Promise<void>> };
+
+async function trackWrite(writes: WorkspaceSourceHoldWrites | undefined, operation: Promise<void>) {
+  writes?.pending.add(operation);
+  try { await operation; } finally { writes?.pending.delete(operation); }
+}
+
+async function writeHold(record: WorkspaceSourceHoldRecord, writes?: WorkspaceSourceHoldWrites): Promise<void> {
   const target = holdPath(record.key);
   await fs.mkdir(path.dirname(target), { recursive: true });
   const temporary = `${target}.${record.holderId}.tmp`;
   await fs.writeFile(temporary, JSON.stringify(record));
-  await fs.rename(temporary, target);
+  if (writes?.cancelled) {
+    await fs.rm(temporary, { force: true });
+    return;
+  }
+  await trackWrite(writes, fs.rename(temporary, target));
 }
 
 /** Whether the holder that wrote `record` is proven to have stopped. */
@@ -91,7 +103,7 @@ async function holderStopped(record: WorkspaceSourceHoldRecord): Promise<{ stopp
  * Records `holderId` as the holder of `key`. Call it only while holding the
  * key's advisory lock. Refuses when an earlier holder may still be running.
  */
-export async function claimWorkspaceSourceHold(key: string, holderId: string): Promise<WorkspaceSourceHoldClaim> {
+export async function claimWorkspaceSourceHold(key: string, holderId: string, writes?: WorkspaceSourceHoldWrites): Promise<WorkspaceSourceHoldClaim> {
   const existing = await readHold(key);
   let tookOverFrom: WorkspaceSourceHoldRecord | undefined;
   let proof: OwnerProof | undefined;
@@ -110,7 +122,7 @@ export async function claimWorkspaceSourceHold(key: string, holderId: string): P
     await writeHold({
       version: 1, key, holderId, owner: { ...currentLocalOwnerStamp("workspace_source_hold"), touchedAt: new Date().toISOString() },
       acquiredAt: new Date().toISOString(),
-    });
+    }, writes);
   }
   return { claimed: true, ...(tookOverFrom ? { tookOverFrom } : {}), ...(proof ? { proof } : {}) };
 }
@@ -133,11 +145,11 @@ export async function markWorkspaceSourceHoldsLost(keys: Iterable<string>, holde
  * stopped, and while the holder still counts as running in this process, so
  * no successor can have replaced a record that this then deletes.
  */
-export async function releaseWorkspaceSourceHolds(keys: Iterable<string>, holderId: string): Promise<void> {
+export async function releaseWorkspaceSourceHolds(keys: Iterable<string>, holderId: string, writes?: WorkspaceSourceHoldWrites): Promise<void> {
   await Promise.all([...keys].map(async key => {
     try {
       const { record } = await readHold(key);
-      if (record?.holderId === holderId) await fs.rm(holdPath(key), { force: true });
+      if (!writes?.cancelled && record?.holderId === holderId) await trackWrite(writes, fs.rm(holdPath(key), { force: true }));
     } catch (error) {
       // The record stays: a successor in this process sees the holder stopped
       // and takes over; another process keeps the source quarantined until

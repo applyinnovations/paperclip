@@ -44,6 +44,7 @@ interface StoredWindow {
 }
 
 interface StoredAccount {
+  lastActivitySeconds?: number | null;
   provider: AiProvider;
   accountId: string;
   companySlug: string;
@@ -184,7 +185,7 @@ export interface RunObservationInput {
   snapshot: ProviderRateLimitSnapshot;
 }
 
-export type UsageConnection = Pick<StoredAccount, "provider" | "accountId" | "companySlug">;
+export type UsageConnection = Pick<StoredAccount, "provider" | "accountId" | "companySlug" | "lastActivitySeconds">;
 
 // WHAM names the same two Codex buckets primary_window / secondary_window.
 // Keep the runner IDs, including the scope on distinct metered features.
@@ -399,11 +400,16 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       const byKey = new Map(saved.map(a => [accountKey(a.provider, a.accountId, a.companySlug), a]));
       for (const connection of connections) {
         const { provider, accountId, companySlug } = connection;
-        const key = accountKey(provider, accountId, companySlug);
+        const key = accountKey(provider, sanitizeOpaqueAccountId(accountId), normalizeCompanySlug(companySlug));
+        const multipleGrants = current.has(key);
         current.add(key);
         const prior = byKey.get(key);
         const existing = accounts.has(key);
         const account = getOrCreateAccount(provider, accountId, companySlug);
+        // Activity comes only from the current inventory query. Never restore it
+        // from quota observations or refresh a quota timestamp because of it.
+        // The series has no grant label. Fail closed on ambiguous accounts.
+        account.lastActivitySeconds = multipleGrants ? null : connection.lastActivitySeconds;
         if (!prior || existing) continue;
         account.lastObservedAt = prior.lastObservedAt;
         account.lastObservedAtMs = parseTimestampMs(prior.lastObservedAt);
@@ -528,6 +534,13 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       const key = accountKey(provider, sanitizeOpaqueAccountId(rawAccountId), normalizeCompanySlug(rawCompanySlug));
       const account = accounts.get(key);
       return account ? buildAccountSummary(account, now()) : null;
+    },
+
+    listActivity() {
+      const at = now() / 1000;
+      return [...accounts.values()].flatMap(({ provider, accountId, companySlug, lastActivitySeconds }) =>
+        lastActivitySeconds != null && lastActivitySeconds > at - 86400 && lastActivitySeconds <= at
+          ? [{ provider, accountId, companySlug, lastActivitySeconds }] : []);
     },
 
     listAccounts(filter?: { companySlug?: string; provider?: AiProvider }): AiUnifiedAccountUsageSummary[] {

@@ -2,9 +2,9 @@ import { connectionIntentService } from "./connection-intents.js";
 import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
 import { logger } from "../middleware/logger.js";
 import { createHmac } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { agents, companies, companySecrets, type Db } from "@paperclipai/db";
-import type { AdapterEnvironmentCheck, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import {
   ADAPTER_AUTH_MISSING_CHECK_CODE,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
@@ -12,7 +12,6 @@ import {
   aiRuntimeConnectionBindingSchema,
   isAgentUsingCloudTrialInference,
   type AgentHarnessTestRunner,
-  type AgentHarnessTestSummary,
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import { isForbiddenConfigEnvKey, parseObject } from "@paperclipai/adapter-utils/server-utils";
@@ -41,6 +40,14 @@ import { resolveDecisionSigningSecret } from "./decision-signing.js";
 import { sandboxBinding } from "./environment-probe.js";
 import { serverVersion } from "../version.js";
 import { harnessFailureCheckCodes } from "./harness-failure-check-codes.js";
+import {
+  harnessRunnerImageIdentity,
+  harnessTestFailureCode,
+  recordLastHarnessTest,
+  summarizeHarnessTest,
+} from "./agent-harness-test-summary.js";
+
+export { harnessRunnerImageIdentity } from "./agent-harness-test-summary.js";
 
 /**
  * Digest of what a passed harness test proves: the agent's fully resolved
@@ -61,51 +68,6 @@ export function harnessVerificationDigest(input: {
     value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date)
       ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : value);
   return `v2:hmac-sha256:${createHmac("sha256", resolveDecisionSigningSecret()).update("harness-verification-v2:").update(canonical).digest("hex")}`;
-}
-
-const HARNESS_TEST_SUMMARY_MAX_CHECKS = 50;
-const HARNESS_TEST_SUMMARY_MAX_MESSAGE = 500;
-const CHECK_LEVELS = new Set(["info", "warn", "error"]);
-
-/**
- * The secret-free summary of a harness test that lifecycle verification keeps:
- * each check's code, level and fixed message (never its detail or hint, which
- * may quote command output), the failure code it mapped to, and the runner.
- */
-export function summarizeHarnessTest(result: Pick<AdapterEnvironmentTestResult, "status" | "checks" | "testedAt">, input: {
-  failureCode: string | null; runner: AgentHarnessTestRunner | null;
-  lifecycleOperationId: string | null; lifecycleVersion: number; attempts: number | null; now?: Date;
-}): AgentHarnessTestSummary {
-  const testedAt = typeof result.testedAt === "string" && !Number.isNaN(Date.parse(result.testedAt))
-    ? new Date(result.testedAt).toISOString() : (input.now ?? new Date()).toISOString();
-  return {
-    testedAt,
-    status: (["pass", "warn", "fail"] as const).find(status => status === result.status) ?? "fail",
-    passed: input.failureCode === null,
-    failureCode: input.failureCode,
-    checks: result.checks.slice(0, HARNESS_TEST_SUMMARY_MAX_CHECKS).map((check: AdapterEnvironmentCheck) => ({
-      code: String(check.code),
-      level: CHECK_LEVELS.has(check.level) ? check.level : "error",
-      message: String(check.message ?? "").slice(0, HARNESS_TEST_SUMMARY_MAX_MESSAGE),
-    })),
-    runner: input.runner,
-    lifecycleOperationId: input.lifecycleOperationId,
-    lifecycleVersion: input.lifecycleVersion,
-    attempts: input.attempts,
-  };
-}
-
-/** The image ref and digest of an immutable sandbox image (`ref@sha256:…`), else nulls. */
-export function harnessRunnerImageIdentity(image: unknown): { image: string | null; imageDigest: string | null } {
-  if (typeof image !== "string") return { image: null, imageDigest: null };
-  const match = /^[^\s@]+@(sha256:[a-f0-9]{64})$/.exec(image);
-  return match ? { image, imageDigest: match[1]! } : { image: null, imageDigest: null };
-}
-
-/** The failure code a harness test result maps to, or null when it passed. */
-export function harnessTestFailureCode(result: AdapterEnvironmentTestResult): string | null {
-  try { assertHarnessTestPassed(result); return null; }
-  catch (error) { return String((error as { code?: unknown }).code ?? "harness_test_failed"); }
 }
 
 export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
@@ -129,19 +91,6 @@ export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
       : "harness_test_failed";
     throw Object.assign(new Error("The harness test failed"), { code, ...harnessFailureCheckCodes(result) });
   }
-}
-
-/**
- * Keep the last harness test on the lifecycle operation, which carries it into
- * later operations, so GET /agents/:id/lifecycle can show it after the agent is
- * ready. Fenced by lifecycle version: a superseded test never overwrites. Best
- * effort: failing to record never changes the verification outcome.
- */
-async function recordLastHarnessTest(db: Db, agentId: string, lifecycleVersion: number, summary: AgentHarnessTestSummary) {
-  await db.update(agents).set({
-    lifecycleOperation: sql`jsonb_set(${agents.lifecycleOperation}, '{lastHarnessTest}', ${JSON.stringify(summary)}::jsonb)`,
-  }).where(and(eq(agents.id, agentId), eq(agents.lifecycleVersion, lifecycleVersion), sql`${agents.lifecycleOperation} is not null`))
-    .catch(error => logger.warn({ err: error, agentId }, "Could not record the last harness test"));
 }
 
 export function agentHarnessVerificationService(db: Db, manager: PluginWorkerManager) {
@@ -313,7 +262,7 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         })
         : await requireServerAdapter(agent.adapterType).testEnvironment(input);
       // Kept for verifiers on pass and on fail, before the result decides the step.
-      await recordLastTest(result, harnessTestFailureCode(result));
+      await recordLastTest(result, harnessTestFailureCode(result, assertHarnessTestPassed));
       assertHarnessTestPassed(result);
       status = "released";
       // A passing subscription probe can save the credential it refreshed, which

@@ -1,3 +1,4 @@
+import { captureDownload } from "./capture-download.js";
 import { randomUUID, generateKeyPairSync, createHash, createHmac, sign } from "node:crypto";
 import { mkdtemp, writeFile, rm, symlink, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -401,14 +402,20 @@ describe("customer-success read authority", () => {
     const fetcher = vi.fn().mockResolvedValue(Response.json({ consumed: true }));
     vi.stubGlobal("fetch", fetcher);
     const app = express();
+    app.use((await import("../middleware/download-audit.js")).downloadAuditRoutes());
     app.use(express.json());
     app.use("/api/customer-success/v1", customerSuccessRoutes(db, storage));
     app.use(errorHandler);
+    const checkDownload = await captureDownload();
     const response = await request(app)
       .post("/api/customer-success/v1/read")
       .set(INSPECTION_HEADER, token())
       .send(query);
     expect(response.status).toEqual(200);
+    checkDownload({
+      objectType: "customer_success_read", objectId: companyId, companyId, runId,
+      actorType: "cloud_support", actorId: claims.sub, bytes: Buffer.byteLength(response.text),
+    }, [token(), claims.grantId, claims.keyId, response.text]);
     expect(response.headers["cache-control"]).toEqual("no-store");
     expect(fetcher).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls[0][0]).toEqual(

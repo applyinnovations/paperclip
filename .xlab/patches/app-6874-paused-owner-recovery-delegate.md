@@ -1,6 +1,6 @@
 # Surface manager delegate and omit dead Board Retry on paused-owner recovery actions
 
-- Branch: `APP-6874-build-surface-manager-delegate-and-stop-offering-dead-board-retry-on-paused-owner-recovery-actions-paperclip`
+- Branch: `APP-6874-build-surface-manager-delegate-and-stop-offering-dead-board-retry-on-paused-owner-recovery-actions-paperclip`, `fix/qualification-f415a7f` ([#431](https://github.com/applyinnovations/paperclip/pull/431))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: `keep-minimal` — small seam helper with minimal inline calls in stranded recovery and `/attention`; offer upstream once proven in production
 
@@ -20,3 +20,8 @@ When a paused or otherwise non-invokable agent owns a stranded task or pending `
   - Surfaces `delegateAgentId` and `delegateAgentName` (from `recovery.evidence` or live lookup via `reachableManager` for previously-escalated tasks) in `subject.metadata`, `subject.title`, `whyNow`, and `detail` on `recovery_action` cards, replacing stale `"Press Retry"` display when the owner is paused.
 - **`server/src/__tests__/paused-owner-recovery-delegate.test.ts`**:
   - DB-backed regression tests covering paused owner with reachable manager, root/paused/wake-disabled manager fallbacks, paused reviewer on `in_review`, legacy pre-escalated `/attention` live lookup, and unpaused failed-run negative control.
+
+The issue recovery actions test now requires exactly one authorized wake
+for the reachable manager and checks the original owner and idempotency
+key. The CI test map runs it alongside the delegate tests when the
+recovery service, notice or delegate changes.

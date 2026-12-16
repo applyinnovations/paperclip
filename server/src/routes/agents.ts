@@ -1,4 +1,6 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
+import { retryChatRetryPreparationContention } from "../services/chat-channels/prepare-retry-contention.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
 import { checkAgentProtectedEnvironmentKeys } from "../services/protected-environment-keys.js";
 import { assertProviderApiPlacementPolicy, managedCursorApiDefaultEnabled, resolveProviderApiPlacement } from "../services/native-runtime/provider-api-placement.js";
@@ -29,6 +31,7 @@ import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
 import { agentIdentityService } from "../services/agent-identity.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { retireSupersededAiConnectionIntentsAfterAgentUpdate } from "../services/superseded-ai-connection-intents.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { assertCloudTrialInferenceEligible } from "../services/cloud-trial-inference.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
@@ -5632,6 +5635,7 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    describeDownload(res, { objectId: existing.id });
     assertExternalInstructionsAdmin(req, existing);
     if (agentInstructionsBundleMode(existing) === "external") {
       await assertCanReadAgent(req, existing);
@@ -6250,6 +6254,7 @@ export function agentRoutes(
       entityId: agent.id,
       details: summarizeAgentUpdateDetails(patchData),
     });
+    await retireSupersededAiConnectionIntentsAfterAgentUpdate(db, existing, agent, { wakeup: (agentId, opts) => heartbeat.wakeup(agentId, opts) });
 
     res.json({ ...redactAgentRowForResponse(agent), ...redactAgentConfiguration(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
   });
@@ -6729,14 +6734,22 @@ export function agentRoutes(
             code: "chat_failed_run_retry_requires_authorized_context",
           });
         }
-        const retry = await db.transaction((tx) =>
-          options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
-            companyId: agent.companyId,
-            issueId: issueId!,
-            agentId: agent.id,
-            failedRunId: failedRun.id,
-            initiatedByUserId: req.actor.userId!,
-          }),
+        const retry = await retryChatRetryPreparationContention(
+          () =>
+            db.transaction((tx) =>
+              options.chatRunRetries!.prepareFailedChatRunRetry(tx, {
+                companyId: agent.companyId,
+                issueId: issueId!,
+                agentId: agent.id,
+                failedRunId: failedRun.id,
+                initiatedByUserId: req.actor.userId!,
+              }),
+            ),
+          {
+            exhaustedMessage:
+              "Chat retry is temporarily busy due to concurrent lock contention. Try again.",
+            exhaustedCode: "chat_retry_busy",
+          },
         );
         let receipt;
         try {
@@ -7922,6 +7935,7 @@ export function agentRoutes(
       "Heartbeat run not found",
     );
     if (!run) return;
+    describeDownload(res, { issueId: run.issueId });
     const inspection = await providerTraces.inspect(run.id, run.companyId);
     await logActivity(db, {
       companyId: run.companyId,
@@ -8053,6 +8067,7 @@ export function agentRoutes(
         "Heartbeat run not found",
       );
       if (!run) return;
+      describeDownload(res, { issueId: run.issueId });
       const download = await providerTraces.download(run.id, run.companyId);
       if (!download) throw notFound("Provider trace not found");
       await logActivity(db, {
@@ -8137,6 +8152,7 @@ export function agentRoutes(
     const runId = readHeartbeatRunId(req);
     const run = await getAccessibleResource(req, res, heartbeat.getRunLogAccess(runId), "Heartbeat run not found");
     if (!run) return;
+    describeDownload(res, { issueId: run.issueId });
     if (!(await assertRunTelemetryReadAllowed(req, res, run.companyId))) return;
     if (!(await assertRunReadAllowed(req, res, run))) return;
 
@@ -8180,6 +8196,7 @@ export function agentRoutes(
     const operationId = req.params.operationId as string;
     const operation = await getAccessibleResource(req, res, workspaceOperations.getById(operationId), "Workspace operation not found");
     if (!operation) return;
+    describeDownload(res, { issueId: operation.issueId, runId: operation.heartbeatRunId });
     if (!(await assertRunTelemetryReadAllowed(req, res, operation.companyId))) return;
     if (!(await canActorReadWorkspaceOperation(db, access, req.actor, operation))) {
       res.status(404).json({ error: "Workspace operation not found" });

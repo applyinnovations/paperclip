@@ -4,6 +4,7 @@ import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@pa
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
+  CROSS_PRIORITY_DISPATCH_SHARE,
   OLDEST_DISPATCH_SHARE,
   PERSON_WAKE_REASONS,
   RECOVERY_DISPATCH_SHARE,
@@ -14,6 +15,7 @@ import {
   type QueuedRunDispatchInput,
 } from "./queued-run-dispatch-order.js";
 import { isHeartbeatConcurrencyConfigurable, parseHeartbeatPolicy } from "./timer-policy.js";
+import { runOccupiesConcurrencySlotSql } from "./run-slot-admission.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS, cleanContinuationSourceRunId, listCleanContinuationSourceRunIds } from "./queued-run-provenance.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "../instance-settings.js";
 
@@ -201,21 +203,32 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
   });
   const since = dispatchHistoryStart(facts, now);
   const startRows = since ? await db.select({ id: heartbeatRuns.id, wakeReason: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'wakeReason'`,
-    startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt,
+    startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, retryOfRunId: heartbeatRuns.retryOfRunId,
+    contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(${sql.join(QUEUED_RUN_ORDER_CONTEXT_KEYS.map(key =>
+      sql`${key}::text, ${heartbeatRuns.contextSnapshot}->${key}::text`), sql`, `)})`,
     issueId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'issueId'` })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
       isNotNull(heartbeatRuns.startedAt), gte(heartbeatRuns.startedAt, since)))
     .orderBy(desc(heartbeatRuns.startedAt))
-    .limit(Math.max(RECOVERY_DISPATCH_SHARE, OLDEST_DISPATCH_SHARE)) : [];
+    .limit(Math.max(RECOVERY_DISPATCH_SHARE, OLDEST_DISPATCH_SHARE, CROSS_PRIORITY_DISPATCH_SHARE)) : [];
   // A person's recovery restart is person work, so it does not use up system recovery's share;
   // only a start people wait on uses up their oldest-run turn.
   const personStarts = new Set(startRows.length
     ? await listPersonOriginSourceRunIds(db, agent.companyId, startRows.map(row => row.id)) : []);
   const startedTaskIds = [...new Set(startRows.flatMap(row => row.issueId && RUN_ID_PATTERN.test(row.issueId) ? [row.issueId] : []))];
   const personTaskIds = await listPersonTreeIssueIds(db, agent.companyId, startedTaskIds);
-  const recentStarts = startRows.map(row => ({ ...row, personOrigin: personStarts.has(row.id),
-    personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)) }));
+  const cleanStartSources = await listCleanContinuationSourceRunIds(db, agent.companyId,
+    [...new Set(startRows.flatMap(row => cleanContinuationSourceRunId(row) ?? []))]);
+  const recentStarts = startRows.map(row => {
+    const cleanSourceRunId = cleanContinuationSourceRunId(row);
+    return {
+      ...row,
+      personOrigin: personStarts.has(row.id),
+      personWaiting: personStarts.has(row.id) || Boolean(row.issueId && personTaskIds.has(row.issueId)),
+      cleanContinuation: Boolean(cleanSourceRunId && cleanStartSources.has(cleanSourceRunId)),
+    };
+  });
   const counters = dispatchCountersFromStarts(facts, recentStarts, now);
   return { facts, dispatchInput: { now, ...counters }, personOriginChecked };
 }
@@ -254,7 +267,12 @@ export async function agentQueueLinesForRuns(
       ? Promise.resolve(preloaded.runningByAgent)
       : db.select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "running")))
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId),
+          inUuidArray(heartbeatRuns.agentId, agentIds),
+          eq(heartbeatRuns.status, "running"),
+          runOccupiesConcurrencySlotSql(),
+        ))
         .groupBy(heartbeatRuns.agentId)
         .then((rows) => new Map(rows.map((row) => [row.agentId, Number(row.count)]))),
   ]);

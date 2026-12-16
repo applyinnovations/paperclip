@@ -173,7 +173,7 @@ const ISSUE_RESPONSIBLE_USER_WAKE_REASONS = new Set([
   "issue_terminal_blocker_stranded",
   "issue_status_changed",
   "issue_tree_restored",
-  "issue_recovery_action_restored",
+  "provider_artifact_digest_changed", "issue_recovery_action_restored",
   "execution_review_requested",
   "execution_approval_requested",
   "execution_changes_requested",

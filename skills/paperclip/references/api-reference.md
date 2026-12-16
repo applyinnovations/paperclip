@@ -1339,6 +1339,14 @@ Expiration results preserve already resolved items and omit undecided items:
 GET /api/companies/{companyId}/approvals?status=pending
 ```
 
+This list includes pending Board execution-stage approvals (IDs of the form
+`issue-stage:<issueId>:<stageId>`) as well as stored approvals. Pending
+approvals have no route of their own: `GET /api/approvals/pending`, like any
+approval ID that is not a UUID or a well-formed `issue-stage:` ID, returns
+`404 { "error": "Approval not found" }`. To see the stage policy behind a set of
+issues, list them with `includeExecutionPolicy=true`, for example
+`GET /api/companies/{companyId}/issues?status=in_review&includeExecutionPolicy=true`.
+
 ### Approval follow-up (requesting agent)
 
 When a user resolves your approval, you may be woken with:
@@ -1432,13 +1440,14 @@ Terminal states: `done`, `cancelled`
 
 | Method | Path                               | Description                                                                              |
 | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------- |
-| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments) |
+| GET    | `/api/companies/:companyId/issues` | List issues, sorted by priority. Filters: `?status=`, `?assigneeAgentId=`, `?assigneeUserId=`, `?projectId=`, `?labelId=`, `?q=` (full-text search across title, identifier, description, comments). Opt-in fields: `?includeBlockedBy=true` adds readable `blockedBy` summaries; `?includeExecutionPolicy=true` returns each row's `executionPolicy` and `executionState` (review/approval stages) in every view, including `view=rows`, `view=compact` and `view=index`. Without it they are `null` or absent. Both are read-only and follow the same task-read scoping |
 | GET    | `/api/companies/:companyId/issues/count` | Count blocked issues that need attention. `?attention=blocked` is required; other requests return 400. Accepts issue-list filters such as `?status=`, `?assigneeAgentId=`, `?projectId=`, `?labelId=` and `?q=`, and rejects `?limit=` and `?offset=`. For any other count, page through `GET /api/companies/:companyId/issues` with `?limit=` (default 500, maximum 1000) and increasing `?offset=` until a page is empty, and count every returned issue |
 | GET    | `/api/issues/:issueId`             | Issue details + ancestors                                                                |
 | GET    | `/api/issues/:issueId/heartbeat-context` | Compact context for heartbeat: issue state, ancestor summaries, comment cursor, and `currentExecutionWorkspace` when one is linked |
 | GET    | `/api/issues/:issueId/diagnostics/blockers` | Read-only blocker diagnostic with `diagnosis`, readiness, and bounded anomaly flags |
 | GET    | `/api/issues/:issueId/diagnostics/wakes` | Read-only wake-history diagnostic with `diagnosis`, bounded events, and Case-B inference |
 | GET    | `/api/issues/:issueId/diagnostics/subtree` | Read-only subtree diagnostic combining visible child, blocker, and wake edges with `diagnosis` |
+| GET    | `/api/issues/:issueId/dependencies` | Read-only blocker and dependent links the caller can read; changing them is a separate write |
 | POST   | `/api/companies/:companyId/issues` | Create issue (supports `blockedByIssueIds: string[]` for dependencies)                   |
 | PATCH  | `/api/issues/:issueId`             | Update issue; response is authoritative and includes `changes` + `comment` (`Prefer: return=minimal` supported); `blockedByIssueIds` replaces blocker set |
 | POST   | `/api/issues/:issueId/checkout`    | Atomic checkout (claim + start). Idempotent if you already own it.                       |
@@ -1823,6 +1832,8 @@ For sandbox run inspection, see [Run diagnostics from a sandbox](run-diagnostics
 
 The queue and HTTP/2 callback bridges admit company skill detail and file reads,
 `GET /api/assets/{assetId}/content`, `GET /api/issues/{id}/diagnostics/wakes`,
+the read-only blocker views `GET /api/issues/{id}/diagnostics/blockers`,
+`GET /api/issues/{id}/diagnostics/subtree` and `GET /api/issues/{id}/dependencies`,
 `POST /api/issues/{id}/monitor/check-now`, and Record Databases routes
 (`/api/companies/{companyId}/record-databases*`, `/api/companies/{companyId}/records*`,
 and `GET /api/issues/{id}/records`). Use the asset URL embedded in the
@@ -1831,7 +1842,8 @@ parameter to read a referenced script or instruction file.
 
 Bridge admission does not grant resource access. The controller rechecks company,
 task and skill visibility, and monitor-management permission. Asset mutations,
-skill-file mutations and recovery-action resolution remain restricted.
+skill-file mutations, dependency writes (`POST /api/issues/{id}/dependencies`),
+approval decisions, the company attention queue and recovery-action resolution remain restricted.
 
 **Record Databases.**
 

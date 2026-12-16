@@ -282,9 +282,9 @@ async function refuseAlreadyConnectedProviderChoice(
     },
   });
   throw conflict(
-    `${found.serviceSlug} is already connected for this agent, so no external provider choice is needed. `
+    found.instruction ?? (`${found.serviceSlug} is already connected for this agent, so no external provider choice is needed. `
       + "Do not ask the user to connect it. If a call to it failed, treat that as a runtime, MCP or credential "
-      + "fault and report the exact error on the task.",
+      + "fault and report the exact error on the task."),
     { code: "interaction_provider_already_connected", serviceSlug: found.serviceSlug },
   );
 }

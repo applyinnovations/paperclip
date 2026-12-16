@@ -48,6 +48,7 @@ import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
 import {
+  isWorkspaceFinalizationHoldDeadlineError,
   withNativeWorkspaceFinalizationOwnership,
   NativeWorkspaceFinalizationBusyError,
   NativeWorkspaceFinalizationOwnershipLostError,
@@ -1194,7 +1195,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       throw adapterErr;
     }
     if (adapterErr instanceof NativeWorkspaceFinalizationBusyError
-      || adapterErr instanceof NativeWorkspaceFinalizationOwnershipLostError) {
+      || (adapterErr instanceof NativeWorkspaceFinalizationOwnershipLostError
+        && !isWorkspaceFinalizationHoldDeadlineError(adapterErr))) {
       input.effects.onNativeWorkspaceFinalizeScheduled();
       throw adapterErr;
     }
@@ -1399,7 +1401,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           permanent: unrecoverable,
           failureCause: postResultFailure
             ? `native_post_result_failure: category=${postResultFailure.category}`
-            : remoteWorkspaceFailureCause(adapterErr),
+            : isWorkspaceFinalizationHoldDeadlineError(adapterErr)
+              ? "workspace_lock_lease_lost:hold_deadline"
+              : remoteWorkspaceFailureCause(adapterErr),
         });
         input.effects.onNativeWorkspaceFinalizeScheduled();
         throw new NativeWorkspaceFinalizeScheduledError(

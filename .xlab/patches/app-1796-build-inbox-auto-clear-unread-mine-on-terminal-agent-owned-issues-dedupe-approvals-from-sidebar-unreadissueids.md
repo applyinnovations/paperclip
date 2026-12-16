@@ -25,3 +25,11 @@ Everything is derived at query time, so existing noise clears without a migratio
 ## Why `keep-minimal`
 
 The changes are inside the predicates that upstream's unread and badge functions own. Those functions have no hook or policy parameter, so a plugin or wrapper cannot change them. The fix is generic. Offer it upstream after it has run in production, and switch to `upstream-pr` with the PR link. Drop this record (`drop-on-upstream`) if upstream ships equivalent rules.
+
+## APP-6456 sidebar polling
+
+The badge route shares in-flight reads and keeps results for three seconds in a process-wide LRU of 256 entries. Each router, company and actor has a separate key. Company activity, run queue/status changes and agent status changes invalidate pending and completed entries. Writes outside the local event bus rely on expiry. The route still checks company access on every request. Express revalidates the private response against the sorted, deduplicated unread IDs.
+
+The unread query applies the shared predicate to the 100 highest-ranked visible Mine issues in one statement. The badge service sorts the remaining IDs after removing approval issues. Server-Timing reports access, joins, dismissals, unread, approvals and runs. The cache description distinguishes miss, shared and hit. Skipped phases report zero.
+
+The optimized Mine participation query uses the same terminal-task eligibility rule as the badge and the regular list. Pending requests can supply participation even on a closed issue. Archive timing tests keep terminal examples eligible with an open approval, and cutoff tests seed active tasks to retain their intended page sizes.

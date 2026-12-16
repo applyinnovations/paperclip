@@ -43,6 +43,10 @@ CLI_PACKAGE = "paperclipai"
 UI_PACKAGE = "@paperclipai/ui"
 
 SERVER_PREPARE_RUNNER_PREFIX = "pnpm run prepare:runner-vendor && "
+SERVER_TYPECHECK_PREP_PREFIX = (
+    "pnpm --filter @paperclipai/paperclip-runner run build:typescript && "
+    "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && "
+)
 
 # Top-level directories whose contents never affect Node/TS/Rust workspace
 # typecheck or build steps.
@@ -511,6 +515,23 @@ def server_fast_build_command(server_package_json=None):
     return None
 
 
+def server_fast_typecheck_command(server_package_json=None):
+    """Return server's typecheck script without runner/plugin-sdk prep, or None.
+
+    When pr-check or ci.sh has just built @paperclipai/plugin-sdk build deps
+    and @paperclipai/paperclip-runner TypeScript dist, stripping that prefix
+    avoids running build:typescript a second time (~18 s) while still running
+    `node scripts/typecheck-layers.mjs`. Returns None if upstream changes
+    server/package.json's typecheck prefix so callers fall back cleanly.
+    """
+    path = pathlib.Path(server_package_json) if server_package_json else (REPO_ROOT / "server" / "package.json")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tc_cmd = (manifest.get("scripts") or {}).get("typecheck", "")
+    if tc_cmd.startswith(SERVER_TYPECHECK_PREP_PREFIX):
+        return tc_cmd[len(SERVER_TYPECHECK_PREP_PREFIX):]
+    return None
+
+
 def git_lines(*args):
     result = subprocess.run(["git", *args], check=True, capture_output=True, text=True)
     return [line for line in result.stdout.splitlines() if line]
@@ -519,6 +540,13 @@ def git_lines(*args):
 def main(argv):
     if len(argv) >= 2 and argv[1] == "server-fast-build-cmd":
         cmd = server_fast_build_command()
+        if not cmd:
+            return 1
+        print(cmd)
+        return 0
+
+    if len(argv) >= 2 and argv[1] == "server-fast-typecheck-cmd":
+        cmd = server_fast_typecheck_command()
         if not cmd:
             return 1
         print(cmd)

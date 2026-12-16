@@ -140,7 +140,13 @@ export interface KubernetesEnvironmentConfigInput {
   backend?: "sandbox-cr" | "job";
   inCluster?: boolean;
   runtimeClassName?: string;
-  egressMode?: "cilium" | "standard";
+  egressMode?: "cilium" | "standard" | "proxy";
+  /** Required by the plugin when `egressMode` is `proxy`. */
+  egressProxy?: {
+    url: string;
+    enforcement: "observe" | "enforce";
+    noProxy?: string[];
+  };
   egressAllowFqdns?: string[];
   egressAllowCidrs?: string[];
   namespacePrefix?: string;
@@ -786,6 +792,10 @@ export function environmentService(db: Db) {
         };
       },
     );
+    if (reconciliation.action === "updated" || providerReactivated) {
+      const { recoverProviderArtifacts } = await import("./provider-artifact-recovery.js");
+      await recoverProviderArtifacts(db, { environmentId: reconciliation.environment.id });
+    }
     if (reconciliation.action !== "unchanged" || trackingInitialized) {
       const action = reconciliation.action === "added"
         ? "environment.managed_stock_added"
@@ -1264,6 +1274,10 @@ export function environmentService(db: Db) {
           }
           throw error;
         });
+      if (row && (changesTarget || patch.status === "active")) {
+        const { recoverProviderArtifacts } = await import("./provider-artifact-recovery.js");
+        await recoverProviderArtifacts(writeDb as Db, { environmentId: id });
+      }
       return row ? toEnvironment(row) : null;
     },
 

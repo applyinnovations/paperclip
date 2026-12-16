@@ -764,7 +764,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
-  it("escalates an unchanged paused-assignee snapshot and publishes its committed notice", async () => {
+  it("escalates an unchanged paused-assignee snapshot, publishes its notice and wakes only the manager", async () => {
     const { companyId, managerId, coderId, sourceIssue } = await seedCompany();
     const observed = (await issueService(db).update(sourceIssue.id, { status: "todo" }))!;
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, coderId));
@@ -773,9 +773,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(result).toMatchObject({ escalated: 1, issueIds: [observed.id] });
     expect(await db.select().from(issues).where(eq(issues.id, observed.id)))
       .toMatchObject([{ status: "blocked", assigneeAgentId: coderId }]);
-    expect(await db.select().from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, observed.id)))
-      .toMatchObject([{ status: "active", previousOwnerAgentId: coderId }]);
+    const actions = await db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, observed.id));
+    expect(actions).toMatchObject([{ status: "active", previousOwnerAgentId: coderId,
+      evidence: { delegateAgentId: managerId } }]);
     expect(await db.select().from(issueComments)
       .where(eq(issueComments.issueId, observed.id))).toHaveLength(1);
     expect(await db.select().from(activityLog)
@@ -783,12 +784,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .toMatchObject([{ details: expect.objectContaining({ status: "blocked" }) }]);
     expect(await db.select().from(agentWakeupRequests)
       .where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
-    // APP-6874 wakes the paused owner's reachable manager delegate (never the paused owner).
+    const action = actions[0]!;
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
-    expect(enqueueWakeup).toHaveBeenCalledWith(
-      managerId,
-      expect.objectContaining({ reason: "issue_paused_owner_recovery_delegate" }),
-    );
+    expect(enqueueWakeup).toHaveBeenCalledWith(managerId, expect.objectContaining({
+      reason: "issue_paused_owner_recovery_delegate",
+      idempotencyKey: `issue_paused_owner_recovery_delegate:${action.id}:${action.fingerprint}`,
+      payload: expect.objectContaining({ issueId: observed.id, recoveryActionId: action.id }),
+      issueStateGuard: { statuses: ["blocked"], assigneeAgentId: coderId, oncePerIdempotencyKey: true },
+    }));
   });
 
   it.each([false, true])("settles escalation on a one-connection pool (legacy recovery issue: %s)", async (legacyRecoveryIssue) => {

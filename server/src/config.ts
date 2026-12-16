@@ -105,6 +105,7 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
+  nativeCheckpointRetentionHours: number;
   nativeRunnerEvidenceRetentionDays: number;
   /** Days after which finished runs' bulky payload columns are slimmed; 0 disables. */
   heartbeatRunRetentionDays: number;
@@ -351,6 +352,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const skillVersionRetentionKeepNewest = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_KEEP", 0);
   const skillVersionRetentionGraceMinutes = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES", 60);
   const nativeHarnessBackupExpirationDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS", 7));
+  const nativeCheckpointRetentionHours = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_RETENTION_HOURS", 6));
   const nativeRunnerEvidenceRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_RUNNER_EVIDENCE_RETENTION_DAYS", 7));
   // Finished runs keep their excerpts, rendered context and output copies
   // only this many days; then heartbeat-run-retention slims them. 0 disables.
@@ -413,6 +415,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
+    nativeCheckpointRetentionHours,
     nativeRunnerEvidenceRetentionDays,
     heartbeatRunRetentionDays,
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",

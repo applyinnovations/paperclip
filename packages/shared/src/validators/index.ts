@@ -446,6 +446,9 @@ export {
 
 export {
   MAX_ISSUE_KV_LABELS,
+  GITHUB_REPOSITORY_PATTERN,
+  issueUnblockWakeTargetSchema,
+  issueUnblockDescriptorSchema,
   createIssueSchema,
   issueSummariesQuerySchema,
   issueChatBootstrapQuerySchema,
