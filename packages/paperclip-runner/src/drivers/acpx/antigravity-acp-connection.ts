@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { AcpRuntimeEvent } from "acpx/runtime";
+import { antigravityRpcDiagnostic, isAntigravityAuthRpcError } from "./antigravity-rpc-error.js";
 
 const EXIT_OUTPUT_GRACE_MS = 200;
 
@@ -9,12 +10,15 @@ export const jsonRecord = (value: unknown): Json =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 
 export class AntigravityRpcError extends Error {
-  constructor(readonly method: string, readonly error: Json) {
-    super(`${method} failed: ${typeof error.message === "string" ? error.message.slice(0, 500) : "provider error"}`);
+  readonly authRequired: boolean;
+  constructor(readonly method: string, error: Json, environment: NodeJS.ProcessEnv = {}) {
+    super(antigravityRpcDiagnostic(method, error, environment));
+    this.authRequired = isAntigravityAuthRpcError(error);
   }
 }
 
 export interface AntigravityAcpConnectionOptions {
+  environment: NodeJS.ProcessEnv;
   createProcessLostError: () => Error;
   createTimeoutError: (method: string) => Error;
 }
@@ -138,7 +142,7 @@ export class AntigravityAcpConnection {
     if (!pending) return;
     this.#pending.delete(id);
     if (pending.timer) clearTimeout(pending.timer);
-    if (message.error !== undefined) pending.reject(new AntigravityRpcError(pending.method, jsonRecord(message.error)));
+    if (message.error !== undefined) pending.reject(new AntigravityRpcError(pending.method, jsonRecord(message.error), this.#options.environment));
     else pending.resolve(jsonRecord(message.result));
   }
 

@@ -49,14 +49,17 @@ class ProcessLostError extends Error {
 export class AntigravityAcpError extends Error {
   readonly retryable = false;
   readonly providerFailure;
+  readonly diagnostic: string | undefined;
   constructor(
     readonly code: string,
     message: string,
     category: "authentication" | "invalid_request" | "model_unavailable" | "rate_limit" | "quota_exhausted" | "unknown" = "unknown",
+    options: { diagnostic?: string; environment?: NodeJS.ProcessEnv } = {},
   ) {
     super(message);
+    this.diagnostic = options.diagnostic;
     this.name = "AntigravityAcpError";
-    this.providerFailure = createProviderFailure({ provider: "antigravity", phase: "startup", message, category });
+    this.providerFailure = createProviderFailure({ provider: "antigravity", phase: "startup", message, category, environment: options.environment });
   }
 }
 
@@ -219,6 +222,7 @@ export async function openAntigravityAcpRuntime(
     : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
+    environment: options.launchEnvironment,
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
   });
@@ -336,24 +340,16 @@ export async function openAntigravityAcpRuntime(
         }, requestTimeoutMs);
         sessionId = typeof opened.sessionId === "string" && opened.sessionId ? opened.sessionId : saved.sessionId;
       } catch (error) {
-        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
-          throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
-        }
-        throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation could not be resumed");
+        if (error instanceof AntigravityRpcError && error.authRequired) throw error;
+        throw new AntigravitySavedStateIncompatibleError(error instanceof AntigravityRpcError
+          ? error.message : "the saved Antigravity conversation could not be resumed");
       }
     } else {
-      try {
-        opened = await connection.request("session/new", {
-          cwd: options.cwd,
-          mcpServers,
-          ...(sessionMeta ? { _meta: sessionMeta } : {}),
-        }, requestTimeoutMs);
-      } catch (error) {
-        if (error instanceof AntigravityRpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
-          throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED", "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication");
-        }
-        throw error;
-      }
+      opened = await connection.request("session/new", {
+        cwd: options.cwd,
+        mcpServers,
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
+      }, requestTimeoutMs);
       if (typeof opened.sessionId !== "string" || !opened.sessionId) {
         throw new AntigravityAcpError("ANTIGRAVITY_SESSION_INVALID", "Antigravity did not return a session ID.");
       }
@@ -400,6 +396,14 @@ export async function openAntigravityAcpRuntime(
     const cleanup = retire();
     options.retainFailedAdmissionCleanup(cleanup);
     await cleanup.catch(() => undefined);
+    if (error instanceof AntigravityRpcError) {
+      const details = { diagnostic: error.message, environment: options.launchEnvironment };
+      if (error.authRequired) {
+        throw new AntigravityAcpError("ANTIGRAVITY_AUTH_REQUIRED",
+          "Google Antigravity sign-in is required. Reconnect your Google account and try again.", "authentication", details);
+      }
+      throw new AntigravityAcpError("ANTIGRAVITY_RPC_ERROR", error.message, "unknown", details);
+    }
     throw error;
   }
 

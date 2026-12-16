@@ -253,6 +253,7 @@ export async function openAntigravitySwarmRuntime(
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner } : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
+    environment: options.launchEnvironment,
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH", `The Antigravity CLI did not answer ${method} in time.`),
   });
@@ -326,14 +327,7 @@ export async function openAntigravitySwarmRuntime(
       _meta: { antigravity: { systemPrompt: { append: instructions } } },
     };
     guard.sessionRequest(sessionParams);
-    let opened: Json;
-    try { opened = await connection.request("session/new", sessionParams, requestTimeoutMs); } catch (error) {
-      if (error instanceof RpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
-        throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED",
-          "The Antigravity CLI on this computer is not signed in to Google. Sign in to the CLI once, then retry.");
-      }
-      throw error;
-    }
+    const opened = await connection.request("session/new", sessionParams, requestTimeoutMs);
     await stage("session");
     sessionId = guard.sessionResult(opened);
     const targetMode = guard.targetMode();
@@ -358,6 +352,14 @@ export async function openAntigravitySwarmRuntime(
     const cleanup = retire();
     options.retainFailedAdmissionCleanup(cleanup);
     await cleanup.catch(() => undefined);
+    if (error instanceof RpcError) {
+      const diagnostic = error.message;
+      if (error.authRequired) {
+        throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED",
+          "The Antigravity CLI on this computer is not signed in to Google. Sign in to the CLI once, then retry.", { diagnostic });
+      }
+      throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_RPC_ERROR", "The Antigravity CLI could not start the swarm.", { diagnostic });
+    }
     throw error;
   }
 
