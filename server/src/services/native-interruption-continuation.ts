@@ -3,8 +3,9 @@ import { heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, type Db } 
 import { LEGACY_LAUNCH_UNPREPARED_FAILURE, RESTART_CLASS_FAILURE_CODES, isLegacyLaunchUnpreparedFailure,
   isRestartClassFailureCode } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { continueFreshInTransaction, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
+import { continueFreshInTransaction, FRESH_CONTINUATION_CHECK_KEY, recordFreshContinuationCheck } from "./fresh-continuation-fallback.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
+import { settleHaltedNativeInterruptionHold } from "./recovery/repeated-failure-continuation-brake.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -28,6 +29,10 @@ export async function continueNativeInterruption(tx: Db, input: {
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
   const fresh = await continueFreshInTransaction(tx, { companyId: action.companyId, runId: run.id, trigger: "recovery_refused", now });
+  if (fresh.kind === "repeated_failure_halted") {
+    await settleHaltedNativeInterruptionHold(tx, { action, run, halt: fresh, checkKey: FRESH_CONTINUATION_CHECK_KEY, now });
+    return true;
+  }
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
   return true;
 }
