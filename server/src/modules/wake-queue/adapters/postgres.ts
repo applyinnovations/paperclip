@@ -485,6 +485,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       const answeredAt = new Date(response.comment.createdAt);
       if (!task || (task.completedAt && answeredAt.getTime() > task.completedAt.getTime())) return null;
+      // An answer saved before the finishing run started was already part of
+      // that run's task history, so closing the task did not drop it (this
+      // includes a declined connection request resolved while the task was
+      // blocked). Only an answer that arrived during the run is owed input.
+      if (run.startedAt && answeredAt.getTime() <= run.startedAt.getTime()) return null;
       // in_progress is refused while blockers are unresolved, and reopening would throw inside this drain.
       const readiness = await issuesSvc.getDependencyReadiness(issueId, tx);
       return readiness.unresolvedBlockerIssueIds.length > 0 ? "blocked" : "deliver";

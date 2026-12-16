@@ -477,6 +477,7 @@ async function promoteDeferredWake(
         issueId: reopened.id,
         identifier: reopened.identifier,
         reopenedFrom: currentIssue.status,
+        reopenedTo: reopened.status,
       });
       currentIssue = reopened;
     }
