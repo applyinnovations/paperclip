@@ -1,6 +1,6 @@
 # Requested-file heuristic: ignore "build issue", "N-file" modifiers, dash clauses and tool-purpose clauses
 
-- Branch: `APP-6805-paperclip-avoid-false-positive-file-deliverable-requirement-on-noun-modifier-build-issue-n-file-prose` ([#386](https://github.com/applyinnovations/paperclip/pull/386)), `APP-7606-paperclip-avoid-false-positive-file-deliverable-requirement-on-tool-script-needs-to-write-file-diagnostic-prose`
+- Branch: `APP-6805-paperclip-avoid-false-positive-file-deliverable-requirement-on-noun-modifier-build-issue-n-file-prose` ([#386](https://github.com/applyinnovations/paperclip/pull/386)), `APP-7606-paperclip-avoid-false-positive-file-deliverable-requirement-on-tool-script-needs-to-write-file-diagnostic-prose` ([#470](https://github.com/applyinnovations/paperclip/pull/470))
 - Upstream status: Not yet offered; generic, upstream candidate (the heuristic's file exists upstream)
 - Disposition: upstream-pr — generic false-positive fix in the native requested-file heuristic
 
