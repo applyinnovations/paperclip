@@ -65,6 +65,7 @@ import { Counter, Gauge, Registry, collectDefaultMetrics } from "@prometheus-io/
 import { workspaceSourceGateStats } from "./services/workspace-source-lock.js";
 import { environmentProviderWaitCounts } from "./services/environment-provider-wait-metrics.js";
 import { getSandboxTransferLimiter, type SandboxTransferLimiterSnapshot } from "./services/sandbox-transfer-limiter.js";
+import { registerBlockerAttentionMetrics, type BlockerAttentionMetricsOptions } from "./services/blocker-attention-metrics.js";
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
@@ -97,6 +98,7 @@ export interface ProcessMetricsSources {
   readProcessRssBytes?: (pid: number) => Promise<number | null>;
   /** Optional database for cached issue/run lifecycle phase metrics. */
   db?: Db | null;
+  blockerAttention?: BlockerAttentionMetricsOptions;
   deliveryLifecycle?: DeliveryLifecycleMetricsOptions;
   /** Optional bridge exposing plugin-written Prometheus gauges and counters. */
   pluginMetrics?: PluginMetricsBridge | null;
@@ -284,6 +286,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
   registerAiUsageMetrics(registry, sources.aiUsageStore);
   if (db) registerOwnerReportMetrics(registry, db);
 
+  registerBlockerAttentionMetrics(registry, sources.db ?? null, sources.blockerAttention);
   if (sources.db || sources.deliveryLifecycle?.loadSnapshot) {
     registerDeliveryLifecycleMetrics(registry, sources.db ?? null, sources.deliveryLifecycle);
   }
