@@ -35,9 +35,9 @@
  * reopened.
  *
  * Backlog health: `paperclip_issues_blocked_by_attention` classifies open
- * `blocked` issues by blocker attention state (`zombie`, `covered`,
- * `dead_tree`, `self_blocked`), blocker tree liveness, and whether all blocking
- * relations point to closed issues; `paperclip_issues_open_age_seconds_quantile`
+ * `blocked` issues by blocker attention state (`zombie`, `recovery_hold`,
+ * `cancelled_blocker`, `covered`, `dead_tree`, `self_blocked`), blocker tree
+ * liveness, and whether all blocking relations point to closed issues; `paperclip_issues_open_age_seconds_quantile`
  * tracks per-company open backlog p50 and p90 age.
  * `paperclip_blocked_roots_without_wake_target` (with `_oldest_seconds`) counts
  * agent-owned blocked roots that nothing will wake: no open blocker, no live
@@ -116,7 +116,13 @@ export interface AgentStatusRow {
   max_concurrent_runs?: number;
 }
 
-export type BlockedAttentionState = "zombie" | "covered" | "dead_tree" | "self_blocked";
+export type BlockedAttentionState =
+  | "zombie"
+  | "recovery_hold"
+  | "cancelled_blocker"
+  | "covered"
+  | "dead_tree"
+  | "self_blocked";
 
 export interface IssueBlockedAttentionRow {
   company_id: string;
@@ -207,7 +213,14 @@ const QUEUED_RUN_STATUSES = new Set(["queued", "scheduled_retry"]);
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
 const ZERO_FILLED_RUN_STATUSES = ["queued", "running"] as const;
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
-const BLOCKED_ATTENTION_STATES: ReadonlySet<string> = new Set(["zombie", "covered", "dead_tree", "self_blocked"]);
+const BLOCKED_ATTENTION_STATES: ReadonlySet<string> = new Set([
+  "zombie",
+  "recovery_hold",
+  "cancelled_blocker",
+  "covered",
+  "dead_tree",
+  "self_blocked",
+]);
 
 /** Histogram upper bounds (seconds) for Board approval turnaround: 5m, 15m, 1h, 4h, 12h, 1d, 3d. */
 export const APPROVAL_WAIT_BUCKETS = [300, 900, 3600, 14400, 43200, 86400, 259200] as const;
@@ -307,6 +320,14 @@ export const RUN_STATUSES_QUERY = sql`
  * closed (`zombie`), actively worked on (`covered`), stalled (`dead_tree`), or
  * absent (`self_blocked`). Scans only currently active/queued/scheduled_retry
  * runs in a small CTE so scrapes stay lightweight.
+ *
+ * Closed-only blocker sets are split so `zombie` means a genuine all-`done`
+ * stale hold: an issue under an active execution recovery hold
+ * (`issue_recovery_actions` in `active`/`escalated`, which agents cannot leave
+ * `blocked` past) is `recovery_hold`, and one with a `cancelled` blocker
+ * (which never resolves and is left to its owner) is `cancelled_blocker`. The
+ * hold probe is one indexed EXISTS on (company_id, source_issue_id, status),
+ * evaluated only for closed-only blocker sets.
  */
 export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
   WITH active_runs AS (
@@ -327,6 +348,7 @@ export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
       ) AS self_live,
       coalesce(b_agg.blocker_count, 0) AS blocker_count,
       coalesce(b_agg.open_blocker_count, 0) AS open_blocker_count,
+      coalesce(b_agg.cancelled_blocker_count, 0) AS cancelled_blocker_count,
       coalesce(b_agg.blocker_live, false) AS blocker_live
     FROM issues i
     JOIN companies c ON c.id = i.company_id
@@ -334,6 +356,7 @@ export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
       SELECT
         count(*)::int AS blocker_count,
         count(*) FILTER (WHERE b.status NOT IN ('done', 'cancelled'))::int AS open_blocker_count,
+        count(*) FILTER (WHERE b.status = 'cancelled')::int AS cancelled_blocker_count,
         bool_or(
           b.status IN ('in_progress', 'in_review')
           OR EXISTS (
@@ -358,6 +381,14 @@ export const ISSUE_BLOCKED_ATTENTION_QUERY = sql`
       company,
       CASE
         WHEN blocker_count = 0 THEN 'self_blocked'
+        WHEN open_blocker_count = 0 AND EXISTS (
+          SELECT 1
+          FROM issue_recovery_actions ira
+          WHERE ira.company_id = blocked_issues.company_id
+            AND ira.source_issue_id = blocked_issues.id
+            AND ira.status IN ('active', 'escalated')
+        ) THEN 'recovery_hold'
+        WHEN open_blocker_count = 0 AND cancelled_blocker_count > 0 THEN 'cancelled_blocker'
         WHEN open_blocker_count = 0 THEN 'zombie'
         WHEN (self_live OR blocker_live) THEN 'covered'
         ELSE 'dead_tree'

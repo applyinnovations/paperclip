@@ -7282,6 +7282,7 @@ export function recoveryService(
       );
     }
 
+    const repeatedFailureIssueIdsByCompany = new Map<string, string[]>();
     const candidatesByCompany = new Map<string, typeof candidates>();
     for (const candidate of candidates) {
       const companyCandidates =
@@ -7383,6 +7384,9 @@ export function recoveryService(
           result.failedWakeBackoffSkipped += 1;
           if (circuit.consecutiveFailures >= DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK) {
             result.repeatedFailureIssueIds.push(candidate.id);
+            const companyRepeated = repeatedFailureIssueIdsByCompany.get(companyId) ?? [];
+            companyRepeated.push(candidate.id);
+            repeatedFailureIssueIdsByCompany.set(companyId, companyRepeated);
           }
           opts?.onDeferredDeadline?.(circuit.retryAt);
           continue;
@@ -7444,7 +7448,7 @@ export function recoveryService(
           result.deferredOrFailed += 1;
           result.enqueueFailed += 1;
           logger.warn(
-            { err, issueId: candidate.id, agentId, idempotencyKey, source },
+            { err, companyId, issueId: candidate.id, agentId, idempotencyKey, source },
             "failed to enqueue dependency wake from issue graph liveness backstop",
           );
         }
@@ -7462,10 +7466,13 @@ export function recoveryService(
         "issue graph liveness backstop healed resolved blocked dependency wakes",
       );
     }
-    if (result.repeatedFailureIssueIds.length > 0) {
+    // One line per company so log alerts can group and route by company
+    // without parsing issue ids; the message string stays stable.
+    for (const [companyId, issueIds] of repeatedFailureIssueIdsByCompany) {
       logger.warn(
         {
-          issueIds: result.repeatedFailureIssueIds,
+          companyId,
+          issueIds,
           source,
         },
         "issue graph liveness backstop is backing off blocked tasks whose resolved-dependency runs keep failing",

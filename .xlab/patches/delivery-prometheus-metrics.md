@@ -1,6 +1,6 @@
 # Prometheus bridge for plugin `metrics.write` and cached Paperclip issue/run lifecycle phase metrics on `/metrics`
 
-- Branch: `feat/delivery-prometheus-metrics`
+- Branch: `feat/delivery-prometheus-metrics`; `APP-5677-build-fix-done_but_blocking-diagnostic-recovery-hold-visibility-and-zombie-metric-exclusions-paperclip` ([#455](https://github.com/applyinnovations/paperclip/pull/455))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic metrics; upstream's instance-admin metrics endpoint (#21708) is JSON for admins, not a Prometheus exposition, so it does not replace this
 
@@ -14,3 +14,5 @@ Plugins using `ctx.metrics.write` (such as the GitHub plugin emitting per-reposi
 **Issue completion throughput (APP-6463).** `paperclip_issues_completed_total` counts each `issue.updated` activity row once when a REST update, native status decision, or plugin patch records a transition to `done`. Updates that keep an issue at `done` do not count. The first refresh includes previously missed events from the activity log, so the counter can jump at rollout.
 
 **Monotonic terminal run counts on same-run resume (APP-6661).** Native runs waiting for a same-run retry are stored by upstream as `status = 'failed'` (or `'succeeded'` on transient finalization errors) with `native_phase = 'retryable_failure'` and transition back to `'running'` on resume. `RUN_STATUSES_QUERY` in `delivery-lifecycle-metrics.ts` now classifies those pending retries as `scheduled_retry` (matching upstream's `isPendingNativeRetry`), and `paperclip_runs_total` enforces a per-series high-water mark for terminal statuses (`succeeded`, `failed`, `cancelled`, `timed_out`, `interrupted`) so PromQL `increase()` never interprets a resumed or reopened run as a counter reset. Still no upstream file edited.
+
+**Zombie means a genuine all-done stale hold (APP-5677, [#455](https://github.com/applyinnovations/paperclip/pull/455)).** `paperclip_issues_blocked_by_attention` counted every blocked issue whose blockers were all closed as `state="zombie"`, including issues with a `cancelled` blocker (which never resolves and is left to its owner, APP-1133/APP-1175) and issues held by an active execution recovery hold (`issue_recovery_actions` in `active`/`escalated`, which agents cannot leave `blocked` past). `ISSUE_BLOCKED_ATTENTION_QUERY` now classifies those closed-only sets as `state="recovery_hold"` (checked first, one indexed `EXISTS` on `(company_id, source_issue_id, status)`) and `state="cancelled_blocker"`, so `zombie` counts only all-`done` sets with no hold. `self_blocked`, `covered` and `dead_tree` are unchanged. Two new bounded `state` values; no new labels.

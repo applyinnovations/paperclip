@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
 import { eq } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issueRelations, issues, projects } from "@paperclipai/db";
 import {
   BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY,
   ISSUE_BLOCKED_ATTENTION_QUERY,
@@ -627,6 +627,7 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(issueRecoveryActions);
     await db.delete(issueRelations);
     await db.delete(issues);
     await db.delete(projects);
@@ -815,7 +816,8 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     ]);
 
     await db.insert(issueRelations).values([
-      // Zombie: all blockers closed (done + cancelled)
+      // All blockers closed (done + cancelled): the cancelled blocker never
+      // resolves and is owner-actioned, so this is not a zombie.
       { companyId, issueId: doneBlockerId, relatedIssueId: zombieIssueId, type: "blocks" },
       { companyId, issueId: cancelledBlockerId, relatedIssueId: zombieIssueId, type: "blocks" },
       // Covered by in_progress blocker
@@ -838,7 +840,10 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     assertValidPrometheusExposition(body);
 
     expect(body).toContain(
-      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="zombie",tree_live="false",has_closed_blocker="true"} 1`,
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="cancelled_blocker",tree_live="false",has_closed_blocker="true"} 1`,
+    );
+    expect(body).not.toContain(
+      `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="zombie"`,
     );
     expect(body).toContain(
       `paperclip_issues_blocked_by_attention{company_id="${companyId}",company="Acme",state="covered",tree_live="true",has_closed_blocker="false"} 2`,
@@ -868,6 +873,104 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
     // Company with zero open issues reports explicit 0 for both quantiles.
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.5")).toBe(0);
     expect(readQuantile(emptyCompanyId, "QuietCo", "0.9")).toBe(0);
+  });
+
+  it("counts only genuine all-done blocked issues as zombie, splitting out cancelled blockers and recovery holds", async () => {
+    const companyId = randomUUID();
+    const engineerId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acme", issuePrefix: `Z${companyId.slice(0, 6)}` });
+    await db.insert(agents).values({
+      id: engineerId, companyId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local",
+    });
+
+    const doneBlockerId = randomUUID();
+    const otherDoneBlockerId = randomUUID();
+    const cancelledBlockerId = randomUUID();
+    const activeBlockerId = randomUUID();
+    const idleBlockerId = randomUUID();
+    const zombieId = randomUUID();
+    const cancelledOnlyId = randomUUID();
+    const doneAndCancelledId = randomUUID();
+    const recoveryHeldId = randomUUID();
+    const escalatedHeldId = randomUUID();
+    const resolvedHoldId = randomUUID();
+    const heldWithOpenBlockerId = randomUUID();
+    const coveredMixedId = randomUUID();
+    const deadTreeMixedId = randomUUID();
+    const selfBlockedHeldId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: doneBlockerId, companyId, title: "Done blocker", status: "done" },
+      { id: otherDoneBlockerId, companyId, title: "Other done blocker", status: "done" },
+      { id: cancelledBlockerId, companyId, title: "Cancelled blocker", status: "cancelled" },
+      { id: activeBlockerId, companyId, title: "Active blocker", status: "in_progress" },
+      { id: idleBlockerId, companyId, title: "Idle blocker", status: "todo" },
+      { id: zombieId, companyId, title: "All done, no hold", status: "blocked" },
+      { id: cancelledOnlyId, companyId, title: "Cancelled only", status: "blocked" },
+      { id: doneAndCancelledId, companyId, title: "Done and cancelled", status: "blocked" },
+      { id: recoveryHeldId, companyId, title: "All done under active hold", status: "blocked" },
+      { id: escalatedHeldId, companyId, title: "All done under escalated hold", status: "blocked" },
+      { id: resolvedHoldId, companyId, title: "All done, resolved hold", status: "blocked" },
+      { id: heldWithOpenBlockerId, companyId, title: "Held with open blocker", status: "blocked" },
+      { id: coveredMixedId, companyId, title: "Mixed live", status: "blocked" },
+      { id: deadTreeMixedId, companyId, title: "Mixed idle", status: "blocked" },
+      { id: selfBlockedHeldId, companyId, title: "Self blocked under hold", status: "blocked" },
+    ]);
+    const blocks = (blockerId: string, blockedId: string) => ({
+      companyId, issueId: blockerId, relatedIssueId: blockedId, type: "blocks" as const,
+    });
+    await db.insert(issueRelations).values([
+      blocks(doneBlockerId, zombieId),
+      blocks(otherDoneBlockerId, zombieId),
+      blocks(cancelledBlockerId, cancelledOnlyId),
+      blocks(doneBlockerId, doneAndCancelledId),
+      blocks(cancelledBlockerId, doneAndCancelledId),
+      blocks(doneBlockerId, recoveryHeldId),
+      blocks(doneBlockerId, escalatedHeldId),
+      blocks(cancelledBlockerId, escalatedHeldId),
+      blocks(doneBlockerId, resolvedHoldId),
+      blocks(idleBlockerId, heldWithOpenBlockerId),
+      blocks(doneBlockerId, coveredMixedId),
+      blocks(activeBlockerId, coveredMixedId),
+      blocks(doneBlockerId, deadTreeMixedId),
+      blocks(idleBlockerId, deadTreeMixedId),
+    ]);
+    const hold = (sourceIssueId: string, status: string) => ({
+      companyId,
+      sourceIssueId,
+      kind: "execution_recovery",
+      status,
+      ownerType: "agent",
+      ownerAgentId: engineerId,
+      cause: "native_continuation_requires_reconciliation",
+      fingerprint: `metrics-test:${sourceIssueId}:${status}`,
+      nextAction: "Reconcile the interrupted execution.",
+    });
+    await db.insert(issueRecoveryActions).values([
+      hold(recoveryHeldId, "active"),
+      hold(escalatedHeldId, "escalated"),
+      hold(resolvedHoldId, "resolved"),
+      hold(heldWithOpenBlockerId, "active"),
+      hold(selfBlockedHeldId, "active"),
+    ]);
+
+    const snapshot = await queryDeliveryLifecycleSnapshot(db);
+    const rows = (snapshot.blockedAttention ?? []).filter((row) => row.company_id === companyId);
+    const count = (state: string, treeLive: "true" | "false", hasClosedBlocker: "true" | "false") =>
+      rows.find((row) => row.state === state && row.tree_live === treeLive && row.has_closed_blocker === hasClosedBlocker)?.cnt ?? 0;
+
+    // Genuine all-done stale holds only: no cancelled blocker, no active hold.
+    // A resolved recovery action is history, not a hold.
+    expect(count("zombie", "false", "true")).toBe(2);
+    // Cancelled-only and done+cancelled sets are owner-actioned, not zombies.
+    expect(count("cancelled_blocker", "false", "true")).toBe(2);
+    // Active and escalated holds keep the issue blocked on purpose (agents get 409).
+    expect(count("recovery_hold", "false", "true")).toBe(2);
+    // Open blockers and missing relations keep their existing classifications.
+    expect(count("dead_tree", "false", "false")).toBe(2);
+    expect(count("covered", "true", "false")).toBe(1);
+    expect(count("self_blocked", "false", "false")).toBe(1);
+    expect(rows.reduce((total, row) => total + row.cnt, 0)).toBe(10);
   });
 
   it("keeps paperclip_runs_total terminal counts monotonic across native same-run resumes", async () => {
