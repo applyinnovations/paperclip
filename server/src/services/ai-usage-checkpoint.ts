@@ -14,6 +14,7 @@ const instant = z.string().datetime({ offset: true });
 const percent = z.number().finite().nonnegative();
 const accountSchema = z.object({
   provider: aiProviderSchema, companySlug: z.string().max(64), accountId: z.string().max(128),
+  plan: z.object({ type: z.string().max(48).nullable(), observedAt: instant, changedAt: instant.optional() }).optional(),
   lastObservedAt: instant.nullable(), lastCheckAt: instant.nullable(),
   lastCheckFailed: z.boolean(), checkFailureCount: z.number().int().nonnegative(),
   unavailableReason: z.string().max(128).nullable(),

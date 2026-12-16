@@ -8,8 +8,8 @@ Manual subscription checks use only an existing authorised session. Codex uses
 the app-server rate-limit request. Google uses the pinned client's zero-turn
 usage command when the pilot is enabled. Claude reports status, resets and
 optional percentages through its normal events. A separate opt-in local
-status line is available for interactive sessions. There is no background
-subscription probe. A recovery administrator cannot widen an audience that
+status line is available for interactive sessions. An explicit owner scope permits a refresh inside an
+already running Codex or Antigravity client. No poll opens a subscription. A recovery administrator cannot widen an audience that
 the creator has restricted to their own account.
 
 The Google pilot requires `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=scoped-v1`

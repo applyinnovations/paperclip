@@ -88,6 +88,21 @@ describe("shared usage cache", () => {
     expect(h.request).toHaveBeenCalledTimes(2);
   });
 
+  it("does not shorten a longer hold from a subscription client", async () => {
+    const h = harness();
+    const probe = vi.fn(async () => ({
+      usage: { ...identity, method: "subscription", provider: "openai", status: "unavailable",
+        checkedAt: new Date(h.now()).toISOString(), source: null, planType: null, limits: [], overage: null,
+        errorCode: "rate_limited" } satisfies AiConnectionUsage,
+      retryAfterMs: 3 * HOUR,
+    }));
+    const paused = await h.cache.observe("subscription", probe);
+    expect(paused.retryAt).toBe(new Date(h.now() + 3 * HOUR).toISOString());
+    h.advance(2 * HOUR);
+    await h.cache.observe("subscription", probe);
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
   it("honours a Retry-After HTTP-date and clamps a short or long hint", async () => {
     const h = harness();
     h.request.mockResolvedValueOnce(status(429, { "Retry-After": new Date(h.now() + 20 * MINUTE).toUTCString() }));

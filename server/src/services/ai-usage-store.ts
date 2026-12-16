@@ -45,6 +45,7 @@ interface StoredWindow {
 
 interface StoredAccount {
   lastActivitySeconds?: number | null;
+  plan?: { type: string | null; observedAt: string; changedAt?: string };
   provider: AiProvider;
   accountId: string;
   companySlug: string;
@@ -98,6 +99,24 @@ function parseTimestampMs(value: string | null | undefined): number | null {
 
 function accountKey(provider: AiProvider, accountId: string, companySlug: string): string {
   return `${provider}\0${accountId}\0${companySlug}`;
+}
+
+// Provider strings can contain arbitrary identifiers. Only keep known Codex
+// tiers in the account checkpoint, API and metric labels.
+const codexPlans = new Set(["free", "go", "plus", "pro", "promax", "pro_lite", "team", "business", "enterprise", "edu"]);
+
+function recordPlan(account: StoredAccount, value: string | null | undefined, observedAt: string, nowMs: number) {
+  if (account.provider !== "openai" || typeof value !== "string") return;
+  const at = Date.parse(observedAt);
+  const prior = account.plan;
+  if (!Number.isFinite(at) || at > nowMs || (prior && at < Date.parse(prior.observedAt))) return;
+  // An explicit unknown tier revokes the old label. Keep the timestamp so
+  // replaying an earlier observation cannot restore it.
+  const normalized = value.toLowerCase();
+  const type = codexPlans.has(normalized) ? normalized : null;
+  // Do not project a rate across a change in the plan's denominator.
+  const changedAt = prior && prior.type !== type ? observedAt : prior?.changedAt;
+  account.plan = { type, observedAt, changedAt };
 }
 
 function burnRateOverLookback(samples: readonly WindowSample[], lookbackMs: number): number | null {
@@ -175,7 +194,7 @@ export interface CheckObservationInput {
   provider: AiProvider;
   accountId: string;
   companySlug: string;
-  usage: Pick<AiConnectionUsage, "status" | "checkedAt" | "limits" | "errorCode">;
+  usage: Pick<AiConnectionUsage, "status" | "checkedAt" | "limits" | "errorCode"> & Partial<Pick<AiConnectionUsage, "planType">>;
 }
 
 export interface RunObservationInput {
@@ -347,8 +366,11 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       status = "ok";
       unavailableReason = null;
     }
+    const changedAt = parseTimestampMs(account.plan?.changedAt);
+    const samples = status === "ok" && window.resetAtMs != null ? window.samples : [];
     const forecast = computeWindowForecast({
-      samples: status === "ok" && window.resetAtMs != null ? window.samples : [],
+      samples: changedAt != null && samples.length && samples[0]!.at < changedAt
+        ? samples.filter((sample) => sample.at >= changedAt) : samples,
       usedPercent: status === "ok" ? window.usedPercent : null,
       resetAtMs: window.resetAtMs,
       observedAtMs: window.observedAtMs,
@@ -374,6 +396,9 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
 
   function buildAccountSummary(account: StoredAccount, at: number): AiUnifiedAccountUsageSummary {
     const windows = [...account.windows.values()].map((window) => buildWindowRecord(account, window, at));
+    const measuredAt = parseTimestampMs(account.plan?.observedAt);
+    const plan = account.plan?.type && measuredAt != null && measuredAt <= at && at - measuredAt <= staleAfterMs
+      ? account.plan : null;
     let status: AiUsageWindowStatus = "unavailable";
     if (windows.some((window) => window.status === "ok")) status = "ok";
     else if (windows.some((window) => window.status === "stale")) status = "stale";
@@ -381,6 +406,8 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       provider: account.provider,
       accountId: account.accountId,
       companySlug: account.companySlug,
+      planType: plan?.type ?? null,
+      planObservedAt: plan?.observedAt ?? null,
       status,
       unavailableReason: account.unavailableReason ?? (status === "ok" ? null
         : status === "stale" ? "stale_observation" : windows.length ? "missing_used_percent" : "no_observations"),
@@ -413,6 +440,11 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
         if (!prior || existing) continue;
         account.lastObservedAt = prior.lastObservedAt;
         account.lastObservedAtMs = parseTimestampMs(prior.lastObservedAt);
+        if (prior.plan && provider === "openai" && (prior.plan.type === null || codexPlans.has(prior.plan.type))
+          && (!prior.plan.changedAt || Date.parse(prior.plan.changedAt) <= Date.parse(prior.plan.observedAt))
+          && Date.parse(prior.plan.observedAt) <= Math.min(now(), account.lastObservedAtMs ?? 0)) {
+          account.plan = { ...prior.plan };
+        }
         account.lastCheckAt = prior.lastCheckAt;
         account.lastCheckFailed = prior.lastCheckFailed;
         account.checkFailureCount = prior.checkFailureCount;
@@ -443,7 +475,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
     checkpoint(): UsageCheckpoint {
       return [...accounts.values()].filter(a => a.lastObservedAt || a.lastCheckAt).map(account => ({
         provider: account.provider, accountId: account.accountId, companySlug: account.companySlug,
-        lastObservedAt: account.lastObservedAt, lastCheckAt: account.lastCheckAt,
+        plan: account.plan && { ...account.plan }, lastObservedAt: account.lastObservedAt, lastCheckAt: account.lastCheckAt,
         lastCheckFailed: account.lastCheckFailed, checkFailureCount: account.checkFailureCount,
         unavailableReason: account.unavailableReason,
         windows: [...account.windows.values()].map(({ observedAtMs, resetAtMs, ...window }) => window),
@@ -459,6 +491,7 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       account.lastCheckAt = checkedAtIso;
 
       if (input.usage.status === "ok") {
+        recordPlan(account, input.usage.planType, input.usage.checkedAt, now());
         account.lastCheckFailed = false;
         account.unavailableReason = null;
         if (account.lastObservedAtMs == null || checkedAtMs >= account.lastObservedAtMs) {
@@ -502,6 +535,9 @@ export function createAiUsageStore(options: AiUsageStoreOptions = {}) {
       const account = getOrCreateAccount(input.provider, input.accountId, input.companySlug);
       const observedAtMs = parseTimestampMs(input.snapshot.observedAt) ?? now();
       const observedAtIso = new Date(observedAtMs).toISOString();
+      if (input.snapshot.provider === input.provider) {
+        recordPlan(account, input.snapshot.planType, input.snapshot.observedAt, now());
+      }
 
       if (account.lastObservedAtMs == null || observedAtMs >= account.lastObservedAtMs) {
         account.lastObservedAtMs = observedAtMs;
@@ -581,7 +617,7 @@ export function unifiedAccountToLastGood(summary: AiUnifiedAccountUsageSummary |
     stale: true,
     checkedAt: new Date(Math.max(...usable.map(window => Date.parse(window.observedAt)))).toISOString(),
     source: usable.some((w) => w.source === "run") ? "runner_rate_limits" : "usage_check",
-    planType: null,
+    planType: summary.planType ?? null,
     limits: usable.map((window) => ({
       id: window.windowId,
       label: window.windowLabel,
@@ -623,7 +659,7 @@ export function unifiedAccountToPassiveUsage(
     status: "ok",
     checkedAt: new Date(Math.max(...usable.map(window => Date.parse(window.observedAt)))).toISOString(),
     source: "runner_rate_limits",
-    planType: null,
+    planType: summary.planType ?? null,
     limits: usable.map((window) => ({
       id: window.windowId,
       label: window.windowLabel,
