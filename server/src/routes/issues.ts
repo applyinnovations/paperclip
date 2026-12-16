@@ -1,3 +1,4 @@
+import { canResolveRecovery, decideIssueAccessForActor, managesCheckout } from "../services/issue-recovery-access.js";
 import { describeDownload } from "../middleware/download-context.js";
 import { loggableUuid, loggableOpaqueId } from "../middleware/loggable-id.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
@@ -5672,40 +5673,12 @@ export function issueRoutes(
     await assertCanAssignTasks(req, companyId, assignmentScope);
   }
 
-  async function decideIssueAccess(
+  function decideIssueAccess(
     req: Request,
-    issue: {
-      id: string;
-      companyId: string;
-      projectId: string | null;
-      parentId: string | null;
-      assigneeAgentId: string | null;
-      assigneeUserId: string | null;
-      status: string;
-    },
+    issue: Parameters<typeof decideIssueAccessForActor>[2],
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
-    return access.decide({
-      actor: req.actor,
-      action,
-      resource: {
-        type: "issue",
-        companyId: issue.companyId,
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-        status: issue.status,
-      },
-      scope: {
-        issueId: issue.id,
-        projectId: issue.projectId,
-        parentIssueId: issue.parentId,
-        assigneeAgentId: issue.assigneeAgentId,
-        assigneeUserId: issue.assigneeUserId,
-      },
-    });
+    return decideIssueAccessForActor(access, req.actor, issue, action);
   }
 
   async function canUseIssueBreakGlass(req: Request, issue: { companyId: string }) {
@@ -6315,18 +6288,7 @@ export function issueRoutes(
     return null;
   }
 
-  async function hasActiveCheckoutManagementOverride(
-    actorAgentId: string,
-    companyId: string,
-    assigneeAgentId: string,
-  ) {
-    const decision = await access.decide({
-      actor: { type: "agent", agentId: actorAgentId, companyId },
-      action: "tasks:manage_active_checkouts",
-      resource: { type: "issue", companyId, assigneeAgentId },
-    });
-    return decision.allowed;
-  }
+  const hasActiveCheckoutManagementOverride = managesCheckout.bind(null, access);
 
   async function assertAgentIssueMutationAllowed(
     req: Request,
@@ -7825,28 +7787,7 @@ export function issueRoutes(
     if (!actorAgentId) {
       throw forbidden("Agent authentication required");
     }
-    if (issue.assigneeAgentId === actorAgentId) return true;
-    if (
-      issue.assigneeAgentId &&
-      (await hasActiveCheckoutManagementOverride(
-        actorAgentId,
-        issue.companyId,
-        issue.assigneeAgentId,
-      ))
-    ) {
-      return true;
-    }
-    if (activeRecoveryAction.ownerAgentId === actorAgentId) return true;
-    if (
-      activeRecoveryAction.ownerAgentId &&
-      (await hasActiveCheckoutManagementOverride(
-        actorAgentId,
-        issue.companyId,
-        activeRecoveryAction.ownerAgentId,
-      ))
-    ) {
-      return true;
-    }
+    if (await canResolveRecovery(access, actorAgentId, issue, activeRecoveryAction)) return true;
 
     throw forbidden("Agent cannot resolve another owner's recovery action", {
       issueId: issue.id,
@@ -17334,6 +17275,10 @@ export function issueRoutes(
       const shouldCollectTerminalIssueActions =
         updateFields.status === "done" || updateFields.status === "cancelled";
       const updateIssue = (tx?: Parameters<typeof svc.update>[2]) => {
+        if (existing.status === "blocked" && updateFields.status === "todo") {
+          return svc.update(id, issueUpdateData, tx ?? db, postCommitActivityPublications, postCommitIssueActions,
+            { settleStrandedOnUnblock: true });
+        }
         if (tx) {
           if (shouldCollectCompletionPublication) {
             return svc.update(
@@ -17890,8 +17835,12 @@ export function issueRoutes(
         existing.status === "blocked" &&
         issue.status === "todo" &&
         (req.body.status !== undefined || reopened);
-      const revalidatedRecoveryAction =
-        await revalidateActiveSourceRecoveryAfterCommittedWrite({
+      // The unblock transaction handled stranded cards. Never cancel a new
+      // recovery created after commit by replaying the pre-update snapshot.
+      const revalidatedRecoveryAction = statusChangedFromBlockedToTodo &&
+        (!activeRecoveryActionBeforeUpdate || activeRecoveryActionBeforeUpdate.kind === "stranded_assigned_issue")
+        ? await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id)
+        : await revalidateActiveSourceRecoveryAfterCommittedWrite({
           issue,
           trigger: "issue_update",
           actor,
