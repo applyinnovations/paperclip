@@ -49,7 +49,7 @@ export interface SandboxOrchestrator {
   ): Promise<void>;
 
   /** Tear down the sandbox. Implementations MUST cascade-delete child resources. */
-  release(clients: KubeClients, namespace: string, name: string): Promise<void>;
+  release(clients: KubeClients, namespace: string, name: string, expectedUid?: string): Promise<void>;
 
   /** Block until phase is Succeeded or Failed, or throw on timeout. */
   waitForCompletion(
