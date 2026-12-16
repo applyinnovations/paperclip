@@ -135,6 +135,8 @@ export const DEFAULT_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST: readonly SandboxCa
   { method: "POST", path: /^\/api\/companies\/[^/]+\/agent-commentary$/ },
   { method: "GET", path: /^\/api\/agents\/me\/inbox-lite$/ },
   { method: "GET", path: /^\/api\/agents\/me\/inbox\/mine$/ },
+  // Operator-configured, off-by-default read-only viewer-context inbox audit API.
+  { method: "GET", path: /^\/api\/viewer-audit\/companies\/[^/]+\/(?:inbox\/mine|sidebar-badges|issues(?:\/summaries|\/[^/]+\/observation)?)$/ },
   { method: "GET", path: /^\/api\/agents\/[^/]+$/ },
   { method: "GET", path: /^\/api\/agents\/[^/]+\/skills$/ },
   // Read-only lifecycle evidence (last harness test). Lifecycle retry and
