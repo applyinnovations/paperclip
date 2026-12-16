@@ -12,6 +12,7 @@ import { environmentService } from "../environments.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
+import { withWorkspaceSourceLocks } from "../workspace-source-lock.js";
 import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
 
 // Fork-owned (APP-3308, APP-3029, APP-6666): verifies when reopen failures
@@ -203,5 +204,19 @@ describe.skipIf(!support.supported)("heartbeat environment selection reopen fail
     expect(selection.requestedShouldReuseExisting).toBe(false);
     expect(selection.existingExecutionWorkspace).toBeNull();
     expect(selection.reusableExistingExecutionWorkspace).toBeNull();
+  });
+
+  it("does not fail with workspace_source_company_mismatch when called inside another company's source lock scope", async () => {
+    const { input } = await closedWorkspaceFixture();
+    // Run selectHeartbeatEnvironment (which calls real reopenClosedIsolatedExecutionWorkspaceForIssue)
+    // while an outer workspace source lock for a DIFFERENT company is active on the async chain.
+    const selection = await withWorkspaceSourceLocks(
+      db,
+      { companyId: randomUUID(), issueIds: [randomUUID()] },
+      () => selectHeartbeatEnvironment(db, input),
+    );
+    // Reopen must execute in its own source scope (falling back cleanly on rebuild_failed
+    // rather than throwing workspace_source_company_mismatch from workspace-source-lock.ts).
+    expect(selection.inheritedWorkspaceFallback?.previousStatus).toBe("unrestorable");
   });
 });
