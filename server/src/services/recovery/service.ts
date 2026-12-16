@@ -5372,9 +5372,20 @@ export function recoveryService(
         const [repairRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, latestRun.id),
         ));
-        if (repairRun && await escalateExhaustedIssueReviewPathRecovery(db, { run: repairRun, issueId: issue.id })) {
+        const settled = repairRun
+          ? await escalateExhaustedIssueReviewPathRecovery(db, {
+            run: repairRun, issueId: issue.id, enqueueWakeup: (agentId, wakeOpts) => deps.enqueueWakeup(agentId, wakeOpts),
+          })
+          : null;
+        if (settled?.kind === "escalated") {
           result.escalated += 1;
           result.issueIds.push(issue.id);
+          continue;
+        }
+        if (settled) {
+          // A bounded transient repair was queued, or a linked PR settled the
+          // review: either way this issue now has its next step.
+          result.skipped += 1;
           continue;
         }
       }
