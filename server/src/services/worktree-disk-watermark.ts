@@ -1,11 +1,12 @@
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, type Db } from "@paperclipai/db";
 import type { GitHubTokenProfile } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { StorageService } from "../storage/types.js";
 import { agentGitHubTokenProfile, createIssueGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
-import { expireReconstructableGitWorkspace, isGitWorkspaceExpirationEligible, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
+import { archiveSupersededAliases, expireReconstructableGitWorkspace, gitWorkspaceExpirationBlocker, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
 import { withWorkspaceSweep, workspaceSweepSkip } from "./workspace-source-lock.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { findRegenerableWorkspaceDirs, isLinkedGitWorktree, removeWorkspaceDirsUnderPressure } from "./workspace-compaction.js";
@@ -153,6 +154,8 @@ const WIP_CACHE_LIMIT = 4096;
 /** While the volume stays above the high-water mark, measure and evict again after this long. */
 export const PRESSURE_RETRY_MS = 60 * 1000;
 const EVICTION_RETRY_MS = 60 * 60 * 1000;
+/** Transient contention skips should retry on the next pressure window rather than waiting an hour. */
+const TRANSIENT_EVICTION_SKIPS = new Set(["workspace_source_busy", "lifecycle_busy", "workspace_changed"]);
 /** Retry for refused/failed WIP pushes and cleanup_failed rows that are not yet safe. */
 export const WATERMARK_RETRY_MS = 60 * 60 * 1000;
 /** Rows read per page of the fair WIP/idle pass. */
@@ -270,6 +273,8 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     const snapshot = await loadWorkspace(candidate.id);
     if (!snapshot?.cwd || !snapshot.repoUrl || !snapshot.branchName) return null;
     if (!await fs.lstat(snapshot.cwd).then(stat => stat.isDirectory(), () => false)) return null;
+    // Never let git walk up into a parent managed checkout when the worktree's own .git entry is missing.
+    if (!await fs.lstat(path.join(snapshot.cwd, ".git")).then(stat => stat.isFile() || stat.isDirectory(), () => false)) return null;
     const fingerprint = await worktreeFingerprint(snapshot.cwd).catch(() => null);
     if (!fingerprint) return null;
     if (wipSettled.get(snapshot.id) === fingerprint) return { outcome: "already_on_remote", committed: false, headSha: null, remoteRef: null, detail: "cached" };
@@ -280,7 +285,13 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         eq(executionWorkspaces.companyId, snapshot.companyId)));
       if (!fresh || fresh.updatedAt.getTime() !== snapshot.updatedAt.getTime()
         || !["active", "idle", "in_review"].includes(fresh.status)) return null;
-      if (!await isGitWorkspaceExpirationEligible(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true })) return null;
+      let blocker = await gitWorkspaceExpirationBlocker(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true });
+      if (blocker === "sibling_workspace") {
+        const aliasOutcome = await archiveSupersededAliases(tx, fresh, now(), idleCutoff);
+        if (aliasOutcome === "self_archived") return null;
+        blocker = await gitWorkspaceExpirationBlocker(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true });
+      }
+      if (blocker !== null) return null;
       return persistWip({
         cwd: fresh.cwd!, repoUrl: fresh.repoUrl!, branchName: fresh.branchName!, baseRef: fresh.baseRef,
         issueIdentifier: candidate.issueIdentifier, tokenProfile, reason, resolveGitAuth: resolveGitAuth(fresh), signal,
@@ -310,18 +321,18 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   }
 
   async function evict(candidate: WatermarkCandidate, reason: "watermark_eviction" | "idle_eviction", idleCutoff: Date,
-    result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal): Promise<{ expired: boolean; wip: WorkspaceWipResult | null }> {
+    result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal): Promise<{ expired: boolean; skipReason: string | null; wip: WorkspaceWipResult | null }> {
     result.inspected += 1;
     let skipped: string | undefined;
     const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal, reason => { skipped = reason; });
     if (skipped) {
       result.skipped[skipped] = (result.skipped[skipped] ?? 0) + 1;
-      return { expired: false, wip };
+      return { expired: false, skipReason: skipped, wip };
     }
     if (wip && !["already_on_remote", "pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipSkipped += 1;
     else if (wip && wip.outcome !== "already_on_remote") result.wipPersisted += 1;
     const workspace = await loadWorkspace(candidate.id);
-    if (!workspace || !["active", "idle", "in_review"].includes(workspace.status)) return { expired: true, wip };
+    if (!workspace || !["active", "idle", "in_review"].includes(workspace.status)) return { expired: true, skipReason: null, wip };
     let expiration: GitExpirationResult;
     const dropIgnoredOnTooLarge = reason === "watermark_eviction"
       && config.dropIgnoredOnTerminalTooLarge
@@ -342,12 +353,17 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
       result.evicted += 1;
       result.reclaimedBytes += expiration.reclaimedBytes;
       wipSettled.delete(candidate.id);
+    } else if (expiration.skipReason === "superseded_alias_archived") {
+      wipSettled.delete(candidate.id);
+      result.skipped.superseded_alias_archived = (result.skipped.superseded_alias_archived ?? 0) + 1;
     } else {
-      // Never 1-hour-backoff an ENOSPC failure: once disposable space is freed,
-      // the candidate must be immediately eligible for eviction on the next sweep.
+      // Never 1-hour-backoff an ENOSPC failure; transient lock contention backs off for PRESSURE_RETRY_MS.
       if (expiration.failure?.code !== "ENOSPC") {
+        const retryMs = TRANSIENT_EVICTION_SKIPS.has(expiration.skipReason ?? "")
+          ? PRESSURE_RETRY_MS
+          : EVICTION_RETRY_MS;
         if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
-        evictionBackoff.set(candidate.id, now().getTime() + EVICTION_RETRY_MS);
+        evictionBackoff.set(candidate.id, now().getTime() + retryMs);
       }
       const key = expiration.skipReason ?? (config.dryRun ? "dry_run" : "not_expired");
       result.skipped[key] = (result.skipped[key] ?? 0) + 1;
@@ -355,7 +371,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     logger.info({ event: "execution_workspace.disk_watermark_eviction", executionWorkspaceId: candidate.id,
       companyId: candidate.companyId, issueId: candidate.sourceIssueId, issueStatus: candidate.issueStatus, reason,
       dryRun: config.dryRun, wipOutcome: wip?.outcome ?? null, ...expiration }, "Worktree eviction inspected");
-    return { expired: expiration.expired, wip };
+    return { expired: expiration.expired, skipReason: expiration.skipReason, wip };
   }
 
   function noteDeadline(at: number) {
@@ -412,8 +428,8 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
           if (evictDue) {
             const outcome = await evict(candidate, "idle_eviction", new Date(nowMs - config.idleEvictionMs), result, signal);
             if (outcome.wip) entry.wipDone ||= SETTLED_WIP_OUTCOMES.has(outcome.wip.outcome);
-            if (outcome.expired) { entry.evictDone = true; entry.wipDone = true; }
-            else entry.retryAt = nowMs + EVICTION_RETRY_MS;
+            if (outcome.expired || outcome.skipReason === "superseded_alias_archived") { entry.evictDone = true; entry.wipDone = true; }
+            else entry.retryAt = nowMs + (TRANSIENT_EVICTION_SKIPS.has(outcome.skipReason ?? "") ? PRESSURE_RETRY_MS : EVICTION_RETRY_MS);
           } else {
             const wip = await persistCandidateWip(candidate, candidate.issueStatus === "blocked" ? "blocked" : "run_ended",
               new Date(nowMs - config.wipGraceMs), signal);

@@ -65,6 +65,36 @@ export function managedSourcePaths(workspace: Workspace) {
   return [root, `${root}-${createHash("sha256").update(workspace.repoUrl).digest("hex").slice(0, 12)}`];
 }
 
+export function isManagedProjectWorktreePath(sourcePath: string, worktreePath: string): boolean {
+  const worktreesRoot = path.join(sourcePath, ".paperclip", "worktrees");
+  const relative = path.relative(worktreesRoot, worktreePath);
+  return Boolean(relative)
+    && relative !== "."
+    && relative !== ".."
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative);
+}
+
+function hasVersionedGitBranchOwnership(metadata: Record<string, unknown> | null | undefined): boolean {
+  return metadata?.gitBranchOwnershipVersion === 1 && typeof metadata?.createdByRuntime === "boolean";
+}
+
+function isOwnedGitCacheWorkspace(input: {
+  metadata: Record<string, unknown> | null | undefined;
+  sourceKind: "isolated_remote" | "managed_project";
+  sourcePath: string;
+  worktreePath: string;
+}): boolean {
+  if (isRuntimeOwnedGitBranch(input.metadata)) return true;
+  // A managed linked worktree placed under `<managedSource>/.paperclip/worktrees/`
+  // on an attached/reused branch (`gitBranchOwnershipVersion === 1, createdByRuntime === false`)
+  // is still a Paperclip-owned checkout cache. Evicting it removes only the linked worktree
+  // directory (never the git branch ref and never the shared managed base).
+  return input.sourceKind === "managed_project"
+    && hasVersionedGitBranchOwnership(input.metadata)
+    && isManagedProjectWorktreePath(input.sourcePath, input.worktreePath);
+}
+
 export async function verifiedGitCacheSource(workspace: Workspace, sourcePath: string) {
   const privateSource = recordedIsolatedRemoteSource(workspace);
   if (privateSource) {
@@ -155,7 +185,7 @@ export function readGitCacheRestoration(workspace: Workspace): GitCacheRestorati
   if (value === undefined) return null;
   const recipe = value as GitCacheRestoration | null;
   if (!recipe || !restorationSchemaMatches(recipe)
-    || !isRuntimeOwnedGitBranch(workspace.metadata)
+    || !isOwnedGitCacheWorkspace({ metadata: workspace.metadata, sourceKind: recipe.sourceKind, sourcePath: recipe.sourcePath, worktreePath: recipe.worktreePath })
     || recipe.gitBranchOwnershipVersion !== 1
     || recipe.companyId !== workspace.companyId || recipe.workspaceId !== workspace.id
     || recipe.sourceIssueId !== workspace.sourceIssueId || recipe.repoUrl !== workspace.repoUrl
@@ -715,8 +745,21 @@ export async function inspectGitCacheRecipeForRestorePoint(workspace: Workspace,
 async function inspectRecipe(workspace: Workspace, resolveGitAuth: GitRemoteAuthProvider, signal: AbortSignal | undefined,
   options: { proveManagedCheckout?: ManagedCheckoutProver; allowCleanSubmodules?: boolean }, restorePoint: boolean): Promise<{ recipe: GitCacheRestoration; headOnRemote: boolean }> {
   if (workspace.mode !== "isolated_workspace" || workspace.strategyType !== "git_worktree"
-    || !isRuntimeOwnedGitBranch(workspace.metadata) || !workspace.sourceIssueId || !workspace.repoUrl
+    || !hasVersionedGitBranchOwnership(workspace.metadata) || !workspace.sourceIssueId || !workspace.repoUrl
     || !workspace.cwd || !workspace.branchName || (workspace.providerRef && workspace.providerRef !== workspace.cwd)) throw new Error("unproven_workspace_ownership");
+  const recordedPrivateSource = recordedIsolatedRemoteSource(workspace);
+  if (recordedPrivateSource && !isRuntimeOwnedGitBranch(workspace.metadata)) throw new Error("unproven_workspace_ownership");
+  const stat = await fs.lstat(workspace.cwd).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!stat) throw new Error("missing_unverified_worktree");
+  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(workspace.cwd) !== path.join(await fs.realpath(path.dirname(workspace.cwd)), path.basename(workspace.cwd))) throw new Error("unsafe_worktree_path");
+  const gitEntry = await fs.lstat(path.join(workspace.cwd, ".git")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!gitEntry?.isFile()) throw new Error("not_linked_worktree");
   let source = await verifiedRecordedIsolatedRemoteSource(workspace);
   if (!source) {
     const common = (await gitCacheCommand(workspace.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim();
@@ -727,9 +770,11 @@ async function inspectRecipe(workspace: Workspace, resolveGitAuth: GitRemoteAuth
     }
   }
   if (!source) throw new Error("unproven_source_ownership");
-  const stat = await fs.lstat(workspace.cwd);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(workspace.cwd) !== path.join(await fs.realpath(path.dirname(workspace.cwd)), path.basename(workspace.cwd))) throw new Error("unsafe_worktree_path");
-  if (!(await fs.lstat(path.join(workspace.cwd, ".git"))).isFile()) throw new Error("not_linked_worktree");
+  const sourceKind = recordedPrivateSource ? "isolated_remote" : "managed_project";
+  if (!isOwnedGitCacheWorkspace({ metadata: workspace.metadata, sourceKind, sourcePath: source, worktreePath: workspace.cwd })
+    || (!isRuntimeOwnedGitBranch(workspace.metadata) && !isManagedProjectWorktreePath(await fs.realpath(source), await fs.realpath(workspace.cwd)))) {
+    throw new Error("unproven_workspace_ownership");
+  }
   if ((await gitCacheCommand(workspace.cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)).trim() !== path.join(await fs.realpath(source), ".git")) throw new Error("source_identity_changed");
   if ((await gitCacheCommand(workspace.cwd, ["symbolic-ref", "--short", "HEAD"], signal)).trim() !== workspace.branchName) throw new Error("branch_identity_changed");
   await assertReproducibleGitFiles(workspace.cwd, signal, { ...options, preserveSettings: true, restorePoint,
@@ -924,7 +969,7 @@ export function savedGitWorkspaceRestoration(input: { metadata?: Record<string, 
     || value.companyId !== input.companyId || value.workspaceId !== input.workspaceId
     || value.worktreePath !== input.cwd || value.sourcePath !== input.baseCwd
     || value.repoUrl !== input.repoUrl || value.branchName !== input.branchName
-    || !isRuntimeOwnedGitBranch(input.metadata)
+    || !isOwnedGitCacheWorkspace({ metadata: input.metadata, sourceKind: value.sourceKind, sourcePath: value.sourcePath, worktreePath: value.worktreePath })
     || (value.restoredAt !== undefined && !Number.isFinite(Date.parse(value.restoredAt)))
     || (value.contentsRestoredAt != null && !Number.isFinite(Date.parse(value.contentsRestoredAt)))) throw new GitCacheRestorationFailure();
   validateGitWorkspaceContents(value.contents);

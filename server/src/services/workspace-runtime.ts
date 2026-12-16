@@ -4265,7 +4265,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     ) {
       throw error;
     }
-    if (!realized.branchCreatedByRuntime) {
+    if (!realized.branchCreatedByRuntime && !savedCommit) {
       throw new Error(
         `Execution workspace "${worktreePath}" cannot be restored because its operator-owned branch "${branchName}" no longer exists.`,
       );
@@ -4325,7 +4325,7 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     worktreePath,
     warnings: [...restoreRefreshWarnings, ...baseDrift.warnings],
     created,
-    branchCreatedByRuntime: realized.branchCreatedByRuntime || created,
+    branchCreatedByRuntime: realized.branchCreatedByRuntime || (created && !savedCommit),
     baseRefSha:
       recordedBaseRefSha
       ?? (created ? restoreCurrentBaseRefSha : baseDrift.branchBaseRefSha)

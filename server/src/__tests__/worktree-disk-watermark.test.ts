@@ -705,4 +705,61 @@ describeDb("worktree disk watermark", () => {
       { workspaceId: blocked.workspace.id, allowCleanSubmodules: false },
     ]);
   });
+
+  it("retries workspace_source_busy after PRESSURE_RETRY_MS instead of 1-hour backoff", async () => {
+    const c = await company();
+    await workspace(c.id, { status: "done", idleHours: 10 });
+    let nowMs = Date.now();
+    let attempt = 0;
+    const expire = vi.fn(async (): Promise<GitExpirationResult> => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          candidate: false, expired: false, reclaimedBytes: 0, candidateBytes: 0, baseExpired: false,
+          skipReason: "workspace_source_busy", restorePoint: false,
+        };
+      }
+      return expired();
+    });
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+      now: () => new Date(nowMs),
+    });
+
+    const first = await svc.sweep();
+    expect(first.evicted).toBe(0);
+    expect(first.skipped.workspace_source_busy).toBe(1);
+
+    // After PRESSURE_RETRY_MS (60s), the transient contention backoff has expired (not held for 1h).
+    nowMs += 60_000;
+    const second = await svc.sweep();
+    expect(second.evicted).toBe(1);
+    expect(expire).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips WIP persistence without walking up into a parent git repo when worktree .git is missing", async () => {
+    const c = await company();
+    const r = await repo();
+    const brokenDir = path.join(r.cwd, ".paperclip", "worktrees", "broken-branch");
+    await mkdir(brokenDir, { recursive: true });
+    await workspace(c.id, { status: "blocked", idleHours: 2, cwd: brokenDir, repoUrl: r.remote });
+    const persistWip = vi.fn();
+    const expire = vi.fn(async (): Promise<GitExpirationResult> => ({
+      candidate: false, expired: false, reclaimedBytes: 0, candidateBytes: 0, baseExpired: false,
+      skipReason: "not_linked_worktree", restorePoint: false,
+    }));
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(85),
+      persistWip: persistWip as never,
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    const swept = await svc.sweep();
+    expect(persistWip).not.toHaveBeenCalled();
+    expect(swept.skipped.not_linked_worktree).toBe(1);
+  });
 });

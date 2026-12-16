@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { companies, projects, projectWorkspaces, issues, executionWorkspaces, agents, environments, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceRuntimeServices, executionWorkspaceRestorePoints, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { markGitRestorePointExpired } from "../services/git-restore-point-storage.js";
 import { GIT_RESTORE_POINT_EXPIRED_WARNING } from "../services/execution-workspaces.js";
@@ -190,22 +190,132 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await withWorkspaceSourceLocks(db, project, acquired)).toBe(true);
   });
 
-  it("blocks an active sibling but expires past a closed sibling", async () => {
+  it("blocks an active sibling owned by another issue but expires past a closed sibling", async () => {
     const f = await fixture();
+    const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Other issue", status: "in_progress" }).returning();
     const id = randomUUID();
-    await db.insert(executionWorkspaces).values({ ...await f.row(), id });
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id, sourceIssueId: otherIssue!.id });
     expect(await f.expire()).toMatchObject({ expired: false, consumerBlocker: "sibling_workspace" });
     await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, id));
     expect(await f.expire()).toMatchObject({ expired: true });
   });
 
-  it("archives an unbound idle duplicate of the terminal issue's current checkout", async () => {
+  it("archives an unbound idle or active duplicate of the terminal issue's current checkout", async () => {
     const f = await fixture();
-    const id = randomUUID();
-    await db.insert(executionWorkspaces).values({ ...await f.row(), id, status: "idle" });
+    const idleId = randomUUID();
+    const activeId = randomUUID();
+    await db.insert(executionWorkspaces).values([
+      { ...await f.row(), id: idleId, status: "idle" },
+      { ...await f.row(), id: activeId, status: "active" },
+    ]);
     expect(await f.expire()).toMatchObject({ expired: true });
-    const [duplicate] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, id));
-    expect(duplicate.status).toBe("archived");
+    const rows = await db.select().from(executionWorkspaces).where(inArray(executionWorkspaces.id, [idleId, activeId]));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.status).toBe("archived");
+      expect(row.cleanupReason).toBe("superseded_git_workspace_alias");
+    }
+  });
+
+  it("retires an older unbound active duplicate when visited before the bound workspace and preserves disk until the bound row expires", async () => {
+    const f = await fixture(true, true);
+    const oldId = randomUUID();
+    const olderAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    await db.update(issues).set({ updatedAt: olderAt, completedAt: olderAt }).where(eq(issues.id, f.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: olderAt, lastUsedAt: olderAt }).where(eq(executionWorkspaces.id, f.workspaceId));
+    await db.insert(executionWorkspaces).values({
+      ...await f.row(),
+      id: oldId,
+      status: "active",
+      createdAt: olderAt,
+      updatedAt: olderAt,
+      lastUsedAt: olderAt,
+    });
+    const [oldRow] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, oldId));
+    expect(await expireReconstructableGitWorkspace(db, oldRow!, {
+      dryRun: false,
+      expireBase: false,
+      now: new Date(),
+      idleCutoff: new Date(Date.now() - 10 * 60 * 1000),
+    })).toMatchObject({ expired: false, skipReason: "superseded_alias_archived" });
+    expect(await exists(f.cwd)).toBe(true);
+    const [archivedOld] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, oldId));
+    expect(archivedOld?.status).toBe("archived");
+    expect(archivedOld?.cleanupReason).toBe("superseded_git_workspace_alias");
+    expect(await f.expire({ expireBase: false, idleCutoff: new Date(Date.now() - 10 * 60 * 1000) })).toMatchObject({ expired: true });
+    expect(await exists(f.cwd)).toBe(false);
+  });
+
+  it("retires an unbound active duplicate for an idle non-terminal issue when idleCutoff is satisfied", async () => {
+    const f = await fixture(true, true);
+    const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await db.update(issues).set({ status: "blocked", completedAt: null, updatedAt: staleAt }).where(eq(issues.id, f.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: staleAt, lastUsedAt: staleAt }).where(eq(executionWorkspaces.id, f.workspaceId));
+    const dupId = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id: dupId, status: "active" });
+    expect(await f.expire({ expireBase: false, idleCutoff: new Date(Date.now() - 10 * 60 * 1000) })).toMatchObject({ expired: true });
+    const [dup] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, dupId));
+    expect(dup?.status).toBe("archived");
+    expect(dup?.cleanupReason).toBe("superseded_git_workspace_alias");
+  });
+
+  it("expires and reopens a managed .paperclip/worktrees checkout with createdByRuntime=false without deleting its branch", async () => {
+    const f = await fixture(true, true);
+    const row = await f.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...row.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true });
+    expect(await exists(f.cwd)).toBe(false);
+    expect(git(f.baseCwd, "rev-parse", "refs/heads/fixture-task")).toBe(f.commitA);
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
+    expect((await f.row()).metadata?.createdByRuntime).toBe(false);
+    // Even if the managed base checkout is absent and re-cloned fresh, reopening still restores the saved commit without claiming branch ownership.
+    const reopenedRow = await f.row();
+    const { reopenPendingConsumption: _consumed, ...consumedMetadata } = (reopenedRow.metadata ?? {}) as Record<string, unknown>;
+    await db.update(executionWorkspaces).set({ metadata: consumedMetadata }).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true });
+    await fs.rm(f.baseCwd, { recursive: true, force: true });
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
+    expect((await f.row()).metadata?.createdByRuntime).toBe(false);
+  });
+
+  it("still rejects unproven ownership for external createdByRuntime=false worktrees, isolated_remote createdByRuntime=false, and unversioned rows", async () => {
+    const managedOutside = await fixture(true, false);
+    const managedRow = await managedOutside.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...managedRow.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, managedOutside.workspaceId));
+    expect(await managedOutside.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+
+    const isolatedPrivate = await fixture(false, true);
+    const isolatedRow = await isolatedPrivate.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...isolatedRow.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, isolatedPrivate.workspaceId));
+    expect(await isolatedPrivate.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+
+    const unversioned = await fixture(true, true);
+    const unversionedRow = await unversioned.row();
+    const { gitBranchOwnershipVersion: _v, ...legacyMetadata } = (unversionedRow.metadata ?? {}) as Record<string, unknown>;
+    await db.update(executionWorkspaces).set({ metadata: legacyMetadata }).where(eq(executionWorkspaces.id, unversioned.workspaceId));
+    expect(await unversioned.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+  });
+
+  it("classifies a managed worktree directory missing its .git file as not_linked_worktree instead of ENOENT inspection_failed", async () => {
+    const f = await fixture(true, true);
+    await fs.rm(path.join(f.cwd, ".git"));
+    const result = await f.expire({ expireBase: false });
+    expect(result).toMatchObject({ expired: false, skipReason: "not_linked_worktree" });
+    expect(result.failure).toBeUndefined();
   });
 
   async function nestedFixture(managed = true, shared = false) {
