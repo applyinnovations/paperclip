@@ -177,6 +177,27 @@ function describesToolPurpose(clause: string, before: string): boolean {
   return subject !== null && !/^(?:you|we|i|agent|assignee|task|issue|ticket|board|user|deliverable|my|your|our|their|his|her|its|the|a|an|any|no|this|that|these|those|of|for|with)$/iu.test(subject[1]!);
 }
 
+/** "No agent can write proof.json", "Release Manager cannot write proof.json"
+ * and "Release Manager can produce proof.json ..." state what someone or
+ * something can do; they do not ask the agent for that file. A negated
+ * capability never asks for it. An affirmative one still does when its
+ * subject is the agent ("You can export report.csv", "we can attach ..."),
+ * and questions and imperatives ("Can you write report.json?") never reach
+ * this check because no modal directly precedes their verb.
+ */
+function describesCapability(before: string): boolean {
+  const adverbs = "(?:(?:also|still|now|then|only|already|ever|actually|really|just|easily|reliably|automatically|successfully)\\s+)*";
+  const modal = new RegExp(`(?:^|[^\\p{L}\\p{N}_'’-])(can(?:not|\\s+not|['’]t)?|could(?:\\s+not|n['’]t)?|(?:is|are|was|were|will\\s+be)(?:\\s+not)?\\s+(?:un)?able\\s+to|(?:isn|aren|wasn|weren)['’]t\\s+able\\s+to|won['’]t\\s+be\\s+able\\s+to|unable\\s+to)\\s+${adverbs}(?:[\\p{L}-]+\\s+(?:and|or|nor)\\s+${adverbs})*$`, "iu").exec(before);
+  if (!modal) return false;
+  if (/(?:not|n['’]t|unable)\b/iu.test(modal[1]!)) return true;
+  const words = before.slice(0, modal.index + modal[0].indexOf(modal[1]!)).match(/[\p{L}\p{N}_'’-]+/gu) ?? [];
+  const subject = words.at(-1);
+  // "Can write proof.json" has no subject to describe; keep treating it as a request.
+  if (!subject) return false;
+  if (/^(?:nobody|none|neither)$/iu.test(subject) || /^(?:no|neither)$/iu.test(words.at(-2) ?? "")) return true;
+  return !/^(?:you|yourself|we|ourselves|agent|assignee)$/iu.test(subject);
+}
+
 function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
   let precedingFileOutput = false;
@@ -201,6 +222,9 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
           const rest = before.slice(negation.index + negation[0].length);
           if (!/\binstead\b/iu.test(rest) && /^(?:\s*|[\s\S]*\b(?:and|or|nor)\s*)$/iu.test(rest)) return [];
         }
+        // Skip the verb but keep it in `creates`, so its object cannot attach
+        // to an earlier verb's output in the same clause.
+        if (describesCapability(before)) return [];
         // Bind each object to its own verb. A denied write or "create no files"
         // cannot suppress a separate requested report in this same clause.
         const output = clause.slice(create.index + create[0].length, creates[createIndex + 1]?.index);
