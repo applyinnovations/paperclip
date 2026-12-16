@@ -3,6 +3,7 @@ import { parseObject } from "../adapters/utils.js";
 import { isResolvedInteractionContinuationWakeContext } from "../modules/run-dispatch/index.js";
 import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
+import { environmentProviderWaitEntersImmediately } from "./environment-provider-wait.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "./plugin-worker-unavailable-error.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
@@ -60,8 +61,10 @@ export function failedPreparationOwnsBoundedRetry(run: Pick<HeartbeatRun,
   // A restore failure is retried only when its owner proved it retryable.
   if (run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE)
     return parseObject(run.resultJson?.remoteWorkspaceRestore).retryable === true;
-  // An accepted interaction keeps its own continuation retry.
+  // An accepted interaction keeps its own continuation retry, except when an
+  // immediate provider-wait cause (such as capacity_wait) owns the wait lane.
   return !((isInteractionOwnedTransientSetupCode(run.errorCode)
     || run.errorCode === RUN_MCP_UNAVAILABLE_CODE || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE)
+    && !environmentProviderWaitEntersImmediately(run)
     && isResolvedInteractionContinuationWakeContext(run.contextSnapshot));
 }

@@ -83,6 +83,51 @@ describe("readTransientEnvironmentProviderFailure", () => {
 
   it("never parses message text", () => {
     expect(readTransientEnvironmentProviderFailure(new Error("HTTP 502 Bad Gateway ECONNRESET"))).toBeNull();
+    expect(readTransientEnvironmentProviderFailure(
+      new Error("timed out after 900000 ms waiting for a lane (lease 01a249cf QUEUED, waiting: cold_start_limit)"),
+    )).toBeNull();
+  });
+
+  it("classifies queued capacity-wait evidence from acquisitionDiagnostic ahead of generic timeout", () => {
+    const rpcError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "timed out after 900000 ms waiting for a lane",
+      data: {
+        schema: "paperclip/environment-acquire-error/v1",
+        acquisitionDiagnostic: {
+          phase: "create",
+          elapsedMs: 900_000,
+          budgetMs: 900_000,
+          providerState: "queued",
+          waitReason: "cold_start_limit",
+        },
+      },
+    });
+    expect(readTransientEnvironmentProviderFailure(new Error("outer", { cause: rpcError }))).toEqual({
+      capacityWait: true,
+      waitReason: "cold_start_limit",
+    });
+  });
+
+  it("classifies queued capacity-wait evidence from providerDiagnostic envelope", () => {
+    const rpcError = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "waiting for capacity",
+      data: {
+        schema: "paperclip/environment-acquire-error/v1",
+        providerDiagnostic: { providerState: "queued", waitReason: "waiting_for_release" },
+      },
+    });
+    expect(readTransientEnvironmentProviderFailure(rpcError)).toEqual({
+      capacityWait: true,
+      waitReason: "waiting_for_release",
+    });
+  });
+
+  it("keeps definite non-transient HTTP status authoritative over nested capacity-wait evidence", () => {
+    const inner = Object.assign(new Error("queued"), { capacityWait: { waitReason: "cold_start_limit" } });
+    const outer = Object.assign(new Error("forbidden", { cause: inner }), { status: 403 });
+    expect(readTransientEnvironmentProviderFailure(outer)).toBeNull();
   });
 });
 
@@ -249,5 +294,24 @@ describe("readTransientLeaseAcquisitionFailure", () => {
       evidence: { reason: "database_error" }, cause: null });
     expect(error.providerFailure).toMatchObject({ category: "overloaded", providerCode: "database_error" });
     expect(error.message).toContain("a database query failed while recording the lease");
+  });
+
+  it("records capacity_wait cause, reason, and visible wait message", () => {
+    const error = new EnvironmentProviderUnavailableError({
+      environmentId: "6f1c1e8a-3f5b-4b55-9a2e-6f0f6b1b8f11",
+      environmentName: "Mac (mac-lanes)",
+      driver: "mac-lanes",
+      evidence: { capacityWait: true, waitReason: "cold_start_limit" },
+      cause: null,
+    });
+    expect(error.waitCause).toBe("capacity_wait");
+    expect(error.waitReason).toBe("cold_start_limit");
+    expect(error.message).toBe('Waiting for "Mac (mac-lanes)" (cold_start_limit). Paperclip continues this task automatically.');
+    expect(error.providerFailure).toMatchObject({
+      category: "overloaded",
+      providerCode: "cold_start_limit",
+      retryability: "transient",
+      message: 'Waiting for "Mac (mac-lanes)" (cold_start_limit). Paperclip continues this task automatically.',
+    });
   });
 });

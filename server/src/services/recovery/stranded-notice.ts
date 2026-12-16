@@ -1,6 +1,7 @@
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { environmentProviderWaitMessage } from "../environment-provider-wait.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
@@ -480,10 +481,29 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     status: string;
     errorCode?: string | null;
     errorSummary?: string | null;
+    environmentProviderWait?: {
+      environmentName?: string | null;
+      cause?: string | null;
+      waitReason?: string | null;
+    } | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
   const preferSeed = input.preferSeedOverRunError === true && Boolean(input.seed);
-  const scanNotice = preferSeed ? undefined : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const capacityWaitNotice = !preferSeed
+    && input.sourceRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
+    && input.sourceRun.environmentProviderWait?.cause === "capacity_wait"
+    ? {
+        title: "Waiting for environment capacity",
+        nextAction: environmentProviderWaitMessage(
+          input.sourceRun.environmentProviderWait.environmentName ?? null,
+          {
+            cause: "capacity_wait",
+            waitReason: input.sourceRun.environmentProviderWait.waitReason ?? null,
+          },
+        ),
+      }
+    : undefined;
+  const scanNotice = preferSeed ? undefined : capacityWaitNotice ?? WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

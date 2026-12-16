@@ -57,6 +57,7 @@ export type AutomaticRunOutcomeFacts = {
   hasOutput: boolean;
   providerWorkStarted: string | null;
   nativePreDispatchFailure?: unknown;
+  environmentProviderWaitCause?: string | null;
 };
 
 export type AutomaticRunOutcomeRules = {
@@ -84,6 +85,7 @@ export function classifyAutomaticRunOutcome(run: AutomaticRunOutcomeFacts, rules
   if (!run.startedAt || run.status === "cancelled" || !["succeeded", "failed", "timed_out", "interrupted"].includes(run.status)) return "neutral";
   if (run.status === "succeeded" || isPersonOwnedFailureCode(run.errorCode)) return "healthy";
   if (isRestartClassFailureCode(run.errorCode)) return "neutral";
+  if (run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE && run.environmentProviderWaitCause === "capacity_wait") return "neutral";
   const startPhase = run.providerWorkStarted === "false" || rules.isTransientSetupCode(run.errorCode)
     || rules.hasNativePreDispatchFailureRecord({ nativePreDispatchFailure: run.nativePreDispatchFailure })
     || (run.runtimeMode === "legacy" && run.executionStage === "preparing");
@@ -105,6 +107,7 @@ type SignalRow = {
   has_output: boolean;
   provider_work_started: string | null;
   native_pre_dispatch: unknown;
+  environment_provider_wait_cause: string | null;
   retry_of_run_id: string | null;
   scheduled_retry_reason: string | null;
   context: Record<string, unknown> | null;
@@ -162,7 +165,8 @@ function rampStep(stateChangedAt: Date, now: Date) {
 
 const outcomeFacts = (row: SignalRow): AutomaticRunOutcomeFacts => ({ status: row.status, errorCode: row.error_code,
   runtimeMode: row.runtime_mode, executionStage: row.execution_stage, startedAt: toDate(row.started_at), hasOutput: row.has_output,
-  providerWorkStarted: row.provider_work_started, nativePreDispatchFailure: row.native_pre_dispatch });
+  providerWorkStarted: row.provider_work_started, nativePreDispatchFailure: row.native_pre_dispatch,
+  environmentProviderWaitCause: row.environment_provider_wait_cause });
 
 const latest = (values: Array<number | null | undefined>) => {
   const known = values.filter((value): value is number => typeof value === "number");
@@ -249,7 +253,8 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
       : sql`greatest(now() - ${`${AUTOMATIC_RUN_BRAKE.windowMs} milliseconds`}::interval, ${changedAt?.toISOString() ?? null}::timestamptz)`;
     const columns = sql`r.id, r.status, r.error_code, r.runtime_mode, r.execution_stage, r.started_at, r.finished_at, r.created_at,
       r.last_output_at is not null as has_output, r.result_json #>> '{executionRecovery,providerWorkStarted}' as provider_work_started,
-      r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch, r.retry_of_run_id, r.scheduled_retry_reason,
+      r.result_json -> 'nativePreDispatchFailure' as native_pre_dispatch,
+      r.result_json #>> '{environmentProvider,waitCause}' as environment_provider_wait_cause, r.retry_of_run_id, r.scheduled_retry_reason,
       jsonb_build_object('wakeReason', r.context_snapshot->'wakeReason', 'previousRunId', r.context_snapshot->'previousRunId',
         'retryReason', r.context_snapshot->'retryReason', 'freshContinuationIsolation', r.context_snapshot->'freshContinuationIsolation',
         'explicitUserContinuation', r.context_snapshot->'explicitUserContinuation',

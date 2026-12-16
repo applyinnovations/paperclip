@@ -102,5 +102,69 @@ describe("environment acquisition refusal diagnostics", () => {
     expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "other", providerDiagnostic: { httpStatus: 502 } }))).toBeNull();
     expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
       providerDiagnostic: { httpStatus: 9000, errorCode: "EVIL" } }))).toBeNull();
+    expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { providerState: "running", waitReason: "cold_start_limit" } }))).toBeNull();
+    expect(readEnvironmentAcquireErrorDiagnostic(forged({ schema: "paperclip/environment-acquire-error/v1",
+      providerDiagnostic: { providerState: "queued", waitReason: "BAD REASON!" } }))).toEqual({ providerState: "queued" });
+  });
+
+  it("carries queued capacity-wait evidence on PluginEnvironmentAcquisitionError across the acquire RPC", async () => {
+    const callError = await acquire(new PluginEnvironmentAcquisitionError(
+      "Timed out waiting for a lane (cold_start_limit)",
+      { phase: "create", elapsedMs: 900_000, budgetMs: 900_000, providerState: "queued", waitReason: "cold_start_limit" },
+      new Error("lease private-lease-id still queued"),
+    ));
+    expect(readEnvironmentAcquisitionDiagnostic(callError)).toEqual({
+      phase: "create",
+      elapsedMs: 900_000,
+      budgetMs: 900_000,
+      providerState: "queued",
+      waitReason: "cold_start_limit",
+    });
+    expect(readEnvironmentCreationCleanupError(callError)).toBeNull();
+    expect(JSON.stringify(callError.data)).not.toContain("private-lease-id");
+  });
+
+  it("omits invalid or non-queued waitReason tokens without invalidating the acquisition diagnostic", async () => {
+    const badReason = await acquire(new PluginEnvironmentAcquisitionError(
+      "Queued with invalid token",
+      { phase: "create", elapsedMs: 900_000, budgetMs: 900_000, providerState: "queued", waitReason: "Bad Token! 123" },
+    ));
+    expect(readEnvironmentAcquisitionDiagnostic(badReason)).toEqual({
+      phase: "create",
+      elapsedMs: 900_000,
+      budgetMs: 900_000,
+      providerState: "queued",
+    });
+
+    const nonQueued = await acquire(new PluginEnvironmentAcquisitionError(
+      "Creating with waitReason",
+      { phase: "create", elapsedMs: 10_000, budgetMs: 90_000, providerState: "creating", waitReason: "cold_start_limit" },
+    ));
+    expect(readEnvironmentAcquisitionDiagnostic(nonQueued)).toEqual({
+      phase: "create",
+      elapsedMs: 10_000,
+      budgetMs: 90_000,
+      providerState: "creating",
+    });
+  });
+
+  it("carries structured capacityWait property on providerDiagnostic across the acquire RPC", async () => {
+    const err = Object.assign(new Error("timed out waiting for a lane at https://broker.private"), {
+      capacityWait: { waitReason: "cold_start_limit" },
+    });
+    const callError = await acquire(err);
+    expect(readEnvironmentAcquireErrorDiagnostic(callError)).toEqual({
+      providerState: "queued",
+      waitReason: "cold_start_limit",
+    });
+    expect(JSON.stringify(callError.data)).not.toContain("broker.private");
+
+    const invalid = Object.assign(new Error("bad token"), {
+      capacityWait: { waitReason: "not valid!" },
+    });
+    const invalidCallError = await acquire(invalid);
+    expect(invalidCallError.data).toBeUndefined();
+    expect(readEnvironmentAcquireErrorDiagnostic(invalidCallError)).toBeNull();
   });
 });

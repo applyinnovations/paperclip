@@ -4967,15 +4967,32 @@ export function recoveryService(
             }
           : null,
       sourceRun: input.latestRun
-        ? {
-            id: input.latestRun.id,
-            agentId: input.latestRun.agentId,
-            status: input.latestRun.status,
-            errorCode: input.latestRun.errorCode,
-            errorSummary: input.latestRun.error
-              ? redactSensitiveText(input.latestRun.error)
-              : null,
-          }
+        ? (() => {
+            const envProvider = parseObject(parseObject(input.latestRun.resultJson).environmentProvider);
+            const environmentProviderWait = envProvider.waitCause === "capacity_wait"
+              ? {
+                  environmentName:
+                    typeof envProvider.environmentName === "string" && envProvider.environmentName.trim().length > 0
+                      ? envProvider.environmentName.trim()
+                      : null,
+                  cause: "capacity_wait" as const,
+                  waitReason:
+                    typeof envProvider.waitReason === "string" && envProvider.waitReason.trim().length > 0
+                      ? envProvider.waitReason.trim()
+                      : null,
+                }
+              : null;
+            return {
+              id: input.latestRun.id,
+              agentId: input.latestRun.agentId,
+              status: input.latestRun.status,
+              errorCode: input.latestRun.errorCode,
+              errorSummary: input.latestRun.error
+                ? redactSensitiveText(input.latestRun.error)
+                : null,
+              ...(environmentProviderWait ? { environmentProviderWait } : {}),
+            };
+          })()
         : null,
     });
 

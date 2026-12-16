@@ -815,3 +815,29 @@ it("shows an automatic provider update wait without manual Retry", () => {
     state: "working", canRetry: false, retryWait: { reason: "provider_artifact_wait", message: expect.stringContaining("Sandbox") },
   });
 });
+
+it("shows capacity-wait environment name and structured reason without manual Retry", () => {
+  expect(projectTaskInterruption({ ...issue, status: "in_progress" }, {
+    agent,
+    paused: false,
+    question: false,
+    approval: false,
+    run: {
+      ...run,
+      status: "scheduled_retry",
+      scheduledRetryReason: "environment_provider_wait",
+      errorCode: null,
+      resultJson: null,
+      environmentProviderWaitName: "Mac (mac-lanes)",
+      environmentProviderWaitCause: "capacity_wait",
+      environmentProviderWaitReason: "cold_start_limit",
+    },
+  })).toMatchObject({
+    state: "working",
+    canRetry: false,
+    retryWait: {
+      reason: "environment_provider_wait",
+      message: 'Waiting for "Mac (mac-lanes)" (cold_start_limit). Paperclip continues this task automatically.',
+    },
+  });
+});

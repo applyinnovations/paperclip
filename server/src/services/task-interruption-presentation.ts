@@ -91,6 +91,8 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
     | "scheduledRetryReason" | "createdAt" | "finishedAt" | "processPid" | "processGroupId">> & {
   artifactEnvironmentName?: string | null;
   environmentProviderWaitName?: string | null;
+  environmentProviderWaitCause?: string | null;
+  environmentProviderWaitReason?: string | null;
   /** Due time of the native coordinator's own same-run resume, if one is pending. */
   nativeResumeAt?: Date | null;
   /** When the native coordinator saved this run's terminal failure, if it did. */
@@ -395,7 +397,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       message: `Waiting for a provider update on ${run.artifactEnvironmentName || "the agent computer"}. Paperclip will retry automatically.` } };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && !system)
     return { ...base, state: "working", canRetry: false, retryWait: { reason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
-      message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null) } };
+      message: environmentProviderWaitMessage(run.environmentProviderWaitName ?? null, {
+        cause: run.environmentProviderWaitCause ?? null,
+        waitReason: run.environmentProviderWaitReason ?? null,
+      }) } };
   if (run.status === "scheduled_retry" && resourceWaitRetryReasons.has(run.scheduledRetryReason ?? "") && !system)
     return { ...base, state: "working" };
   if (run.status === "scheduled_retry" && run.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON && !system
