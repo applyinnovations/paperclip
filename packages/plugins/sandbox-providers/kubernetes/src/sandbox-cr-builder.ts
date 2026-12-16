@@ -187,7 +187,12 @@ export function buildSandboxCrManifest(
             },
           ],
           volumes: [
-            { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
+            // The native runner keeps its runtime (2.1G) and the run's HOME and
+            // XDG dirs under the workspace, and a pnpm store on another volume
+            // cannot hardlink, so node_modules is a full copy here. A pnpm
+            // monorepo checkout reached 6.5G after install, before tests,
+            // builds or the post-run archive; 8Gi evicted agents mid-run.
+            { name: "workspace", emptyDir: { sizeLimit: "16Gi" } },
             { name: "home", emptyDir: { sizeLimit: "1Gi" } },
             { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
             // The run points HOME, XDG_* and provider homes under /tmp, so package

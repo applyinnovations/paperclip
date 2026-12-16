@@ -100,6 +100,11 @@ describe("buildSandboxCrManifest", () => {
     expect(
       volumes.find((v: { name: string }) => v.name === "tmp").emptyDir.sizeLimit,
     ).toBe("8Gi");
+    // The native runner's runtime plus a pnpm monorepo install reached 6.5G
+    // of the workspace; 8Gi evicted agents (APP-5734).
+    expect(
+      volumes.find((v: { name: string }) => v.name === "workspace").emptyDir.sizeLimit,
+    ).toBe("16Gi");
   });
 
   it("envFrom references the per-run secret", () => {
