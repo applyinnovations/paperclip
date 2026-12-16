@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { isIssueExecutionStageApprovalPayload } from "@paperclipai/shared";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, reachableManager, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
+import { ATTENTION_BUDGET_WARNING_PERCENT, hasUnresolvedUpstreamTerminalBlocker, readRunIssueId, reachableManager, requiresReviewAttention, terminalBlockerIsStranded, terminalBlockerRequiresAttention, loadTerminalBlockerAutoWakeStates, loadTerminalBlockerRouting, terminalBlockerAutoWakeWhyNow, terminalBlockerAutoWakeHoldsCard } from "./attention-source-eligibility.js";
 import { buildUnavailableOwnerNextAction } from "./recovery/paused-owner-delegate.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -883,7 +882,7 @@ type BlockedWorkEdge = {
  * Per-root visited sets make corrupt cycles harmless; the blocker analyzer's
  * existing traversal caps bound unusually large graphs.
  */
-async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[]) {
+async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[], readCondition?: SQL) {
   const rootIds = [...new Set(blockerIssueIds)];
   const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
   if (rootIds.length === 0) return new Map<string, number>();
@@ -905,6 +904,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
           eq(issues.companyId, companyId),
           isNull(issues.hiddenAt),
           notInArray(issues.status, ["done", "cancelled"]),
+          ...(readCondition ? [readCondition] : []),
         ));
       const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
         ? db
@@ -918,6 +918,7 @@ async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: s
             inArray(issues.parentId, chunk),
             isNull(issues.hiddenAt),
             notInArray(issues.status, ["done", "cancelled"]),
+            ...(readCondition ? [readCondition] : []),
           ))
         : Promise.resolve([]);
       const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
@@ -1572,6 +1573,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }>();
       const pendingHumanStageIds = new Map<string, string>();
       const blockedOwnerByDedupKey = new Map<string, { id: string; identifier: string | null }>();
+      const blockedOwnerRootByDedupKey = new Map<string, { issueId: string; action: string }>();
+      const cancelledBlockerMetaByDedupKey = new Map<string, { blockerId: string; blockerLabel: string; fallbackCount: number }>();
       const wakeReasonByDedupKey = new Map<string, string>();
       const terminalBlockerStateByDedupKey = new Map<string, "stalled" | "needs_attention">();
 
@@ -1989,13 +1992,26 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
+        const emittedBlockedOwnerIssueIds = new Set<string>();
+        const emittedCancelledBlockerIds = new Set<string>();
+
         for (const issue of blockedIssues) {
+          const blockerAttention = blockerAttentionOf(issue);
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+          // APP-5695: suppress intermediate `blocked-owner:` cards when an unresolved
+          // upstream terminal blocker exists so the chain collapses onto the root card.
+          if (
+            descriptor
+            && humanOwnerMatches
+            && isProspectiveBlockedTransition(issue)
+            && !hasUnresolvedUpstreamTerminalBlocker(issue.id, blockerAttention)
+          ) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
+            emittedBlockedOwnerIssueIds.add(issue.id);
+            blockedOwnerRootByDedupKey.set(ownerDedupKey, { issueId: issue.id, action: descriptor.action });
             if (!summaryOnly) {
               if (issueSummary) contextIssueIdByDedupKey.set(ownerDedupKey, issueSummary.id);
               imageIssueIdByDedupKey.set(ownerDedupKey, issue.id);
@@ -2037,7 +2053,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               since: issue.blockedTransitionAt,
             }, { key: `blocked:${issue.id}`, anchor: true });
           }
-          const blockerAttention = blockerAttentionOf(issue);
           if (!terminalBlockerIsStranded(blockerAttention)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
@@ -2081,25 +2096,124 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
         }
 
+        // A cancelled blocker never resolves its dependents (APP-1133). An agent
+        // owner is woken instead (`issue_blocker_cancelled`); open user-owned or
+        // unassigned dependents collapse into one card per cancelled blocker (APP-5695).
+        const cancelledBlocker = alias(issues, "cancelled_blocker");
+        const cancelledBlockerEdges = await readDb
+          .select({
+            dependentId: issueRelations.relatedIssueId,
+            dependentAssigneeUserId: issues.assigneeUserId,
+            blockerId: cancelledBlocker.id,
+            blockerStatusVersion: cancelledBlocker.statusVersion,
+            blockerUpdatedAt: cancelledBlocker.updatedAt,
+          })
+          .from(issueRelations)
+          .innerJoin(cancelledBlocker, and(
+            eq(cancelledBlocker.id, issueRelations.issueId),
+            eq(cancelledBlocker.companyId, issueRelations.companyId),
+          ))
+          .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
+          .where(and(
+            eq(issueRelations.companyId, companyId),
+            eq(issueRelations.type, "blocks"),
+            eq(cancelledBlocker.status, "cancelled"),
+            notInArray(issues.status, ["done", "cancelled"]),
+            isNull(issues.hiddenAt),
+            isNull(issues.assigneeAgentId),
+            options.userId
+              ? or(isNull(issues.assigneeUserId), eq(issues.assigneeUserId, options.userId))
+              : isNull(issues.assigneeUserId),
+            readCondition,
+          ))
+          .orderBy(cancelledBlocker.id, issueRelations.relatedIssueId);
+        if (cancelledBlockerEdges.length > 0) {
+          const edgesByBlocker = new Map<string, typeof cancelledBlockerEdges>();
+          for (const edge of cancelledBlockerEdges) {
+            const group = edgesByBlocker.get(edge.blockerId);
+            if (group) group.push(edge);
+            else edgesByBlocker.set(edge.blockerId, [edge]);
+          }
+          const summaries = await issueSummaryMap(readDb, companyId, [
+            ...edgesByBlocker.keys(), ...cancelledBlockerEdges.map(edge => edge.dependentId),
+          ], readCondition, false, false);
+          for (const [blockerId, edges] of edgesByBlocker) {
+            const readableDependents = edges.map((edge) => summaries.get(edge.dependentId)).filter(
+              (summary): summary is IssueSummaryRow => Boolean(summary));
+            if (readableDependents.length === 0) continue;
+            const firstDependent = readableDependents[0]!;
+            const blockerSummary = summaries.get(blockerId) ?? null;
+            const blockerLabel = blockerSummary ? (blockerSummary.identifier ?? blockerSummary.title) : "1 private task";
+            const latestCancel = edges.reduce((latest, edge) => edge.blockerUpdatedAt > latest ? edge.blockerUpdatedAt : latest,
+              edges[0]!.blockerUpdatedAt);
+            const dependentIds = [...new Set(readableDependents.map((dep) => dep.id))].sort();
+            const blockerStatusVersion = edges[0]!.blockerStatusVersion;
+            const dedupKey = `cancelled-blocker:${blockerId}`;
+            const taskLabel = dependentIds.length === 1 ? "task" : "tasks";
+            const viewerOwned = Boolean(options.userId && edges.some((edge) => edge.dependentAssigneeUserId === options.userId));
+            const subjectSummary = blockerSummary ?? firstDependent;
+            emittedCancelledBlockerIds.add(blockerId);
+            cancelledBlockerMetaByDedupKey.set(dedupKey, { blockerId, blockerLabel, fallbackCount: dependentIds.length });
+            if (!summaryOnly) {
+              contextIssueIdByDedupKey.set(dedupKey, subjectSummary.id);
+              imageIssueIdByDedupKey.set(dedupKey, subjectSummary.id);
+            }
+            add(createItem({
+              companyId,
+              sourceKind: "blocker_attention",
+              subject: issueSubject(prefix, subjectSummary),
+              whyNow: `Blocks ${dependentIds.length} ${taskLabel} (blocked by cancelled ${blockerLabel}). Re-point to the replacement, clear the blocker, or close.`,
+              decisionVerbs: decisionVerbs(
+                { id: "unblock", label: "Re-point", description: "Point blocked tasks at the issue that replaces the cancelled blocker, or clear the blocker." },
+                { id: "close", label: "Close", description: "Cancel blocked tasks, or mark them done, if they are no longer needed." },
+              ),
+              inlineResolvable: false,
+              entryRule: "open tasks without an agent owner list a cancelled blocker",
+              exitRule: "No open task without an agent owner lists the cancelled blocker.",
+              dedupKey,
+              severity: "high",
+              activityAt: toIso(latestCancel),
+              createdAt: toIso(subjectSummary.createdAt),
+              updatedAt: toIso(subjectSummary.updatedAt),
+              relatedIssue: blockerSummary ? issueSubject(prefix, firstDependent) : null,
+              ...issueContext(subjectSummary),
+              detail: {
+                kind: "blocker",
+                blockingIssue: blockerSummary
+                  ? { id: blockerSummary.id, identifier: blockerSummary.identifier, title: blockerSummary.title }
+                  : null,
+                blockedTaskCount: dependentIds.length,
+                images: [],
+              },
+            }), {
+              issueId: subjectSummary.id,
+              ownerUserId: viewerOwned ? options.userId : null,
+            }, { content: { blockerStatusVersion, dependentIds }, since: latestCancel });
+          }
+        }
+
         // An agent-owned terminal blocker is auto-woken before the board sees it
-        // (APP-761) and routes to its owner's manager when reachable (APP-2066);
-        // its card waits until a human is needed or attempts run out.
+        // (APP-761) and routes to its owner's manager for the SLA window (APP-2066,
+        // APP-5695); its card waits until a human is needed, attempts run out, or
+        // the manager-escalation SLA expires.
         const terminalIds = [...terminalCandidates.keys()];
         const stalledReviewIds = reviewRows.filter(row => reviewAttentionByIssueId.get(row.id)?.state === "stalled").map(row => row.id);
         const [terminalAutoWake, terminalRouting] = await Promise.all([
-          loadTerminalBlockerAutoWakeStates(readDb, companyId, [...new Set([...terminalIds, ...stalledReviewIds])]),
-          loadTerminalBlockerRouting(readDb, companyId, terminalIds),
+          loadTerminalBlockerAutoWakeStates(readDb, companyId, [...new Set([...terminalIds, ...stalledReviewIds])], now),
+          loadTerminalBlockerRouting(readDb, companyId, terminalIds, now),
         ]);
         for (const [terminalIssueId, candidate] of terminalCandidates) {
+          if (emittedBlockedOwnerIssueIds.has(terminalIssueId) || emittedCancelledBlockerIds.has(terminalIssueId)) continue;
           const autoWake = terminalAutoWake.get(terminalIssueId);
-          if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake, terminalRouting.get(terminalIssueId))) continue;
+          const routing = terminalRouting.get(terminalIssueId);
+          if (!terminalBlockerRequiresAttention({ state: candidate.state, blockingTreeLive: false }, autoWake, routing, now)) continue;
           const dedupKey = `blocker:${terminalIssueId}`;
-          const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake);
+          const autoWakeWhyNow = terminalBlockerAutoWakeWhyNow(autoWake, routing, now);
           if (autoWakeWhyNow) wakeReasonByDedupKey.set(dedupKey, autoWakeWhyNow);
+          terminalBlockerStateByDedupKey.set(dedupKey, candidate.state);
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, terminalIssueId);
             imageIssueIdByDedupKey.set(dedupKey, terminalIssueId);
-            terminalBlockerStateByDedupKey.set(dedupKey, candidate.state);
           }
           add(createItem({
             companyId,
@@ -2133,94 +2247,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             content: { state: candidate.state },
             since: candidate.terminalSummary.updatedAt,
           }, { key: `blocked:${terminalIssueId}`, anchor: true });
-        }
-
-        // A cancelled blocker never resolves its dependents (APP-1133). An agent
-        // owner is woken instead (`issue_blocker_cancelled`); a user-owned or
-        // unassigned dependent shows here at once, with no auto-wake hold.
-        const cancelledBlocker = alias(issues, "cancelled_blocker");
-        const cancelledBlockerEdges = await readDb
-          .select({
-            dependentId: issueRelations.relatedIssueId,
-            blockerId: cancelledBlocker.id,
-            blockerStatusVersion: cancelledBlocker.statusVersion,
-            blockerUpdatedAt: cancelledBlocker.updatedAt,
-          })
-          .from(issueRelations)
-          .innerJoin(cancelledBlocker, and(
-            eq(cancelledBlocker.id, issueRelations.issueId),
-            eq(cancelledBlocker.companyId, issueRelations.companyId),
-          ))
-          .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
-          .where(and(
-            eq(issueRelations.companyId, companyId),
-            eq(issueRelations.type, "blocks"),
-            eq(cancelledBlocker.status, "cancelled"),
-            notInArray(issues.status, ["done", "cancelled"]),
-            isNull(issues.hiddenAt),
-            isNull(issues.assigneeAgentId),
-            options.userId
-              ? or(isNull(issues.assigneeUserId), eq(issues.assigneeUserId, options.userId))
-              : isNull(issues.assigneeUserId),
-            readCondition,
-          ))
-          .orderBy(issueRelations.relatedIssueId, cancelledBlocker.id);
-        if (cancelledBlockerEdges.length > 0) {
-          const edgesByDependent = new Map<string, typeof cancelledBlockerEdges>();
-          for (const edge of cancelledBlockerEdges) {
-            const group = edgesByDependent.get(edge.dependentId);
-            if (group) group.push(edge);
-            else edgesByDependent.set(edge.dependentId, [edge]);
-          }
-          const summaries = await issueSummaryMap(readDb, companyId, [
-            ...edgesByDependent.keys(), ...cancelledBlockerEdges.map(edge => edge.blockerId),
-          ], readCondition, false, false);
-          for (const [dependentId, edges] of edgesByDependent) {
-            const dependent = summaries.get(dependentId);
-            if (!dependent) continue;
-            const readableBlockers = edges.map((edge) => summaries.get(edge.blockerId)).filter(
-              (summary): summary is IssueSummaryRow => Boolean(summary));
-            const labels = readableBlockers.map((summary) => summary.identifier ?? summary.title);
-            const unnamed = edges.length - readableBlockers.length;
-            const named = [...labels, ...(unnamed > 0 ? [`${unnamed} private ${unnamed === 1 ? "task" : "tasks"}`] : [])];
-            const firstBlocker = readableBlockers[0] ?? null;
-            const latestCancel = edges.reduce((latest, edge) => edge.blockerUpdatedAt > latest ? edge.blockerUpdatedAt : latest,
-              edges[0]!.blockerUpdatedAt);
-            const dedupKey = `blocker-cancelled:${dependentId}:${createHash("sha256")
-              .update(JSON.stringify(edges.map(edge => [edge.blockerId, edge.blockerStatusVersion]))).digest("hex")}`;
-            if (!summaryOnly) {
-              contextIssueIdByDedupKey.set(dedupKey, dependentId);
-              imageIssueIdByDedupKey.set(dedupKey, dependentId);
-            }
-            add(createItem({
-              companyId,
-              sourceKind: "blocker_attention",
-              subject: issueSubject(prefix, dependent),
-              whyNow: `Blocked by cancelled ${named.join(", ")}. Re-point it to the replacement, clear the blocker, or close this task.`,
-              decisionVerbs: decisionVerbs(
-                { id: "unblock", label: "Re-point", description: "Point this task at the issue that replaces the cancelled blocker, or clear the blocker." },
-                { id: "close", label: "Close", description: "Cancel this task, or mark it done, if it is no longer needed." },
-              ),
-              inlineResolvable: false,
-              entryRule: "open task without an agent owner lists a cancelled blocker",
-              exitRule: "The task stops listing a cancelled blocker, gets an agent owner, or closes.",
-              // A new cancel (another blocker, or the same one cancelled again) is a new card.
-              dedupKey,
-              severity: "high",
-              activityAt: toIso(latestCancel),
-              createdAt: toIso(dependent.createdAt),
-              updatedAt: toIso(dependent.updatedAt),
-              relatedIssue: firstBlocker ? issueSubject(prefix, firstBlocker) : null,
-              ...issueContext(dependent),
-              detail: {
-                kind: "blocker",
-                blockingIssue: firstBlocker
-                  ? { id: firstBlocker.id, identifier: firstBlocker.identifier, title: firstBlocker.title }
-                  : null,
-                images: [],
-              },
-            }), { issueId: dependentId }, { content: { dedupKey }, since: latestCancel });
-          }
         }
 
         for (const review of reviewRows) {
@@ -2765,6 +2791,67 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
 
+      // Compute transitive blocked-work counts for surviving blocker cards in both
+      // full feeds and summaryOnly reads (APP-5695) so `"Blocks N tasks"` and
+      // `blockedTaskCount` agree across feed and summary responses.
+      if (!countsOnly) {
+        const visibleBlockerCountIds = visibleItems.flatMap((item) => {
+          if (item.sourceKind !== "blocker_attention") return [];
+          if (terminalBlockerStateByDedupKey.has(item.dedupKey)) return [item.subject.id];
+          const cancelledMeta = cancelledBlockerMetaByDedupKey.get(item.dedupKey);
+          if (cancelledMeta) return [cancelledMeta.blockerId];
+          const ownerRoot = blockedOwnerRootByDedupKey.get(item.dedupKey);
+          if (ownerRoot) return [ownerRoot.issueId];
+          return [];
+        });
+        if (visibleBlockerCountIds.length > 0) {
+          const blockedWorkCounts = await timing.time("blocked_work_counts", () =>
+            blockedWorkCountMap(readDb, companyId, visibleBlockerCountIds, readCondition),
+          );
+          for (const item of visibleItems) {
+            if (item.sourceKind !== "blocker_attention") continue;
+            const state = terminalBlockerStateByDedupKey.get(item.dedupKey);
+            if (state) {
+              const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
+              const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+              item.whyNow = state === "needs_attention"
+                ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
+                : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+              const wakeReason = wakeReasonByDedupKey.get(item.dedupKey);
+              if (wakeReason) item.whyNow = `${wakeReason} ${item.whyNow}`;
+              if (item.detail?.kind === "blocker") {
+                item.detail = { ...item.detail, blockedTaskCount };
+              }
+              continue;
+            }
+            const cancelledMeta = cancelledBlockerMetaByDedupKey.get(item.dedupKey);
+            if (cancelledMeta) {
+              const blockedTaskCount = Math.max(
+                blockedWorkCounts.get(cancelledMeta.blockerId) ?? 0,
+                cancelledMeta.fallbackCount,
+              );
+              const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+              item.whyNow = `Blocks ${blockedTaskCount} ${taskLabel} (blocked by cancelled ${cancelledMeta.blockerLabel}). Re-point to the replacement, clear the blocker, or close.`;
+              if (item.detail?.kind === "blocker") {
+                item.detail = { ...item.detail, blockedTaskCount };
+              }
+              continue;
+            }
+            const ownerRoot = blockedOwnerRootByDedupKey.get(item.dedupKey);
+            if (ownerRoot) {
+              const blockedTaskCount = blockedWorkCounts.get(ownerRoot.issueId) ?? 0;
+              if (blockedTaskCount > 0) {
+                const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
+                item.whyNow = `${ownerRoot.action} (Blocks ${blockedTaskCount} ${taskLabel}.)`;
+                if (item.detail?.kind === "blocker") {
+                  item.detail = { ...item.detail, blockedTaskCount };
+                }
+              }
+            }
+          }
+        }
+      }
+
       const waiting = { ...(waitingCount ? { waitingCount } : {}), ...(nextSnoozeAt ? { nextSnoozeAt } : {}) };
       const summary: AttentionSummary = { companyId, ...waiting, generatedAt: new Date().toISOString(), totalCount: visibleItems.length, deskBadgeCount: viewCounts.mine, viewCounts, countsBySourceKind };
       if (summaryOnly) {
@@ -2773,33 +2860,6 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           "attention.read.item_count": visibleItems.length,
         });
         return { ...summary, nextCursor: null, items: visibleItems };
-      }
-
-      // Compute blocked-work weights only for terminal blockers that survived
-      // view/archive/snooze/date/queue filtering, before ranking by weight.
-      const visibleTerminalBlockerIds = visibleItems.flatMap((item) =>
-        item.sourceKind === "blocker_attention" && terminalBlockerStateByDedupKey.has(item.dedupKey)
-          ? [item.subject.id]
-          : [],
-      );
-      if (visibleTerminalBlockerIds.length > 0) {
-        const blockedWorkCounts = await timing.time("blocked_work_counts", () =>
-          blockedWorkCountMap(readDb, companyId, visibleTerminalBlockerIds),
-        );
-        for (const item of visibleItems) {
-          const state = terminalBlockerStateByDedupKey.get(item.dedupKey);
-          if (!state || item.sourceKind !== "blocker_attention") continue;
-          const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
-          const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-          item.whyNow = state === "needs_attention"
-            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
-            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
-          const wakeReason = wakeReasonByDedupKey.get(item.dedupKey);
-          if (wakeReason) item.whyNow = `${wakeReason} ${item.whyNow}`;
-          if (item.detail?.kind === "blocker") {
-            item.detail = { ...item.detail, blockedTaskCount };
-          }
-        }
       }
 
       const sort = options.sort ?? "activity";

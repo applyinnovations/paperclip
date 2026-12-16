@@ -40,9 +40,11 @@ import {
   loadTerminalBlockerAutoWakeStates,
   loadTerminalBlockerRouting,
   TERMINAL_BLOCKER_AUTO_WAKE,
+  TERMINAL_BLOCKER_MANAGER_ESCALATION_ACTION,
   terminalBlockerAutoWakeFingerprint,
   terminalBlockerAutoWakeKey,
   terminalBlockerIsStranded,
+  terminalBlockerManagerWakeKey,
   type TerminalBlockerHumanReason,
 } from "../attention-source-eligibility.js";
 import { issueService } from "../issues.js";
@@ -295,20 +297,15 @@ async function recordExhaustion(db: Db, input: {
 type ManagerEscalationCause = "auto_wake_exhausted" | TerminalBlockerHumanReason;
 const MANAGER_ESCALATION_REASONS: TerminalBlockerHumanReason[] = ["agent_unavailable", "agent_takes_no_wakes", "not_agent_recoverable"];
 
-/**
- * One key per terminal blocker and stall fingerprint. It is not an auto-wake
- * attempt key (`<reason>:<issueId>:…`), so it never counts as an owner attempt.
- */
-export function terminalBlockerManagerWakeKey(issueId: string, fingerprint: string) {
-  return `${ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON}:manager:${issueId}:${fingerprint}`;
-}
+export { terminalBlockerManagerWakeKey };
 
 /**
  * Route a stalled agent-owned terminal blocker to the owner's manager
  * (`agents.reportsTo`) instead of the board (APP-2066). The Inbox hides the
- * card exactly when a reachable manager exists (terminalBlockerRoutesToBoard),
- * so the blocker is always in front of someone. One wake per stall
- * fingerprint: a status change or reassignment starts a new one.
+ * card while within the manager-escalation SLA (APP-5695) when a reachable
+ * manager exists (terminalBlockerRoutesToBoard), so the blocker is always in
+ * front of someone. One wake per stall fingerprint: a status change or
+ * reassignment starts a new one.
  */
 async function wakeOwnerManager(db: Db, enqueueWakeup: TerminalBlockerAutoWakeup, input: {
   companyId: string; terminalIssueId: string; blockedIssueId: string; cause: ManagerEscalationCause; attempts: number; now: number;
@@ -317,7 +314,7 @@ async function wakeOwnerManager(db: Db, enqueueWakeup: TerminalBlockerAutoWakeup
     responsibleUserId: issues.responsibleUserId }).from(issues)
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.terminalIssueId)));
   if (!terminal?.assigneeAgentId || terminal.assigneeUserId || terminal.hiddenAt) return;
-  const routing = (await loadTerminalBlockerRouting(db, input.companyId, [terminal.id])).get(terminal.id);
+  const routing = (await loadTerminalBlockerRouting(db, input.companyId, [terminal.id], input.now)).get(terminal.id);
   const managerAgentId = routing?.managerAgentId;
   // No manager: the board is the manager and the Inbox card stays.
   if (!managerAgentId || !routing.blocksTasks) return;
@@ -370,7 +367,7 @@ async function wakeOwnerManager(db: Db, enqueueWakeup: TerminalBlockerAutoWakeup
     if (!wake) { result.retryAt = input.now + TERMINAL_BLOCKER_AUTO_WAKE.quietMs; return; }
     await logActivity(db, {
       companyId: input.companyId, actorType: "system", actorId: ACTOR_ID,
-      action: "issue.terminal_blocker_manager_escalation", entityType: "issue", entityId: terminal.id,
+      action: TERMINAL_BLOCKER_MANAGER_ESCALATION_ACTION, entityType: "issue", entityId: terminal.id,
       agentId: managerAgentId, issueId: terminal.id,
       details: { ownerAgentId, cause: input.cause, ownerWakeAttempts: input.attempts, fingerprint,
         blockedIssueCount: blockedIssues.count, blockedIssuesWithheld: visible.withheld, visitedBlockedIssueId: input.blockedIssueId },

@@ -170,15 +170,24 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(await comments(unassigned.id)).toHaveLength(1);
 
     const feed = await attentionService(db).list(f.companyId, { userId });
-    const cards = feed.items.filter(item => item.dedupKey.startsWith("blocker-cancelled:"));
-    expect(cards.map(card => card.subject.id).sort()).toEqual([userOwned.id, unassigned.id].sort());
-    expect(cards[0]).toMatchObject({ sourceKind: "blocker_attention", severity: "high",
-      detail: { kind: "blocker", blockingIssue: { id: blocker.id, identifier: blocker.identifier } } });
-    expect(cards[0]!.whyNow).toContain(`Blocked by cancelled ${blocker.identifier}`);
-    // Another user sees only the unassigned one.
+    const cards = feed.items.filter(item => item.sourceKind === "blocker_attention");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({
+      dedupKey: `cancelled-blocker:${blocker.id}`,
+      sourceKind: "blocker_attention",
+      severity: "high",
+      subject: { id: blocker.id },
+      detail: { kind: "blocker", blockingIssue: { id: blocker.id, identifier: blocker.identifier }, blockedTaskCount: 3 },
+    });
+    expect(cards[0]!.whyNow).toContain("Blocks 3 tasks");
+    expect(cards[0]!.whyNow).toContain(`cancelled ${blocker.identifier}`);
+    // Another user still sees the collapsed card while an unassigned dependent remains,
+    // and sees nothing once only another user's dependent remains.
     const otherFeed = await attentionService(db).list(f.companyId, { userId: "someone-else" });
-    expect(otherFeed.items.filter(item => item.dedupKey.startsWith("blocker-cancelled:")).map(card => card.subject.id))
-      .toEqual([unassigned.id]);
+    expect(otherFeed.items.filter(item => item.dedupKey === `cancelled-blocker:${blocker.id}`)).toHaveLength(1);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, unassigned.id));
+    const otherAfterClose = await attentionService(db).list(f.companyId, { userId: "someone-else" });
+    expect(otherAfterClose.items.filter(item => item.dedupKey === `cancelled-blocker:${blocker.id}`)).toEqual([]);
   });
 
   it("re-points every open dependent to replacementIssueId in the cancel's transaction", async () => {
@@ -329,16 +338,19 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     // The Inbox card is built per reader: unnamed until the user may read the blocker.
     const cardFor = async (userId: string) => (await attentionService(db).list(f.companyId, { userId,
       actor: { type: "board", source: "session", userId, companyIds: [f.companyId], ignoreInstanceAdmin: true } })).items
-      .find(item => item.dedupKey.startsWith(`blocker-cancelled:${userDependent.id}:`));
+      .find(item => item.dedupKey === `cancelled-blocker:${blocker.id}`);
     const hidden = await cardFor(assignedUser);
-    expect(hidden!.whyNow).toContain("Blocked by cancelled 1 private task");
+    expect(hidden!.whyNow).toContain("Blocks 1 task");
+    expect(hidden!.whyNow).toContain("cancelled 1 private task");
+    expect(hidden!.detail).toMatchObject({ blockingIssue: null, blockedTaskCount: 1 });
     expect(JSON.stringify(hidden)).not.toContain(blocker.identifier!);
     expect(JSON.stringify(hidden)).not.toContain("Secret blocker title");
     await db.insert(issueAccessGrants).values({ issueId: blocker.id, subjectType: "user", subjectId: assignedUser,
       source: "explicit" });
     const named = await cardFor(assignedUser);
-    expect(named!.whyNow).toContain(`Blocked by cancelled ${blocker.identifier}`);
-    expect(named!.detail).toMatchObject({ blockingIssue: { id: blocker.id, identifier: blocker.identifier } });
+    expect(named!.whyNow).toContain("Blocks 1 task");
+    expect(named!.whyNow).toContain(`cancelled ${blocker.identifier}`);
+    expect(named!.detail).toMatchObject({ blockingIssue: { id: blocker.id, identifier: blocker.identifier }, blockedTaskCount: 1 });
   });
 
   it("does not name an open-visibility blocker in a private project", async () => {
