@@ -59,6 +59,7 @@ vi.mock("../../src/scoped-network-egress.js", async (importActual) => {
 
 import { environmentAcquireErrorData, readEnvironmentAcquireErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import plugin from "../../src/plugin.js";
+import manifest from "../../src/manifest.js";
 import { SandboxCrTimeoutError } from "../../src/sandbox-cr-orchestrator.js";
 
 function acquire(config: Record<string, unknown> = {}, acquireDeadlineAt?: string, requestedExpiresAt?: string) {
@@ -100,6 +101,27 @@ describe("sandbox provisioning before the host deadline", () => {
   beforeEach(() => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(start);
     return () => { clock.mockRestore(); };
+  });
+
+  it("allows a cold start past 30 s on a previously saved environment with no explicit timeout", async () => {
+    const driver = manifest.environmentDrivers?.find((entry) => entry.driverKey === "kubernetes");
+    const saved = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "kubernetes",
+      config: { inCluster: true },
+    });
+    expect(saved.normalizedConfig?.timeoutMs).toBeUndefined();
+    const budget = driver?.defaultAcquireTimeoutMs;
+    expect(budget).toBe(Number(saved.normalizedConfig?.podStartTimeoutSec) * 1000);
+    // The host adds 30 s RPC overhead to the declared acquisition budget.
+    h.waitForReady.mockImplementationOnce(async () => {
+      vi.mocked(Date.now).mockReturnValue(start + 62_000);
+      return { phase: "Running", active: 1 };
+    });
+    const lease = await acquire({}, at(budget! / 1000 + 30));
+    expect(h.waitForReady).toHaveBeenCalledWith(expect.anything(), expect.any(String), lease.providerLeaseId,
+      expect.objectContaining({ timeoutMs: 300_000 }));
+    expect(h.patch).toHaveBeenCalledOnce();
+    expect(h.release).not.toHaveBeenCalled();
   });
 
   it("bounds a lost create by the RPC deadline and extends only a ready sandbox", async () => {

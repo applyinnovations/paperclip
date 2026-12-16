@@ -457,6 +457,22 @@ describe("ensureBundledPlugins", () => {
     expect(installPlugin).not.toHaveBeenCalled();
   });
 
+  it("updates an installed Kubernetes driver that had no acquisition budget on boot", async () => {
+    const manifest = pluginManifestValidator().parseOrThrow(kubernetes);
+    const previous = JSON.parse(JSON.stringify(manifest));
+    previous.version = "0.1.0-alpha.2";
+    delete previous.environmentDrivers[0].defaultAcquireTimeoutMs;
+    delete previous.environmentDrivers[0].configSchema.properties.timeoutMs;
+    const { deps, loadManifest, update, installPlugin } = makeDeps({ rows: { [K8S.pluginKey]: {
+      id: "row-kubernetes", pluginKey: K8S.pluginKey, status: "ready", version: previous.version, manifestJson: previous,
+    } } });
+    loadManifest.mockResolvedValue(manifest);
+    await ensureBundledPlugins([K8S], deps, { reinstallUninstalled: false });
+    expect(manifest.environmentDrivers?.[0]?.defaultAcquireTimeoutMs).toBe(300_000);
+    expect(update).toHaveBeenCalledExactlyOnceWith("row-kubernetes", { version: manifest.version, manifest });
+    expect(installPlugin).not.toHaveBeenCalled();
+  });
+
   it("refreshes a parsed Core bundle against a JSON-persisted registration without repeated writes", async () => {
     const manifest = pluginManifestValidator().parseOrThrow(kubernetes);
     const stored = JSON.parse(JSON.stringify(manifest)); stored.description = "Previous help text";
