@@ -192,6 +192,13 @@ export function decideIssueReviewPathRecovery(input: {
   if (input.reviewAttention.state !== "stalled") {
     return { kind: "skip", reason: "review issue still has a maintained path" };
   }
+  // A stalled review that still lists its execution-stage participant is an
+  // agent participant with no run or wake. The execution review sweep owns
+  // re-dispatching that participant for its stage (APP-7475); a path-lost
+  // wake would ask the reviewer to invent another path instead.
+  if (input.reviewAttention.paths.some((path) => path.kind === "execution_participant")) {
+    return { kind: "skip", reason: "execution review sweep re-dispatches the idle stage participant" };
+  }
 
   const context = input.contextSnapshot ?? {};
   if (isIssueReviewPathRecoveryRun(context)) {

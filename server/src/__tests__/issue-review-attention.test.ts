@@ -163,6 +163,46 @@ describeEmbeddedPostgres("issue review attention", () => {
     });
   });
 
+  it("does not count an idle agent stage participant as covered after the hand-off grace (APP-7475)", async () => {
+    const { companyId, agentId } = await seed();
+    const pendingStage = { status: "pending", currentStageType: "review",
+      currentParticipant: { type: "agent", agentId } };
+    const freshIssueId = await insertReview({ companyId, agentId, identifier: "RVA-P1", executionState: pendingStage });
+    const idleIssueId = await insertReview({ companyId, agentId, identifier: "RVA-P2", executionState: pendingStage });
+    const wokenIssueId = await insertReview({ companyId, agentId, identifier: "RVA-P3", executionState: pendingStage });
+    const retryingIssueId = await insertReview({ companyId, agentId, identifier: "RVA-P4", executionState: pendingStage });
+    const handOffAt = new Date(Date.now() - 10 * 60_000);
+    await db.update(issues).set({ updatedAt: handOffAt })
+      .where(sql`${issues.id} in (${idleIssueId}, ${wokenIssueId}, ${retryingIssueId})`);
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+      reason: "execution_review_requested", status: "queued", payload: { issueId: wokenIssueId } });
+    // A reviewer run waiting out a provider backoff will run again by itself.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "scheduled_retry",
+      scheduledRetryAt: new Date(Date.now() + 60_000), contextSnapshot: { issueId: retryingIssueId } });
+
+    const byId = new Map((await svc.list(companyId, { status: "in_review" }))
+      .map((row) => [row.id, row.reviewAttention]));
+    // Inside the grace the stage wake may still be on its way.
+    expect(byId.get(freshIssueId)).toMatchObject({
+      state: "covered", paths: [expect.objectContaining({ kind: "execution_participant" })] });
+    // APP-5800/APP-5801: the reviewer owned the stage for hours with neither a
+    // run nor a wake, and the review was still reported as covered.
+    expect(byId.get(idleIssueId)).toMatchObject({
+      state: "stalled",
+      paths: [expect.objectContaining({ kind: "execution_participant", responder: "Review Agent" })],
+      reason: "Review Agent owns the pending execution stage but has no active run or queued wake.",
+    });
+    expect(byId.get(retryingIssueId)).toMatchObject({
+      state: "covered", paths: [expect.objectContaining({ kind: "execution_participant" })] });
+    expect(byId.get(wokenIssueId)).toMatchObject({
+      state: "covered",
+      paths: expect.arrayContaining([
+        expect.objectContaining({ kind: "execution_participant" }),
+        expect.objectContaining({ kind: "queued_wake", responder: "Review Agent" }),
+      ]),
+    });
+  });
+
   it("reports every healthy review path as covered", async () => {
     const { companyId, agentId } = await seed();
     const interactionIssueId = await insertReview({ companyId, agentId, identifier: "RVA-2" });
