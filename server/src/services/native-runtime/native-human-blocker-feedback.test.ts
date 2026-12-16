@@ -49,6 +49,17 @@ describe("human blocker request admission", () => {
 
   const cited = (kind: string, id: string): PrpStructuredRunResult => ({ ...report, evidence: [{ ref: `${kind}:${id}` }] });
 
+  it.each([{ ownerType: "board", status: "active" }, { ownerType: "agent", status: "escalated" }])(
+    "redirects an upstream stall to the dependency owner and accepts distinct evidence (%j)", async recoveryAction => {
+      const binding = await fixture();
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: binding.issueId, wakeReason: "issue_blocker_stalled",
+        blockerStall: { stalledIssueId: randomUUID(), relation: "blocker", recoveryAction } } }).where(eq(heartbeatRuns.id, binding.runId));
+      await expect(nativeCompletionFeedback(db, binding.runId, report)).rejects.toThrow(
+        /Do not call request_human_input.*set_dependencies.*paperclip_block.*blocker.owner.kind: "agent"/);
+      const saved = await question(binding);
+      await expect(nativeCompletionFeedback(db, binding.runId, cited("interaction", saved.id))).resolves.toContain(saved.id);
+    });
+
   it("accepts the saved native question and reuses its receipt without another card", async () => {
     const binding = await fixture();
     const authority = new PaperclipRunnerToolAuthority(db, binding);

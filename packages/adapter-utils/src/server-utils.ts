@@ -1432,6 +1432,12 @@ function normalizePaperclipWakeChildIssueSummary(
   return { id, identifier, title, status, priority, summary };
 }
 
+export function isBoardRecoveryStallWake(reason: unknown, blockerStall: unknown): boolean {
+  if (reason !== "issue_blocker_stalled") return false;
+  const action = parseObject(parseObject(blockerStall).recoveryAction);
+  return action.ownerType === "board" || action.status === "escalated";
+}
+
 function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlockerStall | null {
   const stall = parseObject(value);
   const text = (field: unknown) => asString(field, "").trim() || null;
@@ -3381,10 +3387,24 @@ function renderPaperclipWakePromptBody(
       `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
       ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
       "",
-      "Choose one, then stop:",
-      `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
-      `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
-      `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
+    );
+    if (isBoardRecoveryStallWake(normalized.reason, stall)) {
+      lines.push(
+        `The Board already has the recovery action on ${label}. Do not call request_human_input or open a request_confirmation or another Board card on this waiting issue for that action.`,
+        stall.relation === "child"
+          ? `Reassign or supersede ${label} if possible. Otherwise comment here and stay blocked on ${label}.`
+          : `Do not ask the Board to retry ${label}. If you cannot re-point the blocker, notify the parent manager in a comment and stay blocked on ${label}.`,
+        `For this dependency, use paperclip_block with blocker.owner.kind: "agent" naming the upstream owner or parent manager. If needed, link ${label} first with set_dependencies and preserve existing blockers.`,
+      );
+    } else {
+      lines.push(
+        "Choose one, then stop:",
+        `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+        `- Escalate: comment on this issue with what is stuck and what a user must do on ${label} (its Retry or reassignment), so users see it here.`,
+        `- Block this issue with a reason that names ${label} and its recovery action, if nothing else can move until a user acts.`,
+      );
+    }
+    lines.push(
       `Do not redo ${label}'s work yourself while it is assigned, and do not wait silently.`,
     );
   }

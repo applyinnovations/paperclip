@@ -1,3 +1,4 @@
+import { isBoardRecoveryStallWake } from "@paperclipai/adapter-utils/server-utils";
 import { and, eq, gt, inArray, isNull, or } from "drizzle-orm";
 import { approvals, decisions, issueApprovals, issueThreadInteractions, type Db } from "@paperclipai/db";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
@@ -10,6 +11,7 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
   runId: string;
   agentId: string;
   conversationMode: boolean;
+  contextSnapshot?: Record<string, unknown> | null;
 }, result: PrpStructuredRunResult): Promise<void> {
   if (result.reportedWorkDisposition !== "blocked" || result.blocker?.owner.kind !== "user") return;
   const refs = [
@@ -54,6 +56,10 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
       eq(decisions.continuationPolicy, "wake_origin_agent"),
     )).limit(1);
     if (request) return;
+  }
+  const context = binding.contextSnapshot;
+  if (isBoardRecoveryStallWake(context?.wakeReason, context?.blockerStall)) {
+    throw new Error("The stalled dependency already has a Board-owned recovery action. Do not call request_human_input to duplicate it. As parent owner, reassign or supersede the stalled child if possible. Otherwise, if the blockedBy edge is missing, link the stalled issue first with set_dependencies, preserving existing blockers. Report paperclip_block with blocker.owner.kind: \"agent\" naming the dependency owner or parent manager.");
   }
   throw new Error("A human-owned blocker requires a saved, answerable request. Call request_human_input with the exact question or choices, resolverPolicy:human_only, continuationPolicy:wake_assignee, and a stable idempotencyKey. Cite interaction:<id> from its saved receipt in evidence, then report the wait. Reuse an existing active request instead of creating a duplicate. A linked pending approval:<id> or open decision:<id> with automatic continuation also qualifies. A blocker description or attentionRequests entry alone does not ask the user. If the request was answered or dismissed, read that outcome and reassess; do not repeat the request.");
 }
