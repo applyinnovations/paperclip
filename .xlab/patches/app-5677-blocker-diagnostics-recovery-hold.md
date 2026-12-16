@@ -1,6 +1,6 @@
 # Blocker diagnostics: no false `done_but_blocking`, report execution recovery holds; company context on dependency-wake backstop warnings
 
-- Branch: `APP-5677-build-fix-done_but_blocking-diagnostic-recovery-hold-visibility-and-zombie-metric-exclusions-paperclip`
+- Branch: `APP-5677-build-fix-done_but_blocking-diagnostic-recovery-hold-visibility-and-zombie-metric-exclusions-paperclip` ([#455](https://github.com/applyinnovations/paperclip/pull/455))
 - Upstream status: Not yet offered; generic bug fix, upstream candidate
 - Disposition: upstream-pr — fixes upstream's blocker diagnostics (#9114) and dependency-wake backstop logs (#22818); drop once upstream takes it
 - Review-by: 2027-03-16
