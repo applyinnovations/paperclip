@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_POD_START_TIMEOUT_SEC } from "./acquire-deadline.js";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 import { DEFAULT_POD_TERMINATION_GRACE_SEC } from "./sandbox-prestop.js";
@@ -61,7 +62,10 @@ export const kubernetesProviderConfigSchema = z
      * (scheduling, image pull, container start). Kept apart from command
      * timeouts so a cold start never fails the first command.
      */
-    podStartTimeoutSec: z.number().int().positive().default(300),
+    podStartTimeoutSec: z.number().int().positive().default(DEFAULT_POD_START_TIMEOUT_SEC),
+    // Environment saves persist this normalized config. Retain the host's
+    // explicit RPC budget even when the edit only changes another setting.
+    timeoutMs: z.number().int().positive().max(86_400_000).optional(),
     /**
      * Sandbox pods: how long a pod deleted mid-run (preemption, eviction,
      * shutdownTime) keeps its container after the run is stopped, so the

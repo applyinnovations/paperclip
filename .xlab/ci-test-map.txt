@@ -157,5 +157,7 @@ server/src/index.ts server/src/middleware/download-audit.ts -> server/src/__test
 server/src/services/ai-owner-report.ts server/src/routes/ai-connections.ts server/src/process-metrics.ts -> server/src/__tests__/ai-connections.test.ts
 
 # Catch drift between the acquire RPC deadline and Kubernetes provisioning.
+packages/plugins/sandbox-providers/kubernetes/src/manifest.ts -> server/src/__tests__/bundled-plugins.test.ts
+packages/plugins/sandbox-providers/kubernetes/src/types.ts packages/plugins/sandbox-providers/kubernetes/src/manifest.ts packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
 server/src/services/plugin-worker-manager.ts packages/plugins/sdk/src/protocol.ts -> server/src/__tests__/plugin-worker-manager.test.ts
 packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts

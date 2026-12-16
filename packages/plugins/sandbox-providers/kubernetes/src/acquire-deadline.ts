@@ -1,3 +1,6 @@
+/** The host adds RPC overhead to the driver's pod startup budget. */
+export const DEFAULT_POD_START_TIMEOUT_SEC = 300;
+
 /** The host stops consuming an acquire reply at its RPC deadline. Leave time
  * for pod identity, the final patch, cleanup on error and the reply itself. */
 const RELEASE_RESERVE_MS = 5_000;
