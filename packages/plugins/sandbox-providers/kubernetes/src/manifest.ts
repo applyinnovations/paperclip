@@ -2,7 +2,7 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 import { DEFAULT_POD_START_TIMEOUT_SEC } from "./acquire-deadline.js";
 
 const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
-const PLUGIN_VERSION = "0.1.0-alpha.3";
+const PLUGIN_VERSION = "0.1.0-alpha.4";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -20,6 +20,7 @@ const manifest: PaperclipPluginManifestV1 = {
   environmentDrivers: [
     {
       driverKey: "kubernetes",
+      creationOperationVersion: 1,
       kind: "sandbox_provider",
       defaultAcquireTimeoutMs: DEFAULT_POD_START_TIMEOUT_SEC * 1000,
       displayName: "Kubernetes",

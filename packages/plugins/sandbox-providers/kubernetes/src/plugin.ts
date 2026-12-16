@@ -31,6 +31,7 @@ import { getAdapterDefaults, buildAdapterEnv, resolveRunAdapterType } from "./ad
 import { resolveImage } from "./image-allowlist.js";
 import { buildJobManifest } from "./pod-spec-builder.js";
 import { buildSandboxCrManifest, resolveSandboxShutdownMs } from "./sandbox-cr-builder.js";
+import { creationName, destroyCreation, inspectCreation } from "./creation-recovery.js";
 import { ensureTenant } from "./tenant-orchestrator.js";
 import { createPerRunSecret } from "./secret-manager.js";
 import { FastUploadInterceptor } from "./upload-interceptor.js";
@@ -612,6 +613,8 @@ const plugin = definePlugin({
     });
     const clients = makeKubeClients(kc);
 
+    const jobName = params.creationOperationId === undefined ? `pc-${newRunUlidDns()}` : creationName(params.creationOperationId);
+
     // Ensure the tenant namespace and all its RBAC / network policy resources
     // exist before we try to create the Job.
     await ensureTenant(clients, {
@@ -625,7 +628,6 @@ const plugin = definePlugin({
       resourceQuota: DEFAULT_RESOURCE_QUOTA,
     });
 
-    const jobName = `pc-${newRunUlidDns()}`;
     const secretName = `${jobName}-env`;
 
     const labels = paperclipLabels({
@@ -634,6 +636,8 @@ const plugin = definePlugin({
       companyId: params.companyId,
       adapterType: effectiveAdapterType,
     });
+
+    if (params.creationOperationId !== undefined) labels["paperclip.io/creation-operation-id"] = params.creationOperationId;
 
     const image = resolveImage(
       { imageOverride: null },
@@ -1037,6 +1041,13 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (params.leaseMetadata?.failedCreateCleanup !== undefined) {
+      return destroyCreation({
+        clients: makeKubeClients(createKubeConfig(config)),
+        namespace: deriveTenantNamespace(config, params.companyId),
+        config,
+      }, params);
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
@@ -1088,6 +1099,13 @@ const plugin = definePlugin({
     params: PluginEnvironmentInspectLeaseParams,
   ): Promise<PluginEnvironmentLeaseObservation> {
     const config = kubernetesProviderConfigSchema.parse(params.config);
+    if (params.creationOperation !== undefined) {
+      return inspectCreation({
+        clients: makeKubeClients(createKubeConfig(config)),
+        namespace: deriveTenantNamespace(config, params.companyId),
+        config,
+      }, params);
+    }
     const namespace =
       typeof params.leaseMetadata?.namespace === "string"
         ? params.leaseMetadata.namespace
