@@ -3428,9 +3428,17 @@ describe("renderPaperclipWakePrompt", () => {
     expect(prompt).toContain("CHA-8 Ship the migration (blocked)");
     expect(prompt).toContain("execution_recovery_budget_exhausted");
     expect(prompt).toContain("Retry the run or reassign the task");
-    expect(prompt).toContain("reassign its existing task");
-    expect(prompt).toMatch(/escalate/i);
-    expect(prompt).toMatch(/block this issue/i);
+    expect(prompt).toContain("Reassign or supersede CHA-8");
+    const downstream = renderPaperclipWakePrompt({ ...payload, blockerStall: { ...payload.blockerStall,
+      relation: "blocker", recoveryAction: { ownerType: "board", status: "active" } } });
+    expect(downstream).toContain("notify the parent manager");
+    expect(downstream).toContain("Do not ask the Board to retry CHA-8");
+    for (const text of [prompt, downstream]) {
+      expect(text).toContain("Do not call request_human_input");
+      expect(text).toContain("request_confirmation");
+      expect(text).toContain('blocker.owner.kind: "agent"');
+      expect(text).not.toContain("until a user acts");
+    }
   });
 
   it("tells the agent to re-point, clear or close when a blocker is cancelled", () => {
