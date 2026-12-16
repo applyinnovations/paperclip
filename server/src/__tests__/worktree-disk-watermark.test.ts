@@ -1,19 +1,22 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, applyPendingMigrations, companies, createDb, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
+import { compactIdleWorktreesUnderPressure, DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
   worktreeDiskWatermarkService, type VolumeUsage, type WorktreeDiskWatermarkConfig } from "../services/worktree-disk-watermark.js";
+import { withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import type { GitExpirationResult } from "../services/git-workspace-expiration.js";
 import { purgeNativeWorkspaceSeedCache } from "../services/native-runtime/native-workspace-sync-retention.js";
+import { materializeIsolatedTaskDirectory } from "../services/isolated-task-directory.js";
+import { reclaimVolumeUnderPressure, sweepIsolatedTaskDirectoriesUnderPressure } from "../services/isolated-task-directory-retention.js";
 
 const execFile = promisify(execFileCallback);
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_WORKTREE_DISK_WATERMARK_TEST_DATABASE_URL");
@@ -44,6 +47,7 @@ describeDb("worktree disk watermark", () => {
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await db.execute(sql`set client_min_messages = warning`);
     await db.execute(sql`truncate table companies restart identity cascade`);
     await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
@@ -97,6 +101,45 @@ describeDb("worktree disk watermark", () => {
     });
     return { svc, expire };
   }
+
+  it("reclaims pressure artifacts and skips a held source without inheriting the caller's company", async () => {
+    const c = await company();
+    const r = await repo();
+    const busy = await workspace(c.id, { status: "done", idleHours: 6, cwd: r.cwd, repoUrl: r.remote });
+    const other = await company();
+    const free = await workspace(other.id, { status: "done", idleHours: 5 });
+    const events: string[] = [];
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxWipPerSweep: 0 },
+      readUsage: async () => usage(98),
+      reclaimUnderPressure: async () => { events.push("pressure"); return { removedEntries: 1, reclaimedBytes: 50 }; },
+      expire: async (_, row) => { events.push(row.id); return expired(); },
+    });
+    await withWorkspaceSourceLocks(db, { companyId: c.id, issueIds: [busy.issue.id] }, async () => {
+      const result = await svc.sweep();
+      expect(result.pressureReclaimed?.removedEntries).toBe(1);
+      expect(events).toEqual(["pressure", free.workspace.id]);
+      expect(result.skipped.workspace_source_busy).toBe(1);
+    });
+  });
+
+  it("skips a mismatched source and continues with the next workspace", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "watermark-owner-"));
+    dirs.push(home);
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    const c = await company();
+    const r = await repo();
+    const foreign = await materializeIsolatedTaskDirectory({ companyId: randomUUID(), issueId: randomUUID() });
+    await git(foreign, "init", "-b", "main");
+    await writeFile(path.join(foreign, "file"), "foreign");
+    await git(foreign, "add", ".");
+    await git(foreign, "commit", "-m", "base");
+    await workspace(c.id, { status: "done", idleHours: 7, cwd: foreign, repoUrl: r.remote });
+    const free = await workspace(c.id, { status: "done", idleHours: 6 });
+    const { svc, expire } = service({ maxWipPerSweep: 0 }, { usage: [98] });
+    expect((await svc.sweep()).skipped.workspace_source_company_mismatch).toBe(1);
+    expect(expire.mock.calls.map(call => call[1].id)).toEqual([free.workspace.id]);
+  });
 
   it("evicts idle worktrees above the high-water mark in status then LRU order and stops at the low-water mark", async () => {
     const c = await company();
@@ -183,7 +226,8 @@ describeDb("worktree disk watermark", () => {
     const [writer] = await db.insert(agents).values({ companyId: c.id, name: "Engineer", adapterType: "process" }).returning();
     const r = await repo();
     await writeFile(path.join(r.cwd, "wip.txt"), "blocked mid-way\n");
-    await workspace(c.id, { status: "blocked", idleHours: 1, agentId: writer!.id, cwd: r.cwd, repoUrl: r.remote });
+    const live = await workspace(c.id, { status: "blocked", idleHours: 1, agentId: writer!.id, cwd: r.cwd, repoUrl: r.remote });
+    await db.insert(executionWorkspaces).values({ ...live.workspace, id: randomUUID(), status: "archived", closedAt: new Date() });
     const { svc, expire } = service({ idleEvictionMs: 0, wipGraceMs: 15 * 60 * 1000 }, { usage: [10] });
     const result = await svc.sweep();
     expect(expire).not.toHaveBeenCalled();
@@ -291,10 +335,84 @@ describeDb("worktree disk watermark", () => {
   });
 
   it("reads watermark settings from the environment", () => {
-    expect(readWorktreeDiskWatermarkConfig("/data", {})).toMatchObject({ enabled: true, highWaterPercent: 70, lowWaterPercent: 50, path: "/data" });
-    expect(readWorktreeDiskWatermarkConfig("/data", { PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "60",
-      PAPERCLIP_DISK_WATERMARK_LOW_PERCENT: "80", PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED: "false" }))
-      .toMatchObject({ enabled: false, highWaterPercent: 60, lowWaterPercent: 50 });
+    expect(readWorktreeDiskWatermarkConfig("/data", {})).toMatchObject({
+      enabled: true, highWaterPercent: 70, lowWaterPercent: 50, path: "/data", dropIgnoredOnTerminalTooLarge: true,
+    });
+    expect(readWorktreeDiskWatermarkConfig("/data", {
+      PAPERCLIP_DISK_WATERMARK_HIGH_PERCENT: "60",
+      PAPERCLIP_DISK_WATERMARK_LOW_PERCENT: "80",
+      PAPERCLIP_DISK_WATERMARK_EVICTION_ENABLED: "false",
+      PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE: "false",
+    })).toMatchObject({ enabled: false, highWaterPercent: 60, lowWaterPercent: 50, dropIgnoredOnTerminalTooLarge: false });
+  });
+
+  it("enables dropIgnoredOnTooLarge only under pressure for terminal issues when configured", async () => {
+    const c = await company();
+    const done = await workspace(c.id, { status: "done", idleHours: 10 });
+    const cancelled = await workspace(c.id, { status: "cancelled", idleHours: 9 });
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 8 });
+    const inReview = await workspace(c.id, { status: "in_review", idleHours: 7 });
+
+    const expire = vi.fn(async (
+      _db: unknown,
+      ws: { id: string },
+      opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => ({ ...expired(), restorePoint: true, restorePointReduced: true, droppedIgnoredBytes: 12_345, _ws: ws, _opts: opts }));
+    const storage = {} as never;
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await svc.sweep();
+
+    const byId = new Map(expire.mock.calls.map(call => [
+      call[1].id,
+      call[2].restorePoint?.dropIgnoredOnTooLarge,
+    ]));
+    expect(byId.get(done.workspace.id)).toBe(true);
+    expect(byId.get(cancelled.workspace.id)).toBe(true);
+    expect(byId.get(blocked.workspace.id)).toBeUndefined();
+    expect(byId.get(inReview.workspace.id)).toBeUndefined();
+
+    // Idle eviction (not under volume pressure) must NOT drop ignored files even on terminal issues.
+    const idleExpire = vi.fn(async (
+      _db: unknown,
+      _ws: { id: string },
+      _opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => expired());
+    const idleSvc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 4 * HOUR },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(30),
+      expire: idleExpire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await idleSvc.sweep();
+    for (const call of idleExpire.mock.calls) {
+      expect(call[2].restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+    }
+
+    // Disabling the env flag turns off dropIgnoredOnTooLarge under pressure too.
+    const disabledExpire = vi.fn(async (
+      _db: unknown,
+      _ws: { id: string },
+      _opts: { restorePoint?: { dropIgnoredOnTooLarge?: boolean } },
+    ) => expired());
+    const disabledSvc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0, dropIgnoredOnTerminalTooLarge: false },
+      restorePoints: { storage, keyDurable: true },
+      readUsage: async () => usage(85),
+      expire: disabledExpire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    await disabledSvc.sweep();
+    expect(disabledExpire).toHaveBeenCalled();
+    for (const call of disabledExpire.mock.calls) {
+      expect(call[2].restorePoint?.dropIgnoredOnTooLarge).toBeUndefined();
+    }
   });
 
   describe("cleanup_failed recovery", () => {
@@ -404,5 +522,244 @@ describeDb("worktree disk watermark", () => {
     expect(purged.removedDirectories).toBe(1);
     await expect(stat(genDir)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(stat(pendingDir)).resolves.toBeTruthy();
+  });
+
+  it("reclaims settled terminal isolated task directories via reclaimUnderPressure while keeping open ones", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "watermark-task-dirs-"));
+    dirs.push(home);
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
+
+    const c = await company();
+    const past = new Date(Date.now() - 2 * HOUR);
+    const [doneIssue] = await db.insert(issues).values({
+      companyId: c.id,
+      title: "Finished task",
+      status: "done",
+      completedAt: past,
+      updatedAt: past,
+    }).returning();
+    const [openIssue] = await db.insert(issues).values({
+      companyId: c.id,
+      title: "Active task",
+      status: "in_progress",
+      updatedAt: past,
+    }).returning();
+
+    const doneDir = await materializeIsolatedTaskDirectory({ companyId: c.id, issueId: doneIssue!.id });
+    const openDir = await materializeIsolatedTaskDirectory({ companyId: c.id, issueId: openIssue!.id });
+    await writeFile(path.join(doneDir, "artifact.bin"), "x".repeat(4096));
+    await writeFile(path.join(openDir, "artifact.bin"), "y".repeat(4096));
+    await utimes(path.join(doneDir, "artifact.bin"), past, past);
+    await utimes(doneDir, past, past);
+    await utimes(path.join(openDir, "artifact.bin"), past, past);
+    await utimes(openDir, past, past);
+
+    await db.insert(executionWorkspaces).values({
+      companyId: c.id,
+      sourceIssueId: doneIssue!.id,
+      name: "Finished task",
+      mode: "shared_workspace",
+      strategyType: "project_primary",
+      providerType: "local_fs",
+      status: "archived",
+      closedAt: past,
+      cwd: doneDir,
+      metadata: { createdByRuntime: false },
+    });
+
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(80),
+      reclaimUnderPressure: async ({ signal }) => {
+        const res = await sweepIsolatedTaskDirectoriesUnderPressure(db, {
+          dryRun: false,
+          now: new Date(),
+          orphanGraceMs: DEFAULT_WORKTREE_DISK_WATERMARK.pressureMinIdleMs,
+          signal,
+        });
+        return { removedEntries: res.removed + res.preservedAndRemoved, reclaimedBytes: res.reclaimedBytes };
+      },
+      resolveGitAuth: () => async () => null,
+    });
+
+    const swept = await svc.sweep();
+    expect(swept.pressure).toBe(true);
+    expect(swept.pressureReclaimed?.removedEntries).toBe(1);
+    expect(swept.pressureReclaimed?.reclaimedBytes).toBeGreaterThan(0);
+    await expect(stat(doneDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(openDir)).resolves.toBeTruthy();
+  });
+
+  it("compacts gitignored provider-assets from idle retained worktrees under pressure while skipping active runs", async () => {
+    const c = await company();
+    const [agent] = await db.insert(agents).values({
+      companyId: c.id,
+      name: "Builder",
+      role: "engineer",
+      adapterType: "process",
+    }).returning();
+    const root = await mkdtemp(path.join(tmpdir(), "watermark-compact-"));
+    dirs.push(root);
+    const baseRepo = path.join(root, "base");
+    await execFile("git", ["init", "-b", "master", baseRepo], { env: gitEnv });
+    await writeFile(path.join(baseRepo, ".gitignore"), "packages/paperclip-runner/provider-assets/\n**/__pycache__/\n");
+    await writeFile(path.join(baseRepo, "README.md"), "base\n");
+    await git(baseRepo, "add", "-A");
+    await git(baseRepo, "commit", "-q", "-m", "init");
+
+    const makeWorktree = async (branch: string) => {
+      const wt = path.join(root, branch);
+      await git(baseRepo, "worktree", "add", "-q", "-b", branch, wt);
+      await mkdir(path.join(wt, "packages/paperclip-runner/provider-assets/pi"), { recursive: true });
+      await writeFile(path.join(wt, "packages/paperclip-runner/provider-assets/pi/bin"), "x".repeat(8192));
+      await writeFile(path.join(wt, "local-wip.txt"), "preserve me\n");
+      return wt;
+    };
+
+    const blockedWt = await makeWorktree("wt-blocked");
+    const doneWt = await makeWorktree("wt-done");
+    const busyWt = await makeWorktree("wt-busy");
+
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 2, cwd: blockedWt });
+    const done = await workspace(c.id, { status: "done", idleHours: 2, cwd: doneWt });
+    const busy = await workspace(c.id, { status: "blocked", idleHours: 2, agentId: agent!.id, runStatus: "running", cwd: busyWt });
+
+    // Even when a pending_cleanup / nativeWorkspaceExportResume lease prevents full eviction,
+    // pressure compaction still safely removes regenerable gitignored provider-assets.
+    const [env] = await db.insert(environments).values({
+      name: `K8s-${randomUUID().slice(0, 8)}`,
+      driver: "sandbox",
+      config: {},
+    }).returning();
+    await db.insert(environmentLeases).values({
+      companyId: c.id,
+      environmentId: env!.id,
+      executionWorkspaceId: blocked.workspace.id,
+      provider: "kubernetes",
+      providerLeaseId: "lease-1",
+      status: "pending_cleanup",
+      cleanupStatus: "failed",
+      releasedAt: new Date(Date.now() - 2 * HOUR),
+      metadata: { nativeWorkspaceExportResume: { requestId: "req-1" } },
+    });
+
+    const idleCutoff = new Date(Date.now() - 10 * 60 * 1000);
+    const page1 = await compactIdleWorktreesUnderPressure(db, { dryRun: false, idleCutoff, limit: 1 });
+    expect(page1.inspected).toBe(1);
+    expect(page1.compacted).toBe(1);
+    expect(page1.removedDirs).toBe(1);
+    expect(page1.reclaimedBytes).toBeGreaterThan(0);
+    expect(page1.next).toBeTruthy();
+
+    const page2 = await compactIdleWorktreesUnderPressure(db, { dryRun: false, idleCutoff, after: page1.next, limit: 10 });
+    expect(page2.compacted).toBe(1);
+    expect(page2.next).toBeNull();
+
+    // Both idle worktrees lost their gitignored provider-assets but kept local-wip.txt.
+    await expect(stat(path.join(blockedWt, "packages/paperclip-runner/provider-assets"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.join(blockedWt, "local-wip.txt"))).resolves.toBeTruthy();
+    await expect(stat(path.join(doneWt, "packages/paperclip-runner/provider-assets"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(path.join(doneWt, "local-wip.txt"))).resolves.toBeTruthy();
+    // Active running worktree was untouched.
+    await expect(stat(path.join(busyWt, "packages/paperclip-runner/provider-assets/pi/bin"))).resolves.toBeTruthy();
+    expect(busy.workspace.id).toBeTruthy();
+  });
+
+  it("runs compactIdleWorktrees inside reclaimVolumeUnderPressure before critical task-directory deletion", async () => {
+    const order: string[] = [];
+    let currentPercent = 95;
+    const summary = await reclaimVolumeUnderPressure({
+      initialUsage: { usedPercent: 95, availableBytes: 100 },
+      readUsage: async () => ({ usedPercent: currentPercent, availableBytes: currentPercent >= 90 ? 100 : 10 * 1024 * 1024 * 1024 }),
+      sweepAttempts: async () => { order.push("attempts"); return { removedEntries: 0, reclaimedBytes: 0 }; },
+      sweepSync: async () => { order.push("sync"); return { removedEntries: 0, reclaimedBytes: 0 }; },
+      compactIdleWorktrees: async () => {
+        order.push("compact");
+        currentPercent = 75;
+        return { removedEntries: 3, reclaimedBytes: 900_000_000 };
+      },
+      purgeSeedCache: async () => { order.push("seed"); return { removedEntries: 1, reclaimedBytes: 100 }; },
+      sweepTaskDirectories: async (isCriticalNow) => {
+        order.push(`tasks:${await isCriticalNow()}`);
+        return { removedEntries: 0, reclaimedBytes: 0 };
+      },
+    });
+    expect(order).toEqual(["attempts", "sync", "compact", "tasks:false"]);
+    expect(summary).toEqual({ removedEntries: 3, reclaimedBytes: 900_000_000 });
+  });
+
+  it("enables allowCleanSubmodules only for terminal issues during watermark eviction", async () => {
+    const c = await company();
+    const done = await workspace(c.id, { status: "done", idleHours: 2 });
+    const blocked = await workspace(c.id, { status: "blocked", idleHours: 2 });
+    const calls: Array<{ workspaceId: string; allowCleanSubmodules?: boolean }> = [];
+    const expire = vi.fn(async (_db: unknown, ws: { id: string }, opts: { allowCleanSubmodules?: boolean }) => {
+      calls.push({ workspaceId: ws.id, allowCleanSubmodules: opts.allowCleanSubmodules });
+      return expired();
+    });
+    const { svc } = service({ idleEvictionMs: 0 }, { usage: [80, 80, 40], expire });
+    await svc.sweep();
+    expect(calls).toEqual([
+      { workspaceId: done.workspace.id, allowCleanSubmodules: true },
+      { workspaceId: blocked.workspace.id, allowCleanSubmodules: false },
+    ]);
+  });
+
+  it("retries workspace_source_busy after PRESSURE_RETRY_MS instead of 1-hour backoff", async () => {
+    const c = await company();
+    await workspace(c.id, { status: "done", idleHours: 10 });
+    let nowMs = Date.now();
+    let attempt = 0;
+    const expire = vi.fn(async (): Promise<GitExpirationResult> => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          candidate: false, expired: false, reclaimedBytes: 0, candidateBytes: 0, baseExpired: false,
+          skipReason: "workspace_source_busy", restorePoint: false,
+        };
+      }
+      return expired();
+    });
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+      now: () => new Date(nowMs),
+    });
+
+    const first = await svc.sweep();
+    expect(first.evicted).toBe(0);
+    expect(first.skipped.workspace_source_busy).toBe(1);
+
+    // After PRESSURE_RETRY_MS (60s), the transient contention backoff has expired (not held for 1h).
+    nowMs += 60_000;
+    const second = await svc.sweep();
+    expect(second.evicted).toBe(1);
+    expect(expire).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips WIP persistence without walking up into a parent git repo when worktree .git is missing", async () => {
+    const c = await company();
+    const r = await repo();
+    const brokenDir = path.join(r.cwd, ".paperclip", "worktrees", "broken-branch");
+    await mkdir(brokenDir, { recursive: true });
+    await workspace(c.id, { status: "blocked", idleHours: 2, cwd: brokenDir, repoUrl: r.remote });
+    const persistWip = vi.fn();
+    const expire = vi.fn(async (): Promise<GitExpirationResult> => ({
+      candidate: false, expired: false, reclaimedBytes: 0, candidateBytes: 0, baseExpired: false,
+      skipReason: "not_linked_worktree", restorePoint: false,
+    }));
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", wipGraceMs: 0, idleEvictionMs: 0 },
+      readUsage: async () => usage(85),
+      persistWip: persistWip as never,
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+    const swept = await svc.sweep();
+    expect(persistWip).not.toHaveBeenCalled();
+    expect(swept.skipped.not_linked_worktree).toBe(1);
   });
 });

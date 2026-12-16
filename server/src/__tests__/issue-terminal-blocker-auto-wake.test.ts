@@ -8,8 +8,9 @@ import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared
 import { attentionService } from "../services/attention.js";
 import { loadTerminalBlockerAutoWakeStates, terminalBlockerAutoWakeKey } from "../services/attention-source-eligibility.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
+import { ROUTABLE_BLOCKED_ROLLOUT_AT } from "../services/routable-blocked.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { wakeStrandedTerminalBlocker } from "../services/recovery/terminal-blocker-auto-wake.js";
+import { terminalBlockerManagerWakeKey, wakeStrandedTerminalBlocker } from "../services/recovery/terminal-blocker-auto-wake.js";
 import { createHeartbeatQueue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -47,7 +48,7 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     db = createDb(external ?? temporary!.connectionString);
     db.$client.options.onnotice = () => {};
   }, 30_000);
-  afterEach(async () => { afterAutoWakeSnapshot.once = null; vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
+  afterEach(async () => { afterAutoWakeSnapshot.once = null; vi.unstubAllEnvs(); vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
   /** Records each wake the way the queue does, so later passes see it. */
@@ -65,13 +66,20 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
 
   async function fixture(options: {
     terminalStatus?: "todo" | "in_review"; reviewerStatus?: string; assigned?: boolean; quietMinutes?: number; dependents?: number;
+    /** Give the reviewer a manager (`reportsTo`) in this status. */
+    managerStatus?: string;
   } = {}) {
-    const companyId = randomUUID(), developer = randomUUID(), reviewer = randomUUID();
+    const companyId = randomUUID(), developer = randomUUID(), reviewer = randomUUID(), manager = randomUUID();
     const prefix = `T${companyId.slice(0, 5).toUpperCase()}`;
     await db.insert(companies).values({ id: companyId, name: "Auto-wake", issuePrefix: prefix, requireBoardApprovalForNewAgents: false });
+    if (options.managerStatus) {
+      await db.insert(agents).values({ id: manager, companyId, name: "CTO", role: "cto", status: options.managerStatus,
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    }
     await db.insert(agents).values([
       { id: developer, companyId, name: "Engineer", role: "engineer", status: "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
-      { id: reviewer, companyId, name: "Code Reviewer", role: "engineer", status: options.reviewerStatus ?? "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} },
+      { id: reviewer, companyId, name: "Code Reviewer", role: "engineer", status: options.reviewerStatus ?? "idle", adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+        reportsTo: options.managerStatus ? manager : null },
     ]);
     const updatedAt = ago(options.quietMinutes ?? 10);
     const [terminal] = await db.insert(issues).values({ companyId, identifier: `${prefix}-1`, title: "Review the fix",
@@ -83,7 +91,7 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
     }))).returning();
     await db.insert(issueRelations).values(dependents.map(dependent => ({ companyId, issueId: terminal.id,
       relatedIssueId: dependent.id, type: "blocks" as const })));
-    return { companyId, developer, reviewer, terminal, dependents };
+    return { companyId, developer, reviewer, manager, terminal, dependents };
   }
 
   const sweep = (f: Awaited<ReturnType<typeof fixture>>, enqueue: ReturnType<typeof wakeRecorder>["enqueueWakeup"], index = 0) =>
@@ -397,5 +405,192 @@ const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE);
       companyId: f.companyId, issueId: f.dependents[0]!.id, onDeferredDeadline: at => deadlines.push(at) });
     expect(calls.filter(call => call.input.reason === ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON)).toHaveLength(1);
     expect(deadlines.length).toBeGreaterThan(0);
+  });
+
+  // APP-2066: a stalled agent-owned blocker goes to the owner's manager, not the board.
+  describe("manager routing", () => {
+    const blockerCard = async (companyId: string, terminalId: string) =>
+      (await cards(companyId, terminalId)).filter(card => card.sourceKind === "blocker_attention");
+    const summaryCount = async (companyId: string) =>
+      (await attentionService(db).list(companyId, { userId: "board-user", summaryOnly: true })).countsBySourceKind.blocker_attention ?? 0;
+
+    it("wakes the manager once when owner auto-wake is exhausted, and keeps the card off the board", async () => {
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", dependents: 2 });
+      const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 16);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 1);
+      expect(calls.map(call => call.agentId)).toEqual([f.reviewer, f.reviewer]);
+
+      const fingerprint = `in_review.0.${f.reviewer}`;
+      const escalated = await sweep(f, enqueueWakeup);
+      expect(escalated).toMatchObject({ exhausted: true, escalated: true, failed: false });
+      expect(calls).toHaveLength(3);
+      expect(calls[2]).toMatchObject({ agentId: f.manager, input: {
+        reason: ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON,
+        idempotencyKey: terminalBlockerManagerWakeKey(f.terminal.id, fingerprint),
+        issueStateGuard: { statuses: ["in_review"], assigneeAgentId: f.reviewer, statusVersion: 0, oncePerIdempotencyKey: true },
+        contextSnapshot: { issueId: f.terminal.id, terminalBlockerStranded: { terminalIssueId: f.terminal.id, blockedIssueCount: 2,
+          escalation: { ownerAgentId: f.reviewer, ownerAgentName: "Code Reviewer", cause: "auto_wake_exhausted", ownerWakeAttempts: 2 } } },
+      } });
+      expect(await activity(f.companyId, "issue.terminal_blocker_manager_escalation")).toEqual([
+        expect.objectContaining({ entityId: f.terminal.id, agentId: f.manager }),
+      ]);
+
+      // Every other blocked issue, on every later pass (wake still queued or ended), adds nothing.
+      await sweep(f, enqueueWakeup, 1);
+      await endWakes(f.companyId, 1);
+      await sweep(f, enqueueWakeup, 0);
+      await sweep(f, enqueueWakeup, 1);
+      expect(calls).toHaveLength(3);
+      // The manager wake is not an owner attempt.
+      expect((await loadTerminalBlockerAutoWakeStates(db, f.companyId, [f.terminal.id])).get(f.terminal.id))
+        .toMatchObject({ kind: "exhausted", attempts: 2 });
+
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+    });
+
+    it("wakes the manager right away when the owner cannot take a wake", async () => {
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", reviewerStatus: "paused" });
+      const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+      expect(await sweep(f, enqueueWakeup)).toMatchObject({ woken: false, escalated: true });
+      expect(calls).toEqual([expect.objectContaining({ agentId: f.manager, input: expect.objectContaining({
+        payload: expect.objectContaining({ terminalBlockerStranded: expect.objectContaining({
+          escalation: expect.objectContaining({ cause: "agent_unavailable", ownerWakeAttempts: 0 }) }) }),
+      }) })]);
+      await sweep(f, enqueueWakeup);
+      expect(calls).toHaveLength(1);
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+    });
+
+    it("wakes the manager again for a new stall after the blocker moves on", async () => {
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", reviewerStatus: "paused" });
+      const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 16);
+      await db.update(issues).set({ status: "todo", statusVersion: 1, updatedAt: ago(30) }).where(eq(issues.id, f.terminal.id));
+      await sweep(f, enqueueWakeup);
+      expect(calls.map(call => call.input.idempotencyKey)).toEqual([
+        terminalBlockerManagerWakeKey(f.terminal.id, `in_review.0.${f.reviewer}`),
+        terminalBlockerManagerWakeKey(f.terminal.id, `todo.1.${f.reviewer}`),
+      ]);
+    });
+
+    it.each([["paused", "paused"], ["terminated", "terminated"]])(
+      "keeps the board card when the manager is %s", async (_label, managerStatus) => {
+        const f = await fixture({ quietMinutes: 30, managerStatus, reviewerStatus: "paused" });
+        const { calls, enqueueWakeup } = wakeRecorder(f.companyId);
+        expect(await sweep(f, enqueueWakeup)).toMatchObject({ escalated: false });
+        expect(calls).toHaveLength(0);
+        expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
+        expect(await summaryCount(f.companyId)).toBe(1);
+      });
+
+    it("agrees with decision retention: no keep for a blocker routed to the manager", async () => {
+      // The terminal blocker is itself the blocked issue the card names.
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", reviewerStatus: "paused" });
+      await db.update(issues).set({ status: "blocked", updatedAt: ago(30) }).where(eq(issues.id, f.terminal.id));
+      const authActor = { type: "board" as const, source: "local_implicit" as const, userId: "board-user", companyIds: [f.companyId], isInstanceAdmin: true };
+      const actor = { actorType: "user" as const, actorId: "board-user", agentId: null, userId: "board-user", runId: null, agentApiKeyId: null, responsibleUserId: "board-user" };
+      const keep = () => decisionRetentionService(db).setKeep({ companyId: f.companyId, sourceKind: "blocker_attention",
+        sourceId: f.terminal.id, keep: true, authActor, actor });
+      await expect(keep()).rejects.toMatchObject({ status: 404 });
+      await db.update(agents).set({ reportsTo: null }).where(eq(agents.id, f.reviewer));
+      // Without a manager the board gets the card, and the keep with it.
+      expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
+      await expect(keep()).resolves.toMatchObject({ keep: true });
+    });
+
+    // APP-5695: bounded manager-escalation SLA on top of APP-2066.
+    it("keeps a manager-escalated root hidden during the SLA window, surfaces 1 collapsed card after expiry, and re-suppresses on progress or reassignment", async () => {
+      const f = await fixture({ quietMinutes: 30, managerStatus: "idle", dependents: 1 });
+      const transitionAt = new Date(ROUTABLE_BLOCKED_ROLLOUT_AT.getTime() + 60_000);
+      // Build a 3-hop chain with intermediate board unblockDescriptors behind the agent-owned root.
+      const [release] = await db.insert(issues).values({
+        companyId: f.companyId, identifier: `${f.terminal.identifier}-R`, title: "Release child", status: "blocked",
+        assigneeAgentId: f.developer, unblockDescriptor: { owner: "board", action: "Unblock release" },
+        blockedTransitionAt: transitionAt, createdAt: ago(30), updatedAt: ago(30),
+      }).returning();
+      const [verify] = await db.insert(issues).values({
+        companyId: f.companyId, identifier: `${f.terminal.identifier}-V`, title: "Verify child", status: "blocked",
+        assigneeAgentId: f.developer, unblockDescriptor: { owner: "board", action: "Unblock verify" },
+        blockedTransitionAt: transitionAt, createdAt: ago(30), updatedAt: ago(30),
+      }).returning();
+      await db.update(issues).set({
+        unblockDescriptor: { owner: "board", action: "Unblock build" }, blockedTransitionAt: transitionAt,
+      }).where(eq(issues.id, f.dependents[0]!.id));
+      await db.insert(issueRelations).values([
+        { companyId: f.companyId, issueId: f.dependents[0]!.id, relatedIssueId: release!.id, type: "blocks" },
+        { companyId: f.companyId, issueId: release!.id, relatedIssueId: verify!.id, type: "blocks" },
+      ]);
+
+      const { enqueueWakeup } = wakeRecorder(f.companyId);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 16);
+      await sweep(f, enqueueWakeup);
+      await endWakes(f.companyId, 1);
+      const escalated = await sweep(f, enqueueWakeup);
+      expect(escalated).toMatchObject({ exhausted: true, escalated: true });
+      await endWakes(f.companyId, 1);
+
+      // Within the 24h SLA: stays hidden in both full feed and summaryOnly (and intermediate cards are suppressed).
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect((await attentionService(db).list(f.companyId, { userId: "board-user" }))
+        .items.filter(item => item.sourceKind === "blocker_attention")).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+
+      // After 25h on the same stall fingerprint with no live run: surfaces 1 collapsed card naming Blocks 3 tasks and age.
+      const backdated = new Date(Date.now() - 25 * 60 * MINUTE);
+      await db.update(activityLog).set({ createdAt: backdated }).where(and(
+        eq(activityLog.companyId, f.companyId),
+        eq(activityLog.entityId, f.terminal.id),
+        eq(activityLog.action, "issue.terminal_blocker_manager_escalation"),
+      ));
+
+      const expiredFeed = await attentionService(db).list(f.companyId, { userId: "board-user" });
+      const expiredCards = expiredFeed.items.filter(item => item.sourceKind === "blocker_attention");
+      expect(expiredCards).toHaveLength(1);
+      expect(expiredCards[0]).toMatchObject({
+        dedupKey: `blocker:${f.terminal.id}`,
+        subject: { id: f.terminal.id },
+        detail: { kind: "blocker", blockedTaskCount: 3 },
+      });
+      expect(expiredCards[0]!.whyNow).toContain("Manager escalation (CTO) unresolved for 25h.");
+      expect(expiredCards[0]!.whyNow).toContain("Blocks 3 tasks");
+
+      const expiredSummary = await attentionService(db).list(f.companyId, { userId: "board-user", summaryOnly: true });
+      expect(expiredSummary.countsBySourceKind.blocker_attention).toBe(1);
+      expect(expiredSummary.items.find(item => item.dedupKey === `blocker:${f.terminal.id}`)?.whyNow)
+        .toContain("Blocks 3 tasks");
+
+      // Custom PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS overrides the default window.
+      vi.stubEnv("PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS", String(48 * 60 * MINUTE));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+      vi.unstubAllEnvs();
+
+      // Active run on the root re-suppresses immediately even past SLA.
+      const [liveRun] = await db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.manager, status: "running",
+        contextSnapshot: { issueId: f.terminal.id },
+      }).returning();
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ago(1), updatedAt: ago(1) })
+        .where(eq(heartbeatRuns.id, liveRun!.id));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toHaveLength(1);
+
+      // Reassignment to another agent with a reachable manager changes the stall fingerprint and re-suppresses immediately.
+      const replacementOwner = randomUUID();
+      await db.insert(agents).values({
+        id: replacementOwner, companyId: f.companyId, name: "Engineer 2", role: "engineer", status: "idle",
+        adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {}, reportsTo: f.manager,
+      });
+      await db.update(issues).set({ assigneeAgentId: replacementOwner, statusVersion: 1, updatedAt: ago(30) })
+        .where(eq(issues.id, f.terminal.id));
+      expect(await blockerCard(f.companyId, f.terminal.id)).toEqual([]);
+      expect(await summaryCount(f.companyId)).toBe(0);
+    });
   });
 });

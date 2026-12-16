@@ -10,6 +10,7 @@ import {
   JsonRpcCallError,
   JSONRPC_ERROR_CODES,
   PLUGIN_RPC_ERROR_CODES,
+  readHostCallRefusalReason,
   type HostServices,
   type HostToWorkerMethods,
 } from "@paperclipai/plugin-sdk";
@@ -51,6 +52,7 @@ const INVOCATION_SCOPE_WORKER_ENTRYPOINT = path.join(
 );
 const TERMINATED_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-terminated.cjs");
 const EXECUTE_LOG_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-execute-log.cjs");
+const ACQUIRE_DEADLINE_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-acquire-deadline.cjs");
 
 const TEST_MANIFEST: PaperclipPluginManifestV1 = {
   id: "test.plugin",
@@ -83,6 +85,32 @@ describe("worker configuration completion", () => {
       await manager.call("test.plugin", "configChanged", { companyId: "company-1", config: {} });
       expect(applied).toHaveBeenCalledTimes(1);
     } finally { unsubscribe(); await manager.stopAll(); }
+  });
+});
+
+describe("environmentAcquireLease deadline", () => {
+  // The host abandons an acquire when its RPC timer fires. The provider is told
+  // when, so it can delete what it created instead of finishing for nobody.
+  it("sends the provider the time the host stops waiting, and only on acquire", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      await manager.startWorker("test.plugin", {
+        entrypointPath: ACQUIRE_DEADLINE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+        instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+      });
+      const before = Date.now();
+      const lease = await manager.call("test.plugin", "environmentAcquireLease",
+        { driverKey: "fixture", companyId: "company-1", environmentId: "env-1", runId: "run-1", config: {} } as never, 45_000) as unknown as
+        { metadata: { received: { acquireDeadlineAt?: string; runId: string } } };
+      const deadline = Date.parse(lease.metadata.received.acquireDeadlineAt!);
+      expect(lease.metadata.received.runId).toBe("run-1");
+      expect(deadline).toBeGreaterThanOrEqual(before + 45_000);
+      expect(deadline).toBeLessThanOrEqual(Date.now() + 45_000);
+
+      const executed = await manager.call("test.plugin", "environmentExecute", { command: "true" } as never) as unknown as
+        { metadata: { received: Record<string, unknown> } };
+      expect(executed.metadata.received).not.toHaveProperty("acquireDeadlineAt");
+    } finally { await manager.stopAll(); }
   });
 });
 
@@ -371,6 +399,37 @@ describe("plugin-worker-manager stderr failure context", () => {
             projectGit: { projectId: scope.projectId, workspaceId: scope.projectWorkspaceId, operation: "prepare" } } }),
         );
       }
+    } finally { await handle.stop().catch(() => undefined); }
+  });
+
+  // A project volume reconciliation for a private repository whose project has no
+  // GitHub authorization: the plugin must tell that refusal from a transient
+  // failure without reading Core's message text.
+  it("forwards a host refusal's closed reason to the worker, and nothing for an ordinary host error", async () => {
+    const projectGit = vi.fn(async (_params: unknown, _context: unknown): Promise<string | null> => {
+      throw Object.assign(new Error("Authorize this project's GitHub connection before provisioning private repositories"),
+        { status: 403, hostCallRefusalReason: "git_authorization_required" });
+    });
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: INVOCATION_SCOPE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: {},
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: { "projects.resolveGitCredential": projectGit as never },
+    });
+    const params = { companyId: "company-a", projectId: "project-a", executionWorkspaceId: "workspace-a", runId: null, agentId: null,
+      params: { mode: "echo", requestedCompanyId: "company-a", hostMethod: "projects.resolveGitCredential" },
+      operation: { kind: "prepare", source: { id: "source-a" } } };
+    try {
+      await handle.start();
+      const refused = await handle.call("workspaceOperation", params as never).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(JsonRpcCallError);
+      expect(readHostCallRefusalReason(refused)).toBe("git_authorization_required");
+      expect((refused as JsonRpcCallError).data).toEqual({ schema: "paperclip/host-call-refusal/v1", reason: "git_authorization_required" });
+
+      projectGit.mockRejectedValueOnce(new Error("database unavailable"));
+      const failed = await handle.call("workspaceOperation", params as never).catch((error: unknown) => error);
+      expect(failed).toBeInstanceOf(JsonRpcCallError);
+      expect(readHostCallRefusalReason(failed)).toBeNull();
+      expect((failed as JsonRpcCallError).data).toBeUndefined();
     } finally { await handle.stop().catch(() => undefined); }
   });
 
@@ -695,6 +754,45 @@ describe("plugin host handler refusals vs faults (APP-2766)", () => {
           method: "issues.requestWakeup",
           issueId: "issue-1",
           code: "blocked_by_unresolved_blockers",
+        }),
+        "host handler refused wake request",
+      );
+    } finally {
+      await handle.stop().catch(() => undefined);
+    }
+  });
+
+  it("logs a paused-assignee wake refusal below error with issueId and reason, and returns WAKE_REFUSED data (APP-3254)", async () => {
+    vi.mocked(logger.info).mockClear();
+    vi.mocked(logger.error).mockClear();
+    const handle = startWakeHandle(async () => {
+      throw new PluginWakeRefusedError("Agent is not invokable in its current state", {
+        reason: "agent_not_invokable",
+        issueId: "issue-1",
+        issueIdentifier: "APP-1",
+        agentId: "agent-1",
+        agentBlockReason: "paused",
+      });
+    });
+    try {
+      await handle.start();
+      const err = await handle.call("getData", wakeCall).then(
+        () => { throw new Error("expected refusal"); },
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
+        message: "Agent is not invokable in its current state",
+        data: { kind: "wake_refused", reason: "agent_not_invokable", issueId: "issue-1", agentId: "agent-1" },
+      });
+      expect(isPluginWakeRefusal(err)).toBe(true);
+      expect(hostHandlerErrorLogs()).toHaveLength(0);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "issues.requestWakeup",
+          issueId: "issue-1",
+          code: "agent_not_invokable",
+          refusal: expect.objectContaining({ agentId: "agent-1", agentBlockReason: "paused" }),
         }),
         "host handler refused wake request",
       );

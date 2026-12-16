@@ -32,8 +32,10 @@ fails when the pull request:
      without adding, editing or deleting a .xlab/patches/<slug>.md. Not
      applied to an upstream intake, whose upstream reference BASE does not
      contain yet. Always: every added or edited file under .xlab/patches/
-     must be <slug>.md with slug [a-z0-9-]+, one "# " title and non-empty
-     "Branch:" and "Upstream status:" lines, and the retired shared ledger
+     must be <slug>.md with slug [a-z0-9-]+, one "# " title, non-empty
+     "Branch:" and "Upstream status:" lines and exactly one "Disposition:"
+     line whose value is one of DISPOSITIONS (optionally in backticks,
+     optionally followed by a rationale), and the retired shared ledger
      .xlab/PATCHES.md must not come back. Patch files are read with git show,
      as data; nothing in them is executed.
 
@@ -60,6 +62,9 @@ FORK_FILES = ("OWNERS",)
 PATCHES_DIR = ".xlab/patches/"
 PATCH_FILE_RE = re.compile(r"^\.xlab/patches/([a-z0-9-]+)\.md$")
 LEGACY_LEDGER = ".xlab/PATCHES.md"
+# paperclip-bootstrap docs/FORK.md: what happens to a carried patch.
+DISPOSITIONS = ("drop-on-upstream", "upstream-pr", "decouple-plugin", "keep-minimal")
+DISPOSITION_RE = re.compile(r"^(`?)([a-z-]+)\1(?:\s.*)?$")
 DENYLIST = ".xlab/fork-guard-denylist.txt"
 
 
@@ -321,11 +326,12 @@ def check_names(merge_base, head, reference, patterns, precomputed=None):
 # --- patch files -------------------------------------------------------------
 
 def parse_patch(text):
-    """(title, branch, upstream status, why) from a patch file, leniently.
+    """(titles, branch, upstream status, dispositions, why) from a patch file, leniently.
 
-    titles holds every "# " line outside code fences; a valid file has one.
+    titles holds every "# " line outside code fences, and dispositions every
+    "Disposition:" value; a valid file has one of each.
     """
-    titles, branch, status, why, fenced = [], None, None, [], False
+    titles, branch, status, dispositions, why, fenced = [], None, None, [], [], False
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("```"):
@@ -333,20 +339,28 @@ def parse_patch(text):
         if not fenced and line.startswith("# "):
             titles.append(line[2:].strip())
             continue
-        field = re.match(r"^(?:[-*]\s+)?(Branch|Upstream status):(.*)$", stripped) if not fenced else None
+        field = re.match(r"^(?:[-*]\s+)?(Branch|Upstream status|Disposition):(.*)$", stripped) if not fenced else None
         if field and field.group(1) == "Branch" and branch is None:
             branch = field.group(2).strip()
         elif field and field.group(1) == "Upstream status" and status is None:
             status = field.group(2).strip()
+        elif field and field.group(1) == "Disposition":
+            dispositions.append(field.group(2).strip())
         else:
             why.append(stripped)
-    return titles, branch, status, " ".join(" ".join(why).split())
+    return titles, branch, status, dispositions, " ".join(" ".join(why).split())
+
+
+def disposition(value):
+    """The disposition a "Disposition:" value names, or None if it names none."""
+    m = DISPOSITION_RE.match(value or "")
+    return m.group(2) if m and m.group(2) in DISPOSITIONS else None
 
 
 def patch_file_problems(path, text):
     if not PATCH_FILE_RE.match(path):
         return [f"{path}: not a patch file; use {PATCHES_DIR}<slug>.md with a slug of [a-z0-9-]+"]
-    titles, branch, status, _ = parse_patch(text)
+    titles, branch, status, dispositions, _ = parse_patch(text)
     problems = []
     if len(titles) != 1 or not titles[0]:
         problems.append(f"{path}: needs exactly one non-empty '# ' title line, has {len(titles)}")
@@ -354,6 +368,12 @@ def patch_file_problems(path, text):
         problems.append(f"{path}: needs a non-empty '- Branch:' line")
     if not status:
         problems.append(f"{path}: needs a non-empty '- Upstream status:' line")
+    allowed = ", ".join(DISPOSITIONS)
+    if len(dispositions) != 1:
+        problems.append(f"{path}: needs exactly one '- Disposition: <{' | '.join(DISPOSITIONS)}>' line,"
+                        f" has {len(dispositions)}")
+    elif not disposition(dispositions[0]):
+        problems.append(f"{path}: Disposition {dispositions[0][:60]!r} is not one of {allowed}")
     return problems
 
 
@@ -378,6 +398,35 @@ def check_patches(merge_base, head, changed, intake):
     return problems
 
 
+def check_intake_scope(base, head, upstream):
+    """Examine only fork commits unique to this intake, never upstream history.
+
+    A merge of upstream and the target may include conflict resolutions.
+    Additional product edits must explain a compatibility requirement. Review
+    still checks that explanation and the actual merge resolution.
+    """
+    problems = []
+    commits = out("rev-list", "--reverse", head, "--not", base, upstream).splitlines()
+    for commit in commits:
+        parents = out("show", "-s", "--format=%P", commit).split()
+        subject = out("show", "-s", "--format=%s", commit)
+        if re.match(r"^(feat|feature)(\([^)]*\))?!?:", subject, re.I):
+            problems.append(f"{commit[:12]}: land features separately after the checkpoint passes")
+            continue
+        if len(parents) > 1:
+            if len(parents) == 2 and any(is_ancestor(p, base) or is_ancestor(p, upstream) for p in parents):
+                continue
+            problems.append(f"{commit[:12]}: unrelated merge on the checkpoint branch")
+            continue
+        if parents and all(is_fork_path(p) for p in changed_paths(parents[0], commit)):
+            continue
+        reason = out("show", "-s", "--format=%(trailers:key=Intake-Compatibility,valueonly)", commit)
+        if not reason:
+            problems.append(f"{commit[:12]}: explain the required fix in an Intake-Compatibility: trailer "
+                            "or move this change to a separate PR")
+    return problems
+
+
 def cmd_check(base, head):
     merge_base = out("merge-base", base, head)
     changed = changed_paths(merge_base, head)
@@ -388,7 +437,11 @@ def cmd_check(base, head):
     recorded = any(PATCH_FILE_RE.match(p) for p in changed)
     precomputed_hits = scan_name_hits(merge_base, head, patterns) if patched else ([], [])
     has_name_hits = bool(precomputed_hits[0] or precomputed_hits[1])
-    needs_upstream = touched_migrations or has_name_hits or (bool(patched) and not recorded)
+    # A folded patch record must not switch off intake detection. Also
+    # inspect merges that bring in upstream without updating the marker.
+    new_merges = out("rev-list", "--merges", "--max-count=1", head, "--not", base)
+    needs_upstream = (touched_migrations or has_name_hits or (bool(patched) and not recorded)
+                      or ".xlab/upstream-checkpoint.json" in changed or bool(new_merges))
 
     if needs_upstream:
         fetch_upstream_tags()
@@ -409,6 +462,8 @@ def cmd_check(base, head):
         ("deployment names", check_names(merge_base, head, reference, patterns, precomputed=precomputed_hits)),
         ("patch record", check_patches(merge_base, head, changed, intake)),
     ]
+    if intake:
+        rules.append(("intake scope", check_intake_scope(base, head, reference.rev)))
     for rule, problems in rules:
         if problems:
             failed = True
@@ -472,9 +527,9 @@ def cmd_patches(rev):
     for path in sorted(tree_entries(rev, PATCHES_DIR)):
         if not path.endswith(".md"):
             continue
-        titles, branch, status, why = parse_patch(show(rev, path))
+        titles, branch, status, dispositions, why = parse_patch(show(rev, path))
         title = titles[0] if titles else path[len(PATCHES_DIR):]
-        rows.append((title, branch, why, status))
+        rows.append((title, branch, why, status, "; ".join(dispositions)))
     print("# Carried patches\n")
     if reference and reference.rev.startswith(TAGS_NS):
         tag = reference.name
@@ -483,8 +538,8 @@ def cmd_patches(rev):
         print(f"Base: upstream [`{reference}`](https://github.com/paperclipai/paperclip/commit/{reference.rev}).\n")
     else:
         print("Base: unknown (no upstream commit found in the history).\n")
-    print("| Change | Branch | Why we carry it | Upstream status |")
-    print("| --- | --- | --- | --- |")
+    print("| Change | Branch | Why we carry it | Upstream status | Disposition |")
+    print("| --- | --- | --- | --- | --- |")
     for row in rows:
         print("| " + " | ".join(cell(c) for c in row) + " |")
     print(f"\n{len(rows)} carried patches in {PATCHES_DIR} at {rev}.")

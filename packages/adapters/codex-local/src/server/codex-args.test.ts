@@ -173,7 +173,7 @@ describe("buildCodexExecArgs", () => {
     expect(result.fastModeRequested).toBe(true);
     expect(result.fastModeApplied).toBe(false);
     expect(result.fastModeIgnoredReason).toContain(
-      "currently only supported on gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5, gpt-5.4 or manually configured model IDs",
+      "currently only supported on gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5, gpt-5.4 or manually configured model IDs",
     );
     expect(result.args).toEqual([
       "exec",
@@ -319,6 +319,33 @@ describe("buildCodexExecArgs", () => {
     expect(custom.args.lastIndexOf("features.apps=false"))
       .toBeGreaterThan(custom.args.indexOf("features.apps=true"));
     expect(custom.args.slice(-3)).toEqual(["-c", "features.apps=false", "-"]);
+  });
+
+  it.each([
+    ["daybreakBlue", "daybreak=true"],
+    ["daybreakRed", "daybreak=true"],
+    ["standard", "daybreak=false"],
+  ])("passes -c %s override for cyberAccessProgram=%s", (cyberAccessProgram, expectedConfig) => {
+    const { args } = buildCodexExecArgs({ model: "gpt-6-sol", cyberAccessProgram });
+    expect(args).toEqual([
+      "exec",
+      "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--model",
+      "gpt-6-sol",
+      "-c",
+      expectedConfig,
+      "-c",
+      "features.apps=false",
+      "-",
+    ]);
+  });
+
+  it("omits -c daybreak when cyberAccessProgram is unset or empty", () => {
+    for (const config of [{ model: "gpt-6-sol" }, { model: "gpt-6-sol", cyberAccessProgram: "" }]) {
+      const { args } = buildCodexExecArgs(config);
+      expect(args.join(" ")).not.toContain("daybreak=");
+    }
   });
 
 });

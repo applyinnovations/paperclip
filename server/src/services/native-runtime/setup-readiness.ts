@@ -2,7 +2,12 @@ import { constants } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { CODEX_CHATGPT_MODEL_REJECTION_RE, codexChatGptRetirementHint } from "@paperclipai/adapter-codex-local";
+import {
+  CODEX_CHATGPT_MODEL_REJECTION_RE,
+  codexChatGptRetirementHint,
+  isCodexCyberAccessProgram,
+  type CodexCyberAccessProgram,
+} from "@paperclipai/adapter-codex-local";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "@paperclipai/shared";
@@ -12,7 +17,9 @@ import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
+import { hasSshTunnelSpec } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
+import { setupProbeFailure } from "./setup-probe-failure.js";
 
 
 const PROBE_TRANSPORT_ENV_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy"];
@@ -87,6 +94,7 @@ async function probeRemoteNativeCodex(options: {
   context: AdapterEnvironmentTestContext;
   model: string | null;
   reasoningEffort?: string;
+  cyberAccessProgram?: CodexCyberAccessProgram;
   environment: Record<string, string>;
   sourceCodexHome: string;
   credentialRefreshAuthPath?: string;
@@ -106,9 +114,12 @@ async function probeRemoteNativeCodex(options: {
   }
   const id = crypto.randomUUID();
   const runnerInstanceId = `setup-${id}`;
-  const ingress = target.transport === "sandbox" && target.effectiveCapabilities?.runnerWebSocketIngress === true;
+  const runnerPublicUrl = process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null;
+  const ingress =
+    (target.transport === "sandbox" && target.effectiveCapabilities?.runnerWebSocketIngress === true) ||
+    (target.transport === "ssh" && !runnerPublicUrl && hasSshTunnelSpec(target.spec));
   const outbound = !ingress ? await resolvePaperclipRunnerTransport({ target, runId: id, localConnectUrl: "ws://127.0.0.1/unused",
-    runnerPublicUrl: process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
+    runnerPublicUrl,
     runnerCaBundlePath: process.env.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() || null, runnerIngressAuthorized: true }) : null;
   if (outbound && outbound.mode !== "direct_outbound") throw new Error("runner_transport_ineligible: expected outbound native transport");
   if (outbound?.mode === "direct_outbound" && outbound.caBundlePath) await stat(outbound.caBundlePath).catch(() => { throw new Error("runner_direct_wss_failed: configured runner CA bundle is unavailable"); });
@@ -134,6 +145,7 @@ async function probeRemoteNativeCodex(options: {
     let signalSpawned!: () => void;
     const spawned = new Promise<void>(resolve => { signalSpawned = resolve; });
     return { runtimeDirectory: runtimeDirectory, provider: "codex", model: options.model, reasoningEffort: options.reasoningEffort,
+      ...(options.cyberAccessProgram ? { cyberAccessProgram: options.cyberAccessProgram } : {}),
       workingDirectory: remoteWorkspace, environment, timeoutMs: options.timeoutMs,
       transportOptions: {
         externallySandboxed: target.transport === "sandbox",
@@ -210,6 +222,9 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
   delete environment[configKey];
   let sourceCodexHome: string | null | undefined;
   const effort = context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort;
+  const cyberAccessProgram = isCodexCyberAccessProgram(context.config.cyberAccessProgram)
+    ? context.config.cyberAccessProgram
+    : undefined;
   const timeoutMs = remote ? 90_000 : 45_000;
   let runtimeDirectory: string | undefined;
   let sourceAuthJson: string | undefined;
@@ -241,7 +256,8 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
     let receipt: Awaited<ReturnType<typeof probeNativeRunnerEnvironment>>;
     if (context.executionTarget?.kind === "remote") {
       receipt = await probeRemoteNativeCodex({ context, model, environment, sourceCodexHome: sourceCodexHome ?? "", credentialRefreshAuthPath, sourceAuthJson, timeoutMs,
-        ...(typeof effort === "string" && effort ? { reasoningEffort: effort } : {}) });
+        ...(typeof effort === "string" && effort ? { reasoningEffort: effort } : {}),
+        ...(cyberAccessProgram ? { cyberAccessProgram } : {}) });
     } else {
       const runnerBinary = resolvePaperclipRunnerBinary();
       runtimeDirectory = await realpath(await mkdtemp(join(tmpdir(), "paperclip-native-setup-")));
@@ -249,6 +265,7 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
         const probeSourceCodexHome = await prepareProbeCodexSource(runtimeDirectory!, sourceCodexHome ?? "", sourceAuthJson);
         return { runtimeDirectory: runtimeDirectory!, provider, model, environment, timeoutMs,
           ...(provider === "codex" && typeof effort === "string" && effort ? { reasoningEffort: effort } : {}),
+          ...(provider === "codex" && cyberAccessProgram ? { cyberAccessProgram } : {}),
           onCleanupConfirmed: async () => { await rm(runtimeDirectory!, { recursive: true, force: true }); },
           transportOptions: { runnerBinary, sourceCodexHome: probeSourceCodexHome, externallySandboxed: false },
           ...(credentialRefreshAuthPath ? { onCodexCredentialRefresh: async (filename: string) => {
@@ -264,11 +281,14 @@ export async function testNativeRunnerAuthentication(context: AdapterEnvironment
       message: `The native ${provider} runtime verified the selected account and model in ${remote ? "the selected environment" : "the Paperclip host"}.` }] };
   } catch (error) {
     if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
-    const message = redactNativeProbeMessage(error instanceof Error ? error.message : "The selected native runtime could not verify this account.", { ...environment, ...(sourceAuthJson ? { [authKey]: sourceAuthJson } : {}) });
-    const authentication = /(?:invalid (?:api[- ]?key|auth(?:entication)? token)|authentication (?:failed|required)|unauthenticated|unauthorized|not authenticated|please (?:log|sign) in|not logged in|\b(?:401|403)\b)/i.test(message);
+    const failure = setupProbeFailure(error);
+    const classified = failure.code !== "runner_hello_probe_failed";
+    const message = classified ? failure.message : redactNativeProbeMessage(error instanceof Error ? error.message : "The selected native runtime could not verify this account.", { ...environment, ...(sourceAuthJson ? { [authKey]: sourceAuthJson } : {}) });
+    const authentication = classified ? failure.code === "runner_hello_probe_auth_required"
+      : /(?:invalid (?:api[- ]?key|auth(?:entication)? token)|authentication (?:failed|required)|unauthenticated|unauthorized|not authenticated|please (?:log|sign) in|not logged in|\b(?:401|403)\b)/i.test(message);
     const rejectedModel = provider === "codex" ? CODEX_CHATGPT_MODEL_REJECTION_RE.exec(message)?.[1] : undefined;
     const retirementHint = rejectedModel ? codexChatGptRetirementHint(rejectedModel) : null;
-    return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [{ code: `${provider}_hello_probe_${authentication ? "auth_required" : /timed out/i.test(message) ? "timeout" : "failed"}`, level: "error", message,
+    return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(), checks: [classified ? failure : { code: `${provider}_hello_probe_${authentication ? "auth_required" : /timed out/i.test(message) ? "timeout" : "failed"}`, level: "error", message,
       hint: retirementHint ?? "Check the selected account, model access, and native runtime prerequisites, then retry." },
       ...(authentication && provider === "codex" ? [{ code: ADAPTER_AUTH_MISSING_CHECK_CODE, level: "error" as const,
         message: "The selected Codex account needs authentication.",

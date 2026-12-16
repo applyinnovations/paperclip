@@ -257,6 +257,9 @@ export function previewFirePolicies(
       case "skip_if_active":
         disposition = "skipped";
         break;
+      case "coalesce_if_pending":
+        disposition = index === 1 ? "queued" : "coalesced";
+        break;
       case "coalesce_if_active":
       default:
         disposition = "coalesced";
@@ -266,7 +269,14 @@ export function previewFirePolicies(
       at,
       disposition,
       label: DISPOSITION_LABEL[disposition],
-      note: disposition === "queued" ? null : "if the previous run is still active",
+      note:
+        concurrencyPolicy === "coalesce_if_pending"
+          ? index === 1
+            ? "queued as the single pending follow-up"
+            : "coalesces into the pending run"
+          : disposition === "queued"
+            ? null
+            : "if the previous run is still active",
     };
   });
 }

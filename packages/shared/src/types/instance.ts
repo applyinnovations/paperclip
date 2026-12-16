@@ -44,6 +44,13 @@ export interface InstanceGeneralSettings {
    * keeps it. Ignored when execution is unrestricted.
    */
   allowedSandboxProviders?: string[];
+  /**
+   * Regular expressions (case-insensitive) that an agent's hand-off to a user
+   * may not match in the issue title or description, such as a request to
+   * rerun CI. Absent = `DEFAULT_AGENT_HANDOFF_DENY_PATTERNS` (writing `null`
+   * restores them); `[]` turns the guard off. Board users are never affected.
+   */
+  agentHandoffDenyPatterns?: string[] | null;
 }
 
 export interface InstanceExperimentalSettings {
@@ -98,7 +105,6 @@ export interface InstanceExperimentalSettings {
   enableGoogleWorkspaceConnector: boolean;
   /** Show and allow the AWS connector (minted per-connection AWS credentials). */
   enableAwsConnector: boolean;
-  enableCases: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
@@ -118,6 +124,8 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
+  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  enableRecords: boolean;
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;

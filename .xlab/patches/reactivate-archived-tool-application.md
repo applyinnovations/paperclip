@@ -9,3 +9,7 @@ Archiving the last connection of a provider archives its parent `tool_applicatio
 ## Checkpoint `f91e05406d0c` (APP-1766)
 
 The precompiled gallery endpoint matcher (`e631c51ce`) moved out of `ui/src/pages/apps/Browse.tsx` into `ui/src/pages/apps/gallery-endpoint-matcher.ts`, which has its own test, to keep the fork's lines in `Browse.tsx` few. Upstream's new pending-first-sign-in filter is folded into our active-applications filter. Upstream deleted `Browse.test.tsx` (#22831), so the UI cases for archived apps and missing-app connections are not carried.
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Assessed against upstream `#23777`, `#23845`, and `#23900` (`0d62ebaed4`). `#23900` stops reviving archived `tool_connections` rows, which is separate from parent `tool_applications.archivedAt`: upstream `tool-access.ts` still sets `status: "active"` without clearing `archivedAt: null` on `tool_applications`, and `Browse.tsx` still needs archived parent applications retained when active connections reference them. Keeping `upstream-pr`.

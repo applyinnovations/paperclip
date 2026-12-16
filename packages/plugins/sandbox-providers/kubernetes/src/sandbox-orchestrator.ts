@@ -1,4 +1,5 @@
 import type { KubeClients } from "./kube-client.js";
+import type { KubeApiAvailabilityEvent } from "./kube-api-availability.js";
 
 export interface SandboxStatus {
   phase: "Pending" | "Running" | "Succeeded" | "Failed";
@@ -48,14 +49,19 @@ export interface SandboxOrchestrator {
   ): Promise<void>;
 
   /** Tear down the sandbox. Implementations MUST cascade-delete child resources. */
-  release(clients: KubeClients, namespace: string, name: string): Promise<void>;
+  release(clients: KubeClients, namespace: string, name: string, expectedUid?: string): Promise<void>;
 
   /** Block until phase is Succeeded or Failed, or throw on timeout. */
   waitForCompletion(
     clients: KubeClients,
     namespace: string,
     name: string,
-    opts: { timeoutMs: number; pollMs?: number },
+    opts: {
+      timeoutMs: number;
+      pollMs?: number;
+      /** Told when the Kubernetes API stops or resumes answering the wait's polls. */
+      onApiAvailability?: (event: KubeApiAvailabilityEvent) => void;
+    },
   ): Promise<SandboxStatus>;
 
   // Optional warm-pool / Kata-FC extension slots. Job-backed implementation

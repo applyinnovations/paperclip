@@ -1,10 +1,11 @@
+import { describeDownload } from "../../middleware/download-context.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { pipeline } from "node:stream/promises";
-import express, { Router } from "express";
+import express, { Router, type Response } from "express";
 import { and, asc, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import { type Db, mcpAttachmentUploads, mcpFileTickets, mcpOauthGrants, issues } from "@paperclipai/db";
 import { z } from "zod";
 import { MAX_ATTACHMENT_BYTES, isAllowedContentType } from "../../attachment-types.js";
+import { pipelineToResponse } from "../../http/response-pipeline.js";
 import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
@@ -130,11 +131,13 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     });
     return { url: `${oauth.config.origin}${prefix}/${target.uploadId ? "upload" : "download"}?ticket=${token}`, expiresAt: expiresAt.toISOString() };
   }
-  async function authorize(raw: unknown, upload: boolean) {
+  async function authorize(raw: unknown, upload: boolean, res?: Response) {
     if (typeof raw !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(raw)) throw unavailable();
     const [row] = await db.select().from(mcpFileTickets).where(and(eq(mcpFileTickets.tokenHash, hashMcpSecret(raw)), gt(mcpFileTickets.expiresAt, new Date())));
     if (!row || (upload ? !row.uploadId : !row.attachmentId)) throw unavailable();
+    if (res) describeDownload(res, { companyId: row.companyId, objectId: row.attachmentId, sessionId: row.workSessionId });
     const principal = await oauth.authorizeGrant(row.grantId);
+    if (res) describeDownload(res, { userId: principal.grant.userId });
     if (row.companyId !== principal.grant.companyId) throw unavailable();
     if (upload && principal.grant.purpose !== "agent") requireWrite(principal);
     if (principal.grant.purpose === "agent") {
@@ -143,7 +146,8 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
         : await svc.getAttachmentById(row.attachmentId!);
       const taskId = target && ("taskId" in target ? target.taskId : target.issueId);
       if (!taskId) throw unavailable();
-      await workSession(principal, row.workSessionId, taskId, upload);
+      const session = await workSession(principal, row.workSessionId, taskId, upload);
+      if (res && session) describeDownload(res, { agentId: session.agentId, runId: session.runId, issueId: taskId });
     } else if (row.workSessionId || options.agentSession) throw unavailable();
     return { row, principal };
   }
@@ -197,16 +201,22 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     res.json({ attachment: pick(published.attachment, attachmentFields), ...(published.publication ? { publication: published.publication } : {}) });
   });
   router.get(prefix + "/download", async (req, res) => {
-    const { row, principal } = await authorize(req.query.ticket, false);
+    const { row, principal } = await authorize(req.query.ticket, false, res);
     const attachment = await attachmentAccess(principal, row.attachmentId!, undefined, row.workSessionId ?? undefined);
+    describeDownload(res, { issueId: attachment.issueId });
     const file = await storage.getObject(attachment.companyId, attachment.objectKey);
     res.attachment(attachment.originalFilename ?? "attachment");
     res.setHeader("Content-Type", "application/octet-stream");
     res.setHeader("Content-Length", attachment.byteSize);
-    await pipeline(file.stream, res);
+    await pipelineToResponse(file.stream, res);
   });
   router.use(prefix, ((err, _req, res, _next) => {
     if (res.headersSent) { res.destroy(); return; }
+    // The public transfer API masks OAuth errors as 503. Keep the wire
+    // response unchanged while distinguishing a revoked grant from an outage.
+    if (err instanceof McpOAuthError && (err.code === "invalid_grant" || err.code === "access_denied")) {
+      describeDownload(res, { denied: true });
+    }
     const tooLarge = typeof err === "object" && err !== null && "type" in err && err.type === "entity.too.large";
     res.status(tooLarge ? 413 : err instanceof McpCapabilityError ? 403 : 503).json({ error: tooLarge ? "file_too_large" : "transfer_unavailable", message: err instanceof McpCapabilityError ? err.message : "Transfer could not be confirmed. Retry the same upload identity, or request another download link." });
   }) as express.ErrorRequestHandler);

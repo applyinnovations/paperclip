@@ -9,7 +9,7 @@ import { and, desc, eq, ne } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, builtInManagedResources, companies, issueThreadInteractions, issues, routines, routineTriggers, fileStorageDb } from "@paperclipai/db";
 import { agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, syncRoutineVariablesWithTemplate, type AgentRunnerChoice } from "@paperclipai/shared";
-import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { Agent, Approval, CompanySkill, PermissionKey, Routine, RoutineConcurrencyPolicy, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
 import { conflict, HttpError, notFound, unprocessable } from "../errors.js";
 import { logActivity } from "./activity-log.js";
 import { adoptAgentFiles, agentFilePath, fileHash, readAgentFile, snapshotAgentFiles } from "./agent-file-store.js";
@@ -124,7 +124,7 @@ export interface BuiltInAgentBundleDefinition {
     description: string;
     status: "active" | "paused";
     priority: "critical" | "high" | "medium" | "low";
-    concurrencyPolicy: "always_enqueue" | "coalesce_if_active" | "skip_if_active";
+    concurrencyPolicy: RoutineConcurrencyPolicy;
     catchUpPolicy: "enqueue_missed_with_cap" | "skip_missed";
     variables: RoutineVariable[];
     triggers: Array<{
@@ -314,9 +314,9 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
     key: "briefs",
     displayName: "Briefs Agent",
     featureKeys: ["briefs"],
-    shortPurpose: "Prepares concise operational briefs for the board and agent company.",
+    shortPurpose: "Prepares concise operational briefs for users and agents in the organization.",
     defaultInstructions:
-      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help the board understand current company work, risks, and next actions.",
+      "You are Paperclip's built-in Briefs agent. Produce concise, sourced operational briefs that help users understand current company work, risks, and next actions.",
     defaultRole: "general",
     allowedAdapterTypes: ["codex_local", "claude_local", "gemini_local", "opencode_local", "process"],
     defaultBudgetMonthlyCents: 0,
@@ -427,6 +427,11 @@ const DEFINITIONS = validateBuiltInAgentDefinitions([
       model: "claude-haiku-4-5",
     },
     defaultBudgetMonthlyCents: 0,
+    defaultRuntimeConfig: {
+      heartbeat: {
+        maxConcurrentRuns: 1,
+      },
+    },
     bundle: {
       stockVersion: "2026-08-02",
       instructions: {
@@ -1498,7 +1503,7 @@ export function builtInAgentService(db: Db) {
       title: routine.title,
       description: routine.description ?? "",
       priority: routine.priority as "critical" | "high" | "medium" | "low",
-      concurrencyPolicy: routine.concurrencyPolicy as "always_enqueue" | "coalesce_if_active" | "skip_if_active",
+      concurrencyPolicy: routine.concurrencyPolicy as RoutineConcurrencyPolicy,
       catchUpPolicy: routine.catchUpPolicy as "enqueue_missed_with_cap" | "skip_missed",
       variables: routine.variables ?? [],
     }, triggers) : null;
@@ -1573,7 +1578,7 @@ export function builtInAgentService(db: Db) {
       title: routine.title,
       description: routine.description ?? "",
       priority: routine.priority as "critical" | "high" | "medium" | "low",
-      concurrencyPolicy: routine.concurrencyPolicy as "always_enqueue" | "coalesce_if_active" | "skip_if_active",
+      concurrencyPolicy: routine.concurrencyPolicy as RoutineConcurrencyPolicy,
       catchUpPolicy: routine.catchUpPolicy as "enqueue_missed_with_cap" | "skip_missed",
       variables: routine.variables ?? [],
     }, triggers) : null;
@@ -1883,7 +1888,7 @@ export function builtInAgentService(db: Db) {
     if (existing) {
       if (existing.status === "pending_approval") {
         if (hasProvisionSetupInput(input)) {
-          throw conflict("Built-in agent setup is already pending board approval.", {
+          throw conflict("Built-in agent setup is already pending approval.", {
             code: "built_in_agent_pending_approval",
             key: definition.key,
             agentId: existing.id,
@@ -1913,7 +1918,7 @@ export function builtInAgentService(db: Db) {
       // Changing the adapter of an already-configured (`ready`/`paused`)
       // built-in agent is a genuine reconfiguration and stays gated.
       if (providesAdapterSetup) {
-        throw conflict("Built-in agent adapter changes require board approval before they can be applied.", {
+        throw conflict("Built-in agent adapter changes require approval before they can be applied.", {
           code: "built_in_agent_reconfiguration_requires_approval",
           key: definition.key,
           agentId: existing.id,

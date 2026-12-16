@@ -9,9 +9,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "./execution-target.js";
 import {
   buildSandboxEndpointWaitScript,
+  isClusterLocalHost,
   sandboxEndpointUnreachableMessage,
   sandboxEndpointWaitFailure,
   sandboxEndpointsFromUrls,
+  sandboxTargetCanReachClusterLocal,
   waitForSandboxEndpoints,
 } from "./sandbox-endpoint-readiness.js";
 
@@ -20,7 +22,15 @@ const execFileAsync = promisify(execFile);
 const sandboxTarget = {
   kind: "remote",
   transport: "sandbox",
+  providerKey: "kubernetes",
   remoteCwd: "/workspace",
+} as unknown as AdapterExecutionTarget;
+
+const macLanesTarget = {
+  kind: "remote",
+  transport: "sandbox",
+  providerKey: "mac-lanes",
+  remoteCwd: "/Users/agent/workspace",
 } as unknown as AdapterExecutionTarget;
 
 const SERVICE_URLS = [
@@ -134,6 +144,60 @@ describe("sandboxEndpointsFromUrls", () => {
       "http://[::1]:3100/",
     ])).toEqual([]);
   });
+
+  it("can omit Kubernetes cluster-local hosts for off-cluster sandboxes", () => {
+    expect(
+      sandboxEndpointsFromUrls(
+        [
+          ...SERVICE_URLS,
+          "http://paperclip.paperclip.svc:3100/api",
+          "https://broker.example.com/x",
+        ],
+        { includeClusterLocal: false },
+      ),
+    ).toEqual([{ host: "broker.example.com", port: 443 }]);
+  });
+});
+
+describe("cluster-local endpoint reachability classification", () => {
+  it("identifies Kubernetes cluster-internal DNS hosts", () => {
+    expect(isClusterLocalHost("paperclip.paperclip.svc.cluster.local")).toBe(true);
+    expect(isClusterLocalHost("PAPERCLIP.PAPERCLIP.SVC.CLUSTER.LOCAL.")).toBe(true);
+    expect(isClusterLocalHost("svc.cluster.local")).toBe(true);
+    expect(isClusterLocalHost("paperclip.paperclip.svc")).toBe(true);
+    expect(isClusterLocalHost("paperclip.example.com")).toBe(false);
+    expect(isClusterLocalHost("127.0.0.1")).toBe(false);
+    expect(isClusterLocalHost("localhost")).toBe(false);
+  });
+
+  it("allows cluster-local probes only for kubernetes sandbox targets", () => {
+    expect(sandboxTargetCanReachClusterLocal(sandboxTarget)).toBe(true);
+    expect(
+      sandboxTargetCanReachClusterLocal({
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "Kubernetes",
+        remoteCwd: "/workspace",
+      } as unknown as AdapterExecutionTarget),
+    ).toBe(true);
+    expect(sandboxTargetCanReachClusterLocal(macLanesTarget)).toBe(false);
+    expect(
+      sandboxTargetCanReachClusterLocal({
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "daytona",
+        remoteCwd: "/workspace",
+      } as unknown as AdapterExecutionTarget),
+    ).toBe(false);
+    expect(
+      sandboxTargetCanReachClusterLocal({
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+      } as unknown as AdapterExecutionTarget),
+    ).toBe(false);
+    expect(sandboxTargetCanReachClusterLocal({ kind: "local" } as AdapterExecutionTarget)).toBe(false);
+  });
 });
 
 describe("waitForSandboxEndpoints", () => {
@@ -150,6 +214,35 @@ describe("waitForSandboxEndpoints", () => {
     });
     expect(result).toEqual({ status: "skipped", reason: "not_sandbox" });
     expect(runShell).not.toHaveBeenCalled();
+  });
+
+  it("skips cluster-local Service endpoints for external mac-lanes sandboxes without probing", async () => {
+    const runShell = vi.fn();
+    const result = await waitForSandboxEndpoints({
+      runId: "run-mac-1",
+      target: macLanesTarget,
+      urls: [...SERVICE_URLS, "http://127.0.0.1:41234/api"],
+      onLog: async () => {},
+      runShell,
+    });
+    expect(result).toEqual({ status: "skipped", reason: "cluster_local_only_off_cluster_sandbox" });
+    expect(sandboxEndpointWaitFailure(result)).toBeNull();
+    expect(runShell).not.toHaveBeenCalled();
+  });
+
+  it("still probes non-cluster-local endpoints from external mac-lanes sandboxes while skipping cluster-local hosts", async () => {
+    const runShell = vi.fn().mockResolvedValue(shellResult(0));
+    const result = await waitForSandboxEndpoints({
+      runId: "run-mac-2",
+      target: macLanesTarget,
+      urls: [...SERVICE_URLS, "https://mcp.example.com/tools"],
+      onLog: async () => {},
+      runShell,
+    });
+    expect(result).toEqual({ status: "ready", endpoints: [{ host: "mcp.example.com", port: 443 }] });
+    expect(runShell).toHaveBeenCalledTimes(1);
+    expect(runShell.mock.calls[0]?.[2]).toContain("mcp.example.com:443");
+    expect(runShell.mock.calls[0]?.[2]).not.toContain("paperclip.paperclip.svc.cluster.local");
   });
 
   it("reports ready when the in-sandbox probe succeeds", async () => {
@@ -423,9 +516,9 @@ describe("waitForSandboxEndpoints through a sandbox runner", () => {
 
   // Runs the probe for real; the fixture resolves the cluster Service name to
   // loopback the way cluster DNS resolves it to the Service IP.
-  function localSandbox(): AdapterExecutionTarget {
+  function localSandbox(providerKey = "kubernetes"): AdapterExecutionTarget {
     return {
-      kind: "remote", transport: "sandbox", providerKey: "fixture", remoteCwd: process.cwd(),
+      kind: "remote", transport: "sandbox", providerKey, remoteCwd: process.cwd(),
       runner: {
         async execute(input: { command: string; args?: string[]; timeoutMs?: number; onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> }) {
           const startedAt = new Date().toISOString();
@@ -445,11 +538,11 @@ describe("waitForSandboxEndpoints through a sandbox runner", () => {
     } as unknown as AdapterExecutionTarget;
   }
 
-  it("is ready when the Paperclip Service accepts connections", async () => {
+  it("is ready when the Paperclip Service accepts connections in a kubernetes sandbox", async () => {
     const server = await listen();
     try {
       const result = await waitForSandboxEndpoints({
-        runId: "run-1", target: localSandbox(), onLog: async () => {}, waitSec: 5,
+        runId: "run-1", target: localSandbox("kubernetes"), onLog: async () => {}, waitSec: 5,
         urls: [`http://${SERVICE_HOST}:${server.port}/api/mcp/project-tools`],
       });
       expect(result).toMatchObject({ status: "ready" });
@@ -458,11 +551,11 @@ describe("waitForSandboxEndpoints through a sandbox runner", () => {
     }
   });
 
-  it("fails visibly when the Paperclip Service keeps refusing connections", async () => {
+  it("fails visibly when the Paperclip Service keeps refusing connections in a kubernetes sandbox", async () => {
     const port = await refusedPort();
     const logs: string[] = [];
     const result = await waitForSandboxEndpoints({
-      runId: "run-1", target: localSandbox(), waitSec: 2, intervalSec: 1,
+      runId: "run-1", target: localSandbox("kubernetes"), waitSec: 2, intervalSec: 1,
       onLog: async (_stream, chunk) => { logs.push(chunk); },
       urls: [`http://${SERVICE_HOST}:${port}/api/run-mcp/grafana`, `http://${SERVICE_HOST}:${port}`],
     });
@@ -470,4 +563,17 @@ describe("waitForSandboxEndpoints through a sandbox runner", () => {
     expect(logs.join("")).toContain("Waiting up to 2s for Paperclip endpoints");
     expect(logs.join("")).not.toContain("paperclip-endpoints-unreachable:");
   }, 30_000);
+
+  it("does not block or fail on cluster-local Service URLs in a mac-lanes sandbox", async () => {
+    const port = await refusedPort();
+    const logs: string[] = [];
+    const result = await waitForSandboxEndpoints({
+      runId: "run-mac-3", target: localSandbox("mac-lanes"), waitSec: 2, intervalSec: 1,
+      onLog: async (_stream, chunk) => { logs.push(chunk); },
+      urls: [`http://${SERVICE_HOST}:${port}/api/mcp/project-tools`, `http://${SERVICE_HOST}:${port}`],
+    });
+    expect(result).toEqual({ status: "skipped", reason: "cluster_local_only_off_cluster_sandbox" });
+    expect(sandboxEndpointWaitFailure(result)).toBeNull();
+    expect(logs).toEqual([]);
+  });
 });

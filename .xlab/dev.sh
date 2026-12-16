@@ -42,6 +42,65 @@ fi
 
 log() { printf '::: %s\n' "$*" >&2; }
 
+# First native (non-#!) `git` binary on PATH when the first `git` on PATH is a
+# wrapper script. Prints nothing when `git` already resolves to a binary or no
+# binary `git` exists on PATH.
+find_native_git_when_wrapped() {
+  local remaining="${PATH}:" dir candidate magic abs_dir seen_wrapper=false
+  while [ -n "$remaining" ]; do
+    dir=${remaining%%:*}
+    remaining=${remaining#*:}
+    [ -n "$dir" ] || dir=.
+    candidate="$dir/git"
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      if ! magic=$({ head -c2 "$candidate" | tr '\0' '?'; } 2>/dev/null); then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$magic" = '#!' ]; then
+        seen_wrapper=true
+        continue
+      fi
+      if [ "$seen_wrapper" = true ]; then
+        abs_dir=$(cd -- "$dir" 2>/dev/null && pwd) || continue
+        printf '%s/git\n' "${abs_dir%/}"
+      fi
+      return 0
+    fi
+  done
+  return 0
+}
+
+# Run a command with a native `git` symlink prepended to PATH when the first
+# `git` on PATH is a wrapper script (#!). Preserves every directory and other
+# tool on PATH in its original order (e.g., when a profile bin dir holds both a
+# git wrapper and python3). Agent sandboxes put a node `git` launcher first on
+# PATH that costs ~60 ms per call and asks the credential broker for commands
+# outside its local list (commit, tag, merge...). The .xlab unit tests make
+# thousands of git calls in throwaway repositories that never talk to a remote:
+# with the launcher the suite took 254-727 s in sandboxes against 55 s in CI,
+# and 63 s without it (APP-4880). Same binary-vs-wrapper rule as
+# xlab_test_git.real_git(); leaves PATH unchanged when `git` is already a binary
+# or no binary `git` exists on PATH.
+run_with_native_git() {
+  local native_git tmp_base
+  native_git=$(find_native_git_when_wrapped)
+  if [ -z "$native_git" ]; then
+    "$@"
+    return $?
+  fi
+  tmp_base=${TMPDIR:-/tmp}
+  (
+    shim_dir=$(mktemp -d "${tmp_base%/}/xlab-native-git.XXXXXX") || exit 1
+    cleanup() { rm -rf -- "$shim_dir"; }
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
+    ln -s -- "$native_git" "$shim_dir/git" || exit 1
+    PATH="$shim_dir:$PATH" "$@"
+  )
+}
+
 has_toolchain() {
   local need_rust=${1:-false}
   # XLAB_GLIBC alone is not enough: an interactive `nix develop` shell keeps
@@ -114,7 +173,10 @@ clean_env() {
     COREPACK_ENABLE_AUTO_PIN npm_config_store_dir npm_config_cache npm_config_nodedir CARGO_HOME CARGO_TARGET_DIR
     NIX_LD NIX_LD_LIBRARY_PATH NIX_SSL_CERT_FILE SSL_CERT_FILE XLAB_GLIBC XLAB_LIBSTDCXX XLAB_DEV_SHELL
     PAPERCLIP_VITEST_MAX_WORKERS PAPERCLIP_TEST_POSTGRES_TEMPLATE PAPERCLIP_TYPECHECK_LOW_MEMORY
-    PAPERCLIP_TSC_EMIT_ONLY VITEST_MAX_WORKERS CI_WORKSPACE_CONCURRENCY)
+    PAPERCLIP_TSC_EMIT_ONLY VITEST_MAX_WORKERS CI_WORKSPACE_CONCURRENCY
+    XLAB_TYPECHECK_CACHE XLAB_TYPECHECK_CACHE_DIR XLAB_TYPECHECK_CACHE_SUBSTITUTERS
+    XLAB_TYPECHECK_CACHE_LOCAL_SAVE XLAB_TYPECHECK_MAX_ANCESTORS XLAB_TYPECHECK_NIX_STORE
+    XLAB_TYPECHECK_NIX_EXTRA_ARGS)
   local args=() name
   for name in "${keep[@]}"; do
     if [ -n "${!name+x}" ]; then args+=("$name=${!name}"); fi
@@ -165,51 +227,16 @@ install_inputs() {
 }
 stamp=node_modules/.xlab-dev-install
 plugin_deps_built=false
+# shellcheck source=pnpm_install.sh
+. "$root/.xlab/pnpm_install.sh"
 ensure_install() {
   local want
   want=$(install_inputs)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ]; then return; fi
-  local start=$SECONDS restore_status="" status_file=""
-  if [ "${XLAB_PNPM_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/pnpm_cache.sh" ]; then
-    status_file=$(mktemp "${TMPDIR:-/tmp}/xlab-pnpm-status.XXXXXX" 2>/dev/null || true)
-    XLAB_PNPM_RESTORE_STATUS_FILE="$status_file" \
-      "$root/.xlab/pnpm_cache.sh" restore --fallback-ok "${npm_config_store_dir:-}" || \
-      log "pnpm-cache restore failed; falling back to plain pnpm install"
-    if [ -n "$status_file" ] && [ -f "$status_file" ]; then
-      restore_status=$(cat "$status_file" 2>/dev/null || true)
-      rm -f "$status_file" 2>/dev/null || true
-    fi
-  fi
-  if [ "$restore_status" = exact ] && [ "${XLAB_FAST_INSTALL:-1}" != "0" ] && [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
-    log "pnpm install (exact niks3 store restored; offline fast-path)"
-    pnpm install --frozen-lockfile --offline --no-verify-store-integrity --ignore-scripts
-    # Run dependency/workspace postinstalls + workspace symlink repair in
-    # parallel with building @paperclipai/shared + @paperclipai/plugin-sdk dist/.
-    node "$root/.xlab/postinstall_fast.mjs" &
-    local post_pid=$!
-    local plugin_pid=""
-    if [ -f "$root/scripts/ensure-plugin-build-deps.mjs" ]; then
-      node "$root/scripts/ensure-plugin-build-deps.mjs" &
-      plugin_pid=$!
-    fi
-    local post_rc=0 plugin_rc=0
-    wait "$post_pid" || post_rc=$?
-    if [ -n "$plugin_pid" ]; then
-      wait "$plugin_pid" || plugin_rc=$?
-    fi
-    if [ "$post_rc" -ne 0 ]; then return "$post_rc"; fi
-    if [ "$plugin_rc" -ne 0 ]; then return "$plugin_rc"; fi
-    [ -n "$plugin_pid" ] && plugin_deps_built=true
-  else
-    log "pnpm install (lockfile or manifests changed)"
-    pnpm install --frozen-lockfile --prefer-offline
-    # Upstream's test:run checks the workspace symlinks before vitest.
-    if [ -f "$root/.xlab/postinstall_fast.mjs" ]; then
-      node "$root/.xlab/postinstall_fast.mjs" --links-only
-    else
-      node cli/node_modules/tsx/dist/cli.mjs scripts/ensure-workspace-package-links.ts
-    fi
-  fi
+  local start=$SECONDS
+  xlab_pnpm_restore "${npm_config_store_dir:-}"
+  xlab_pnpm_install --plugin-build-deps
+  plugin_deps_built=$XLAB_PNPM_PLUGIN_DEPS_BUILT
   mkdir -p node_modules
   echo "$want" >"$stamp"
   log "pnpm install done in $((SECONDS - start))s"
@@ -312,7 +339,14 @@ cmd_pr_check() {
     esac
   done
 
-  local start=$SECONDS base merge_base
+  # Re-entering through `nix develop` execs a new bash and resets $SECONDS, so
+  # "done in" used to leave out fork-guard and the .xlab unit tests (up to
+  # 10 min). Carry the first start time across the exec.
+  local start start_epoch
+  start_epoch=${XLAB_PR_CHECK_START_EPOCH:-$(date +%s)}
+  unset XLAB_PR_CHECK_START_EPOCH
+  start=$(( SECONDS - ($(date +%s) - start_epoch) ))
+  local base merge_base
   base=$(resolve_base_ref "$requested_base")
   merge_base=$(git merge-base "$base" HEAD 2>/dev/null || printf '%s\n' "$base")
 
@@ -334,8 +368,13 @@ cmd_pr_check() {
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at fork-guard"; return 1
     fi
     log "pr-check [2/5]: .xlab Python unit tests"
-    if ! env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
+    if ! run_with_native_git env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .xlab -p 'test_*.py'; then
       rm -f "$pr_check_stamp_file"; log "pr-check FAILED at .xlab Python unit tests"; return 1
+    fi
+    # Same pin gate as CI's test-affected check (APP-6685), without the
+    # multi-GiB outputHash probe: check-pin prints how to refresh the pin.
+    if [ -x "$root/.xlab/pnpm_cache.sh" ] && ! "$root/.xlab/pnpm_cache.sh" check-pin; then
+      rm -f "$pr_check_stamp_file"; log "pr-check FAILED: .xlab/pnpm-deps.json is stale"; return 1
     fi
   fi
   unset XLAB_PR_CHECK_STATIC_DONE
@@ -367,7 +406,7 @@ cmd_pr_check() {
   if [ "$needs_runner_rust" = true ]; then need_rust=true; fi
   if ! has_toolchain "$need_rust"; then
     rm -f "$plan_tmp"
-    export XLAB_PR_CHECK_STATIC_DONE=1
+    export XLAB_PR_CHECK_STATIC_DONE=1 XLAB_PR_CHECK_START_EPOCH=$start_epoch
     if [ "$need_rust" = true ]; then export XLAB_DEV_NEED_RUST=1; fi
     if [ ${#orig_args[@]} -gt 0 ]; then enter_toolchain pr-check "${orig_args[@]}"; else enter_toolchain pr-check; fi
   fi
@@ -565,6 +604,9 @@ cmd_test() {
       "$e2e_dir"/*)
         [ -f "$f" ] || continue
         if grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else e2e+=("$f"); fi ;;
+      scripts/*)
+        [ -f "$f" ] || continue
+        if grep -qE "from ['\"]node:test['\"]" "$f"; then e2e_node+=("$f"); else root_files+=("$f"); fi ;;
       *) root_files+=("$f") ;;
     esac
   done
@@ -603,13 +645,20 @@ cmd_typecheck() {
   local status=0 rust_changed=false
   if changed_files | grep -qE "^${runner_dir}/runner/"; then rust_changed=true; fi
   for p in "${pkgs[@]}"; do
-    local filter=$p script=typecheck
+    local filter=$p script=typecheck pkg_rc=0
     [ -d "$p" ] && filter="./$p"
     if [ "$p" = "$runner_dir" ] || [ "$p" = @paperclipai/paperclip-runner ]; then
       $rust_changed || script=typecheck:typescript
     fi
+    if { [ "$p" = server ] || [ "$p" = @paperclipai/server ]; } && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/typecheck_cache.sh" ]; then
+      clean_env "$root/.xlab/typecheck_cache.sh" restore --fallback-ok || true
+    fi
     log "typecheck ${p} (${script})"
-    clean_env pnpm --filter "$filter" run "$script" || status=$?
+    clean_env pnpm --filter "$filter" run "$script" || pkg_rc=$?
+    if [ "$pkg_rc" -eq 0 ] && { [ "$p" = server ] || [ "$p" = @paperclipai/server ]; } && [ "${XLAB_TYPECHECK_CACHE:-1}" != "0" ] && [ -x "$root/.xlab/typecheck_cache.sh" ]; then
+      clean_env "$root/.xlab/typecheck_cache.sh" save --fallback-ok || true
+    fi
+    if [ "$pkg_rc" -ne 0 ]; then status=$pkg_rc; fi
   done
   return "$status"
 }

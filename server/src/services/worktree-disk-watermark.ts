@@ -1,12 +1,15 @@
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, type Db } from "@paperclipai/db";
 import type { GitHubTokenProfile } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { StorageService } from "../storage/types.js";
 import { agentGitHubTokenProfile, createIssueGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
-import { expireReconstructableGitWorkspace, isGitWorkspaceExpirationEligible, type GitExpirationResult } from "./git-workspace-expiration.js";
+import { archiveSupersededAliases, expireReconstructableGitWorkspace, gitWorkspaceExpirationBlocker, isGitWorktreeCompactionSafe, type GitExpirationResult } from "./git-workspace-expiration.js";
+import { withWorkspaceSweep, workspaceSweepSkip } from "./workspace-source-lock.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
+import { findRegenerableWorkspaceDirs, isLinkedGitWorktree, removeWorkspaceDirsUnderPressure } from "./workspace-compaction.js";
 import { persistWorkspaceWip, type WorkspaceWipReason, type WorkspaceWipResult } from "./workspace-wip-persistence.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -54,6 +57,8 @@ export type WorktreeDiskWatermarkConfig = {
   maxEvictionsPerSweep: number;
   maxIdleEvictionsPerSweep: number;
   maxWipPerSweep: number;
+  /** Under volume pressure on terminal (`done`/`cancelled`) issues, retry `restore_point_too_large` without ignored files. */
+  dropIgnoredOnTerminalTooLarge: boolean;
 };
 
 export const DEFAULT_WORKTREE_DISK_WATERMARK: Omit<WorktreeDiskWatermarkConfig, "path"> = {
@@ -67,12 +72,14 @@ export const DEFAULT_WORKTREE_DISK_WATERMARK: Omit<WorktreeDiskWatermarkConfig, 
   maxEvictionsPerSweep: 50,
   maxIdleEvictionsPerSweep: 10,
   maxWipPerSweep: 10,
+  dropIgnoredOnTerminalTooLarge: true,
 };
 
 /** Eviction order: lower rank goes first. Statuses not listed are never evicted. */
 export const WATERMARK_EVICTION_STATUS_RANK: Record<string, number> = {
   done: 0, cancelled: 0, backlog: 1, blocked: 2, in_review: 3,
 };
+const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
 const WIP_STATUSES = ["blocked", "backlog", "in_review", "todo", "in_progress", "done", "cancelled"];
 
 export type VolumeUsage = { totalBytes: number; usedBytes: number; availableBytes: number; usedPercent: number };
@@ -147,6 +154,8 @@ const WIP_CACHE_LIMIT = 4096;
 /** While the volume stays above the high-water mark, measure and evict again after this long. */
 export const PRESSURE_RETRY_MS = 60 * 1000;
 const EVICTION_RETRY_MS = 60 * 60 * 1000;
+/** Transient contention skips should retry on the next pressure window rather than waiting an hour. */
+const TRANSIENT_EVICTION_SKIPS = new Set(["workspace_source_busy", "lifecycle_busy", "workspace_changed"]);
 /** Retry for refused/failed WIP pushes and cleanup_failed rows that are not yet safe. */
 export const WATERMARK_RETRY_MS = 60 * 60 * 1000;
 /** Rows read per page of the fair WIP/idle pass. */
@@ -260,10 +269,12 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
    * idle since `idleCutoff`.
    */
   async function persistCandidateWip(candidate: WatermarkCandidate, reason: WorkspaceWipReason, idleCutoff: Date,
-    signal?: AbortSignal): Promise<WorkspaceWipResult | null> {
+    signal?: AbortSignal, onSkip?: (reason: string) => void): Promise<WorkspaceWipResult | null> {
     const snapshot = await loadWorkspace(candidate.id);
     if (!snapshot?.cwd || !snapshot.repoUrl || !snapshot.branchName) return null;
     if (!await fs.lstat(snapshot.cwd).then(stat => stat.isDirectory(), () => false)) return null;
+    // Never let git walk up into a parent managed checkout when the worktree's own .git entry is missing.
+    if (!await fs.lstat(path.join(snapshot.cwd, ".git")).then(stat => stat.isFile() || stat.isDirectory(), () => false)) return null;
     const fingerprint = await worktreeFingerprint(snapshot.cwd).catch(() => null);
     if (!fingerprint) return null;
     if (wipSettled.get(snapshot.id) === fingerprint) return { outcome: "already_on_remote", committed: false, headSha: null, remoteRef: null, detail: "cached" };
@@ -274,13 +285,24 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
         eq(executionWorkspaces.companyId, snapshot.companyId)));
       if (!fresh || fresh.updatedAt.getTime() !== snapshot.updatedAt.getTime()
         || !["active", "idle", "in_review"].includes(fresh.status)) return null;
-      if (!await isGitWorkspaceExpirationEligible(tx, fresh, now(), idleCutoff)) return null;
+      let blocker = await gitWorkspaceExpirationBlocker(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true });
+      if (blocker === "sibling_workspace") {
+        const aliasOutcome = await archiveSupersededAliases(tx, fresh, now(), idleCutoff);
+        if (aliasOutcome === "self_archived") return null;
+        blocker = await gitWorkspaceExpirationBlocker(tx, fresh, now(), idleCutoff, { closedSiblingsAllowed: true });
+      }
+      if (blocker !== null) return null;
       return persistWip({
         cwd: fresh.cwd!, repoUrl: fresh.repoUrl!, branchName: fresh.branchName!, baseRef: fresh.baseRef,
         issueIdentifier: candidate.issueIdentifier, tokenProfile, reason, resolveGitAuth: resolveGitAuth(fresh), signal,
       });
     }).catch((error: unknown) => {
       signal?.throwIfAborted();
+      const skip = workspaceSweepSkip(error);
+      if (skip) {
+        onSkip?.(skip);
+        return null;
+      }
       logger.warn({ err: error, executionWorkspaceId: candidate.id }, "worktree WIP persistence failed; a later sweep retries");
       return null;
     });
@@ -299,19 +321,28 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   }
 
   async function evict(candidate: WatermarkCandidate, reason: "watermark_eviction" | "idle_eviction", idleCutoff: Date,
-    result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal): Promise<{ expired: boolean; wip: WorkspaceWipResult | null }> {
+    result: WorktreeDiskWatermarkSweepResult, signal?: AbortSignal): Promise<{ expired: boolean; skipReason: string | null; wip: WorkspaceWipResult | null }> {
     result.inspected += 1;
-    const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal);
+    let skipped: string | undefined;
+    const wip = await persistCandidateWip(candidate, reason, idleCutoff, signal, reason => { skipped = reason; });
+    if (skipped) {
+      result.skipped[skipped] = (result.skipped[skipped] ?? 0) + 1;
+      return { expired: false, skipReason: skipped, wip };
+    }
     if (wip && !["already_on_remote", "pushed", "pushed_wip_branch"].includes(wip.outcome)) result.wipSkipped += 1;
     else if (wip && wip.outcome !== "already_on_remote") result.wipPersisted += 1;
     const workspace = await loadWorkspace(candidate.id);
-    if (!workspace || !["active", "idle", "in_review"].includes(workspace.status)) return { expired: true, wip };
+    if (!workspace || !["active", "idle", "in_review"].includes(workspace.status)) return { expired: true, skipReason: null, wip };
     let expiration: GitExpirationResult;
+    const dropIgnoredOnTooLarge = reason === "watermark_eviction"
+      && config.dropIgnoredOnTerminalTooLarge
+      && TERMINAL_ISSUE_STATUSES.has(candidate.issueStatus);
+    const allowCleanSubmodules = TERMINAL_ISSUE_STATUSES.has(candidate.issueStatus);
     try {
       expiration = await expire(db, workspace, {
-        dryRun: config.dryRun, expireBase: false, now: now(), signal, idleCutoff,
+        dryRun: config.dryRun, expireBase: false, now: now(), signal, idleCutoff, allowCleanSubmodules,
         restorePoint: deps.restorePoints ? { storage: deps.restorePoints.storage, notBefore: new Date(0),
-          keyDurable: deps.restorePoints.keyDurable } : undefined,
+          keyDurable: deps.restorePoints.keyDurable, ...(dropIgnoredOnTooLarge ? { dropIgnoredOnTooLarge: true } : {}) } : undefined,
       });
     } catch (error) {
       signal?.throwIfAborted();
@@ -322,12 +353,17 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
       result.evicted += 1;
       result.reclaimedBytes += expiration.reclaimedBytes;
       wipSettled.delete(candidate.id);
+    } else if (expiration.skipReason === "superseded_alias_archived") {
+      wipSettled.delete(candidate.id);
+      result.skipped.superseded_alias_archived = (result.skipped.superseded_alias_archived ?? 0) + 1;
     } else {
-      // Never 1-hour-backoff an ENOSPC failure: once disposable space is freed,
-      // the candidate must be immediately eligible for eviction on the next sweep.
+      // Never 1-hour-backoff an ENOSPC failure; transient lock contention backs off for PRESSURE_RETRY_MS.
       if (expiration.failure?.code !== "ENOSPC") {
+        const retryMs = TRANSIENT_EVICTION_SKIPS.has(expiration.skipReason ?? "")
+          ? PRESSURE_RETRY_MS
+          : EVICTION_RETRY_MS;
         if (evictionBackoff.size >= WIP_CACHE_LIMIT) evictionBackoff.delete(evictionBackoff.keys().next().value!);
-        evictionBackoff.set(candidate.id, now().getTime() + EVICTION_RETRY_MS);
+        evictionBackoff.set(candidate.id, now().getTime() + retryMs);
       }
       const key = expiration.skipReason ?? (config.dryRun ? "dry_run" : "not_expired");
       result.skipped[key] = (result.skipped[key] ?? 0) + 1;
@@ -335,7 +371,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     logger.info({ event: "execution_workspace.disk_watermark_eviction", executionWorkspaceId: candidate.id,
       companyId: candidate.companyId, issueId: candidate.sourceIssueId, issueStatus: candidate.issueStatus, reason,
       dryRun: config.dryRun, wipOutcome: wip?.outcome ?? null, ...expiration }, "Worktree eviction inspected");
-    return { expired: expiration.expired, wip };
+    return { expired: expiration.expired, skipReason: expiration.skipReason, wip };
   }
 
   function noteDeadline(at: number) {
@@ -392,8 +428,8 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
           if (evictDue) {
             const outcome = await evict(candidate, "idle_eviction", new Date(nowMs - config.idleEvictionMs), result, signal);
             if (outcome.wip) entry.wipDone ||= SETTLED_WIP_OUTCOMES.has(outcome.wip.outcome);
-            if (outcome.expired) { entry.evictDone = true; entry.wipDone = true; }
-            else entry.retryAt = nowMs + EVICTION_RETRY_MS;
+            if (outcome.expired || outcome.skipReason === "superseded_alias_archived") { entry.evictDone = true; entry.wipDone = true; }
+            else entry.retryAt = nowMs + (TRANSIENT_EVICTION_SKIPS.has(outcome.skipReason ?? "") ? PRESSURE_RETRY_MS : EVICTION_RETRY_MS);
           } else {
             const wip = await persistCandidateWip(candidate, candidate.issueStatus === "blocked" ? "blocked" : "run_ended",
               new Date(nowMs - config.wipGraceMs), signal);
@@ -522,7 +558,7 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
   }
 
   return {
-    sweep,
+    sweep: (signal?: AbortSignal) => withWorkspaceSweep(() => sweep(signal)),
     listCandidates,
     /** A producer changed a workspace or issue: inspect the table again (fairly, from the start). */
     workChanged() {
@@ -542,6 +578,114 @@ export function worktreeDiskWatermarkService(db: Db, deps: WorktreeDiskWatermark
     },
     databaseWorkDue: () => databaseWorkDue(now().getTime()),
   };
+}
+
+export type IdleWorktreePressureCompactionResult = {
+  inspected: number;
+  compacted: number;
+  removedDirs: number;
+  reclaimedBytes: number;
+  next: string | null;
+};
+
+/**
+ * Under volume pressure, strip regenerable gitignored directories (such as
+ * `packages/paperclip-runner/provider-assets`, `node_modules`, and Python/build
+ * caches) from idle linked git worktrees while leaving every worktree, branch,
+ * commit, and tracked or untracked source file intact. Uses keyset pagination
+ * so successive pressure sweeps cover every retained worktree, and falls back
+ * to direct removal on ENOSPC.
+ */
+export async function compactIdleWorktreesUnderPressure(
+  db: Db,
+  options: {
+    dryRun: boolean;
+    idleCutoff: Date;
+    after?: string | null;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<IdleWorktreePressureCompactionResult> {
+  const limit = Math.max(1, options.limit ?? 50);
+  const statuses = Object.keys(WATERMARK_EVICTION_STATUS_RANK);
+  const statusList = sql.join(statuses.map(status => sql`${status}`), sql`, `);
+  const rows = await db.execute<{ id: string; company_id: string; cwd: string }>(sql`
+    SELECT ew.id, ew.company_id, ew.cwd
+    FROM execution_workspaces ew
+    JOIN issues i ON i.id = ew.source_issue_id AND i.company_id = ew.company_id
+    WHERE ew.status IN ('active', 'idle', 'in_review')
+      AND ew.closed_at IS NULL
+      AND ew.mode = 'isolated_workspace'
+      AND ew.strategy_type = 'git_worktree'
+      AND ew.provider_type = 'git_worktree'
+      AND ew.cwd IS NOT NULL
+      AND (ew.metadata->'remoteWorkspace') IS NULL
+      AND (ew.metadata->>'reopenPendingConsumption') IS DISTINCT FROM 'true'
+      AND i.status IN (${statusList})
+      AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r WHERE r.company_id = ew.company_id
+        AND r.id IN (i.checkout_run_id, i.execution_run_id) AND r.status IN ('queued', 'running'))
+      AND greatest(ew.updated_at, ew.last_used_at, i.updated_at) <= ${options.idleCutoff.toISOString()}::timestamptz
+      ${options.after ? sql`AND ew.id > ${options.after}::uuid` : sql``}
+    ORDER BY ew.id ASC
+    LIMIT ${limit + 1}`);
+
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const result: IdleWorktreePressureCompactionResult = {
+    inspected: 0,
+    compacted: 0,
+    removedDirs: 0,
+    reclaimedBytes: 0,
+    next: hasMore ? (page.at(-1)?.id ?? null) : null,
+  };
+
+  for (const row of page) {
+    options.signal?.throwIfAborted();
+    result.inspected += 1;
+    if (!await isLinkedGitWorktree(row.cwd)) continue;
+    const relativePaths = await findRegenerableWorkspaceDirs(row.cwd, { signal: options.signal }).catch(() => []);
+    if (relativePaths.length === 0) continue;
+
+    try {
+      const outcome = await db.transaction(async tx => {
+        const acquired = await tx.execute<{ locked: boolean }>(sql`
+          select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${row.id}`}, 0)) as locked`);
+        if (!acquired[0]?.locked) return null;
+        const [fresh] = await tx.select().from(executionWorkspaces)
+          .where(and(eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, row.company_id)));
+        if (
+          !fresh
+          || !fresh.cwd
+          || fresh.closedAt !== null
+          || !["active", "idle", "in_review"].includes(fresh.status)
+          || !await isGitWorktreeCompactionSafe(tx, fresh, options.idleCutoff)
+        ) {
+          return null;
+        }
+        return removeWorkspaceDirsUnderPressure(fresh.cwd, relativePaths, {
+          dryRun: options.dryRun,
+          signal: options.signal,
+        });
+      });
+      if (outcome && outcome.removedPaths.length > 0) {
+        result.compacted += 1;
+        result.removedDirs += outcome.removedPaths.length;
+        result.reclaimedBytes += outcome.reclaimedBytes;
+        logger.info({
+          event: "execution_workspace.pressure_compaction",
+          executionWorkspaceId: row.id,
+          companyId: row.company_id,
+          dryRun: options.dryRun,
+          removedPaths: outcome.removedPaths,
+          reclaimedBytes: outcome.reclaimedBytes,
+        }, "Compacted regenerable directories in idle worktree under disk pressure");
+      }
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      logger.warn({ err: error, executionWorkspaceId: row.id }, "idle worktree pressure compaction skipped");
+    }
+  }
+  return result;
 }
 
 /** Read the disk watermark settings from the environment. */
@@ -567,6 +711,7 @@ export function readWorktreeDiskWatermarkConfig(defaultPath: string, env: NodeJS
     maxEvictionsPerSweep: Math.floor(number("PAPERCLIP_DISK_WATERMARK_MAX_EVICTIONS", defaults.maxEvictionsPerSweep, 1)),
     maxIdleEvictionsPerSweep: defaults.maxIdleEvictionsPerSweep,
     maxWipPerSweep: defaults.maxWipPerSweep,
+    dropIgnoredOnTerminalTooLarge: env.PAPERCLIP_DISK_WATERMARK_DROP_IGNORED_ON_TERMINAL_TOO_LARGE?.trim() !== "false",
   };
 }
 

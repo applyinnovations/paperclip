@@ -2,22 +2,23 @@ import { readRequiredQualityReview } from "../required-quality-review.js";
 import { pendingTaskRepository } from "../task-workspace-tools.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { eligibleIssueMonitorWait } from "../issue-monitors.js";
-import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { resolveNativeBlockerOwner } from "./blocker-owner.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
+import { assertNativeHumanBlockerRequest } from "./native-human-blocker-feedback.js";
 import { issueService } from "../issues.js";
 import { isConversation } from "../agent-conversations.js";
-import { completionReviewStageEntry } from "../issue-execution-policy.js";
+import { configuredReviewGuidance } from "./configured-review-guidance.js";
+import { completionReviewStageEntry, isActiveIntermediateExecutionStage, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
+import { executionStageDecisionByRun } from "./execution-stage-approval.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { assertCurrentWakeCommentsRead, NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ, NATIVE_CURRENT_WAKE_COMMENTS_UNREAD, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray } from "drizzle-orm";
 import {
   approvals,
   agents,
@@ -26,6 +27,7 @@ import {
   completionContracts,
   issueApprovals,
   issueThreadInteractions,
+  issueWorkProducts,
   issues,
   type Db,
 } from "@paperclipai/db";
@@ -44,7 +46,8 @@ const repositoryYieldCorrection = 'This task has a saved repository preparation 
 // Paperclip calls instead of resting the task blocked on a past stall.
 const paperclipServiceRecheckCorrection = "Paperclip answered this report, so its control plane is reachable now. Paperclip tool calls that did not return earlier were most likely delayed by a Paperclip restart or pause, and their results may have arrived since. Do not report this as a blocker. Re-read the current Paperclip state (for example read_document) before writing again; when a write is still needed, repeat it with the same idempotencyKey so it cannot apply twice. Then continue the task and report its real outcome. Report blocked only if a fresh Paperclip call fails now.";
 const configuredReviewStageCorrection =
-  "This task has a configured review stage with its own reviewer. Do not request a separate review. Report done once the work is complete and verified, without listing that review as remaining work or an attention request; Paperclip then starts the configured review, and the task stays in review until that reviewer decides.";
+  "This task has a configured review stage with its own reviewer. Do not request a separate review. Report done once the work is complete and verified, without listing that review as remaining work or an attention request. " +
+  configuredReviewGuidance;
 const PAPERCLIP_SERVICE_RECHECK_LIMIT = 1_000;
 const paperclipServiceRechecked = new Set<string>();
 
@@ -132,8 +135,6 @@ export async function nativeCompletionFeedback(
     if (!current || current.idempotencyKey !== result.continuation!.idempotencyKey)
       throw new Error("The published GitHub review wait is no longer authorized for this run. Reassess current task state without repeating the published review.");
   }
-  const acceptedHandoff = await assertNativeCaseHandoffResult(db, runId, issue.id, result);
-  if (acceptedHandoff) return "The persisted case handoff controls this turn. End the turn; the task remains open for its next agent.";
   const reviewContext = readNativeReviewAssignmentContext(run.contextSnapshot);
   if (reviewContext) {
     if (result.continuation?.kind === "monitor") throw new Error("Review-only runs cannot yield to a task monitor; resolve the assigned review or report its blocker.");
@@ -175,40 +176,64 @@ export async function nativeCompletionFeedback(
       throw new Error("A monitor wait requires a persisted, eligible monitor on this task. Call set_task_monitor for the current task, confirm its schedule, then report yielded with continuation.kind monitor.");
     }
   }
+  let dependencyReadinessPromise:
+    | ReturnType<ReturnType<typeof issueService>["getDependencyReadiness"]>
+    | undefined;
+  const getDependencyReadiness = () =>
+    (dependencyReadinessPromise ??= issueService(db).getDependencyReadiness(issue.id, db));
   if (result.reportedWorkDisposition === "blocked" && result.blocker?.owner.kind === "agent") {
-    // The saved owner must be the agent the report named, so it can be woken.
-    const owner = await resolveNativeBlockerOwner(db, { companyId: run.companyId, owner: result.blocker.owner });
-    if (owner.kind !== "agent") {
-      throw new Error(`blocker.owner names agent ${JSON.stringify(result.blocker.owner.name)}, which ${owner.kind === "unresolved" && owner.ambiguous ? "matches more than one agent" : "matches no agent"} in this company. Set blocker.owner.name to the owner's exact agent ID or full agent name, or use kind "user" for a person.`);
-    }
-    if (owner.agentId !== run.agentId) {
-      const handoff = await evaluateBlockerAgentHandoff(db, {
-        companyId: run.companyId,
-        issue,
-        runId: run.id,
-        actorAgentId: run.agentId,
-        responsibleUserId: run.responsibleUserId,
-        driverKind: run.driverKind,
-        contextSnapshot: run.contextSnapshot,
-        runnerProfileJson: run.runnerProfileJson,
-        targetAgentId: owner.agentId,
-        unblockAction: result.blocker.unblockAction,
-      });
-      if (!handoff.allowed) throw new Error(handoff.message);
+    // Dependency-gated blocks follow the execution prompt by naming the
+    // dependency's agent descriptively; the dependency edge owns the wake and
+    // keeps this task on its current assignee. Without a dependency edge,
+    // paperclip_block cannot reassign the task or wake another agent.
+    const readiness = await getDependencyReadiness();
+    if (readiness.unresolvedBlockerCount === 0) {
+      const owner = await resolveNativeBlockerOwner(db, { companyId: run.companyId, owner: result.blocker.owner });
+      if (owner.kind !== "agent") {
+        throw new Error(
+          `blocker.owner names agent ${JSON.stringify(result.blocker.owner.name)}, which ${owner.kind === "unresolved" && owner.ambiguous ? "matches more than one agent" : "matches no agent"} in this company. paperclip_block does not reassign this task or wake another agent: use create_task and set_dependencies to wait on another agent's work, reassign_task to hand off this task, or blocker.owner.kind "user" if a person must act.`,
+        );
+      }
+      if (owner.agentId !== run.agentId) {
+        throw new Error(
+          'paperclip_block does not reassign this task or wake another agent. To wait on another agent\'s prerequisite work and resume this task afterward, create or link a dependency task with create_task and set_dependencies, then call paperclip_block. To hand this task over to another agent, use reassign_task. If a person must decide or intervene, call paperclip_block with blocker.owner.kind "user".',
+        );
+      }
     }
   }
   const signals = normalizePrpResultSignals(result);
+  const reviewStageEntry = issue.executionState?.status !== "pending" && !isConversation(issue)
+    ? completionReviewStageEntry(issue, run.agentId) : { kind: "none" as const };
+  const reviewStage = reviewStageEntry.kind === "starts";
+  const workFinished = result.completionClaim.objectiveSatisfied &&
+    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
+  const hasFailedVerification = signals.verification.some(entry => entry.status === "failed");
+
+  const belongsToConfiguredReview = async () => {
+    if (!reviewStage) return false;
+    if (workFinished) return true;
+    const { currentStageId, currentParticipant } = reviewStageEntry.state;
+    const targetStage = normalizeIssueExecutionPolicy(issue.executionPolicy)?.stages.find(stage => stage.id === currentStageId);
+    if (targetStage?.requireReviewedSha || result.artifacts.some(artifact => artifact.kind === "pull_request")) return true;
+    const configuredStageAgentIds = new Set<string>();
+    for (const participant of [...(targetStage?.participants ?? []), currentParticipant]) {
+      if (participant?.type === "agent" && participant.agentId) configuredStageAgentIds.add(participant.agentId);
+    }
+    if (signals.actionableAttentionRequests.some(request => request.kind === "review" &&
+        request.ownerClass === "agent" && typeof request.targetAgentId === "string" &&
+        configuredStageAgentIds.has(request.targetAgentId))) return true;
+
+    const [pr] = await db.select({ id: issueWorkProducts.id }).from(issueWorkProducts).where(and(
+      eq(issueWorkProducts.companyId, run.companyId), eq(issueWorkProducts.issueId, issue.id),
+      eq(issueWorkProducts.type, "pull_request"), ne(issueWorkProducts.status, "archived"),
+    )).limit(1);
+    return Boolean(pr);
+  };
+
   if (
     result.reportedWorkDisposition === "done" &&
-    (!result.completionClaim.objectiveSatisfied ||
-      result.completionClaim.criteria.some(
-        (entry) => entry.status !== "satisfied",
-      ) ||
-      result.completionClaim.remainingWork.some(
-        (entry) => entry.blocksCompletion,
-      ) ||
-      signals.verification.some((entry) => entry.status === "failed") ||
-      signals.actionableAttentionRequests.length > 0)
+    (!workFinished || result.completionClaim.remainingWork.some(entry => entry.blocksCompletion) ||
+      hasFailedVerification || signals.actionableAttentionRequests.length > 0)
   ) {
     const toolAction = record(run.contextSnapshot?.toolAction);
     const failedActionChat = isConversation(issue) && issue.conversationAgentId === run.agentId &&
@@ -218,15 +243,11 @@ export async function nativeCompletionFeedback(
       !result.completionClaim.objectiveSatisfied && "completionClaim.objectiveSatisfied.false",
       result.completionClaim.criteria.some((entry) => entry.status !== "satisfied") && "completionClaim.criteria.unsatisfied",
       result.completionClaim.remainingWork.some((entry) => entry.blocksCompletion) && "completionClaim.remainingWork.blocksCompletion",
-      signals.verification.some((entry) => entry.status === "failed") && "verification.failed",
+      hasFailedVerification && "verification.failed",
       signals.actionableAttentionRequests.length > 0 && "attentionRequests.actionable",
     ].filter(Boolean).join(", ") : "";
-    if (result.completionClaim.objectiveSatisfied &&
-        result.completionClaim.criteria.every(entry => entry.status === "satisfied") &&
-        !signals.verification.some(entry => entry.status === "failed") &&
-        signals.actionableAttentionRequests.every(request => request.kind === "review") &&
-        issue.executionState?.status !== "pending" && !isConversation(issue) &&
-        completionReviewStageEntry(issue, run.agentId).kind === "starts") {
+    if (!hasFailedVerification && signals.actionableAttentionRequests.every(request => request.kind === "review") &&
+        await belongsToConfiguredReview()) {
       throw new Error(configuredReviewStageCorrection);
     }
     throw new Error(
@@ -241,8 +262,13 @@ export async function nativeCompletionFeedback(
     // itself. A finish report cannot record that decision, so accepting it
     // would leave the stage pending with nobody left to decide it.
     const stageType = typeof stage.currentStageType === "string" ? stage.currentStageType : "review";
+    // A later required stage owns completion, so `status: "done"` would be
+    // refused; the stage decision alone hands the task to that stage.
+    const approveInstruction = isActiveIntermediateExecutionStage(issue.executionPolicy, issue.executionState)
+      ? `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"decision":"approve","comment":"<your decision and the evidence you checked>"} (omit "status" because another required stage follows this one), then report this run with paperclip_finish. `
+      : `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"status":"done","comment":"<your decision and the evidence you checked>"}, then report this run with paperclip_finish. `;
     throw new Error(`You are the active ${stageType} participant on this task. A finish report does not record your ${stageType} decision, so this report was not accepted. ` +
-      `To approve, record the decision first with paperclip_call_api operationId "PATCH /api/issues/{id}" for this task and {"status":"done","comment":"<your decision and the evidence you checked>"}, then report this run with paperclip_finish. ` +
+      approveInstruction +
       "To request changes, or if you cannot decide, report the required changes or the concrete blocker with paperclip_block.");
   }
   if (["done", "cancelled"].includes(issue.status)) {
@@ -256,12 +282,24 @@ export async function nativeCompletionFeedback(
   })) {
     throw new Error("First-task proposal requires a persisted human decision before completing onboarding. The opening answer supplies scope, not approval. Present the proposal and keep this task in_review until the human accepts or rejects it; acknowledge a rejection without executing that work.");
   }
-  const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
-  const objective = typeof continuation?.objective === "string"
-    ? continuation.objective : [issue.title, issue.description].filter(Boolean).join("\n");
-  await validateNativeDeliverableEvidence(db, { companyId: run.companyId, issueId: issue.id, runId,
-    objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
-    enteringConfiguredReview: !isConversation(issue) && completionReviewStageEntry(issue, run.agentId).kind === "starts" }, result);
+  // A stage reviewer that already recorded its decision has delivered its
+  // review; the deliverable belongs to the implementer, and routing belongs to
+  // the stage owner or the next configured stage.
+  const recordedStageDecision = await executionStageDecisionByRun(db, run, issue);
+  if (recordedStageDecision && result.reportedWorkDisposition === "needs_review" &&
+      signals.actionableAttentionRequests.some(request => request.ownerClass === "human")) {
+    throw new Error(`Your ${recordedStageDecision.stageType} decision on this task is already recorded. ` +
+      "The configured execution policy now routes the task: the stage owner or the next review/approval stage decides what happens next, so do not request a separate human review or approval. " +
+      'Report this run with paperclip_finish using reportedWorkDisposition "done" and attentionRequests [], and describe the decision you recorded.');
+  }
+  if (!recordedStageDecision) {
+    const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
+    const objective = typeof continuation?.objective === "string"
+      ? continuation.objective : [issue.title, issue.description].filter(Boolean).join("\n");
+    await validateNativeDeliverableEvidence(db, { companyId: run.companyId, issueId: issue.id, runId,
+      objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts,
+      enteringConfiguredReview: reviewStage }, result);
+  }
   if (result.reportedWorkDisposition === "done") {
     const quality = await readRequiredQualityReview(db, issue);
     if (!quality.satisfied) throw new Error(`Required human quality review is incomplete: ${JSON.stringify(quality.missing)}. Read each existing review and preserve approved unchanged outputs. For missing or revised outputs call request_human_input with a concise confirmation payload.qualityReview:{key} (or item_verdicts items with qualityReview:{key}), payload.target with the exact current output, top-level resolverPolicy:human_only and continuationPolicy:wake_assignee, and payload.supersedeOnUserComment:false. Do not omit payload or its bindings after a validation error. Wait for its recorded response; do not report done, create a generic completion review, or treat plan acceptance/file presence as quality approval.`);
@@ -355,6 +393,10 @@ export async function nativeCompletionFeedback(
       }
     }
   }
+  await assertNativeHumanBlockerRequest(db, {
+    contextSnapshot: run.contextSnapshot,
+    companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId, conversationMode: isConversation(issue),
+  }, result);
   if (interaction) {
     if (interaction.dismissedAt) {
       return `Completion report accepted; a deferred authorization request remains in conversation history (${interaction.id}). Do not repeat a reminder, reopen the request, or ask the user to dismiss it again. Dismissal does not authorize the protected action. Continue independent work; retain the existing gate until an authorized decision is recorded. Do not claim the gated work is complete.`;
@@ -374,7 +416,7 @@ export async function nativeCompletionFeedback(
   if (issue.executionState?.status === "pending") {
     return `Completion report accepted; the task's configured review stage is still pending. Explain the required review on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }
-  const readiness = await issueService(db).getDependencyReadiness(issue.id, db);
+  const readiness = await getDependencyReadiness();
   if (readiness.unresolvedBlockerCount > 0) {
     return `Completion report accepted; this task still has unresolved dependencies. Explain the blockers on [this task](${await boardPath(db, run.companyId, `/issues/${issue.identifier ?? issue.id}`)}); do not say the task is done.`;
   }
@@ -430,18 +472,11 @@ export async function nativeCompletionFeedback(
   }
   // An approval request can be a governed action card, so only a review
   // request duplicates the configured stage.
-  const reviewStage = issue.executionState?.status !== "pending" && !isConversation(issue) &&
-    completionReviewStageEntry(issue, run.agentId).kind === "starts";
-  // Only a review of finished work belongs to the configured stage; a review
-  // needed before the work can continue keeps its own request path.
-  const workFinished = result.completionClaim.objectiveSatisfied &&
-    result.completionClaim.criteria.every(entry => entry.status === "satisfied");
-  if (reviewStage && workFinished && result.reportedWorkDisposition === "needs_review" &&
+  if (result.reportedWorkDisposition === "needs_review" &&
       (signals.actionableAttentionRequests.length === 0 ||
-        signals.actionableAttentionRequests.some(request => request.kind === "review"))) {
-    throw new Error(
-      configuredReviewStageCorrection,
-    );
+        signals.actionableAttentionRequests.some(request => request.kind === "review")) &&
+      await belongsToConfiguredReview()) {
+    throw new Error(configuredReviewStageCorrection);
   }
   if (
     result.reportedWorkDisposition === "needs_review" &&

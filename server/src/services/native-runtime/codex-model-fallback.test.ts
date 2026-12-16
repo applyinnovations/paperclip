@@ -36,6 +36,17 @@ describe("bounded Codex model fallback", () => {
     expect(compatibleCodexModel("gpt-6.2-astra", "0.170.0")).toBe("gpt-6.2-astra");
   });
 
+  it("falls back GPT-6.3-Astra to the newest compatible same-class model on older CLIs", () => {
+    expect(codexModelFallbackCandidates("gpt-6.3-astra")).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6-astra",
+      "gpt-5.6-sol",
+    ]);
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.170.0")).toBe("gpt-6.2-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.160.0")).toBe("gpt-6-astra");
+    expect(compatibleCodexModel("gpt-6.3-astra", "0.177.3")).toBe("gpt-6.3-astra");
+  });
+
   it.each([
     ["gpt-6.1-sol", "0.159.0"], ["gpt-6-sol", "0.157.0"], ["gpt-5.6-sol", "0.156.0"],
     ["team-model", "0.156.0"], [null, "0.156.0"], ["gpt-6.1-sol", null],

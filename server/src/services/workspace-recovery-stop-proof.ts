@@ -1,3 +1,4 @@
+import { isRetainedFileHold } from "./workspace-recovery-fallback-discovery.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -98,7 +99,7 @@ export async function rearmExhaustedStopProof(db: Db, input: WorkspaceRecoverySo
     const system = readSystemRecovery(action.evidence);
     if (!system || system.generationId !== observed.generationId || system.revision !== observed.revision
       || !isExhaustedStopProofWait(system) || system.sourceRunId !== run.id) return null;
-    if (!["active", "escalated"].includes(action.status)
+    if ((!["active", "escalated"].includes(action.status) && !isRetainedFileHold(action))
       || action.evidence.runId !== run.id || action.evidence.executionReconciliation || action.evidence.retainedSourceFallback) return null;
     // The agent is provably gone: its run ended and nothing still executes or
     // finalizes it. The new attempt still proves the sandbox stop itself.

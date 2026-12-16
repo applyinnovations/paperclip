@@ -22,6 +22,16 @@ vi.mock("../services/local-ai-browser-login.js", () => ({
     abort: browserLogin.abort,
   }),
 }));
+// Codex sign-ins are verified by the official client (`codex app-server`),
+// which test hosts do not carry. Only the isolated login directory may answer.
+const codexClient = vi.hoisted(() => ({ homes: [] as (string | undefined)[] }));
+vi.mock("@paperclipai/adapter-codex-local/server", async importOriginal => ({
+  ...await importOriginal<typeof import("@paperclipai/adapter-codex-local/server")>(),
+  fetchCodexRpcQuota: async (loginHome?: string) => {
+    codexClient.homes.push(loginHome);
+    return { windows: [], email: null, planType: "plus" };
+  },
+}));
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -121,7 +131,7 @@ it("isolates sign-in and refresh from the host, survives restart, and completes 
   const attempt = await login.start(companyId, owner, loginIntent());
   const directory = directoryFor(attempt.sessionId);
   expect(await localAiLoginService(db).start(companyId, owner, loginIntent())).toEqual(attempt);
-  expect(attempt.command).toBeUndefined();
+  expect(Object.keys(attempt).sort()).toEqual(["expiresAt", "sessionId"]);
   expect(await readFile(path.join(directory, "config.toml"), "utf8")).toContain('cli_auth_credentials_store = "file"');
   expect(await localAiLoginService(db).check(companyId, owner, loginIntent(), attempt.sessionId)).toEqual({
     status: "sign_in_required", authorizationUrl: "https://auth.openai.com/codex/device", code: "TEST-CODE",
@@ -134,7 +144,9 @@ it("isolates sign-in and refresh from the host, survives restart, and completes 
   await expect(login.complete(companyId, owner, attempt.sessionId, loginIntent())).rejects.toThrow("Finish browser sign-in");
   expect((await aiConnectionService(db).list(companyId, owner)).filter(c => c.provider === "openai")).toHaveLength(0);
   await writeFile(path.join(directory, "auth.json"), auth("independent-login"));
+  codexClient.homes.length = 0;
   expect(await login.check(companyId, owner, loginIntent(), attempt.sessionId)).toEqual({ status: "ready" });
+  expect(codexClient.homes).toEqual([directory]);
   expect((await aiConnectionService(db).list(companyId, owner)).filter(c => c.provider === "openai")).toHaveLength(0);
   await expect(login.check(companyId, "another-owner", loginIntent(), attempt.sessionId)).rejects.toThrow("not found");
   await expect(login.check(randomUUID(), owner, loginIntent(), attempt.sessionId)).rejects.toThrow("not found");

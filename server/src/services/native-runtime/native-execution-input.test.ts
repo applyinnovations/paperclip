@@ -22,12 +22,13 @@ describe("LCA-05 explicit native work mode", () => {
         provider: "codex",
         codexReasoningEffort: "high",
         codexWebSearch: "disabled",
+        codexCyberAccessProgram: "daybreakBlue",
         planningContext: workMode === "planning" ? { documentId: null, baseRevisionId: null, baseRevisionNumber: 0, markdown: "", sha256: "a".repeat(64), reviewContext: {} } : null,
         completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1", contract: { revision: "1", objective: "Deliver the requested work", criteria: [{ id: "output", requirement: "Deliver the requested work" }] } },
         runtimeContext: nativeRuntimeContextFixture(),
       });
       expect(input.task.workMode).toBe(workMode);
-      expect(input.provider).toMatchObject({ kind: "codex", reasoningEffort: "high", webSearch: "disabled" });
+      expect(input.provider).toMatchObject({ kind: "codex", reasoningEffort: "high", webSearch: "disabled", cyberAccessProgram: "daybreakBlue" });
       expect(input.executionMode).toBe(workMode === "planning" ? "plan" : "default");
       expect(input.task.title).toBe(text);
     }
@@ -49,6 +50,27 @@ describe("LCA-05 explicit native work mode", () => {
     });
     expect(input).toMatchObject({ task: { workMode }, executionMode: workMode === "planning" ? "plan" : "default", planningContext });
     expect(buildNativeModelEnvelope(input)).toMatchObject({ task: { workMode }, executionMode: workMode === "planning" ? "plan" : "default", planningContext });
+  });
+});
+
+describe("native stalled dependency guidance", () => {
+  it.each([
+    ["issue_blocker_stalled", "board", "active", true],
+    ["issue_blocker_stalled", "agent", "escalated", true],
+    ["issue_blocker_stalled", "agent", "active", false],
+    ["issue_assigned", "board", "active", false],
+  ] as const)("routes %s with %s/%s recovery", (reason, ownerType, status, upstream) => {
+    const issue = { id: "issue-1", title: "Release", identifier: "QA-1", description: null, workMode: "standard" };
+    const { task } = buildNativeExecutionInput({
+      companyId: "company-1", runId: "run-1", agentId: "agent-1", issue, taskPrompt: "Release the build.",
+      workspace: { id: "workspace-1", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: null, provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: "contract-1", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Release", criteria: [{ id: "output", requirement: "Release" }] } },
+      wakePayload: { reason, issue, blockerStall: { stalledIssueId: "build", relation: "blocker", recoveryAction: { ownerType, status } } },
+    });
+    expect(task.prompt.includes("Before reporting a human-owned blocker, save the exact question or choices")).toBe(!upstream);
+    if (upstream) expect(task.prompt).toContain("Do not call request_human_input to duplicate");
   });
 });
 
@@ -460,7 +482,7 @@ describe("native execution input external-chat framing", () => {
         "Paperclip owns recovery navigation for unavailable GitHub attachments",
       );
       expect(input.task.prompt).toContain(
-        "after an accepted response, only when the current source remains authorized and a safe configured Board URL is available",
+        "after an accepted response, only when the current source remains authorized and a safe configured Paperclip URL is available",
       );
       expect(input.task.prompt).toContain(
         "A task URL missing from your prompt or tool results is not evidence that no task link can be provided",
@@ -595,6 +617,44 @@ describe("follow-up context size", () => {
     expect(JSON.stringify(contract)).not.toContain(oldBody);
     expect(JSON.stringify(contract)).not.toContain(answerText);
     expect(resumed.length + JSON.stringify(contract).length).toBeLessThan(fresh.length);
+  });
+
+  it("bounds a long continuation to fit one runner turn and names the complete read", () => {
+    const issueId = "20000000-0000-4000-8000-000000000002";
+    const messages = Array.from({ length: 140 }, (_, index) => ({
+      id: `m-${index}`, body: `Message ${index} ${"x".repeat(1_200)}`, authorType: "user", authorId: "board",
+      createdAt: "2026-09-17T00:00:00Z", updatedAt: "2026-09-17T00:00:00Z", deleted: false, sourceTrust: null,
+    }));
+    const completedActions = Array.from({ length: 160 }, (_, index) => ({
+      runId: "previous-run", receiptId: `r-${index}`, operationId: "write_document", result: { body: "y".repeat(2_000) },
+    }));
+    const continuation: ExecutionContinuationEnvelope = {
+      version: 1, companyId: "10000000-0000-4000-8000-000000000001", issueId, objective: "Continue",
+      trigger: { reason: "issue_blockers_resolved", interactionId: null, sourceRunId: null },
+      originCommentIds: ["m-0"], messages, completedActions,
+      interactionOutcomes: [], completedWork: null, unresolvedInteractionIds: [],
+      coverage: { kind: "full_task_history", throughCommentId: "m-139", summaryThroughCommentId: null },
+    };
+    expect(Buffer.byteLength(JSON.stringify(continuation))).toBeGreaterThan(510 * 1024);
+    const input = buildNativeExecutionInput({
+      companyId: "10000000-0000-4000-8000-000000000001",
+      runId: "50000000-0000-4000-8000-000000000005",
+      agentId: "30000000-0000-4000-8000-000000000003",
+      issue: { id: issueId, identifier: "QA-1", title: "Long task", description: null, workMode: "standard" },
+      taskPrompt: "Continue the long task.",
+      wakePayload: { reason: "issue_blockers_resolved", issue: { id: issueId }, executionContinuation: continuation },
+      workspace: { id: "40000000-0000-4000-8000-000000000004", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: null, provider: "codex", resumedSession: false, model: "gpt-5.6-sol",
+      completionContract: {
+        id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Continue the long task", criteria: [{ id: "objective", requirement: "Continue" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    expect(Buffer.byteLength(input.task.prompt)).toBeLessThan(250_000);
+    expect(input.task.prompt).toContain("m-0");
+    expect(input.task.prompt).toContain("m-139");
+    expect(input.task.prompt).toContain("get_task_context with view=full");
   });
 });
 

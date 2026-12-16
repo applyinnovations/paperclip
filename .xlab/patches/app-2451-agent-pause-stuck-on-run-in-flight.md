@@ -3,6 +3,7 @@
 - Branch: `APP-2451-agent-pause-never-completes-for-agents-with-a-run-in-flight-retries-silently-for-hours-and-blocks-resume` ([#243](https://github.com/applyinnovations/paperclip/pull/243))
 - Upstream status: Not yet offered; generic, to be offered upstream after merge
 - Disposition: upstream-pr
+- Review-by: 2027-03-14
 
 Lifecycle and placement: this is a generic bug fix in upstream's own agent
 lifecycle module, and nothing in it is xlab-specific. Any Paperclip install
@@ -21,8 +22,8 @@ blocker classification in the existing return paths of
 `agentExecutionsHaveStopped`. Plugins run as lifecycle steps and cannot change
 how the worker defers them. A wrapper would have to duplicate those
 functions. The new behaviour adds no config flag, because it is a fix, not an
-option. Extends `app-400-pausing-and-stranded-queued-runs.md` and
-`unblock-pausing-cancelled-preparing-runs.md`.
+option. Extends `app-400-pausing-and-stranded-queued-runs.md` (which also holds the
+folded `unblock-pausing-cancelled-preparing-runs` record).
 
 A pause whose Stop could not be confirmed (an agent with a run in flight)
 returned `pending` from the host step on every attempt. The worker deferred it

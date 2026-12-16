@@ -1,3 +1,4 @@
+import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
@@ -14,11 +15,12 @@ import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-wor
 import { environmentService } from "../environments.js";
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization } from "../native-runtime/native-plugin-workspace-finalization.js";
+import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { drainRunPreparationPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { parseNativeSessionGoalControl } from "./scheduling.js";
 import { configuredRunMcpServers } from "../run-mcp-servers.js";
-import { resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
+import { findRunMcpUnavailableError, resolveRunMcpServersAtRunStart } from "../run-mcp-availability.js";
 import { isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import {
   PAPERCLIP_WAKE_PAYLOAD_KEY,
@@ -46,6 +48,7 @@ import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
 import { restoreNativeWorkspaceBestEffort } from "../native-runtime/native-workspace-best-effort.js";
 import {
+  isWorkspaceFinalizationHoldDeadlineError,
   withNativeWorkspaceFinalizationOwnership,
   NativeWorkspaceFinalizationBusyError,
   NativeWorkspaceFinalizationOwnershipLostError,
@@ -117,6 +120,31 @@ import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 
+const MANAGED_AI_HOME_ENV_KEYS = ["CODEX_HOME", "GROK_HOME", "GEMINI_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME"] as const;
+
+export function resolveManagedAiCredentialHome(
+  managedAiRuntime: Pick<NonNullable<HeartbeatRuntimeExecutionInput["config"]["managedAiRuntime"]>, "config"> & { home?: unknown } | undefined,
+  provider?: NativeExecutionInput["provider"],
+): string | undefined {
+  if (!managedAiRuntime) return undefined;
+  const env = parseObject(managedAiRuntime.config?.env);
+  const preferredKey = provider?.kind === "acpx" && provider.agent === "grok"
+    ? "GROK_HOME"
+    : provider?.kind === "acpx" && provider.agent === "antigravity"
+      ? "GEMINI_HOME"
+      : "CODEX_HOME";
+  const preferred = env[preferredKey];
+  if (typeof preferred === "string" && preferred.trim()) return preferred;
+  if (typeof managedAiRuntime.home === "string" && managedAiRuntime.home.trim()) {
+    return path.join(managedAiRuntime.home, "provider");
+  }
+  for (const key of MANAGED_AI_HOME_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return undefined;
+}
+
 type Selection = HeartbeatRuntimeSelectionInput;
 type Selected = Extract<HeartbeatRuntimeSelectionResult, { selected: true }>;
 type NativeSessionInput = Parameters<typeof executePaperclipNativeSession>[0];
@@ -155,6 +183,8 @@ export interface HeartbeatRuntimeExecutionInput {
   config: Pick<Selection["config"], "runtimeConfig" | "resolvedConfig" | "managedAiRuntime"> & {
     resolvedInstanceSettings: { experimental: Pick<Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>, "enableWorkspaceBranchReconcileForward" | "enableWorkspaceDirtyQuarantineRepair"> };
     configuredTaskEnvironment: Parameters<typeof configuredEnvironmentProjection>[0];
+    /** Sandbox-verified XDG_CACHE_HOME (container cache volume or workspace fallback). */
+    sandboxTargetXdgCacheHome?: string;
     /** Names of configured entries resolved from secrets; values never leave the projection. */
     secretKeys?: ReadonlySet<string>;
     adapterEnv: Parameters<typeof buildNativeProviderEnvironment>[0];
@@ -213,6 +243,7 @@ export interface HeartbeatRuntimeExecutionInput {
   effects: {
     onUsageCaptureReady: (persistFailure: () => Promise<void>) => void;
     onNativeDispatchStarted: () => void;
+    onTaskSessionPublicationReady: (context: NativeTaskSessionPublicationContext | undefined) => void;
     onLegacyAdapterEntered: () => void;
     onWorkspaceRestoreFailure: (evidence: Record<string, unknown>) => void;
     onProviderResourceDisposition: (disposition: ProviderResourceDisposition) => void;
@@ -586,6 +617,23 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
       }
       const nativeMcpServer = nativeMcpServers[0] ?? null;
+      // Operator run-MCP servers (grafana, kubernetes) for an allowlisted
+      // agent (APP-4823). As for legacy adapters, they are reached through
+      // /api/run-mcp with a run JWT and each is proven to answer before any
+      // agent work. Here the server is the MCP client: the JWT stays on the
+      // server and the tools reach the provider through the tool authority.
+      const nativeRunMcpServers = await measureRunPhase("execution.run_mcp_probe", () => resolveRunMcpServersAtRunStart({
+        servers: configuredRunMcpServers(), runId: run.id, agentId: agent.id, companyId: agent.companyId,
+        agentUrlKey: deriveAgentUrlKey(agent.name, agent.id),
+        runToken: createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id, run.responsibleUserId, localAgentJwtScope),
+        apiBaseUrl: configuredPaperclipApiBaseUrl(), onLog, signal: executionControl.controller.signal,
+      }).catch((error: unknown) => {
+        // A restarted server reattaching a run that already did work does not
+        // fail it here: the run goes on without these tools. Each server was
+        // already logged and counted as unavailable.
+        if (!runOptions.nativeRestartRecovery || !findRunMcpUnavailableError(error)) throw error;
+        return [];
+      }));
       let sessionGoalControl = parseNativeSessionGoalControl(
         context.runnerGoalControl,
       );
@@ -622,6 +670,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             ),
           }
         : undefined;
+      input.effects.onTaskSessionPublicationReady(taskSessionPublication);
       const nativeDispatchAtMs = Date.now();
       const runCreatedAtMs = run.createdAt.getTime();
       const runStartedAtMs = (run.startedAt ?? run.createdAt).getTime();
@@ -663,11 +712,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             return executePaperclipNativeSession({
-              casesEnabled: context.paperclipCasesEnabled === true,
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
               db,
               execution: nativeExecution,
               observability,
+              runMcpServers: nativeRunMcpServers,
               getFreshSessionHandoff: getNativeFreshSessionHandoff,
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
@@ -733,7 +782,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               ...(managedAiRuntime && "accountEmail" in managedAiRuntime && typeof managedAiRuntime.accountEmail === "string"
                 ? { managedAiAccountEmail: managedAiRuntime.accountEmail } : {}),
               managedAiCredentialWriteback: managedAiRuntime?.credentialWriteback,
-              managedAiCredentialHome: managedAiRuntime ? String((managedAiRuntime.config.env as Record<string, unknown>).CODEX_HOME) : undefined,
+              managedAiCredentialHome: resolveManagedAiCredentialHome(managedAiRuntime, nativeExecution.provider),
               outputSecrets: [...identityRedactor.secretSources, ...observabilitySecretValues(observability)],
               dotWorkspaceRoot: nativeExecution.provider.kind === "openai_dot" && resolvedConfig.dotWorkspaceAccess === true ? executionWorkspace.cwd : undefined,
               runnerEnvironment: {
@@ -764,6 +813,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               },
               onTaskDispatched: markDispatchStarted,
               runnerExecutionTarget: executionTarget,
+              ...(input.config.sandboxTargetXdgCacheHome ? { sandboxTargetXdgCacheHome: input.config.sandboxTargetXdgCacheHome } : {}),
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
@@ -1145,7 +1195,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       throw adapterErr;
     }
     if (adapterErr instanceof NativeWorkspaceFinalizationBusyError
-      || adapterErr instanceof NativeWorkspaceFinalizationOwnershipLostError) {
+      || (adapterErr instanceof NativeWorkspaceFinalizationOwnershipLostError
+        && !isWorkspaceFinalizationHoldDeadlineError(adapterErr))) {
       input.effects.onNativeWorkspaceFinalizeScheduled();
       throw adapterErr;
     }
@@ -1230,10 +1281,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 rows[0]?.resultId === null,
             )
         : false;
+    const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
+    if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
     if (nativeResumeScheduled) {
       input.effects.onNativeSessionResumeScheduled();
-      const failedAttachment = describeFailedAttachment(adapterErr instanceof Error ? adapterErr.message : null);
-      if (failedAttachment) await Promise.resolve(onLog("stderr", `[paperclip] ${failedAttachment}\n`)).catch(() => undefined);
       throw new NativeSessionResumeScheduledError(adapterErr);
     }
     // Adapter (or its restore finally) threw — or the finalize record
@@ -1292,47 +1343,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // failed branch or plugin workspace check keeps the failure path.
     if (adapterFinalizeOutcome !== "succeeded") { settleAcceptedResult = false; acceptedResult = null; }
     if (nativeRuntimeResolution.kind === "native") {
-      const proposedResult = await db
-        .select({ resultId: nativeRunFinalizations.resultId })
-        .from(nativeRunFinalizations)
-        .where(eq(nativeRunFinalizations.runId, run.id))
-        .limit(1)
-        .then((rows) => rows[0]?.resultId ?? null);
-      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || pluginWorkspacePlacementFailed ||
-          (pluginWorkspaceFinalizationPlan?.kind === "finalize" && pluginWorkspaceFinalizationPlan.taskLease))) {
-        const workspaceFailureMessage =
-          adapterErr instanceof Error ? adapterErr.message : "";
-        const unrecoverable =
-          workspaceFailureMessage ===
-            "workspace_sync_out_unrecoverable" ||
-          workspaceFailureMessage.includes("daytona_sandbox_not_found");
-        const failure = await recordNativeFinalizationFailure({
-          db,
-          runId: run.id,
-          error: new Error(
-            unrecoverable
-              ? "native_workspace_sync_out_unrecoverable"
-              : "native_workspace_sync_out_failed",
-          ),
-          projectRunStatus: true,
-          failureScope: "workspace",
-          permanent: unrecoverable,
-          failureCause: postResultFailure
-            ? `native_post_result_failure: category=${postResultFailure.category}`
-            : remoteWorkspaceFailureCause(adapterErr),
-        });
-        input.effects.onNativeWorkspaceFinalizeScheduled();
-        throw new NativeWorkspaceFinalizeScheduledError(
-          adapterErr,
-          failure.phase === "terminal_failure",
-          unrecoverable
-            ? "workspace_sync_out_unrecoverable"
-            : "workspace_sync_out_failed",
-        );
-      }
       if (settleAcceptedResult && acceptedResult) {
-        // Finalize exactly as a returned result would, then let the ordinary
-        // completion path settle the run, session, accounting and agent.
         await onLog("stderr", "[paperclip] runner settlement was incomplete after the result was accepted; finalizing the accepted result\n")
           .catch(() => undefined);
         try {
@@ -1347,6 +1358,61 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           );
         }
         return { dispatched: true, adapterResult: acceptedResult };
+      }
+      const proposedResult = await db
+        .select({ resultId: nativeRunFinalizations.resultId })
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, run.id))
+        .limit(1)
+        .then((rows) => rows[0]?.resultId ?? null);
+      const runnerTaskWorkspaceOwner = persistedExecutionWorkspace?.metadata?.runnerTaskWorkspaceOwner;
+      const usesPluginWorkspaceFinalization =
+        persistedExecutionWorkspace?.providerType === "plugin" ||
+        pluginWorkspacePlacementFailed ||
+        pluginWorkspaceFinalizationPlan !== undefined ||
+        (persistedExecutionWorkspace?.providerType === "adapter_managed" &&
+          Boolean(
+            runnerTaskWorkspaceOwner &&
+              typeof runnerTaskWorkspaceOwner === "object" &&
+              !Array.isArray(runnerTaskWorkspaceOwner),
+          ));
+      if (proposedResult && (nativeWorkspaceSync || remoteWorkspaceAuthority || usesPluginWorkspaceFinalization)) {
+        const workspaceFailureMessage =
+          adapterErr instanceof Error ? adapterErr.message : "";
+        const pluginRepair =
+          workspaceFailureMessage === "plugin_workspace_branch_mismatch" ||
+          workspaceFailureMessage === "plugin_workspace_owner_mismatch";
+        const unrecoverable =
+          workspaceFailureMessage ===
+            "workspace_sync_out_unrecoverable" ||
+          workspaceFailureMessage.includes("daytona_sandbox_not_found");
+        const failure = await recordNativeFinalizationFailure({
+          db,
+          runId: run.id,
+          error: new Error(
+            pluginRepair
+              ? `native_${workspaceFailureMessage}`
+              : unrecoverable
+                ? "native_workspace_sync_out_unrecoverable"
+                : "native_workspace_sync_out_failed",
+          ),
+          projectRunStatus: true,
+          failureScope: "workspace",
+          permanent: unrecoverable,
+          failureCause: postResultFailure
+            ? `native_post_result_failure: category=${postResultFailure.category}`
+            : isWorkspaceFinalizationHoldDeadlineError(adapterErr)
+              ? "workspace_lock_lease_lost:hold_deadline"
+              : remoteWorkspaceFailureCause(adapterErr),
+        });
+        input.effects.onNativeWorkspaceFinalizeScheduled();
+        throw new NativeWorkspaceFinalizeScheduledError(
+          adapterErr,
+          failure.phase === "terminal_failure",
+          unrecoverable
+            ? "workspace_sync_out_unrecoverable"
+            : "workspace_sync_out_failed",
+        );
       }
       if (proposedResult) {
         try {

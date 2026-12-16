@@ -2,7 +2,7 @@ import pino from "pino";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
-import { HTTP_LOG_REDACT_PATHS } from "./http-log-redaction.js";
+import { HTTP_LOG_REDACT_PATHS, redactCredentialHeaders, sanitizeRunIdHeaderForLog } from "./http-log-redaction.js";
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
@@ -17,6 +17,12 @@ import {
   redactSensitive,
   stripSecretBearingUrlParts,
 } from "./redact-sensitive.js";
+import {
+  sanitizeLogErrorContext,
+  sanitizeLogErrorText,
+  serializeLogError,
+} from "./error-serializer.js";
+import { responseLogErrorCode } from "./http-log-error-code.js";
 
 const sharedOpts = {
   translateTime: "SYS:HH:MM:ss",
@@ -72,11 +78,19 @@ export const logger = isProduction
   ? pino({
       level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "info",
       redact: [...HTTP_LOG_REDACT_PATHS],
+      serializers: {
+        err: serializeLogError,
+        error: serializeLogError,
+      },
     })
   : pino(
       {
         level: process.env.PAPERCLIP_LOG_LEVEL?.trim() || "debug",
         redact: [...HTTP_LOG_REDACT_PATHS],
+        serializers: {
+          err: serializeLogError,
+          error: serializeLogError,
+        },
       },
       prettyTransport(),
     );
@@ -122,6 +136,19 @@ function requestLogUrl(req: {
     : stripSecretBearingUrlParts(typeof req.url === "string" ? req.url : "");
 }
 
+/**
+ * Failed-request diagnostics record the shape of the body, not its contents:
+ * the top-level field names only. Issue titles, comment and document bodies
+ * and other free text never reach the access log, while the field names still
+ * show what the caller sent. Non-object bodies (arrays, buffers, raw text)
+ * have no useful shape and are omitted.
+ */
+function requestBodyKeys(body: unknown): string[] | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body) || Buffer.isBuffer(body)) return undefined;
+  const keys = Object.keys(body);
+  return keys.length > 0 ? keys : undefined;
+}
+
 function abortedRequestMessage(req: IncomingMessage, res: ServerResponse) {
   if (!req.readableAborted && res.writableFinished) return null;
   return `${req.method} ${requestLogUrl(req)} — request aborted${res.headersSent ? " during response" : " before response"}`;
@@ -131,6 +158,7 @@ export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
     serializers: {
+      err: serializeLogError,
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
@@ -158,11 +186,11 @@ export function createHttpLogger(baseLogger: Logger) {
         const headers = req.headers as Record<string, unknown> | undefined;
         return {
           ...req,
-          ...(headers ? { headers: {
-            ...headers,
+          ...(headers ? { headers: sanitizeRunIdHeaderForLog({
+            ...redactCredentialHeaders(headers),
             ...Object.fromEntries(["referer", "referrer"].filter(key => typeof headers[key] === "string")
               .map(key => [key, stripSecretBearingUrlParts(headers[key] as string)])),
-          } } : {}),
+          }) } : {}),
           url:
             typeof req.url === "string"
               ? stripSecretBearingUrlParts(req.url)
@@ -184,7 +212,9 @@ export function createHttpLogger(baseLogger: Logger) {
         // same content-free contract on both sides of a webhook request.
         return res.raw?.req && (isPrivateWebhook(res.raw.req) || isPrivateMuseHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(res.raw.req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(res.raw.req)))
           ? { statusCode: res.statusCode }
-          : res;
+          : res.headers && typeof res.headers === "object"
+            ? { ...res, headers: redactCredentialHeaders(res.headers as Record<string, unknown>), ...responseLogErrorCode(res.raw) }
+            : { ...res, ...responseLogErrorCode(res.raw) };
       },
     },
     customLogLevel(_req, res, err) {
@@ -208,11 +238,12 @@ export function createHttpLogger(baseLogger: Logger) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
       const ctx = (res as any).__errorContext;
-      const errMsg =
+      const rawErrMsg =
         ctx?.error?.message ||
         err?.message ||
         (res as any).err?.message ||
         "unknown error";
+      const errMsg = typeof rawErrMsg === "string" ? sanitizeLogErrorText(rawErrMsg) : "unknown error";
       return `${req.method} ${stripSecretBearingUrlParts(req.url ?? "")} ${res.statusCode} — ${errMsg}`;
     },
     customErrorObject(req, _res, _err, value) {
@@ -255,14 +286,19 @@ export function createHttpLogger(baseLogger: Logger) {
             req.method,
             requestClassificationUrl(req),
           );
+          const reqBodyKeys = toolCall ? undefined : requestBodyKeys(ctx.reqBody);
           return {
             // Provider SDK and validation errors sometimes echo the supplied
             // credential in their prose. Keep only a non-sensitive type marker
-            // for setup routes; the status, route, and redacted body remain.
+            // for setup routes; the status, route, and body field names remain.
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
-              : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+              : sanitizeLogErrorContext(ctx.error),
+            ...(toolCall
+              ? { reqBody: "[REDACTED]" }
+              : reqBodyKeys
+                ? { reqBodyKeys }
+                : {}),
             reqParams: redactSensitive(ctx.reqParams),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
@@ -271,8 +307,9 @@ export function createHttpLogger(baseLogger: Logger) {
         const { body, params } = req as any;
         if (toolCall) {
           props.reqBody = "[REDACTED]";
-        } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
-          props.reqBody = redactSensitive(body);
+        } else {
+          const reqBodyKeys = requestBodyKeys(body);
+          if (reqBodyKeys) props.reqBodyKeys = reqBodyKeys;
         }
         if (
           params &&
@@ -283,6 +320,10 @@ export function createHttpLogger(baseLogger: Logger) {
         }
         if ((req as any).route?.path) {
           props.routePath = (req as any).route.path;
+        }
+        const clientErrorReason = (res as any).__clientErrorReason;
+        if (clientErrorReason && typeof clientErrorReason === "object") {
+          props.errorReason = redactSensitive(clientErrorReason);
         }
         return props;
       }

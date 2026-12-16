@@ -26,10 +26,12 @@ import {
   logActivity,
   secretService,
 } from "../services/index.js";
+import { sortApprovalsForList } from "../services/approvals.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { approvalReadSqlCondition, canActorReadApproval, issueReadSqlCondition } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 import {
@@ -311,6 +313,10 @@ export function approvalRoutes(
     try {
       const stageRef = parseIssueExecutionStageApprovalId(id);
       if (stageRef) {
+        if (!isUuidShaped(stageRef.issueId)) {
+          res.status(404).json({ error: "Approval not found" });
+          return;
+        }
         const readCondition = await issueReadSqlCondition(db, req.actor);
         const projected = await getPendingExecutionStageApproval(
           db,
@@ -327,7 +333,7 @@ export function approvalRoutes(
         next();
         return;
       }
-      if (!(await canActorReadApproval(db, req.actor, id))) {
+      if (!isUuidShaped(id) || !(await canActorReadApproval(db, req.actor, id))) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
@@ -416,7 +422,8 @@ export function approvalRoutes(
           })
         : Promise.resolve([]),
     ]);
-    res.json([...storedApprovals, ...stageApprovals].map((approval) => redactApprovalPayload(approval)));
+    const combined = sortApprovalsForList([...storedApprovals, ...stageApprovals], status);
+    res.json(combined.map((approval) => redactApprovalPayload(approval)));
   });
 
   router.get("/approvals/:id", async (req, res) => {
@@ -766,7 +773,7 @@ export function approvalRoutes(
       return;
     }
     if (!req.actor.userId) {
-      res.status(403).json({ error: "Board user context required" });
+      res.status(403).json({ error: "User context required" });
       return;
     }
     const { approval } = await cancelApprovalAndNotify({

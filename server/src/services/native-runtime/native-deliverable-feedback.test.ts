@@ -72,6 +72,25 @@ describe("explicit file output requirements", () => {
     "Save the summary of the log as the file is called ledger.csv.",
     "Save the summary of the log as the file is currently titled ledger.csv.",
     "Save the summary of the log as the file is actually named ledger.csv.",
+    "Build a CSV file with the totals.",
+    "Create a report file with the totals.",
+    "Build the report file and attach it.",
+    "Create a build pipeline config file.",
+    "Export the build log as a file.",
+    "Create a single file with the results.",
+    "Write a multi-file summary as report.pdf.",
+    "Close the build issue, then create a report file.",
+    "Close the build issue — then create a report file.",
+    // APP-7606: imperative or agent-addressed purpose clauses still request a file.
+    "Run the script to write report.json.",
+    "Please write proof.json.",
+    "Generate report.json and attach it.",
+    "Run the script to generate report.csv and attach it.",
+    "Please create out.json.",
+    "Use the service that requires auth to generate report.json.",
+    "The board needs you to write report.json.",
+    "This task requires the agent to write report.json.",
+    "The pipeline requires a token; write manifest.json with the result.",
   ])("recognizes an explicit output request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
@@ -151,8 +170,51 @@ describe("explicit file output requirements", () => {
     "Save this issue's document exactly as the files are.",
     "Save this issue's document exactly as the file actually reads.",
     "Save this issue's document exactly as the file really reads.",
+    // APP-6805: noun-modifier "build", hyphenated "N-file" and dash clause breaks.
+    "Close/cancel superseded build issue [APP-3537](/APP/issues/APP-3537) (`3fbc26f8-208c-49a2-b0fc-b55c4f80e462`) — its full 8-file `.ci/` CI pnpm-store restore & fast-install change (`acme/app#300`) has already landed on `main` via `acme/app#353` and is live in Tekton CI.",
+    "Close/cancel superseded build issue APP-3537 (...) — its full 8-file .ci/ CI pnpm-store restore & fast-install change (acme/app#300) has already landed on main via acme/app#353 and is live in Tekton CI.",
+    "Close the superseded build issue that touched a single file.",
+    "Rerun the build pipeline that failed in one file.",
+    "Retry the build-job that dropped an attachment.",
+    "Prepare the multi-file refactor PR.",
+    "Make the single-file fix and push it.",
+    "Prepare the release notes — the CSV export already landed.",
+    "Prepare the release notes – the CSV export already landed.",
+    // APP-7606: a tool/script/service described as needing something "to write <file>".
+    "`scripts/bump_image.py app <image>` in deployments needs `skopeo inspect` on that digest to write proof.json, but the runtime gets `denied: unsupported credentials` from the registry (skopeo is only available via nix shell).",
+    "The pipeline requires X to generate manifest.json.",
+    "The service uses Y to write state.json.",
+    "The release job runs the bump script to write image-proof.json.",
+    "The script depends on skopeo to create digest.json and write proof.json.",
+    "The CLI calls the registry API to produce manifest.json.",
   ])("does not require a file for a text or source-review request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
+  });
+
+  it("does not require a file for the APP-6796 coordination brief", () => {
+    const brief = [
+      "Close/cancel superseded build issue [APP-3537](/APP/issues/APP-3537) (`3fbc26f8-208c-49a2-b0fc-b55c4f80e462`) — its full 8-file `.ci/` CI pnpm-store restore & fast-install change (`acme/app#300`) has already landed on `main` via `acme/app#353` and is live in Tekton CI.",
+      "",
+      "### Verified evidence (2026-12-14)",
+      "- **Commit & all 8 files verified on `origin/main` (`71bcf4b73`):** Commit `75e997010` (`ci(APP-3537): install like dev.sh after the niks3 pnpm store restore (#300)`, 8 files, `+260/-52`) is an ancestor of `origin/main`.",
+      "- **Pin-freshness follow-up already tracked separately:** The stale `.ci/pnpm-deps.json` pin causing `restore=fallback` is actively tracked in [APP-6685](/APP/issues/APP-6685).",
+      "",
+      "### Action",
+      "1. Confirm `APP-3537` has no active run and cancel it with a brief closing reason referencing `#353`.",
+      "2. Mark this Delivery coordination issue `done`.",
+    ].join("\n");
+    expect(explicitlyRequestsFileOutput(brief)).toBe(false);
+  });
+
+  it("does not require a file for the APP-7406 escalation brief", () => {
+    const brief = [
+      "Escalate the blocked image promotion to the platform owner.",
+      "",
+      "`scripts/bump_image.py app <image>` in deployments needs `skopeo inspect` on that digest to write app-image-proof.json, but the Release Manager runtime gets `denied: unsupported credentials` from the registry (skopeo is only available via nix shell).",
+      "",
+      "Coordinate the credential fix and mark this issue `done` once the owner has picked it up.",
+    ].join("\n");
+    expect(explicitlyRequestsFileOutput(brief)).toBe(false);
   });
 });
 

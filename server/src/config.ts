@@ -105,10 +105,17 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
+  nativeCheckpointRetentionHours: number;
   nativeRunnerEvidenceRetentionDays: number;
+  /** Days after which finished runs' bulky payload columns are slimmed; 0 disables. */
+  heartbeatRunRetentionDays: number;
   nativeWorkspaceSyncRetentionEnabled: boolean;
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
+  /** Days after which eligible finished runs' non-essential `heartbeat_run_events` rows are pruned; 0 disables. */
+  heartbeatRunEventRetentionDays: number;
+  /** Hours after which high-volume streaming/tool `heartbeat_run_events` rows are pruned early; 0 disables. */
+  heartbeatRunEventVerboseRetentionHours: number;
   gitRestorePointRetentionDays: number;
   gitRestorePointsEnabled: boolean;
   gitRestorePointTerminalDelayDays: number;
@@ -349,8 +356,17 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const skillVersionRetentionKeepNewest = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_KEEP", 0);
   const skillVersionRetentionGraceMinutes = nonNegativeIntegerEnv("PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES", 60);
   const nativeHarnessBackupExpirationDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS", 7));
+  const nativeCheckpointRetentionHours = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_RETENTION_HOURS", 6));
   const nativeRunnerEvidenceRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_RUNNER_EVIDENCE_RETENTION_DAYS", 7));
+  // Finished runs keep their excerpts, rendered context and output copies
+  // only this many days; then heartbeat-run-retention slims them. 0 disables.
+  const heartbeatRunRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_RETENTION_DAYS", 7);
   const nativeWorkspaceSyncRetentionDays = Math.max(1, nonNegativeIntegerEnv("PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DAYS", 7));
+  // Finished runs keep non-essential `heartbeat_run_events` rows only this many
+  // days (and high-volume streaming/tool rows for the shorter verbose window);
+  // 0 disables event retention.
+  const heartbeatRunEventRetentionDays = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_RETENTION_DAYS", 2);
+  const heartbeatRunEventVerboseRetentionHours = nonNegativeIntegerEnv("PAPERCLIP_HEARTBEAT_RUN_EVENT_VERBOSE_RETENTION_HOURS", 12);
   const bindValidationErrors = validateConfiguredBindMode({
     deploymentMode,
     deploymentExposure,
@@ -408,10 +424,14 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED !== "false",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
+    nativeCheckpointRetentionHours,
     nativeRunnerEvidenceRetentionDays,
+    heartbeatRunRetentionDays,
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,
+    heartbeatRunEventRetentionDays,
+    heartbeatRunEventVerboseRetentionHours,
     serveUi:
       process.env.SERVE_UI !== undefined
         ? process.env.SERVE_UI === "true"

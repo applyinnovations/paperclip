@@ -7,13 +7,44 @@ import { parseObject } from "../adapters/utils.js";
 import { logger } from "../middleware/logger.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
+import { runBoundIssueContextSnapshotProjection, runBoundIssueReference } from "./issue-creation-source.js";
 import { reportFinalizedRunDiagnostics } from "./run-platform-diagnostics.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode">>;
+  & Partial<Pick<HeartbeatRun, "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+
+export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
+export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
+
+export function isRunFailureStatus(status: string): status is RunFailureStatus {
+  return status === "failed" || status === "timed_out" || status === "cancelled";
+}
+
+/**
+ * A native run that waits for a same-run retry is stored as `failed` with
+ * `nativePhase: "retryable_failure"`. That is not terminal: the retry or the
+ * workspace copy-back retry can still finish the run as succeeded.
+ */
+export function isPendingNativeRetry(run: RunFailureTransitionState): boolean {
+  return run.status === "failed" && run.runtimeMode === "native" && run.nativePhase === "retryable_failure";
+}
+
+/**
+ * Whether a status write is a new terminal failure for telemetry and
+ * `reportRunFailure`. A write into a pending native retry (`failed` with
+ * `nativePhase: "retryable_failure"`) is not terminal. A run that leaves a
+ * pending native retry into a terminal failure status counts, even when
+ * `status` stays `failed`, because its earlier write was skipped.
+ */
+export function isNewTerminalRunFailure(before: RunFailureTransitionState, after: RunFailureTransitionState): boolean {
+  if (!isRunFailureStatus(after.status)) return false;
+  if (isPendingNativeRetry(after)) return false;
+  if (after.status !== before.status) return true;
+  return isPendingNativeRetry(before);
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -43,6 +74,8 @@ const PLATFORM_FAILURE_CODES = new Set<string>([
   "lease_released_before_terminal",
   "plugin_worker_unavailable",
   "workspace_storage_pending",
+  "workspace_storage_incomplete",
+  "workspace_runtime_updating",
   "native_workspace_sync_out_retry_exhausted",
   "queued_run_claim_rejected",
 ]);
@@ -81,6 +114,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
   issue_waiting_for_response: "waiting_for_person",
+  claude_cli_version_incompatible: "waiting_for_person",
   issue_continuation_waiting_on_review: "waiting_for_person",
   approval_required: "waiting_for_person",
   formal_approval_unavailable: "waiting_for_person",
@@ -190,9 +224,39 @@ function resolveDurationSeconds(
   return Math.max(0, Math.round((endMs - startedAtMs) / 1000));
 }
 
+export const HEARTBEAT_RUN_FINISHED_LOG_MESSAGE = "heartbeat run finished";
+
 /**
- * Emits one `agent.task_run` telemetry event for a run that a caller already
- * wrote to a terminal status. The native runtime and the legacy run engine
+ * Writes one structured server log line for a run that reached a terminal
+ * status. Loki alert rules count these lines per company and error code to
+ * catch bursts of failed runs, so keep the message and field names stable.
+ * The line carries identifiers and the error code only: never the error text,
+ * prompt, or model output.
+ */
+export function logHeartbeatRunFinished(run: TelemetryRun): void {
+  try {
+    const durationMs = run.startedAt && run.finishedAt
+      ? Math.max(0, new Date(run.finishedAt).getTime() - new Date(run.startedAt).getTime())
+      : null;
+    const fields = {
+      status: run.status,
+      errorCode: run.errorCode ?? null,
+      companyId: run.companyId,
+      agentId: run.agentId,
+      issueId: readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+      runId: run.id,
+      durationMs,
+    };
+    if (run.status === "succeeded") logger.info(fields, HEARTBEAT_RUN_FINISHED_LOG_MESSAGE);
+    else logger.warn(fields, HEARTBEAT_RUN_FINISHED_LOG_MESSAGE);
+  } catch {
+    // A diagnostic log line must never fail run settlement.
+  }
+}
+
+/**
+ * Emits one `agent.task_run` telemetry event, and the `heartbeat run finished`
+ * log line, for a run that a caller already wrote to a terminal status. The native runtime and the legacy run engine
  * both call this function beside each terminal status write. Call this
  * function after the run commits.
  *
@@ -207,14 +271,24 @@ function resolveDurationSeconds(
  * remove the delay.
  */
 export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+  if (
+    isPendingNativeRetry({
+      status: run.status,
+      runtimeMode: run.runtimeMode ?? "legacy",
+      nativePhase: run.nativePhase ?? null,
+    })
+  ) {
+    return;
+  }
+  // Every terminal status write reaches this function, so the run-outcome log
+  // line is written here, independent of whether product telemetry is enabled.
+  logHeartbeatRunFinished(run);
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
     if (!client) return;
 
-    const taskId =
-      readNonEmptyString(parseObject(run.contextSnapshot).issueId) ??
-      undefined;
+    const taskId = runBoundIssueReference(run, { includeTaskKey: false }) ?? undefined;
     const taskRowId = taskId && UUID_RE.test(taskId) ? taskId : null;
 
     const agent = await db
@@ -248,7 +322,7 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
     });
     const failureCause = resolveFailureCause(run);
 
-    withTelemetryActor({ companyId: run.companyId, person }, () => trackAgentTaskRun(client, {
+    withTelemetryActor({ companyId: run.companyId, person, runId: run.id }, () => trackAgentTaskRun(client, {
       agentId: run.agentId,
       state: run.status,
       ...(agent
@@ -306,17 +380,20 @@ export async function emitAgentTaskRunById(
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
+        issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
         status: heartbeatRuns.status,
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         usageJson: heartbeatRuns.usageJson,
         responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('issueId', ${heartbeatRuns.contextSnapshot}->'issueId')`,
+        contextSnapshot: runBoundIssueContextSnapshotProjection({ includeTaskKey: false }),
         errorCode: heartbeatRuns.errorCode,
         error: heartbeatRuns.error,
         stderrExcerpt: heartbeatRuns.stderrExcerpt,
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
+        nativePhase: heartbeatRuns.nativePhase,
         resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
       })
       .from(heartbeatRuns)

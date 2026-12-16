@@ -15,7 +15,11 @@ import { assertWorkspaceFilePathAllowed } from "./workspace-file-resources.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
-import { persistActivity, publishActivity } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { hasPendingAgentExecutionStage, REVIEW_STAGE_RECOVERY_RESTORED } from "./issue-execution-policy.js";
+import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
+import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
+import { inspectWorkspaceRecoverySource } from "./workspace-recovery-source.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
@@ -121,25 +125,48 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
   // No second executor: the source run, its controller and its finalizer have stopped.
   if (adapterExecutionControls.has(run.id) || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date())
     || coordinator?.leaseOwner || coordinator?.failureDetail?.successorRunId) return refuse("execution_not_stopped");
-  const parsed = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
-  if (!parsed.success || parsed.data.state !== "prepared") return refuse("not_remote_workspace_source");
-  const reference = parsed.data;
-  const workspace = await one(db.select().from(executionWorkspaces).where(and(
-    eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, reference.workspaceId))).limit(1));
-  let authority;
-  try { authority = readRemoteWorkspaceAuthority(workspace?.metadata); } catch { return refuse("workspace_authority_invalid"); }
-  // Only the exact epoch this run wrote is abandoned; a newer writer is never touched.
-  if (!workspace || !authority?.location || authority.writerRunId !== run.id || authority.epoch !== reference.epoch
-    || authority.snapshotId !== reference.snapshotId || authority.location.leaseId !== reference.leaseId
-    || authority.location.providerLeaseId !== reference.providerLeaseId || authority.location.remoteCwd !== reference.remoteCwd) {
-    return refuse("workspace_authority_changed");
+  const native = readNativeWorkspaceSyncReference(run.runnerProfileJson?.nativeWorkspaceSync);
+  const nativeFallback = run.runnerProfileJson?.remoteWorkspace == null
+    && action.cause === NATIVE_NO_REPLAY_HOLD_CAUSE && system.failure?.code === "source_unavailable"
+    && system.failure.retryClass === "use_alternative_strategy";
+  let source;
+  if (nativeFallback) {
+    if (native?.state !== "prepared") return refuse("native_reference_invalid");
+    // Native sync has no remote epoch to abandon. Require the entire allocation
+    // set, including every lease named by the hold, to be verifiably gone.
+    const query = db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.heartbeatRunId, run.id)));
+    const leases = await (lock ? query.for("update") : query);
+    const ids = object(action.evidence.workspaceRestoreRecovery ?? action.evidence.historicalWorkspaceSource).leaseIds;
+    if (!Array.isArray(ids) || !ids.includes(native.leaseId) || ids.some(id => !leases.some(lease => lease.id === id))
+      || leases.some(lease => !hasRemoteTerminationReceipt(lease) || object(lease.metadata?.remoteExecutionTermination).state !== "destroyed"))
+      return refuse("execution_not_stopped");
+    // Revalidate the run's descriptor, recorded lease list and physical binding.
+    await inspectWorkspaceRecoverySource(db, input);
+    source = { kind: "destroyed" as const, reference: native };
+  } else {
+    const parsed = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
+    if (!parsed.success || parsed.data.state !== "prepared") return refuse("not_remote_workspace_source");
+    const reference = parsed.data;
+    const workspace = await one(db.select().from(executionWorkspaces).where(and(
+      eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, reference.workspaceId))).limit(1));
+    let authority;
+    try { authority = readRemoteWorkspaceAuthority(workspace?.metadata); } catch { return refuse("workspace_authority_invalid"); }
+    // Only the exact epoch this run wrote is abandoned; a newer writer is never touched.
+    if (!workspace || !authority?.location || authority.writerRunId !== run.id || authority.epoch !== reference.epoch
+      || authority.snapshotId !== reference.snapshotId || authority.location.leaseId !== reference.leaseId
+      || authority.location.providerLeaseId !== reference.providerLeaseId || authority.location.remoteCwd !== reference.remoteCwd) {
+      return refuse("workspace_authority_changed");
+    }
+    if (reference.snapshotId) {
+      const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+        eq(executionWorkspaceSnapshots.companyId, input.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.id, reference.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"))).limit(1);
+      if (!snapshot) return refuse("last_save_missing");
+    }
+    source = { kind: "eligible" as const, reference, authority };
   }
-  if (reference.snapshotId) {
-    const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-      eq(executionWorkspaceSnapshots.companyId, input.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
-      eq(executionWorkspaceSnapshots.id, reference.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"))).limit(1);
-    if (!snapshot) return refuse("last_save_missing");
-  }
+  const workspaceId = source.reference.workspaceId;
   // A live writer keeps its files. A queued turn of this task that never
   // started cannot write: this hold gates its dispatch.
   const [writer] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -148,17 +175,18 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
       and ${heartbeatRuns.processPid} is null and ${heartbeatRuns.processGroupId} is null, false)`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`,
-      sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${workspace.id}`))).limit(1);
+      sql`${heartbeatRuns.contextSnapshot}->>'executionWorkspaceId' = ${workspaceId}`))).limit(1);
   if (writer) return refuse("writer_active");
   // No second executor: every allocation of the source run has a provider stop receipt.
-  if (requireStopped) {
+  if (requireStopped && source.kind === "eligible") {
+    const { reference } = source;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.heartbeatRunId, run.id)));
     if (!leases.some(lease => lease.id === reference.leaseId)
       || leases.some(lease => !hasRemoteTerminationReceipt(lease) && !hasRecoveredCleanupStopReceipt(lease))) return refuse("execution_not_stopped");
   }
   const [operation] = await db.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
-    eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+    eq(workspaceOperations.companyId, input.companyId), eq(workspaceOperations.executionWorkspaceId, workspaceId),
     eq(workspaceOperations.status, "running"))).limit(1);
   if (operation) return refuse("workspace_operation_running");
   // Pending and uncertain effects keep the existing reconciliation path.
@@ -167,7 +195,7 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     eq(statusDecisionEffects.decisionId, coordinator.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]))).limit(1) : [];
   if (effect) return refuse("side_effect_pending");
   if (await uncertainExternalAction(db, run)) return refuse("external_action_uncertain");
-  return { kind: "eligible" as const, issue, coordinator, run, action, system, reference, workspace, authority };
+  return { ...source, issue, coordinator, run, action, system };
 }
 
 /** The attachment follows the workspace file policy: secrets (such as `.env`
@@ -244,7 +272,7 @@ async function quarantineRetainedRoot(db: Db, input: Source & { environmentRunti
         assetId: asset!.id }).returning();
       const quarantine: Quarantine = { state: "captured", attachmentId: attachment!.id, filename, sha256, byteSize };
       await tx.insert(workspaceOperations).values({ companyId: input.companyId, issueId: input.issueId, heartbeatRunId: input.runId,
-        executionWorkspaceId: source.workspace.id, phase: RETAINED_SOURCE_QUARANTINE_PHASE, status: "succeeded", finishedAt: new Date(),
+        executionWorkspaceId: reference.workspaceId, phase: RETAINED_SOURCE_QUARANTINE_PHASE, status: "succeeded", finishedAt: new Date(),
         metadata: { schema: RETAINED_SOURCE_FALLBACK_SCHEMA, recoveryActionId: input.actionId, verified: false, applied: false,
           leaseId: lease.id, providerLeaseId: lease.providerLeaseId, remoteCwd: reference.remoteCwd, epoch: reference.epoch, quarantine } });
       return quarantine;
@@ -296,6 +324,26 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
 }
 
 /**
+ * Releases a recovery hold's own Blocked status. A pending agent review or
+ * approval stage returns to its reviewer (`in_review`, recorded as an
+ * `issue.updated`); any other task returns to `todo`.
+ */
+async function releaseOwnedRecoveryBlock(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+  run: { id: string }; recoveryActionId: string; now: Date }): Promise<ActivityPublication | null> {
+  const { issue, now } = input;
+  const reviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+  await tx.update(issues).set({ status: reviewStage ? "in_review" : "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+  if (!reviewStage) return null;
+  const { publication } = await persistActivity(tx, { companyId: input.companyId, actorType: "system",
+    actorId: "workspace-recovery", action: "issue.updated", entityType: "issue", entityId: issue.id,
+    agentId: issue.assigneeAgentId, runId: input.run.id, details: { status: "in_review", previousStatus: issue.status,
+      reason: REVIEW_STAGE_RECOVERY_RESTORED, reasonCode: REVIEW_STAGE_RECOVERY_RESTORED,
+      recoveryActionId: input.recoveryActionId, _previous: { status: issue.status } } });
+  return publication;
+}
+
+/**
  * Settles a retained-file hold whose source can never be verified. In one
  * transaction it abandons the unverified workspace epoch, resolves the hold
  * with a named outcome, and hands the task to its normal continuation from the
@@ -308,39 +356,52 @@ export async function continueFromLastSavedWorkspace(input: Source & {
 }): Promise<RetainedSourceFallbackResult> {
   const { db } = input;
   const initial = await inspectFallback(db, input, false);
-  if (initial.kind !== "eligible") return initial;
-  // An unstopped source in a sandbox another lease holds waits; nothing is read or stopped.
-  const [sourceLease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
-  if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
-    && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
-  // Read before stopping: a stopped sandbox cannot be read without resuming it.
-  const quarantine = await quarantineRetainedRoot(db, input, initial);
-  const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
-  if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
+  if (initial.kind === "settled" || initial.kind === "ineligible") return initial;
+  let quarantine: Quarantine = unreadable("sandbox_destroyed");
+  if (initial.kind === "eligible") {
+    // An unstopped source in a sandbox another lease holds waits; nothing is read or stopped.
+    const [sourceLease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
+    if (sourceLease && !hasRemoteTerminationReceipt(sourceLease) && !hasRecoveredCleanupStopReceipt(sourceLease)
+      && await sandboxHeldByAnotherLease(db, sourceLease)) return { kind: "ineligible", reason: "allocation_in_use" };
+    // Read before stopping: a stopped sandbox cannot be read without resuming it.
+    quarantine = await quarantineRetainedRoot(db, input, initial);
+    const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
+    if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
+  }
   await input.ownership.assertHeld();
   const outcome = await db.transaction(async tx => {
     const current = await inspectFallback(tx as unknown as Db, input, true);
-    if (current.kind !== "eligible") return { result: current, publication: null };
-    if (current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
+    if (current.kind === "settled" || current.kind === "ineligible") return { result: current, publication: null };
+    if (current.kind !== initial.kind || current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
       return { result: { kind: "ineligible" as const, reason: "source_changed" }, publication: null };
-    const { issue, run, action, reference } = current;
-    const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
+    const { issue, run, action } = current;
+    const destroyedNote = "The provider confirmed that the sandbox was destroyed. No unsaved files could be recovered. "
+      + "The task continues from the last saved workspace and commits without replaying the interrupted turn.";
+    let decision: ExecutionReconciliation;
+    if (current.kind === "destroyed") {
+      decision = { runId: run.id, providerStopped: true, actionOutcome: "completed",
+        outcomeEvidence: destroyedNote, workspaceRepairEvidence: destroyedNote };
+    } else {
+      const { reference } = current;
+      const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
+        runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
+      const fallback: NonNullable<ExecutionReconciliation["retainedSourceFallback"]> = { schema: RETAINED_SOURCE_FALLBACK_SCHEMA,
+        outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, workspaceId: reference.workspaceId, abandonedEpoch: reference.epoch,
+        epoch: abandoned.authority.epoch, snapshotId: reference.snapshotId, quarantine };
+      decision = { runId: run.id, providerStopped: true, actionOutcome: "completed",
+        outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine }),
+        // The workspace repair that a restore failure requires before continuing:
+        // the unverified epoch is abandoned and the next writer restores the last
+        // committed save into a new root.
+        workspaceRepairEvidence: `Paperclip abandoned unverified workspace epoch ${reference.epoch} of run ${run.id}; `
+          + `the continuation restores ${reference.snapshotId ? `committed snapshot ${reference.snapshotId}` : "the workspace source"} into a new root.`,
+        retainedSourceFallback: fallback };
+    }
+    const fallback = decision.retainedSourceFallback;
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
-    const fallback: NonNullable<ExecutionReconciliation["retainedSourceFallback"]> = { schema: RETAINED_SOURCE_FALLBACK_SCHEMA,
-      outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, workspaceId: reference.workspaceId, abandonedEpoch: reference.epoch,
-      epoch: abandoned.authority.epoch, snapshotId: reference.snapshotId, quarantine };
-    const decision: ExecutionReconciliation = { runId: run.id, providerStopped: true, actionOutcome: "completed",
-      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine }),
-      // The workspace repair that a restore failure requires before continuing:
-      // the unverified epoch is abandoned and the next writer restores the last
-      // committed save into a new root.
-      workspaceRepairEvidence: `Paperclip abandoned unverified workspace epoch ${reference.epoch} of run ${run.id}; `
-        + `the continuation restores ${reference.snapshotId ? `committed snapshot ${reference.snapshotId}` : "the workspace source"} into a new root.`,
-      retainedSourceFallback: fallback };
     const now = new Date();
     // A Blocked status belongs to this hold only while its own receipt (or, for
     // holds saved before receipts existed, a block set by this run's terminal
@@ -350,27 +411,29 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     const dispatchable = issue.status !== "blocked" || ownsBlock;
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
-    const userText = quarantine.state === "captured"
+    const userText = !fallback ? destroyedNote : quarantine.state === "captured"
       ? `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files are attached to the task, unapplied.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version. Those files could not be read.`;
     const evidence = { ...action.evidence, automaticRecovery: undefined, [RETAINED_SOURCE_FALLBACK_CHECK_KEY]: undefined,
-      retainedSourceFallback: { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
+      retainedSourceFallback: fallback && { ...fallback, failureCode: current.system.failure?.code ?? null, recordedAt: now.toISOString() },
       workspaceRecovery: { ...(readWorkspaceRecovery(action.evidence) ?? {}), message: userText, retryable: false },
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
       // Saved user input continues the task through normal admission.
       continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending" };
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
-      ownerType: "system", ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: action.returnOwnerAgentId ?? run.agentId,
+      ownerType: "system", ownerAgentId: null, ownerUserId: null,
+      returnOwnerAgentId: current.kind === "destroyed" && issue.status !== "in_review"
+        ? issue.assigneeAgentId ?? run.agentId : action.returnOwnerAgentId ?? run.agentId,
       resolutionNote: RETAINED_SOURCE_FALLBACK_OUTCOME, nextAction: userText, wakePolicy: null, monitorPolicy: null, evidence,
     }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id)));
     // The abandoned source must never be replayed or replaced automatically.
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock) {
-      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-        blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
-    }
+    const statusPublication = ownsBlock
+      ? await releaseOwnedRecoveryBlock(tx as unknown as Db, { companyId: input.companyId, issue, run, recoveryActionId: action.id, now })
+      : null;
+    await notifyDeferredWakesForIssue(tx, input);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
@@ -380,10 +443,13 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       actorId: "workspace-recovery", action: "issue.workspace_recovery_continued_from_last_saved", entityType: "issue",
       entityId: issue.id, runId: run.id, details: { recoveryActionId: action.id, failureCode: current.system.failure?.code ?? null,
         ...fallback } });
-    return { result: { kind: "continued" as const }, publication };
+    return { result: { kind: "continued" as const }, publication, statusPublication };
   });
   if (outcome.publication) {
-    try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+    try {
+      if (outcome.statusPublication) publishActivity(outcome.statusPublication);
+      publishActivity(outcome.publication.publication);
+    } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return outcome.result;
 }
@@ -497,23 +563,28 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
+    let statusPublication: ActivityPublication | null = null;
     if (noReplayHold && holdOwnsBlockedStatus(action, issue, run)) {
-      await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-        blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
+      statusPublication = await releaseOwnedRecoveryBlock(tx as unknown as Db,
+        { companyId: input.companyId, issue, run, recoveryActionId: action.id, now });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, input.companyId);
       await notifyRoutineExecutionStatus(tx, issue.id, input.companyId);
     }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
-    return persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
+    const recovered = await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "workspace-recovery",
       action: "issue.workspace_recovered", entityType: "issue", entityId: issue.id, runId: run.id,
       details: { recoveryActionId: action.id, recoveredByRecoveryActionId: siblingActionId, receiptId,
         summary: "Saved work recovered by another recovery of the same run." } });
+    return { ...recovered, statusPublication };
   });
   if (settled === "unverified") return "unverified" as const;
   if (settled && settled !== "already") {
-    try { publishActivity(settled.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
+    try {
+      if (settled.statusPublication) publishActivity(settled.statusPublication);
+      publishActivity(settled.publication);
+    } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }
   }
   return settled ? "settled" as const : "none" as const;
 }

@@ -11,6 +11,7 @@ const CODEX_REASONING_EFFORT_LABELS: Record<CodexLocalReasoningEffort, string> =
   xhigh: "X-High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 export function codexReasoningEffortOptions(

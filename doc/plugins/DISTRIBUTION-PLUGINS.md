@@ -69,6 +69,36 @@ Before emitting this field, image builders can check for
 `server/src/services/distribution-plugin-catalog-capabilities.json` in the
 target Core source revision. Older versions reject the unknown catalog field.
 
+## Changing the catalog at runtime
+
+By default the catalog is read once, at startup. A self-hosted operator can
+set `PAPERCLIP_DISTRIBUTION_CATALOG_WATCH=true` to make it live: the server
+watches the `distribution/` directory and, when `catalog.json` is replaced,
+re-reads it with the same checks as startup. A catalog that fails them is
+logged and ignored; the last good one stays in force. Each entry whose
+digest, version or directory changed is handled like a startup reconcile, but
+only for keys this server selected at startup (`PAPERCLIP_PLUGIN_AUTO_INSTALL`);
+other keys are never installed and removed entries are never uninstalled. A
+bundle with the same capabilities replaces the running worker; one that adds
+capabilities stops the old worker and waits in `upgrade_pending` for an
+operator. Each change records a `plugin.upgraded` activity. Managed instances
+ignore the variable.
+
+Whatever writes the directory must place each new bundle in a new directory
+and swap `catalog.json` in with a rename, so the server never reads a partial
+bundle and a running worker keeps its files until the next change.
+
+`server/dist/plugin-distribution-sync.js` is one such writer, meant to run as
+a sidecar that shares the directory (the server's view read-only). It reads a
+file of `<key>: <registry>/<repository>[:<tag>]@sha256:<digest>` lines, pulls
+each image by digest from one allowed registry (manifest and layers checked
+against their digests), copies the image's `/distribution` tree, and accepts
+it only if its catalog lists exactly the pinned key with a matching bundle
+digest. Keys outside `PAPERCLIP_PLUGIN_AUTO_INSTALL` and images on other
+registries are refused. It writes no catalog until every pin has synced once,
+so a startup probe on `catalog.json` can hold the server until the bundles
+are there. See the file header for its environment.
+
 ## Selection, upgrades and rollback
 
 Managed instances select a distribution key through the existing
@@ -110,6 +140,36 @@ project instance secrets there. A company can still disable the plugin. This doe
 not give access for background worker calls. Those still need a saved company
 configuration. Core reads the list from the document on each use and does not save
 it, so a database restore cannot bring back access that the document removed.
+
+Removing a key from `autoInstall` does not uninstall the plugin. Its record
+stays, and startup qualification reports it as `unsupported_plugin_registration`
+because the current image no longer selects it. To remove a plugin, name its
+catalog key in `plugins.uninstall`:
+
+```json
+{ "plugins": {
+  "autoInstall": ["example-extension"],
+  "uninstall": ["example-provider"]
+} }
+```
+
+A key in both lists fails startup. A key the catalog does not know is logged and
+skipped. Before plugins load, the instance uninstalls each listed plugin the way
+an operator uninstall does: the record is marked `uninstalled` and its data is
+kept. It then archives every environment the plugin served, unless another
+installed plugin serves the same sandbox provider. If the instance default was
+one of those environments and the document declares an `instanceDefault`
+environment, agents that follow the default are set to that environment and the
+default moves to it. Agents that had chosen an archived environment then follow
+the default. Each move goes through the agent's normal environment change, so it
+may pause the agent while the new environment sets it up, and it is recorded in
+the activity log as `agent.environment_moved`. Without an `instanceDefault`
+environment, the default and its agents are left as they are. Each step skips
+work an earlier boot finished. Putting the key back in `autoInstall` reinstalls
+the plugin.
+
+A build accepts `plugins.uninstall` only when
+`server/src/services/managed-config-capabilities.json` lists `pluginUninstall`.
 
 The catalog alone does not auto-enable plugins on self-hosted instances.
 Operators can explicitly install catalog entries through the normal plugin

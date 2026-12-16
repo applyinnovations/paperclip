@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readVerifiedLocalAiCredential } from "../services/local-ai-credentials.js";
 const mocks = vi.hoisted(() => ({ claude: vi.fn(), claudeIsolatedKeychain: vi.fn(), codex: vi.fn(), codexQuota: vi.fn(), readFile: vi.fn(), credentialFile: vi.fn() }));
 vi.mock("@paperclipai/adapter-claude-local/server", () => ({ readClaudeToken: mocks.claude, readIsolatedClaudeKeychainToken: mocks.claudeIsolatedKeychain }));
-vi.mock("@paperclipai/adapter-codex-local/server", () => ({ readCodexAuthInfo: mocks.codex, fetchCodexQuota: mocks.codexQuota }));
+vi.mock("@paperclipai/adapter-codex-local/server", () => ({ readCodexAuthInfo: mocks.codex, fetchCodexRpcQuota: mocks.codexQuota }));
 vi.mock("../services/local-ai-credential-file.js", () => ({ readLocalAiCredentialFile: mocks.credentialFile }));
 vi.mock("node:fs/promises", () => ({ default: { readFile: mocks.readFile } }));
 afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals(); });
@@ -47,10 +47,17 @@ describe("explicit local subscription import", () => {
   });
   it("reads Codex refresh credentials only from the isolated login home", async () => {
     mocks.codex.mockResolvedValue({ accessToken: "access", refreshToken: "refresh", idToken: "identity", accountId: "account", lastRefresh: "date" });
+    mocks.codexQuota.mockResolvedValue({ email: null });
     const result = JSON.parse(await readVerifiedLocalAiCredential("openai", "/isolated/login"));
     expect(result.tokens).toEqual({ access_token: "access", refresh_token: "refresh", id_token: "identity", account_id: "account" });
-    expect(mocks.codexQuota).toHaveBeenCalledWith("access", "account");
+    expect(mocks.codexQuota).toHaveBeenCalledWith("/isolated/login");
     expect(mocks.codex).toHaveBeenCalledWith("/isolated/login");
+  });
+  it("refuses an isolated sign-in that changes account during verification", async () => {
+    const auth = { accessToken: "access", refreshToken: "refresh", idToken: "identity", accountId: "account" };
+    mocks.codex.mockResolvedValueOnce(auth).mockResolvedValueOnce({ ...auth, accountId: "changed" });
+    mocks.codexQuota.mockResolvedValue({ email: null });
+    await expect(readVerifiedLocalAiCredential("openai", "/isolated/login")).rejects.toThrow("Finish browser sign-in");
   });
   it("verifies a Grok subscription against a fixed endpoint before saving", async () => {
     const credential = JSON.stringify({ "https://issuer.x.ai::11111111-1111-4111-8111-111111111111": { key: "fixture-key", refresh_token: "fixture-refresh" } });
@@ -70,9 +77,7 @@ describe("explicit local subscription import", () => {
     expect(mocks.codexQuota).not.toHaveBeenCalled();
   });
   it.each(["anthropic", "openai", "xai"] as const)("never clones the ambient rotating %s login", async (provider) => {
-    await expect(readVerifiedLocalAiCredential(provider)).rejects.toThrow(provider === "xai"
-      ? "Start local sign-in"
-      : "Start browser sign-in");
+    await expect(readVerifiedLocalAiCredential(provider)).rejects.toThrow("Start browser sign-in");
     expect(mocks.codex).not.toHaveBeenCalled();
     expect(mocks.readFile).not.toHaveBeenCalled();
   });

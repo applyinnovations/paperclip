@@ -2,6 +2,7 @@ import { asStringArray } from "@paperclipai/adapter-utils/server-utils";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareCodexObservabilityProfile, selectedCodexProfile, replaceCodexProfileArgs, disableCodexObservabilityArgs } from "@paperclipai/adapter-utils/codex-observability-profile";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import {
   sandboxEndpointWaitFailure,
@@ -586,7 +587,6 @@ export async function ensureCodexSkillsInjected(
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveCodexExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -603,7 +603,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (engineSelection.engine === "acp") {
     return executeCodexAcp(ctx);
   }
+  // A direct CLI run on a sandbox has no host child process and no turn-level
+  // cancel. Stop must release the lease (cancelActiveWork) rather than wait for
+  // the remote command to exit on its own.
+  return executeWithSandboxCancellation(ctx, executeCodexCli, { cancelledMessage: "Codex execution was cancelled" });
+}
 
+async function executeCodexCli(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onEvent, onSpawn, authToken } = ctx;
 
   const promptTemplate = asString(
@@ -837,6 +844,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       name: server.name,
       endpointPath: server.url,
       bearerToken: server.token,
+      ...(server.startupTimeoutSec !== undefined ? { startupTimeoutSec: server.startupTimeoutSec } : {}),
     }));
     const managedMcpGateways = mergeManagedCodexMcpGateways(
       runtimeMcpGateways,
@@ -1136,12 +1144,31 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const biller = managedBilling?.biller ?? resolveCodexBiller(effectiveEnv, billingType);
       const networkScope = parseLocalProcessNetworkScope(config.networkScope);
       const filesystemScope = parseLocalProcessFilesystemScope(config.filesystemScope);
+      if (filesystemScope && !executionTargetIsRemote) {
+        for (const entry of codexSkillEntries.filter((e) => desiredSkillNames.includes(e.key))) {
+          const link = path.join(codexSkillsDir, entry.runtimeName);
+          const linkedPath = await fs.readlink(link).catch(() => null);
+          if (linkedPath && path.resolve(codexSkillsDir, linkedPath) !== entry.source) {
+            await onLog(
+              "stderr",
+              `[paperclip] Codex skill "${entry.runtimeName}" links to ${path.resolve(codexSkillsDir, linkedPath)}, outside the Paperclip skill sources: it is not mounted and will not be readable in the workspace sandbox.\n`,
+            );
+          }
+        }
+      }
       const localProcessSandbox: LocalProcessSandboxOptions | null =
         (filesystemScope || networkScope) && !executionTargetIsRemote
           ? {
               workspaceDir: effectiveExecutionCwd,
               filesystemScope,
-              managedPaths: [{ path: effectiveCodexHome, access: "rw" }],
+              managedPaths: [
+                { path: effectiveCodexHome, access: "rw" },
+                // Only the Paperclip source of each skill: CODEX_HOME is writable in the sandbox, so what a
+                // kept link resolves to is agent-controlled and must not be mounted.
+                ...codexSkillEntries
+                  .filter((entry) => desiredSkillNames.includes(entry.key))
+                  .map((entry) => ({ path: entry.source, access: "ro" as const })),
+              ],
               extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
               pathAliases: targetWorkspaceRealization?.mode === "copy"
                 ? targetWorkspaceRealization.pathAliases

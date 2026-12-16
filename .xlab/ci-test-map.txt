@@ -16,6 +16,49 @@
 # Keep a rule to the suites that exercise the decision and mind the cost:
 # the rule below adds 37 files, about 4 minutes (upstream timings).
 
+# A new issue field can change the detail response and the MCP input catalog.
+server/src/services/issues.ts server/src/routes/issues.ts server/src/__tests__/fixtures/issue-detail-response.json -> server/src/__tests__/issue-detail-statements.test.ts
+packages/shared/src/validators/issue.ts server/src/routes/public-mcp.ts server/src/services/public-mcp/capabilities.ts server/src/services/public-mcp/expanded-capabilities.ts -> server/src/__tests__/public-mcp.test.ts
+
+# The recovery owner and the original failure determine who may resume a task.
+server/src/services/recovery/paused-owner-delegate.ts server/src/services/recovery/service.ts server/src/services/recovery/stranded-notice.ts -> server/src/__tests__/issue-recovery-actions.test.ts server/src/__tests__/paused-owner-recovery-delegate.test.ts
+server/src/services/continuation-cause.ts server/src/services/native-interruption-continuation.ts server/src/services/provider-artifact-wait.ts server/src/services/provider-artifact-recovery.ts server/src/services/fresh-continuation-fallback.ts -> server/src/services/fresh-continuation-fallback.test.ts server/src/services/provider-artifact-wait.test.ts server/src/services/continuation-cause.test.ts
+
+# Dot runner receipts can be pending when the operation first returns.
+server/src/services/dot-runner-broker.ts -> server/src/__tests__/dot-runner.test.ts
+
+# Manual checks and passive runner events share a durable quota history.
+server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
+server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts
+
+server/src/services/ai-usage-activity.ts server/src/services/ai-connections.ts -> server/src/__tests__/subscriptions.test.ts
+
+# The four entry points share one fixture. Part 4 also verifies that stale
+# chat and Board receipts do not suppress recovery for paused assignees.
+server/src/__tests__/heartbeat-process-recovery.helper.ts -> server/src/__tests__/heartbeat-process-recovery-part-*.test.ts
+server/src/services/recovery/service.ts -> server/src/__tests__/heartbeat-process-recovery-part-4.test.ts server/src/__tests__/heartbeat-paused-assignee-new-task.test.ts server/src/__tests__/issue-monitor-agent-hold.test.ts
+
+# A paused owner can have work parked for a later eligibility check.
+server/src/services/recovery/service.ts server/src/services/agent-lifecycle.ts -> server/src/__tests__/live-recovery-work.test.ts
+
+# Exercise both the executor entering review and the reviewer handing work back.
+server/src/services/issue-execution-policy.ts server/src/services/native-runtime/native-completion-feedback.ts server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/execution-stage-approval.ts -> server/src/services/native-runtime/native-execution-policy-review-stage.test.ts server/src/services/native-runtime/native-stage-reviewer-finish.test.ts
+
+# Finalization and projection must return while telemetry is pending.
+server/src/services/native-runtime/native-run-finalizer.ts server/src/services/native-runtime/native-run-projection.ts -> server/src/__tests__/missing-server-telemetry-emissions.test.ts
+
+# Exercise controller handoff and orphan re-adoption on recovery changes.
+server/src/services/recovery/**/*.ts server/src/services/heartbeat.ts server/src/services/heartbeat/*recovery*.ts server/src/services/heartbeat/*restart*.ts server/src/services/hot-restart.ts server/src/services/native-runtime/native-restart-recovery.ts server/src/__tests__/helpers/native-restart-fixture.ts -> server/src/__tests__/heartbeat-native-restart-suspension.test.ts
+
+# Heading and tool line numbers are part of the runner's generated source anchors.
+skills/paperclip/SKILL.md skills/paperclip/references/*.md packages/mcp-server/src/tools.ts -> packages/paperclip-runner/test/capability-contract.test.mjs
+
+# Exercise both Runner API receipt formats through the native binary and real HTTP routes.
+server/src/__tests__/helpers/runner-api-server.ts server/src/services/native-runtime/paperclip-runner-tool-authority.ts packages/paperclip-runner/src/live/runnerd-codex-transport.ts packages/paperclip-runner/src/control-plane/durable-prp-control-plane.ts -> server/src/services/native-runtime/runner-api.integration.test.ts
+
+# Check fair dispatch and periodic scans when GitHub recovery scheduling changes.
+server/src/services/chat-channels/github/webhook-recovery-*.ts server/src/services/scoped-deadline-work.ts server/src/services/delivery-work-coordinator.ts server/src/__tests__/chat-channels/github-harness.ts -> server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts
+
 # Authorization decisions and the grants they read.
 server/src/services/authorization.ts server/src/services/access.ts -> server/src/**/*authoriz*.test.ts server/src/**/*authz*.test.ts server/src/**/*permission*.test.ts server/src/**/*access-grant*.test.ts server/src/**/*assign*-routes.test.ts server/src/__tests__/heartbeat-refused-assignment-wake.test.ts server/src/__tests__/muse-control.test.ts
 
@@ -28,3 +71,97 @@ server/src/services/authorization.ts server/src/services/access.ts -> server/src
 # broke its correction-path fixtures, and only the server check was selected).
 # Two files, a few seconds.
 pnpm-lock.yaml tests/runner-e2e/report-lock.json tests/runner-e2e/report-lock.patch tests/runner-e2e/prepare-report-lock.mjs -> server/scripts/reporting-lock-policy.test.mjs tests/runner-e2e/prepare-report-lock.test.ts
+
+# Nightly-only suite exclusion module and manifest (imported by
+# scripts/run-vitest-stable.mjs and scripts/ci/select-tests.mjs). Changing
+# either runs the PR exclusion and manifest invariant suites (APP-4906).
+scripts/ci/nightly-only-suites.mjs scripts/ci/nightly-only-suites.json -> scripts/__tests__/run-vitest-stable-pr-mode.test.mjs scripts/check-test-budget.test.mjs
+
+# Vitest test-selection graph and its file-input/dependency-review helpers
+# (APP-4906: narrowed out of full scope so source-only edits still run their
+# focused node:test suites with zero workspace builds and no Rust).
+scripts/ci/vitest-selection-graph.mjs scripts/ci/repository-file-inputs.mjs scripts/ci/reviewed-test-dependencies.mjs -> scripts/ci/test-selection-inputs.test.mjs scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-regression.integration.test.mjs
+
+# PR test-selection entry point and its direct eligibility/planning/worker
+# helpers (APP-4906).
+scripts/ci/select-tests.mjs scripts/ci/selection-eligibility.mjs -> scripts/ci/test-selection.integration.test.mjs
+scripts/ci/test-selection-plan.mjs -> scripts/ci/test-selection.integration.test.mjs scripts/ci/test-selection-workflow.test.mjs
+scripts/ci/select-projects.mjs -> scripts/ci/test-selection-projects.integration.test.mjs scripts/ci/test-selection.integration.test.mjs
+
+# Worktree setup and runtime provisioning scripts (APP-4906: narrowed out of
+# full scope so source-only edits still run their focused node:test suite with
+# zero workspace builds and no Rust).
+scripts/setup-paperclip-worktree.sh scripts/provision-worktree-runtime.sh -> scripts/__tests__/provision-worktree-self-heal.test.mjs
+# The issue list, free-text search and issue detail queries, and the database
+# session settings they run with (JIT). The large-fixture test checks the three
+# routes agents call through the 10 s sandbox bridge against a production-sized
+# company (APP-2256: JIT compiles made them time out). One file, about 2 minutes.
+server/src/routes/issues.ts server/src/services/issues.ts packages/db/src/client.ts -> server/src/__tests__/issue-routes-large-fixture-cost.test.ts
+
+# Usage-aware routing shares observations with the usage API. Check active
+# and passive providers together when either side of that contract changes.
+server/src/services/ai-connection-router.ts server/src/services/ai-connection-usage.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connection-router.test.ts server/src/services/ai-connection-usage-cache.test.ts server/src/services/ai-usage-poller.test.ts
+server/src/services/satisfied-connection-intents.ts -> server/src/__tests__/already-connected-openai-prompt.test.ts
+# Stale-repair sweeps decide which AI repair cards stay pending (APP-7315: #418 broke ai-connections.test.ts unseen).
+server/src/services/satisfied-connection-intents.ts server/src/services/superseded-ai-connection-intents.ts -> server/src/__tests__/ai-connections.test.ts server/src/__tests__/superseded-ai-connection-intents.test.ts
+packages/adapters/claude-local/src/server/execute.ts packages/adapters/claude-local/src/server/parse.ts -> packages/adapters/claude-local/src/server/execute.auth-classification.test.ts
+
+# The feed, badges and paged issue lists must agree about actionable work.
+server/src/services/attention.ts server/src/services/attention-source-eligibility.ts -> server/src/__tests__/execution-stage-approvals.test.ts server/src/__tests__/issue-terminal-blocker-auto-wake.test.ts server/src/__tests__/issue-blocker-cancelled.test.ts server/src/__tests__/review-attention-classification-equivalence.test.ts server/src/__tests__/attention-service-blockers-and-feed.test.ts server/src/__tests__/attention-service-confirmations.test.ts
+server/src/services/issue-participation-candidates.ts server/src/services/issue-summaries.ts server/src/services/issues.ts -> server/src/__tests__/inbox-mine-routes.test.ts server/src/__tests__/inbox-mine-candidates.test.ts server/src/__tests__/issue-summaries-routes.test.ts
+server/src/services/issue-list-candidates.ts server/src/services/issue-search-candidates.ts server/src/services/task-search-jit.ts -> server/src/__tests__/task-search-jit.test.ts
+
+# Exercise connection reuse, including cross-process locks and token renewal.
+packages/db/src/client.ts -> packages/db/src/dedicated-connection-pool.test.ts packages/db/src/dedicated-connection-admission.test.ts server/src/services/remote-workspace-migration.test.ts server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts
+server/src/services/run-mcp-servers.ts -> server/src/__tests__/run-mcp-servers.test.ts
+
+# Foreground preparation waits for its first project. Cleanup skips a busy project.
+server/src/services/workspace-source-lock.ts -> server/src/services/heartbeat/workspace-preparation.test.ts server/src/services/isolated-remote-workspace-source-lock.test.ts server/src/services/workspace-source-lock-lease.test.ts server/src/__tests__/git-workspace-expiration.test.ts
+
+# The maintenance harness controls synthetic time. Only run the expensive
+# idle-window suite when its harness changes.
+server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts server/src/services/heartbeat-run-event-retention.test.ts
+server/src/routes/openapi.ts server/src/routes/ai-connections.ts -> server/src/__tests__/openapi-routes.test.ts
+# Dispatch and the projected queue must agree under sustained contention.
+server/src/services/heartbeat/queue.ts server/src/services/heartbeat/queued-run-dispatch-order.ts server/src/services/heartbeat/queued-run-line.ts -> server/src/services/heartbeat/queue.test.ts server/src/services/heartbeat/queued-run-dispatch-order.test.ts server/src/services/heartbeat/queued-run-line.test.ts server/src/services/execution-projection-agent-queue.test.ts
+
+# A deploy can restore the OpenCode placeholder even when postinstall ran in
+# the workspace. Exercise the staged launcher on packaging and pin changes.
+packages/paperclip-runner/scripts/build-provider-pack.mjs packages/paperclip-runner/scripts/materialize-opencode-binary.mjs packages/paperclip-runner/scripts/provider-pack-*.mjs packages/paperclip-runner/package.json pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc Dockerfile scripts/create-provider-pack-archive.mjs -> scripts/__tests__/runner-provider-pack-opencode.test.mjs
+
+# Exercise the approved client paths and grant protections when their implementations change.
+server/src/services/ai-connection*.ts server/src/services/*subscription*.ts server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/quota-windows.ts packages/adapters/codex-local/src/**/quota*.ts packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts -> server/src/services/subscription-client-boundary.test.ts
+server/src/services/tool-access/connections/grants.ts server/src/services/runner-subscription-reads.ts server/src/services/ai-connections.ts -> server/src/__tests__/ai-connections.test.ts
+
+# Every Runner schema field and permission key needs a session reuse decision.
+server/src/adapters/registry.ts packages/adapter-utils/src/paperclip-runner-permissions.ts server/src/services/heartbeat/session-fingerprint-inputs.ts -> server/src/services/heartbeat/session-fingerprint-inputs.test.ts
+
+# A Codex RPC change can affect legacy sign-in without editing the server.
+packages/adapters/codex-local/src/server/quota.ts -> server/src/__tests__/ai-legacy-compatibility.test.ts
+
+# Google and Codex sign-in refresh, account checks and credential writeback run
+# only through the official clients, which the suites below fake. APP-6839:
+# PR #380 moved Google refresh into the pinned Antigravity client and broke all
+# four, but nothing selected them before the nightly full run. About 4 s of
+# tests plus two embedded databases.
+packages/paperclip-runner/src/drivers/acpx/antigravity-*.ts packages/paperclip-runner/src/drivers/acpx/installation-integrity.ts packages/paperclip-runner/antigravity-*.json server/src/services/ai-account-identity.ts server/src/services/local-ai-credentials.ts server/src/services/subscription-identity.ts server/src/services/ai-connection-runtime.ts server/src/services/native-runtime/antigravity-runner-credentials.ts server/src/__tests__/helpers/fake-antigravity-runtime.ts server/src/__tests__/helpers/fake-agy-refresh.mjs -> server/src/__tests__/antigravity-managed-subscription.test.ts server/src/services/native-runtime/antigravity-credential-recovery.test.ts server/src/__tests__/antigravity-plugin-task-credential-writeback.test.ts server/src/__tests__/ai-legacy-compatibility.test.ts
+packages/shared/src/provider-rate-limits.ts packages/paperclip-runner/src/drivers/provider-rate-limits.ts packages/paperclip-runner/runner/crates/runner-core/src/provider_rate_limits.rs -> packages/shared/src/provider-rate-limits.test.ts server/src/services/ai-usage-store.test.ts
+
+# Reopen-failure diagnostics and APP-3029 fresh-workspace fallback on archived workspaces.
+server/src/services/heartbeat/environment-selection.ts server/src/services/workspace-reopen-failure.ts -> server/src/services/heartbeat/environment-selection-reopen-failure.test.ts server/src/__tests__/workspace-reopen-failure.test.ts
+
+# The audit heartbeat owns an interval outside the scheduler under test.
+server/src/index.ts server/src/middleware/download-audit.ts -> server/src/__tests__/server-startup-feedback-export.test.ts server/src/__tests__/download-audit.test.ts
+
+# Owner assertions must never become provider observations or survive loss of access.
+server/src/services/ai-owner-report.ts server/src/routes/ai-connections.ts server/src/process-metrics.ts -> server/src/__tests__/ai-connections.test.ts
+
+# Catch drift between the acquire RPC deadline and Kubernetes provisioning.
+packages/plugins/sandbox-providers/kubernetes/src/manifest.ts -> server/src/__tests__/bundled-plugins.test.ts
+packages/plugins/sandbox-providers/kubernetes/src/types.ts packages/plugins/sandbox-providers/kubernetes/src/manifest.ts packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
+server/src/services/plugin-worker-manager.ts packages/plugins/sdk/src/protocol.ts -> server/src/__tests__/plugin-worker-manager.test.ts
+packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts
+
+# A failed acquire is recovered through the plugin's creation identity and the host cleanup sweep.
+packages/plugins/sandbox-providers/kubernetes/src/creation-recovery.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
+server/src/services/sandbox-creation-operations.ts -> server/src/__tests__/environment-runtime.test.ts

@@ -54,6 +54,7 @@ import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
 } from "../headless/labels.js";
+import { resolveLabelColorHex } from "../unified-labels.js";
 import {
   SCHEMA_REF_REGEX,
   normalizeChannelPath,
@@ -652,6 +653,7 @@ export const issueReviewRequestSchema = z
 export const issueExecutionStateSchema = z.object({
   status: z.enum(ISSUE_EXECUTION_STATE_STATUSES),
   currentStageId: z.string().guid().nullable(),
+  currentStageAttemptId: z.string().guid().nullable().optional(),
   currentStageIndex: z.number().int().nonnegative().nullable(),
   currentStageType: z.enum(ISSUE_EXECUTION_STAGE_TYPES).nullable(),
   currentParticipant: issueExecutionStagePrincipalSchema.nullable(),
@@ -923,6 +925,60 @@ function withCreateIssueStatusDefault<T extends z.ZodRawShape>(
   }, schema);
 }
 
+/** `owner/repo`, as GitHub spells a repository. */
+export const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+$/;
+
+const githubRepositorySchema = z.string().trim().max(200).regex(GITHUB_REPOSITORY_PATTERN, {
+  message: "repository must be owner/repo",
+});
+const githubNumberSchema = z.number().int().positive().max(2_147_483_647);
+const githubUrlSchema = z.string().trim().url().max(2_000).refine(
+  (value) => /^https:\/\/github\.com\//i.test(value),
+  { message: "url must be a https://github.com/ URL" },
+);
+
+/**
+ * The concrete event that wakes a blocked issue's owner. Monitor times are
+ * normalized to canonical UTC ISO strings so stored values sort as text.
+ */
+export const issueUnblockWakeTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("github_issue"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+    waitKind: z.enum(["provider_request", "evidence"]).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("github_pr"),
+    repository: githubRepositorySchema,
+    number: githubNumberSchema,
+    url: githubUrlSchema.optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("routine"),
+    routineId: z.string().guid(),
+    ownerAgentId: z.string().guid().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal("monitor"),
+    nextCheckAt: z.string().trim().datetime({ offset: true })
+      .transform((value) => new Date(value).toISOString()),
+  }).strict(),
+]);
+
+export const issueUnblockDescriptorSchema = z
+  .object({
+    owner: z.union([
+      z.object({ agentId: z.string().guid() }).strict(),
+      z.object({ userId: z.string().trim().min(1) }).strict(),
+      z.literal("board"),
+    ]),
+    action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
+    wakeTarget: issueUnblockWakeTargetSchema.optional(),
+  })
+  .strict();
+
 const createIssueBaseSchema = z.object({
   projectId: z.string().guid().optional().nullable(),
   projectWorkspaceId: z.string().guid().optional().nullable(),
@@ -930,18 +986,7 @@ const createIssueBaseSchema = z.object({
   visibility: z.enum(["open", "private"]).optional().default("open"),
   parentId: z.string().guid().optional().nullable(),
   blockedByIssueIds: z.array(z.string().guid()).optional(),
-  unblockDescriptor: z
-    .object({
-      owner: z.union([
-        z.object({ agentId: z.string().guid() }).strict(),
-        z.object({ userId: z.string().trim().min(1) }).strict(),
-        z.literal("board"),
-      ]),
-      action: multilineTextSchema.pipe(z.string().trim().min(1).max(2_000)),
-    })
-    .strict()
-    .optional()
-    .nullable(),
+  unblockDescriptor: issueUnblockDescriptorSchema.optional().nullable(),
   /**
    * Inherit the project and workspace strategy of this issue. The new task never
    * shares the source issue's realized workspace; it gets its own from the project base.
@@ -1104,14 +1149,45 @@ export type CreateAcceptedPlanDecomposition = z.infer<
   typeof createAcceptedPlanDecompositionSchema
 >;
 
-export const createIssueLabelSchema = z.object({
-  name: z.string().trim().min(1).max(48),
-  color: z
-    .string()
-    .regex(/^#(?:[0-9a-fA-F]{6})$/, "Color must be a 6-digit hex value"),
-});
+export const issueLabelColorSchema = z
+  .string()
+  .trim()
+  .transform((value, ctx) => {
+    const resolved = resolveLabelColorHex(value);
+    if (!resolved) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Color must be a 6-digit hex value or valid swatch id",
+      });
+      return z.NEVER;
+    }
+    return resolved;
+  });
+
+export const createIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    labelKey: writableKvLabelKeySchema.optional(),
+    labelValue: kvLabelValueSchema.nullable().optional(),
+    color: issueLabelColorSchema,
+  })
+  .refine((data) => Boolean(data.name || data.labelKey), {
+    message: "Provide either name or labelKey",
+    path: ["name"],
+  });
 
 export type CreateIssueLabel = z.infer<typeof createIssueLabelSchema>;
+
+export const updateIssueLabelSchema = z
+  .object({
+    name: z.string().trim().min(1).max(128).optional(),
+    color: issueLabelColorSchema.optional(),
+  })
+  .refine((data) => data.name !== undefined || data.color !== undefined, {
+    message: "Provide name or color to update",
+  });
+
+export type UpdateIssueLabel = z.infer<typeof updateIssueLabelSchema>;
 
 const issueCommentAttachmentIdsSchema = z
   .array(z.string().uuid())
@@ -1142,6 +1218,10 @@ export const updateIssueSchema = objectWithoutDefaults(
       .union([issueExecutionMonitorOnlyPolicyUpdateSchema, issueExecutionPolicySchema])
       .optional()
       .nullable(),
+    /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
+    expectedExecutionStageId: z.string().guid().optional(),
+    /** Reject a stage decision unless the pending stage attempt matches (distinguishes resubmitted review rounds). */
+    expectedExecutionStageAttemptId: z.string().guid().nullable().optional(),
     requestDepth: issueRequestDepthInputSchema.optional(),
     assigneeAgentId: z.string().trim().min(1).optional().nullable(),
     kvLabels: issueKvLabelsPatchSchema.optional(),
@@ -1178,6 +1258,15 @@ export const updateIssueSchema = objectWithoutDefaults(
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;
+
+export const updateIssueRequestSchema = z.union([
+  updateIssueSchema.omit({ expectedStatusVersion: true }).strict(),
+  z.strictObject({
+    status: z.literal("todo"),
+    expectedStatusVersion: updateIssueSchema.shape.expectedStatusVersion.unwrap(),
+  }),
+]);
+
 export type IssueExecutionWorkspaceSettings = z.infer<
   typeof issueExecutionWorkspaceSettingsSchema
 >;
@@ -1628,7 +1717,7 @@ const paperclipQuestionSchema = z
     options: z.array(paperclipQuestionOptionSchema).max(128).optional(),
     customAnswer: z
       .object({
-        enabled: z.literal(true),
+        enabled: z.boolean(),
         label: maxStringLength(z.string(), 1000).optional(),
         placeholder: maxStringLength(z.string(), 1000).optional(),
       })
@@ -1806,6 +1895,11 @@ export const askUserQuestionsAnswerSchema = z.object({
 });
 
 export const askUserQuestionsResultSchema = z.object({
+  workLookup: z.object({
+    sources: z.string().max(8000).nullable(),
+    name: z.string(),
+    domain: z.string(),
+  }).optional(),
   version: z.literal(1),
   outcome: z
     .enum(["skipped", "withdrawn", "issue_closed", "addressee_deleted"])
@@ -1907,6 +2001,7 @@ const qualityReviewBindingSchema = z.object({
 }).strict();
 
 export const requestConfirmationPayloadSchema = z.object({
+  projectGitAuthorization: z.object({ version: z.literal(1), projectId: z.string().uuid() }).strict().optional(),
   qualityReview: qualityReviewBindingSchema.optional(),
   version: z.literal(1),
   prompt: z.string().trim().min(1).max(1000),
@@ -2554,6 +2649,11 @@ export type LinkIssueApproval = z.infer<typeof linkIssueApprovalSchema>;
 
 export const createIssueAttachmentMetadataSchema = z.object({
   issueCommentId: z.string().guid().optional().nullable(),
+  // A file attached to the task itself, not a comment-composer upload. Sent as
+  // a multipart field, so the string forms are accepted.
+  issueLevel: z
+    .union([z.boolean(), z.enum(["true", "false"]).transform((value) => value === "true")])
+    .optional(),
 });
 
 export type CreateIssueAttachmentMetadata = z.infer<

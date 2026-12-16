@@ -57,9 +57,43 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
+
+## Task recovery after account repair
+
+A pending AI connection request is rechecked against the agent's saved account
+selection. Reconnecting an account, changing the personal default, changing the
+agent's account or harness, and changing account eligibility or the human audience
+notify the existing connection continuation worker after the write commits.
+
+The source must be a failed authentication or missing-account run on the same
+task and agent, addressed to the current responsible user. Setup requests keep
+their existing completion path.
+
+For tasks in progress or in review, the worker expires an obsolete request when
+the selected account is healthy and both the responsible user and agent have
+access. This is a system observation, not a human approval. It changes no
+credential, grant, default or agent binding. A resumed run uses a fresh provider
+session and normal task admission. Separate questions and approvals still block
+continuation. Manual blocks, closed tasks, and reassignment remain protected.
+A blocked task resumes only when that same failed run still owns its active AI
+configuration recovery action. Accounts that still need explicit adoption retain
+their setup request.
+If another failure or blocker takes over after retirement, the obsolete delivery
+settles without waking the task.
+Earlier retired cards recheck current account access without needing to own a
+later block. A later repair can therefore resume through its own recovery action.
+After an explicit provider change, an expired request for the old provider does
+not constrain the new selection. Pending requests and access checks for the
+current provider still block continuation when required.
+
+Database fixture coverage is in `ai-connections.test.ts`. It covers
+repair, permission failures, separate review gates, duplicate delivery and
+transaction commit/rollback notifications. It does not establish live provider
+login or deployed recovery.
 
 ## Compatibility and selection
 
@@ -171,33 +205,15 @@ grant through encrypted vault secret references, with existing consumer bindings
 Safe provider-reported account identity is optional; secret references, tokens,
 and authentication paths are never account labels.
 
-Permissions shows account details separately from the connection's maintenance
-controls: the provider account email and organization when available, the sign-in
-method, and personal or company-shared access. A Paperclip owner name is not
-evidence of the provider login. Anthropic setup tokens can permit inference while
-denying profile access; in that case the screen explains that Anthropic did not
-permit reading the account email. A profile denial does not mark a connected
-credential as disconnected.
-
-OpenAI subscription connections also show the selected **ChatGPT workspace**.
-The lookup uses OpenAI's Codex accounts endpoint and matches the workspace ID
-saved with that connection. It does not select the first or default workspace,
-or infer a workspace from an email or Paperclip access. A personal workspace
-without a provider name shows **Personal workspace** only when OpenAI reports
-its type. Missing names, ambiguous matches, and denied lookups show an unavailable
-state while keeping the saved email and connection controls. API keys and routed
-connections do not use this lookup.
-The endpoint and response formats follow OpenAI's [Codex backend client](https://github.com/openai/codex/blob/58627e6feac9f69cbbb405d85f4f7343eca75a35/codex-rs/backend-client/src/client.rs#L525)
-and [account response types](https://github.com/openai/codex/blob/58627e6feac9f69cbbb405d85f4f7343eca75a35/codex-rs/backend-client/src/types.rs#L130).
-
+The account details endpoint
 `GET /api/companies/:companyId/ai-connections/:connectionId/identity?grantId=...`
-checks company membership, connection-management authority, and the selected
-credential's human audience before opening the credential. The response contains
-only safe account labels and bounded status messages. The provider profile reads
-have a 15-second headers/body deadline and no redirects. Each runs separately from
-the account/grants reads, so profile loading or failure cannot block account
-maintenance. The UI reuses an observation for five minutes, scoped to the company,
-connection, grant, and grant update time. Reconnect requires a new observation.
+checks company membership, connection-management authority, the credential
+audience and the current credential version. A direct, authenticated Codex
+app-server can provide an email through `account/read` with `refreshToken: false`.
+An email is a display hint only. It cannot identify the selected workspace or a
+billing seat. Runnerd never transports personal account details. Claude
+subscriptions, API keys and routed connections have no profile lookup here.
+Unavailable details leave connection health and maintenance controls unchanged.
 
 Company-scoped `/api/companies/:companyId/ai-connections` operations provide list,
 API-key creation/reconnect, personal defaults, completed login references, and
@@ -230,56 +246,58 @@ checks account access again after allocation so changes during setup still apply
 
 ## On-demand usage limits
 
-The AI account detail has **Check usage**. It reads the selected account only
-when requested; opening the account, listing connections, and starting either
-runner do not invoke this probe. There is no scheduling, provider selection,
-quota enforcement, credit purchase, or automatic retry attached to it.
+Choose **Check usage** in the AI account details to request an observation.
+Opening a page, listing connections, or starting a runner does not trigger
+this action. The operation does not purchase credits, consume a reset,
+change concurrency, or start an agent turn.
 
-`aiConnectionService(db).probeUsage(companyId, userId, connectionId, grantId?)`
-is the common server operation for legacy and native runner connections.
 `GET /api/companies/:companyId/ai-connections/:connectionId/usage?grantId=...`
-exposes it to board users. The UI client calls `aiConnectionsApi.probeUsage`.
-The optional grant ID must belong to this connection; omit it only when exactly
-one authorized grant exists. The company membership, personal owner/shared human
-audience, connection lifecycle, and credential ownership checks run before any
-provider request. Agent API keys cannot call this board endpoint. Internal
-execution callers must also use the normal runner connection selection checks
-for agent installation and responsible-user authority before using its result.
+invokes `aiConnectionService(db).probeUsage`. If multiple grants are visible,
+choose the grant explicitly. The server checks membership, audience,
+connection health, grant and secret state before a managed read. A running
+client must match the company, provider, grant, responsible user, secret
+and session epoch. Reconnection, rotation or revocation invalidates pending
+results. The server coalesces concurrent reads and caches successful Codex
+and Antigravity readings for up to five minutes, ending earlier at reset.
+Manual reports stay separate from the cache used to route work.
 
-The returned `AiConnectionUsage` contains a timestamp and probe status (`ok`,
-`unsupported`, `unavailable`, or `error`), provider/source, every reported limit
-window, model/feature scope, exact window duration when known, reset time,
-utilization/remaining percentage, absolute allowance when reported, and overage
-settings/balance. The list summary advertises `usageProbeSupported`.
-`limitReached` describes that window; `allowed` preserves explicit provider
-admission for its limit group. A model-specific exhausted window must not be
-treated as an account-wide denial. Codex workspace spend controls are also
-returned when present. Percentages remain provider percentages: 0.5 means 0.5%,
-99.99 stays below exhaustion, and values above 100 remain visible.
-
-Capability means the provider has a probe implementation, not that every token
-has permission to read it. Claude `setup-token` credentials characterized in
-this repo request only `user:inference`; the provider can require `user:profile`
-for [usage access](https://github.com/anthropics/claude-code/issues/13724).
-A 403 returns `permission_denied` with no limits, distinct from expired
-authentication or exhausted capacity. Minting another inference-only token
-does not establish usage access. This probe cannot add scopes to a stored token.
+Without a matching runtime the account can display a previous observation
+with its original time. Missing data stays unavailable. A provider rejection
+can block work even if the percentage is unknown. Reported percentages remain
+percentage points, so 0.5 means 0.5%.
 
 | Connection | Read-only source | Observations |
 | --- | --- | --- |
-| Codex subscription | `GET https://chatgpt.com/backend-api/wham/usage` with stored access token and account ID | Primary/secondary windows, additional feature/model limits, provider admission, workspace spend control, credit balance |
-| Claude subscription | `GET https://api.anthropic.com/api/oauth/usage`, with stored OAuth token and `anthropic-beta: oauth-2025-04-20` | Legacy and structured session/weekly/scoped windows, monthly extra usage, structured spend when legacy extra usage is absent |
+| Codex subscription | [Codex app-server](https://developers.openai.com/codex/app-server/) events and explicit `account/rateLimits/read` in the active client | Separate limit IDs, reported periods, percentages, resets and reported plan when present |
+| Claude subscription | [Agent SDK rate-limit events](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent) | Status and optional reset or utilization. No OAuth profile or usage request |
+| Google Antigravity subscription | [Official quota command](https://antigravity.google/docs/cli/commands/usage/) in the authorized runtime | Separate model groups and periods, remaining counts or percentages when supplied |
 | Grok subscription | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with stored token and `x-xai-token-auth: xai-grok-cli` | Included-plan utilization/period when reported, separately reported on-demand allowance and prepaid balance in USD cents |
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
-These subscription sources are provider-client endpoints, not a promise of a
-stable public API. Codex's current endpoint/shape is grounded in the official
-[backend client](https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs)
-and [response models](https://github.com/openai/codex/blob/main/codex-rs/codex-backend-openapi-models/src/models/rate_limit_status_payload.rs).
-Claude uses the same OAuth endpoint as the existing adapter probe; official
-[usage documentation](https://code.claude.com/docs/en/costs) describes plan windows,
-extra usage, and usage-check rate limiting. Grok's endpoint, optional fields, and
+Google's manual quota pilot is off by default. Before activation, confirm
+the signed-in account and the installed official client's zero-turn JSON
+schema in the intended owner's runtime. Configure both server settings
+through the reviewed deployment.
+
+- Set `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=scoped-v1`.
+- Set `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE` to exactly
+  `<company-uuid>:<connection-uuid>:<grant-uuid>` using the three full
+  lowercase IDs for that single verified grant. Lists and wildcards are invalid.
+
+Only the original grant creator may request a read. A shared grant must
+name that user as its sole member. A second active grant on the same
+connection makes the account ambiguous and blocks reporting. The server
+rechecks authorization for fresh, cached and concurrent responses. The
+pilot excludes Gemini API keys and never starts background polling.
+
+Remove either setting to stop manual reads. Previously recorded reports,
+including count-only windows, remain available as passive observations to
+the authorized owner. The legacy value `true` is disabled in scoped builds.
+Older builds ignore `scoped-v1`, so rolling back the binary leaves the pilot
+off. Never restore the legacy setting during a rollback.
+
+Grok's endpoint, optional fields, and
 USD-cent units follow its official
 [billing implementation](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/extensions/billing.rs).
 It prefers `creditUsagePercent` and `currentPeriod`, with `used`/`monthlyLimit`
@@ -288,33 +306,16 @@ as the legacy included-allowance fallback. The official
 OpenRouter documents its
 [key limits endpoint](https://openrouter.ai/docs/api/reference/limits).
 
-Unknown values are `null`, never assumed zero. A present Grok `Cent` message `{}`
-means zero under its documented proto3 encoding; an absent message or omitted
-included-usage percentage remains unknown. Claude's `is_active` dashboard flag
-does not establish whether requests are allowed. Named Claude limit groups keep
-their own identities and scopes, including `session` and `weekly_all` groups.
-They do not replace the legacy account-wide windows. An enabled extra-usage switch or remaining
-spend allowance does not establish a funded usable balance; overage `available`
-stays unknown unless the provider confirms it or reports it disabled/exhausted.
-An unlimited OpenRouter key does not establish account balance. A Grok reset
-timestamp alone does not establish weekly/monthly cadence. API rate limiting
-of the *probe* is an error, not an exhausted subscription. Malformed/empty
-responses and network failures return no fresh limits. Responses are `no-store`,
-bounded to 256 KiB and 15 seconds, use fixed endpoints with redirects disabled,
-and contain neither credentials nor raw provider errors. Expired credentials
-report `authentication_required`; the probe does not exchange refresh tokens
-or change connection health.
+Unknown values are `null`. An absent included-usage measurement cannot establish
+zero use or remaining capacity. A Grok `Cent` message of `{}` represents zero under
+its proto3 encoding. A reset timestamp alone cannot establish cadence. HTTP
+probes use fixed endpoints with redirects disabled and bounded response bodies.
+A throttled probe does not establish subscription exhaustion. Responses carry
+`no-store` and omit credentials and raw provider errors.
 
-The Costs dashboard uses the company quota endpoint. It reads each authorized
-managed subscription separately, retaining the last successful observation on
-transient errors. For managed Codex accounts, a 401 can trigger one persisted
-OAuth refresh; it defers while potentially competing OpenAI work is active.
-Refresh takes the company secret-mutation lock before database row locks and
-requires those row locks immediately, before exchanging a single-use token.
-Reconnect and runtime credential write-back follow the same lock order.
-Credential resolution checks its version after any database wait and reloads a
-rotated value before giving it to a new run. Unknown utilization has no progress
-bar, but any provider-reported reset time remains visible.
+The Costs dashboard reads current authorized observations from the usage store.
+Dashboard polling cannot open a subscription credential, invoke a provider
+command, exchange a token, or substitute the control-plane host login.
 
 Verification:
 
@@ -323,30 +324,9 @@ pnpm exec vitest run server/src/services/ai-connection-usage.test.ts server/src/
 pnpm check:token-gates
 ```
 
-Fixtures prove normalization, credential isolation and manual UI behavior. Live
-provider/account entitlement qualification is separate; provider-side omissions
-remain unknown and must not be used downstream as proof of available capacity.
-On 2026-10-02, a real local Codex access token was saved to an encrypted,
-disposable test connection. The actual connection usage HTTP route returned 200
-with `status: ok`, a weekly window at 100% used, its reset time, denied included
-usage, and available overage credits. The same stored connection passed selection
-checks for both `codex_local` and `paperclip_runner` with the native Codex provider.
-This verifies the connection API/vault/provider path and both selection paths;
-it does not claim a live runner turn or browser acceptance test. The disposable
-database and vault home were removed after verification.
-After the operator signed in again on 2026-10-02, real Claude Keychain and Grok
-file credentials were saved to encrypted disposable connections. Both the
-provider requests and actual connection usage HTTP route returned 200 with
-`status: ok`. Selection checks passed for `claude_local`, native Claude,
-ACP Claude, `grok_local`, and ACP Grok through `paperclip_runner`.
-Claude returned session and weekly usage at 0%, a scoped weekly window, and
-enabled extra usage. Grok returned a weekly period and zero on-demand allowance
-and prepaid balance, but omitted included-plan usage; it remains unknown rather
-than being reported as 0% or available capacity. The live shapes prompted
-regressions for Claude structured limits/spend and Grok legacy usage, monetary
-units, absent percentages, and proto3 zero messages. The disposable database
-and encrypted vault were removed. These checks started no provider turn and
-exchanged no refresh tokens.
+Fixtures cover normalization, credential isolation, grant revocation,
+manual invocation and missing data. Live provider and entitlement checks
+are separate release gates.
 
 ## Runtime isolation
 
@@ -381,6 +361,12 @@ After explicit, validated adoption, the durable delivery reopens only the
 blocked task whose latest failure and active configuration recovery still match
 the card. A newer failure, reassignment, manual hold, or restricted external chat
 does not resume through an old card.
+
+Codex CLI authentication failures are classified from protocol error events and
+process diagnostics. Command output and agent messages may quote application
+errors such as "expired refresh token" during a source review; those quotes do
+not invalidate the selected AI connection. A non-authentication provider failure
+keeps its original message and does not request sign-in again on that basis.
 
 An attributed managed credential is marked as needing reauthorization only if
 its stored generation still matches the failed run. Late failures cannot
@@ -620,16 +606,18 @@ the server preserves the managed binding and will not restore legacy fallback.
 
 Local installations do not need a sandbox to connect a subscription. Connections,
 onboarding, and agent setup share `LocalProviderLoginInstructions` and
-`useLocalAiLogin`. Claude and Codex start a local provider process behind the
-browser sign-in card. Claude accepts the authorization code in that card; Codex
-displays its device code there. The user does not run a shell command. Each
+`useLocalAiLogin`. Claude, Codex, and Grok start a local provider process behind
+the browser sign-in card. Claude accepts the authorization code in that card; Codex
+displays its device code there. Grok CLI 2.x opens a sign-in method menu; the
+runner chooses "Sign in with Grok" and shows the Cursor-hosted sign-in link,
+or the x.ai device code from older CLI releases. The user does not run a shell
+command. Each
 local runner requires Python 3 for its pseudo-terminal (included in the Docker
 image) and the corresponding provider CLI on the Paperclip host. Each
 attempt retains a private credential home. The home is never seeded with the
 operator's existing login: copying a rotating refresh token would
 allow managed runs to invalidate credentials still used by legacy agents or the
 operator's terminal. The user completes browser sign-in, then clicks Connect.
-Grok retains its terminal sign-in flow until it has a local browser login runner.
 
 Google Antigravity sign-in uses the pinned native ACP runtime installed with
 `paperclipai runtime setup antigravity`. Its browser redirect returns to a
@@ -714,7 +702,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 
@@ -781,35 +769,11 @@ requires a fresh session. The metadata is removed before passing session params
 to an adapter. Temporary authentication-home paths do not change the configuration
 fingerprint. These checks do not relax current connection authorization.
 
-Quota polling has a 20-second response deadline. Once a managed OAuth refresh
-starts, it has its own 60-second request lifetime so the replacement token body
-can still be read and committed after the dashboard stops waiting. A successful
-refreshed observation uses the saved grant/secret revision as its cache identity.
-A reconnect during credential resolution defers the poll instead of associating
-one account's quota with another revision. Both Costs surfaces retain matching
-successful observations on transient failures and clear them on authentication
-failure or credential rotation.
-
-Managed runtime token write-back retries a company-lock timeout twice (three
-30-second acquisition attempts), so a slow quota exchange does not discard a
-different account's replacement tokens. Any remaining write-back error preserves
-the private runtime home for retry; cleanup deletes it only after a successful
-transaction or an intentional freshness/authorization discard. These retained
-homes are recovery evidence, not a background replay queue; persistent database
-or lock failures still require operator intervention.
-
-Server-owned quota refresh validates and locks the current grant and secret in
-Postgres before exchanging a token. A failed database prerequisite prevents the
-exchange. A returned replacement is saved directly into the existing secret
-store. The same logical operation keeps it in memory for at most three save
-attempts. A lost commit response is reconciled against the current saved value;
-reconnect, revocation, secret-version and session-epoch changes win over a delayed
-save. Save retries never repeat the OAuth exchange and no new recovery file is
-written for this path, in cloud or local deployments.
-
-If all save attempts fail, the request fails. If the server process then exits,
-the unsaved replacement is lost. V1 accepts signing in again after the next failed
-use; it does not report successful refresh or keep a second credential vault.
+Only the authenticated runtime handles provider token rotation. The server
+does not exchange a Codex refresh token to answer quota requests. Runtime
+credential write-back retries a company-lock timeout twice. A write-back failure
+preserves the private runtime home for retry. Cleanup deletes it only after a
+successful transaction or a deliberate freshness or authorization discard.
 
 Remote Codex Runner tasks retain their private credential until secret writeback
 and the lease's credential handoff commit. Provider completion follows that
@@ -897,9 +861,12 @@ Only fixed official provider endpoints receive control-plane key checks. Custom
 endpoints and Bedrock are exercised by the selected harness in the selected
 execution environment, through **Run test**. Saving a custom connection records
 configuration; it is not proof that the model can respond. HTTPS is required for
-remote URLs; loopback endpoints may use HTTP. Localhost refers to the agent’s
-execution environment, including when it is a sandbox. URLs cannot contain user
-credentials, query parameters, or fragments.
+remote gateway URLs; local endpoints may use HTTP for loopback and literal
+private-network IP addresses (RFC 1918 LAN and IPv6 ULA, excluding CGNAT,
+link-local, and cloud metadata addresses such as `169.254.0.0/16`,
+`100.100.100.200`, `fe80::/10`, and `fd00:ec2::254`). Local addresses refer to
+the agent’s execution environment, including when it is a sandbox. URLs cannot
+contain user credentials, query parameters, or fragments.
 
 Managed Grok uses a disposable runtime home. Paperclip does not retain or restore
 Grok transcript files into host temporary directories: private file modes do not
@@ -989,16 +956,11 @@ the selected date range.
 
 Discovery uses the managed AI connection actually selected for a run, or the
 connected accounts visible to the user viewing Costs. An administrator cannot
-probe another user's private credentials. OpenAI identity combines workspace and
-seat claims from the exact bearer token accepted by its usage endpoint, with
-the selected workspace checked against those claims. An editable ID token cannot
-establish identity or grant price-edit access. Claude's OAuth profile combines
-organization and account identity when the token allows profile access. Identity
-keys are company-scoped hashes; reporting never exposes tokens, raw provider IDs,
-or credential hashes. Multiple agents and connections sharing a known paid seat
-count once. Distinct seats remain separate even in the same workspace. Before
-provider verification, each connection grant has its own unconfirmed record;
-local claims alone cannot combine another user's account or billing editors.
+probe another user's private credentials. New personal subscription records
+are scoped to the company, grant and login session. Client reports, emails,
+token claims and matching percentages do not verify a shared paid seat or
+grant billing-editor access. Keep existing verified records and manually
+link plans only after the owner confirms the identity.
 
 Supported exact plan identifiers with a stable account identity map to dated, USD, before-tax web list prices
 in `packages/shared/src/subscriptions.ts`. The UI labels these **Estimated** (or
@@ -1020,8 +982,8 @@ edits. Ending or excluding tracking does not cancel the provider subscription.
 Disconnecting a connection also does not prove that billing stopped, so the fee
 continues until explicitly ended or excluded.
 
-Claude setup tokens can lack profile permission. Grok plan observations currently
-do not supply a verified billing identity. Such connections retain an unconfirmed
+Quota reports and plan observations do not supply a verified billing identity.
+Such connections retain an unconfirmed
 identity and may need manual linking after a credential change. An unconfirmed
 identity requires a user-supplied price before contributing a monthly fee, so
 credential rotations cannot multiply automatic list-price estimates. **Link accounts**

@@ -16,6 +16,7 @@ import {
   issueExecutionDecisions,
   issueWorkProducts,
   issues,
+  principalPermissionGrants,
   projects,
 } from "@paperclipai/db";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
@@ -28,6 +29,7 @@ import { buildHostServices } from "../services/plugin-host-services.js";
 import { projectService } from "../services/projects.js";
 import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
 import type { PluginEventBus } from "../services/plugin-event-bus.js";
+import { grantTaskAssignment } from "./helpers/task-assignment.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -50,13 +52,8 @@ type Stage = {
   participants?: Array<{ id?: string; type: string; agentId?: string | null; userId?: string | null }>;
 };
 
-/**
- * APP-3779: the CTO may drop an unsatisfied SHA-flagged review stage on an
- * issue with no pull request, with a recorded reason. Reproduces APP-2339: an
- * agent-created ops child inherits the project's SHA review stage and a
- * comment links another repository's PR, so the no-PR waiver can't apply.
- */
-(support.supported ? describe : describe.skip)("CTO waiver of a SHA-flagged review stage (APP-3779)", () => {
+// The board-only stage lock takes precedence over the legacy CTO waiver.
+(support.supported ? describe : describe.skip)("removal of an inherited review stage", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   const emittedPluginEvents: PluginEvent[] = [];
@@ -85,6 +82,7 @@ type Stage = {
     await db.delete(approvals);
     await db.delete(issues);
     await db.delete(projects);
+    await db.delete(principalPermissionGrants);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -122,6 +120,7 @@ type Stage = {
         permissions: {},
       })),
     );
+    await grantTaskAssignment(db, companyId, engineerId);
     const project = await projectService(db).create(companyId, {
       name: "Deployments",
       executionWorkspacePolicy: {
@@ -233,7 +232,7 @@ type Stage = {
       .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, EXECUTION_POLICY_STAGE_WAIVED_ACTION)));
   }
 
-  it("lets the CTO drop the stranded SHA stage with a recorded reason, then close with no SHA", async () => {
+  it("requires a board decision even when the CTO supplies a reason for removing the SHA stage", async () => {
     const seeded = await seed();
     const { issueId, shaStage } = await strandedChild(seeded);
 
@@ -262,28 +261,32 @@ type Stage = {
     const engineerStrip = await engineer
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: null, comment: "No PR here; dropping the review." });
-    expect(engineerStrip.status, JSON.stringify(engineerStrip.body)).toBe(422);
-    expect(engineerStrip.body.details).toMatchObject({ code: "execution_policy_stages_protected", reason: "not_cto" });
+    expect(engineerStrip.status, JSON.stringify(engineerStrip.body)).toBe(403);
+    expect(engineerStrip.body.code).toBe("execution_stage_removal_locked");
 
     const cto = await asAgent(seeded.companyId, seeded.ctoId, issueId);
     const silent = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null });
-    expect(silent.status, JSON.stringify(silent.body)).toBe(422);
-    expect(silent.body.details).toMatchObject({ code: "execution_policy_stages_protected", reason: "reason_required" });
+    expect(silent.status, JSON.stringify(silent.body)).toBe(403);
+    expect(silent.body.code).toBe("execution_stage_removal_locked");
     expect(await waivedActivity(issueId)).toHaveLength(0);
     expect((await storedPolicy(issueId)).executionPolicy).toMatchObject({ stages: [{ id: shaStage.id }] });
 
-    const reason = "Ops task with no PR of its own; deployments#836 is referenced, not shipped here.";
-    const waived = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: reason });
-    expect(waived.status, JSON.stringify(waived.body)).toBe(200);
-    expect(waived.body.executionPolicy ?? null).toBeNull();
-    const [activity] = await waivedActivity(issueId);
-    const [comment] = await db
-      .select()
-      .from(issueComments)
+    const reason = "The certificate rotation has no pull request of its own.";
+    const denied = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: reason });
+    expect(denied.status, JSON.stringify(denied.body)).toBe(403);
+    expect(denied.body.code).toBe("execution_stage_removal_locked");
+    expect((await storedPolicy(issueId)).executionPolicy).toMatchObject({ stages: [{ id: shaStage.id }] });
+    expect(await waivedActivity(issueId)).toHaveLength(0);
+    const matchingComments = () => db.select().from(issueComments)
       .where(and(eq(issueComments.issueId, issueId), eq(issueComments.body, reason)));
-    expect(comment).toBeDefined();
-    expect(activity).toMatchObject({ actorType: "agent", actorId: seeded.ctoId, agentId: seeded.ctoId });
-    expect(activity!.details).toMatchObject({ stageIds: [shaStage.id], commentId: comment!.id });
+    expect(await matchingComments()).toHaveLength(0);
+
+    const board = request(app({ type: "board", source: "local_implicit", userId: "board-user-1" }));
+    const removed = await board.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: reason });
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect((await storedPolicy(issueId)).executionPolicy).toBeNull();
+    expect(await matchingComments()).toHaveLength(1);
+    expect(await waivedActivity(issueId)).toHaveLength(0);
 
     // Back with the engineer (a fresh run owns it), the issue closes with no Reviewed-SHA anywhere.
     const closeRunId = await seedRun(seeded.companyId, seeded.engineerId, issueId);
@@ -311,14 +314,17 @@ type Stage = {
     const cto = await asAgent(seeded.companyId, seeded.ctoId, issueId);
 
     const all = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: "Not code." });
-    expect(all.status, JSON.stringify(all.body)).toBe(422);
-    expect(all.body.details).toMatchObject({ code: "execution_policy_stages_protected", reason: "stage_not_agent_added" });
+    expect(all.status, JSON.stringify(all.body)).toBe(403);
+    expect(all.body.code).toBe("execution_stage_removal_locked");
 
     const approvalOnly = await cto
       .patch(`/api/issues/${issueId}`)
       .send({ executionPolicy: { stages: [stages[0]] }, comment: "Not code." });
     expect(approvalOnly.status, JSON.stringify(approvalOnly.body)).toBe(422);
-    expect(approvalOnly.body.details).toMatchObject({ reason: "stage_not_agent_added" });
+    expect(approvalOnly.body.details).toMatchObject({
+      code: "execution_policy_stages_protected",
+      reason: "stage_not_agent_added",
+    });
     expect(await waivedActivity(issueId)).toHaveLength(0);
     expect(((await storedPolicy(issueId)).executionPolicy as { stages: Stage[] }).stages).toHaveLength(2);
 
@@ -710,8 +716,8 @@ type Stage = {
     }).where(eq(issues.id, issueId));
     const cto = await asAgent(seeded.companyId, seeded.ctoId, issueId);
     const res = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: "Not code." });
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.details).toMatchObject({ reason: "stage_not_sha_review" });
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.code).toBe("execution_stage_removal_locked");
   });
 
   it("never lets the CTO drop the SHA stage when the issue has a pull_request work product", async () => {
@@ -728,8 +734,8 @@ type Stage = {
     });
     const cto = await asAgent(seeded.companyId, seeded.ctoId, issueId);
     const res = await cto.patch(`/api/issues/${issueId}`).send({ executionPolicy: null, comment: "Not code." });
-    expect(res.status, JSON.stringify(res.body)).toBe(422);
-    expect(res.body.details).toMatchObject({ code: "execution_policy_stages_protected", reason: "has_pull_request" });
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.code).toBe("execution_stage_removal_locked");
     expect(await waivedActivity(issueId)).toHaveLength(0);
   });
 });

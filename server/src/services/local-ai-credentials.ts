@@ -2,7 +2,7 @@ import { readLocalAiCredentialFile } from "./local-ai-credential-file.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { readIsolatedClaudeKeychainToken } from "@paperclipai/adapter-claude-local/server";
-import { readCodexAuthInfo, fetchCodexQuota } from "@paperclipai/adapter-codex-local/server";
+import { readCodexAuthInfo, fetchCodexRpcQuota } from "@paperclipai/adapter-codex-local/server";
 import { parseGrokAuthPayload, hasUsableGrokAuthValue } from "@paperclipai/adapter-grok-local/server";
 import type { AiProvider } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
@@ -23,9 +23,7 @@ export async function readVerifiedLocalAiCredentialDetails(provider: AiProvider,
 /** Read and verify a connection-specific login home. */
 export async function readVerifiedLocalAiCredential(provider: AiProvider, loginHome?: string): Promise<string> {
   if (provider === "openrouter") throw unprocessable("OpenRouter requires an API key.");
-  if (!loginHome) throw unprocessable(provider === "xai"
-    ? "Start local sign-in for this connection before connecting."
-    : "Start browser sign-in for this connection before connecting.");
+  if (!loginHome) throw unprocessable("Start browser sign-in for this connection before connecting.");
   try {
     if (provider === "google") return (await verifyAntigravityCredential(loginHome)).credential;
     if (provider === "anthropic") {
@@ -52,9 +50,14 @@ export async function readVerifiedLocalAiCredential(provider: AiProvider, loginH
       return token;
     }
     if (provider === "openai") {
+      const prior = await readCodexAuthInfo(loginHome);
+      if (!prior?.accessToken || !prior.refreshToken || !prior.idToken || !prior.accountId) throw new Error("Missing login");
+      const usage = await fetchCodexRpcQuota(loginHome);
+      // The official client owns token refresh. Import its final credential
+      // only if the selected account survived the verification unchanged.
       const auth = await readCodexAuthInfo(loginHome);
-      if (!auth?.accessToken || !auth.refreshToken || !auth.idToken) throw new Error("Missing login");
-      await fetchCodexQuota(auth.accessToken, auth.accountId);
+      if (!auth?.accessToken || !auth.refreshToken || !auth.idToken || auth.accountId !== prior.accountId
+        || (auth.email && usage.email && auth.email !== usage.email)) throw new Error("Account changed");
       return JSON.stringify({ tokens: { access_token: auth.accessToken, refresh_token: auth.refreshToken, id_token: auth.idToken, account_id: auth.accountId }, last_refresh: auth.lastRefresh });
     }
     const raw = await fs.readFile(path.join(loginHome!, "auth.json"), "utf8");
@@ -69,8 +72,6 @@ export async function readVerifiedLocalAiCredential(provider: AiProvider, loginH
     return raw;
   } catch {
     // Provider/CLI errors may contain credential material; never return them.
-    throw unprocessable(provider === "xai"
-      ? "Could not verify the local subscription. Run the sign-in command shown for this connection, finish signing in, then try Connect again."
-      : "Could not verify the local subscription. Finish browser sign-in for this connection, then try Connect again.");
+    throw unprocessable("Could not verify the local subscription. Finish browser sign-in for this connection, then try Connect again.");
   }
 }

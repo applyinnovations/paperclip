@@ -11,6 +11,7 @@ import {
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
+import { createAntigravityQuotaReader } from "./antigravity-quota.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
 import { trackAntigravityProcessLineage, type ProcessTableRead } from "./antigravity-process-lineage.js";
 import { ANTIGRAVITY_CLI_AGENT_NAME, antigravitySelections, classifyAntigravityRefusalText } from "./antigravity-swarm-guard.js";
@@ -191,7 +192,7 @@ async function applyModelSelection(
 }
 
 /**
- * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.19)
+ * Unified direct ACP runtime port for Google Antigravity (`agy acp` 1.5.30)
  * handling ordinary (non-swarm) turns on both local and Paperclip Cloud hosts.
  */
 export async function openAntigravityAcpRuntime(
@@ -200,6 +201,9 @@ export async function openAntigravityAcpRuntime(
 ): Promise<AcpxRuntimePort> {
   if (options.profile.agent !== "antigravity") {
     throw new Error("The Antigravity ACP runtime serves only the Antigravity profile");
+  }
+  if (options.mode !== undefined) {
+    throw new Error("The Antigravity ACP runtime serves only ordinary turns without a provider mode");
   }
   options.signal?.throwIfAborted();
   const requestTimeoutMs = dependencies.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -318,7 +322,7 @@ export async function openAntigravityAcpRuntime(
       ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
       : undefined;
     let opened: Json;
-    if (options.restoringSession === true) {
+    if (options.resumeIdentity !== undefined) {
       const saved = await readSavedSession(options.stateDirectory);
       if (!saved || saved.cwd !== options.cwd || saved.readOnly !== (options.readOnly === true)) {
         throw new AntigravitySavedStateIncompatibleError("the saved Antigravity conversation is missing or changed scope");
@@ -405,6 +409,10 @@ export async function openAntigravityAcpRuntime(
   };
   let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
   let closed = false;
+  const quota = createAntigravityQuotaReader(
+    !hasApiKey && options.launchEnvironment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "1" ? options.antigravityStateDirectory : undefined,
+    connection.exited,
+  );
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
@@ -525,7 +533,12 @@ export async function openAntigravityAcpRuntime(
         input.onTerminalSessionFailure?.({
           category: refusal.kind === "authentication" ? "access" : "limit",
           title: refusal.message,
-          provider: { kind: refusal.kind, ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}), ...(refusal.status ? { status: refusal.status } : {}) },
+          provider: {
+            kind: refusal.kind,
+            ...(refusal.httpStatus ? { httpStatus: refusal.httpStatus } : {}),
+            ...(refusal.status ? { status: refusal.status } : {}),
+            ...(refusal.retryAfterSeconds !== undefined ? { retryAfterSeconds: refusal.retryAfterSeconds } : {}),
+          },
         });
         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
       }
@@ -559,11 +572,15 @@ export async function openAntigravityAcpRuntime(
   return {
     async identity(): Promise<AcpxRuntimePortIdentity> {
       return {
-        ...(options.mode ? { mode: options.mode } : {}),
         acpxRecordId: `antigravity-cli:${options.providerSessionKey}`,
         backendSessionId: sessionId,
         agentSessionId: sessionId,
       };
+    },
+    async readSubscriptionQuota(signal) {
+      if (closed || retirement || connection.lost) return null;
+      options.assertWorkspaceHeld?.();
+      return quota.read(signal);
     },
     async getStatus(): Promise<AcpxModelStatus> {
       return {
@@ -616,6 +633,7 @@ export async function openAntigravityAcpRuntime(
     },
     async close(): Promise<void> {
       closed = true;
+      await quota.close();
       const turn = active;
       if (turn) {
         await turn.cancel();

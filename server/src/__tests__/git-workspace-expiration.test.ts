@@ -7,8 +7,8 @@ import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
-import { companies, projects, projectWorkspaces, issues, executionWorkspaces, agents, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceRuntimeServices, executionWorkspaceRestorePoints, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
+import { eq, inArray, sql } from "drizzle-orm";
+import { companies, projects, projectWorkspaces, issues, executionWorkspaces, agents, environments, environmentLeases, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations, workspaceRuntimeServices, executionWorkspaceRestorePoints, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { markGitRestorePointExpired } from "../services/git-restore-point-storage.js";
 import { GIT_RESTORE_POINT_EXPIRED_WARNING } from "../services/execution-workspaces.js";
 import { getStorageService } from "../storage/index.js";
@@ -20,7 +20,7 @@ import { materializeIsolatedRemoteWorkspaceSource } from "../services/isolated-r
 import { realizeExecutionWorkspace, ensurePersistedExecutionWorkspaceAvailable } from "../services/workspace-runtime.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { withExecutionWorkspaceLifecycleLock } from "../services/execution-workspace-lifecycle-lock.js";
-import { IsolatedRepositorySourceBusy, withWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, withWorkspaceSweep, withWorkspaceSourceLocks, workspaceSourceLockWaiters } from "../services/workspace-source-lock.js";
 import { prepareProjectRepositoryWorkspaces, mergeExecutionWorkspaceMetadataForPersistence } from "../services/heartbeat/workspaces.js";
 import { describeGitExpirationFailure, expireReconstructableGitWorkspace } from "../services/git-workspace-expiration.js";
 import { nestedWorktreeBranchPrefix, restoreNestedRepositoryWorktree, withNestedRepositoryBaseLock } from "../services/nested-repository-worktrees.js";
@@ -174,6 +174,150 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(await fs.readFile(settingsPath, "utf8")).toBe("later task settings\n");
   });
 
+  it("remembers the exact contended project only until the end of a sweep", async () => {
+    const f = await fixture(true);
+    const project = { companyId: f.companyId, projectIds: [f.projectId!] };
+    const acquired = async () => true;
+    await withWorkspaceSweep(async () => {
+      // Use an independent transaction to simulate a concurrent writer.
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed_project_source:" + f.companyId + ":" + f.projectId}, 0))`);
+        expect(await f.expire()).toMatchObject({ skipReason: "workspace_source_busy" });
+      });
+      await expect(withWorkspaceSourceLocks(db, project, acquired)).rejects.toThrow("workspace_source_busy");
+      expect(await withWorkspaceSourceLocks(db, { companyId: f.companyId, issueIds: [f.issueId] }, acquired)).toBe(true);
+    });
+    expect(await withWorkspaceSourceLocks(db, project, acquired)).toBe(true);
+  });
+
+  it("blocks an active sibling owned by another issue but expires past a closed sibling", async () => {
+    const f = await fixture();
+    const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Other issue", status: "in_progress" }).returning();
+    const id = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id, sourceIssueId: otherIssue!.id });
+    expect(await f.expire()).toMatchObject({ expired: false, consumerBlocker: "sibling_workspace" });
+    await db.update(executionWorkspaces).set({ status: "archived", closedAt: new Date() }).where(eq(executionWorkspaces.id, id));
+    expect(await f.expire()).toMatchObject({ expired: true });
+  });
+
+  it("archives an unbound idle or active duplicate of the terminal issue's current checkout", async () => {
+    const f = await fixture();
+    const idleId = randomUUID();
+    const activeId = randomUUID();
+    await db.insert(executionWorkspaces).values([
+      { ...await f.row(), id: idleId, status: "idle" },
+      { ...await f.row(), id: activeId, status: "active" },
+    ]);
+    expect(await f.expire()).toMatchObject({ expired: true });
+    const rows = await db.select().from(executionWorkspaces).where(inArray(executionWorkspaces.id, [idleId, activeId]));
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.status).toBe("archived");
+      expect(row.cleanupReason).toBe("superseded_git_workspace_alias");
+    }
+  });
+
+  it("retires an older unbound active duplicate when visited before the bound workspace and preserves disk until the bound row expires", async () => {
+    const f = await fixture(true, true);
+    const oldId = randomUUID();
+    const olderAt = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    await db.update(issues).set({ updatedAt: olderAt, completedAt: olderAt }).where(eq(issues.id, f.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: olderAt, lastUsedAt: olderAt }).where(eq(executionWorkspaces.id, f.workspaceId));
+    await db.insert(executionWorkspaces).values({
+      ...await f.row(),
+      id: oldId,
+      status: "active",
+      createdAt: olderAt,
+      updatedAt: olderAt,
+      lastUsedAt: olderAt,
+    });
+    const [oldRow] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, oldId));
+    expect(await expireReconstructableGitWorkspace(db, oldRow!, {
+      dryRun: false,
+      expireBase: false,
+      now: new Date(),
+      idleCutoff: new Date(Date.now() - 10 * 60 * 1000),
+    })).toMatchObject({ expired: false, skipReason: "superseded_alias_archived" });
+    expect(await exists(f.cwd)).toBe(true);
+    const [archivedOld] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, oldId));
+    expect(archivedOld?.status).toBe("archived");
+    expect(archivedOld?.cleanupReason).toBe("superseded_git_workspace_alias");
+    expect(await f.expire({ expireBase: false, idleCutoff: new Date(Date.now() - 10 * 60 * 1000) })).toMatchObject({ expired: true });
+    expect(await exists(f.cwd)).toBe(false);
+  });
+
+  it("retires an unbound active duplicate for an idle non-terminal issue when idleCutoff is satisfied", async () => {
+    const f = await fixture(true, true);
+    const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await db.update(issues).set({ status: "blocked", completedAt: null, updatedAt: staleAt }).where(eq(issues.id, f.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: staleAt, lastUsedAt: staleAt }).where(eq(executionWorkspaces.id, f.workspaceId));
+    const dupId = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id: dupId, status: "active" });
+    expect(await f.expire({ expireBase: false, idleCutoff: new Date(Date.now() - 10 * 60 * 1000) })).toMatchObject({ expired: true });
+    const [dup] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, dupId));
+    expect(dup?.status).toBe("archived");
+    expect(dup?.cleanupReason).toBe("superseded_git_workspace_alias");
+  });
+
+  it("expires and reopens a managed .paperclip/worktrees checkout with createdByRuntime=false without deleting its branch", async () => {
+    const f = await fixture(true, true);
+    const row = await f.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...row.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true });
+    expect(await exists(f.cwd)).toBe(false);
+    expect(git(f.baseCwd, "rev-parse", "refs/heads/fixture-task")).toBe(f.commitA);
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
+    expect((await f.row()).metadata?.createdByRuntime).toBe(false);
+    // Even if the managed base checkout is absent and re-cloned fresh, reopening still restores the saved commit without claiming branch ownership.
+    const reopenedRow = await f.row();
+    const { reopenPendingConsumption: _consumed, ...consumedMetadata } = (reopenedRow.metadata ?? {}) as Record<string, unknown>;
+    await db.update(executionWorkspaces).set({ metadata: consumedMetadata }).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true });
+    await fs.rm(f.baseCwd, { recursive: true, force: true });
+    expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(f.cwd, "rev-parse", "HEAD")).toBe(f.commitA);
+    expect((await f.row()).metadata?.createdByRuntime).toBe(false);
+  });
+
+  it("still rejects unproven ownership for external createdByRuntime=false worktrees, isolated_remote createdByRuntime=false, and unversioned rows", async () => {
+    const managedOutside = await fixture(true, false);
+    const managedRow = await managedOutside.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...managedRow.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, managedOutside.workspaceId));
+    expect(await managedOutside.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+
+    const isolatedPrivate = await fixture(false, true);
+    const isolatedRow = await isolatedPrivate.row();
+    await db.update(executionWorkspaces).set({
+      metadata: { ...isolatedRow.metadata, createdByRuntime: false, gitBranchOwnershipVersion: 1 },
+    }).where(eq(executionWorkspaces.id, isolatedPrivate.workspaceId));
+    expect(await isolatedPrivate.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+
+    const unversioned = await fixture(true, true);
+    const unversionedRow = await unversioned.row();
+    const { gitBranchOwnershipVersion: _v, ...legacyMetadata } = (unversionedRow.metadata ?? {}) as Record<string, unknown>;
+    await db.update(executionWorkspaces).set({ metadata: legacyMetadata }).where(eq(executionWorkspaces.id, unversioned.workspaceId));
+    expect(await unversioned.expire({ expireBase: false })).toMatchObject({
+      expired: false, skipReason: "unproven_workspace_ownership",
+    });
+  });
+
+  it("classifies a managed worktree directory missing its .git file as not_linked_worktree instead of ENOENT inspection_failed", async () => {
+    const f = await fixture(true, true);
+    await fs.rm(path.join(f.cwd, ".git"));
+    const result = await f.expire({ expireBase: false });
+    expect(result).toMatchObject({ expired: false, skipReason: "not_linked_worktree" });
+    expect(result.failure).toBeUndefined();
+  });
+
   async function nestedFixture(managed = true, shared = false) {
     const f = await fixture(managed, !managed, true);
     const nestedSource = path.join(path.dirname(f.source), "nested-author");
@@ -224,7 +368,8 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     try {
       await vi.waitFor(async () => {
         const rows = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(rows[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(rows[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       });
       expect(await exists(f.cwd)).toBe(false);
     } finally { release(); await sourceOwner; restored = await restore; }
@@ -275,7 +420,8 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     try {
       await vi.waitFor(async () => {
         const waiting = await db.execute(sql`select count(*)::int n from pg_stat_activity where datname=current_database() and wait_event='advisory'`);
-        expect(waiting[0].n).toBeGreaterThan(0);
+        // Same-process waiters queue on the in-process gate (APP-1500).
+        expect(Number(waiting[0].n) + workspaceSourceLockWaiters(db)).toBeGreaterThan(0);
       }, { timeout: 5000 });
       const key = `execution_workspace_lifecycle:${f.workspaceId}`;
       const granted = await db.execute(sql`select count(*)::int n from pg_locks where locktype='advisory' and granted
@@ -546,6 +692,103 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
       expect(recipe.schema).toBe("paperclip.git-cache-restoration.v1");
       expect(recipe.contents.checkouts[0].restorePoint).toBeUndefined();
       expect(await ledger(f.workspaceId)).toMatchObject([{ status: "superseded" }]);
+      vi.unstubAllEnvs();
+    });
+
+    it("falls back to a reduced restore point without ignored files for terminal issues under pressure", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const f = await fixture();
+      await fs.writeFile(path.join(f.cwd, "marker.txt"), "dirty tracked edit\n");
+      await fs.writeFile(path.join(f.cwd, "untracked-note.txt"), "keep untracked\n");
+      await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(f.cwd, "private-notes", "huge.bin"), "x".repeat(4096));
+
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      // Without dropIgnoredOnTooLarge, expiration skips with restore_point_too_large.
+      expect(await f.expire({ expireBase: false, restorePoint: { ...restorePoint(), limits } }))
+        .toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(await exists(f.cwd)).toBe(true);
+
+      // With dropIgnoredOnTooLarge on a terminal (done) issue, ignored files are dropped and tracked/untracked work is preserved.
+      const reduced = await f.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(reduced).toMatchObject({
+        expired: true,
+        restorePoint: true,
+        restorePointReduced: true,
+        droppedIgnoredBytes: 4096,
+        skipReason: null,
+      });
+      expect(await exists(f.cwd)).toBe(false);
+
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      expect(await fs.readFile(path.join(f.cwd, "marker.txt"), "utf8")).toBe("dirty tracked edit\n");
+      expect(await fs.readFile(path.join(f.cwd, "untracked-note.txt"), "utf8")).toBe("keep untracked\n");
+      expect(await exists(path.join(f.cwd, "private-notes", "huge.bin"))).toBe(false);
+      vi.unstubAllEnvs();
+    });
+
+    it("evicts a clean terminal workspace with only oversized ignored files when dropIgnoredOnTooLarge is set", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const f = await fixture();
+      await fs.mkdir(path.join(f.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(f.cwd, "private-notes", "huge.bin"), "y".repeat(4096));
+
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+      const reduced = await f.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(reduced).toMatchObject({
+        expired: true,
+        restorePoint: true,
+        restorePointReduced: true,
+        droppedIgnoredBytes: 4096,
+        skipReason: null,
+      });
+      expect(await exists(f.cwd)).toBe(false);
+      expect(await ledger(f.workspaceId)).toEqual([]);
+
+      expect(await f.reopen()).toMatchObject({ ok: true, reopened: true });
+      expect(await fs.readFile(path.join(f.cwd, "marker.txt"), "utf8")).toBe("commit A\n");
+      expect(await exists(path.join(f.cwd, "private-notes", "huge.bin"))).toBe(false);
+      vi.unstubAllEnvs();
+    });
+
+    it("never drops ignored files for non-terminal issues or oversized tracked/untracked files", async () => {
+      vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "31".repeat(32));
+      const limits = { maxFileBytes: 512, maxTotalBytes: 1024 };
+
+      // Non-terminal (blocked) issue with oversized ignored file must keep skipping even if dropIgnoredOnTooLarge is passed.
+      const blocked = await fixture();
+      const staleAt = new Date(Date.now() - 48 * 3_600_000);
+      await db.update(issues).set({ status: "blocked", updatedAt: staleAt }).where(eq(issues.id, blocked.issueId));
+      await db.update(executionWorkspaces).set({ updatedAt: staleAt, lastUsedAt: staleAt }).where(eq(executionWorkspaces.id, blocked.workspaceId));
+      await fs.mkdir(path.join(blocked.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(blocked.cwd, "private-notes", "huge.bin"), "z".repeat(4096));
+      const blockedResult = await blocked.expire({
+        expireBase: false,
+        idleCutoff: new Date(Date.now() - 60_000),
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(blockedResult).toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(blockedResult.restorePointReduced).toBeUndefined();
+      expect(await exists(blocked.cwd)).toBe(true);
+
+      // Terminal (done) issue with oversized untracked file must keep skipping even when ignored files also exist.
+      const terminal = await fixture();
+      await fs.writeFile(path.join(terminal.cwd, "huge-untracked.bin"), "u".repeat(4096));
+      await fs.mkdir(path.join(terminal.cwd, "private-notes"), { recursive: true });
+      await fs.writeFile(path.join(terminal.cwd, "private-notes", "note.txt"), "small ignored\n");
+      const terminalResult = await terminal.expire({
+        expireBase: false,
+        restorePoint: { ...restorePoint(), limits, dropIgnoredOnTooLarge: true },
+      });
+      expect(terminalResult).toMatchObject({ expired: false, restorePoint: true, skipReason: "restore_point_too_large" });
+      expect(terminalResult.restorePointReduced).toBeUndefined();
+      expect(await exists(terminal.cwd)).toBe(true);
       vi.unstubAllEnvs();
     });
   });
@@ -1115,6 +1358,113 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog", ownerAgentId: agentId,
       cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Resume the native run.", wakePolicy: { kind: "resume_native_run", runId: runIds[0] } });
     expect(await f.expire()).toMatchObject({ expired: true }); expect(await exists(f.cwd)).toBe(false);
+  });
+
+  it("under watermark idleCutoff expires terminal and idle blocked worktrees with settled native recovery state while keeping live export/lease blockers", async () => {
+    const past = new Date(Date.now() - 48 * 3_600_000);
+    const idleCutoff = new Date(Date.now() - 600_000);
+
+    // 1. Terminal (done) issue with stale committed+resuming_session, terminal_failure+blocked, and stale active recovery action expires under idleCutoff.
+    const doneFix = await fixture();
+    const doneAgent = randomUUID(), doneRuns = [randomUUID(), randomUUID()];
+    await db.update(issues).set({ updatedAt: past, completedAt: past }).where(eq(issues.id, doneFix.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, doneFix.workspaceId));
+    await db.insert(agents).values({ id: doneAgent, companyId: doneFix.companyId, name: "DoneAgent", role: "engineer", adapterType: "process" });
+    await db.insert(heartbeatRuns).values(doneRuns.map(id => ({ id, companyId: doneFix.companyId, agentId: doneAgent, nativeIssueId: doneFix.issueId, status: "succeeded", createdAt: past, startedAt: past, finishedAt: past })));
+    await db.insert(nativeRunFinalizations).values([["committed", "resuming_session"], ["terminal_failure", "blocked"]].map(([phase, recoveryState], i) => ({ runId: doneRuns[i]!, companyId: doneFix.companyId, issueId: doneFix.issueId, phase, recoveryState })));
+    await db.insert(issueRecoveryActions).values({ companyId: doneFix.companyId, sourceIssueId: doneFix.issueId, kind: "active_run_watchdog", ownerAgentId: doneAgent,
+      cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Resume.", wakePolicy: { kind: "resume_native_run", runId: doneRuns[0] } });
+    expect(await doneFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(doneFix.cwd)).toBe(false);
+
+    // 2. Non-terminal (blocked) issue: historical terminal_failure+blocked and non-export escalated action do NOT block,
+    //    but workspace export recovery action, scheduled systemRecovery, live finalizer lease, and pending_cleanup lease DO block and report consumerBlocker.
+    const blockedFix = await fixture();
+    const blockedAgent = randomUUID(), blockedRun = randomUUID(), envId = randomUUID();
+    await db.update(issues).set({ status: "blocked", completedAt: null, updatedAt: past }).where(eq(issues.id, blockedFix.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, blockedFix.workspaceId));
+    await db.insert(agents).values({ id: blockedAgent, companyId: blockedFix.companyId, name: "BlockedAgent", role: "engineer", adapterType: "process" });
+    await db.insert(heartbeatRuns).values({ id: blockedRun, companyId: blockedFix.companyId, agentId: blockedAgent, nativeIssueId: blockedFix.issueId, status: "failed", createdAt: past, startedAt: past, finishedAt: past });
+    await db.insert(nativeRunFinalizations).values({ runId: blockedRun, companyId: blockedFix.companyId, issueId: blockedFix.issueId, phase: "terminal_failure", recoveryState: "blocked" });
+    const [escalatedAction] = await db.insert(issueRecoveryActions).values({ companyId: blockedFix.companyId, sourceIssueId: blockedFix.issueId, kind: "active_run_watchdog", ownerAgentId: blockedAgent,
+      status: "escalated", cause: "native_finalization_error", fingerprint: randomUUID(), nextAction: "Human review.", wakePolicy: { kind: "human" } }).returning();
+
+    // Workspace export recovery action blocks non-terminal eviction.
+    await db.update(issueRecoveryActions).set({ status: "active", cause: "native_workspace_sync_out_unrecoverable" })
+      .where(eq(issueRecoveryActions.id, escalatedAction!.id));
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: false, skipReason: "live_or_unresolved_consumer", consumerBlocker: "recovery_action" });
+    await db.update(issueRecoveryActions).set({ status: "escalated", cause: "native_finalization_error" })
+      .where(eq(issueRecoveryActions.id, escalatedAction!.id));
+
+    // Pending cleanup / nativeWorkspaceExportResume lease blocks eviction.
+    await db.insert(environments).values({ id: envId, name: `Sandbox-${envId.slice(0, 8)}`, driver: "sandbox", config: {} });
+    const [pendingLease] = await db.insert(environmentLeases).values({
+      companyId: blockedFix.companyId, environmentId: envId, executionWorkspaceId: blockedFix.workspaceId, heartbeatRunId: blockedRun,
+      provider: "kubernetes", providerLeaseId: "lease-1", status: "pending_cleanup", cleanupStatus: "failed",
+      metadata: { nativeWorkspaceExportResume: { requestId: "req-1" } },
+    }).returning();
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: false, skipReason: "live_or_unresolved_consumer", consumerBlocker: "environment_lease" });
+    await db.delete(environmentLeases).where(eq(environmentLeases.id, pendingLease!.id));
+
+    // Once export recovery and pending lease clear, the idle blocked worktree with only settled terminal_failure+blocked and escalated human action expires cleanly.
+    expect(await blockedFix.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(blockedFix.cwd)).toBe(false);
+  });
+
+  it("evicts worktrees with uninitialized gitlinks and clean terminal submodules while refusing dirty or modified submodules", async () => {
+    const setupSubmoduleFixture = async (status: "done" | "blocked") => {
+      const f = await fixture();
+      const subOrigin = path.join(path.dirname(f.remote), "sub-origin");
+      const subRemote = path.join(path.dirname(f.remote), "sub-remote.git");
+      await fs.mkdir(subOrigin, { recursive: true });
+      git(subOrigin, "init", "--initial-branch=main");
+      await fs.writeFile(path.join(subOrigin, "lib.txt"), "v1\n");
+      git(subOrigin, "add", ".");
+      git(subOrigin, "commit", "-m", "Sub v1");
+      git(path.dirname(f.remote), "clone", "--bare", subOrigin, subRemote);
+      git(f.source, "-c", "protocol.file.allow=always", "submodule", "add", pathToFileURL(subRemote).href, "vendor/sub");
+      git(f.source, "commit", "-m", "Add submodule");
+      git(f.source, "push", "origin", "main");
+      const subCommit = git(f.source, "rev-parse", "HEAD");
+      git(f.cwd, "fetch", "origin", "main");
+      git(f.cwd, "reset", "--hard", subCommit);
+      const past = new Date(Date.now() - 48 * 3_600_000);
+      await db.update(issues).set({ status, completedAt: status === "done" ? past : null, updatedAt: past }).where(eq(issues.id, f.issueId));
+      await db.update(executionWorkspaces).set({ updatedAt: past, lastUsedAt: past }).where(eq(executionWorkspaces.id, f.workspaceId));
+      return { ...f, subOrigin, subRemote, subCommit };
+    };
+
+    const idleCutoff = new Date(Date.now() - 600_000);
+
+    // 1. Uninitialized submodule (empty gitlink directory) on a blocked issue expires cleanly and reopens identically.
+    const uninit = await setupSubmoduleFixture("blocked");
+    expect(await uninit.expire({ expireBase: false, idleCutoff })).toMatchObject({ expired: true });
+    expect(await exists(uninit.cwd)).toBe(false);
+    expect(await uninit.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(uninit.cwd, "rev-parse", "HEAD")).toBe(uninit.subCommit);
+
+    // 2. Clean initialized submodule: refused on blocked (allowCleanSubmodules=false), refused when dirty on done, allowed when clean on done with allowCleanSubmodules=true.
+    const initDone = await setupSubmoduleFixture("done");
+    git(initDone.cwd, "-c", "protocol.file.allow=always", "submodule", "update", "--init");
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: false })).toMatchObject({
+      expired: false,
+      skipReason: "unsupported_submodules",
+    });
+    // Dirty file inside initialized submodule must still be refused even with allowCleanSubmodules=true.
+    await fs.writeFile(path.join(initDone.cwd, "vendor/sub/untracked.txt"), "wip\n");
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: true })).toMatchObject({
+      expired: false,
+    });
+    expect(await exists(initDone.cwd)).toBe(true);
+    await fs.rm(path.join(initDone.cwd, "vendor/sub/untracked.txt"));
+
+    // Clean initialized submodule on terminal done issue expires cleanly with allowCleanSubmodules=true.
+    expect(await initDone.expire({ expireBase: false, idleCutoff, allowCleanSubmodules: true })).toMatchObject({
+      expired: true,
+    });
+    expect(await exists(initDone.cwd)).toBe(false);
+    expect(await initDone.reopen()).toMatchObject({ ok: true, reopened: true });
+    expect(git(initDone.cwd, "rev-parse", "HEAD")).toBe(initDone.subCommit);
   });
 
   it("skips deletion when authenticated upstream verification fails", async () => {

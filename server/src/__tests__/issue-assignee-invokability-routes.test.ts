@@ -321,7 +321,9 @@ describe("agent delegation cycle guard", () => {
     expect(res.body.error).toContain("Delegation cycle");
     expect(res.body.details).toMatchObject({ code: "delegation_cycle" });
     expect(mockIssueService.createChild).not.toHaveBeenCalled();
-    expect(mockIssueService.findOpenAncestorCreatedByAgent).toHaveBeenCalledWith(parent.id, IDLE_AGENT_ID);
+    expect(mockIssueService.findOpenAncestorCreatedByAgent).toHaveBeenCalledWith(parent.id, IDLE_AGENT_ID, {
+      delegatingAgentId: AGENT_ACTOR_ID,
+    });
   });
 
   it("allows the same child when no open ancestor was created by the assignee", async () => {

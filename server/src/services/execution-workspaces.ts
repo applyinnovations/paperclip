@@ -13,7 +13,7 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { verifiedRecordedIsolatedRemoteSource, withIsolatedRepositorySourceLock } from "./isolated-remote-workspace-source.js";
-import { workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
+import { withWorkspaceSweep, workspaceSweepSkip, currentWorkspaceSourceSignal, workspaceSourceIdentities, retainCurrentWorkspaceSource, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 import { expireReconstructableGitWorkspace, gitWorkspaceLastActivityAt, hasPendingGitExpiration, listIssuesUsingGitWorkspace } from "./git-workspace-expiration.js";
 import { expireIsolatedTaskDirectory, hasPendingTaskDirectoryRetention, isIsolatedTaskDirectoryWorkspace, isRetryableTaskDirectorySkip,
@@ -370,7 +370,7 @@ export type ReopenClosedIsolatedExecutionWorkspaceResult =
   // at. It owns the reopen-pending flag. A later clear must present this same
   // generation, so a stale actor never clears a newer reopen's fence.
   | { ok: true; workspace: ExecutionWorkspace; reopened: true; generation: number; warning?: string }
-  | { ok: true; workspace: ExecutionWorkspace; reopened: false; generation: number }
+  | { ok: true; workspace: ExecutionWorkspace; reopened: false; detached?: true; generation: number }
   | { ok: false; code: "not_reopenable" | "rebuild_failed"; message: string; diagnostic?: WorkspaceReopenDiagnostic };
 
 export type WorkspaceReopenFailureStep = GitCacheRestorationStep | "managed_base" | "copy_identity" | "expiration_locks"
@@ -609,7 +609,7 @@ async function hasGitMarkerInPathOrAncestors(start: string) {
 }
 
 async function runGit(args: string[], cwd: string) {
-  return await execFileAsync("git", ["-C", cwd, ...args], { cwd });
+  return await execFileAsync("git", ["-C", cwd, ...args], { cwd, signal: currentWorkspaceSourceSignal() });
 }
 
 async function runExpensiveGitStatus(input: {
@@ -1660,7 +1660,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
     const trust = resolveCoreTrustPreset({ companyId: input.companyId, agent,
       project: organization, workspaceSourceProject: { companyId: input.companyId, executionWorkspacePolicy: input.executionWorkspacePolicy },
       issue: { companyId: input.companyId, executionPolicy: task ? task.executionPolicy : input.executionPolicy } });
-    if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
     const resolvedMode = resolveExecutionWorkspaceMode({ projectPolicy, issueSettings, legacyUseProjectWorkspace: overrides?.useProjectWorkspace ?? null });
     const mode = trust.kind === "low_trust_review" && resolvedMode === "shared_workspace" ? "isolated_workspace" : resolvedMode;
     const config = buildExecutionWorkspaceAdapterConfig({ agentConfig: parseObject(agent?.adapterConfig), projectPolicy, issueSettings, mode,
@@ -1740,7 +1740,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
 
   async function selectTaskWorkspace(input: { companyId: string; issueId: string; actor: AuthorizationActor;
     selection: TaskWorkspaceSelection; expectedBindingRevision: number; requestKey: string; source?: "recovery" }) {
-    if (input.source === "recovery" && input.actor.type !== "board") throw forbidden("Workspace recovery requires a board actor");
+    if (input.source === "recovery" && input.actor.type !== "board") throw forbidden("Workspace recovery requires a user");
     return db.transaction(async tx => {
       const [task] = await tx.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
         await issueReadSqlCondition(tx, input.actor))).for("update");
@@ -1917,11 +1917,19 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
     });
   }
 
-  async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string, patch: TaskWorkspaceBindingPatch = {}) {
+  async function bindTaskWorkspace(companyId: string, issueId: string, workspaceId: string,
+    patch: TaskWorkspaceBindingPatch = {}, detachedWorkspaceId: string | null = null) {
     return db.transaction(async tx => {
       const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))).for("no key update"));
       const [workspace] = await measureRunPhase("workspace.row_lock", () => tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspaceId), eq(executionWorkspaces.companyId, companyId))).for("no key update"));
       if (!task || !workspace) throw notFound("Task workspace unavailable");
+      if (detachedWorkspaceId && task.executionWorkspaceId !== workspaceId) {
+        if (task.executionWorkspaceId !== detachedWorkspaceId) throw conflict("Task workspace binding changed");
+        await notifyTerminalWorkspaceWork(tx, `workspace:${detachedWorkspaceId}`);
+        await tx.update(executionWorkspaces).set({ status: "idle", cleanupReason: null, updatedAt: new Date() })
+          .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, detachedWorkspaceId),
+            eq(executionWorkspaces.status, "active")));
+      }
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata,
         _issuePrivacySources: { ...(workspace.metadata?._issuePrivacySources as Record<string, unknown> ?? {}), [task.id]: true } } }).where(eq(executionWorkspaces.id, workspaceId));
       const nextRevision = task.workspaceBindingRevision + (task.executionWorkspaceId === workspaceId ? 0 : 1);
@@ -3758,7 +3766,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
     // `compact: false` skips workspace compaction and compaction-trash deletion
     // for this sweep only. Pending compactions keep their deadlines, so a later
     // sweep runs them.
-    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => {
+    sweepTerminalWorkspaces: async (limit = 50, signal?: AbortSignal, options: { compact?: boolean; allowRemoteDeliveryChecks?: boolean; targets?: TerminalWorkspaceTargets } = {}) => withWorkspaceSweep(async () => {
       // Skip this sweep while another sweep runs. A concurrent sweep would share
       // the cursor and the boundary and could corrupt the rotation state. A
       // skipped tick is safe: the next tick runs the sweep with intact state.
@@ -3956,6 +3964,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
 
       for (const candidate of candidates) {
         signal?.throwIfAborted();
+        try {
         let workspace = await releaseEndedTerminalHold(candidate.workspace);
         // Trash deletion is part of compaction, so a sweep that skips compaction
         // also leaves leftover trash for a later sweep.
@@ -4176,6 +4185,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4449,6 +4459,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             else if (!cleanup.cleaned) result.cleanupFailed += 1;
             else { result.archived += 1; terminalWorkspaceDeadlines.delete(workspace.id); await settleTerminalWorkspaceRetry(workspace); }
           } catch (error) {
+            if (workspaceSweepSkip(error)) throw error;
             result.cleanupFailed += 1;
             await backOffTerminalWorkspace(workspace, terminalWorkspaceFailure(error));
             await markTerminalCleanupFailedFenced({ workspaceId: workspace.id, capturedGeneration: generation,
@@ -4585,6 +4596,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           else if (!cleanup.cleaned) result.cleanupFailed += 1;
           else { result.archived += 1; await settleTerminalWorkspaceRetry(archived); }
         } catch (error) {
+          if (workspaceSweepSkip(error)) throw error;
           result.cleanupFailed += 1;
           if (archived.providerType === "plugin" || remoteWorkspace) await backOffTerminalWorkspace(archived, terminalWorkspaceFailure(error));
           const failure = error instanceof Error ? error.message : String(error);
@@ -4608,6 +4620,14 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
             details: { sourceIssueId: archived.sourceIssueId, failure },
           });
         }
+        } catch (error) {
+          signal?.throwIfAborted();
+          const reason = workspaceSweepSkip(error);
+          if (!reason) throw error;
+          result.skippedRace += 1;
+          terminalWorkspaceDeadlines.set(candidate.workspace.id, now().getTime() + 60_000);
+          logger.info({ executionWorkspaceId: candidate.workspace.id, reason }, "Skipped terminal workspace");
+        }
       }
       if (rotationCompleted && completedRotationStartedAt !== null) {
         for (const [key, at] of terminalHoldResets) if (at < completedRotationStartedAt) terminalHoldResets.delete(key);
@@ -4624,7 +4644,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
       } finally {
         terminalSweepInProgress = false;
       }
-    },
+    }),
 
     /**
      * Retry local `cleanup_failed` workspaces. A cleanup can fail for reasons
@@ -4868,15 +4888,55 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           const generation = readExecutionWorkspaceLifecycleGeneration(row.metadata);
           if (!isClosedExecutionWorkspaceStatus(row.status)) return { ok: true, reopened: false, workspace: toExecutionWorkspace(row), generation };
           try {
-            const metadata = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            const restored = await restorePluginWorkspace(db, opts.pluginWorkerManager, row);
+            if (restored.kind === "detached") {
+              const [boundTask] = await tx.select({
+                id: issues.id,
+                executionWorkspaceId: issues.executionWorkspaceId,
+                workspaceSelection: issues.workspaceSelection,
+                workspacePendingSelection: issues.workspacePendingSelection,
+                workspaceBindingRevision: issues.workspaceBindingRevision,
+              }).from(issues).where(and(
+                eq(issues.id, issue.id),
+                eq(issues.companyId, issue.companyId),
+              )).for("update");
+              if (boundTask && boundTask.executionWorkspaceId === row.id) {
+                const selection = boundTask.workspaceSelection;
+                const pendingSelection = boundTask.workspacePendingSelection;
+                await tx.update(issues).set({
+                  executionWorkspaceId: null,
+                  executionWorkspacePreference: null,
+                  ...(selection?.selection.kind === "existing" && selection.selection.workspaceId === row.id
+                    ? { workspaceSelection: null }
+                    : {}),
+                  ...(pendingSelection?.intent.selection.kind === "existing" && pendingSelection.intent.selection.workspaceId === row.id
+                    ? { workspacePendingSelection: null }
+                    : {}),
+                  workspaceBindingRevision: boundTask.workspaceBindingRevision + 1,
+                  updatedAt: now(),
+                }).where(and(
+                  eq(issues.id, issue.id),
+                  eq(issues.companyId, issue.companyId),
+                  eq(issues.executionWorkspaceId, row.id),
+                ));
+                await notifyStatusCardIssueChange(tx, issue.companyId);
+              }
+              const [currentRow] = await tx.select().from(executionWorkspaces).where(and(
+                eq(executionWorkspaces.id, row.id), eq(executionWorkspaces.companyId, issue.companyId)));
+              return { ok: true, reopened: false, detached: true, workspace: toExecutionWorkspace(currentRow ?? row), generation };
+            }
+            const nextMetadata = restored.metadata;
             const [active] = await tx.update(executionWorkspaces).set({ status: "active", closedAt: null,
-              providerRef: metadata.workspaceProvider.workspaceRef,
+              ...(restored.kind === "restored" ? { providerRef: restored.metadata.workspaceProvider.workspaceRef } : {}),
               cleanupReason: null, cleanupEligibleAt: null, lastUsedAt: now(), updatedAt: now(),
-              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(metadata), now()),
+              metadata: setMetadataReopenPendingConsumption(bumpExecutionWorkspaceLifecycleGeneration(nextMetadata), now()),
             }).where(eq(executionWorkspaces.id, row.id)).returning();
             await notifyTerminalWorkspaceWork(tx, `workspace:${row.id}`);
             return { ok: true, reopened: true, workspace: toExecutionWorkspace(active!), generation: generation + 1 };
-          } catch {
+          } catch (error) {
+            logger.warn({ event: "execution_workspace.reopen", outcome: "rebuild_failed", executionWorkspaceId: row.id,
+              issueId: issue.id, companyId: issue.companyId, error: error instanceof Error ? error.message : String(error) },
+              "plugin execution workspace reopen failed");
             return { ok: false, code: "rebuild_failed", message: "Workspace storage restoration is incomplete; retry reopening" };
           }
         });
@@ -5099,7 +5159,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
           }
           const trust = resolveCoreTrustPreset({ companyId: row.companyId, agent: assignee, issue: boundTask,
             project: organization, workspaceSourceProject: sourceProject });
-          if (trust.kind === "denied") throw forbidden(trust.detail);
+          if (trust.kind === "denied") throw forbidden(trust.detail, { code: trust.reason });
           const copyOnlyProvisioning = await workspaceRequiresCopyOnlyProvisioning(tx, {
             companyId: row.companyId, task: boundTask, sourceProjectId: row.projectId,
             sourceWorkspaceId: row.projectWorkspaceId, boundWorkspace: row,
@@ -5182,7 +5242,7 @@ export function executionWorkspaceService(db: Db, serviceOpts: ExecutionWorkspac
               : null,
             agent: {
               id: actor.agentId ?? null,
-              name: actor.actorType === "user" ? "Board" : "Agent",
+              name: actor.actorType === "user" ? "User" : "Agent",
               companyId: row.companyId,
             },
             recorder,

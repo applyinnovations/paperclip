@@ -21,6 +21,11 @@ import {
   evaluateExecutionPolicyStageWaiver,
   type ExecutionPolicyStageWaiverRequest,
 } from "./execution-policy-stage-waiver.js";
+import {
+  assertReviewedShaRelaxAllowed,
+  reviewedShaRelaxedStageIds,
+  type ReviewedShaRelaxRequest,
+} from "./reviewed-sha-relax.js";
 
 const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Cannot transition this issue to done or complete its execution policy while required review or approval stages " +
@@ -29,7 +34,10 @@ const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
 
 const PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Agents cannot remove or replace unsatisfied review or approval stages in executionPolicy. " +
-  'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead.';
+  'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead. ' +
+  "The one exception: an agent above the assignee in the chain of command (not the assignee, an implementer or a stage " +
+  "participant) may turn requireReviewedSha off, changing nothing else, on an issue that owns no pull request, with " +
+  "the reason as the comment in the same request.";
 
 const BOARD_APPROVAL_STAGE_NOT_ALLOWED_MESSAGE =
   "Agents cannot add a Board approval stage (user participants) directly to executionPolicy. " +
@@ -245,8 +253,10 @@ export async function assertAgentBoardApprovalStagesAllowed(
  * stages on an issue with no pull request (APP-3779), or misrouted agent-added
  * Board approval stages without `boardDecisionRef` even on issues with a pull
  * request (APP-4682), with a recorded reason (`execution-policy-stage-waiver.ts`).
- * Returns the waived stage summaries (empty when nothing unsatisfied was
- * removed); a refusal adds `reason` to the 422.
+ *
+ * With `reviewedShaRelax` (APP-3751), when the only change is turning
+ * `requireReviewedSha` off, the relax rules in `reviewed-sha-relax.ts` decide,
+ * and the relaxed stage ids are returned for the caller's activity entry.
  */
 export async function assertAgentExecutionPolicyStagesNotRemoved(
   db: Db,
@@ -257,13 +267,16 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     nextPolicy: IssueExecutionPolicy | null;
     executionState: IssueExecutionState | null;
     stageWaiver?: ExecutionPolicyStageWaiverRequest;
+    reviewedShaRelax?: ReviewedShaRelaxRequest;
   },
-): Promise<WaivedExecutionPolicyStage[]> {
+): Promise<{ waivedStages: WaivedExecutionPolicyStage[]; relaxedStageIds: string[] | null }> {
   const removedStages = hasRemovedRequiredExecutionStages(
     input.previousPolicy,
     input.nextPolicy,
   );
-  if (removedStages.length === 0 || !input.previousPolicy) return [];
+  if (removedStages.length === 0 || !input.previousPolicy) {
+    return { waivedStages: [], relaxedStageIds: null };
+  }
 
   const recorded = await loadRecordedStageDecisions(db, {
     companyId: input.companyId,
@@ -276,7 +289,19 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     executionState: input.executionState,
   });
 
-  if (evaluation.satisfied) return [];
+  if (evaluation.satisfied) return { waivedStages: [], relaxedStageIds: null };
+
+  const relaxedStageIds = reviewedShaRelaxedStageIds(input.previousPolicy, input.nextPolicy);
+  if (relaxedStageIds && input.reviewedShaRelax) {
+    await assertReviewedShaRelaxAllowed(db, {
+      companyId: input.companyId,
+      issueId: input.issueId,
+      stages: input.previousPolicy.stages.filter((stage) => relaxedStageIds.includes(stage.id)),
+      request: input.reviewedShaRelax,
+    });
+    return { waivedStages: [], relaxedStageIds };
+  }
+
   const unsatisfiedIds = new Set(evaluation.unsatisfiedStages.map((stage) => stage.stageId));
   const unsatisfiedStages = removedStages.filter((stage) => unsatisfiedIds.has(stage.id));
   const waiver = input.stageWaiver
@@ -288,12 +313,16 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
       })
     : null;
   if (waiver?.allowed) {
-    return unsatisfiedStages.map((stage) => ({
-      id: stage.id,
-      type: stage.type,
-      addedBy: stage.addedBy ?? null,
-    }));
+    return {
+      waivedStages: unsatisfiedStages.map((stage) => ({
+        id: stage.id,
+        type: stage.type,
+        addedBy: stage.addedBy ?? null,
+      })),
+      relaxedStageIds: null,
+    };
   }
+
   throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
     code: "execution_policy_stages_protected",
     unsatisfiedStages: evaluation.unsatisfiedStages,

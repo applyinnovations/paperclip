@@ -21,7 +21,13 @@ import {
 import { ROUTINE_DISPATCH_FAILURE_ORIGIN_KIND } from "@paperclipai/shared";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { conflict } from "../errors.js";
-import { ROUTINE_DISPATCH_HOLD_MAX_MS, ROUTINE_DISPATCH_HOLD_RETRY_MS } from "../services/routine-dispatch-hold.js";
+import {
+  ROUTINE_DISPATCH_HOLD_MAX_MS,
+  ROUTINE_DISPATCH_HOLD_RETRY_MS,
+  ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS,
+  withPendingDispatchWakeup,
+} from "../services/routine-dispatch-hold.js";
+import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { routineService } from "../services/routines.js";
@@ -45,6 +51,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
   let driver: ReturnType<typeof createLifecycleDriver>;
   const adapterType = "routine_dispatch_test";
   const oldHome = process.env.PAPERCLIP_HOME;
+  const oldApiUrl = process.env.PAPERCLIP_API_URL;
   let home: string;
 
   beforeAll(async () => {
@@ -52,6 +59,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     db = createDb(temporary.connectionString);
     home = await mkdtemp(path.join(tmpdir(), "paperclip-routine-dispatch-"));
     process.env.PAPERCLIP_HOME = home;
+    process.env.PAPERCLIP_API_URL = "http://localhost:3100";
     heartbeat = heartbeatService(db);
     driver = createLifecycleDriver(db, {} as never);
     registerServerAdapter({
@@ -70,6 +78,7 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
+    if (oldApiUrl === undefined) delete process.env.PAPERCLIP_API_URL; else process.env.PAPERCLIP_API_URL = oldApiUrl;
     if (home) await rm(home, { recursive: true, force: true });
   });
 
@@ -344,5 +353,153 @@ describePostgres("scheduled routine runs whose assignee is not invokable", () =>
     expect(await agentRunsFor(f, issueId)).toHaveLength(1);
     expect(await db.select().from(issues).where(eq(issues.id, issueId))).toHaveLength(1);
     expect(await failureIssues(f)).toEqual([]);
+  }, 180_000);
+
+  it("leaves no durable wakeup or heartbeat execution when dispatch rolls back in finalizeRun or updateRoutineTouchedState, and runs once on retry", async () => {
+    const f = await seed();
+    const { trigger } = await f.svc.createTrigger(
+      f.routineId,
+      { kind: "webhook", enabled: true, signingMode: "none", replayWindowSec: 300 },
+      { userId: f.userId },
+    );
+    await db.update(routineTriggers).set({ setupPending: false }).where(eq(routineTriggers.id, trigger.id));
+
+    const fireWebhook = () => f.svc.firePublicTrigger(trigger.publicId!, { payload: { receiver: "paperclip-interim" } });
+    const routineIssues = () => db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.originKind, "routine_execution"), eq(issues.originId, f.routineId)));
+    const companyWakeups = () => db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.companyId, f.companyId));
+    const companyExecutions = () => db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, f.companyId));
+
+    // 1. Abort inside finalizeRun (updating routine_runs to issue_created).
+    await db.execute(sql.raw(`
+      create or replace function app3841_fail_finalize_real() returns trigger language plpgsql as $$
+      begin
+        if new.status = 'issue_created' then raise exception 'APP-3841 injected finalizeRun failure'; end if;
+        return new;
+      end $$;
+      create trigger app3841_fail_finalize_real before update on routine_runs
+        for each row execute function app3841_fail_finalize_real();`));
+    try {
+      await expect(fireWebhook()).rejects.toThrow();
+    } finally {
+      await db.execute(sql.raw(`drop trigger if exists app3841_fail_finalize_real on routine_runs;
+        drop function if exists app3841_fail_finalize_real();`));
+    }
+    await workersPass(f);
+    expect(await routineIssues()).toEqual([]);
+    expect(await runsOf(f)).toEqual([]);
+    expect(await companyWakeups()).toEqual([]);
+    expect(await companyExecutions()).toEqual([]);
+
+    // 2. Abort inside updateRoutineTouchedState (updating routine_triggers after finalizeRun).
+    await db.execute(sql.raw(`
+      create or replace function app3841_fail_touch_real() returns trigger language plpgsql as $$
+      begin
+        if new.last_result like 'Created execution issue %' then raise exception 'APP-3841 injected touch failure'; end if;
+        return new;
+      end $$;
+      create trigger app3841_fail_touch_real before update on routine_triggers
+        for each row execute function app3841_fail_touch_real();`));
+    try {
+      await expect(fireWebhook()).rejects.toThrow();
+    } finally {
+      await db.execute(sql.raw(`drop trigger if exists app3841_fail_touch_real on routine_triggers;
+        drop function if exists app3841_fail_touch_real();`));
+    }
+    await workersPass(f);
+    expect(await routineIssues()).toEqual([]);
+    expect(await runsOf(f)).toEqual([]);
+    expect(await companyWakeups()).toEqual([]);
+    expect(await companyExecutions()).toEqual([]);
+
+    // 3. Retry succeeds cleanly with exactly one issue, one durable wakeup, and one execution.
+    const retried = await fireWebhook();
+    expect("id" in retried).toBe(true);
+    if (!("id" in retried)) throw new Error("Expected dispatched routine run");
+    expect(retried.status).toBe("issue_created");
+    expect(retried.linkedIssueId).toBeTruthy();
+    expect(retried.triggerPayload).toEqual({ receiver: "paperclip-interim" });
+
+    expect(await routineIssues()).toEqual([{ id: retried.linkedIssueId }]);
+    const wakeups = await companyWakeups();
+    expect(wakeups).toHaveLength(1);
+    expect(wakeups[0]!.payload).toMatchObject({ issueId: retried.linkedIssueId });
+
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    await workersPass(f);
+    expect((await companyWakeups()).filter((w) => w.source === "assignment")).toHaveLength(1);
+    const executions = await agentRunsFor(f, retried.linkedIssueId!);
+    expect(executions).toHaveLength(1);
+    expect(executions[0]!.status).toBe("succeeded");
+  }, 180_000);
+
+  it("recovers an unconsumed persisted wakeup intent after a post-commit crash and preserves held-assignee behavior", async () => {
+    const f = await seed();
+    await db.update(companies).set({ pauseReason: "budget", pausedAt: new Date() }).where(eq(companies.id, f.companyId));
+    const triggeredAt = new Date();
+    const issue = await issueService(db).create(f.companyId, {
+      title: "Recovered routine run",
+      description: "Sweep.",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId: f.agentId,
+      responsibleUserId: f.userId,
+      trustExplicitResponsibleUserId: true,
+      originKind: "routine_execution",
+      originId: f.routineId,
+    });
+    const prepared = withPendingDispatchWakeup(
+      { receiver: "paperclip-interim" },
+      {
+        issueId: issue.id,
+        mutation: "create",
+        responsibleUserId: f.userId,
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        source: "webhook",
+        triggeredAt: triggeredAt.toISOString(),
+        nextRunAt: null,
+        claimedAt: triggeredAt.toISOString(),
+      },
+    );
+    const [run] = await db.insert(routineRuns).values({
+      companyId: f.companyId,
+      routineId: f.routineId,
+      source: "webhook",
+      status: "issue_created",
+      triggeredAt,
+      linkedIssueId: issue.id,
+      triggerPayload: prepared.triggerPayload,
+      responsibleUserId: f.userId,
+    }).returning();
+
+    // Scheduler knows to wake when the abandoned claim expires, and recovery does not escalate the issue.
+    const nextRetryAt = await f.svc.nextScheduledTriggerAt();
+    expect(nextRetryAt).not.toBeNull();
+    expect(nextRetryAt!).toBeLessThanOrEqual(triggeredAt.getTime() + ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS + 1_000);
+    await workersPass(f);
+    expect((await db.select().from(issues).where(eq(issues.id, issue.id)))[0]).toMatchObject({ status: "todo", assigneeAgentId: f.agentId });
+
+    // Once stale while still budget-blocked, recovery converts the wakeup intent into a dispatchHold.
+    const recoveryAt = triggeredAt.getTime() + ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS + 1_000;
+    await f.svc.tickScheduledTriggers(new Date(recoveryAt));
+    const [heldRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, run!.id));
+    expect(heldRun!.triggerPayload).toMatchObject({
+      receiver: "paperclip-interim",
+      dispatchHold: expect.objectContaining({ cause: "budget_blocked" }),
+    });
+    expect(heldRun!.triggerPayload).not.toHaveProperty("dispatchWakeup");
+    expect(await agentRunsFor(f, issue.id)).toHaveLength(0);
+
+    // Once the budget block lifts, the held run dispatches exactly once.
+    await db.update(companies).set({ pauseReason: null, pausedAt: null }).where(eq(companies.id, f.companyId));
+    await f.svc.tickScheduledTriggers(new Date(recoveryAt + ROUTINE_DISPATCH_HOLD_RETRY_MS + 1_000));
+    await workersPass(f);
+    const executions = await agentRunsFor(f, issue.id);
+    expect(executions).toHaveLength(1);
+    expect(executions[0]!.status).toBe("succeeded");
   }, 180_000);
 });

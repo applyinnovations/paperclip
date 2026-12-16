@@ -1,9 +1,10 @@
 # On-demand full test suite for pull requests targeting xlab, triggered ONLY by
 # a `/test-full` comment on a pull request (APP-3474).
 #
-# Runs the same 5 lanes as the nightly suite (.xlab/full-test-lanes.txt) on the
-# exact PR HEAD commit so agents or reviewers can verify a checkpoint or high-
-# risk PR without waiting on a human with cluster write access.
+# Runs the same 5 lanes as the nightly suite (.xlab/full-test-lanes.txt), at
+# most 3 at once as there, on the exact PR HEAD commit so agents or reviewers
+# can verify a checkpoint or high-risk PR without waiting on a human with
+# cluster write access.
 #
 # Deliberately omits `pipelinesascode.tekton.dev/on-event`: in Pipelines-as-Code
 # v0.54.1, a non-matching `on-comment` falls through to `on-event`+`on-target-branch`,
@@ -37,8 +38,10 @@ spec:
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
   timeouts:
-    # The lanes' 480m plus 10m for the pipeline's own start and finish.
+    # The two waves' 240m each plus 10m for the pipeline's own start and
+    # finish.
     pipeline: 490m
+  # One entry per pipeline task that runs lanes: lanes and lanes-wave-2.
   taskRunSpecs:
     - pipelineTaskName: lanes
       podTemplate:
@@ -51,15 +54,27 @@ spec:
           computeResources:
             requests: { cpu: "3", memory: 12Gi }
             limits: { memory: 16Gi }
+    - pipelineTaskName: lanes-wave-2
+      podTemplate:
+        hostUsers: false
+        priorityClassName: ci-nightly
+      stepSpecs:
+        - name: run
+          computeResources:
+            requests: { cpu: "3", memory: 12Gi }
+            limits: { memory: 16Gi }
   pipelineSpec:
     params:
       - name: revision
         type: string
     workspaces:
       - name: git-auth
+    # At most 3 lanes at once, as in .xlab/tekton/test-full.yaml (APP-4135):
+    # lanes 1-3 here, lanes 4-5 in finally once every lane here has ended,
+    # failed or not. Each wave's 240m covers its wait for room and its run.
     tasks:
       - name: lanes
-        timeout: 480m
+        timeout: 240m
         taskRef:
           resolver: cluster
           params:
@@ -76,6 +91,29 @@ spec:
                 - CI_TEST_SCOPE=lane CI_TEST_LANE=1 nix develop path:./.xlab --command .xlab/ci.sh
                 - CI_TEST_SCOPE=lane CI_TEST_LANE=2 nix develop path:./.xlab --command .xlab/ci.sh
                 - CI_TEST_SCOPE=lane CI_TEST_LANE=3 nix develop path:./.xlab --command .xlab/ci.sh
+        workspaces:
+          - { name: basic-auth, workspace: git-auth }
+    finally:
+      - name: lanes-wave-2
+        # Not after a cancel: Pipelines-as-Code's cancel-in-progress cancels
+        # gracefully (CancelledRunFinally), which still runs finally tasks;
+        # its cancelled lanes end TaskRunCancelled.
+        when:
+          - { input: $(tasks.lanes.reason), operator: notin, values: [TaskRunCancelled] }
+        timeout: 240m
+        taskRef:
+          resolver: cluster
+          params:
+            - { name: kind, value: task }
+            - { name: name, value: nix-v1 }
+            - { name: namespace, value: tekton-buildkit }
+        params:
+          - { name: URL, value: https://github.com/applyinnovations/paperclip.git }
+          - { name: REVISION, value: $(params.revision) }
+        matrix:
+          params:
+            - name: SCRIPT
+              value:
                 - CI_TEST_SCOPE=lane CI_TEST_LANE=4 nix develop path:./.xlab --command .xlab/ci.sh
                 - CI_TEST_SCOPE=lane CI_TEST_LANE=5 nix develop path:./.xlab --command .xlab/ci.sh
         workspaces:

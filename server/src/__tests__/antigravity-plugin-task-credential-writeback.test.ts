@@ -15,7 +15,12 @@ import { settleDispatchedEnvironmentTask } from "../services/environment-task-ru
 import { secretService } from "../services/secrets.js";
 import { preparePluginRunnerCredentials } from "../services/native-runtime/plugin-runner-credentials.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { fakeAgy } from "./helpers/fake-antigravity-runtime.js";
 
+vi.mock("../../../packages/paperclip-runner/src/drivers/acpx/installation-integrity.js", async importOriginal => {
+  const { withFakeAntigravityRuntime } = await import("./helpers/fake-antigravity-runtime.js");
+  return withFakeAntigravityRuntime(await importOriginal());
+});
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: async () => {} }));
 const secretRead = vi.hoisted(() => ({ fail: false }));
 vi.mock("../services/ai-connections.js", async importOriginal => {
@@ -37,15 +42,8 @@ const signIn = (token: string, extra: Record<string, unknown> = {}) => JSON.stri
   scopes: ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/aicode"],
   ...extra,
 });
-const google = { email: "alice@example.test", rotate: undefined as string | undefined, fail: false, calls: 0 };
-function stubGoogle() {
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    google.calls++;
-    if (google.fail) throw new Error("fixture Google outage");
-    return Response.json(url.includes("userinfo") ? { email_verified: true, email: google.email }
-      : { access_token: "fixture-access", token_type: "Bearer", ...(google.rotate ? { refresh_token: google.rotate } : {}) });
-  }));
-}
+// Every refresh and account check runs through the pinned Google client.
+const google = fakeAgy;
 
 suite("Google sign-in task credential writeback for plugin Runners", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>, db: ReturnType<typeof createDb>, home: string;
@@ -55,10 +53,9 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     database = await startEmbeddedPostgresTestDatabase("antigravity-plugin-task-"); db = createDb(database.connectionString);
   }, 90_000);
   afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
-  afterEach(() => { vi.unstubAllGlobals(); secretRead.fail = false; Object.assign(google, { email: "alice@example.test", rotate: undefined, fail: false, calls: 0 }); });
+  afterEach(() => { secretRead.fail = false; google.reset(); });
 
   async function fixture(saved = signIn("fixture-original", { project_id: "fixture-project" }), authFile = false) {
-    stubGoogle();
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), leaseId = randomUUID();
     const owner = `fixture-${randomUUID()}`;
     await db.insert(companies).values({ id: companyId, name: "Google task credential fixture", issuePrefix: `G${companyId.slice(0, 6)}` });
@@ -127,7 +124,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     expect(await sync("fixture-refreshed")).toBe("unchanged");
     expect(await sync("fixture-rotated")).toBe("rotated");
     expect(await f.credential()).toBe(signIn("fixture-rotated", { project_id: "fixture-project" }));
-    expect(google.calls).toBe(0);
+    expect(google.launches).toBe(0);
     await secretService(db).rotate(f.managed.credentialWriteback!.secretId, { value: signIn("fixture-reconnected") }, { userId: f.owner });
     expect(await sync("fixture-other")).toBe("binding_changed");
     expect(await f.credential()).toBe(signIn("fixture-reconnected"));
@@ -156,6 +153,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const f = await fixture();
     expect(await f.settle()).toBe("completed");
     expect(f.calls).toEqual(["stop", "status", "credentials", "complete"]);
+    expect(google.staged).toEqual(["fixture-refreshed"]);
     expect(await f.credential()).toBe(signIn("fixture-refreshed", { project_id: "fixture-project" }));
     expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
     const activity = await f.activity();
@@ -166,14 +164,14 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
 
   it("saves the newest token when Google rotates it again during the account check", async () => {
     const f = await fixture();
-    google.rotate = "fixture-rotated";
+    google.defaults.rotate = "fixture-rotated";
     expect(await f.settle()).toBe("completed");
     expect(await f.credential()).toBe(signIn("fixture-rotated", { project_id: "fixture-project" }));
   });
 
   it("refuses a refresh from a different Google account and records why in plain words", async () => {
     const f = await fixture();
-    google.email = "mallory@example.test";
+    google.defaults.email = "mallory@example.test";
     f.exportCredential({ type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: signIn("fixture-other") } });
     expect(await f.settle()).toBe("completed");
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
@@ -189,7 +187,7 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     const f = await fixture();
     f.exportCredential({ type: "provider-env", provider: "antigravity", environment: { [SIGN_IN]: signIn("fixture-original", { project_id: "fixture-project" }) } });
     expect(await f.settle()).toBe("completed");
-    expect(google.calls).toBe(0);
+    expect(google.launches).toBe(0);
     expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "unchanged" });
   });
 
@@ -207,19 +205,19 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, f.managed.credentialWriteback!.grantId));
     expect(await f.settle()).toBe("completed");
     expect(f.calls).not.toContain("credentials");
-    expect(google.calls).toBe(0);
+    expect(google.launches).toBe(0);
     expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "binding_changed" });
   });
 
   it("keeps the handoff pending when Google cannot confirm the account, then saves on the next cleanup", async () => {
     const f = await fixture();
-    google.fail = true;
+    google.defaults.fail = true;
     const failed = await f.settle().catch((error: Error) => error);
     expect(failed).toBeInstanceOf(Error);
     expect(leaked((failed as Error).message)).toEqual([]);
     expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "pending" });
     expect(await f.credential()).toBe(signIn("fixture-original", { project_id: "fixture-project" }));
-    google.fail = false;
+    google.defaults.fail = false;
     expect(await f.settle()).toBe("completed");
     expect(await f.credential()).toBe(signIn("fixture-refreshed", { project_id: "fixture-project" }));
   });

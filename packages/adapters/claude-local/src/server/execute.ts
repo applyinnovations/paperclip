@@ -1,6 +1,7 @@
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
 import {
@@ -36,6 +37,7 @@ import {
   startAdapterExecutionTargetPaperclipBridge,
   adapterExecutionTargetCommandEnv,
 } from "@paperclipai/adapter-utils/execution-target";
+import { formatSandboxRunDeadlineNote, sandboxRunDeadlineAt, sandboxRunDeadlineEnv } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   asString,
   asNumber,
@@ -78,6 +80,7 @@ import {
   parseClaudeStreamJson, createClaudeStreamParser,
   describeClaudeFailure,
   detectClaudeLoginRequired,
+  hasClaudeUnauthorizedStatus,
   extractClaudeRetryNotBefore,
   isClaudeMaxTurnsResult,
   isClaudeProviderQuotaError,
@@ -107,7 +110,7 @@ import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
 import { prepareClaudePromptBundle } from "./prompt-cache.js";
 import { buildClaudeExecutionPermissionArgs, claudeSandboxPermissionEnv } from "./permissions.js";
-import { resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
+import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER, resolveClaudeModel, SANDBOX_INSTALL_COMMAND } from "../index.js";
 import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
@@ -271,6 +274,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
   if (wakeCommentId) {
     env.PAPERCLIP_WAKE_COMMENT_ID = wakeCommentId;
   }
+  Object.assign(env, sandboxRunDeadlineEnv(executionTarget)); // APP-859
   if (approvalId) {
     env.PAPERCLIP_APPROVAL_ID = approvalId;
   }
@@ -424,7 +428,6 @@ export function wasClaudeProcessKilled(proc: { exitCode: number | null; signal: 
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
-  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -441,7 +444,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   if (engineSelection.engine === "acp") {
     return executeClaudeAcp(ctx);
   }
+  // A direct CLI run on a sandbox has no host child process and no turn-level
+  // cancel. Stop must release the lease (cancelActiveWork) rather than wait for
+  // the remote command to exit on its own.
+  return executeWithSandboxCancellation(ctx, executeClaudeCli, { cancelledMessage: "Claude execution was cancelled" });
+}
 
+async function executeClaudeCli(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
   const executionTarget = readAdapterExecutionTarget({
     executionTarget: ctx.executionTarget,
@@ -610,6 +620,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             { path: path.join(path.dirname(sharedClaudeConfigDir), ".claude.json"), access: "rw" },
             { path: promptBundle.addDir, access: "ro" },
             { path: localMcpConfigDir, access: "ro" },
+            // The bundle links each skill to its source; mount the sources so the links resolve.
+            ...mountableSkillEntries.map((entry) => ({ path: entry.source, access: "ro" as const })),
           ],
           extraPaths: parseLocalProcessSandboxExtraPaths(config.filesystemExtraPaths),
           homeDir: filesystemScope ? path.dirname(sharedClaudeConfigDir) : null,
@@ -962,6 +974,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         renderedBootstrapPrompt,
         selectInitialCommunicationGuidance(context, { resumedSession: Boolean(resumeSessionId) }),
         wakePrompt,
+        formatSandboxRunDeadlineNote(sandboxRunDeadlineAt(executionTarget)),
         sessionHandoffNote,
         taskContextNote,
         renderedPrompt,
@@ -1057,10 +1070,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         stdout: proc.stdout,
         stderr: proc.stderr,
       });
-      // A process killed by a signal (OOM kill: exit 137, SIGKILL/SIGTERM) never
-      // reached an auth decision. Classifying it claude_auth_required revokes the
-      // account for every agent that shares it (APP-199).
-      const loginMeta = wasClaudeProcessKilled(proc)
+      // A killed process can leave misleading login text in its output (APP-199).
+      // Only retain a structured 401 that preceded an intentional cleanup.
+      const cleanupAfter401 = proc.terminalResultCleanup?.terminalResultSeen && hasClaudeUnauthorizedStatus(parsed);
+      const loginMeta = wasClaudeProcessKilled(proc) && !cleanupAfter401
         ? { ...detectedLogin, requiresLogin: false }
         : detectedLogin;
       const errorMeta =
@@ -1396,7 +1409,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? `detected ${detectedCliVersion}`
           : "could not determine the installed version";
         const errorMessage =
-          `${model} requires Claude Code ${minimumCliVersion} or newer on the CLI lane; ${detected}. ` +
+          `${model} requires Claude Code ${minimumCliVersion} or newer${LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER} ${detected}. ` +
           "Upgrade Claude Code or restore the default ACP lane before retrying.";
         await onLog("stderr", `[paperclip] ${errorMessage}\n`);
         return {
@@ -1411,6 +1424,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           billingType,
           resultJson: {
             stopReason: "claude_cli_version_incompatible",
+            claudeCodeEngine: "cli",
             requiredClaudeCodeVersion: minimumCliVersion,
             detectedClaudeCodeVersion: detectedCliVersion,
           },

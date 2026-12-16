@@ -31,6 +31,7 @@ import { NativeChatReviewPresentationContentionError } from "./native-runtime/na
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
+import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
 
 export async function taskRetryMutationAllowed(db: Db, input: {
   companyId: string; issueId: string; actorId: string; actorSource: TaskRetryIntent["actorSource"];
@@ -328,6 +329,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
         input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    const versionBlock = (await claudeCodeRetryBlocks(db, issue.companyId, [{
+      issueId: issue.id,
+      run: { ...latest, claudeExecutionPolicy: latest.contextSnapshot?.executionPolicy },
+    }])).get(issue.id);
+    if (versionBlock) throw conflict(versionBlock, { code: CLAUDE_CODE_VERSION_FAILURE });
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
         !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id })))
       return { requestId: null, accepted: false, stale: false, alreadyMovedOn: true, observedRunId: latest.id, chatActionId: undefined };

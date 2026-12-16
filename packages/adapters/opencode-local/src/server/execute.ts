@@ -1,4 +1,5 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -227,6 +228,13 @@ async function buildOpenCodeSkillsDir(config: Record<string, unknown>): Promise<
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  // A direct CLI run on a sandbox has no host child process and no turn-level
+  // cancel. Stop must release the lease (cancelActiveWork) rather than wait for
+  // the remote command to exit on its own.
+  return executeWithSandboxCancellation(ctx, executeOpenCodeCli, { cancelledMessage: "OpenCode execution was cancelled" });
+}
+
+async function executeOpenCodeCli(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
   const executionTarget = readAdapterExecutionTarget({
@@ -333,7 +341,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env.PAPERCLIP_API_KEY = authToken;
   }
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
-    env, config,
+    env,
+    config,
+    useSourceGlobalPaths: !executionTargetIsRemote,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   const localRuntimeConfigHome =
@@ -792,6 +802,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             adapterExecutionTimeout,
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
+            ...(synthesizedExitCode === 0 && !attempt.proc.signal && attempt.parsed.finalResponseText
+              ? { finalResponse: { disposition: "final", text: attempt.parsed.finalResponseText } }
+              : {}),
           },
           summary: attempt.parsed.summary,
           clearSession: Boolean(clearSessionOnMissingSession && !attempt.parsed.sessionId),

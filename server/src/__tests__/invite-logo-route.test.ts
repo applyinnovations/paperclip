@@ -1,3 +1,5 @@
+import { captureDownload } from "./capture-download.js";
+import { downloadAuditRoutes } from "../middleware/download-audit.js";
 import { Readable } from "node:stream";
 import express from "express";
 import request from "supertest";
@@ -45,6 +47,7 @@ function createDbStub(inviteRows: unknown[], companyRows: unknown[]) {
 
 function createApp(db: Record<string, unknown>) {
   const app = express();
+  app.use(downloadAuditRoutes());
   app.use((req, _res, next) => {
     (req as any).actor = { type: "anon" };
     next();
@@ -68,7 +71,10 @@ describe("GET /invites/:token/logo", () => {
     mockStorage.headObject.mockReset();
   });
 
-  it("serves the company logo for an active invite without company auth", async () => {
+  it.each([
+    { filename: "logo.png", disposition: 'inline; filename="logo.png"' },
+    { filename: "ロゴ.png", disposition: `inline; filename="??.png"; filename*=UTF-8''${encodeURIComponent("ロゴ.png")}` },
+  ])("serves $filename for an active invite without company auth", async ({ filename, disposition }) => {
     const invite = {
       id: "invite-1",
       companyId: "company-1",
@@ -96,17 +102,23 @@ describe("GET /invites/:token/logo", () => {
     const app = createApp(
       createDbStub([invite], [{
         companyId: "company-1",
+        id: "asset-1",
         objectKey: "assets/companies/logo-1",
         contentType: "image/png",
         byteSize: 3,
-        originalFilename: "logo.png",
+        originalFilename: filename,
       }]),
     );
 
-    const res = await request(app).get("/api/invites/pcp_invite_test/logo");
+    const checkDownload = await captureDownload();
+    const res = await request(app).get("/api/invites/pcp_invite_test/logo?secret=private-query");
+    checkDownload({
+      objectType: "invite_logo", objectId: "asset-1", actorType: "invite", actorId: null, bytes: 3,
+    }, ["pcp_invite_test", "private-query", filename, "png"]);
 
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("image/png");
+    expect(res.headers["content-disposition"]).toBe(disposition);
     expect(mockStorage.headObject).toHaveBeenCalledWith("company-1", "assets/companies/logo-1");
     expect(mockStorage.getObject).toHaveBeenCalledWith("company-1", "assets/companies/logo-1");
   });

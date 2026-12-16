@@ -1,3 +1,4 @@
+import type { ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { retainAcpxCredentialRefresh } from "./credential-refresh.js";
 import type { AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
 import { assertAcpxExecutionAdmission, parseAcpxCandidateStartupAdmission, type AcpxCandidateStartupAdmission } from "./candidate-admission.js";
@@ -41,6 +42,7 @@ import {
   releaseMaterializedNativeRuntimeSkills,
 } from "../runtime-context-materializer.js";
 import {
+  antigravityBridgeToolListBudget,
   canonicalRunnerToolName,
   startRunnerToolBridge,
   type RunnerToolBridge,
@@ -69,6 +71,7 @@ import {
   type QualifiedAcpxProfile,
 } from "./qualified-profiles.js";
 import {
+  assertAcpxProviderLifetimeFence,
   createAcpxIdentityRecord,
   createAcpxRecoveryBinding,
   verifyExpectedAcpxIdentity,
@@ -183,6 +186,7 @@ export interface AcpxProviderCycleStream {
 export interface AcpxRuntimePort {
   identity(): Promise<AcpxRuntimePortIdentity>;
   getStatus(): Promise<AcpxModelStatus>;
+  readSubscriptionQuota?(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null>;
   setModel?(model: string): Promise<void>;
   steeringCapability?(): AcpxRuntimeSteeringCapability | null;
   steerActiveTurn?(text: string, requestId: string): Promise<void>;
@@ -202,7 +206,7 @@ export interface AcpxRuntimePort {
 
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
-  restoringSession?: boolean;
+  resumeIdentity?: AcpxRuntimePortIdentity;
   /** Ephemeral provider extension metadata; mandatory ACP caps remain host-owned. */
   clientCapabilities?: Record<string, unknown>;
   command: VerifiedAcpxCommandLease;
@@ -211,7 +215,7 @@ export interface AcpxRuntimePortOpenOptions {
   profile: QualifiedAcpxProfile;
   cwd: string;
   stateDirectory: string;
-  /** The Antigravity CLI's private `--gemini-dir` for this run (swarm route only). */
+  /** The Antigravity CLI's private `--gemini-dir` for this run. */
   antigravityStateDirectory?: string;
   /** Swarm route only: the Google channel and the connection account's digest (antigravitySwarmBinding). */
   antigravitySwarm?: { channel: AntigravitySwarmChannel; accountDigest: string | null };
@@ -443,6 +447,7 @@ export class AcpxRuntimeHost {
           ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
           normalizedSessionId: options.normalizedSessionId,
           workingDirectory: options.workingDirectory,
+          expectedRecordId: options.expectedIdentity?.acpxRecordId,
           profile,
           requestedModel: options.model,
           ...(options.agent === "pi" ? { providerConfigurationDigest: piProviderConfiguration(options.environment)?.digest } : {}),
@@ -735,6 +740,9 @@ export class AcpxRuntimeHost {
       );
       command = commandOwner.command;
       admissionStage = "tool_bridge";
+      const extraStdioMcpServers = options.providerPolicy?.readOnly
+        ? []
+        : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root);
       toolBridge = options.semanticTools
         ? await acquireAbortableAdmissionResource({
             signal: options.signal,
@@ -743,10 +751,18 @@ export class AcpxRuntimeHost {
               ...(swarmRoute && options.semanticTools!.tools ? { tools: antigravitySwarmTools(options.semanticTools!.tools) } : {}),
               preserveToolNames: options.assignedMcpTransport === "prp",
               preloadClaudeTaskTools: options.agent === "claude",
-              // The Antigravity CLI checks tool schemas with RE2 and packs MCP tools
-              // smallest-first into a fixed eager declaration budget (~56 KB).
+              // The Antigravity CLI checks tool schemas with RE2, adds ~360 B of
+              // per-tool wrapper metadata, and packs MCP declarations smallest-first
+              // under a ~90 KB global cap across all MCP servers, silently dropping
+              // large tools like `paperclip_finish` / `paperclip_block` when combined
+              // catalogs overflow. Reserve headroom for any attached stdio MCP servers
+              // and keep the Runner bridge within the remaining safe budget.
               ...(options.agent === "antigravity"
-                ? { schemaPatternDialect: "re2" as const, compactToolListSchemas: true }
+                ? {
+                    schemaPatternDialect: "re2" as const,
+                    compactToolSchemas: true,
+                    toolListBudget: antigravityBridgeToolListBudget(extraStdioMcpServers.length),
+                  }
                 : {}),
             }),
             resource: "tool_bridge",
@@ -758,6 +774,9 @@ export class AcpxRuntimeHost {
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
+      }
+      if (options.expectedIdentity) {
+        assertAcpxProviderLifetimeFence(options.expectedIdentity.providerLifetimeFenceCandidates, admittedLifetime.lifetimeFenceCandidates);
       }
       admissionStage = "runtime";
       runtime = await acquireAbortableAdmissionResource({
@@ -779,7 +798,7 @@ export class AcpxRuntimeHost {
             ...(antigravityStateDirectory === null ? {} : { antigravityStateDirectory }),
             ...(swarmRoute && swarmBinding !== null ? { antigravitySwarm: swarmBinding } : {}),
             providerSessionKey: binding.profileSessionKey,
-            restoringSession: options.expectedIdentity !== undefined,
+            resumeIdentity: options.expectedIdentity,
             permissionMode: binding.permissionMode,
             readOnly: options.providerPolicy?.readOnly,
             mode: binding.mode,
@@ -799,7 +818,7 @@ export class AcpxRuntimeHost {
               : { assertWorkspaceHeld: () => { options.assertWorkspaceHeld?.(); agentFiles?.assertHeld(); } }),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             mcpServers: [
-              ...(options.providerPolicy?.readOnly ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root)),
+              ...extraStdioMcpServers,
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),
             ],
@@ -953,6 +972,11 @@ export class AcpxRuntimeHost {
 
   persistedEnvironment(): Readonly<NodeJS.ProcessEnv> {
     return Object.freeze({ ...this.#sandbox.persistedEnvironment });
+  }
+
+  async readSubscriptionQuota(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null> {
+    if (this.#closed || this.#closingStarted || signal.aborted) return null;
+    return this.#runtime.readSubscriptionQuota?.(signal) ?? null;
   }
 
   async status(): Promise<AcpxModelStatus> {

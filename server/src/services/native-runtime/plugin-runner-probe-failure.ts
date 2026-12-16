@@ -1,10 +1,11 @@
-import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
+import type { AdapterEnvironmentCheck, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { ZodError } from "zod";
 import { logger } from "../../middleware/logger.js";
 import { isRunnerRevisionMismatch, runnerRevisionMismatchTestResult, RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { setupProbeFailure } from "./setup-probe-failure.js";
 
 // Provider and Runner failures may contain credentials or private addressing,
-// so a failed plugin Runner probe reports only one of these fixed codes and messages.
+// so use fixed messages for Runner failures and the generic fallback.
 const probeFailures = {
   runner_describe_unavailable: "The selected plugin environment could not describe a Runner with launch preparation v1. Check the environment's plugin and Runner version.",
   runner_credentials_unavailable: "Paperclip could not prepare the selected AI account's credentials for the Runner. Check the agent's AI connection.",
@@ -110,6 +111,17 @@ function logProbeFailure(input: { agentId?: string; checkCode: string; error: un
   }, "Plugin Runner probe failed");
 }
 
+function probeFailureCheck(stage: PluginRunnerProbeProgress["stage"], error: unknown): AdapterEnvironmentCheck {
+  const code = classifyProbeFailure(stage, error);
+  if (stage === "probe" && code === "runner_hello_probe_failed") {
+    const upstream = setupProbeFailure(error);
+    if (upstream.code !== "runner_hello_probe_failed") return upstream;
+  }
+  const message = error instanceof AdmissionReceiptMismatchError
+    ? `${probeFailures[code]} Mismatched receipt fields: ${error.fields.join(", ")}.` : probeFailures[code];
+  return { code, level: "error", message };
+}
+
 /** The failed test result for a plugin Runner probe error: a fixed, secret-free
  * check code and message, logged once with identifiers only. */
 export function pluginRunnerProbeFailure(input: {
@@ -120,9 +132,7 @@ export function pluginRunnerProbeFailure(input: {
     logProbeFailure({ agentId, checkCode: RUNNER_REVISION_MISMATCH_CODE, error, runner: progress.runner });
     return runnerRevisionMismatchTestResult("paperclip_runner", testedAt);
   }
-  const code = classifyProbeFailure(progress.stage, error);
-  logProbeFailure({ agentId, checkCode: code, error, runner: progress.runner });
-  const message = error instanceof AdmissionReceiptMismatchError
-    ? `${probeFailures[code]} Mismatched receipt fields: ${error.fields.join(", ")}.` : probeFailures[code];
-  return { adapterType: "paperclip_runner", status: "fail", testedAt, checks: [{ code, level: "error", message }] };
+  const check = probeFailureCheck(progress.stage, error);
+  logProbeFailure({ agentId, checkCode: check.code, error, runner: progress.runner });
+  return { adapterType: "paperclip_runner", status: "fail", testedAt, checks: [check] };
 }

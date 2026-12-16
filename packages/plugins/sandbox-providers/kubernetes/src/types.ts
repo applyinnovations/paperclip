@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_POD_START_TIMEOUT_SEC } from "./acquire-deadline.js";
 import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 import { DEFAULT_POD_TERMINATION_GRACE_SEC } from "./sandbox-prestop.js";
@@ -19,7 +20,30 @@ export const kubernetesProviderConfigSchema = z
 
     egressAllowFqdns: z.array(z.string()).default([]),
     egressAllowCidrs: z.array(z.string().regex(cidrRegex, "Invalid CIDR")).default([]),
-    egressMode: z.enum(["cilium", "standard"]).default("standard"),
+    /**
+     * - `standard`: NetworkPolicy only (CIDR-only). Refuses new sandboxes
+     *   when a hostname list is configured, because it can't enforce one.
+     * - `cilium`: CiliumNetworkPolicy `toFQDNs`.
+     * - `proxy`: sandboxes use the in-cluster egress proxy in `egressProxy`.
+     */
+    egressMode: z.enum(["cilium", "standard", "proxy"]).default("standard"),
+    /**
+     * Required when `egressMode` is `proxy`. `enforcement` is deliberately
+     * not defaulted: the operator states whether the proxy only observes
+     * (hostnames NOT enforced) or enforces its allowlist.
+     */
+    egressProxy: z
+      .object({
+        /** Proxy URL as sandboxes should see it, e.g. `http://paperclip-egress-proxy.paperclip.svc:3128`. */
+        url: z
+          .string()
+          .url()
+          .refine((v) => /^https?:\/\//.test(v), { message: "egressProxy.url must be an http:// or https:// URL" }),
+        enforcement: z.enum(["observe", "enforce"]),
+        /** Extra NO_PROXY entries, added to the built-in cluster-internal list. */
+        noProxy: z.array(z.string().min(1)).default([]),
+      })
+      .optional(),
 
     defaultResources: z
       .object({
@@ -38,7 +62,10 @@ export const kubernetesProviderConfigSchema = z
      * (scheduling, image pull, container start). Kept apart from command
      * timeouts so a cold start never fails the first command.
      */
-    podStartTimeoutSec: z.number().int().positive().default(300),
+    podStartTimeoutSec: z.number().int().positive().default(DEFAULT_POD_START_TIMEOUT_SEC),
+    // Environment saves persist this normalized config. Retain the host's
+    // explicit RPC budget even when the edit only changes another setting.
+    timeoutMs: z.number().int().positive().max(86_400_000).optional(),
     /**
      * Sandbox pods: how long a pod deleted mid-run (preemption, eviction,
      * shutdownTime) keeps its container after the run is stopped, so the
@@ -87,6 +114,14 @@ export const kubernetesProviderConfigSchema = z
       message:
         "kubernetes provider requires one of `inCluster` or `kubeconfig`",
     },
+  )
+  .refine(
+    (cfg) => cfg.egressMode !== "proxy" || cfg.egressProxy !== undefined,
+    {
+      message:
+        'egressMode=proxy requires egressProxy.url and egressProxy.enforcement ("observe" or "enforce")',
+      path: ["egressProxy"],
+    },
   );
 
 export type KubernetesProviderConfig = z.infer<typeof kubernetesProviderConfigSchema>;
@@ -96,6 +131,7 @@ export function parseKubernetesProviderConfig(input: unknown): KubernetesProvide
 }
 
 export interface KubernetesLeaseMetadata {
+  image?: string;
   namespace: string;
   /** Name of the workload resource (Job name for job backend, Sandbox CR name for sandbox-cr backend). */
   jobName: string;
@@ -132,4 +168,19 @@ export interface KubernetesLeaseMetadata {
    * Sandbox's own value wins whenever it can be read.
    */
   shutdownTime?: string;
+  /**
+   * When this lease's pod is shut down (RFC 3339), for every backend. For
+   * `sandbox-cr` it is the Sandbox `shutdownTime`. For `job` it is acquire time
+   * plus `activeDeadlineSeconds`, which is no later than the Job's real
+   * deadline. Informational only: unlike the lease `expiresAt` it is not an
+   * attested expiry. The host uses it to stop the agent, and to tell it its
+   * deadline, before the pod dies with the agent's work still in it (APP-859).
+   */
+  shutdownAt?: string;
+  /**
+   * True when the plugin keeps the Sandbox `shutdownTime` ahead of the lease's
+   * activity (a `sandbox-cr` lease without a caller deadline). A lease with a
+   * caller deadline keeps the attested `shutdownTime` it was created with.
+   */
+  renewShutdownTime?: boolean;
 }

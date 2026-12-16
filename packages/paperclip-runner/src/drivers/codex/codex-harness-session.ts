@@ -49,6 +49,7 @@ import {
   initializeCodexSessionEvents,
   type CodexSessionStateInput,
 } from "./codex-session-state.js";
+import { codexRateLimitSnapshot, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { pumpNotifications } from "./codex-session-notifications.js";
 import { handleServerRequest } from "./codex-session-server-requests.js";
 import {
@@ -291,6 +292,9 @@ export class CodexHarnessSession
         threadId: this.opened.threadId,
         ...(input.reasoningMode === undefined ? {} : { reasoningMode: input.reasoningMode }),
         ...(this.reasoningEffort ? { effort: this.reasoningEffort } : {}),
+        ...(this.driverKind === "codex_app_server" && this.cyberAccessProgram
+          ? { cyberAccessProgram: this.cyberAccessProgram }
+          : {}),
         // Codex resolves an unset summary from the model, and current models
         // resolve it to "none": reasoning items then carry no text at all.
         // Request provider-written summaries so the task chat can show them.
@@ -640,6 +644,43 @@ export class CodexHarnessSession
       ),
     ]).then(() => undefined);
     return { result: "handed_off", cleanup };
+  }
+
+  async readSubscriptionIdentity(signal: AbortSignal) {
+    this.assertProtocolIntegrity();
+    signal.throwIfAborted();
+    if (this.driverKind !== "codex_app_server" || !this.transport.localAccountReads) return null;
+    const { account } = await this.transport.request("account/read", { refreshToken: false });
+    signal.throwIfAborted();
+    const { type, email } = record(account);
+    return type === "chatgpt" && typeof email === "string" ? { email } : null;
+  }
+
+  async readSubscriptionQuota(signal: AbortSignal): Promise<ProviderRateLimitSnapshot | null> {
+    this.assertProtocolIntegrity();
+    signal.throwIfAborted();
+    if (this.transport.readSubscriptionQuota) return this.transport.readSubscriptionQuota(signal);
+    if (this.driverKind !== "codex_app_server" || !this.transport.localAccountReads) return null;
+    const result = await this.transport.request("account/rateLimits/read", {});
+    signal.throwIfAborted();
+    // Multi-limit clients also return a legacy root copy. Prefer the keyed
+    // entry when both identify the same bucket. Never merge old passive data
+    // into a fresh manual reading.
+    const buckets = new Map<string, Record<string, unknown>>();
+    const root = record(result.rateLimits);
+    if (Object.keys(root).length) buckets.set(text(root.limitId) || "codex", root);
+    for (const [key, value] of Object.entries(record(result.rateLimitsByLimitId))) {
+      const bucket = record(value);
+      if (Object.keys(bucket).length) buckets.set(text(bucket.limitId) || key, bucket);
+    }
+    let snapshot: ProviderRateLimitSnapshot | null = null;
+    const at = this.now().toISOString();
+    for (const [limitId, bucket] of buckets) {
+      snapshot = codexRateLimitSnapshot({ rateLimits: { ...bucket, limitId } }, snapshot, at) ?? snapshot;
+    }
+    const plan = buckets.get("codex")?.planType ?? root.planType;
+    if (snapshot && typeof plan === "string" && /^[a-z0-9_-]{1,64}$/i.test(plan)) snapshot.planType = plan;
+    return snapshot;
   }
 
   async goal(input: HarnessGoalOperation): Promise<HarnessThreadGoal | null> {

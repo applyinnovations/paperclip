@@ -72,6 +72,8 @@ export type ManagedCodexMcpGateway = {
   name: string;
   endpointPath: string;
   bearerToken: string;
+  /** Written as startup_timeout_sec; Codex's default (10 s) applies if unset. */
+  startupTimeoutSec?: number;
 };
 
 export function mergeManagedCodexMcpGateways(
@@ -444,6 +446,9 @@ function buildManagedMcpBlock(input: {
       `url = ${tomlString(url)}`,
       `http_headers = { Authorization = ${tomlString(`Bearer ${gateway.bearerToken}`)} }`,
     );
+    if (gateway.startupTimeoutSec !== undefined && Number.isFinite(gateway.startupTimeoutSec) && gateway.startupTimeoutSec > 0) {
+      lines.push(`startup_timeout_sec = ${gateway.startupTimeoutSec}`);
+    }
   });
   lines.push(MANAGED_MCP_BLOCK_END);
   return { block: lines.join("\n"), warnings };

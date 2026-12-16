@@ -1,11 +1,12 @@
+import { logger } from "../middleware/logger.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { createSystemRecovery, exhaustedSystemRecoveryAction, isExhaustedStopProofWait, readStopProofRecovery, stopProofRearmsSpent, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
 import { workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
-import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
+import { isRetainedFileHold, capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
 
 export async function adoptSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity) {
@@ -60,15 +61,29 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   // A spent budget is not system work any more. Hand it to the board with the
   // one action that can progress it, instead of leaving an inert system owner.
   const exhausted = next.state === "exhausted";
-  const handoff = exhausted ? exhaustedSystemRecoveryAction(next, await loadActionEvidence(db, source)) : null;
+  const action = exhausted ? await loadRecoveryAction(db, source) : null;
+  const handoff = exhausted ? exhaustedSystemRecoveryAction(next, action?.evidence) : null;
+  const spent = action && isRetainedFileHold(action) && isExhaustedStopProofWait(next) && stopProofRearmsSpent(action.evidence);
   const compatibility = {
     schema: "paperclip.workspace-recovery.v1", runId: source.runId, status,
     stage: next.phase === "verify_execution" ? "verifying_stop" : next.phase === "preserve_files" ? "restoring_files" : "saving_receipts",
     attempt: next.attempts, attemptLimit: 6, retryable: true, retryAt: next.nextAttemptAt ?? undefined,
     ...(handoff ? { message: handoff } : {}),
   };
-  return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+  const recorded = await writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+    // Serialize with other issue recovery actions. An unrelated active action
+    // keeps the unique active slot. The restore blocker still names the escalation.
+    let escalate = false;
+    if (spent) {
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, source.companyId),
+        eq(issues.id, source.issueId))).for("update");
+      const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
+        sql`${issueRecoveryActions.id} <> ${source.actionId} and ${issueRecoveryActions.status} in ('active', 'escalated')`));
+      escalate = !other;
+    }
     const [updated] = await tx.update(issueRecoveryActions).set({
+      ...(escalate ? { status: "escalated", resolvedAt: null, outcome: null, resolutionNote: null } : {}),
       ownerType: exhausted ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
       evidence: sql`${issueRecoveryActions.evidence} || jsonb_build_object('systemRecovery', ${JSON.stringify(next)}::jsonb ||
@@ -79,11 +94,20 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           coalesce(${issueRecoveryActions.evidence}#>'{workspaceRecovery,requestIds}', '[]'::jsonb)))`,
       updatedAt: new Date(),
     }).where(and(eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId),
+      eq(issueRecoveryActions.sourceIssueId, source.issueId),
+      spent ? and(eq(issueRecoveryActions.status, action.status), sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`) : undefined,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}' = ${previous.generationId}`,
       sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,revision}' = ${String(previous.revision)}`))
       .returning({ id: issueRecoveryActions.id });
+    if (updated && spent) await notifyIssueRecovery(tx, { companyId: source.companyId });
     return Boolean(updated);
   }, { companyId: source.companyId });
+  if (recorded && spent) {
+    const event = "workspace_recovery_stop_proof_exhausted";
+    logger.warn({ event, companyId: source.companyId, issueId: source.issueId, runId: source.runId,
+      actionId: source.actionId, rearms: readStopProofRecovery(action.evidence)?.rearms, failureCode: next.failure?.code }, event);
+  }
+  return recorded;
 }
 
 /** Bookkeeping only: an action that was exhausted before the board handoff
@@ -91,7 +115,7 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
 export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity,
   state: SystemRecoveryState) {
   if (state.state !== "exhausted") return false;
-  const handoff = exhaustedSystemRecoveryAction(state, await loadActionEvidence(db, source));
+  const handoff = exhaustedSystemRecoveryAction(state, (await loadRecoveryAction(db, source))?.evidence);
   const [updated] = await db.update(issueRecoveryActions).set({
     ownerType: "board", ownerAgentId: null, ownerUserId: null, nextAction: handoff,
     evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(handoff)}::jsonb)`,
@@ -106,10 +130,11 @@ export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRe
   return Boolean(updated);
 }
 
-async function loadActionEvidence(db: Db, source: WorkspaceRecoverySourceIdentity) {
-  const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.id, source.actionId)));
-  return row?.evidence ?? null;
+async function loadRecoveryAction(db: Db, source: WorkspaceRecoverySourceIdentity) {
+  const [row] = await db.select().from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, source.companyId), eq(issueRecoveryActions.sourceIssueId, source.issueId),
+    eq(issueRecoveryActions.id, source.actionId)));
+  return row;
 }
 
 export async function loadSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity) {

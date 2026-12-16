@@ -18,7 +18,7 @@ import { retryTransientOnly } from "@/lib/query-client";
 import { useAccountSessionQuery } from "@/api/companies-query";
 import { useAiConnectionDefaults } from "./useAiConnectionDefaults";
 import { AiDefaultError } from "./AiConnectionDefault";
-import { AI_PROVIDERS } from "./model";
+import { AI_PROVIDERS, aiConnectionUsageLimitLabel } from "./model";
 
 export function ManagedAiConnectionRow({
   connection,
@@ -78,6 +78,11 @@ export function ManagedAiConnectionDetails({
     mutationFn: (id: string) => heartbeatsApi.cancel(id),
     onSuccess: refresh,
   });
+  const updatePaidCredits = useMutation({
+    mutationFn: (usePaidCredits: boolean) =>
+      aiConnectionsApi.updateSettings(connection.companyId, connection.id, { usePaidCredits }),
+    onSuccess: refresh,
+  });
   const visibleGrants = new Set(grants.data?.grants.map(grant => grant.id));
   const candidates = defaults.data?.connections.filter(account => account.id === connection.id && account.companyId === connection.companyId && visibleGrants.has(account.grantId)) ?? [];
   // Routed personal accounts also need details; default eligibility excludes them.
@@ -86,7 +91,7 @@ export function ManagedAiConnectionDetails({
     ?? candidates.find(ownPersonal) ?? candidates[0];
   const grant = grants.data?.grants.find((g) => g.id === account?.grantId);
   const loadError = [sessionView, accountsView, grantsView].find((view) => view.kind === "error")?.error;
-  const error = stop.error;
+  const error = stop.error ?? updatePaidCredits.error;
   const loadFailure = loadError ? (
     <div role="alert" className="space-y-2">
       <p className="text-sm text-destructive">{describeError(loadError).body}</p>
@@ -122,6 +127,12 @@ export function ManagedAiConnectionDetails({
       {error && <p role="alert" className="text-sm text-destructive">{describeError(error).body}</p>}
       {defaults.error && defaults.failedProvider && <AiDefaultError provider={AI_PROVIDERS[defaults.failedProvider].name}
         pending={defaults.pending(defaults.failedProvider)} onRetry={defaults.retry} />}
+      {account.usageLimit && (
+        <p role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+          {aiConnectionUsageLimitLabel(account.usageLimit)}. Agents on this account wait for the reset, or use another
+          company-shared account for the same provider when one is available.
+        </p>
+      )}
       <AiConnectionAccountDetails account={account} grant={grant} />
       {account.routing && <details className="rounded-lg border border-border p-4"><summary className="cursor-pointer text-sm font-medium">Provider settings</summary><dl className="mt-4 grid grid-cols-2 gap-3 text-sm"><dt className="text-muted-foreground">Destination</dt><dd className="break-all">{account.routing.baseUrl ?? (account.routing.kind === "bedrock" ? account.routing.region : "OpenRouter")}</dd><dt className="text-muted-foreground">API format</dt><dd>{account.routing.kind === "openrouter" ? "Selected by harness" : account.routing.protocol}</dd><dt className="text-muted-foreground">Authentication</dt><dd>{account.routing.auth}</dd><dt className="text-muted-foreground">Models</dt><dd>{account.routing.models.map(m => m.label ?? m.id).join(", ") || "Enter a model ID on the agent"}</dd></dl></details>}
       <AiConnectionAccountControls
@@ -129,6 +140,13 @@ export function ManagedAiConnectionDetails({
         grant={grant}
         currentUserId={accounts.data!.currentUserId}
         defaultPending={defaults.pending(account.provider)}
+        canEditPaidCredits={
+          account.ownership === "personal"
+            ? account.ownerUserId === accounts.data!.currentUserId
+            : Boolean(accounts.data?.canManageConnections)
+        }
+        paidCreditsPending={updatePaidCredits.isPending}
+        onTogglePaidCredits={(usePaidCredits) => updatePaidCredits.mutate(usePaidCredits)}
         onMakeDefault={() => defaults.choose(account)}
         onRevoke={() => revoke.mutateAsync(grant.id).then(() => undefined)}
         revocationDetails={

@@ -17,6 +17,13 @@ const REMOTE_EXECUTION_ENV_IDENTITY_KEYS = new Set([
   "XDG_DATA_HOME",
   "XDG_STATE_HOME",
   "XDG_RUNTIME_DIR",
+  "NPM_CONFIG_CACHE",
+  "NPM_CONFIG_STORE_DIR",
+  "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+  "COREPACK_HOME",
+  "CARGO_HOME",
+  "GOMODCACHE",
+  "GOCACHE",
 ]);
 
 // Terminal and locale settings. Adapters set defaults for these (TERM,
@@ -31,6 +38,7 @@ const REMOTE_EXECUTION_ENV_PRESENTATION_KEYS = new Set([
   "LANG",
   "LANGUAGE",
   "TZ",
+  "COREPACK_ENABLE_DOWNLOAD_PROMPT",
 ]);
 
 function isPresentationKey(key: string): boolean {

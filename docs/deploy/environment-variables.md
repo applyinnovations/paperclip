@@ -20,7 +20,7 @@ OIDC requires `authenticated` deployment mode and an explicit
 | `PAPERCLIP_AUTH_OIDC_DISPLAY_NAME` | `OpenID Connect` | Public sign-in button label. |
 | `PAPERCLIP_AUTH_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
 | `PAPERCLIP_AUTH_DISABLE_PASSWORD_LOGIN` | `false` | `true` makes OIDC the only sign-in method: the server refuses all email/password sign-in, sign-up, reset, change and verify endpoints. Requires OIDC; startup fails without it. Link administrator accounts first. |
-| `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` | `300000` | How long startup retries an unreachable external PostgreSQL and OIDC discovery when password sign-in is disabled, before it exits. One allowance covers both waits together, including the last attempt, so keep it well under the startup probe budget. Each attempt logs `Paperclip server waiting for startup dependency`. `0` exits on the first failure. |
+| `PAPERCLIP_STARTUP_DEPENDENCY_WAIT_MS` | `300000` | How long startup retries an unreachable external PostgreSQL before it exits, including the last attempt, so keep it well under the startup probe budget. An unreachable OIDC provider does not delay startup; discovery retries in the background. Each attempt logs `Paperclip server waiting for startup dependency`. `0` exits on the first failure. |
 
 Restart after changes. OIDC follows `PAPERCLIP_AUTH_DISABLE_SIGN_UP`, including
 for invitees. Existing accounts require password-confirmed linking in Profile
@@ -43,7 +43,7 @@ Logout revokes the local session only.
 | `PAPERCLIP_DEPLOYMENT_MODE` | `local_trusted` | Runtime mode override |
 | `PAPERCLIP_DEPLOYMENT_EXPOSURE` | `private` | Exposure policy when deployment mode is `authenticated` |
 | `PAPERCLIP_API_URL` | (auto-derived) | Paperclip API base URL. When set externally (e.g., via Kubernetes ConfigMap, load balancer, or reverse proxy), the server preserves the value instead of deriving it from the listen host and port. Useful for deployments where the public-facing URL differs from the local bind address. |
-| `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (board public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and the board use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not board links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
+| `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` | (Paperclip public origin) | Optional HTTPS origin for native chat provider webhooks when ingress and Paperclip use different hosts. Must have no credentials, path, query, or fragment; invalid configuration refuses startup. Used only for provider callback URLs, not app links, authentication, trusted hosts, or identity confirmation. In `authenticated` mode with `private` exposure, also add the ingress hostname to `PAPERCLIP_ALLOWED_HOSTNAMES`. Otherwise the private-hostname guard rejects provider callbacks with 403 before they reach the webhook route. The guard reads `X-Forwarded-Host` before `Host`, so a reverse proxy that rewrites `Host` but forwards the original `X-Forwarded-Host` still gets 403. |
 | `PAPERCLIP_RUNNER_PUBLIC_URL` | (unset) | Explicit `wss://` base URL used only when a remote `paperclip_runner` target dials Paperclip directly. Paperclip appends `/api/runner/v1/connect/<runId>`; the reverse proxy must forward WebSocket upgrades for that route. This value is never inferred from request headers. Daytona ignores it and uses provider ingress. |
 | `PAPERCLIP_RUNNER_CA_BUNDLE_PATH` | (unset) | Optional PEM CA bundle for direct runner WSS. Platform roots remain enabled. There is no insecure TLS bypass. |
 | `PAPERCLIP_RUNNER_REMOTE_BINARY_PATH` | (host build) | Host-local path to a `paperclip-runnerd` artifact built for the remote target OS and architecture. Required when Paperclip and the remote sandbox do not share a compatible platform; build metadata and the required transport mode are verified before launch. When the sandbox image already has a `paperclip-runnerd` with the same SHA-256, Paperclip uses that copy and does not upload this file. |
@@ -68,23 +68,23 @@ legacy adapters or callback bridges.
 ### Webhook-only chat ingress
 
 Keep `PAPERCLIP_PUBLIC_URL` (or the explicit authentication public URL) pointed
-at the actual board. If the board is private, set
+at the Paperclip instance. If the instance is private, set
 `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL=https://chat-ingress.example.com` and forward
 only `POST /api/chat-webhooks/*` from that host. Provider signatures still gate
 ingress; this variable does not expose routes or grant provider access.
-Never forward the private `local_trusted` board through a public tunnel.
+Never forward the private `local_trusted` instance through a public tunnel.
 
 In Paperclip Cloud, chat callback URLs and account-linking URLs follow the
 instance's signed canonical origin after a warm instance is claimed, without
 requiring a restart. An explicit `PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL` still takes
-precedence for provider callbacks only; board links follow the claimed origin.
+precedence for provider callbacks only; Paperclip links follow the claimed origin.
 Existing provider-side callback settings must be updated if they were created
 with an old URL.
 
-Task links in external messages require an externally safe HTTPS board URL.
-Local/private board URLs are omitted with instructions to open the task in
-Paperclip; the public webhook host is never substituted for the board. Identity
-confirmation stays on the board and requires the user to be able to reach it.
+Task links in external messages require an externally safe HTTPS Paperclip URL.
+Local/private Paperclip URLs are omitted with instructions to open the task in
+Paperclip; the public webhook host is never substituted for a user. Identity
+confirmation takes place in Paperclip and requires the user to be able to reach it.
 
 ### Preinstalled remote runner images
 
@@ -334,7 +334,19 @@ of a listed company whose agent URL key is listed gets an MCP server at
 `/api/run-mcp/<name>`, authenticated with the run's own agent JWT (Claude and
 Codex local adapters). Each request rechecks that the run is active and the
 agent allowed, then goes to the upstream `url` with an access token the
-server obtains with OAuth client credentials and refreshes before expiry.
+server obtains with OAuth client credentials. The token is renewed at half its
+lifetime and served until 60 seconds before expiry, so with a 15-minute
+token a token endpoint outage of up to 390 seconds does not reach runs. While
+a run that has used a server is live, the server renews that token without
+waiting for a request; when the last such run ends (or a renewal finds none
+live) it stops renewing and contacts the token endpoint again only on the
+next request. A failed request logs `run MCP upstream token refresh
+failed` and is retried after 1, 2, 4 and 8 seconds, then every 10 seconds,
+while a run that used the server is live; incoming requests do not retry
+sooner. A request with no usable token (a new process, a quiet period, or an
+outage longer than the above) waits up to 90 seconds for the
+token endpoint before answering 503, and Codex runs allow these servers 120
+seconds to start (`startup_timeout_sec`).
 Agents never see the client secret or the upstream token, and access ends
 with the run. Native Paperclip Runner sessions (`paperclip_runner`) do not
 receive these servers.
@@ -353,6 +365,19 @@ probe: reason `api_url_unconfigured` when `PAPERCLIP_API_URL` is unset, and
 server is logged as `run MCP unavailable at run start` with `runId`, `agentId`
 and `server`, and counted in `paperclip_run_mcp_unavailable_total{server,
 reason}` on the `PAPERCLIP_METRICS_PORT` listener.
+
+Native `paperclip_runner` runs get the same servers and the same run-start
+check. The provider does not connect to them itself. The Paperclip server
+connects to the same `/api/run-mcp/<name>` URL with a run JWT that stays on the
+server. It lists the tools when the session opens and offers them next to the
+Paperclip tools as `<server>_<tool>` (for example `grafana_query_loki_logs`).
+A server whose tools cannot be listed also fails the run before agent work with
+`run_mcp_unavailable`. Outside standard work mode, a native run gets only the
+tools that declare `readOnlyHint`. When the listed tools would not fit the
+Runner's tool catalog (256 tools, 768 KiB, less the run's reserved attachment
+bytes), or the provider is OpenCode, the run gets
+`paperclip_search_run_mcp_tools` and `paperclip_call_run_mcp_tool` instead.
+Every tool stays reachable through them, with the same checks on each call.
 
 | Variable | Default | Description |
 |----------|---------|-------------|

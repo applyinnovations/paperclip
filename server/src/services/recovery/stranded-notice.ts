@@ -1,7 +1,8 @@
-import type { IssueCommentMetadata, IssueCommentPresentation } from "@paperclipai/shared";
+import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
+import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -18,6 +19,7 @@ import {
   formatUnreachableExecutionStage,
   type UnreachableExecutionStage,
 } from "../issue-execution-policy.js";
+import { buildUnavailableOwnerNextAction } from "./paused-owner-delegate.js";
 
 /** The saved version is unchanged by a failed restore; the run names the failed step. */
 export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
@@ -87,6 +89,8 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
   run_mcp_unavailable: { title: "Run MCP server was unavailable at run start", nextAction: "Paperclip retried automatically, but a run MCP server this agent uses still could not be reached, so no agent work started. The run error names the server and reason: for unreachable or timeout, check that the server is Ready; for api_url_unconfigured or run_token_unavailable, set PAPERCLIP_API_URL or the agent JWT secret. Then press Retry." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
+  workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
+  workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
@@ -96,12 +100,28 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: "Preparing the task's files was stopped, so no agent work started. Press Retry to start it again." },
 };
 
+const PRE_START_FAILURE_CODES = new Set(["setup_failed", "workspace_validation_failed"]);
+
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
     body: "The remote Runner does not match this Paperclip version, which is expected for a few minutes while a release updates the Runner. "
       + "Paperclip retried before the agent started, but the Runner was still not updated.",
     nextAction: "Check that the remote Runner received the update for this release, then retry the task.",
+    tone: "danger",
+  },
+  native_interaction_self_approval: {
+    title: "Agent cannot use its own approval",
+    body: "The agent was woken with a confirmation it accepted itself, and an agent may not act on its own approval, "
+      + "so the agent was not started. Running it again with the same wake is refused again.",
+    nextAction: "Ask the agent that requested the confirmation (or a person) to continue, or reassign the task, then retry it.",
+    tone: "danger",
+  },
+  binding_not_allowed: {
+    title: "Secret not allowed by the low-trust boundary",
+    body: "This task runs under a low-trust boundary, and its agent, project, routine or environment settings use a secret "
+      + "that the boundary does not allow, so the agent was not started. Running it again with the same settings is refused again.",
+    nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
     tone: "danger",
   },
 };
@@ -150,6 +170,7 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 }
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
+export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
@@ -187,9 +208,50 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
+/** Recognize an old dangling company secret without echoing run diagnostics. */
+export function describeUnavailableCompanySecret(configuration: unknown) {
+  if (!configuration || typeof configuration !== "object" ||
+      !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
+      !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
+
+  const settings = new Set<string>();
+  let hasAdapterSetting = false;
+  let hasOtherMissingBindings = false;
+  for (const binding of configuration.missingBindings) {
+    if (binding?.bindingType !== "secret_ref" || binding.secretName !== null ||
+        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const scope = binding.consumerType;
+    if (!["agent", "project", "environment", "routine"].includes(scope)) {
+      hasOtherMissingBindings = true;
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    hasAdapterSetting ||= adapterSetting;
+    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+  }
+  if (!settings.size) return null;
+  const names = [...settings].slice(0, 5).join(", ");
+  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
+  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
+  const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
+  return {
+    body: `The agent could not start because these settings reference an unavailable secret — ${names}${more}.${otherMissing}`,
+    nextAction: `Remove the affected ${setting} or replace its secret in the listed settings.${otherRepairs} Then press Retry.`,
+  };
+}
+
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
 ): StrandedRecoveryNoticeSeed {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
+    return { title: "Choose GitHub access", tone: "danger",
+      body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
+      nextAction: "Authorize your GitHub connection in the task. Paperclip will prepare the repositories and resume automatically." };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "workspace_base_ref_unresolved") {
     return {
       title: "Workspace base ref unavailable",
@@ -264,6 +326,15 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE) {
+    return {
+      title: "Saved workspace needs a compatible environment",
+      body: "The agent did not start because this task's saved workspace is kept in remote workspace storage, "
+        + "and the agent's environment cannot use it. Only a Paperclip Runner agent in a sandbox environment, or a supported agent in an SSH environment, can continue this workspace.",
+      nextAction: REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
     return {
       title: "Dot event subscription expired",
@@ -308,6 +379,10 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Configuration incomplete",
       tone: "danger",
     };
+  }
+  const unavailableSecret = describeUnavailableCompanySecret(configurationIncomplete);
+  if (unavailableSecret) {
+    return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
     body:
@@ -354,8 +429,29 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(input?: {
 
 export function buildExecutionReviewParticipantUnavailableNoticeSeed(input?: {
   deadlock?: UnreachableExecutionStage | null;
+  owner?: {
+    name: string | null;
+    status: string | null;
+    pauseReason: string | null;
+  } | null;
+  delegateName?: string | null;
 }): StrandedRecoveryNoticeSeed {
   if (input?.deadlock) return buildUnreachableExecutionStageNoticeSeed(input.deadlock);
+  if (input?.owner) {
+    const nextAction = buildUnavailableOwnerNextAction({
+      ownerName: input.owner.name,
+      ownerStatus: input.owner.status,
+      ownerPauseReason: input.owner.pauseReason,
+      delegateName: input.delegateName ?? null,
+      isReview: true,
+    });
+    return {
+      body: nextAction,
+      title: "Review recovery stalled",
+      tone: "danger",
+      nextAction,
+    };
+  }
   return {
     body:
       "The reviewer for this task cannot take work right now, so the review could not continue. " +
@@ -375,7 +471,9 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   recoveryActionId: string;
   continuesAutomatically?: boolean;
   retryOffered?: boolean;
+  preferSeedOverRunError?: boolean;
   recoveryOwner: { id: string; name: string | null } | null | undefined;
+  delegate?: { id: string; name: string | null } | null;
   sourceRun: {
     id: string;
     agentId?: string | null;
@@ -384,22 +482,34 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const preferSeed = input.preferSeedOverRunError === true && Boolean(input.seed);
+  const scanNotice = preferSeed ? undefined : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }
     : scanNotice;
-  const seed = workspaceScan ? {
-    ...workspaceScan,
-    body: retriesItself
-      ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
-      : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
-    tone: "danger" as const,
-  } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
+  const seed = preferSeed
+    ? input.seed
+    : workspaceScan ? {
+      ...workspaceScan,
+      body: retriesItself
+        ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
+        : `Paperclip could not prepare the workspace before the agent started. Automatic recovery could not continue. ${workspaceScan.nextAction}`,
+      tone: "danger" as const,
+    } : SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""] ?? input.seed;
   const fallbackBody = input.fallbackBody?.trim();
   const honest = (text: string) => input.retryOffered === false ? withoutRetryInstruction(text) : text;
-  const body = honest(seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY));
+  const baseBody = seed?.body ?? (fallbackBody || DEFAULT_STRANDED_RECOVERY_NOTICE_BODY);
+  // APP-3029: a run that failed before the agent started carries its cause and
+  // remediation in its error. Put it in the body so the block explains itself.
+  const preStartFailure = !preferSeed && !workspaceScan && !SETUP_FAILURE_NOTICES[input.sourceRun?.errorCode ?? ""]
+    && PRE_START_FAILURE_CODES.has(input.sourceRun?.errorCode?.trim() ?? "")
+    ? input.sourceRun?.errorSummary?.trim() : null;
+  const body = honest(preStartFailure
+    ? `${baseBody}\n\nThe latest run failed before the agent started: ${preStartFailure}`
+    : baseBody);
   const title =
+    (preferSeed ? seed?.title : undefined) ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE[input.sourceRun?.errorCode?.trim() ?? ""] ??
     seed?.title ??
     STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE[input.recoveryCause ?? ""] ??
@@ -414,6 +524,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
           // A pre-dispatch provider outage needs no board decision, only Retry.
           input.recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ? "Retry when ready" : "Waiting for you",
         ),
+    ...(input.delegate ? [agentLinkRow("Delegate", input.delegate)] : []),
     keyValueRow(
       "Next action",
       honest(seed?.nextAction ?? (input.recoveryOwner
@@ -442,7 +553,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed",
+          "native_interaction_self_approval"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

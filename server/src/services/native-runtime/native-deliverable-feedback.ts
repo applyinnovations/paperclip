@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
+import { workProductReferenceForms } from "../work-product-references.js";
 import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
 
 export class NativeDeliverableEvidenceError extends Error {}
@@ -161,13 +162,37 @@ function deliverableLabelNamesFile(objective: string): boolean {
   return false;
 }
 
+/** "<script> needs <tool> to write proof.json" describes what a named tool,
+ * script or service does; it does not ask the agent for that file. Imperative
+ * clauses ("Run the script to write report.json") and requests addressed to
+ * the agent ("The board needs you to write report.json") still count.
+ */
+function describesToolPurpose(clause: string, before: string): boolean {
+  if (/^[\s`'"*]*(?:(?:please|then|now|also|first|next)\s+)*(?:make|run|use|call|invoke|execute|create|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish|ensure|confirm|check|verify)\b/iu.test(clause)) return false;
+  const purpose = /\b(?:needs|requires|uses|calls|runs|invokes|executes|relies\s+on|depends\s+on)\b([\s\S]*?)\bto\s+(?:[\s\S]*\b(?:and|or)\s+)?$/iu.exec(before);
+  if (!purpose || /\b(?:you|yourself|agent|assignee)\b/iu.test(purpose[1]!)) return false;
+  // A subject must precede the verb ("deployments needs"); a determiner marks
+  // a noun ("my needs", "the runs") and an agent subject is still a request.
+  const subject = /([\p{L}\p{N}_-]+)[^\p{L}\p{N}_-]*$/u.exec(before.slice(0, purpose.index));
+  return subject !== null && !/^(?:you|we|i|agent|assignee|task|issue|ticket|board|user|deliverable|my|your|our|their|his|her|its|the|a|an|any|no|this|that|these|those|of|for|with)$/iu.test(subject[1]!);
+}
+
 function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
   let precedingFileOutput = false;
   return sentences.some((sentence, index) => {
-    const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const outputs = sentence.split(/(?:[;,]|\bbut\b)/iu).flatMap(clause => {
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
+    // A hyphenated compound modifier ("8-file change", "multi-file diff") is
+    // not a requested standalone file.
+    const file = /(?<![\p{L}\p{N}]-)\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
+    // Em dashes and spaced en dashes break clauses, so a verb before the dash
+    // cannot bind to an incidental noun after it.
+    const outputs = sentence.split(/(?:[;,—]|\s–\s|\bbut\b)/iu).flatMap(clause => {
+      // "build issue", "build pipeline" etc. name a CI build, not an
+      // instruction to build something; such a noun is part of another verb's object.
+      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)]
+        .filter(create => create[0].toLowerCase() !== "build" || !/^[\s-]+(?:issues?|tickets?|tasks?|pipelines?|runs?|jobs?|steps?|checks?|logs?|stages?|status(?:es)?|failures?|errors?|cache|matrix)\b/iu
+          .test(clause.slice(create.index + create[0].length)))
+        .filter(create => !describesToolPurpose(clause, clause.slice(0, create.index)));
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];
@@ -436,7 +461,7 @@ export async function validateNativeDeliverableEvidence(
       // its current bytes nor keeps them alive after workspace cleanup. Requested
       // files need a published URL or the verified attachment receipt above.
       const accessible = typeof product.url === "string" && /^https?:\/\//iu.test(product.url);
-      return accessible && [product.url, `work_product:${product.id}`, `work-product:${product.id}`, `artifact:${product.id}`]
+      return accessible && [product.url, ...workProductReferenceForms(product.id)]
         .some(ref => typeof ref === "string" && refs.has(ref));
     });
     if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");

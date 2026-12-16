@@ -1,6 +1,7 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyBudgetResumeAgentReady } from "./budget-resume-continuation.js";
 import { readmitAgentContinuations } from "./recovery/continuation-delivery-attempt.js";
+import { readmitAgentIssueMonitors } from "./heartbeat/issue-monitor-deferral.js";
 import { currentControllerProcessStamp } from "./controller-process-identity.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
@@ -23,6 +24,7 @@ import { clearPrimaryAgent } from "./primary-agent.js";
 import { deleteAgentDependencies } from "./agent-deletion.js";
 import { lockAgentConfigurationInteractions, prepareAgentConfiguration, completeAgentConfiguration } from "./agent-configuration.js";
 import { prepareAgentHire, initializeAgentHire, prepareAgentHireApproval, completeAgentHireApproval } from "./agent-hiring.js";
+import { initializeDurableAgentFiles } from "./agent-file-durability.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { fenceActiveCompanyAgentStopsInTransaction as fenceActiveCompanyStops } from "../modules/agent-lifecycle/index.js";
 import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
@@ -75,6 +77,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
         await notifyChatInboundWakeNotices(tx, { companyId });
         await notifyBudgetResumeAgentReady(tx, agentId);
         await readmitAgentContinuations(tx, { companyId, agentId });
+        await readmitAgentIssueMonitors(tx, { companyId, agentId });
         await notifyDeliveryWork(
           tx,
           DELIVERY_QUEUES.managedChannelPools,
@@ -105,6 +108,7 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     completeConfiguration: completeAgentConfiguration,
     prepareHire: prepareAgentHire,
     initializeHire: initializeAgentHire,
+    initializeHeadless: initializeDurableAgentFiles,
     prepareHireApproval: prepareAgentHireApproval,
     completeHireApproval: completeAgentHireApproval,
   };

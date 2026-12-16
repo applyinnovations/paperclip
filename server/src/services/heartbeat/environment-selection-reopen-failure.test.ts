@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,15 +7,17 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { environmentService } from "../environments.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
 import { selectHeartbeatEnvironment, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
 
-// Fork-owned (APP-3308): when reopening the issue's closed workspace fails, the
-// run's setup error names the reopen step and kind. Upstream pruned
-// environment-selection.test.ts (#22831), so this case lives here.
+// Fork-owned (APP-3308, APP-3029, APP-6666): verifies when reopen failures
+// throw ExecutionWorkspaceReopenFailure with step/kind diagnostics vs. fall
+// back to a fresh workspace on an issue-owned reuse_existing binding. Upstream
+// pruned environment-selection.test.ts (#22831), so these cases live here.
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("heartbeat environment selection reopen failure", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -38,7 +41,10 @@ describe.skipIf(!support.supported)("heartbeat environment selection reopen fail
     await db.execute(sql`truncate table companies restart identity cascade`);
   });
 
-  async function closedWorkspaceFixture() {
+  async function closedWorkspaceFixture(options?: {
+    executionWorkspacePreference?: string | null;
+  }) {
+    const preference = options?.executionWorkspacePreference === undefined ? "reuse_existing" : options.executionWorkspacePreference;
     const [company] = await db.insert(companies).values({ name: "Environment reopen", issuePrefix: "ENV" }).returning();
     const [agent] = await db.insert(agents).values({ companyId: company.id, name: "Selecting agent", status: "running", adapterType: "process" }).returning();
     const [project] = await db.insert(projects).values({ companyId: company.id, name: "Project" }).returning();
@@ -49,8 +55,8 @@ describe.skipIf(!support.supported)("heartbeat environment selection reopen fail
       mode: "isolated_workspace", strategyType: "git_worktree", cwd: home, providerRef: home });
     if (!saved) throw new Error("Workspace fixture was not created");
     await svc.update(saved.id, { status: "archived", cleanupReason: "issue_terminal", closedAt: new Date("2020-01-01T00:00:00Z") });
-    await db.update(issues).set({ executionWorkspaceId: saved.id, executionWorkspacePreference: "reuse_existing" }).where(eq(issues.id, issue.id));
-    const issueRef = { ...issue, executionWorkspaceId: saved.id, executionWorkspacePreference: "reuse_existing" as const };
+    await db.update(issues).set({ executionWorkspaceId: saved.id, executionWorkspacePreference: preference }).where(eq(issues.id, issue.id));
+    const issueRef = { ...issue, executionWorkspaceId: saved.id, executionWorkspacePreference: preference };
     const input: HeartbeatEnvironmentSelectionInput = {
       run, agent,
       task: { issueRef, issueContext: issueRef, issueId: issue.id, executionProjectId: project.id, workspaceProjectContext: { hasWorkspace: false }, boundSourceWorkspace: null, hasSelectedWorkspaceSource: false, taskWorkspaceIntent: null, responsibleUserId: null, context: { issueId: issue.id } },
@@ -62,19 +68,140 @@ describe.skipIf(!support.supported)("heartbeat environment selection reopen fail
       config: { config: {}, sourceWorkspaceConfig: {}, issueAssigneeOverrides: null },
       services: { environmentsSvc: environmentService(db), executionWorkspacesSvc: svc, instanceSettings: instanceSettingsService(db), findSharedWorkspaceHolder: vi.fn(async () => null), findExecutionWorkspaceHolder: vi.fn(async () => null) },
     };
-    return { input, svc };
+    return { company, agent, issue, run, saved, input, svc };
   }
 
-  it("names the failed reopen step and kind in the run's setup error", async () => {
-    const { input, svc } = await closedWorkspaceFixture();
-    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({ ok: false, code: "rebuild_failed",
-      message: "Failed to rebuild the execution workspace", diagnostic: { step: "workspace_rebuild", kind: "unknown" } });
+  it("reports the failed reopen step and kind when a retained Retry workspace pins the binding", async () => {
+    const { saved, input, svc } = await closedWorkspaceFixture();
+    input.task.freshWorkspace = {
+      mode: "reuse_issue_workspace", retryIntentId: randomUUID(), sourceRunId: randomUUID(),
+      workspaceId: saved.id, cwd: home,
+    };
+    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({
+      ok: false,
+      code: "rebuild_failed",
+      message: "Failed to rebuild the execution workspace",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
     const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);
     expect(reopen).toHaveBeenCalledOnce();
     expect(error).toBeInstanceOf(ExecutionWorkspaceReopenFailure);
     expect(error).toMatchObject({
-      message: "Failed to rebuild the execution workspace (step: workspace_rebuild, kind: unknown)",
-      diagnostic: { step: "workspace_rebuild", kind: "unknown" },
+      message: "Failed to rebuild the execution workspace (step: workspace_rebuild, kind: filesystem)",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
     });
+  });
+
+  it("reports the failed reopen step and kind when persisted native execution input pins the binding", async () => {
+    const { company, agent, issue, run, saved, input, svc } = await closedWorkspaceFixture();
+    const nativeExecutionInput = parseNativeExecutionInput({
+      schema: "paperclip.native-execution-input.v1",
+      provider: { kind: "codex", model: null },
+      binding: {
+        companyId: company.id,
+        agentId: agent.id,
+        issueId: issue.id,
+        runId: run.id,
+        executionWorkspaceId: saved.id,
+      },
+      task: {
+        identifier: "ENV-1",
+        title: issue.title,
+        description: null,
+        prompt: issue.title,
+        workMode: "standard",
+      },
+      workspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
+      session: {
+        normalizedSessionId: randomUUID(),
+        driverKind: "codex_app_server",
+        protocolVersion: 1,
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      },
+      completionContract: {
+        id: "contract",
+        sha256: "sha",
+        schemaVersion: "paperclip.completion-contract.v1",
+        contract: {
+          revision: "1",
+          objective: issue.title,
+          criteria: [{ id: "done", requirement: "Complete task" }],
+        },
+      },
+      interactionResponses: [],
+      credentialBindings: [],
+    });
+    const runnerProfileJson = { nativeExecutionInput };
+    await db.update(heartbeatRuns)
+      .set({ runtimeMode: "native", runnerProfileJson })
+      .where(eq(heartbeatRuns.id, run.id));
+    input.run = { ...run, runtimeMode: "native", runnerProfileJson };
+
+    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({
+      ok: false,
+      code: "rebuild_failed",
+      message: "Failed to rebuild the execution workspace",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
+    const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(error).toBeInstanceOf(ExecutionWorkspaceReopenFailure);
+    expect(error).toMatchObject({
+      message: "Failed to rebuild the execution workspace (step: workspace_rebuild, kind: filesystem)",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
+  });
+
+  it("reports the failed reopen step and kind when the issue preference is not reuse_existing", async () => {
+    const { input, svc } = await closedWorkspaceFixture({ executionWorkspacePreference: "isolated_workspace" });
+    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({
+      ok: false,
+      code: "rebuild_failed",
+      message: "Failed to rebuild the execution workspace",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
+    const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(error).toBeInstanceOf(ExecutionWorkspaceReopenFailure);
+    expect(error).toMatchObject({
+      message: "Failed to rebuild the execution workspace (step: workspace_rebuild, kind: filesystem)",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
+  });
+
+  it("throws ExecutionWorkspaceReopenFailure on not_reopenable even for a reuse_existing issue", async () => {
+    const { input, svc } = await closedWorkspaceFixture();
+    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({
+      ok: false,
+      code: "not_reopenable",
+      message: "Execution workspace is not reopenable",
+    });
+    const error = await selectHeartbeatEnvironment(db, input).then(() => null, (caught: unknown) => caught);
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(error).toBeInstanceOf(ExecutionWorkspaceReopenFailure);
+    expect(error).toMatchObject({
+      message: "Execution workspace is not reopenable",
+      diagnostic: null,
+    });
+  });
+
+  it("falls back to a fresh workspace on a reuse_existing issue when reopen fails with a filesystem rebuild diagnostic", async () => {
+    const { saved, input, svc } = await closedWorkspaceFixture();
+    const reopen = vi.spyOn(svc, "reopenClosedIsolatedExecutionWorkspaceForIssue").mockResolvedValue({
+      ok: false,
+      code: "rebuild_failed",
+      message: "Failed to rebuild the execution workspace",
+      diagnostic: { step: "workspace_rebuild", kind: "filesystem" },
+    });
+    const selection = await selectHeartbeatEnvironment(db, input);
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(selection.inheritedWorkspaceFallback).toEqual({
+      previousExecutionWorkspaceId: saved.id,
+      previousStatus: "unrestorable",
+      restorationFailure: "Failed to rebuild the execution workspace",
+    });
+    expect(selection.requestedShouldReuseExisting).toBe(false);
+    expect(selection.existingExecutionWorkspace).toBeNull();
+    expect(selection.reusableExistingExecutionWorkspace).toBeNull();
   });
 });

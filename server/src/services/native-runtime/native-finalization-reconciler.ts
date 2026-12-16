@@ -2,11 +2,12 @@ import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import { appendBoundedRecoveryHistory } from "./native-restart-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
+import { notifyNativeHarnessBackupExpiration } from "../native-harness-backup-expiration-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { pendingNativeRunProjectionCondition } from "./native-run-projection.js";
-import { nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { answeredConversationStatusCondition, nativeStatusReassessmentSourceIsSuperseded, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
 import { resolveNativeReconciliationStatus } from "./native-reconciliation-status.js";
 export { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeStatusEffectsCondition } from "./native-pending-effect-work.js";
@@ -43,6 +44,7 @@ import {
   nativeRunResults,
   statusDecisionEffects,
   statusDecisions,
+  workAssessments,
   workspaceOperations,
 } from "@paperclipai/db";
 import {
@@ -175,9 +177,15 @@ export async function claimNativeSessionResumptions(input: {
         eq(heartbeatRuns.nativeIssueId, issue.id),
       )).for("update").limit(1);
       if (!run || !coordinator || run.runnerProfileJson?.legacyWorkspaceRecoveryMigration != null) return false;
-      if (await retireSupersededNativeRetry(tx as unknown as Db, {
+      const retiredSuperseded = await retireSupersededNativeRetry(tx as unknown as Db, {
         run, coordinator, issueExecutionRunId: issue.executionRunId, now,
-      })) return false;
+      });
+      if (retiredSuperseded) {
+        if (isNewTerminalRunFailure(run, retiredSuperseded)) {
+          terminalRunToEmit = retiredSuperseded;
+        }
+        return false;
+      }
       if (!(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return false;
       const row = { run, coordinator };
       if (
@@ -246,6 +254,7 @@ export async function claimNativeSessionResumptions(input: {
         const failureCode = originalFailureCode;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, row.run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
+        await notifyNativeHarnessBackupExpiration(tx, { companyId: row.run.companyId, runId: row.run.id });
         await notifyQueuedRunDispatch(tx, { companyId: row.run.companyId });
         await tx.update(nativeRunFinalizations).set({
           phase: "terminal_failure",
@@ -522,6 +531,7 @@ async function reconcileNativeFinalizationsPass(
       issueStatus: issues.status,
       issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId,
+      answeredConversationStatus: options.skipNativeStatusReassessment ? sql<boolean>`false` : answeredConversationStatusCondition(),
       coordinatorPhase: nativeRunFinalizations.phase,
       runProjectionPending: options.skipNativeRunProjection ? pendingNativeRunProjectionCondition(db) : sql<boolean>`false`,
       resultId: nativeRunFinalizations.resultId,
@@ -536,6 +546,8 @@ async function reconcileNativeFinalizationsPass(
       eq(issues.id, nativeRunFinalizations.issueId),
       eq(issues.companyId, heartbeatRuns.companyId),
     ))
+    .leftJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
+    .leftJoin(workAssessments, eq(workAssessments.id, nativeRunFinalizations.assessmentId))
     .where(and(
       eq(heartbeatRuns.runtimeMode, "native"),
       isNotNull(nativeRunFinalizations.resultId),
@@ -783,14 +795,16 @@ async function reconcileNativeFinalizationsPass(
       results.push(finalized);
       if (finalized.phase === "committed") {
         await cleanupNativeWorkspaceSync(row.runId).catch(() => undefined);
-        await options
-          .onWorkspaceSettled?.({
-            runId: row.runId,
-            companyId: row.companyId,
-            agentId: row.agentId,
-            succeeded: true,
-          })
-          .catch(() => undefined);
+        if (!unscoped || row.coordinatorPhase !== "committed") {
+          await options
+            .onWorkspaceSettled?.({
+              runId: row.runId,
+              companyId: row.companyId,
+              agentId: row.agentId,
+              succeeded: true,
+            })
+            .catch(() => undefined);
+        }
       }
     } catch (error) {
       results.push(await recordNativeFinalizationFailure({

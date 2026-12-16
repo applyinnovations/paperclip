@@ -1,13 +1,22 @@
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
+import { aiProviderSchema, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope,
+  type AgentProviderLimitCooldown, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
+import { sameProviderConnectionIds } from "../ai-connection-limits.js";
+import { normalizeCompanySlug } from "../ai-usage-store.js";
+import {
+  evaluatePreemptiveQuotaHold,
+  isLowPriorityRun,
+  quotaHoldNoticeDeduplicator,
+  type PreemptiveQuotaHold,
+} from "../ai-quota-policy.js";
 
 /** Plain words for the work a scoped quota serves. */
 function quotaScopeLabel(scope: string): string {
@@ -52,6 +61,18 @@ export interface ProviderLimitWaitDependencies {
 /** How an SSH environment signs the harness in; null when no SSH environment applies. */
 export type SshAuthentication = "host" | "managed" | null;
 
+export type ProviderLimitHold = {
+  cooldown: AgentProviderLimitCooldown;
+  /** The bound connection whose allowance is out, when the binding names one. */
+  connectionId: string | null;
+  /** A company-shared binding may move to another connection of its provider. */
+  failover: boolean;
+  /** The quota scope checked for this hold, or null for the default quota. */
+  quotaScope: string | null;
+  /** Set when this hold was triggered pre-emptively for low-priority work (APP-6362). */
+  preemptive?: PreemptiveQuotaHold;
+};
+
 /** Holds new work while the agent's provider account is out of allowance. */
 export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependencies) {
   const {
@@ -66,25 +87,31 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
    * recovering run, a conversation turn, and pool routing (which selects
    * another account) still start, so an operator can always test a repair.
    */
-  async function deferRunForProviderLimit(
+  async function providerLimitHold(
     run: HeartbeatRun,
     agent: Agent,
     options: {
       resumingAdmittedRun: boolean; conversation: boolean;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
+      /** Issue priority for pre-emptive low-priority quota holds (APP-6362). */
+      issuePriority?: string | null;
     },
-  ): Promise<boolean> {
-    if (options.resumingAdmittedRun || options.conversation) return false;
-    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return false;
-    if (parseObject(parseObject(agent.runtimeConfig).aiConnection).mode === "router") return false;
+  ): Promise<ProviderLimitHold | null> {
+    if (options.resumingAdmittedRun || options.conversation) return null;
+    if (run.invocationSource === "on_demand" && run.triggerDetail === "manual") return null;
+    const binding = parseObject(parseObject(agent.runtimeConfig).aiConnection);
+    if (binding.mode === "router") return null;
+    // A shared or delegated binding names its connection; its limit holds every agent on it.
+    const connectionId = (binding.mode === "shared" || binding.mode === "delegated") && typeof binding.connectionId === "string"
+      ? binding.connectionId : null;
     const now = new Date();
     // The limit belongs to the credential it was reported on. A run that would
     // use another account, or whose limited account was revoked, is not held.
     // Most agents have no live limit, so resolving the account waits for one.
     let quotaScope: string | null = null;
     const cooldown = await agentHasProviderLimitEvidence(db, {
-      companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+      companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
     }).then(async limited => {
       if (!limited) return null;
       quotaScope = deps.providerQuotaScope ? await deps.providerQuotaScope(agent, run) : runProviderQuotaScope(run.contextSnapshot, run.runnerProfileJson);
@@ -93,7 +120,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       // Dispatch checks again once the environment, and so the account, is known.
       if (ssh === "undecided") return null;
       return agentProviderLimitCooldown(db, {
-        companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
+        companyId: run.companyId, agentId: run.agentId, connectionId, runId: run.id, now,
         credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
         quotaScope,
       });
@@ -102,9 +129,96 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       logger.warn({ err, runId: run.id }, "provider limit evidence unavailable before dispatch");
       return null;
     });
-    if (!cooldown) return false;
+    if (cooldown) {
+      return { cooldown, connectionId, failover: binding.mode === "shared" && connectionId !== null, quotaScope };
+    }
+
+    // Pre-emptive quota hold for low-priority runs (Decision D4 / APP-6362).
+    const snapshot = parseObject(run.contextSnapshot);
+    const wakeReason = typeof snapshot.wakeReason === "string" ? snapshot.wakeReason : null;
+    if (
+      connectionId
+      && isLowPriorityRun({
+        invocationSource: run.invocationSource,
+        triggerDetail: run.triggerDetail,
+        wakeReason,
+        issuePriority: options.issuePriority,
+      })
+    ) {
+      const parsedProvider = aiProviderSchema.safeParse(binding.provider);
+      if (parsedProvider.success) {
+        try {
+          const [company] = await db
+            .select({ issuePrefix: companies.issuePrefix, name: companies.name })
+            .from(companies)
+            .where(eq(companies.id, run.companyId));
+          const companySlug = normalizeCompanySlug(company ? { ...company, id: run.companyId } : { id: run.companyId });
+          const preemptive = evaluatePreemptiveQuotaHold({
+            provider: parsedProvider.data,
+            accountId: connectionId,
+            connectionId,
+            companySlug,
+            now,
+          });
+          if (preemptive) {
+            return {
+              cooldown: {
+                resetAt: preemptive.resetAt,
+                resetReported: preemptive.resetReported,
+                category: "quota_exhausted",
+                sourceRunId: run.id,
+                grantId: typeof binding.grantId === "string" ? binding.grantId : null,
+              },
+              connectionId,
+              failover: binding.mode === "shared",
+              quotaScope: null,
+              preemptive,
+            };
+          }
+        } catch (err: unknown) {
+          logger.warn({ err, runId: run.id }, "pre-emptive quota hold check unavailable before dispatch");
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Holds the wake when its agent's provider allowance is out. A shared
+   * binding whose company has another connection for the provider is not
+   * held here: dispatch tries that connection once the responsible user is
+   * known and calls `deferRunUntilReset` itself if none is usable.
+   */
+  async function deferRunForProviderLimit(
+    run: HeartbeatRun,
+    agent: Agent,
+    options: {
+      resumingAdmittedRun: boolean; conversation: boolean;
+      /** Set once dispatch has chosen the run's environment. */
+      sshAuthentication?: SshAuthentication;
+      /** Issue priority for pre-emptive low-priority quota holds (APP-6362). */
+      issuePriority?: string | null;
+    },
+  ): Promise<boolean | { failover: ProviderLimitHold }> {
+    const hold = await providerLimitHold(run, agent, options);
+    if (!hold) return false;
+    if (hold.failover && hold.connectionId && await hasFailoverCandidate(run.companyId, hold.connectionId)) return { failover: hold };
+    return deferRunUntilReset(run, agent, hold);
+  }
+
+  async function hasFailoverCandidate(companyId: string, connectionId: string) {
+    return (await sameProviderConnectionIds(db, { companyId, connectionId }).catch(() => [])).length > 0;
+  }
+
+  async function deferRunUntilReset(run: HeartbeatRun, agent: Agent, hold: ProviderLimitHold): Promise<true> {
+    const { cooldown, connectionId, quotaScope, preemptive } = hold;
+    const now = new Date();
     const resetAt = cooldown.resetAt.toISOString();
-    const message = quotaScope !== null
+    const message = preemptive
+      ? preemptive.reason === "projected_runout"
+        ? `Low-priority run held pre-emptively: ${preemptive.windowLabel} quota on ${preemptive.provider} is projected to reach ${preemptive.projectedUsedPercentAtReset}% before reset at ${resetAt}. High/critical work continues.`
+        : `Low-priority run held pre-emptively: ${preemptive.windowLabel} quota on ${preemptive.provider} is at ${preemptive.usedPercent}% (threshold ${preemptive.thresholdPercent}%). Held until reset at ${resetAt}; high/critical work continues.`
+      : quotaScope !== null
       // A limit on a separate quota (such as Google's Antigravity CLI for swarms) holds only that kind of work.
       ? `${quotaScopeLabel(quotaScope)} are out of quota for now. Paperclip will try again after ${resetAt}; other work on this agent continues.`
       : cooldown.resetReported
@@ -116,18 +230,64 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: false },
         providerLimitWait: {
           resetAt, resetReported: cooldown.resetReported, category: cooldown.category,
-          sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, actionUrl: `/agents/${agent.id}/runtime`,
+          sourceRunId: cooldown.sourceRunId, grantId: cooldown.grantId, ...(connectionId ? { connectionId } : {}), actionUrl: `/agents/${agent.id}/runtime`,
           ...(quotaScope !== null ? { quotaScope } : {}),
+          ...(preemptive ? {
+            preemptive: true,
+            provider: preemptive.provider,
+            accountId: preemptive.accountId,
+            windowId: preemptive.windowId,
+            windowLabel: preemptive.windowLabel,
+            usedPercent: preemptive.usedPercent,
+            projectedUsedPercentAtReset: preemptive.projectedUsedPercentAtReset,
+            preemptiveReason: preemptive.reason,
+          } : {}),
         },
         cancellation: {
           source: "control_plane", expected: true, initiator: { type: "system" },
-          reason: "Waiting for the agent's provider usage limit to reset", recordedAt: now.toISOString(),
+          reason: preemptive
+            ? "Holding low-priority run pre-emptively until provider quota resets"
+            : "Waiting for the agent's provider usage limit to reset",
+          recordedAt: now.toISOString(),
         },
         retryAt: resetAt,
       },
     });
     if (!cancelled.updated) return true;
     const deferred = cancelled.run ?? run;
+    // Emit at most one board notice activity per (accountId, windowId, resetAt) cycle (APP-1003).
+    const noticeAccountId = preemptive?.accountId ?? connectionId ?? `agent:${agent.id}`;
+    const noticeWindowId = preemptive?.windowId ?? quotaScope ?? "default";
+    if (quotaHoldNoticeDeduplicator.claim({
+      companyId: run.companyId,
+      accountId: noticeAccountId,
+      windowId: noticeWindowId,
+      resetAt: cooldown.resetAt,
+      nowMs: now.getTime(),
+    })) {
+      await logActivity(db, {
+        companyId: run.companyId,
+        actorType: "system",
+        actorId: "provider_limit_wait",
+        action: "ai_connection.quota_hold",
+        entityType: "company",
+        entityId: run.companyId,
+        details: {
+          accountId: noticeAccountId,
+          connectionId,
+          windowId: noticeWindowId,
+          resetAt,
+          preemptive: Boolean(preemptive),
+          ...(preemptive ? {
+            provider: preemptive.provider,
+            windowLabel: preemptive.windowLabel,
+            usedPercent: preemptive.usedPercent,
+            projectedUsedPercentAtReset: preemptive.projectedUsedPercentAtReset,
+            reason: preemptive.reason,
+          } : { category: cooldown.category }),
+        },
+      }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record deduplicated quota hold notice"));
+    }
     // The cancellation is committed. From here the wake must either gain its
     // retry or release its task lock; diagnostics never decide that.
     let scheduled = false;
@@ -137,7 +297,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         try {
           // Each wait is one retry at the reset; evidence expires within a day.
           const retry = await scheduleBoundedRetryForRun(deferred, agent, {
-            now, retryReason: AI_CONNECTION_POOL_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
+            now, retryReason: PROVIDER_LIMIT_WAIT_RETRY_REASON, wakeReason: "provider_limit_retry",
             maxAttempts: (run.scheduledRetryAttempt ?? 0) + 1,
             delayMs: Math.max(1000, cooldown.resetAt.getTime() - now.getTime() + 1000),
           });
@@ -152,7 +312,10 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         message: scheduled
           ? `Waiting to recheck the provider usage limit after ${resetAt} before starting work`
           : "Waiting for provider availability; this wake could not schedule its recheck and released the task",
-        payload: { resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId, retryScheduled: scheduled },
+        payload: {
+          resetAt, resetReported: cooldown.resetReported, category: cooldown.category, sourceRunId: cooldown.sourceRunId,
+          ...(connectionId ? { connectionId } : {}), retryScheduled: scheduled,
+        },
       }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the provider limit wait"));
       await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: now, error: message })
         .catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to settle the provider limit wakeup"));
@@ -166,7 +329,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     return true;
   }
 
-  return { deferRunForProviderLimit };
+  return { deferRunForProviderLimit, deferRunUntilReset };
 }
 
 /**
@@ -241,7 +404,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.status, "scheduled_retry"),
-      eq(heartbeatRuns.scheduledRetryReason, AI_CONNECTION_POOL_WAIT_RETRY_REASON),
+      inArray(heartbeatRuns.scheduledRetryReason, [PROVIDER_LIMIT_WAIT_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON]),
       gt(heartbeatRuns.scheduledRetryAt, now),
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),

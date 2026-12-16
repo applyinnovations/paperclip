@@ -38,7 +38,9 @@ The plugin supports two backend modes, selected via the `backend` config field:
 | `sandbox-cr` | Yes | Alpha | Yes | `kubernetes-sigs/agent-sandbox` controller |
 | `job` | No | Stable | No | Nothing beyond k8s 1.27+ |
 
-**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1beta1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod. The CR also sets an absolute `shutdownTime` with `shutdownPolicy: Delete` from `podActivityDeadlineSec`, so the controller can reap it if the server cannot release it. Workspace/home/cache are ephemeral and disappear with the pod; retain important outputs through Paperclip's file sync/storage. When the pod is deleted mid-run (preemption, eviction, `shutdownTime`), a `preStop` hook stops the run and keeps the container for up to `podTerminationGraceSec`, so the host's usual post-run workspace export still runs; releasing the lease then ends the pod at once.
+**`sandbox-cr` (default):** Creates a `Sandbox` CR (`agents.x-k8s.io/v1beta1`) whose controller provisions a long-lived pod running `sleep infinity`. paperclip-server execs individual commands into the running pod — this is the multi-command adapter-install pattern. When you `releaseLease`, the Sandbox CR is deleted and the controller tears down the pod. The CR has an absolute `shutdownTime` with `shutdownPolicy: Delete`. When the host sends `acquireDeadlineAt`, the initial shutdown time is capped at the RPC deadline rounded up to a whole second. A failed host or lost create response therefore leaves the controller a short deadline. The provider reserves five seconds for cleanup and the reply. Once the pod is ready and identified, the provider must be able to patch the original Sandbox UID to its normal lifetime before it returns the lease. A shorter requested expiry always wins. Hosts that omit the field retain the original start-up budget and lifetime.
+
+While the lease is in use (a command or file sync running in the pod, or the lease resumed) the plugin moves `shutdownTime` forward, so a run may last longer than `podActivityDeadlineSec`; an idle lease is reaped `podActivityDeadlineSec` after its last use. This needs `patch` on `sandboxes` in the tenant namespace; without it the renewal is logged and the Sandbox keeps its first deadline. Workspace/home/cache are ephemeral and disappear with the pod; retain important outputs through Paperclip's file sync/storage. When the pod is deleted mid-run (preemption, eviction, `shutdownTime`), a `preStop` hook stops the run and keeps the container for up to `podTerminationGraceSec`, so the host's usual post-run workspace export still runs; releasing the lease then ends the pod at once.
 
 **`job` (stable fallback):** Creates a `batch/v1` Job. The container entrypoint runs once and exits — no multi-command exec possible. Use this when you cannot install agent-sandbox, or when you need strictly stable Kubernetes APIs. Note: paperclip-server's adapter-install pattern will not work in job mode.
 
@@ -69,11 +71,12 @@ Common optional fields:
 | `imagePullSecrets` | `[]` | Names of pre-created Docker image pull secrets in the tenant namespace. |
 | `egressAllowFqdns` | `[]` | Additional FQDNs (beyond adapter defaults like `api.anthropic.com`). |
 | `egressAllowCidrs` | `[]` | Additional CIDRs to allow egress to. |
-| `egressMode` | `"standard"` | `standard` (NetworkPolicy + CIDRs) or `cilium` (CiliumNetworkPolicy + FQDN allow-list). |
+| `egressMode` | `"standard"` | `standard` (NetworkPolicy + CIDRs; refuses new sandboxes when a hostname list is configured), `cilium` (CiliumNetworkPolicy + FQDN allow-list) or `proxy` (in-cluster egress proxy, see below). |
+| `egressProxy` | — | Required when `egressMode` is `proxy`: `{ url, enforcement: "observe" \| "enforce", noProxy? }`. |
 | `runtimeClassName` | (none) | e.g. `kata-fc` for Firecracker-backed microVMs. Cluster must have the RuntimeClass installed. |
 | `serviceAccountAnnotations` | `{}` | Annotations applied to per-tenant ServiceAccount (e.g. IRSA `eks.amazonaws.com/role-arn`). |
 | `jobTtlSecondsAfterFinished` | `900` | Seconds after a Job completes before garbage-collection. |
-| `podActivityDeadlineSec` | `3600` | Hard ceiling on a single run's wall-clock time. On `sandbox-cr` this sets the Sandbox `shutdownTime`; a caller's earlier deadline (a sign-in lease) shortens it. |
+| `podActivityDeadlineSec` | `3600` | On `sandbox-cr`, how long a Sandbox outlives its last activity: the Sandbox `shutdownTime` stays this far ahead while the lease is in use. A caller's deadline (a sign-in lease) caps it and is never extended. On `job`, a hard ceiling on the run's wall-clock time. |
 | `podTerminationGraceSec` | `300` | `sandbox-cr`: `terminationGracePeriodSeconds` of the Sandbox pod, the longest a pod deleted mid-run keeps its container for the workspace export. Releasing the lease ends it early. Longer values delay a preemptor's scheduling when the export is slow. |
 
 Full JSON Schema in `src/manifest.ts`.
@@ -93,7 +96,7 @@ Keep provider-level egress defaults narrow, then grant only the destinations a t
 }
 ```
 
-The provider creates a workload-owned policy selected by the task run label, so the additional destinations do not become reachable from other concurrent agent pods. Cilium mode enforces FQDNs directly. Standard NetworkPolicy mode cannot express FQDNs, so an FQDN grant permits public IPv4 TCP 80/443 for that run while excluding private, loopback, link-local, CGNAT, and multicast ranges. Network failures that look policy-related include the grant path in stderr, and the sandbox exposes the effective policy through `PAPERCLIP_NETWORK_EGRESS_*` environment variables.
+The provider creates a workload-owned policy selected by the task run label, so the additional destinations do not become reachable from other concurrent agent pods. Cilium mode filters on resolved IPs and cannot distinguish hostnames sharing an IP. Standard NetworkPolicy mode cannot express FQDNs, so it refuses a new sandbox whose grant includes an FQDN. In `proxy` mode the scoped policy carries only CIDRs; hostnames are the egress proxy's job. Network failures that look policy-related include the grant path in stderr, and the sandbox exposes the effective policy through `PAPERCLIP_NETWORK_EGRESS_*` environment variables.
 
 ## Subscription sign-in (login PTY)
 
@@ -109,6 +112,36 @@ The driver advertises `supportsLoginPty`, so Paperclip's provider-generic sign-i
 
 The adapter's runtime image must provide `/bin/sh`, `mkdir`, and the CLI on the container `PATH` (the exec does not source login profiles): `claude` for `claude_local`, `codex` for `codex_local`. The Codex credential read also needs `node`. The command runs as the pod user (UID 1000) with `HOME=/home/paperclip`; `/tmp` is a writable `emptyDir`.
 
+### Hostname enforcement and the `proxy` egress mode
+
+Every built-in adapter has a hostname list (`allowFqdns`, e.g. `api.anthropic.com`). Kubernetes NetworkPolicy is CIDR-only and cannot enforce it, so the plugin **fails closed**: in `standard` mode, acquiring a new sandbox with a non-empty hostname list (adapter, `egressAllowFqdns` or task grant) is refused with an error that names the mode and the fix. There is no "public IPv4 on 80/443" fallback. Running sandboxes are not re-checked, and `validateConfig` still accepts the config (with a warning) so an environment is never taken offline by it.
+
+`proxy` mode points sandboxes at an in-cluster egress proxy. The plugin sets `HTTPS_PROXY`/`HTTP_PROXY` (and lower-case forms) to `egressProxy.url`, and `NO_PROXY` and `no_proxy` to `localhost,127.0.0.1,::1,paperclip-server,paperclip-server:3100,.svc,.cluster.local` plus `egressProxy.noProxy`, so the in-pod runner, the paperclip-server callback and other cluster Services stay direct. The plugin does not run or configure the proxy, and does not change NetworkPolicy for it.
+
+`egressProxy.enforcement` must be set explicitly:
+
+- `observe`: the proxy only logs destination hostnames. **The hostname list is not enforced.** The plugin says so in `validateConfig` warnings, the probe summary and a log line per new sandbox.
+- `enforce`: the proxy denies hostnames outside its allowlist. Enforcement also needs the cluster to deny direct public egress, which is outside this plugin.
+
+```json
+{
+  "egressMode": "proxy",
+  "egressProxy": { "url": "http://paperclip-egress-proxy.paperclip.svc.cluster.local:3128", "enforcement": "observe" }
+}
+```
+
+When migrating a server that uses the environment bootstrap and hostname lists, deploy the new image and these settings together. Verify that the Service is reachable first. Without the mode switch, new leases will fail.
+
+```dotenv
+PAPERCLIP_K8S_EGRESS_MODE=proxy
+PAPERCLIP_K8S_EGRESS_PROXY_URL=http://paperclip-egress-proxy.paperclip.svc.cluster.local:3128
+PAPERCLIP_K8S_EGRESS_PROXY_ENFORCEMENT=observe
+```
+
+The server adds the hostnames from `PAPERCLIP_PUBLIC_URL` and `PAPERCLIP_RUNNER_PUBLIC_URL` to the bypass list. Optionally set `PAPERCLIP_K8S_EGRESS_PROXY_NO_PROXY` to a comma-separated list of extra internal hosts. The defaults remain in effect.
+
+Sandboxes also get `PAPERCLIP_NETWORK_EGRESS_MODE` and, in proxy mode, `PAPERCLIP_NETWORK_EGRESS_PROXY_ENFORCEMENT`.
+
 ### Sign-in egress
 
 The browser opens the provider's authorize page on the user's machine; the sandbox only calls the token endpoints:
@@ -118,7 +151,7 @@ The browser opens the provider's authorize page on the user's machine; the sandb
 | `claude_local` | `platform.claude.com` | `api.anthropic.com` |
 | `codex_local` | `auth.openai.com` | none |
 
-In `cilium` mode these hosts are added to the run's scoped policy (below). The sandbox-provider acquire does not say whether a lease is for a login, so they apply to every lease of that adapter unless the server marks the lease `purpose: "run"`. In `standard` mode FQDNs cannot be enforced; the hosts are reachable to the same extent as the adapter's other FQDNs (the public-IPv4 fallback, or your `egressAllowCidrs`). With an adapter registry (`adapters`, replace semantics) set `loginAllowFqdns` on the entry; an entry without it allows no sign-in hosts.
+In `cilium` mode these hosts are added to the run's scoped policy (below). The sandbox-provider acquire does not say whether a lease is for a login, so they apply to every lease of that adapter unless the server marks the lease `purpose: "run"`. In `standard` mode FQDNs cannot be enforced, so new sandboxes are refused (see above). In `proxy` mode sign-in hosts go through the proxy like any other host. With an adapter registry (`adapters`, replace semantics) set `loginAllowFqdns` on the entry; an entry without it allows no sign-in hosts.
 
 Running an agent on the subscription afterwards needs the provider's runtime hosts as well (for Codex, `chatgpt.com` and `auth.openai.com` for token refresh). Add them with `egressAllowFqdns`, a task grant, or the registry entry's `allowFqdns`.
 

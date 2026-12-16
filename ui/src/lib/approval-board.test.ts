@@ -382,6 +382,44 @@ describe("sort / filter / preferences", () => {
     expect(ids([a, b, c].sort(compareApprovalEntries("project")))).toEqual(["b", "c", "a"]);
   });
 
+  it("uses linkedIssuePriority on regular approvals and orders unlinked strictly after low (APP-5527)", () => {
+    const regular = (id: string, linkedIssuePriority: Approval["linkedIssuePriority"], createdAt: string): Approval => ({
+      id,
+      companyId: "c1",
+      type: "approve_ceo_strategy",
+      requestedByAgentId: null,
+      requestedByUserId: null,
+      status: "pending",
+      payload: { title: id },
+      decisionNote: null,
+      decidedByUserId: null,
+      decidedAt: null,
+      createdAt: new Date(createdAt),
+      updatedAt: new Date(createdAt),
+      linkedIssuePriority,
+    });
+    const entries = [
+      buildApprovalListEntry(regular("unlinked-oldest", null, "2026-10-01T00:00:00Z")),
+      buildApprovalListEntry(regular("low-old", "low", "2026-10-05T00:00:00Z")),
+      buildApprovalListEntry(stage({ issueId: "stage-med", priority: "medium" }, { id: "stage-med", createdAt: new Date("2026-10-10T00:00:00Z") })),
+      buildApprovalListEntry(regular("high-new", "high", "2026-10-15T00:00:00Z")),
+      buildApprovalListEntry(regular("critical-newest", "critical", "2026-10-20T00:00:00Z")),
+    ];
+    expect(entries.sort(compareApprovalEntries("priority")).map((e) => e.approval.id)).toEqual([
+      "critical-newest",
+      "high-new",
+      "stage-med",
+      "low-old",
+      "unlinked-oldest",
+    ]);
+    // Regular approvals linked to critical issues match the priority filter.
+    expect(
+      filterApprovalEntriesExceptReadiness(entries, { priority: "critical", project: "all", type: "all", search: "" }).map(
+        (e) => e.approval.id,
+      ),
+    ).toEqual(["critical-newest"]);
+  });
+
   it("filters by priority, project, type and search terms", () => {
     const base = { priority: "all", project: "all", type: "all", search: "" } as const;
     expect(ids(filterApprovalEntriesExceptReadiness([a, b, c], { ...base, priority: "critical" }))).toEqual(["b", "c"]);

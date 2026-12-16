@@ -4,6 +4,7 @@ import {
   deleteSandboxCr,
   getSandboxCrStatus,
   findPodForSandbox,
+  patchSandboxShutdownTime,
   SandboxCrTimeoutError,
   waitForSandboxReady,
 } from "../../src/sandbox-cr-orchestrator.js";
@@ -195,6 +196,20 @@ describe("findPodForSandbox", () => {
 });
 
 describe("deleteSandboxCr", () => {
+  it("binds both promotion and rollback to the sandbox returned by create", async () => {
+    const patch = vi.fn().mockResolvedValue({});
+    const del = vi.fn().mockResolvedValue({});
+    const clients = { custom: { patchNamespacedCustomObject: patch, deleteNamespacedCustomObject: del } };
+    const when = "2026-11-24T05:00:00.000Z";
+    await patchSandboxShutdownTime(clients as never, "ns", "pc-abc", when, "original");
+    expect(patch.mock.calls[0]![0].body).toEqual([
+      { op: "test", path: "/metadata/uid", value: "original" },
+      { op: "replace", path: "/spec/shutdownTime", value: when },
+    ]);
+    await deleteSandboxCr(clients as never, "ns", "pc-abc", "original");
+    expect(del.mock.calls[0]![0].body).toEqual({ preconditions: { uid: "original" } });
+  });
+
   it("calls custom.deleteNamespacedCustomObject with Foreground propagation", async () => {
     const del = vi.fn().mockResolvedValue({});
     const clients = { custom: { deleteNamespacedCustomObject: del } };
@@ -209,6 +224,22 @@ describe("deleteSandboxCr", () => {
         propagationPolicy: "Foreground",
       }),
     );
+  });
+});
+
+describe("patchSandboxShutdownTime", () => {
+  it("replaces spec.shutdownTime with a JSON Patch", async () => {
+    const patch = vi.fn().mockResolvedValue({});
+    const clients = { custom: { patchNamespacedCustomObject: patch } };
+    await patchSandboxShutdownTime(clients as never, "ns", "pc-abc", "2026-11-24T05:00:00.000Z");
+    expect(patch).toHaveBeenCalledWith({
+      group: SANDBOX_GROUP,
+      version: SANDBOX_VERSION,
+      namespace: "ns",
+      plural: SANDBOX_PLURAL,
+      name: "pc-abc",
+      body: [{ op: "replace", path: "/spec/shutdownTime", value: "2026-11-24T05:00:00.000Z" }],
+    });
   });
 });
 

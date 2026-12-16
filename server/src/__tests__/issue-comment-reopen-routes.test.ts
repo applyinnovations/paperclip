@@ -4,9 +4,14 @@ import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HttpError, unprocessable } from "../errors.js";
-import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
+import { normalizeIssueExecutionPolicy, REVIEW_LOOP_UNBLOCK_ACTION } from "../services/issue-execution-policy.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
+
+vi.mock("../services/claude-code-version-failure.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/claude-code-version-failure.js")>(),
+  readTaskClaudeCodeRetryBlock: vi.fn(async () => undefined),
+}));
 
 vi.mock("../services/fast-responses.js", () => ({
   enqueueFastResponse: vi.fn(async () => undefined),
@@ -528,9 +533,6 @@ describe("issue comment reopen routes", () => {
         };
         return query;
       } };
-      if (name === "case_handoffs") return { where: vi.fn(() => ({
-        orderBy: vi.fn(() => ({ limit: vi.fn(async () => []) })),
-      })) };
       if (name === "heartbeat_runs") return { where: vi.fn(() => {
         const query = mockDbSelectWhere();
         return { ...query, limit: vi.fn((count: number) => Promise.resolve(query).then(rows => rows.slice(0, count))) };
@@ -1166,7 +1168,7 @@ describe("issue comment reopen routes", () => {
       // Plan §6: name the boundary, who can act, and the sanctioned path.
       expect(res.body.error).toContain("Issue visibility");
       expect(res.body.error).toContain("Who can act:");
-      expect(res.body.details.sanctionedPath).toContain("Ask the board to widen visibility");
+      expect(res.body.details.sanctionedPath).toContain("Ask a user to widen visibility");
       expect(mockAccessService.decide).toHaveBeenCalledWith(
         expect.objectContaining({ action: "issue:comment" }),
       );
@@ -1520,7 +1522,16 @@ describe("issue comment reopen routes", () => {
       "11111111-1111-4111-8111-111111111111",
       { status: "todo" },
     );
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("retry-run-1", undefined, { expectedStatus: "scheduled_retry" });
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "retry-run-1",
+      "Cancelled because a comment superseded the scheduled retry",
+      expect.objectContaining({
+        expectedStatus: "scheduled_retry",
+        errorCode: "scheduled_retry_superseded",
+        eventMessage: "run cancelled because a comment superseded the scheduled retry",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -1595,7 +1606,16 @@ describe("issue comment reopen routes", () => {
       : await request(app).patch(`/api/issues/${issue.id}`).send({ comment: "Additional context for the active run." });
 
     expect(res.status).toBe(method === "post" ? 201 : 200);
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("retry-run-1", undefined, { expectedStatus: "scheduled_retry" });
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "retry-run-1",
+      "Cancelled because a comment superseded the scheduled retry",
+      expect.objectContaining({
+        expectedStatus: "scheduled_retry",
+        errorCode: "scheduled_retry_superseded",
+        eventMessage: "run cancelled because a comment superseded the scheduled retry",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     expect(mockIssueService.update).not.toHaveBeenCalledWith(issue.id, expect.objectContaining({ status: "todo" }));
     expect(mockLogActivity).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: "heartbeat.cancelled" }));
     await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
@@ -1619,7 +1639,16 @@ describe("issue comment reopen routes", () => {
       .send({ body: "I added the missing detail; please continue." });
 
     expect(res.status).toBe(500);
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("retry-run-1", undefined, { expectedStatus: "scheduled_retry" });
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "retry-run-1",
+      "Cancelled because a comment superseded the scheduled retry",
+      expect.objectContaining({
+        expectedStatus: "scheduled_retry",
+        errorCode: "scheduled_retry_superseded",
+        eventMessage: "run cancelled because a comment superseded the scheduled retry",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     expect(mockIssueService.update).not.toHaveBeenCalled();
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalledWith(
@@ -2302,7 +2331,16 @@ describe("issue comment reopen routes", () => {
         actorUserId: "local-board",
       }),
     );
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("retry-run-1", undefined, { expectedStatus: "scheduled_retry" });
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "retry-run-1",
+      "Cancelled because a comment superseded the scheduled retry",
+      expect.objectContaining({
+        expectedStatus: "scheduled_retry",
+        errorCode: "scheduled_retry_superseded",
+        eventMessage: "run cancelled because a comment superseded the scheduled retry",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     await waitForWakeup(() =>
       expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
         "22222222-2222-4222-8222-222222222222",
@@ -2333,7 +2371,16 @@ describe("issue comment reopen routes", () => {
       .send({ comment: "Retry window is over; please continue." });
 
     expect(res.status).toBe(500);
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("retry-run-1", undefined, { expectedStatus: "scheduled_retry" });
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "retry-run-1",
+      "Cancelled because a comment superseded the scheduled retry",
+      expect.objectContaining({
+        expectedStatus: "scheduled_retry",
+        errorCode: "scheduled_retry_superseded",
+        eventMessage: "run cancelled because a comment superseded the scheduled retry",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     expect(mockIssueService.update).not.toHaveBeenCalled();
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalledWith(
@@ -3123,7 +3170,7 @@ describe("issue comment reopen routes", () => {
     expect(mockHeartbeatService.getRun).toHaveBeenCalledWith("run-1");
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-1",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -3131,7 +3178,7 @@ describe("issue comment reopen routes", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: "11111111-1111-4111-8111-111111111111",
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: expect.objectContaining({
           issueId: "11111111-1111-4111-8111-111111111111",
           source: "issue_comment_interrupt",
@@ -3183,7 +3230,15 @@ describe("issue comment reopen routes", () => {
 
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.getRun).toHaveBeenCalledWith("run-1");
-    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith("run-1");
+    expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+      "run-1",
+      "Cancelled because the issue was set to cancelled",
+      expect.objectContaining({
+        errorCode: "issue_cancelled",
+        eventMessage: "run cancelled because the issue was set to cancelled",
+        eventPayload: { issueId: expect.any(String) },
+      }),
+    );
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -3443,6 +3498,7 @@ describe("issue comment reopen routes", () => {
       executionPolicy: policy,
       executionState: {
         status: "pending",
+        completionRequested: true,
         currentStageId: policy.stages[0].id,
         currentStageIndex: 0,
         currentStageType: "review",
@@ -3487,6 +3543,7 @@ describe("issue comment reopen routes", () => {
         blockerIssueIds: [issue.id],
       },
     ]);
+    mockHeartbeatService.wakeup.mockResolvedValueOnce({ id: "run-dependent-1" } as never);
 
     const res = await request(
       await installActor(createApp(), {
@@ -3495,6 +3552,7 @@ describe("issue comment reopen routes", () => {
         companyId: "company-1",
         source: "agent_key",
         runId: "run-review-3",
+        keyId: "key-review-3",
       }),
     )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
@@ -3516,7 +3574,101 @@ describe("issue comment reopen routes", () => {
           }),
         }),
       );
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          action: "issue.blockers_resolved_wake_emitted",
+          entityId: "dependent-1",
+          agentId: dependentAgentId,
+          runId: "run-dependent-1",
+          details: expect.objectContaining({
+            wakeupRunId: "run-dependent-1",
+            triggerRunId: "run-review-3",
+            resolvedBlockerIssueId: issue.id,
+          }),
+        }),
+      );
     });
+    const wakeLogCall = mockLogActivity.mock.calls
+      .map((call) => (call as unknown[])[1] as Record<string, unknown> | undefined)
+      .find((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
+    expect(wakeLogCall?.agentApiKeyId).toBeUndefined();
+  });
+
+  it("does not log issue.blockers_resolved_wake_emitted on comment completion when wakeup returns null", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const dependentAgentId = "55555555-5555-4555-8555-555555555555";
+    const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+    const issue = {
+      ...makeIssue("todo"),
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        completionRequested: true,
+        currentStageId: policy.stages[0].id,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: "22222222-2222-4222-8222-222222222222" },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    };
+    const reviewBody = "## Review: PAP-580 - APPROVED\n\nLooks good.";
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({
+      id: "comment-null-wake",
+      issueId: issue.id,
+      companyId: issue.companyId,
+      authorAgentId: reviewerAgentId,
+      authorUserId: null,
+      body: reviewBody,
+      createdAt: new Date("2026-03-29T18:10:00.000Z"),
+    });
+    mockIssueService.update.mockImplementationOnce(
+      async (_id: string, patch: Record<string, unknown>, tx?: unknown) => ({
+        ...issue,
+        ...patch,
+        executionState: patch.executionState,
+        status: "done",
+        completedAt: new Date(),
+        updatedAt: new Date(),
+        _tx: tx,
+      }),
+    );
+    mockIssueService.listWakeableBlockedDependents.mockResolvedValue([
+      {
+        id: "dependent-null-1",
+        assigneeAgentId: dependentAgentId,
+        blockerIssueIds: [issue.id],
+      },
+    ]);
+    mockHeartbeatService.wakeup.mockResolvedValueOnce(null as never);
+
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        source: "agent_key",
+        runId: "run-review-4",
+      }),
+    )
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: reviewBody });
+
+    expect(res.status).toBe(201);
+    await waitForWakeup(() => {
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const wakeLogCalls = mockLogActivity.mock.calls
+      .map((call) => (call as unknown[])[1] as Record<string, unknown> | undefined)
+      .filter((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");
+    expect(wakeLogCalls).toHaveLength(0);
   });
 
   it("does not wake the returnAssignee with issue_commented when auto-approval reassigns the issue", async () => {
@@ -4284,6 +4436,102 @@ describe("issue comment reopen routes", () => {
       ),
     );
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
+  });
+
+  it("blocks the issue on the responsible human when agent rounds run out with no agent manager", async () => {
+    const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+    const executorAgentId = "22222222-2222-4222-8222-222222222222";
+    const policy = await normalizePolicy({
+      stages: [
+        {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          type: "review",
+          participants: [{ type: "agent", agentId: reviewerAgentId }],
+        },
+      ],
+    })!;
+    const issue = {
+      ...makeIssue("todo"),
+      status: "in_review",
+      assigneeAgentId: reviewerAgentId,
+      executionPolicy: policy,
+      executionState: {
+        status: "pending",
+        currentStageId: policy.stages[0].id,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: reviewerAgentId },
+        returnAssignee: { type: "agent", agentId: executorAgentId },
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: "changes_requested",
+        changesRequestedCount: 2,
+      },
+    };
+    mockLoadReviewEscalationManager.mockResolvedValue({ reviewEscalationManager: null });
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) => ({
+        ...issue,
+        ...patch,
+        updatedAt: new Date(),
+      }),
+    );
+
+    // The reviewer is an agent naming a human unblock owner, which a
+    // caller-supplied descriptor may not do; the workflow-built one passes.
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId: reviewerAgentId,
+        companyId: "company-1",
+        runId: "run-2",
+      }),
+    )
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ decision: "request_changes", comment: "P1 still open after three rounds" });
+
+    expect(res.status).toBe(200);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      expect.objectContaining({
+        status: "blocked",
+        assigneeAgentId: null,
+        assigneeUserId: "local-board",
+        unblockDescriptor: { owner: { userId: "local-board" }, action: REVIEW_LOOP_UNBLOCK_ACTION },
+        executionState: expect.objectContaining({
+          status: "changes_requested",
+          changesRequestedCount: 0,
+          returnAssignee: expect.objectContaining({ agentId: executorAgentId }),
+        }),
+      }),
+      expect.anything(),
+    );
+    // The unblock owner acts; the implementer is not woken to address changes.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalledWith(executorAgentId, expect.anything());
+  });
+
+  it("still rejects an agent naming a human unblock owner itself", async () => {
+    const agentId = "22222222-2222-4222-8222-222222222222";
+    mockIssueService.getById.mockResolvedValue(makeIssue("in_progress"));
+
+    const res = await request(
+      await installActor(createApp(), {
+        type: "agent",
+        agentId,
+        companyId: "company-1",
+        runId: "run-2",
+      }),
+    )
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({
+        status: "blocked",
+        unblockDescriptor: { owner: { userId: "local-board" }, action: "Decide" },
+      });
+
+    expect(res.status).toBe(403);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
   describe("review approval with delivery outstanding (APP-306)", () => {

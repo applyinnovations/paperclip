@@ -83,6 +83,8 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { PluginWakeRefusedError } from "./plugin-wake-refusal.js";
+import { isAgentInvokabilityBlockReason } from "./agent-invokability.js";
+import { HttpError } from "../errors.js";
 import { githubAppInstallationTokenSource } from "./github-app-installation-credentials.js";
 import { githubAppWebhookVerifier } from "./github-app-webhooks.js";
 import {
@@ -1127,6 +1129,37 @@ export function buildHostServices(
       throw new PluginWakeRefusedError(budgetBlock.reason, { ...refusal, reason: "budget_blocked" });
     }
     return issue.assigneeAgentId;
+  };
+
+  /**
+   * Wake an issue's assignee for a plugin. When the heartbeat refuses because
+   * the assignee is not invokable (paused, terminated, pending approval, bad
+   * reporting chain), that is an expected outcome, so it becomes a typed
+   * {@link PluginWakeRefusedError}. The match is on the typed invokability
+   * reason the heartbeat attaches, not the message, which stays unchanged.
+   * Any other error (DB, connection) is a fault and is rethrown as is.
+   */
+  const wakeIssueAssigneeForPlugin = async (
+    issue: { id: string; identifier: string | null },
+    assigneeAgentId: string,
+    opts: Parameters<typeof heartbeat.wakeup>[1],
+  ) => {
+    try {
+      return await heartbeat.wakeup(assigneeAgentId, opts);
+    } catch (err) {
+      const details = err instanceof HttpError && err.status === 409 ? err.details : undefined;
+      const blockReason = details && typeof details === "object"
+        ? (details as { reason?: unknown }).reason
+        : undefined;
+      if (!isAgentInvokabilityBlockReason(blockReason)) throw err;
+      throw new PluginWakeRefusedError((err as Error).message, {
+        reason: "agent_not_invokable",
+        issueId: issue.id,
+        issueIdentifier: issue.identifier,
+        agentId: assigneeAgentId,
+        agentBlockReason: blockReason,
+      });
+    }
   };
 
   /**
@@ -2603,7 +2636,7 @@ export function buildHostServices(
         const issue = requireInCompany("Issue", await issues.getById(params.issueId), companyId);
         const assigneeAgentId = await assertIssueWakeable(companyId, issue);
         const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
-        const run = await heartbeat.wakeup(assigneeAgentId, {
+        const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
           source: "assignment",
           triggerDetail: "system",
           reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2654,7 +2687,7 @@ export function buildHostServices(
           const issue = requireInCompany("Issue", await issues.getById(issueId), companyId);
           const assigneeAgentId = await assertIssueWakeable(companyId, issue);
           const contextSource = params.contextSource ?? "plugin.issue.requestWakeups";
-          const run = await heartbeat.wakeup(assigneeAgentId, {
+          const run = await wakeIssueAssigneeForPlugin(issue, assigneeAgentId, {
             source: "assignment",
             triggerDetail: "system",
             reason: params.reason ?? "plugin_issue_wakeup_requested",
@@ -2938,7 +2971,7 @@ export function buildHostServices(
         // paired user is an active human member at apply time and never trusts
         // the plugin-supplied identity — matching the createComment bar.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to respond to an interaction on behalf of a board user");
+          throw new Error("actorUserId is required to respond to an interaction on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 
@@ -3113,7 +3146,7 @@ export function buildHostServices(
         // decision routes are board-only). Re-verify active membership at apply
         // time; never trust the plugin-supplied identity.
         if (!params.actorUserId) {
-          throw new Error("actorUserId is required to decide an approval on behalf of a board user");
+          throw new Error("actorUserId is required to decide an approval on behalf of a user");
         }
         await requireActiveHumanMember(companyId, params.actorUserId);
 

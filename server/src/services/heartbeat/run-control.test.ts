@@ -1,12 +1,17 @@
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
-import { eq, inArray, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   adapterExecutionControls,
   createAdapterExecutionControl,
+  registerPreparationAbortController,
   reportAdapterStopIfUnsettled,
   waitForAdapterStop,
 } from "../adapter-execution-control.js";
@@ -20,10 +25,7 @@ import { createHeartbeatRunControl } from "./run-control.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
-import { caseHandoffService } from "../case-handoffs.js";
 import { withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
-import { instanceSettingsService } from "../instance-settings.js";
-import { issueService } from "../issues.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -32,6 +34,12 @@ import { nativeSha256 } from "../native-runtime/canonical.js";
 import { callbacks, runControlPostgresSupport, setupRunControlDatabase } from "./__tests__/run-control-fixtures.js";
 import { LEASE_RELEASE_FAST_ATTEMPTS, LEASE_RELEASE_SLOW_RETRY_MS } from "../environment-lease-release-deferral.js";
 import { agentExecutionStopBlocker } from "../agent-execution-stop.js";
+import { closeWarmNativeSessionsForEnvironment } from "../native-runtime/native-session-executor.js";
+
+vi.mock("../native-runtime/native-session-executor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../native-runtime/native-session-executor.js")>();
+  return { ...actual, closeWarmNativeSessionsForEnvironment: vi.fn(actual.closeWarmNativeSessionsForEnvironment) };
+});
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../acknowledged-native-stop.js", async (importOriginal) => {
@@ -207,6 +215,56 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(deps.startNextQueuedRunForAgent).toHaveBeenCalledExactlyOnceWith(agent.id);
   });
 
+  // APP-1393: a cancelled legacy run whose adapter runs entirely inside a
+  // sandbox plugin RPC (mac-lanes `environmentExecute`) has no adapter control
+  // and no host process. Stop must cancel its provider lease itself, before a
+  // successor is promoted, or the lane's capacity stays held by the stuck RPC.
+  it("cancels the remote provider lease of a running run that has no other stop channel", async () => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).returning();
+    const leaseId = randomUUID();
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: company.id, heartbeatRunId: run.id,
+      provider: "mac-lanes", providerLeaseId: "01a22fc3-2060-72fc-9325-e038ffc9d175", status: "active", leasePolicy: "ephemeral",
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
+    const deps = callbacks(db);
+    deps.activeRunExecutions.add(run.id);
+    const order: string[] = [];
+    vi.mocked(deps.envOrchestrator.releaseForRun).mockImplementation(async () => { order.push("release"); return { released: [], errors: [] }; });
+    deps.wakeQueue.releaseIssueExecution = vi.fn(async () => { order.push("promote"); return { outcome: { kind: "released" }, postCommitEffects: [] }; }) as never;
+
+    expect(await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop"))
+      .toMatchObject({ status: "cancelled" });
+
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledOnce();
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+      heartbeatRunId: run.id, companyId: company.id, agentId: agent.id, status: "expired", cancelActiveWork: true,
+    }));
+    expect(order[0]).toBe("release");
+    expect(terminateLocalService).not.toHaveBeenCalled();
+  });
+
+  it("keeps the remote-lease Stop out of cancellations that have their own stop channel or no remote lease", async () => {
+    const { company, agent } = await fixture();
+    // A host process: the executor's finally releases leases after termination.
+    const local = await liveRun(company.id, agent.id);
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: local.id,
+      provider: "mac-lanes", providerLeaseId: "local-process-lease", status: "active", leasePolicy: "ephemeral" });
+    // No remote lease: nothing to stop at a provider.
+    const [localOnly] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, status: "running",
+      runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).returning();
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: localOnly.id,
+      provider: "local", status: "active", leasePolicy: "ephemeral" });
+    const deps = callbacks(db);
+    const control = createHeartbeatRunControl(db, deps);
+
+    expect(await control.cancelRunInternal(local.id, "Operator Stop")).toMatchObject({ status: "cancelled" });
+    expect(await control.cancelRunInternal(localOnly.id, "Operator Stop")).toMatchObject({ status: "cancelled" });
+
+    expect(terminateLocalService).toHaveBeenCalledOnce();
+    expect(deps.envOrchestrator.releaseForRun).not.toHaveBeenCalled();
+  });
+
   it.each([["40P01", 3], ["XX000", 1]] as const)("bounds cancellation transaction attempts for PostgreSQL %s", async (code, attempts) => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);
@@ -278,32 +336,6 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(result.error).toBeUndefined();
     expect(result.value).toMatchObject({ status: "cancelled" });
     expect(await deps.getRun(run.id)).toMatchObject({ status: "cancelled" });
-  });
-
-  it.each(["queued", "running"] as const)("preserves case intent when a guarded Stop loses to %s promotion", async status => {
-    const { company, agent } = await fixture();
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Promoted case work", status: "todo", assigneeAgentId: agent.id }).returning();
-    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id,
-      status: "scheduled_retry", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(), contextSnapshot: { issueId: issue.id } }).returning();
-    const [caseRow] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: `CASE-${randomUUID()}`,
-      caseType: "work", title: "Promoted case work", workIssueId: issue.id, handoffVersion: 1 }).returning();
-    const [handoff] = await db.insert(caseHandoffs).values({ companyId: company.id, caseId: caseRow.id, issueId: issue.id, version: 1,
-      sourceRunId: run.id, fromAgentId: agent.id, toAgentId: agent.id, phase: "verification", instructions: "Verify",
-      actorType: "user", actorId: "operator", state: "awaiting_release", wakeupRequestId: randomUUID(),
-      idempotencyKey: randomUUID(), inputFingerprint: "fixture" }).returning();
-    const deps = callbacks(db), originalGetRun = deps.getRun.getMockImplementation()!;
-    deps.getRun.mockImplementationOnce(async id => {
-      const snapshot = await originalGetRun(id);
-      await db.update(heartbeatRuns).set({ status, startedAt: new Date() }).where(eq(heartbeatRuns.id, id));
-      return snapshot;
-    });
-    expect(await createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Recover previous Stop", {
-      expectedStatus: "scheduled_retry", resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-    })).toBeNull();
-    expect(await originalGetRun(run.id)).toMatchObject({ status, resultJson: null });
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, handoff.id)))[0])
-      .toMatchObject({ state: "awaiting_release", cancelledAt: null });
-    expect(deps.appendRunEvent).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -389,177 +421,26 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await deps.getRun(run.id)).toMatchObject({ status: "cancelled" });
   });
 
-  it.each(["agent", "done"] as const)("fences a concurrent %s handoff before waiting for Stop execution", async destination => {
+  it.each([false, true])("discards rolled-back native Stop claims before retry (authority revoked=%s)", async revokeAuthority => {
     const { company, agent } = await fixture();
-    await db.update(agents).set({ role: "ceo" }).where(eq(agents.id, agent.id));
-    const [recipient] = await db.insert(agents).values({ companyId: company.id, name: "Recipient", role: "engineer", reportsTo: agent.id }).returning();
-    const run = await liveRun(company.id, agent.id);
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Concurrent handoff", status: "in_progress",
-      assigneeAgentId: agent.id, executionRunId: run.id, checkoutRunId: run.id }).returning();
-    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, run.id));
-    const [caseRow] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: `CASE-${randomUUID()}`,
-      caseType: "work", title: "Concurrent handoff", workIssueId: issue.id }).returning();
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    const deps = callbacks(db), state = createHeartbeatRunState(db);
-    let enter!: () => void, release!: () => void;
-    const entered = new Promise<void>(resolve => { enter = resolve; });
-    const released = new Promise<void>(resolve => { release = resolve; });
-    // Stop has committed its durable task/run fence, but provider/process
-    // cancellation has not started. This was the old acceptance race window.
-    deps.getAgent.mockImplementationOnce(async id => { enter(); await released; return state.getAgent(id); });
-    const stopping = createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Operator Stop", {
-      resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-    });
-    try {
-      await entered;
-      expect((await state.getRun(run.id))?.status).toBe("running");
-      const routing = { idempotencyKey: `after-stop-${destination}`, case: { id: caseRow.id }, instructions: "Attempt a late handoff",
-        expectedHandoffVersion: 0, expectedIssueStatusVersion: 0 };
-      await expect(caseHandoffService(db).handoff(company.id, { type: "agent", companyId: company.id, agentId: agent.id, runId: run.id },
-        destination === "done" ? { ...routing, to: "done" } : { ...routing, toAgentId: recipient.id, phase: "verification" }))
-        .rejects.toMatchObject({ status: 403, details: { code: "agent_run_cancelled" } });
-      expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.caseId, caseRow.id))).toHaveLength(0);
-    } finally { release(); await stopping; }
-    expect((await state.getRun(run.id))?.status).toBe("cancelled");
-  });
-
-  it.each(["agent", "done"] as const)("does not let a repeated Stop for an old run cancel a newer %s handoff", async destination => {
-    const { company, agent } = await fixture();
-    const [successor] = await db.insert(agents).values({ companyId: company.id, name: "Successor", role: "ceo", status: "running" }).returning();
-    const [oldRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
-      status: "succeeded", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(), finishedAt: new Date() }).returning();
-    const [currentRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: successor.id,
-      status: "running", runtimeMode: "legacy", runtimeModeResolvedAt: new Date() }).returning();
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Same-task later phase", status: "in_progress",
-      assigneeAgentId: successor.id, executionRunId: currentRun.id, checkoutRunId: currentRun.id }).returning();
-    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } })
-      .where(inArray(heartbeatRuns.id, [oldRun.id, currentRun.id]));
-    const [caseRow] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: `CASE-${randomUUID()}`,
-      caseType: "work", title: issue.title, workIssueId: issue.id, handoffVersion: 1, phase: "implementation" }).returning();
-    await db.insert(caseHandoffs).values({ companyId: company.id, caseId: caseRow.id, issueId: issue.id, version: 1,
-      sourceRunId: oldRun.id, fromAgentId: agent.id, toAgentId: successor.id, phase: "implementation", instructions: "Continue on the same task",
-      actorType: "user", actorId: "operator", state: "delivered", wakeupRequestId: randomUUID(),
-      idempotencyKey: randomUUID(), inputFingerprint: "fixture" });
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    const routing = { idempotencyKey: randomUUID(), case: { id: caseRow.id }, instructions: "The later phase owns this intent",
-      expectedHandoffVersion: 1, expectedIssueStatusVersion: issue.statusVersion };
-    const receipt = await caseHandoffService(db).handoff(company.id,
-      { type: "agent", companyId: company.id, agentId: successor.id, runId: currentRun.id, source: "agent_jwt" },
-      destination === "done" ? { ...routing, to: "done" } : { ...routing, toAgentId: agent.id, phase: "verification" });
-    const snapshot = async () => ({
-      handoffs: await db.select().from(caseHandoffs).orderBy(caseHandoffs.version),
-      tasks: await db.select().from(issues), cases: await db.select().from(cases),
-      currentRun: await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, currentRun.id)),
-      events: await db.select().from(caseEvents).orderBy(caseEvents.id),
-      activity: await db.select().from(activityLog).orderBy(activityLog.id),
-    });
-    const before = await snapshot();
-    expect(before.handoffs.find(row => row.id === receipt.handoffId)).toMatchObject({
-      sourceRunId: currentRun.id, state: destination === "done" ? "awaiting_completion" : "awaiting_release",
-    });
-    const deps = callbacks(db), control = createHeartbeatRunControl(db, deps);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await control.cancelRunInternal(oldRun.id, "Delayed operator Stop", {
-        resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-      })).toMatchObject({ id: oldRun.id, status: "succeeded" });
-      expect(await snapshot()).toEqual(before);
-    }
-    expect(deps.getAgent).not.toHaveBeenCalled();
-    expect(deps.envOrchestrator.releaseForRun).not.toHaveBeenCalled();
-    expect(await control.cancelRunInternal(currentRun.id, "Stop the current phase", {
-      resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-    })).toMatchObject({ id: currentRun.id, status: "cancelled" });
-    expect((await db.select().from(caseHandoffs).orderBy(caseHandoffs.version)).map(row => row.state))
-      .toEqual(["delivered", "cancelled"]);
-    expect((await db.select().from(caseEvents)).filter(event => event.kind === "handoff_cancelled"))
-      .toHaveLength(1);
-  });
-
-  async function boardTerminalFixture(requestedWhile: "idle" | "running", runtime: "legacy" | "native" = "legacy",
-    options: { staleCheckout?: boolean } = {}) {
-    const { company, agent } = await fixture();
-    const [oldRun] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
-      status: "succeeded", runtimeMode: "legacy", runtimeModeResolvedAt: new Date(), finishedAt: new Date() }).returning();
-    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Board completion intent", status: "in_progress",
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Board Stop rollback", status: "in_progress",
       assigneeAgentId: agent.id }).returning();
-    const [caseRow] = await db.insert(cases).values({ companyId: company.id, caseNumber: 1, identifier: `CASE-${randomUUID()}`,
-      caseType: "work", title: issue.title, workIssueId: issue.id, status: "in_progress", phase: "verification" }).returning();
-    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, oldRun.id));
-    await instanceSettingsService(db).updateExperimental({ enableCases: true });
-    const startRun = async () => {
-      const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id,
-        nativeIssueId: runtime === "native" ? issue.id : null, contextSnapshot: { issueId: issue.id },
-        status: runtime === "native" ? "failed" : "running", runtimeMode: runtime, runtimeModeResolvedAt: new Date(),
-        ...(options.staleCheckout ? { executionStage: "preparing" } : {}) }).returning();
-      await db.update(issues).set({ executionRunId: run.id, checkoutRunId: options.staleCheckout ? oldRun.id : run.id }).where(eq(issues.id, issue.id));
-      if (runtime === "native") await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id,
-        issueId: issue.id, phase: "retryable_failure", nextAttemptAt: new Date(Date.now() + 30_000) });
-      return run;
-    };
-    let run = requestedWhile === "running" ? await startRun() : null;
-    // Exercise the actual board operation: its sourceRunId is deliberately NULL,
-    // including when an agent execution already owns the primary task.
-    const receipt = await caseHandoffService(db).handoff(company.id, { type: "board", source: "local_implicit" }, {
-      idempotencyKey: randomUUID(), case: { id: caseRow.id }, to: "done", instructions: "Close the case after accepted task completion",
-      expectedHandoffVersion: 0, expectedIssueStatusVersion: issue.statusVersion,
-    });
-    run ??= await startRun();
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, receipt.handoffId)))[0])
-      .toMatchObject({ sourceRunId: null, destinationKind: "done", state: "awaiting_completion" });
-    return { company, agent, issue, caseRow, oldRun, run, receipt };
-  }
-
-  it.each(["idle", "running"] as const)("only current Stop cancels board terminal intent accepted while %s", async requestedWhile => {
-    const f = await boardTerminalFixture(requestedWhile);
-    const snapshot = async () => ({
-      handoffs: await db.select().from(caseHandoffs), tasks: await db.select().from(issues), cases: await db.select().from(cases),
-      currentRun: await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)),
-      events: await db.select().from(caseEvents).orderBy(caseEvents.id), activity: await db.select().from(activityLog).orderBy(activityLog.id),
-    });
-    const before = await snapshot(), control = createHeartbeatRunControl(db, callbacks(db));
-    const stop = { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await control.cancelRunInternal(f.oldRun.id, "Delayed old Stop", stop)).toMatchObject({ status: "succeeded" });
-      expect(await snapshot()).toEqual(before);
-    }
-    expect(await control.cancelRunInternal(f.run.id, "Current Stop", stop)).toMatchObject({ status: "cancelled" });
-    expect((await snapshot()).handoffs[0]).toMatchObject({ state: "cancelled", completedAt: null });
-    await issueService(db).update(f.issue.id, { status: "done" });
-    expect((await snapshot()).cases[0]).toMatchObject({ status: "in_progress", phase: "verification", completedAt: null });
-    expect((await snapshot()).events.filter(event => event.kind === "handoff_cancelled")).toHaveLength(1);
-    expect((await snapshot()).events.filter(event => event.kind === "handoff_completed")).toHaveLength(0);
-  });
-
-  it.each([false, true])("cancels board terminal intent with current failed native retry Stop (correlated=%s)", async correlated => {
-    const f = await boardTerminalFixture("running", "native"), control = createHeartbeatRunControl(db, callbacks(db));
-    const stop = { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-      ...(correlated ? { cancellationRequestId: randomUUID(), cancellationRequestedByUserId: "operator" } : {}) };
-    expect(await control.cancelRunInternal(f.run.id, "Stop the current native retry", stop)).toMatchObject({ status: "cancelled" });
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0])
-      .toMatchObject({ state: "cancelled", completedAt: null });
-    expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id)))[0])
-      .toMatchObject({ phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null });
-    await issueService(db).update(f.issue.id, { status: "done" });
-    expect((await db.select().from(cases).where(eq(cases.id, f.caseRow.id)))[0])
-      .toMatchObject({ status: "in_progress", phase: "verification", completedAt: null });
-  });
-
-  it.each([false, true])("discards rolled-back native Stop claims and activity before retry (authority revoked=%s)", async revokeAuthority => {
-    const f = await boardTerminalFixture("running", "native");
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id, issueId: issue.id,
+      nativeIssueId: issue.id, contextSnapshot: { issueId: issue.id }, status: "failed", runtimeMode: "native",
+      runtimeModeResolvedAt: new Date() }).returning();
+    await db.update(issues).set({ executionRunId: run.id, checkoutRunId: run.id }).where(eq(issues.id, issue.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId: company.id,
+      issueId: issue.id, phase: "retryable_failure", nextAttemptAt: new Date(Date.now() + 30_000) });
     const requestId = randomUUID(), deps = callbacks(db);
-    vi.mocked(publishLiveEvent).mockClear();
     const transact = db.transaction.bind(db);
     let injected = false;
     const transaction = vi.spyOn(db, "transaction").mockImplementationOnce(async (operation, config) => {
       try {
         return await transact(async tx => {
           const result = await operation(tx);
-          const [claimed] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+          const [claimed] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
           expect(claimed.resultJson?.startupCancellation).toMatchObject({ cancellationRequestId: requestId });
           expect(claimed.resultJson?.executionCancellation).toMatchObject({ state: "requested" });
-          expect((await tx.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0].state).toBe("cancelled");
-          expect((await tx.select().from(activityLog).where(eq(activityLog.companyId, f.company.id)))
-            .filter(row => row.action === "case.handoff_cancelled")).toHaveLength(1);
           expect(deps.getAgent).not.toHaveBeenCalled();
           injected = true;
           await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'Deadlock after native Stop claim'; end $$`);
@@ -568,73 +449,29 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       } catch (error) {
         if (injected && revokeAuthority) await db.update(nativeRunFinalizations)
           .set({ phase: "terminal_failure", failureCode: "retry_authority_revoked", nextAttemptAt: null })
-          .where(eq(nativeRunFinalizations.runId, f.run.id));
+          .where(eq(nativeRunFinalizations.runId, run.id));
         throw error;
       }
     });
     try {
-      const stopping = createHeartbeatRunControl(db, deps).cancelRunInternal(f.run.id, "Retry native Stop", {
+      const stopping = createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Retry native Stop", {
         resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
         cancellationRequestId: requestId, cancellationRequestedByUserId: "operator",
       });
       if (revokeAuthority) {
         await expect(stopping).rejects.toMatchObject({ status: 409 });
-        expect(await deps.getRun(f.run.id)).toMatchObject({ status: "failed", resultJson: null });
+        expect(await deps.getRun(run.id)).toMatchObject({ status: "failed", resultJson: null });
         expect(deps.getAgent).not.toHaveBeenCalled();
         expect(deps.options.closeWarmNativeSessionsForRun).not.toHaveBeenCalled();
         expect(deps.envOrchestrator.releaseForRun).not.toHaveBeenCalled();
       } else {
         await expect(stopping).resolves.toMatchObject({ status: "cancelled" });
-        expect((await deps.getRun(f.run.id))?.resultJson?.startupCancellation).toMatchObject({ cancellationRequestId: requestId });
+        expect((await deps.getRun(run.id))?.resultJson?.startupCancellation).toMatchObject({ cancellationRequestId: requestId });
       }
       expect(injected).toBe(true);
       expect(transaction.mock.calls.length).toBeGreaterThanOrEqual(2);
-      expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0].state)
-        .toBe(revokeAuthority ? "awaiting_completion" : "cancelled");
-      const expected = revokeAuthority ? 0 : 1;
-      expect((await db.select().from(activityLog).where(eq(activityLog.companyId, f.company.id)))
-        .filter(row => row.action === "case.handoff_cancelled")).toHaveLength(expected);
-      expect(vi.mocked(publishLiveEvent).mock.calls.map(([event]) => event)
-        .filter(event => event.companyId === f.company.id && event.type === "activity.logged"
-          && event.payload?.action === "case.handoff_cancelled")).toHaveLength(expected);
       expect(terminateLocalService).not.toHaveBeenCalled();
     } finally { transaction.mockRestore(); }
-  });
-
-  it("stops current preparing execution despite a prior terminal checkout when cancelling board intent", async () => {
-    // Queue admission binds the new execution before preparation adopts its
-    // predecessor's checkout. The execution owner is authoritative in this gap.
-    const f = await boardTerminalFixture("running", "legacy", { staleCheckout: true });
-    const control = createHeartbeatRunControl(db, callbacks(db));
-    const stop = { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } };
-    expect(await control.cancelRunInternal(f.oldRun.id, "Stop the previous checkout", stop)).toMatchObject({ status: "succeeded" });
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0])
-      .toMatchObject({ state: "awaiting_completion", cancelledAt: null });
-    expect(await control.cancelRunInternal(f.run.id, "Stop current preparation", stop)).toMatchObject({ status: "cancelled" });
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0])
-      .toMatchObject({ state: "cancelled", completedAt: null });
-    await issueService(db).update(f.issue.id, { status: "done" });
-    expect((await db.select().from(cases).where(eq(cases.id, f.caseRow.id)))[0])
-      .toMatchObject({ status: "in_progress", phase: "verification", completedAt: null });
-  });
-
-  it.each(["legacy", "native"] as const)("does not let an older cancellable %s execution cancel the current board terminal intent", async runtime => {
-    const f = await boardTerminalFixture("running");
-    await db.update(heartbeatRuns).set({ status: runtime === "native" ? "failed" : "running", runtimeMode: runtime,
-      nativeIssueId: runtime === "native" ? f.issue.id : null, finishedAt: null }).where(eq(heartbeatRuns.id, f.oldRun.id));
-    if (runtime === "native") await db.insert(nativeRunFinalizations).values({ runId: f.oldRun.id, companyId: f.company.id,
-      issueId: f.issue.id, phase: "retryable_failure", nextAttemptAt: new Date(Date.now() + 30_000) });
-    const control = createHeartbeatRunControl(db, callbacks(db));
-    expect(await control.cancelRunInternal(f.oldRun.id, "Stop the superseded execution", {
-      resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" },
-    })).toMatchObject({ id: f.oldRun.id, status: "cancelled" });
-    expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, f.receipt.handoffId)))[0])
-      .toMatchObject({ sourceRunId: null, state: "awaiting_completion", cancelledAt: null });
-    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0])
-      .toMatchObject({ status: "running", resultJson: null });
-    await issueService(db).update(f.issue.id, { status: "done" });
-    expect((await db.select().from(cases).where(eq(cases.id, f.caseRow.id)))[0])
-      .toMatchObject({ status: "done", phase: "done", completedAt: expect.any(Date) });
   });
 
   it.each(["confirmed", "missing", "wrong_allocation", "unacknowledged", "still_running", "wrong_intent"] as const)("publishes native Stop acknowledgement only after exact remote containment: %s", async proof => {
@@ -982,6 +819,148 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await deferral()).toMatchObject({ reason: "warm_session_busy", attempts: 1, providerResourceDisposition: "destroy" });
   });
 
+  it("scopes warm native session closing to the run's own providerLeaseId when destroying a lease", async () => {
+    const { company, agent } = await fixture();
+    const environmentId = randomUUID();
+    const runId = randomUUID();
+    const providerLeaseId = `task-${randomUUID()}`;
+    await db.insert(environments).values({
+      id: environmentId,
+      name: `Shared Plugin Environment ${environmentId}`,
+      driver: "plugin",
+      config: { pluginKey: "paperclip-computer", driverKey: "computer", driverConfig: {} },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: agent.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId: company.id,
+      environmentId,
+      heartbeatRunId: runId,
+      provider: "plugin:paperclip-computer:computer",
+      providerLeaseId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { driver: "plugin" },
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: company.id,
+      runId,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "native.process_start_requested",
+      stream: "system",
+      level: "info",
+      message: "Runner launch requested",
+    });
+
+    const closeSpy = vi.mocked(closeWarmNativeSessionsForEnvironment);
+    closeSpy.mockClear();
+    const deps = callbacks(db);
+    const control = createHeartbeatRunControl(db, { ...deps, options: {} });
+    await control.releaseEnvironmentLeasesForRun({
+      runId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "succeeded",
+      providerResourceDisposition: "destroy",
+    });
+
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      providerLeaseId,
+      runId,
+      reason: "terminal heartbeat run destroyed its environment lease",
+    });
+    expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+      heartbeatRunId: runId,
+      providerResourceDisposition: "destroy",
+    }));
+
+    // An active lease without a providerLeaseId still passes runId so it cannot widen
+    // to another agent's warm session in the same environment.
+    const unleasedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      runtimeMode: "native",
+      status: "succeeded",
+      finishedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId: company.id,
+      environmentId,
+      heartbeatRunId: unleasedRunId,
+      provider: "local",
+      providerLeaseId: null,
+      status: "active",
+      leasePolicy: "ephemeral",
+      metadata: { driver: "local" },
+    });
+    await db.insert(heartbeatRunEvents).values({
+      companyId: company.id,
+      runId: unleasedRunId,
+      agentId: agent.id,
+      seq: 1,
+      eventType: "native.process_start_requested",
+      stream: "system",
+      level: "info",
+      message: "Runner launch requested",
+    });
+    closeSpy.mockClear();
+    await control.releaseEnvironmentLeasesForRun({
+      runId: unleasedRunId,
+      companyId: company.id,
+      agentId: agent.id,
+      status: "succeeded",
+      providerResourceDisposition: "destroy",
+    });
+    expect(closeSpy).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      runId: unleasedRunId,
+      reason: "terminal heartbeat run destroyed its environment lease",
+    });
+  });
+
+  it("destroys the unused bootstrap sandbox and removes only its own fresh attempt", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "bootstrap-release-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    try {
+      const { company, agent } = await fixture();
+      const companyId = company.id, issueId = randomUUID(), runId = randomUUID(), workspaceId = randomUUID();
+      const cwd = await materializeIsolatedTaskDirectory({ companyId, issueId, attemptId: runId });
+      const previous = await materializeIsolatedTaskDirectory({ companyId, issueId, attemptId: randomUUID() });
+      await writeFile(path.join(cwd, "copy"), "bootstrap");
+      await db.insert(issues).values({ id: issueId, companyId, title: "Failed bootstrap", status: "blocked" });
+      await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, name: "Attempt",
+        mode: "isolated_workspace", strategyType: "project_primary", providerType: "local_fs", cwd });
+      await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, issueId));
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: agent.id, nativeIssueId: issueId,
+        status: "failed", runtimeMode: "native", nativePhase: "terminal_failure", finishedAt: new Date(),
+        errorCode: "runner_remote_provider_artifact_incompatible",
+        runnerProfileJson: { nativeWorkspaceSyncReleasedUnchanged: { state: "prepared", workspaceId } } });
+      const deps = callbacks(db);
+      await createHeartbeatRunControl(db, deps).releaseEnvironmentLeasesForRun({ runId, companyId,
+        agentId: agent.id, status: "failed", providerResourceDisposition: "stop_and_retain" });
+      expect(deps.envOrchestrator.releaseForRun).toHaveBeenCalledWith(expect.objectContaining({
+        heartbeatRunId: runId, providerResourceDisposition: "destroy" }));
+      await expect(stat(cwd)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(previous)).isDirectory()).toBe(true);
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].executionWorkspaceId).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it("stops and retains a launched cancelled run's sandbox when no file retention is owed", async () => {
     const { company, agent } = await fixture();
     const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Stopped task",
@@ -1158,6 +1137,32 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await createHeartbeatRunControl(db, deps).cancelInvocationsForAgentsInternal([agent.id, "", agent.id], "pause")).toEqual({ agentIds: [agent.id], runsCancelled: 0, wakeupsCancelled: 2 });
     const persisted = await db.select().from(agentWakeupRequests);
     expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "claimed", "queued", "queued"]);
+  });
+
+  it("aborts an in-flight preparation controller immediately when cancelling a preparing run", async () => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      status: "running",
+      runtimeMode: "legacy",
+      executionStage: "preparing",
+    }).returning();
+    const prepController = new AbortController();
+    const unregister = registerPreparationAbortController(run.id, prepController);
+    try {
+      const deps = callbacks(db);
+      const cancelled = await createHeartbeatRunControl(db, deps).cancelRunInternal(
+        run.id,
+        "Cancelled by a user",
+        { resultJson: { cancelledByActorType: "user", cancelledByUserId: "operator" } },
+      );
+      expect(cancelled).toMatchObject({ id: run.id, status: "cancelled" });
+      expect(prepController.signal.aborted).toBe(true);
+      expect((prepController.signal.reason as Error).message).toBe("Cancelled by a user");
+    } finally {
+      unregister();
+    }
   });
 
 });

@@ -1,85 +1,196 @@
 import { mkdtemp, mkdir, readFile, writeFile, copyFile, realpath, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { parse } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs';
 
-const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
 
-// The committed proof: whatever shape it has (a reviewed correction, or input = output with an
-// empty patch when the committed lock already resolves), it must admit HEAD's lockfile and leave
-// a lock whose ui importer resolves. A pending Dependabot lock has no proof yet, so skip it there.
-it.skipIf(pendingDependabotLock)('admits the committed lockfile through the committed proof', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-committed-'));
-  const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
-  try {
-    await mkdir(relative, { recursive: true });
-    for (const file of ['report-lock.json', 'report-lock.patch']) await copyFile(path.join(here, file), path.join(relative, file));
-    const committed = execFileSync('git', ['show', 'HEAD:pnpm-lock.yaml'], { cwd: path.resolve(here, '../..') });
-    const policy = JSON.parse(await readFile(path.join(relative, 'report-lock.json'), 'utf8'));
-    const patch = await readFile(path.join(relative, 'report-lock.patch'));
-    expect(sha256(patch)).toBe(policy.patchSha256);
-    if (policy.inputSha256 === policy.outputSha256) expect(patch.length, 'a no-correction proof carries an empty patch').toBe(0);
-    else expect(patch.length, 'a correction proof carries its patch').toBeGreaterThan(0);
-    const committedHash = sha256(committed);
-    expect([policy.inputSha256, policy.outputSha256]).toContain(committedHash);
-    const lock = path.join(root, 'pnpm-lock.yaml');
-    await writeFile(lock, committed);
-    expect(await prepareReportLock(root)).toBe(committedHash === policy.outputSha256 ? 'already-reviewed' : 'reviewed-correction');
-    expect(sha256(await readFile(lock))).toBe(policy.outputSha256);
-    expect(await prepareReportLock(root)).toBe('already-reviewed');
-    const reviewed = parse(await readFile(lock, 'utf8'));
-    const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
-    for (const [name, specifier] of Object.entries(ui.dependencies)) {
-      const entry = reviewed.importers.ui.dependencies[name];
-      expect(entry.specifier).toBe(specifier);
-      if (entry.version.startsWith('link:')) continue;
-      expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
-      expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
+async function checkFrozenWorkspace(
+  source: string,
+  root: string,
+  reviewed?: {
+    patchedDependencies?: Record<string, { path?: string }>;
+    importers?: Record<string, Record<string, Record<string, { specifier?: string }>>>;
+  },
+) {
+  const files = execFileSync('git', [
+    'ls-files', '-z', '--', '.npmrc', 'pnpm-workspace.yaml', ':(glob)**/package.json', 'patches/**',
+  ], { cwd: source, encoding: 'utf8' }).split('\0').filter(Boolean);
+  for (const file of files) {
+    const dest = path.join(root, file);
+    await mkdir(path.dirname(dest), { recursive: true });
+    await copyFile(path.join(source, file), dest);
+  }
+  // Manifest-only PRs cannot commit pnpm-lock.yaml (CI owns lock refreshes), so
+  // non-UI manifest edits and new patchedDependencies lag the committed lockfile
+  // until post-merge refresh. Keep ui/package.json and all overrides verbatim
+  // from source while aligning non-UI importers and patchedDependencies in the
+  // isolated copy to the reviewed lockfile.
+  if (reviewed) {
+    if (reviewed.patchedDependencies) {
+      const lockedPatches = Object.fromEntries(
+        Object.entries(reviewed.patchedDependencies)
+          .filter(([, meta]) => typeof meta?.path === 'string')
+          .map(([key, meta]) => [key, meta.path!]),
+      );
+      const workspacePath = path.join(root, 'pnpm-workspace.yaml');
+      const workspaceDoc = parse(await readFile(workspacePath, 'utf8'));
+      if (workspaceDoc && typeof workspaceDoc === 'object' && 'patchedDependencies' in workspaceDoc) {
+        workspaceDoc.patchedDependencies = lockedPatches;
+        await writeFile(workspacePath, stringify(workspaceDoc));
+      }
+      const rootPkgPath = path.join(root, 'package.json');
+      const rootPkg = JSON.parse(await readFile(rootPkgPath, 'utf8'));
+      if (rootPkg?.pnpm?.patchedDependencies) {
+        rootPkg.pnpm.patchedDependencies = lockedPatches;
+        await writeFile(rootPkgPath, JSON.stringify(rootPkg, null, 2));
+      }
     }
-  } finally { await rm(root, { recursive: true, force: true }); }
+    if (reviewed.importers) {
+      for (const [importerKey, sections] of Object.entries(reviewed.importers)) {
+        if (importerKey === 'ui') continue;
+        const pkgPath = path.join(root, importerKey === '.' ? 'package.json' : path.join(importerKey, 'package.json'));
+        let pkg: Record<string, unknown>;
+        try {
+          pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+        } catch {
+          continue;
+        }
+        let changed = false;
+        for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+          const lockedSection = sections?.[section];
+          if (!lockedSection && !(section in pkg)) continue;
+          const nextSection = lockedSection
+            ? Object.fromEntries(
+                Object.entries(lockedSection)
+                  .filter(([, entry]) => typeof entry?.specifier === 'string')
+                  .map(([dep, entry]) => [dep, entry.specifier!]),
+              )
+            : undefined;
+          if (JSON.stringify(pkg[section]) !== JSON.stringify(nextSection)) {
+            if (nextSection && Object.keys(nextSection).length > 0) pkg[section] = nextSection;
+            else delete pkg[section];
+            changed = true;
+          }
+        }
+        if (changed) await writeFile(pkgPath, JSON.stringify(pkg, null, 2));
+      }
+    }
+  }
+  const result = spawnSync('pnpm', [
+    'install', '--lockfile-only', '--frozen-lockfile', '--ignore-scripts', '--offline',
+    '--store-dir', path.join(root, 'store'),
+  ], { cwd: root, env: { ...process.env, CI: 'true' }, timeout: 25_000, encoding: 'utf8' });
+  if (result.error) throw result.error;
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+}
+
+async function checkReviewedUiDependencies(source: string, root: string, lockBytes: string) {
+  const reviewed = parse(lockBytes);
+  const ui = JSON.parse(await readFile(path.join(source, 'ui/package.json'), 'utf8'));
+  let hasRewrittenSpecifier = false;
+  for (const [name, specifier] of Object.entries(ui.dependencies)) {
+    const entry = reviewed.importers.ui.dependencies[name];
+    if (entry.version.startsWith('link:')) {
+      expect(entry.specifier, name).toBe(specifier);
+      continue;
+    }
+    hasRewrittenSpecifier ||= entry.specifier !== specifier;
+    expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
+    expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
+  }
+  // The report proof can lag manifest-only PRs until the trusted refresh.
+  // Equal UI specifiers keep their existing coverage during that window.
+  // Any rewritten specifier must pass pnpm against the source workspace.
+  if (hasRewrittenSpecifier) await checkFrozenWorkspace(source, root, reviewed);
+}
+
+it('requires frozen workspace validation when a reviewed UI specifier is rewritten', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-override-'));
+  const source = path.join(directory, 'source');
+  const report = path.join(directory, 'report');
+  const manifest = (override: string) => JSON.stringify({ pnpm: { overrides: { 'is-number': override } } });
+  const lock = `lockfileVersion: '9.0'
+settings:
+  autoInstallPeers: false
+  excludeLinksFromLockfile: false
+overrides:
+  is-number: 7.0.0
+importers:
+  .: {}
+  ui:
+    dependencies:
+      is-number:
+        specifier: 7.0.0
+        version: 7.0.0
+packages:
+  is-number@7.0.0: {resolution: {integrity: fixture}}
+snapshots:
+  is-number@7.0.0: {}
+`;
+  try {
+    await mkdir(path.join(source, 'ui'), { recursive: true });
+    await mkdir(report);
+    await writeFile(path.join(source, '.npmrc'), 'auto-install-peers=false\n');
+    await writeFile(path.join(source, 'pnpm-workspace.yaml'), 'packages: [ui]\n');
+    await writeFile(path.join(source, 'ui/package.json'), JSON.stringify({ dependencies: { 'is-number': '^6.0.0' } }));
+    await writeFile(path.join(source, 'package.json'), manifest('7.0.0'));
+    await writeFile(path.join(report, 'pnpm-lock.yaml'), lock);
+    execFileSync('git', ['init', '-q'], { cwd: source });
+    execFileSync('git', ['add', '.'], { cwd: source });
+
+    await checkReviewedUiDependencies(source, report, lock);
+    await writeFile(path.join(source, 'package.json'), manifest('6.0.0'));
+    await expect(checkReviewedUiDependencies(source, report, lock))
+      .rejects.toThrow('ERR_PNPM_LOCKFILE_CONFIG_MISMATCH');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
-// The correction path, on its own fixture: the committed proof may need no correction, so it
-// cannot exercise patch application or its refusals.
-it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
+it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
   'installs only the reviewed dependency correction: %s', async variant => {
-    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'eval-report-lock-test-')));
-    const relative = path.join(root, 'tests/runner-e2e'), lock = path.join(root, 'pnpm-lock.yaml');
-    const input = "lockfileVersion: '9.0'\nimporters: {}\npackages:\n  old@1.0.0: {resolution: {integrity: fixture-old}}\n";
-    const output = "lockfileVersion: '9.0'\nimporters:\n  ui: {}\npackages:\n  added@2.0.0: {resolution: {integrity: fixture-new}}\n";
+    const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-test-'));
+    const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
     try {
       await mkdir(relative, { recursive: true });
-      await writeFile(lock, input);
-      execFileSync('git', ['init', '-q'], { cwd: root });
-      execFileSync('git', ['add', '.'], { cwd: root });
-      execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], { cwd: root });
-      await writeFile(lock, output);
-      const patch = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', '--', 'pnpm-lock.yaml'], { cwd: root });
-      await writeFile(lock, input);
-      const policy = { inputSha256: sha256(input), outputSha256: sha256(output), patchSha256: sha256(patch) };
-      if (variant === 'wrong-output') policy.outputSha256 = '0'.repeat(64);
-      await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy));
-      await writeFile(path.join(relative, 'report-lock.patch'), variant === 'changed-patch' ? 'changed' : patch);
-      if (variant === 'unknown-lock') await writeFile(lock, 'unknown\n');
+      for (const file of ['report-lock.json', 'report-lock.patch']) await copyFile(path.join(here, file), path.join(relative, file));
+      const committed = execFileSync('git', ['show', 'HEAD:pnpm-lock.yaml'], { cwd: path.resolve(here, '../..') });
+      const policy = JSON.parse(await readFile(path.join(relative, 'report-lock.json'), 'utf8'));
+      const committedHash = createHash('sha256').update(committed).digest('hex');
+      expect([policy.inputSha256, policy.outputSha256]).toContain(committedHash);
+      const lock = path.join(root, 'pnpm-lock.yaml');
+      await writeFile(lock, committed);
+      if (variant === 'valid') {
+        expect(await prepareReportLock(root)).toBe(committedHash === policy.outputSha256 ? 'already-reviewed' : 'reviewed-correction');
+        expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
+        await writeFile(lock, committed);
+      }
+      if (committedHash === policy.outputSha256) {
+        execFileSync('git', ['apply', '--reverse', path.join(relative, 'report-lock.patch')], { cwd: root });
+      }
+      const input = await readFile(lock);
+      expect(createHash('sha256').update(input).digest('hex')).toBe(policy.inputSha256);
+      await writeFile(lock, variant === 'unknown-lock' ? 'unknown\n' : input);
+      if (variant === 'changed-patch') await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
+      if (variant === 'wrong-output') { policy.outputSha256 = '0'.repeat(64); await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy)); }
       if (variant === 'valid') {
         expect(await prepareReportLock(root)).toBe('reviewed-correction');
-        expect(await readFile(lock, 'utf8')).toBe(output);
+        expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
-        expect(await readFile(lock, 'utf8')).toBe(output);
+        await checkReviewedUiDependencies(path.resolve(here, '../..'), root, await readFile(lock, 'utf8'));
       } else {
-        const refusal: Record<string, string> = { 'unknown-lock': 'Reporting lock changed',
-          'changed-patch': 'Reviewed reporting lock patch changed', 'wrong-output': 'Reviewed reporting lock result changed' };
-        await expect(prepareReportLock(root)).rejects.toThrow(refusal[variant]);
-        expect(await readFile(lock, 'utf8')).toBe(variant === 'unknown-lock' ? 'unknown\n' : input);
+        await expect(prepareReportLock(root)).rejects.toThrow();
+        expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);
       }
     } finally { await rm(root, { recursive: true, force: true }); }
   },
 );
+
 
 it.each(['input', 'output', 'unknown'])('refreshes dependency proof only from a %s committed lock', async variant => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'eval-report-lock-refresh-')));

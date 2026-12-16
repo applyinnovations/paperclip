@@ -6,6 +6,12 @@ import {
   readProcRssBytes,
   startProcessMetricsServer,
 } from "./process-metrics.js";
+import { setOidcProviderReady } from "./auth/oidc-status.js";
+import {
+  environmentProviderWaitReason,
+  recordEnvironmentProviderWait,
+  resetEnvironmentProviderWaitCounts,
+} from "./services/environment-provider-wait-metrics.js";
 
 describe("process metrics", () => {
   it("is off unless PAPERCLIP_METRICS_PORT is set", () => {
@@ -47,6 +53,20 @@ describe("process metrics", () => {
     expect(text).toMatch(/^paperclip_sandbox_transfers_limit 4$/m);
   });
 
+  it("exports OIDC provider readiness only when OIDC is configured", async () => {
+    const registry = createProcessMetricsRegistry();
+    try {
+      setOidcProviderReady(null);
+      expect(await registry.metrics()).not.toMatch(/^paperclip_auth_oidc_ready\{/m);
+      setOidcProviderReady({ providerId: "team", ready: false });
+      expect(await registry.metrics()).toMatch(/^paperclip_auth_oidc_ready\{provider_id="team"\} 0$/m);
+      setOidcProviderReady({ providerId: "team", ready: true });
+      expect(await registry.metrics()).toMatch(/^paperclip_auth_oidc_ready\{provider_id="team"\} 1$/m);
+    } finally {
+      setOidcProviderReady(null);
+    }
+  });
+
   it("exports each running worker's self-reported memory pools", async () => {
     const memory = { rss: 500, heapTotal: 400, heapUsed: 300, external: 200, arrayBuffers: 100 };
     const registry = createProcessMetricsRegistry({
@@ -63,6 +83,24 @@ describe("process metrics", () => {
     }
     expect(text).not.toContain('plugin_id="no-sample"');
     expect(text).not.toContain('plugin_id="stopped"');
+  });
+
+  it("counts environment provider waits by outcome and closed reason, across scrapes", async () => {
+    resetEnvironmentProviderWaitCounts();
+    const registry = createProcessMetricsRegistry();
+    expect(await registry.metrics()).not.toMatch(/^paperclip_environment_provider_unavailable_total\{/m);
+    const refused = environmentProviderWaitReason({ httpStatus: null, errorCode: "ECONNREFUSED" });
+    recordEnvironmentProviderWait("requeued", refused);
+    recordEnvironmentProviderWait("requeued", refused);
+    recordEnvironmentProviderWait("exhausted", environmentProviderWaitReason({ httpStatus: 503, errorCode: null }));
+    const first = await registry.metrics();
+    expect(first).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 2');
+    expect(first).toContain('paperclip_environment_provider_unavailable_total{outcome="exhausted",reason="http_503"} 1');
+    recordEnvironmentProviderWait("requeued", refused);
+    // A scrape reports the running total, never a delta.
+    expect(await registry.metrics()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 3');
+    expect(environmentProviderWaitReason({ httpStatus: null, errorCode: "free text" })).toBe("unknown");
+    resetEnvironmentProviderWaitCounts();
   });
 
   it("exports each installed plugin's status and marks bundled plugins", async () => {

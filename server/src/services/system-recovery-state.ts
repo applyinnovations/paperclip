@@ -189,14 +189,17 @@ export function exhaustedSystemRecoveryAction(state: SystemRecoveryState, eviden
   if (state.failure?.code === "copyback_stop_unconfirmed")
     return "Recovery of saved work is waiting for the previous server's file copy to stop. "
       + "Recovery resumes once Paperclip can confirm that it stopped. No provider turn is submitted.";
-  // An unproven agent stop is re-proven automatically once the run is over
-  // (workspace-recovery-stop-proof), while a bounded re-arm remains.
-  if (evidence !== undefined && isExhaustedStopProofWait(state) && !stopProofRearmsSpent(evidence))
-    return "Recovery of saved work is waiting to confirm that the previous run stopped. "
-      + "Paperclip tries again automatically, and the agent will not repeat its work.";
+  if (isExhaustedStopProofWait(state)) {
+    if (stopProofRearmsSpent(evidence))
+      return "Paperclip could not confirm that the previous run stopped. Automatic checks have ended. "
+        + "Contact support to verify the stop before continuing. The interrupted turn remains blocked.";
+    // Evidence alone cannot prove scheduling eligibility (action, run and
+    // coordinator state also matter). Never promise an unscheduled retry.
+    return "Recovery requires confirmation that the previous run stopped. The interrupted turn remains blocked.";
+  }
   if (state.failure?.cause?.label === "sandbox_disk_full")
-    return "Saving the agent's files stopped because the sandbox disk is full. Paperclip deletes only inactive tool "
-      + "caches it can prove safe, and that did not free enough space. Automatic recovery does not repeat a save that fails the same way. "
+    return "Saving the agent's files stopped because the sandbox disk is full. Paperclip automatically reclaims safe tool "
+      + "and dependency caches, and that did not free enough space. Automatic recovery does not repeat a save that fails the same way. "
       + "Retry saves the files again. The agent's result is kept, and the agent will not repeat its work.";
   if (state.failure?.cause?.label === "git_operation_in_progress")
     return "Saving the agent's files stopped because a Git operation (such as a merge or rebase) is still in progress in the workspace. "

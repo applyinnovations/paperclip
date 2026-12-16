@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { and, eq, sql } from "drizzle-orm";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { createDb, authUsers, activityLog, agentApiKeys, companies, companySecrets, companySecretVersions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, toolPolicies, toolRateLimitCounters, connectionGrants, connectionGrantMembers, connectionGrantDelegations, toolAccessAuditEvents, toolOauthStates, issueThreadInteractions, connectionIntentDeliveries, agents, companyMemberships, heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolConnections, toolConnectionInstalls, aiConnectionPools, toolMcpGateways, toolMcpGatewayTokens, toolActionRequests, toolCatalogEntries, toolInvocations, toolCallEvents, toolProfileEntries, toolProfiles, toolProfileBindings, plugins, adapterAuthSessions, environments, routines, chatGitHubReviews } from "@paperclipai/db";
-import { findSatisfiedToolConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { findSatisfiedConnection, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { redactRunnerApiPayloads } from "../services/native-runtime/runner-api-log-redaction.js";
@@ -258,33 +258,28 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
     } finally { provider = null; unregisterServerAdapter("paperclip_runner"); }
   });
 
-  it("reads only the authorized Anthropic account identity through actual agent authentication", async () => {
+  it("keeps Anthropic profile access disabled through actual agent authentication", async () => {
     const f = await fixture();
     const account = await aiConnectionService(server.db).save(f.companyId, f.userId, {
       provider: "anthropic", method: "subscription", ownership: "personal", name: "Account identity fixture",
       loginSessionId: "fixture", agentIds: [f.agentId], allAgents: false,
     }, "selected-identity-credential");
     let calls = 0;
-    provider = async (url, init) => {
-      calls++;
-      expect(url).toBe("https://api.anthropic.com/api/oauth/profile");
-      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer selected-identity-credential");
-      return Response.json({ account: { uuid: "private-seat", email: "avery@example.test" }, organization: { uuid: "private-org", name: "Example team" } });
-    };
+    provider = async () => { calls++; throw new Error("Unexpected HTTP request"); };
     const path = `/companies/${f.companyId}/ai-connections/${account.connectionId}/identity?grantId=${account.grantId}`;
     try {
       for (const token of [f.key.token, f.jwt]) {
         const response = await f.request("GET", path, undefined, token);
-        expect(response).toMatchObject({ status: 200, body: { ...account, status: "available", accountLabel: "avery@example.test", organizationLabel: "Example team" } });
+        expect(response).toMatchObject({ status: 200, body: { ...account, status: "unavailable", errorCode: "unsupported", accountLabel: null, organizationLabel: null } });
         for (const secret of ["selected-identity-credential", "private-seat", "private-org"]) expect(JSON.stringify(response)).not.toContain(secret);
       }
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
       expect((await f.request("GET", path.replace(f.companyId, f.foreignCompanyId))).status).toBe(403);
       expect((await f.request("GET", path.replace(account.grantId, randomUUID()))).status).toBe(404);
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
       await server.db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, account.grantId));
       expect(await f.request("GET", path)).toMatchObject({ status: 200, body: { status: "unavailable", errorCode: "connection_unavailable", accountLabel: null } });
-      expect(calls).toBe(2);
+      expect(calls).toBe(0);
     } finally { provider = null; }
   });
 
@@ -341,12 +336,12 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
     const [intent] = await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, first.body.interactionId));
     const [task] = await server.db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(intent).toMatchObject({ addresseeUserId: f.userId, payload: { savedSetup: { endpointId: created.body.id, connectionId: created.body.connectionId } } });
-    expect(await findSatisfiedToolConnection(server.db, task, intent)).toBeNull();
+    expect(await findSatisfiedConnection(server.db, task, intent)).toBeNull();
     // Healthy App credentials alone do not prove the addressee's identity.
     await server.db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
     await server.db.update(chatEndpoints).set({ status: "active", providerAccountId: "identity-fixture" }).where(eq(chatEndpoints.id, created.body.id));
     await server.db.update(toolConnections).set({ status: "active", enabled: true, healthStatus: "healthy" }).where(eq(toolConnections.id, created.body.connectionId));
-    expect(await findSatisfiedToolConnection(server.db, task, intent)).toBeNull();
+    expect(await findSatisfiedConnection(server.db, task, intent)).toBeNull();
     await satisfiedConnectionIntentService(server.db).sweepPending();
     expect((await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, intent.id)))[0].status).toBe("pending");
     expect(await server.db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, intent.id))).toEqual([]);
@@ -354,19 +349,19 @@ describe("connection management gateway tokens, AI accounts, and grant scopes", 
     const [link] = await server.db.insert(chatIdentityLinks).values({ companyId: f.companyId, endpointId: created.body.id, principalId: principal.id, paperclipUserId: f.userId, status: "pending" }).returning();
     for (const status of ["pending", "revoked", "expired"] as const) {
       await server.db.update(chatIdentityLinks).set({ status }).where(eq(chatIdentityLinks.id, link.id));
-      expect(await findSatisfiedToolConnection(server.db, task, intent), status).toBeNull();
+      expect(await findSatisfiedConnection(server.db, task, intent), status).toBeNull();
     }
     await server.db.update(chatIdentityLinks).set({ status: "linked", confirmedAt: new Date() }).where(eq(chatIdentityLinks.id, link.id));
     await server.db.update(chatIdentityLinks).set({ paperclipUserId: randomUUID() }).where(eq(chatIdentityLinks.id, link.id));
-    expect(await findSatisfiedToolConnection(server.db, task, intent)).toBeNull();
+    expect(await findSatisfiedConnection(server.db, task, intent)).toBeNull();
     await server.db.update(chatIdentityLinks).set({ paperclipUserId: f.userId }).where(eq(chatIdentityLinks.id, link.id));
     await server.db.update(chatExternalPrincipals).set({ providerAccountId: "different-installation" }).where(eq(chatExternalPrincipals.id, principal.id));
-    expect(await findSatisfiedToolConnection(server.db, task, intent)).toBeNull();
+    expect(await findSatisfiedConnection(server.db, task, intent)).toBeNull();
     await server.db.update(chatExternalPrincipals).set({ providerAccountId: "identity-fixture" }).where(eq(chatExternalPrincipals.id, principal.id));
-    expect((await findSatisfiedToolConnection(server.db, task, intent))?.id).toBe(created.body.connectionId);
-    expect(await findSatisfiedToolConnection(server.db, { ...task, status: "cancelled" }, intent)).toBeNull();
+    expect((await findSatisfiedConnection(server.db, task, intent))?.id).toBe(created.body.connectionId);
+    expect(await findSatisfiedConnection(server.db, { ...task, status: "cancelled" }, intent)).toBeNull();
     await accessService(server.db).ensureMembership(f.companyId, "user", f.userId, "operator", "suspended");
-    expect(await findSatisfiedToolConnection(server.db, task, intent)).toBeNull();
+    expect(await findSatisfiedConnection(server.db, task, intent)).toBeNull();
     await accessService(server.db).ensureMembership(f.companyId, "user", f.userId, "operator", "active");
     await satisfiedConnectionIntentService(server.db).sweepPending();
     const [delivery] = await server.db.select().from(connectionIntentDeliveries).where(eq(connectionIntentDeliveries.interactionId, intent.id));

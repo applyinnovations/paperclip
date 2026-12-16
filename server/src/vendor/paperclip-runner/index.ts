@@ -38,6 +38,7 @@ export type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
   NativeCodexApprovalPolicy,
+  NativeCodexCyberAccessProgram,
   NativeExecutionInput,
   NativeExecutionInputV4,
   NativeExecutionInputV5,
@@ -122,6 +123,8 @@ export const inspectWarmRunTransition = runner.inspectWarmRunTransition;
 export const inspectStagedRunAttachment = runner.inspectStagedRunAttachment;
 export const inspectRetainedRunInstructions = runner.inspectRetainedRunInstructions;
 export const inspectStagedRunAttachmentHeader = runner.inspectStagedRunAttachmentHeader;
+export const inspectReconcilableSuspendReceiptState = runner.inspectReconcilableSuspendReceiptState;
+export type ReconcilableSuspendReceipt = import("@paperclipai/paperclip-runner").ReconcilableSuspendReceipt;
 export type StagedRunAttachment = import("@paperclipai/paperclip-runner").StagedRunAttachment;
 export const readRunnerdArtifactBinding = runner.readRunnerdArtifactBinding;
 export const readLinuxProcessStartedAt = runner.readLinuxProcessStartedAt;
@@ -135,6 +138,7 @@ export const NativeEnvironmentProbeCleanupError = runner.NativeEnvironmentProbeC
 export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknownError;
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
+export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
 export const PaperclipSemanticDispatcher = runner.PaperclipSemanticDispatcher;
 export const CAPABILITY_SEMANTIC_TOOL_CATALOG =
@@ -219,6 +223,7 @@ export const validatePrpStructuredRunResult =
 
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
+export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
 export const NativeProviderSideEffectPendingError = runner.NativeProviderSideEffectPendingError;
 export const NativeRunnerSourceReconciliationRequiredError = runner.NativeRunnerSourceReconciliationRequiredError;

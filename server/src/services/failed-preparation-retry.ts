@@ -11,8 +11,9 @@ import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnos
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { RUN_MCP_UNAVAILABLE_CODE } from "./run-mcp-availability.js";
 import { WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
-import { WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "./workspace-provider-failure.js";
 import { KUBERNETES_API_UNAVAILABLE_CODE } from "./kubernetes-api-unavailable-error.js";
+import { SANDBOX_LOST_CODE } from "./sandbox-lost.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -22,9 +23,21 @@ export const TRANSIENT_WORKSPACE_PREPARATION_CODES: readonly string[] = [
   REMOTE_WORKSPACE_RESTORE_FAILED_CODE, PLUGIN_WORKER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   REPOSITORY_CATALOG_UNAVAILABLE_CODE, REVIEWED_CHAT_BINDING_NOT_READY,
-  STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE,
+  STORAGE_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  WORKSPACE_RUNTIME_UPDATING_CODE,
   RUN_MCP_UNAVAILABLE_CODE, KUBERNETES_API_UNAVAILABLE_CODE,
+  SANDBOX_LOST_CODE,
 ];
+
+/** Transient setup codes whose accepted-interaction wakes stay on the interaction continuation retry lane. */
+export const INTERACTION_OWNED_TRANSIENT_SETUP_CODES: readonly string[] = [
+  PLUGIN_WORKER_UNAVAILABLE_CODE, WORKSPACE_STORAGE_PENDING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, REPOSITORY_CATALOG_UNAVAILABLE_CODE, REVIEWED_CHAT_BINDING_NOT_READY,
+];
+
+export function isInteractionOwnedTransientSetupCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && INTERACTION_OWNED_TRANSIENT_SETUP_CODES.includes(code);
+}
 
 export function isTransientWorkspacePreparationCode(code: string | null | undefined): boolean {
   return typeof code === "string" && TRANSIENT_WORKSPACE_PREPARATION_CODES.includes(code);
@@ -48,9 +61,7 @@ export function failedPreparationOwnsBoundedRetry(run: Pick<HeartbeatRun,
   if (run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE)
     return parseObject(run.resultJson?.remoteWorkspaceRestore).retryable === true;
   // An accepted interaction keeps its own continuation retry.
-  return !((run.errorCode === PLUGIN_WORKER_UNAVAILABLE_CODE || run.errorCode === WORKSPACE_STORAGE_PENDING_CODE
-    || run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
-    || run.errorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE || run.errorCode === REVIEWED_CHAT_BINDING_NOT_READY
+  return !((isInteractionOwnedTransientSetupCode(run.errorCode)
     || run.errorCode === RUN_MCP_UNAVAILABLE_CODE || run.errorCode === KUBERNETES_API_UNAVAILABLE_CODE)
     && isResolvedInteractionContinuationWakeContext(run.contextSnapshot));
 }

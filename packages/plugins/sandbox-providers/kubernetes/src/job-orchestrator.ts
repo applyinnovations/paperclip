@@ -82,11 +82,13 @@ export async function deleteJob(
   clients: KubeClients,
   namespace: string,
   name: string,
+  expectedUid?: string,
 ): Promise<void> {
   await clients.batch.deleteNamespacedJob({
     namespace,
     name,
     propagationPolicy: "Foreground",
+    ...(expectedUid ? { body: { preconditions: { uid: expectedUid } } } : {}),
   });
 }
 

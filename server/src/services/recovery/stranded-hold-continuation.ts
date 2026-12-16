@@ -1,5 +1,6 @@
 import { continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { STALE_BLOCK_MS } from "./assigned-work-invariant.js";
+import { STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE } from "./stranded-runtime-routing.js";
 
 export const STRANDED_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
 /**
@@ -24,13 +25,25 @@ export type StrandedHoldRun = {
   runnerProfileJson?: unknown;
 };
 
+export function isStrandedHoldAutoContinuableOwner(
+  hold: { ownerType: string; wakePolicy?: unknown },
+): boolean {
+  if (hold.ownerType === "board") return true;
+  if (hold.ownerType !== "agent") return false;
+  const wakePolicyType =
+    hold.wakePolicy && typeof hold.wakePolicy === "object" && !Array.isArray(hold.wakePolicy)
+      ? (hold.wakePolicy as Record<string, unknown>).type
+      : null;
+  return wakePolicyType === STRANDED_RUNTIME_RECOVERY_WAKE_POLICY_TYPE;
+}
+
 export function strandedHoldContinuesAutomatically(
-  hold: { kind: string; ownerType: string },
+  hold: { kind: string; ownerType: string; wakePolicy?: unknown },
   run: StrandedHoldRun | null,
   assigneeAgentId: string | null,
   now: Date,
 ): boolean {
-  if (hold.kind !== STRANDED_KIND || hold.ownerType !== "board") return false;
+  if (hold.kind !== STRANDED_KIND || !isStrandedHoldAutoContinuableOwner(hold)) return false;
   if (!run || !assigneeAgentId || run.agentId !== assigneeAgentId || !run.finishedAt) return false;
   const maxAge = isSetupFailureBeforeProviderWork({ errorCode: run.errorCode, resultJson: { executionRecovery: run.executionRecovery } })
     ? STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS : STRANDED_CONTINUATION_MAX_AGE_MS;

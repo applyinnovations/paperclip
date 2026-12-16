@@ -13,6 +13,11 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 sys.dont_write_bytecode = True
+# The contract checks what the client writes and in which order, which a
+# no-op fsync preserves; a power loss is not observable here. Real fsync made
+# ~2,000 calls wait on whatever else shares the disk (CI runs many embedded
+# PostgreSQL clusters beside this), which pushed the suite past its deadline.
+os.fsync = lambda descriptor: None
 client_path = Path(sys.argv.pop(1))
 spec = importlib.util.spec_from_file_location("muse_client", client_path)
 client_module = importlib.util.module_from_spec(spec)

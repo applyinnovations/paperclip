@@ -88,6 +88,7 @@ export interface NativeSessionRecoveryResult {
   recovered: boolean;
   session?: NativeSession;
   reason?: string;
+  cause?: unknown;
   failureClass?: HarnessSessionRecoveryResult["failureClass"];
   resumeStateUnavailable?: HarnessSessionRecoveryResult["resumeStateUnavailable"];
   runnerExitConfirmed?: HarnessSessionRecoveryResult["runnerExitConfirmed"];
@@ -308,6 +309,9 @@ export interface NativeSession {
      */
     signal: AbortSignal;
   }): HarnessRuntimeRequestHandoff;
+  /** Explicit operator reads within this session. Never start a provider turn. */
+  readSubscriptionQuota?(signal: AbortSignal): Promise<import("../drivers/provider-rate-limits.js").ProviderRateLimitSnapshot | null>;
+  readSubscriptionIdentity?(signal: AbortSignal): Promise<{ email: string } | null>;
   goal?(input: HarnessGoalOperation): Promise<HarnessThreadGoal | null>;
   result(): Promise<{
     result: PrpStructuredRunResult;
@@ -352,8 +356,8 @@ export interface NativeSessionBackend {
  * run cannot succeed. */
 export class NativeProviderStateIncompatibleError extends Error {
   readonly code = "native_provider_state_incompatible";
-  constructor(reason: string) {
-    super(`native_session_recovery_failed: ${reason}`);
+  constructor(reason: string, options?: ErrorOptions) {
+    super(`native_session_recovery_failed: ${reason}`, options);
     this.name = "NativeProviderStateIncompatibleError";
   }
 }
@@ -363,8 +367,8 @@ export class NativeProviderStateIncompatibleError extends Error {
  * the run stops for an operator and the saved state stays intact. */
 export class NativeProviderSideEffectPendingError extends Error {
   readonly code = "native_provider_side_effect_pending";
-  constructor(reason: string) {
-    super(`native_session_recovery_failed: ${reason}`);
+  constructor(reason: string, options?: ErrorOptions) {
+    super(`native_session_recovery_failed: ${reason}`, options);
     this.name = "NativeProviderSideEffectPendingError";
   }
 }

@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { agents } from "@paperclipai/db";
 import { sessionCodec as codexSessionCodec } from "@paperclipai/adapter-codex-local/server";
 import { resolveDefaultAgentWorkspaceDir } from "../home-paths.js";
+import { assertLowTrustExecutionTarget } from "../services/low-trust-runtime-containment.js";
 import {
   applyPersistedExecutionWorkspaceConfig,
   assertGitSensitiveAdapterWorkspaceValid,
@@ -48,7 +49,7 @@ import {
   buildAnchorFallbackWorkspaceNotes,
   type ResolvedWorkspaceForRun,
 } from "../services/heartbeat.ts";
-import { stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
+import { resolveInheritedExecutionWorkspaceFallback, stripHostWorkspaceProvision } from "../services/heartbeat/workspaces.js";
 import type { TrustPresetResolution } from "../services/trust-preset-resolver.ts";
 
 const execFile = promisify(execFileCallback);
@@ -444,8 +445,38 @@ describe("assertGitSensitiveAdapterWorkspaceValid", () => {
         },
       }),
       "missing_git_metadata",
-      "has no .git metadata",
+      "is not inside a git worktree",
     );
+  });
+
+  it("accepts a workspace-linked issue when adapter cwd is a subdirectory inside a git worktree", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-git-parent-"));
+    try {
+      const cwd = path.join(root, "nested", "project");
+      await fs.mkdir(cwd, { recursive: true });
+      await execFile("git", ["init"], { cwd: root });
+
+      const input = buildWorkspaceValidationInput();
+
+      await expect(
+        assertGitSensitiveAdapterWorkspaceValid(
+          buildWorkspaceValidationInput({
+            resolvedWorkspace: buildResolvedWorkspace({ cwd }),
+            executionWorkspace: {
+              ...input.executionWorkspace,
+              baseCwd: cwd,
+              cwd,
+            },
+            persistedExecutionWorkspace: {
+              ...input.persistedExecutionWorkspace!,
+              cwd,
+            },
+          }),
+        ),
+      ).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("does not apply the git-sensitive workspace guard to non-local execution targets", async () => {
@@ -1196,6 +1227,70 @@ describe("preflightLowTrustWorkspaceIsolation", () => {
     })).resolves.toBe("sandbox");
   });
 
+  it("allows plugin-backed (Paperclip Computer) low-trust runs for paperclip_runner while rejecting non-runner adapters and ssh hosts", async () => {
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).resolves.toBe("plugin");
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "claude_local",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "plugin",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    await expect(preflightLowTrustWorkspaceIsolation({
+      trustPreset: lowTrustResolution(),
+      isolatedWorkspacesEnabled: true,
+      effectiveExecutionWorkspaceMode: "isolated_workspace",
+      adapterType: "paperclip_runner",
+      issue: {
+        companyId: "company-1",
+        id: "issue-1",
+        projectId: "project-1",
+      },
+      resolveSelectedEnvironmentDriver: async () => "ssh",
+    })).rejects.toMatchObject({
+      status: 422,
+      details: expect.objectContaining({
+        code: "low_trust_requires_sandbox_environment",
+      }),
+    });
+
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "remote", transport: "sandbox" },
+    })).not.toThrow();
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: null,
+    })).toThrow("isolated remote sandbox execution target");
+    expect(() => assertLowTrustExecutionTarget({
+      resolution: lowTrustResolution(),
+      executionTarget: { kind: "local" },
+    })).toThrow("isolated remote sandbox execution target");
+  });
+
   it("allows child issues inside a rootIssueId low-trust boundary during workspace preflight", async () => {
     await expect(preflightLowTrustWorkspaceIsolation({
       db: buildIssueAncestryDb([
@@ -1917,6 +2012,59 @@ describe("effective run execution workspace config freshness", () => {
       } },
     });
     expect(realizeWorkspace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "archived", status: "archived", expected: "archived" },
+    { name: "missing", status: null, expected: "missing" },
+  ] as const)("falls back to a fresh workspace when the issue's own reuse_existing workspace is $name (APP-3029)", ({ status, expected }) => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: status,
+    });
+    const base = {
+      reuseRequest,
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: status,
+      bindingPinnedByRun: false,
+    };
+    expect(resolveInheritedExecutionWorkspaceFallback(base))
+      .toEqual({ previousExecutionWorkspaceId: "workspace-old", previousStatus: expected });
+    // Admitted native executions, retained Retry workspaces and fresh attempts restore exactly what they saved.
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, bindingPinnedByRun: true })).toBeNull();
+    // A binding the issue does not own (a native envelope's workspace) is never replaced.
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, issueExecutionWorkspaceId: "workspace-newer" })).toBeNull();
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, issueExecutionWorkspacePreference: null })).toBeNull();
+  });
+
+  it("falls back when the issue's own workspace reopen failed to rebuild, even if its row still looks available (APP-3029)", () => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "cleanup_failed",
+    });
+    const base = {
+      reuseRequest, issueExecutionWorkspaceId: "workspace-old", issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "cleanup_failed", restorationFailure: "Workspace restore failed", bindingPinnedByRun: false,
+    };
+    expect(resolveInheritedExecutionWorkspaceFallback(base)).toEqual({ previousExecutionWorkspaceId: "workspace-old",
+      previousStatus: "unrestorable", restorationFailure: "Workspace restore failed" });
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, bindingPinnedByRun: true })).toBeNull();
+    expect(resolveInheritedExecutionWorkspaceFallback({ ...base, restorationFailure: null })).toBeNull();
+  });
+
+  it("keeps reusing an available inherited workspace", () => {
+    const reuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
+      issueExecutionWorkspaceId: "workspace-old",
+      issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "active",
+    });
+    expect(resolveInheritedExecutionWorkspaceFallback({
+      reuseRequest, issueExecutionWorkspaceId: "workspace-old", issueExecutionWorkspacePreference: "reuse_existing",
+      existingExecutionWorkspaceStatus: "active", bindingPinnedByRun: false,
+    })).toBeNull();
   });
 
   it("does not mistake a projectless native run-id binding for a missing persisted workspace", () => {

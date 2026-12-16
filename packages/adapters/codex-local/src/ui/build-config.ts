@@ -8,9 +8,13 @@ import {
   resolvePaperclipRunnerCursorMode,
   resolvePaperclipRunnerPiThinkingLevel,
   PAPERCLIP_RUNNER_ACPX_PROFILES,
+  PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   type CreateConfigValues,
 } from "@paperclipai/adapter-utils";
-import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "../index.js";
+import {
+  DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX,
+  isCodexCyberAccessProgram,
+} from "../index.js";
 
 function parseCommaArgs(value: string): string[] {
   return value
@@ -75,6 +79,7 @@ export function buildCodexLocalConfig(v: CreateConfigValues): Record<string, unk
 /** Build a provider profile accepted by the experimental Rust runner. */
 export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
   candidateHarnesses?: readonly { agent: "antigravity"; model: string }[];
+  allowIncompleteModel?: boolean;
 }): Record<string, unknown> {
   const config = buildCodexLocalConfig(v);
   const schemaValues = normalizeLegacyRunnerProvider({ ...(v.adapterSchemaValues ?? {}) });
@@ -114,10 +119,10 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
   if (provider === "cursor_cloud") {
     const model = typeof config.model === "string" && config.model.trim()
       ? config.model.trim() : typeof schemaValues.model === "string" ? schemaValues.model.trim() : "";
-    if (!model) throw new Error("Cursor Cloud requires an explicit model before saving.");
+    if (!model && !context?.allowIncompleteModel) throw new Error("Cursor Cloud requires an explicit model before saving.");
     if (v.promptTemplate?.trim() || v.bootstrapPrompt?.trim()) throw new Error("Cursor Cloud with Paperclip Runner uses assigned instructions. Remove custom prompt templates before saving.");
     const cloudKeys = ["repoUrl", "repoRef", "prUrl", "cloudEnvType", "cloudEnvName", "runtimeEnvType", "runtimeEnvName", "repoStartingRef", "repoPullRequestUrl", "workOnCurrentBranch", "autoCreatePR", "skipReviewerRequest", "cursorCloudTimeoutMs"];
-    return { provider, model, lifecycleMode: "per_turn",
+    return { provider, ...(model ? { model } : {}), lifecycleMode: "per_turn",
       ...(config.instructionsFilePath ? { instructionsFilePath: config.instructionsFilePath } : {}),
       ...(config.env ? { env: config.env } : {}),
       ...Object.fromEntries(cloudKeys.filter(key => schemaValues[key] !== undefined).map(key => [key, schemaValues[key]])),
@@ -140,10 +145,10 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
   const configuredModel = typeof config.model === "string"
     ? config.model.trim()
     : "";
-  if (provider === "acpx" && acpxAgent === "copilot" && (!configuredModel && !schemaModel || ["auto", "default"].includes((configuredModel || schemaModel).toLowerCase()))) {
+  if (provider === "acpx" && acpxAgent === "copilot" && !context?.allowIncompleteModel && (!configuredModel && !schemaModel || ["auto", "default"].includes((configuredModel || schemaModel).toLowerCase()))) {
     throw new Error("Select an available Copilot model before saving.");
   }
-  if (provider === "acpx" && ["cursor", "pi", "kimi", "antigravity"].includes(acpxAgent) && !configuredModel && !schemaModel) {
+  if (provider === "acpx" && ["cursor", "pi", "kimi", "antigravity"].includes(acpxAgent) && !context?.allowIncompleteModel && !configuredModel && !schemaModel) {
     throw new Error(`${acpxAgent} requires an explicit provider model`);
   }
   const managedProfileId = typeof schemaValues.managedProfileId === "string"
@@ -205,6 +210,19 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
   );
   const configuredCodexPermissionMode =
     v.adapterSchemaValues?.codexPermissionMode ?? v.codexPermissionMode;
+  const configuredCyberAccessProgram =
+    typeof schemaValues.cyberAccessProgram === "string"
+      ? schemaValues.cyberAccessProgram.trim()
+      : "";
+  if (
+    provider === "codex"
+    && configuredCyberAccessProgram
+    && !isCodexCyberAccessProgram(configuredCyberAccessProgram)
+  ) {
+    throw new Error(
+      "Paperclip Runner Codex cyberAccessProgram must be standard, daybreakBlue, or daybreakRed.",
+    );
+  }
   if (
     provider === "codex"
     && configuredCodexPermissionMode !== undefined
@@ -219,6 +237,7 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     "model",
     "acpxAgent",
     "codexPermissionMode",
+    "cyberAccessProgram",
     "opencodePermissionMode",
     "acpxPermissionMode",
     "acpxSessionMode",
@@ -268,7 +287,10 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
     ...(provider === "codex"
       ? { model: resolvePaperclipRunnerModel("codex", config.model),
           ...(v.search === false ? { search: false } : {}),
-          ...(configuredEffort ? { modelReasoningEffort: configuredEffort } : {}) }
+          ...(configuredEffort ? { modelReasoningEffort: configuredEffort } : {}),
+          ...(isCodexCyberAccessProgram(configuredCyberAccessProgram)
+            ? { cyberAccessProgram: configuredCyberAccessProgram }
+            : {}) }
       : {}),
     codexPermissionMode: "never",
     opencodePermissionMode: resolvePaperclipRunnerPermissionMode(
@@ -292,7 +314,13 @@ export function buildPaperclipRunnerConfig(v: CreateConfigValues, context?: {
           ...(acpxAgent === "claude" && configuredEffort ? { modelReasoningEffort: configuredEffort } : {}),
           ...(cursorMode === undefined ? {} : { acpxSessionMode: cursorMode }),
           ...(piThinkingLevel === undefined ? {} : { piThinkingLevel }),
-          model: configuredModel || schemaModel || (acpxAgent === "grok" ? "grok-4.7" : resolvePaperclipRunnerModel("acpx", undefined)),
+          ...(configuredModel || schemaModel
+            ? { model: configuredModel || schemaModel }
+            : acpxAgent === "grok"
+              ? { model: PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL }
+              : acpxAgent === "claude"
+                ? { model: resolvePaperclipRunnerModel("acpx", undefined) }
+                : {}),
         }
       : {}),
     ...(provider === "claude_managed"

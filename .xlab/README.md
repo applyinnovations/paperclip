@@ -55,17 +55,32 @@ follow-up to offer it.
    [ci-test-map.txt](ci-test-map.txt) lists for high-fan-out sources (such as
    `authorization.ts`; a stale rule fails the check). The full suite takes
    hours on one pod, so
-   `.tekton/full-tests.yaml` runs it nightly on `xlab`, as upstream's CI
-   shards packed into the parallel lanes of
-   [full-test-lanes.txt](full-test-lanes.txt) (one pod each; run one with
-   `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`); check its latest run before
-   shipping. Run the
+   [tekton/test-full.yaml](tekton/test-full.yaml) runs it nightly on `xlab`,
+   as upstream's CI shards packed into the lanes of
+   [full-test-lanes.txt](full-test-lanes.txt) (one pod each, at most 3 at
+   once; run one with
+   `CI_TEST_SCOPE=lane CI_TEST_LANE=<n>`). It is not a Pipelines-as-Code
+   pipeline: deployments' `paperclip-test-full-trigger` CronJob creates its
+   run for `xlab`'s HEAD, so it never holds one of this repository's PaC
+   slots, and CI check pods (priority class `ci-check`) may evict its lanes
+   (`ci-background`) when they need the room. Its run is the `test-full-*`
+   PipelineRun in `tekton-buildkit` labelled `ci.xlab.now/revision=<sha>`;
+   a failure raises `PaperclipFullTestsFailed` for a fix-forward issue. It is
+   signal only: no release waits for it
+   (see [One promotion pipeline](#one-promotion-pipeline)). Run the
    PR checks locally with
    `CI_TEST_SCOPE=changed CI_BASE_REF=origin/xlab nix develop ./.xlab --command .xlab/ci.sh`.
    In Tekton, `ci.sh` first makes the nixos/nix image look like upstream's
    Ubuntu runner (FHS loader, the toolchain in `/usr/bin`, an unprivileged
    test user under a child reaper) rather than editing upstream's tests.
    When a test fails only in our CI, fix that environment first.
+   A PR stacked on another PR's branch gets both checks too, run against
+   `xlab`: it is tested as the whole stack it would bring in.
+   If the target has advanced, Tekton constructs an offline merge in its
+   disposable checkout. It logs the reviewed head, fetched target and tested
+   tree. Conflicts fail before Nix. The fork guard still examines the original
+   commit history. A later target move requires a fresh check on the combined
+   tree. Only the post-merge full suite qualifies a release.
 3. Record the change in its own file, `.xlab/patches/<slug>.md`, where
    `<slug>` is the branch topic without `feat/`, `fix/` or `security/`
    (lowercase, `[a-z0-9-]+`; `fix/kubernetes-sandbox-v1beta1` →
@@ -78,10 +93,16 @@ follow-up to offer it.
 
    - Branch: `fix/<topic>` ([#<n>](https://github.com/applyinnovations/paperclip/pull/<n>))
    - Upstream status: <Not yet offered | link to the upstream PR | Fork-only, never upstreamed>
+   - Disposition: <drop-on-upstream | upstream-pr | decouple-plugin | keep-minimal>
 
    <Why we carry it, as prose. Name related changes by their file, e.g.
    "Extends `per-company-github-apps.md`".>
    ```
+
+   The *Disposition* is what we do with the patch (paperclip-bootstrap
+   `docs/FORK.md`): exactly one of the four values, optionally in backticks
+   and optionally followed by a short rationale on the same line
+   (`` - Disposition: `upstream-pr` — generic, offered upstream ``).
 
    `tekton-xlab / fork-guard-` (below) fails a PR that changes anything
    outside `.xlab/`, `.tekton/` and `OWNERS` without adding, editing or
@@ -98,11 +119,11 @@ follow-up to offer it.
 Every carried patch must be something upstream could merge: generic,
 upstream-quality, and knowing nothing about this deployment. A system checks
 that, not a reviewer's memory: `.tekton/fork-guard.yaml` runs
-`.xlab/fork_guard.py check` on every pull request into `xlab` as
+`.xlab/fork_guard.py check` on every pull request as
 `tekton-xlab / fork-guard-`. The script and its deny-list come from a
-separate checkout of the target branch, never the pull request's, so a pull
-request cannot loosen the check it is held to; a change to either applies
-from the PR after the one that merges it.
+separate checkout of `xlab`, never the pull request's or the branch it
+targets, so a pull request cannot loosen the check it is held to; a change to
+either applies from the PR after the one that merges it.
 
 Relative to the PR's merge base with `xlab`, it fails when the PR:
 
@@ -136,9 +157,14 @@ Relative to the PR's merge base with `xlab`, it fails when the PR:
    brings upstream's changes, and the intake PR is reviewed by its labels.
    Every PR, intake or not, also fails when an added or edited file under
    `.xlab/patches/` is not `<slug>.md` with a `[a-z0-9-]+` slug, does not have
-   exactly one `# ` title, or lacks a non-empty `Branch:` or
-   `Upstream status:` line, and when it brings back the retired
-   `.xlab/PATCHES.md` (see the recipe below). Patch files are read with
+   exactly one `# ` title, lacks a non-empty `Branch:` or
+   `Upstream status:` line, or does not have exactly one `Disposition:` line
+   whose value is `drop-on-upstream`, `upstream-pr`, `decouple-plugin` or
+   `keep-minimal` (optionally in backticks, optionally followed by a
+   rationale), and when it brings back the retired
+   `.xlab/PATCHES.md` (see the recipe below). Records the PR does not add or
+   edit are not checked, so a record from before the `Disposition:` line
+   needs one only when a PR next edits it. Patch files are read with
    `git show` as data and never executed.
 
 Run it locally before opening the PR (it fetches upstream's tags and `master`
@@ -176,7 +202,8 @@ merges `xlab`. Resolve it this way:
 
 1. Take the deletion: `git rm .xlab/PATCHES.md`.
 2. Move your row into `.xlab/patches/<slug>.md` in the format above (*Change*
-   becomes the title, *Branch* and *Upstream status* become the two lines,
+   becomes the title, *Branch* and *Upstream status* become two of the lines,
+   plus a *Disposition* line,
    *Why we carry it* becomes the prose). If your row changed an existing row,
    edit that change's file instead.
 3. Commit the merge and run
@@ -213,6 +240,15 @@ endpoint line has day `1`). The run:
    trial-merges the commit into `xlab` and opens the PR into `xlab`, labelled
    `upstream` plus `needs-review: db-migration`, `needs-review: conflict`
    and/or `needs-review: ci-config`.
+
+Keep the checkpoint limited to the upstream merge and required compatibility
+work. Explain each additional product commit with an `Intake-Compatibility:`
+Git trailer naming the upstream change it repairs. The trusted guard excludes
+commits already in the target or upstream, rejects folded feature commits and
+checks for the trailer. Review the merge resolution itself for hidden additions.
+`/test-full` on that isolated head is optional signal. After merge, record the
+checkpoint's `test-affected` and `fork-guard` baseline before bringing
+discretionary work into the release. Fix failures forward in separate PRs.
 
 The PR body is the **factual intake report**. It covers:
 
@@ -280,22 +316,20 @@ declaration PaC leaves the placeholder, and the lookup treats it as no pin.
 Weekly checkpoints, expedited pins and `xlab`-only expedited fixes all ship
 the same way once merged into `xlab`:
 
-1. **`test-full`** green on the exact `xlab` commit being shipped: the check
-   `tekton-xlab / test-full-passed-` on that commit (`test-full-` on commits
-   from before APP-2342). The nightly run (`.xlab/tekton/test-full.yaml`)
-   posts no check itself. Once it has passed and `xlab` HEAD is still that
-   commit, deployments' trigger fires `.tekton/test-full-passed.yaml`, which
-   posts the check. The trigger runs at 01:00 and 09:00 Brisbane. A commit
-   that was not HEAD when its run passed gets no check; shipping it needs
-   `bump_image.py --allow-untested` with a reason on the release issue.
-   deployments' `bump_image.py` refuses a paperclip bump without the check.
-2. **`paperclip-staging` migration rehearsal** when the range changes
+1. **`paperclip-staging` migration rehearsal** when the range changes
    `packages/db/src/migrations` (the report's migrations,
    `needs-review: db-migration`).
-3. **`xlab-containers`** builds the images (a push to `xlab` triggers it; see
+2. **`xlab-containers`** builds the images (a push to `xlab` triggers it; see
    [Shipping](#shipping)).
-4. **`deployments`** pins `tag@digest`. A range with migrations gets its own
+3. **`deployments`** pins `tag@digest`. A range with migrations gets its own
    PR and `migration-approval`.
+4. **Production verification** by the Release Manager, rolling back to the
+   previous `tag@digest` if the release regresses.
+
+`test-full` is not a step: a blocked bug fix costs more than an occasional
+regression that production verification catches. The nightly run still
+posts `tekton-xlab / test-full-passed-` through deployments' trigger as
+signal, and a failure raises `PaperclipFullTestsFailed`.
 
 ### How the pipeline is split
 
@@ -335,8 +369,8 @@ never run here. The clone and the pull request use the run's App token.
 Upstream runs its full test suite on its own runners, so the intake trusts a
 green checkpoint's results instead of re-running them. The intake PR's own
 check runs only the test files that differ from upstream (our patches and the
-merge resolution; `.xlab/ci.sh`). `test-full` catches what our patches and our
-CI environment change elsewhere.
+merge resolution; `.xlab/ci.sh`). The nightly `test-full` reports what our
+patches and our CI environment change elsewhere, after release if need be.
 
 The `needs-review: db-migration` rule is deliberately broad (`MIGRATION_RE`
 in `intake_plan.py`): `packages/db/**`, any `migration(s)` or `schema`
@@ -388,8 +422,20 @@ Edit -> .xlab/dev.sh test <file> -> .xlab/dev.sh pr-check -> loop .xlab/dev.sh r
 1. **Iterate on the target file(s)**: `.xlab/dev.sh test <file>` runs only the
    file(s) you name in the clean Nix toolchain (preserving `TMPDIR` so warm
    embedded-Postgres and Node compile caches are reused).
-2. **Run the local PR gate**: `.xlab/dev.sh pr-check [--base <ref>]` (base
-   defaults to `origin/xlab`, falling back to `xlab`) mirrors Tekton's PR checks:
+2. **Run the local PR gate**: invoke `.xlab/dev.sh pr-check [--base <ref>]`
+   (base defaults to `origin/xlab`, falling back to `xlab`) in the **foreground**
+   as its own shell call (never chained after `git commit`):
+
+   ```sh
+   timeout 590 .xlab/dev.sh pr-check > /tmp/prc.log 2>&1; echo exit=$?; tail -40 /tmp/prc.log
+   ```
+
+   If it hits the timeout (exit `124`), run it once more in the background and
+   stay in the turn until it finishes. Never end the turn while `pr-check` is
+   running (`idle_after_result` loses the result), and run only one `pr-check`
+   at a time.
+
+   The gate mirrors Tekton's PR checks:
    - runs `python3 -I .xlab/fork_guard.py check <base> HEAD` (and warns if the
      working tree is dirty);
    - runs `.xlab` Python unit tests
@@ -438,10 +484,22 @@ What it does, so nobody has to:
 - Restores the pre-built compressed `pnpm` store (`packages.x86_64-linux.pnpmDeps`)
   from niks3 via `.xlab/pnpm_cache.sh restore --fallback-ok` (substitute-only,
   never builds locally) before running `pnpm install --frozen-lockfile --prefer-offline`
-  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`, or
-  `/tmp/ci-pnpm-store` in Tekton, where the checkout volume is only 10Gi). Any
-  cache miss or unreachable `niks3` logs one line and falls back to plain
-  `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass the restore step.
+  (and `.xlab/ci.sh` does the same into `$PWD/.xlab/.cache/pnpm-store`; in
+  Tekton, where the checkout volume is only 10Gi, it uses `/tmp/ci-pnpm-store`
+  instead when the pin is stale, at the cost of copying `node_modules` rather
+  than hard-linking it). Any cache miss or unreachable `niks3` logs one line
+  and falls back to plain `pnpm install`; set `XLAB_PNPM_CACHE=0` to bypass
+  the restore step.
+- The store is the one pinned in `.xlab/pnpm-deps.json`, and
+  `devshell-cache` builds and publishes it only while that pin matches
+  `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, the `package.json` files
+  and `patches/`. A pull request that changes any of them must refresh the
+  pin in the same change: `test-affected` (and `.xlab/dev.sh pr-check`) fail
+  with `STALE PIN` otherwise, and `test-affected` prints the refreshed file
+  to commit. Where `/nix` has 12 GiB free you can write it yourself with
+  `.xlab/pnpm_cache.sh compute-hash --write` (about 4 minutes). Until the
+  change merges and `devshell-cache` publishes the new store, its own runs
+  install from the registry.
 - Runs `pnpm install --frozen-lockfile --prefer-offline` only when the contents of
   `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, a `package.json` or
   `patches/` changed since the last install in this checkout, whether the
@@ -454,6 +512,15 @@ What it does, so nobody has to:
 - Links the toolchain's `libstdc++` beside embedded Postgres' bundled ICU, as
   `ci.sh` does. Agent images ship nix-ld at the FHS loader path, so the
   Postgres binaries start as an ordinary user.
+- Restores the per-base-commit server TypeScript layer cache
+  (`server/node_modules/.cache/paperclip-typecheck/`, `.tsbuildinfo` + `dts/`
+  declarations, ~2.8 MiB zstd-compressed) from local cache or niks3 via
+  `.xlab/typecheck_cache.sh restore --fallback-ok` (substitute-only, walking up
+  to 10 first-parent ancestors of the merge base; set `XLAB_TYPECHECK_CACHE=0`
+  to bypass), skips the duplicate `@paperclipai/paperclip-runner
+  build:typescript` when `pr-check` prep just built it, and runs
+  `server/scripts/typecheck-layers.mjs --checkers 2` when cgroup memory is
+  `>= 10 GiB` (keeping `--singleThreaded` below 10 GiB; APP-4905).
 - Runs tests and typechecks with a clean environment (toolchain, cache and
   locale variables only), as on upstream's runners. Agent sandboxes export
   provider variables set to empty strings (`OPENAI_BASE_URL=` makes

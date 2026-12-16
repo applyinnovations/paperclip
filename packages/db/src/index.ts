@@ -7,6 +7,7 @@ export {
   DEDICATED_CONNECTION_IDLE_MAX,
   DEFAULT_DEDICATED_CONNECTION_MAX,
   DEFAULT_DEDICATED_CONNECTION_WAIT_MS,
+  DEFAULT_DEDICATED_DB_APPLICATION_NAME,
   dedicatedDbConnectionStats,
   type DedicatedDbConnectionStats,
   type DedicatedDbConnectionOptions,
@@ -18,6 +19,8 @@ export {
   livenessDb,
   controllerLeaseDb,
   controllerInstanceLeaseDb,
+  singleReplicaLeaseDb,
+  closeSingleReplicaLeaseDb,
   controllerInstanceLeaseDbWithoutStatementTimeout,
   closeLivenessDb,
   checkpointDb,
@@ -37,6 +40,7 @@ export {
   type MigrationBootstrapResult,
   type Db,
   afterTransactionCommit,
+  isInOpenTransaction,
 } from "./client.js";
 export {
   getEmbeddedPostgresTestSupport,

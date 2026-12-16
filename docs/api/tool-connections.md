@@ -5,6 +5,17 @@ summary: Remove a connection or one of its grants, cancel a first sign-in, read 
 
 Removing a connection or a grant always completes in Paperclip. The response says what happened at the provider when Paperclip can ask the provider to end access.
 
+## List Tool Gallery
+
+```
+GET /api/companies/{companyId}/tools/gallery
+```
+
+The caller needs company access and `connections:read`. The `200` response returns the company's available app catalog (`apps`, `pluginApps`), setup capabilities, credential sources, and OAuth callback URLs:
+
+- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects.
+- `mcpOAuthCallbackUrl` (optional string) — fixed Paperclip Cloud OAuth callback relay URL advertised by the configured Paperclip Cloud connector broker (for example `https://my.paperclip.app/v1/connector/oauth/mcp/callback`). Present only when the broker advertises the `mcpOAuthRelay` capability for this instance; omitted on self-hosted instances and whenever the relay is disabled or unavailable. When present, new custom remote MCP connections (DCR, CIMD, and newly registered manual OAuth clients) use this fixed callback URL while PKCE verifiers, client credentials, and token exchanges remain on the Paperclip instance. Existing manual custom OAuth clients that were already registered against `oauthCallbackUrl` (including legacy manual clients without a recorded `clientRedirectUri`) continue to use the direct callback.
+
 ## List Connections
 
 ```
@@ -133,3 +144,13 @@ Otherwise the `200` response is `{ "available": false, "reason": "<reason>" }`:
 | `address_changed` | The instance address changed after this draft was saved. Saving the draft again uses the current address. A finished connection is set up for the current address instead, since reconnecting records it. |
 
 Errors: `404` when the connection does not exist or is not accessible, and `422` with code `aws_role_setup_unavailable` when the connection does not use an AWS role.
+
+## Report an interactive Claude Code window
+
+```
+POST /api/companies/{companyId}/ai-connections/{connectionId}/claude-status-line
+```
+
+An authenticated Board CLI owner with connection management access can report a personal reading for an active Claude subscription. The caller must be the original creator of both the connection and grant and the only authorized human on that grant. The server checks the binding again on each metrics scrape. This endpoint cannot update provider quota or affect admission.
+
+Send a JSON object with `grantId` (UUID), `observedAt` (Unix seconds within the last minute) and at least one of `five_hour` or `seven_day`. Each window requires `used_percentage` (0–100) and accepts `resets_at` (upcoming Unix seconds within that period). Extra fields are rejected. A valid submission returns `204`. Identical readings do not extend freshness. The window expires at reset or 30 minutes after the last distinct reading, whichever comes first.

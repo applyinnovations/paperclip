@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { workspacePaths } from "./workspace-manifest.js";
 import { runWorkspaceGitProcess } from "./workspace-git-stream.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getWorkspaceRestoreDiagnostic, withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep, withWorkspaceRestoreGitCommand } from "./workspace-restore-diagnostics.js";
 
 import {
@@ -29,6 +29,7 @@ import {
   sanitizeGitRemoteUrl,
   setExpensiveWorkspaceGitExecutor,
   withShallowGitWorkspaceClone,
+  WorkspaceGitRootMismatchError,
 } from "./git-workspace-sync.js";
 
 const execFile = promisify(execFileCallback);
@@ -56,6 +57,7 @@ describe("git workspace sync", () => {
   const cleanupDirs: string[] = [];
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     setExpensiveWorkspaceGitExecutor(null);
     for (const snapshot of snapshots.splice(0)) await disposeGitWorkspaceSnapshot(snapshot);
     while (cleanupDirs.length > 0) {
@@ -259,11 +261,17 @@ describe("git workspace sync", () => {
     });
   });
 
-  it.skipIf(process.platform === "win32")("preserves nested repository symlinks after the temporary clone is removed", async () => {
+  it.skipIf(process.platform === "win32").each([false, true])("preserves nested repository symlinks after the temporary clone is removed (empty template: %s)", async (emptyTemplate) => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-nested-links-"));
     cleanupDirs.push(rootDir);
+    if (emptyTemplate) {
+      const template = path.join(rootDir, "empty-template");
+      await mkdir(template);
+      vi.stubEnv("GIT_TEMPLATE_DIR", template);
+    }
     const repo = await createRepo(rootDir);
     const nested = await createRepo(path.join(repo, ".paperclip-repositories"));
+    await mkdir(path.join(repo, ".git/info"), { recursive: true });
     await writeFile(path.join(repo, ".git/info/exclude"), ".paperclip-repositories/\n");
     await mkdir(path.join(nested, "skills", "demo"), { recursive: true });
     await mkdir(path.join(nested, ".claude", "skills"), { recursive: true });
@@ -281,6 +289,7 @@ describe("git workspace sync", () => {
     expect(snapshot?.repositories).toHaveLength(1);
 
     await withShallowGitWorkspaceClone({ localDir: repo, snapshot: snapshot! }, async (cloneDir) => {
+      expect(await git(cloneDir, ["status", "--porcelain"])).toBe("");
       // The nested clone's callback has already returned and deleted its temp
       // directory. Relative links must keep their repository meaning here.
       const copied = path.join(cloneDir, ".paperclip-repositories", "repo");
@@ -750,6 +759,80 @@ describe("git workspace sync", () => {
     const mergedTree = await git(repo, ["ls-tree", "--name-only", "HEAD"]);
     expect(mergedTree).toContain("local.txt");
     expect(mergedTree).toContain("imported.txt");
+  });
+
+  describe("a linked worktree that loses its .git file during a run", () => {
+    // The managed layout: linked worktrees live under the clone itself, so a
+    // worktree without its .git file resolves to the clone (APP-145).
+    async function linkedWorktree() {
+      const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-linked-worktree-"));
+      cleanupDirs.push(rootDir);
+      const clone = await createRepo(rootDir);
+      const worktree = path.join(clone, ".paperclip", "worktrees", "ISSUE-1");
+      await git(clone, ["worktree", "add", "-q", "-b", "ISSUE-1", worktree, "main"]);
+      await writeFile(path.join(worktree, "work.txt"), "work\n", "utf8");
+      await git(worktree, ["add", "work.txt"]);
+      await git(worktree, ["commit", "-qm", "issue work"]);
+      const baseline = { headCommit: await git(worktree, ["rev-parse", "HEAD"]), branchName: "ISSUE-1" };
+      // The sandbox's result: one more commit on the issue branch.
+      await git(worktree, ["checkout", "-q", "--detach"]);
+      await writeFile(path.join(worktree, "sandbox.txt"), "sandbox\n", "utf8");
+      await git(worktree, ["add", "sandbox.txt"]);
+      await git(worktree, ["commit", "-qm", "sandbox work"]);
+      const importedHead = await git(worktree, ["rev-parse", "HEAD"]);
+      await git(worktree, ["checkout", "-q", "ISSUE-1"]);
+      const registration = path.join(clone, ".git", "worktrees", "ISSUE-1");
+      return { clone, worktree, baseline, importedHead, registration };
+    }
+
+    async function cloneState(clone: string) {
+      return {
+        head: await git(clone, ["rev-parse", "HEAD"]),
+        branch: await git(clone, ["symbolic-ref", "--short", "HEAD"]),
+        index: await readFile(path.join(clone, ".git", "index")),
+      };
+    }
+
+    it("still integrates an imported head into an intact linked worktree", async () => {
+      const { worktree, baseline, importedHead, registration } = await linkedWorktree();
+
+      await integrateImportedGitHead({ localDir: worktree, importedHead, baseline });
+      await resetLocalGitIndexToHead({ localDir: worktree });
+
+      expect(await git(worktree, ["rev-parse", "ISSUE-1"])).toBe(importedHead);
+      expect((await lstat(path.join(worktree, ".git"))).isFile()).toBe(true);
+      expect((await stat(registration)).isDirectory()).toBe(true);
+    });
+
+    it("refuses every host git write instead of running it against the managed clone", async () => {
+      const { clone, worktree, baseline, importedHead, registration } = await linkedWorktree();
+      const before = await cloneState(clone);
+      await rm(path.join(worktree, ".git"));
+
+      // The SSH restore integrates without a baseline, so no branch check
+      // would have stopped the write from moving the clone's branch.
+      await expect(integrateImportedGitHead({ localDir: worktree, importedHead }))
+        .rejects.toBeInstanceOf(WorkspaceGitRootMismatchError);
+      await expect(integrateImportedGitHead({ localDir: worktree, importedHead, baseline }))
+        .rejects.toBeInstanceOf(WorkspaceGitRootMismatchError);
+      await expect(resetLocalGitIndexToHead({ localDir: worktree }))
+        .rejects.toBeInstanceOf(WorkspaceGitRootMismatchError);
+      await expect(withShallowGitWorkspaceClone({ localDir: worktree, snapshot: { ...baseline, originUrl: null } as GitWorkspaceSnapshot }, async () => "cloned"))
+        .rejects.toBeInstanceOf(WorkspaceGitRootMismatchError);
+      const bundleDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-git-linked-bundle-"));
+      cleanupDirs.push(bundleDir);
+      const bundlePath = path.join(bundleDir, "work.bundle");
+      await writeFile(bundlePath, "not empty");
+      await expect(fetchGitBundleIntoLocalRef({
+        localDir: worktree, bundlePath, exportRef: "refs/heads/x", importedRef: createImportedGitRef("test"), baseSha: baseline.headCommit,
+      })).rejects.toBeInstanceOf(WorkspaceGitRootMismatchError);
+
+      expect(await cloneState(clone)).toEqual(before);
+      expect(await git(clone, ["rev-parse", "ISSUE-1"])).toBe(baseline.headCommit);
+      expect(await git(clone, ["for-each-ref", "refs/paperclip"])).toBe("");
+      // The registration survives, so worktree setup can repair the directory.
+      expect(await readFile(path.join(registration, "gitdir"), "utf8")).toContain(path.join(".paperclip", "worktrees", "ISSUE-1"));
+    });
   });
 
   describe("sandbox history rewrites", () => {

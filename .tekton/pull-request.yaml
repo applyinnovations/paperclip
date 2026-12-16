@@ -1,4 +1,5 @@
-# Required check "tekton-xlab / test-affected-" on pull requests into xlab:
+# Required check "tekton-xlab / test-affected-" on ready pull requests into xlab
+# and GitHub merge-queue pushes (gh-readonly-queue/xlab/*):
 # change-scoped PR checks with the .xlab toolchain (.xlab/ci.sh, .xlab/ci_scope.py).
 # Docs and fork-meta-only PRs run .xlab unit tests and ci-test-map validation
 # and skip install/typecheck/build/vitest; code PRs run frozen install, then
@@ -20,8 +21,15 @@ kind: PipelineRun
 metadata:
   generateName: test-affected-
   annotations:
-    pipelinesascode.tekton.dev/on-event: "[pull_request]"
-    pipelinesascode.tekton.dev/on-target-branch: "[xlab]"
+    # Ready pull requests targeting any branch (including stacked PRs, always
+    # tested against xlab; plus /retest and /test comments, which arrive with
+    # event "pull_request" and an issue_comment body without pull_request: has()
+    # prevents CEL evaluation failure), and GitHub merge-queue pushes
+    # (gh-readonly-queue/xlab/*, reported as push; each queue entry has its own
+    # branch so cancel-in-progress never cancels a sibling speculative entry).
+    # Direct pushes to xlab are excluded.
+    pipelinesascode.tekton.dev/on-cel-expression: |
+      (event == "pull_request" && !(has(body.pull_request) && body.pull_request.draft)) || (event == "push" && target_branch.matches("^(refs/heads/)?gh-readonly-queue/xlab/"))
     pipelinesascode.tekton.dev/target-namespace: tekton-buildkit
     pipelinesascode.tekton.dev/cancel-in-progress: "true"
     pipelinesascode.tekton.dev/max-keep-runs: "10"
@@ -29,8 +37,6 @@ spec:
   params:
     - name: revision
       value: "{{ revision }}"
-    - name: target-branch
-      value: "{{ target_branch }}"
   taskRunTemplate:
     serviceAccountName: default
     podTemplate:
@@ -43,38 +49,33 @@ spec:
       podTemplate:
         hostUsers: false
       stepSpecs:
-        # Measured peak over the 14 days to 22 Nov 2026: RSS 8.2 GiB, working
-        # set 9.3 GiB. Request what it uses so it is not packed onto a small node.
+        # Measured peak over the 14 days to 4 Dec 2026 (535 runs): working set
+        # 14.7 GiB, RSS 11.6 GiB; most days peak at 12-12.5 GiB. Request the
+        # peak (APP-2954) so the scheduler sees the real load: at 10Gi the
+        # run used up to 4.7 GiB more than its node had reserved for it.
         # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
         # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
         - name: run
           computeResources:
-            requests: { cpu: "2", memory: 10Gi }
+            requests: { cpu: "2", memory: 15Gi }
             limits: { memory: 24Gi }
-  # The checks TaskRun has no timeout of its own: a TaskRun's clock starts
-  # when it is created, so it would also count the time its pod waits Pending
-  # for a worker with 10 GiB free, and runs that never failed ended in
-  # TaskRunTimeout (APP-2221; deployments APP-1609 does the same for its
-  # integration tests). The SCRIPT below limits the checks' own run time to
-  # 145m, so a hung run still ends about when the old 150m task timeout (clone
-  # included) ended it. This covers the wait: up to 3 hours with no worker
-  # room, as seen on 1 Dec 2026 (full-tests.yaml), plus the clone (5m), the
-  # 145m run and slack. Four runs on 2 Dec 2026 took 13-20 minutes once
-  # scheduled. The clone needs no live token: the repository is public, so a
-  # long wait does not outlast PaC's one-hour clone token.
+  # Tekton gave checks a 60m TaskRun timeout when it was omitted. That
+  # stopped test-affected-2fpvk during passing tests. The TaskRun clock
+  # includes time spent Pending, so give it the existing pipeline budget
+  # for up to 3h awaiting a worker, a 5m anonymous clone and the bounded
+  # script below (APP-2221). The script still gets at most 145m.
   timeouts:
     pipeline: 340m
   pipelineSpec:
     params:
       - name: revision
         type: string
-      - name: target-branch
-        type: string
     workspaces:
       - name: git-auth
     tasks:
       - name: checks
-        # No task timeout (see timeouts above). The SCRIPT's 145m limit has
+        timeout: 340m
+        # The SCRIPT's 145m limit has
         # room for a weekly upstream checkpoint PR, which selects every test
         # the fork changes from upstream (about 210 files):
         # test-affected-x7n68 spent 19 minutes on install, typecheck and build
@@ -92,12 +93,52 @@ spec:
           # Full history (blobs stay lazy): ci.sh checks which upstream
           # releases the change brings in.
           - { name: DEPTH, value: "0" }
+          # Always fetch xlab explicitly into origin/ci-base: on merge-queue
+          # pushes, PaC sets {{ target_branch }} to gh-readonly-queue/xlab/...,
+          # not xlab.
           - name: ADDITIONAL_REFSPECS
-            value: +refs/heads/$(params.target-branch):refs/remotes/origin/ci-base
+            value: +refs/heads/xlab:refs/remotes/origin/ci-base
+          # Only the clone step can read the private git workspace.
+          - { name: PREFETCH_MERGE_INPUTS, value: "true" }
+          # Fail fast before Nix evaluation or pnpm install on:
+          #   1. Automated Paperclip WIP autosave commits (workspace-wip-persistence.ts),
+          #      which must exit non-zero so WIP never passes the required merge gate.
+          #   2. Stale pre-Phase-1/2 PR branches lacking .xlab/ci_scope.py or
+          #      merge-base scoping in .xlab/ci.sh (which otherwise diff against
+          #      post-checkpoint xlab and burn until the 145m timeout).
           # timeout(1) bounds the run itself (124 when it stops it); the pod's
           # wait for room does not count against it.
           - name: SCRIPT
             value: |-
+              head_subject="$(git log -1 --format=%s HEAD 2>/dev/null || true)"
+              head_message="$(git log -1 --format=%B HEAD 2>/dev/null || true)"
+              if printf '%s\n' "$head_subject" | grep -E '^wip\([^)]+\): persist uncommitted work( \(.+\))?$' >/dev/null ||
+                printf '%s\n' "$head_message" | grep -F 'Paperclip committed this automatically so the worktree can be evicted from local disk and restored from GitHub.' >/dev/null; then
+                echo "error: HEAD is an automated Paperclip WIP autosave commit (${head_subject})" >&2
+                echo "error: skipping full test-affected to save CI compute on unfinished work; push a real commit or squash/replace the WIP commit to run full checks" >&2
+                exit 1
+              fi
+              if [ ! -f .xlab/ci_scope.py ] || [ ! -f .xlab/ci.sh ] ||
+                ! grep -E '^([[:space:]]*|[[:space:]]*[^#[:space:]].*)git merge-base[[:space:]]+"?\$[{]?CI_BASE_REF[}]?"?[[:space:]]+HEAD' .xlab/ci.sh >/dev/null; then
+                echo "error: this PR branch predates change-scoped CI (.xlab/ci_scope.py and git merge-base scoping in .xlab/ci.sh)" >&2
+                echo "error: rebase onto or merge origin/xlab so test-affected can run scoped checks" >&2
+                exit 1
+              fi
+              # Run the affected checks on the combined tree. PaC still
+              # reports the original revision. Never push this local commit.
+              export GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0
+              head="$(git rev-parse --verify HEAD)"
+              base="$(git rev-parse --verify refs/remotes/origin/ci-base)"
+              if ! git merge-base --is-ancestor "$base" "$head"; then
+                if ! tree="$(git merge-tree --write-tree "$base" "$head")"; then
+                  printf '%s\n' "$tree" >&2
+                  echo "error: cannot merge $head into $base offline. Refresh the branch against xlab." >&2
+                  exit 1
+                fi
+                candidate="$(git -c user.name=CI -c user.email=ci@example.invalid commit-tree "$tree" -p "$base" -p "$head" -m 'Local proposed merge for test-affected')"
+                git -c advice.detachedHead=false checkout --quiet --detach "$candidate"
+              fi
+              echo "test-affected head=$head base=$base tree=$(git rev-parse 'HEAD^{tree}')"
               CI_TEST_SCOPE=changed CI_BASE_REF=origin/ci-base timeout --kill-after=1m 145m \
                 nix develop path:./.xlab --command .xlab/ci.sh || {
                 status=$?

@@ -1,4 +1,5 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
+import { executeWithSandboxCancellation } from "@paperclipai/adapter-utils/acpx-engine/startup-cancellation";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -228,6 +229,13 @@ async function readSavedSessionCwd(input: {
 }
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
+  // A direct CLI run on a sandbox has no host child process and no turn-level
+  // cancel. Stop must release the lease (cancelActiveWork) rather than wait for
+  // the remote command to exit on its own.
+  return executeWithSandboxCancellation(ctx, executePiCli, { cancelledMessage: "Pi execution was cancelled" });
+}
+
+async function executePiCli(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
   const executionTarget = readAdapterExecutionTarget({
@@ -398,25 +406,39 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, targetCommandEnv, {
-      installCommand: SANDBOX_INSTALL_COMMAND,
-      timeoutSec,
-    });
+    try {
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, targetCommandEnv, {
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        timeoutSec,
+      });
+
+      if (!executionTargetIsRemote) {
+        await ensurePiModelConfiguredAndAvailable({
+          model,
+          command,
+          cwd,
+          env: runtimeEnv,
+        });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await onLog("stderr", `[paperclip] Pi cannot start: ${reason}\n`);
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        provider,
+        model,
+        errorMessage: `Pi cannot start: ${reason}`,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      };
+    }
     const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
     let loggedEnv = buildInvocationEnvForLogs(env, {
       runtimeEnv,
       includeRuntimeKeys: ["HOME"],
       resolvedCommand,
     });
-
-    if (!executionTargetIsRemote) {
-      await ensurePiModelConfiguredAndAvailable({
-        model,
-        command,
-        cwd,
-        env: runtimeEnv,
-      });
-    }
 
     const extraArgs = (() => {
       const fromExtraArgs = asStringArray(config.extraArgs);
@@ -763,10 +785,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             return;
           }
 
-          stdoutBuffer += chunk;
-          const lines = stdoutBuffer.split("\n");
+          // The buffer never holds a newline, so only a chunk with one completes
+          // lines. Re-splitting the whole buffer per chunk was quadratic in line
+          // length: a multi-MiB tool result rescanned the buffer on every chunk.
+          const lastNewline = chunk.lastIndexOf("\n");
+          if (lastNewline === -1) {
+            stdoutBuffer += chunk;
+            return;
+          }
+          const lines = (stdoutBuffer + chunk.slice(0, lastNewline)).split("\n");
           // Keep the last (potentially incomplete) line in the buffer
-          stdoutBuffer = lines.pop() || "";
+          stdoutBuffer = chunk.slice(lastNewline + 1);
 
           for (const line of lines) {
             if (line) {

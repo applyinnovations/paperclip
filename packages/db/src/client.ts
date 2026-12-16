@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import postgres from "postgres";
+import { connectPostgres as postgres } from "./postgres-connection.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
@@ -31,7 +31,8 @@ type RegisteredPostgresClient = ReturnType<typeof postgres>;
  */
 function hostPortKey(url: string): string {
   const parsed = new URL(url);
-  return `${parsed.hostname}:${parsed.port || "5432"}`;
+  const host = parsed.searchParams.get("host") || parsed.hostname;
+  return `${host}:${parsed.port || "5432"}`;
 }
 
 /**
@@ -152,6 +153,13 @@ export interface DatabaseClientOptions {
   /** postgres.js `connect_timeout` in seconds (driver default: 30). */
   connectTimeoutSeconds?: number;
   /**
+   * Time in milliseconds that one connection attempt gives each address of the
+   * database host before it tries the next one (Node's
+   * `autoSelectFamilyAttemptTimeout`, default 250). The whole attempt is still
+   * bounded by `connectTimeoutSeconds`.
+   */
+  connectAttemptTimeoutMs?: number;
+  /**
    * postgres.js `max_lifetime` in seconds. Bounds how long one pooled
    * connection is reused before the client replaces it (driver default: a
    * random value between 30 and 60 minutes).
@@ -171,6 +179,12 @@ export interface DatabaseClientOptions {
   statementTimeoutMs?: number;
   dedicatedConnectionMax?: number;
   dedicatedConnectionWaitMs?: number;
+  /**
+   * PostgreSQL `jit` for this pool's sessions, sent as a startup parameter.
+   * `false` sends `jit=off`, `true` sends `jit=on`, unset leaves the server
+   * setting.
+   */
+  jit?: boolean;
 }
 
 /**
@@ -183,6 +197,27 @@ export interface DatabaseClientOptions {
 export const DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS = 60;
 /** `application_name` reported to PostgreSQL unless `DATABASE_APPLICATION_NAME` overrides it. */
 export const DEFAULT_DATABASE_APPLICATION_NAME = "paperclip";
+/**
+ * Each address of the database host gets this many milliseconds unless
+ * `DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS` says otherwise. Node's own default of
+ * 250 ms is shorter than the first SYN retransmission (1 s on Linux). When the
+ * host name also has AAAA records and this machine has no IPv6 route, the last
+ * address fails at once, so a connection failed after about 750 ms when one
+ * packet was dropped, long before `connect_timeout`. 2 s lets each address
+ * answer a retransmitted SYN.
+ */
+export const DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS = 2_000;
+
+/**
+ * PostgreSQL JIT stays off for Paperclip's sessions unless `DATABASE_JIT=true`.
+ * Paperclip's list and detail queries are wide, with many correlated
+ * sub-queries, so their planner cost passes the JIT thresholds even when they
+ * read a few thousand rows. The server then compiles each one with LLVM on
+ * every call: on a 3,400-issue company the default issue list took about 5 s
+ * with JIT and 0.25 s without (APP-2256). Short OLTP queries gain nothing from
+ * JIT in return.
+ */
+export const DEFAULT_DATABASE_JIT = false;
 
 function envBoolean(env: NodeJS.ProcessEnv, name: string): boolean | undefined {
   const value = env[name]?.trim().toLowerCase();
@@ -235,6 +270,8 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (idleTimeoutSeconds !== undefined) options.idleTimeoutSeconds = idleTimeoutSeconds;
   const connectTimeoutSeconds = envPositiveInteger(env, "DATABASE_CONNECT_TIMEOUT_SECONDS");
   if (connectTimeoutSeconds !== undefined) options.connectTimeoutSeconds = connectTimeoutSeconds;
+  const connectAttemptTimeoutMs = envPositiveInteger(env, "DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS");
+  if (connectAttemptTimeoutMs !== undefined) options.connectAttemptTimeoutMs = connectAttemptTimeoutMs;
   const maxLifetimeSeconds = envPositiveInteger(env, "DATABASE_MAX_LIFETIME_SECONDS");
   if (maxLifetimeSeconds !== undefined) options.maxLifetimeSeconds = maxLifetimeSeconds;
   const applicationName = envNonEmptyString(env, "DATABASE_APPLICATION_NAME");
@@ -243,21 +280,26 @@ export function databaseClientOptionsFromEnv(env: NodeJS.ProcessEnv = process.en
   if (dedicatedConnectionMax !== undefined) options.dedicatedConnectionMax = dedicatedConnectionMax;
   const dedicatedConnectionWaitMs = envPositiveInteger(env, "DATABASE_DEDICATED_CONNECTION_WAIT_MS");
   if (dedicatedConnectionWaitMs !== undefined) options.dedicatedConnectionWaitMs = dedicatedConnectionWaitMs;
+  const jit = envBoolean(env, "DATABASE_JIT");
+  if (jit !== undefined) options.jit = jit;
   return options;
 }
 
 /**
  * Fills in Paperclip's defaults for the options the caller left unset: idle
- * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, and the
- * pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`. Everything
- * else stays at the driver default. An explicit value (including
+ * connections are reaped after `DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS`, each
+ * address of the database host gets `DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS`,
+ * the pool identifies itself as `DEFAULT_DATABASE_APPLICATION_NAME`, and JIT is
+ * `DEFAULT_DATABASE_JIT`. Everything else stays at the driver default. An explicit value (including
  * `idleTimeoutSeconds: 0`) always wins over the default.
  */
 export function resolveDatabaseClientOptions(options: DatabaseClientOptions): DatabaseClientOptions {
   return {
     ...options,
     idleTimeoutSeconds: options.idleTimeoutSeconds ?? DEFAULT_DATABASE_IDLE_TIMEOUT_SECONDS,
+    connectAttemptTimeoutMs: options.connectAttemptTimeoutMs ?? DEFAULT_DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS,
     applicationName: options.applicationName ?? DEFAULT_DATABASE_APPLICATION_NAME,
+    jit: options.jit ?? DEFAULT_DATABASE_JIT,
   };
 }
 
@@ -267,10 +309,15 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
   if (options.maxConnections !== undefined) driverOptions.max = options.maxConnections;
   if (options.idleTimeoutSeconds !== undefined) driverOptions.idle_timeout = options.idleTimeoutSeconds;
   if (options.connectTimeoutSeconds !== undefined) driverOptions.connect_timeout = options.connectTimeoutSeconds;
+  // Read by the patched postgres.js connect (patches/postgres@3.4.9.patch).
+  if (options.connectAttemptTimeoutMs !== undefined) {
+    driverOptions.auto_select_family_attempt_timeout = options.connectAttemptTimeoutMs;
+  }
   if (options.maxLifetimeSeconds !== undefined) driverOptions.max_lifetime = options.maxLifetimeSeconds;
   const connection: Record<string, string> = {};
   if (options.applicationName !== undefined) connection.application_name = options.applicationName;
   if (options.statementTimeoutMs !== undefined) connection.statement_timeout = String(options.statementTimeoutMs);
+  if (options.jit !== undefined) connection.jit = options.jit ? "on" : "off";
   if (Object.keys(connection).length) driverOptions.connection = connection;
   return driverOptions;
 }
@@ -278,6 +325,11 @@ export function postgresJsOptions(options: DatabaseClientOptions): Record<string
 // A long advisory-lock transaction must not borrow the normal pool that its
 // work needs for progress writes. Keep connection configuration private to the
 // originating Db lifetime; callers receive neither URLs nor credentials.
+/** Default `application_name` for a dedicated connection whose caller did not
+ * name its subsystem. Callers should pass their own so `pg_stat_activity`
+ * shows which subsystem holds a lock connection. */
+export const DEFAULT_DEDICATED_DB_APPLICATION_NAME = "paperclip-dedicated-lock";
+const DEDICATED_APPLICATION_NAME_PATTERN = /^paperclip-[a-z0-9-]{1,53}$/;
 const ownedDatabaseListenerFactories = new WeakMap<object, () => Db>();
 
 export const DEDICATED_CONNECTION_IDLE_MAX = 4;
@@ -354,6 +406,10 @@ async function admitDedicatedConnection(set: DedicatedConnectionSet, nested: boo
   });
 }
 
+export function isInOpenTransaction(): boolean {
+  return Boolean(openTransactions.getStore()?.active);
+}
+
 export function afterTransactionCommit(callback: () => void): void {
   const open = openTransactions.getStore();
   if (open?.active) open.afterCommit.push(callback);
@@ -406,7 +462,7 @@ function markOpenTransactions(db: Db) {
 
 export const DRIVER_DEFAULT_POOL_MAX_CONNECTIONS = 10;
 export const PRIVATE_POOL_MAX_CONNECTIONS = {
-  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, checkpoint: 3, fileStorage: 2,
+  liveness: 2, legacyControllerLease: 1, controllerInstanceLease: 1, singleReplicaLease: 1, checkpoint: 3, fileStorage: 2,
 } as const;
 export const DATABASE_LISTENER_CONNECTIONS = 2;
 
@@ -451,7 +507,7 @@ export async function closeDedicatedDbConnections(db: Db, timeoutSeconds: number
   const set = dedicatedConnectionSets.get(db);
   if (!set) return;
   set.closed = true;
-  await endDedicatedConnections(set.idle.splice(0), timeoutSeconds);
+  await Promise.all([endDedicatedConnections(set.idle.splice(0), timeoutSeconds), closeSingleReplicaLeaseDb(db, timeoutSeconds)]);
 }
 
 export interface OwnedDatabaseListener {
@@ -469,27 +525,47 @@ export function createOwnedDatabaseListener(db: Db): OwnedDatabaseListener {
   };
 }
 
-export type DedicatedDbConnectionOptions = { admitWithoutWaiting?: boolean };
+export type DedicatedDbConnectionOptions = {
+  admitWithoutWaiting?: boolean;
+  /** Retire the checked-out connection on cancellation, including during session setup. */
+  signal?: AbortSignal;
+  /** `application_name` for the connection, `paperclip-<subsystem>`. */
+  applicationName?: string;
+};
 
 export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: Db) => Promise<T>,
   options: DedicatedDbConnectionOptions = {}): Promise<T> {
   const set = dedicatedConnectionSets.get(db);
   if (!set) throw new Error("dedicated_connection_requires_create_db");
+  const applicationName = options.applicationName ?? DEFAULT_DEDICATED_DB_APPLICATION_NAME;
+  if (!DEDICATED_APPLICATION_NAME_PATTERN.test(applicationName)) throw new Error("dedicated_connection_invalid_application_name");
   await admitDedicatedConnection(set, options.admitWithoutWaiting === true || holdsLiveDedicatedOrTransaction(set));
   const hold: DedicatedConnectionHold = { set, active: true };
   let dedicated: Db | undefined;
   let completed = false;
+  const retire = () => { void dedicated?.$client.end({ timeout: 0 }).catch(() => undefined); };
   try {
+    options.signal?.throwIfAborted();
     while (!dedicated && set.idle.length) {
       const candidate = set.idle.pop()!;
       if (!set.ended.has(candidate)) dedicated = candidate;
     }
     dedicated ??= set.create();
     const connection = dedicated;
+    options.signal?.addEventListener("abort", retire, { once: true });
+    // One pool serves multiple subsystems. Label the physical session for
+    // this checkout only, including time spent waiting for advisory locks.
+    const named = applicationName !== DEFAULT_DEDICATED_DB_APPLICATION_NAME;
+    if (named) await connection.$client`select set_config('application_name', ${applicationName}, false)`;
+    options.signal?.throwIfAborted();
     const result = await heldDedicatedConnections.run([...(heldDedicatedConnections.getStore() ?? []), hold], () => action(connection));
-    completed = true;
+    // An action may already have committed. Retire a session that cannot
+    // be reset without turning a successful action into a retryable failure.
+    completed = !named || (!set.ended.has(connection) && await connection.$client`reset application_name`
+      .then(() => true, () => false));
     return result;
   } finally {
+    options.signal?.removeEventListener("abort", retire);
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
@@ -534,6 +610,30 @@ export function controllerLeaseDb(db: Db): Db {
   const created = factory();
   controllerLeaseDbs.set(db, created);
   return created;
+}
+
+// Session locks must never move to another backend through idle or lifetime rotation.
+const writerFactories = new WeakMap<Db, (onclose: () => void) => Db>();
+const writers = new WeakMap<Db, { client: Db; onStop: () => void }>();
+
+export function singleReplicaLeaseDb(db: Db, onLost: () => void, onStop: () => void): Db {
+  const factory = writerFactories.get(db);
+  if (!factory || dedicatedConnectionSets.get(db)?.closed) throw new Error("single_replica_requires_open_db");
+  // PostgreSQL lets the same session acquire a lock recursively.
+  if (writers.has(db)) throw new Error("single_replica_session_already_open");
+  const client = factory(() => {
+    if (writers.get(db)?.client === client) onLost();
+  });
+  writers.set(db, { client, onStop });
+  return client;
+}
+
+export async function closeSingleReplicaLeaseDb(db: Db, timeoutSeconds: number) {
+  const writer = writers.get(db);
+  if (!writer) return;
+  writers.delete(db);
+  writer.onStop();
+  await writer.client.$client.end({ timeout: timeoutSeconds });
 }
 
 const controllerInstanceLeaseDbFactories = new WeakMap<object, (statementTimeoutMs: number | null) => Db>();
@@ -625,8 +725,9 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
   return createDbClient(url, resolved);
 }
 
-function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
-  const sql = postgres(url, postgresJsOptions(resolved));
+function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet,
+  onclose?: () => void) {
+  const sql = postgres(url, { ...postgresJsOptions(resolved), onclose });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
@@ -649,7 +750,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
     dedicatedConnectionSets.set(db, ownerSet);
   } else {
     const set: DedicatedConnectionSet = dedicatedConnectionSet(() => createDbClient(url, {
-      ...resolved, maxConnections: 1, applicationName: "paperclip-workspace-finalization-lock",
+      ...resolved, maxConnections: 1, applicationName: DEFAULT_DEDICATED_DB_APPLICATION_NAME,
     }, db, set), resolved);
     dedicatedConnectionSets.set(db, set);
     trackClientEnd(db, timeoutSeconds => closeDedicatedDbConnections(db, timeoutSeconds ?? 1));
@@ -663,6 +764,10 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   controllerLeaseDbFactories.set(db, () => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.legacyControllerLease, applicationName: "paperclip-legacy-controller-lease",
   }, db));
+  writerFactories.set(db, onclose => createDbClient(url, {
+    ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.singleReplicaLease, applicationName: "paperclip-single-replica",
+    idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
+  }, db, undefined, onclose));
   controllerInstanceLeaseDbFactories.set(db, statementTimeoutMs => createDbClient(url, {
     ...resolved, maxConnections: PRIVATE_POOL_MAX_CONNECTIONS.controllerInstanceLease, applicationName: "paperclip-controller-instance-lease",
     ...(statementTimeoutMs !== null ? { statementTimeoutMs } : {}),
@@ -926,6 +1031,13 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0511_simple_the_hunter.sql",
   "0512_stormy_the_hood.sql",
   "0513_closed_wither.sql",
+  "0516_exotic_spectrum.sql",
+  "0517_happy_luminals.sql",
+  "0519_serious_earthquake.sql",
+  "0520_fuzzy_rafael_vega.sql",
+  "0521_clear_gargoyle.sql",
+  "0522_shallow_luke_cage.sql",
+  "0524_tired_morbius.sql",
 ]);
 
 async function applyPendingMigrationsManually(

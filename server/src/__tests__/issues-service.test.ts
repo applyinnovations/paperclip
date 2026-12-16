@@ -39,6 +39,14 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import type { IssueBlockerAttention, IssueRelationIssueSummary } from "@paperclipai/shared";
+import { listPendingExecutionStageApprovalIssueIds } from "../services/execution-stage-approvals.js";
+import {
+  applyIssueExecutionPolicyTransition,
+  completionReviewStageEntry,
+  normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
+  withRecordedExecutionDecision,
+} from "../services/issue-execution-policy.js";
 import { instanceSettingsService } from "../services/instance-settings.ts";
 import {
   clampIssueListLimit,
@@ -46,7 +54,9 @@ import {
   MAX_CHILD_ISSUES_CREATED_BY_HELPER,
   ISSUE_LIST_MAX_LIMIT,
   issueService,
+  listUnfinalizedExecutionWorkspaceIds,
   readIssueCommentRunLogText,
+  runWorkspaceIsFinalized,
 } from "../services/issues.ts";
 import { getRunLogStore } from "../services/run-log-store.js";
 import * as nativeRunLogRecovery from "../services/native-runtime/native-run-log-recovery.js";
@@ -661,6 +671,160 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     expect(rejected?.status === "rejected" && rejected.reason)
       .toMatchObject({ status: 409, details: { code: "issue_status_version_changed" } });
     expect(await svc.getById(issueId)).toMatchObject({ status: "todo", statusVersion: original.statusVersion + 1 });
+  });
+
+  it.each(["in_progress", "todo", "checkout"])("restarts code review after withdrawing a Board card via %s", async (status) => {
+    const companyId = randomUUID();
+    const reviewer = randomUUID();
+    const resolver = randomUUID();
+    const board = "board-approver";
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, reviewer);
+    await seedCodexCoder(db, companyId, resolver);
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: board, status: "active", membershipRole: "member",
+    });
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [
+        { type: "review", requireReviewedSha: true, participants: [{ type: "agent", agentId: reviewer }] },
+        { type: "approval", participants: [{ type: "user", userId: board }] },
+      ],
+    })!;
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Rebase a reviewed PR", status: "in_progress", executionPolicy: { ...policy },
+    }).returning();
+    const boardQueue = () => listPendingExecutionStageApprovalIssueIds(db, companyId);
+    const submit = async (agentId: string) => {
+      const entry = completionReviewStageEntry((await svc.getById(issue.id))!, agentId);
+      if (entry.kind !== "starts") throw new Error(`Expected review entry, got ${entry.kind}`);
+      return (await svc.update(issue.id, entry.patch))!;
+    };
+    const approveHead = async (review: typeof issue, sha: string) => {
+      const result = applyIssueExecutionPolicyTransition({
+        issue: review, policy, requestedAssigneePatch: {}, actor: { agentId: reviewer },
+        decision: "approve", commentBody: `Reviewed-SHA: ${sha}`,
+      });
+      expect(result.decision?.outcome).toBe("approved");
+      const state = parseIssueExecutionState(result.patch.executionState)!;
+      return (await svc.update(issue.id, {
+        ...result.patch,
+        executionState: { ...withRecordedExecutionDecision(state, randomUUID()) },
+      }))!;
+    };
+
+    const initial = await submit(randomUUID());
+    const approved = await approveHead(initial, "a".repeat(40));
+    expect(approved.executionState).toMatchObject({
+      status: "pending", currentStageIndex: 1, completedStageIds: [policy.stages[0].id],
+    });
+    expect(await boardQueue()).toEqual([issue.id]);
+
+    // The plugin supplies only the work status and the replacement executor.
+    const withdrawn = status === "checkout"
+      ? await svc.checkout(issue.id, resolver, ["in_review"], null)
+      : await svc.update(issue.id, { status, assigneeUserId: null, assigneeAgentId: resolver });
+    expect(withdrawn?.executionState).toBeNull();
+    expect(await boardQueue()).toEqual([]);
+    const resubmitted = await submit(resolver);
+    expect(resubmitted).toMatchObject({
+      status: "in_review", assigneeAgentId: reviewer, assigneeUserId: null,
+      executionState: {
+        status: "pending", currentStageIndex: 0, currentStageType: "review", currentStageId: policy.stages[0].id,
+        currentParticipant: { agentId: reviewer }, returnAssignee: { agentId: resolver },
+        completedStageIds: [], cycleDecisionIds: [],
+      },
+    });
+    expect(await boardQueue()).toHaveLength(0);
+    await approveHead(resubmitted, "b".repeat(40));
+    expect(await boardQueue()).toEqual([issue.id]);
+  });
+
+  it("serializes fenced execution stage decisions under the task lock", async () => {
+    const companyId = randomUUID();
+    await seedIssueCompany(db, companyId);
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: "approver-1", status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: "approver-2", status: "active", membershipRole: "member" },
+    ]);
+    const issueId = randomUUID();
+    const stage1Id = randomUUID();
+    const stage2Id = randomUUID();
+    const attempt1Id = randomUUID();
+    const attempt2Id = randomUUID();
+    const pendingStage1 = {
+      status: "pending" as const,
+      currentStageId: stage1Id,
+      currentStageAttemptId: attempt1Id,
+      currentStageIndex: 0,
+      currentStageType: "approval" as const,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-1" },
+      returnAssignee: null,
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    const pendingStage2 = {
+      ...pendingStage1,
+      currentStageId: stage2Id,
+      currentStageAttemptId: attempt2Id,
+      currentStageIndex: 1,
+      currentParticipant: { type: "user" as const, agentId: null, userId: "approver-2" },
+      completedStageIds: [stage1Id],
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Human approval stage lock test",
+      status: "in_review",
+      assigneeUserId: "approver-1",
+      executionState: pendingStage1,
+    });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "wrong-user",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_participant_mismatch" } });
+
+    await expect(
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt2Id,
+        actorUserId: "approver-1",
+      }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "execution_stage_changed" } });
+
+    const results = await Promise.allSettled([
+      svc.update(issueId, {
+        status: "in_review",
+        assigneeUserId: "approver-2",
+        executionState: pendingStage2,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+      svc.update(issueId, {
+        status: "done",
+        executionState: null,
+        expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+        actorUserId: "approver-1",
+      }),
+    ]);
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected?.status === "rejected" && rejected.reason).toMatchObject({
+      status: 409,
+      details: { code: "execution_stage_changed" },
+    });
   });
 
   it("rejects guarded writes outside backlog promotion without changing the task", async () => {
@@ -4886,6 +5050,71 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
       expect(listed?.blockerAttention?.pendingFinalizeBlockerIssueIds ?? []).toEqual(ready ? [] : [f.blockerId]);
     },
   );
+
+  it("orders blocker operations with equal start times by creation", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.003Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: false,
+      pendingFinalizeBlockerIssueIds: [f.blockerId],
+    });
+  });
+
+  it("clears a blocker operation with a foreign finalize created later at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.foreignIssueId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(svc.getDependencyReadiness(f.dependentId)).resolves.toMatchObject({
+      isDependencyReady: true,
+      pendingFinalizeBlockerIssueIds: [],
+    });
+  });
+
+  it("lists a workspace as unfinalized when an operation is created after its finalize at the same start time", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "workspace_finalize", status: "succeeded", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      issueId: f.blockerId, phase: "worktree_prepare", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    expect([...await listUnfinalizedExecutionWorkspaceIds(db, f.companyId, [f.executionWorkspaceId])])
+      .toEqual([f.executionWorkspaceId]);
+  });
+
+  it("uses the last created finalize of a run when finalize start times are equal", async () => {
+    const f = await seedSharedWorkspaceDependency();
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.assigneeAgentId, status: "running" });
+    const startedAt = new Date("2026-05-23T22:00:00.000Z");
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "failed", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.001Z") });
+    await db.insert(workspaceOperations).values({ companyId: f.companyId, executionWorkspaceId: f.executionWorkspaceId,
+      heartbeatRunId: runId, phase: "workspace_finalize", status: "running", startedAt,
+      createdAt: new Date("2026-05-23T22:00:00.002Z") });
+    await expect(runWorkspaceIsFinalized(db, f.companyId, f.executionWorkspaceId, runId)).resolves.toBe(false);
+  });
 
   it("reports dependency readiness for blocked issue chains", async () => {
     const companyId = randomUUID();

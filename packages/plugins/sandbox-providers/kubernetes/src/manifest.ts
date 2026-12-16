@@ -1,7 +1,8 @@
 import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+import { DEFAULT_POD_START_TIMEOUT_SEC } from "./acquire-deadline.js";
 
 const PLUGIN_ID = "paperclip.kubernetes-sandbox-provider";
-const PLUGIN_VERSION = "0.1.0-alpha.2";
+const PLUGIN_VERSION = "0.1.0-alpha.4";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -19,7 +20,9 @@ const manifest: PaperclipPluginManifestV1 = {
   environmentDrivers: [
     {
       driverKey: "kubernetes",
+      creationOperationVersion: 1,
       kind: "sandbox_provider",
+      defaultAcquireTimeoutMs: DEFAULT_POD_START_TIMEOUT_SEC * 1000,
       displayName: "Kubernetes",
       description:
         "Dispatches agent runs in per-tenant Kubernetes namespaces. Default backend (sandbox-cr, alpha) uses kubernetes-sigs/agent-sandbox for multi-command exec; fallback backend (job) uses stable batch/v1 Job for clusters without agent-sandbox installed.",
@@ -76,8 +79,32 @@ const manifest: PaperclipPluginManifestV1 = {
           },
           egressMode: {
             type: "string",
-            enum: ["standard", "cilium"],
-            description: "Network policy mode. `cilium` enables FQDN-based egress filtering via CiliumNetworkPolicy.",
+            enum: ["standard", "cilium", "proxy"],
+            description:
+              "Egress mode. `standard` is NetworkPolicy only (CIDR-only) and refuses new sandboxes when a hostname list is configured, because it can't enforce one. `cilium` uses CiliumNetworkPolicy toFQDNs. `proxy` sends sandbox HTTP(S) through the egress proxy in `egressProxy`.",
+          },
+          egressProxy: {
+            type: "object",
+            description: "Required when egressMode is `proxy`.",
+            properties: {
+              url: {
+                type: "string",
+                description: "Egress proxy URL as sandboxes reach it, e.g. http://paperclip-egress-proxy.paperclip.svc:3128. Set as HTTPS_PROXY/HTTP_PROXY.",
+              },
+              enforcement: {
+                type: "string",
+                enum: ["observe", "enforce"],
+                description:
+                  "`observe`: the proxy only logs hostnames; the hostname list is NOT enforced. `enforce`: the proxy denies hosts outside its allowlist.",
+              },
+              noProxy: {
+                type: "array",
+                items: { type: "string" },
+                description:
+                  "Extra NO_PROXY entries. localhost, 127.0.0.1, ::1, paperclip-server, paperclip-server:3100, .svc and .cluster.local are always included.",
+              },
+            },
+            required: ["url", "enforcement"],
           },
           runtimeClassName: {
             type: "string",
@@ -95,10 +122,18 @@ const manifest: PaperclipPluginManifestV1 = {
             minimum: 0,
             description: "Seconds after a Job completes before it is garbage-collected (default: 900).",
           },
+          timeoutMs: {
+            type: "integer",
+            minimum: 1,
+            maximum: 86_400_000,
+            description:
+              "Optional host RPC budget in milliseconds before transport overhead. Lease acquisition defaults to the 300-second pod startup budget.",
+          },
           podActivityDeadlineSec: {
             type: "integer",
             minimum: 1,
-            description: "Hard ceiling on a single run's wall-clock time (default: 3600).",
+            description:
+              "Sandbox backend: how long a Sandbox outlives its last activity; its shutdown time is renewed while the lease is in use. Job backend: hard ceiling on a run's wall-clock time (default: 3600).",
           },
           podTerminationGraceSec: {
             type: "integer",

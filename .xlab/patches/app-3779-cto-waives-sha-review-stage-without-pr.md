@@ -17,7 +17,11 @@
 | `server/src/services/execution-policy-stage-waiver.ts` | fork-only | Every CTO waiver condition (SHA review and agent-added Board approval) |
 | `server/src/services/issue-execution-policy-guards.ts` | fork-only | `assertAgentBoardApprovalStagesAllowed` and `assertAgentExecutionPolicyStagesNotRemoved` with `stageWaiver` |
 | `server/src/services/issue-linked-pull-requests.ts` | fork-only (APP-1750) | `findIssueAttachedPullRequests` shares the work-product and plugin-entity queries |
-| `server/src/routes/issues.ts` | upstream | Provenance stamping and guard calls on create/PATCH and locked transaction; enriched waiver activity payload |
+| `server/src/routes/issues.ts` | upstream | Provenance stamping, Board approval guard, narrow Board-stage carve-out for upstream `#17503` stage-removal lock, and enriched waiver activity payload |
 | `server/src/services/plugin-host-services.ts` | upstream | Stamps `addedBy: { type: "plugin", id: pluginId }` on plugin issue create/update |
 | `docs/api/issues.md`, `docs/guides/execution-policy.md` | upstream | Documents `addedBy`, `boardDecisionRef`, 422 codes, and CTO stage removal |
 | `server/src/__tests__/execution-policy-stage-waiver.test.ts` | fork-only test file | APP-2339 and APP-4682 guard, provenance, plugin, default-policy, and CTO waiver coverage |
+
+## Checkpoint `83655e086ff5` review (APP-5370)
+
+Upstream `#17503` (`bfbe2e3a7f`, *fix(issues): refuse execution policy stage removal by non-board actors*) added a `403 { code: "execution_stage_removal_locked" }` guard in `server/src/routes/issues.ts` for non-board `PATCH`es that remove existing stage IDs. Review stage removals continue to hit `execution_stage_removal_locked` (while `app-3751` in-place `requireReviewedSha` relaxation remains active; APP-6451 tracks dropping the shadowed APP-3779 SHA-review removal branch). For APP-4682, when an agent removes only unsatisfied Board `approval` stages (user participants), the lock defers to `assertAgentExecutionPolicyStagesNotRemoved` so the company CTO may remove misrouted `addedBy.type === "agent"` stages without `boardDecisionRef` (and satisfied or non-waived removals still fail closed with `403 execution_stage_removal_locked`).

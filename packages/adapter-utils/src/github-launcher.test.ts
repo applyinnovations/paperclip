@@ -255,6 +255,117 @@ process.exit(result.status ?? 98);
     status = "absent";
     expect(JSON.parse((await gh("repo", "create", "demo")).stdout)).toEqual({ args: ["repo", "create", "demo"], token: null });
   });
+  it("refuses branch updates through the GitHub API without calling GitHub, and lets other API use through", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-branch-updates-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), realBin = path.join(root, "real"), calls = path.join(root, "calls");
+    await mkdir(bin); await mkdir(realBin);
+    await writeFile(path.join(bin, "gh"), githubLauncherSource(), { mode: 0o700 });
+    await writeFile(path.join(realBin, "gh"), `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(calls)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+process.stdout.write(JSON.stringify({ token: process.env.GH_TOKEN ?? null }));
+`, { mode: 0o700 });
+    const file = async (name: string, contents: string) => { await writeFile(path.join(root, name), contents); return name; };
+    const queryFile = await file("update.graphql", "mutation($id: ID!) { updatePullRequestBranch(input: {pullRequestId: $id}) { clientMutationId } }");
+    const inputFile = await file("merge.json", JSON.stringify({ query: "\nmutation {\n  mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"dev\"}) { clientMutationId }\n}" }));
+    const createHeadFile = await file("create-head.json", JSON.stringify({ query: "mutation($input: CreateRefInput!) { createRef(input: $input) { clientMutationId } }",
+      variables: { input: { repositoryId: "R", name: "refs/heads/feature", oid: "abc" } } }));
+    const createTagFile = await file("create-tag.json", JSON.stringify({ query: "mutation($input: CreateRefInput!) { createRef(input: $input) { clientMutationId } }",
+      variables: { input: { repositoryId: "R", name: "refs/tags/v1", oid: "abc" } } }));
+    const readQueryFile = await file("read.json", JSON.stringify({ query: "query { viewer { login } }" }));
+    const headRefFile = await file("head-ref.json", JSON.stringify({ ref: "refs/heads/feature", sha: "abc" }));
+    const tagRefFile = await file("tag-ref.json", JSON.stringify({ ref: "refs/tags/v1", sha: "abc" }));
+    let status = "available";
+    const server = createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status, env: { GH_TOKEN: "managed-token" } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      PATH: `${bin}:${realBin}:${process.env.PATH}` };
+    const gh = (...args: string[]) => exec(path.join(bin, "gh"), args, { cwd: root, env });
+    const ghCalls = async () => (await readFile(calls, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+    const refused = [
+      ["pr", "update-branch", "12"],
+      ["pr", "update-branch", "12", "--rebase"],
+      ["pr", "-R", "octo/tools", "update-branch", "12"],
+      ["repo", "sync"],
+      ["repo", "sync", "octo/tools", "--branch", "main"],
+      ["api", "-X", "PUT", "repos/octo/tools/pulls/12/update-branch"],
+      ["api", "-X", "put", "repos/octo/tools/pulls/12/update-branch"],
+      ["api", "-XPUT", "/repos/octo/tools/pulls/12/update-branch"],
+      ["api", "--method=put", "https://api.github.com/repos/Octo/Tools/pulls/12/Update-Branch"],
+      ["api", "--method", "PUT", "/repos/{owner}/{repo}/pulls/12/update-branch?x=1"],
+      ["api", "repos/octo/tools/merges", "-f", "base=main", "-f", "head=dev"],
+      ["api", "-X", "POST", "/repos/octo/tools/merge-upstream", "-f", "branch=main"],
+      ["api", "repos/octo/tools/git/refs", "-f", "ref=refs/heads/feature", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/git/refs", "--input", headRefFile],
+      ["api", "--method=PATCH", "repos/octo/tools/git/refs/heads/feature", "-f", "sha=abc"],
+      ["api", "-X", "patch", "https://api.github.com/repos/octo/tools/git/refs/heads/team/feature", "-F", "force=true"],
+      ["api", "-X", "PUT", "repos/octo/tools/contents/docs/readme.md", "-f", "message=x", "-f", "content=eA=="],
+      ["api", "repos/octo/tools/contents/docs/readme.md", "--method", "DELETE", "-f", "sha=abc"],
+      ["api", "graphql", "-f", "query=mutation { updatePullRequestBranch(input: {pullRequestId: \"P\"}) { clientMutationId } }"],
+      ["api", "graphql", "-F", `query=@${queryFile}`, "-f", "id=P"],
+      ["api", "graphql", "--input", inputFile],
+      ["api", "/graphql", "-f", "query=mutation { createCommitOnBranch(input: {}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation($id: ID!) { updateRef(input: {refId: $id, oid: \"abc\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation($u: [RefUpdate!]!) { updateRefs(input: {repositoryId: \"R\", refUpdates: $u}) { clientMutationId } }",
+        "-f", "u[][name]=refs/heads/feature"],
+      ["api", "graphql", "--input", createHeadFile],
+      ["api", "graphql", "-f", "query=mutation M($x: MergeBranchInput! = {base: \"main\"}) { merged: mergeBranch(input: $x) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation { ...F } fragment F on Mutation { createCommitOnBranch(input: {}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation Create($name: String! = \"refs/heads/feature\") { createRef(input: {repositoryId: \"R\", name: $name, oid: \"abc\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation Create($in: CreateRefInput! = {repositoryId: \"R\", name: \"refs/heads/feature\", oid: \"abc\"}) { createRef(input: $in) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation query { mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"feature\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation subscription { mergeBranch(input: {repositoryId: \"R\", base: \"main\", head: \"feature\"}) { clientMutationId } }"],
+      ["api", "graphql", "-f", "query=mutation mutation { updatePullRequestBranch(input: {pullRequestId: \"P\"}) { clientMutationId } }"],
+    ];
+    for (const args of refused) {
+      const failure = await gh(...args).catch((error: { code?: number; stdout?: string; stderr?: string }) => error);
+      expect(failure, args.join(" ")).toMatchObject({ code: 1, stdout: "" });
+      expect(failure.stderr, args.join(" ")).toContain("branch updates through the GitHub API are not attributed to this run");
+      expect(failure.stderr).toContain("git merge origin/<base> or rebase, then git push");
+      expect(failure.stderr).not.toContain("managed-token");
+    }
+    expect(await ghCalls()).toBe(0);
+    const allowed = [
+      ["api", "-X", "DELETE", "repos/octo/tools/git/refs/heads/feature"],
+      ["api", "--method=delete", "/repos/octo/tools/git/refs/heads/feature"],
+      ["api", "repos/octo/tools/git/refs", "-f", "ref=refs/tags/v1", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/git/refs", "--input", tagRefFile],
+      ["api", "-X", "PATCH", "repos/octo/tools/git/refs/tags/v1", "-f", "sha=abc"],
+      ["api", "repos/octo/tools/commits/abc/comments", "-f", "body=Looks good"],
+      ["api", "repos/octo/tools/pulls/12"],
+      ["api", "repos/octo/tools/contents/docs/readme.md"],
+      ["api", "repos/octo/tools/git/refs/heads/feature"],
+      ["api", "graphql", "-f", "query=query { viewer { login } }"],
+      ["api", "graphql", "--input", readQueryFile],
+      ["api", "graphql", "--input", createTagFile],
+      ["api", "graphql", "--input", "-"],
+      // Mutation names in strings, comments, aliases or variable values are reads, not calls.
+      ["api", "graphql", "-f", "query=query { repository(owner: \"octo\", name: \"tools\") { ref(qualifiedName: \"refs/heads/updateRef\") { name } } }"],
+      ["api", "graphql", "-f", "query=query { viewer { login } }", "-f", "branch=refs/heads/createCommitOnBranch"],
+      ["api", "graphql", "-f", "query=query mergeBranch { viewer { updateRef: login } } # mutation { updatePullRequestBranch }"],
+      ["api", "graphql", "-f", "query=mutation { addComment(input: {subjectId: \"S\", body: \"mergeBranch refs/heads/x\"}) { clientMutationId } }"],
+      // Operation names are names, not operation types; tag refs in variable defaults stay allowed.
+      ["api", "graphql", "-f", "query=query mutation { viewer { login } }"],
+      ["api", "graphql", "-f", "query=query Q($b: String = \"refs/heads/main\") { viewer { login } }"],
+      ["api", "graphql", "-f", "query=mutation Tag($name: String! = \"refs/tags/v1\") { createRef(input: {repositoryId: \"R\", name: $name, oid: \"abc\"}) { clientMutationId } }"],
+      ["pr", "merge", "12", "--squash"],
+      ["pr", "view", "12"],
+      ["pr", "update-branch", "--help"],
+    ];
+    for (const args of allowed) {
+      expect(JSON.parse((await gh(...args)).stdout), args.join(" ")).toEqual({ token: "managed-token" });
+    }
+    expect(await ghCalls()).toBe(allowed.length);
+    // Without a connection the launcher has no attribution to protect; gh runs unchanged.
+    status = "absent";
+    expect(JSON.parse((await gh("pr", "update-branch", "12")).stdout)).toEqual({ token: null });
+    expect(await ghCalls()).toBe(allowed.length + 1);
+  }, 60_000);
   it.each(["before-write", "partial-write"])("keeps Git and managed credentials available after a %s failure", async (failure) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-default-write-failure-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -596,7 +707,7 @@ describe("managed push provenance reports", () => {
     JSON.stringify({ event: "child_exit", sid: "S0", child_id: 0, code: 0 }),
   ].join("\n") + "\n";
 
-  async function fixture(options: { trace?: string; status?: number; brokerStatus?: number } = {}) {
+  async function fixture(options: { trace?: string; status?: number; brokerStatus?: number; brokerStatuses?: number[] } = {}) {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-push-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const bin = path.join(root, "managed"), real = path.join(root, "real"), seenEnv = path.join(root, "env.json");
@@ -617,7 +728,7 @@ process.exit(${options.status ?? 0});
       req.on("end", () => {
         if (req.url === "/runtime-tools/github/push-attempts") {
           reports.push({ headers: { capability: req.headers["x-paperclip-github-capability"] }, body: JSON.parse(body) });
-          res.writeHead(options.brokerStatus ?? 200, { "content-type": "application/json" });
+          res.writeHead(options.brokerStatuses?.[reports.length - 1] ?? options.brokerStatus ?? 200, { "content-type": "application/json" });
           res.end(JSON.stringify({ recorded: 1 }));
           return;
         }
@@ -628,7 +739,7 @@ process.exit(${options.status ?? 0});
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
     const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "run-capability" }),
-      GH_CONFIG_DIR: path.join(root, "config"), PATH: `${bin}${path.delimiter}${real}${path.delimiter}${process.env.PATH}` };
+      GH_CONFIG_DIR: path.join(root, "config"), PAPERCLIP_GITHUB_PUSH_REPORT_BACKOFF_MS: "1", PAPERCLIP_API_URL: "", PATH: `${bin}${path.delimiter}${real}${path.delimiter}${process.env.PATH}` };
     const run = (args: string[]) => exec(path.join(bin, "git"), args, { env, cwd: root });
     const tracedWith = async () => JSON.parse(await readFile(seenEnv, "utf8")) as { packet: string | null; trace2: string | null };
     return { run, reports, tracedWith, root };
@@ -864,6 +975,21 @@ process.exit(${options.status ?? 0});
     const result = await rejected.run(["push", "origin", "main"]);
     expect(result.stderr).toContain("push provenance not recorded (rejected_403)");
     expect(rejected.reports).toHaveLength(1);
+  });
+
+  it("retries the report with backoff while the control plane is unhealthy, so a short outage loses nothing (APP-3026)", async () => {
+    const recovering = await fixture({ brokerStatuses: [500, 503, 429] });
+    const result = await recovering.run(["push", "origin", "main"]);
+    expect(recovering.reports).toHaveLength(4);
+    expect(new Set(recovering.reports.map((report) => JSON.stringify(report.body))).size).toBe(1);
+    expect(result.stderr).toContain("GitHub push provenance report failed (rejected_500); retrying in");
+    expect(result.stderr).not.toContain("not recorded");
+
+    const down = await fixture({ brokerStatus: 500 });
+    const gaveUp = await down.run(["push", "origin", "main"]);
+    // One first try and six backoff rounds (about a minute at the default unit), then the push still succeeds.
+    expect(down.reports).toHaveLength(7);
+    expect(gaveUp.stderr).toContain("push provenance not recorded (rejected_500)");
   });
 });
 

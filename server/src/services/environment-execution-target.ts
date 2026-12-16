@@ -8,6 +8,7 @@ import {
   type SandboxLeaseAcquisition,
 } from "@paperclipai/adapter-utils/execution-target";
 import type { DuplexObservabilityRecorder } from "@paperclipai/adapter-utils/duplex-observability";
+import { resolveSandboxPodShutdownAt } from "@paperclipai/adapter-utils/sandbox-pod-shutdown";
 import {
   clampSpanLabel,
   getActiveStepContext,
@@ -21,6 +22,7 @@ import { resolveEnvironmentDriverConfigForRuntime } from "./environment-config.j
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
 import { kubernetesApiUnavailableErrorFromResult } from "./kubernetes-api-unavailable-error.js";
+import { sandboxLostProcessResultEvidence } from "./sandbox-lost.js";
 
 export const DEFAULT_SANDBOX_REMOTE_CWD = "/tmp";
 
@@ -444,6 +446,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       environmentId: input.environment.id ?? null,
       leaseId: input.leaseId ?? null,
       timeoutMs,
+      podShutdownAt: resolveSandboxPodShutdownAt(input.lease?.expiresAt ?? null, input.leaseMetadata),
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
@@ -631,20 +634,23 @@ export async function resolveEnvironmentExecutionTarget(input: {
                 // still propagates to the caller (control flow is unchanged),
                 // but the span already carries the successful outcome, so a log
                 // failure never marks the execution failed.
+                const sandboxLost = sandboxLostProcessResultEvidence(result);
+                const finalStderr = sandboxLost?.stderrNote ? `${result.stderr ?? ""}${sandboxLost.stderrNote}` : result.stderr;
                 const stdoutSuffix = undeliveredSuffix(deliveredStdout, result.stdout ?? "");
                 if (stdoutSuffix) await commandInput.onLog?.("stdout", stdoutSuffix);
-                const stderrSuffix = undeliveredSuffix(deliveredStderr, result.stderr ?? "");
+                const stderrSuffix = undeliveredSuffix(deliveredStderr, finalStderr ?? "");
                 if (stderrSuffix) await commandInput.onLog?.("stderr", stderrSuffix);
                 return {
                   exitCode: result.exitCode,
                   signal: result.signal ?? null,
                   timedOut: result.timedOut,
                   stdout: result.stdout,
-                  stderr: result.stderr,
+                  stderr: finalStderr,
                   pid: null,
                   startedAt,
                   finishedAt,
                   durationMs,
+                  ...(sandboxLost ? { errorCode: sandboxLost.errorCode } : {}),
                 };
               } finally {
                 if (span) {

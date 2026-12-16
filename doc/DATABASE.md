@@ -36,7 +36,23 @@ This mode is ideal for local development and one-command installs.
 
 Docker note: the Docker quickstart image also uses embedded PostgreSQL by default. Persist `/paperclip` to keep DB state across container restarts (see `doc/DOCKER.md`).
 
-## 2. Local PostgreSQL (Docker)
+## 2. Local PostgreSQL
+
+### Unix sockets
+
+For a local PostgreSQL service with Unix sockets, set the socket directory in
+the connection URI's `host` query parameter:
+
+```sh
+export DATABASE_URL='postgresql://paperclip@localhost:5432/paperclip?host=/run/postgresql'
+```
+
+The query parameter selects the socket directory instead of the URI hostname.
+Percent-encoded paths, such as `host=%2Frun%2Fpostgresql`, also work. PostgreSQL's
+local authentication rules still apply. Application connections, migrations,
+database backups, and restores use the same socket setting.
+
+### Docker
 
 For a full PostgreSQL server locally, use the included Docker Compose setup:
 
@@ -133,6 +149,7 @@ DATABASE_PREPARED_STATEMENTS=false   # use false when the pooler does not suppor
 DATABASE_POOL_MAX=25                 # connection pool size; default: 10
 DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 60 (0 = keep open)
 DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
+DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000  # time for each address of the host before the next; default: 2000
 DATABASE_MAX_LIFETIME_SECONDS=1800   # recycle a pooled connection after this long; default: 30-60 min (random)
 DATABASE_APPLICATION_NAME=paperclip  # application_name in pg_stat_activity; default for the server's main pool: paperclip:<boot id>
 ```
@@ -183,10 +200,21 @@ pool settings):
 | Source | Connections |
 | --- | --- |
 | Main pool | `DATABASE_POOL_MAX` (driver default 10) |
-| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2 | 9 |
+| Private pools: controller lease 2, legacy controller lease 1, controller-instance lease 1, runner checkpoint 3, file storage 2, optional single-replica writer 1 | 10 |
 | Notification listeners: plugin lifecycle 1, deployment notifications 1 | 2 |
 | Dedicated clients: 2 x `DATABASE_DEDICATED_CONNECTION_MAX` in use (one nested client per holder) + 4 idle | 52 with the default limit |
-| Total with defaults | 73 |
+| Total with defaults | 73 (74 with the optional writer) |
+
+Set `PAPERCLIP_SINGLE_REPLICA=true` only when the platform stops the old
+container and all copyback children before starting its replacement, with
+exclusive workspace storage. Stop all old writers before first enabling it.
+Every writer must use the same database and a direct or session-pinned
+PostgreSQL connection. Transaction pooling cannot preserve the session lock.
+The server keeps one connection open even while idle, which can prevent
+database suspension. It exits on session loss. Startup waits up to
+`PAPERCLIP_SINGLE_REPLICA_LOCK_TIMEOUT_MS` (default 30000) for the previous
+lock to clear before refusing to start. The new boot can resume interrupted
+copyback from older boots, including receipts saved before epochs were added.
 
 A separate `DATABASE_MIGRATION_URL` adds a second owner with its own pools.
 Admission over the limit after the wait bound can exceed this total.

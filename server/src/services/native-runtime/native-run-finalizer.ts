@@ -6,7 +6,7 @@ import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notificat
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
-import { projectCommittedRun, recoveredExecutionFailureMetadata, settleNativeTerminalWake } from "./native-run-projection.js";
+import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { notifyRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
@@ -23,7 +23,7 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.js";
-import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
+import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
@@ -45,7 +45,7 @@ import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { conversationNativeDecision, isConversation, settleConversationTurnForRun } from "../agent-conversations.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
-import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
+import { COMPLETION_REVIEW_STAGE_REASON, completionReviewStageEntry, finalStageApprovalOutcome, parseIssueExecutionState } from "../issue-execution-policy.js";
 import { randomUUID } from "node:crypto";
 import { preserveNativeWorkspaceExportLease } from "./native-workspace-export-resume.js";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
@@ -57,7 +57,6 @@ import {
   heartbeatRuns,
   heartbeatRunEvents,
   issueComments,
-  issueExecutionDecisions,
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
@@ -72,12 +71,12 @@ import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/
 import {
   arbitrateNativeStatus,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  ownsNativeTaskCompletion,
   supersedeHandedOffDecision,
   supersedeStaleOwnerCompletion,
   type NativeAuthoritativeIssueStatus,
   gateDoneOnConfiguredReview,
 } from "./status-arbiter.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
 import {
   commitNativeStatusDecision,
@@ -181,28 +180,8 @@ export function resolveNativeFinalizerStatus(
 
 export { pendingNativeGovernance } from "./native-governance.js";
 
-/**
- * Whether this run recorded the approval that completed the issue's final
- * execution-policy stage. Read from the saved decision row, never from the
- * model's report.
- */
-export async function executionStageApprovedByRun(
-  db: Db,
-  run: { id: string; companyId: string; agentId: string },
-  issue: { id: string; executionState: unknown },
-): Promise<boolean> {
-  const state = record(issue.executionState);
-  if (state.status !== "completed" || state.lastDecisionOutcome !== "approved" || typeof state.lastDecisionId !== "string") return false;
-  const [decision] = await db.select({ id: issueExecutionDecisions.id }).from(issueExecutionDecisions).where(and(
-    eq(issueExecutionDecisions.id, state.lastDecisionId),
-    eq(issueExecutionDecisions.companyId, run.companyId),
-    eq(issueExecutionDecisions.issueId, issue.id),
-    eq(issueExecutionDecisions.outcome, "approved"),
-    eq(issueExecutionDecisions.actorAgentId, run.agentId),
-    eq(issueExecutionDecisions.createdByRunId, run.id),
-  )).limit(1);
-  return Boolean(decision);
-}
+export { executionStageApprovedByRun } from "./execution-stage-approval.js";
+import { executionStageApprovedByRun, executionStageDecisionByRun } from "./execution-stage-approval.js";
 
 async function acceptedInteractionFromRun(input: {
   db: Db;
@@ -322,7 +301,7 @@ async function claimCoordinator(input: {
  */
 export function readWorkspaceFailureCause(value: unknown): string | null {
   return typeof value === "string" && value.length <= 1024
-    && /^(?:remote_workspace|native_post_result)_[a-z_]+(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
+    && /^(?:(?:remote_workspace|native_post_result)_[a-z_]+|workspace_lock_lease_lost)(?::[A-Za-z0-9_=;:,.() -]*)?$/.test(value) ? value : null;
 }
 
 function terminalFinalizationFailureMessage(failureCode: string, failureScope: "provider" | "workspace" | undefined,
@@ -1829,26 +1808,21 @@ export async function finalizeNativeRun(input: {
     const reviewStage = isConversation(authoritativeIssue) || reviewContext
       ? { kind: "none" as const } : completionReviewStageEntry(authoritativeIssue, run.agentId);
     await cancelStoppedRunContinuation(input.db, { companyId: run.companyId, resultJson: savedStop }, toolCallLoopContinuationKey(run.id));
-    const namedBlockerAgentId = assessment.blocker?.ownerAgentId && assessment.blocker.ownerAgentId !== run.agentId
-      ? assessment.blocker.ownerAgentId : null;
-    const blockerHandoffLocked = namedBlockerAgentId !== null && !(await evaluateBlockerAgentHandoff(input.db, {
-      companyId: run.companyId,
-      issue: authoritativeIssue,
-      runId: run.id,
-      actorAgentId: run.agentId,
-      responsibleUserId: run.responsibleUserId,
-      driverKind: run.driverKind,
-      contextSnapshot: run.contextSnapshot,
-      runnerProfileJson: run.runnerProfileJson,
-      targetAgentId: namedBlockerAgentId,
-      unblockAction: assessment.blocker!.unblockAction,
-      requireTaskOwner: true,
-    })).allowed;
+    const stageApprovedByRun = await executionStageApprovedByRun(input.db, run, authoritativeIssue);
+    // Any stage decision this run recorded and handed off from, including an
+    // intermediate approval that started the next stage.
+    const recordedStageDecision = stageApprovedByRun ||
+      (!isConversation(authoritativeIssue) && await executionStageDecisionByRun(input.db, run, authoritativeIssue) !== null);
+    // Fork APP-306: the same decision the issue route makes for a final approval.
+    const stageApprovalOutcome = stageApprovedByRun
+      ? finalStageApprovalOutcome(parseIssueExecutionState(authoritativeIssue.executionState)) : null;
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
       requiredQualityReviewSatisfied: qualityReview.satisfied,
-      executionStageApprovedByRun: await executionStageApprovedByRun(input.db, run, authoritativeIssue),
+      executionStageApprovedByRun: stageApprovedByRun,
+      ...(stageApprovalOutcome?.kind === "hand_back" ? { executionStageHandBackStatus: stageApprovalOutcome.status } : {}),
       executionReviewStageStarts: reviewStage.kind === "starts",
-      caseHandoffAuthorized: Boolean(await assertNativeCaseHandoffResult(input.db, run.id, authoritativeIssue.id, result)),
+      retiredCaseHandoffContinuation: hasRetiredCaseHandoffContinuation(result) && ownsProviderFailureDecision,
+      retiredCaseHandoffSuperseded: hasRetiredCaseHandoffContinuation(result) && !ownsProviderFailureDecision,
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
       monitorWaitSuperseded: supersededMonitorWait !== null,
@@ -1865,7 +1839,6 @@ export async function finalizeNativeRun(input: {
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
-      blockerHandoffLocked,
       hasQueuedChatRequest: terminalState === "succeeded" && result.reportedWorkDisposition === "blocked"
         && await hasQueuedChatRequest(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }),
       failureRetryCount: executionFailureRetryCount(run),
@@ -1923,6 +1896,23 @@ export async function finalizeNativeRun(input: {
     if (!isConversation(authoritativeIssue)) {
       proposedDecision = supersedeStaleOwnerCompletion(proposedDecision, authoritativeIssue, run.agentId, run.id);
       if (!reviewContext) proposedDecision = supersedeHandedOffDecision(proposedDecision, authoritativeIssue);
+      // A stage reviewer that recorded its decision and handed the task on
+      // cannot move it or bind a reviewer card: the next stage's participant
+      // (a person or another agent) or the return assignee owns it now.
+      if (recordedStageDecision && !ownsNativeTaskCompletion(authoritativeIssue, run.agentId) &&
+          (proposedDecision.statusAction !== "preserve" ||
+            proposedDecision.effects.some(effect => effect.kind === "bind_reviewer" || effect.kind === "enqueue_continuation"))) {
+        proposedDecision = {
+          policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+          statusAction: "preserve",
+          toStatus: authoritativeStatus(authoritativeIssue.status),
+          reasonCode: "completion_owner_superseded",
+          unblockDescriptor: null,
+          // A failed workspace save still records its repair, so the run's saved work is not lost.
+          effects: proposedDecision.effects.filter(effect =>
+            effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed"),
+        };
+      }
     }
     if (proposedDecision.statusAction === "done" && !isConversation(authoritativeIssue) &&
         reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
@@ -1931,7 +1921,10 @@ export async function finalizeNativeRun(input: {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
     }
-    if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
+    // A run closing the task with its own recorded final-stage approval
+    // delivered the review; the deliverable is the implementer's.
+    if ((proposedDecision.statusAction === "done" && !stageApprovedByRun) ||
+        proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
         const priorRunComments = await input.db
           .select({
@@ -2051,6 +2044,7 @@ export async function finalizeNativeRun(input: {
             ? planWait?.source : undefined,
         requireNoPendingChildCompletion: decision.statusAction === "done" && !reviewContext
           ? childCompletionRecipient : undefined,
+        ...(decision.statusAction === "done" ? { executionStageApprovedByRun: stageApprovedByRun } : {}),
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
           : undefined,
@@ -2061,6 +2055,7 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE
+          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE
           ? { agentId: run.agentId, reviewContext } : undefined,
         requireBoardResponseWaitSource:
           decision.reasonCode === "board_response_waiting" || repairBoardResponseWait
@@ -2172,6 +2167,7 @@ export async function finalizeNativeRun(input: {
         sql`${heartbeatRuns.resultJson} is distinct from ${projectedResult}`,
         sql`${heartbeatRuns.error} is distinct from ${projectedError}`,
         sql`${heartbeatRuns.errorCode} is distinct from ${projectedErrorCode}`,
+        ...(clearExecutionFailure && projectedStatus === "succeeded" ? [eq(heartbeatRuns.livenessState, "failed")] : []),
         ...(input.projectRunStatus ? [
           sql`${heartbeatRuns.status} is distinct from ${projectedRunStatus}`,
           isNull(heartbeatRuns.finishedAt),
@@ -2192,6 +2188,7 @@ export async function finalizeNativeRun(input: {
           nativePhase: finalizationPhase,
           nativePhaseUpdatedAt: now,
           ...(clearExecutionFailure || providerFailure || projectsFailedStatus ? { error: projectedError, errorCode: projectedErrorCode } : {}),
+          ...(clearExecutionFailure && projectedStatus === "succeeded" ? recoveredFailedLivenessFields() : {}),
           resultJson: projectedResult,
           updatedAt: now,
         })
@@ -2232,6 +2229,7 @@ export async function finalizeNativeRun(input: {
         void reportRunFailure(input.db, projection.after);
       } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
         && isNewTerminalRunFailure(projection.before, projection.after)) {
+        void emitAgentTaskRun(input.db, projection.after);
         void reportRunFailure(input.db, projection.after);
       }
       if (input.projectRunStatus)

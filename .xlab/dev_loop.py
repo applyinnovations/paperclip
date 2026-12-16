@@ -43,6 +43,50 @@ import ci_test_map  # noqa: E402
 TEST_FILE_RE = re.compile(r"\.(test|node-test)\.(ts|tsx|mts|js|mjs)$")
 NODE_TEST_IMPORT_RE = re.compile(r"""from\s+['"]node:test['"]""")
 
+# Measured peak RSS per layer for `server/scripts/typecheck-layers.mjs --checkers 2`
+# with PAPERCLIP_TYPECHECK_LOW_MEMORY=0 in a 4 CPU / 12 GiB sandbox (APP-4905):
+#   cold: 5.59 GiB peak (`cycle`; 3.1-4.1 GiB other layers), 167 s vs 212 s single-threaded
+#   warm: 1.10 GiB peak, 15 s vs 29 s single-threaded
+# Keep single-threaded mode below 10 GiB (e.g. 8 GiB sandboxes) and honor any
+# explicit PAPERCLIP_TYPECHECK_LOW_MEMORY set by the caller.
+CHECKERS_2_MIN_MEMORY_BYTES = 10 * 1024 ** 3
+SERVER_LAYER_TYPECHECK_CMD = "node scripts/typecheck-layers.mjs"
+_UNSET = object()
+
+
+def cgroup_memory_limit_bytes():
+    """Return this cgroup's memory limit in bytes, or None when unlimited."""
+    for path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        try:
+            text = pathlib.Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not text or text == "max":
+            return None
+        try:
+            val = int(text)
+        except ValueError:
+            return None
+        if val <= 0 or val >= (1 << 60):
+            return None
+        return val
+    return None
+
+
+def resolve_typecheck_low_memory(env=None, memory_limit=_UNSET):
+    """Return (low_memory_value, use_checkers_2) for local typecheck runs."""
+    env = os.environ if env is None else env
+    explicit = env.get("PAPERCLIP_TYPECHECK_LOW_MEMORY")
+    if explicit in ("0", "1"):
+        return explicit, explicit == "0"
+    limit = cgroup_memory_limit_bytes() if memory_limit is _UNSET else memory_limit
+    if limit is None or limit >= CHECKERS_2_MIN_MEMORY_BYTES:
+        return "0", True
+    return "1", False
+
 
 def log(msg):
     print(f"::: {msg}", file=sys.stderr, flush=True)
@@ -133,9 +177,12 @@ def compute_plan(merge_base, dirty=False, repo_root=REPO_ROOT):
     )
     server_pkg = repo_root / "server" / "package.json"
     fast_cmd = ci_scope.server_fast_build_command(server_pkg) if server_pkg.is_file() else None
+    fast_tc_cmd = ci_scope.server_fast_typecheck_command(server_pkg) if server_pkg.is_file() else None
 
     plan["tests"] = selected_tests
+    plan["merge_base"] = merge_base
     plan["server_fast_build_cmd"] = fast_cmd or ""
+    plan["server_fast_typecheck_cmd"] = fast_tc_cmd or ""
     plan["total_workspace_packages"] = len(packages)
     return plan
 
@@ -152,6 +199,8 @@ def route_tests(files, repo_root=REPO_ROOT):
         "runner_pkg": [],
         "runner_e2e": [],
         "runner_e2e_node": [],
+        "root_node": [],
+        "script_node": [],
         "standalone": {},
     }
     seen = set()
@@ -165,7 +214,10 @@ def route_tests(files, repo_root=REPO_ROOT):
             continue
 
         if rel.startswith("packages/paperclip-runner/"):
-            routed["runner_pkg"].append(rel)
+            if rel.endswith(".mjs") and NODE_TEST_IMPORT_RE.search(full.read_text(encoding="utf-8")):
+                routed["root_node"].append(rel)
+            else:
+                routed["runner_pkg"].append(rel)
             continue
 
         if rel.startswith("tests/runner-e2e/"):
@@ -179,6 +231,15 @@ def route_tests(files, repo_root=REPO_ROOT):
                 routed["runner_e2e"].append(rel)
             continue
 
+        if rel.startswith("scripts/"):
+            try:
+                content = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+            if NODE_TEST_IMPORT_RE.search(content):
+                routed["script_node"].append(rel)
+                continue
+
         parent = pathlib.PurePosixPath(rel).parent
         pkg_dir = None
         while str(parent) not in ("", "."):
@@ -187,6 +248,15 @@ def route_tests(files, repo_root=REPO_ROOT):
                 pkg_dir = candidate
                 break
             parent = parent.parent
+
+        if pkg_dir is None:
+            try:
+                content = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
+            if NODE_TEST_IMPORT_RE.search(content):
+                routed["root_node"].append(rel)
+                continue
 
         if pkg_dir is not None and pkg_dir not in workspace_dirs:
             routed["standalone"].setdefault(pkg_dir, []).append(rel)
@@ -365,16 +435,77 @@ def cmd_run_typecheck(argv):
         print("usage: dev_loop.py run-typecheck PLAN_JSON", file=sys.stderr)
         return 2
     plan = json.loads(pathlib.Path(argv[0]).read_text(encoding="utf-8"))
+    mode = plan.get("mode", "full")
     tc_packages = plan.get("typecheck_packages") or []
     standalone_dirs = plan.get("standalone_dirs") or []
+    needs_plugin_sdk_deps = bool(plan.get("needs_plugin_sdk_deps"))
+    needs_runner_ts_deps = bool(plan.get("needs_runner_ts_deps"))
     needs_runner_rust = bool(plan.get("needs_runner_rust"))
+    merge_base = plan.get("merge_base") or ""
+    server_fast_tc_cmd = (plan.get("server_fast_typecheck_cmd") or "").strip()
+
+    low_mem, use_checkers_2 = resolve_typecheck_low_memory()
+    tc_cache_script = REPO_ROOT / ".xlab" / "typecheck_cache.sh"
+    tc_cache_enabled = (
+        os.environ.get("XLAB_TYPECHECK_CACHE", "1") != "0"
+        and tc_cache_script.is_file()
+        and os.access(tc_cache_script, os.X_OK)
+    )
 
     log(f"pr-check [3/5]: scoped typecheck ({len(tc_packages)} workspace package(s), {len(standalone_dirs)} standalone dir(s))")
     status = 0
     for pkg in tc_packages:
+        if pkg == ci_scope.SERVER_PACKAGE:
+            if tc_cache_enabled:
+                restore_cmd = [str(tc_cache_script), "restore", "--fallback-ok"]
+                if merge_base:
+                    restore_cmd.extend(["--base", merge_base])
+                run_cmd(restore_cmd, REPO_ROOT)
+
+            can_skip_prep = (
+                mode == "scoped"
+                and needs_plugin_sdk_deps
+                and needs_runner_ts_deps
+                and not needs_runner_rust
+                and bool(server_fast_tc_cmd)
+            )
+            if can_skip_prep:
+                cmd_str = server_fast_tc_cmd
+                server_env = {"PAPERCLIP_TYPECHECK_LOW_MEMORY": low_mem}
+                if use_checkers_2 and cmd_str == SERVER_LAYER_TYPECHECK_CMD:
+                    cmd_str = f"{cmd_str} --checkers 2"
+                    log(f"typecheck {pkg} (fast: {cmd_str}, prep already built)")
+                else:
+                    log(f"typecheck {pkg} (fast: {cmd_str}, prep already built)")
+                rc = run_cmd(
+                    ["bash", "-euo", "pipefail", "-c", 'cd server && eval "$1"', "_", cmd_str],
+                    REPO_ROOT,
+                    server_env,
+                )
+            else:
+                # Fallback invokes server/package.json typecheck directly, which does
+                # not cap --checkers; keep low-memory mode unless explicitly overridden.
+                explicit_low = os.environ.get("PAPERCLIP_TYPECHECK_LOW_MEMORY")
+                fallback_low = explicit_low if explicit_low in ("0", "1") else "1"
+                log(f"typecheck {pkg} (typecheck)")
+                rc = run_cmd(
+                    ["pnpm", "--filter", pkg, "run", "typecheck"],
+                    REPO_ROOT,
+                    {"PAPERCLIP_TYPECHECK_LOW_MEMORY": fallback_low},
+                )
+
+            if rc == 0 and tc_cache_enabled and os.environ.get("XLAB_TYPECHECK_CACHE_LOCAL_SAVE", "1") != "0":
+                save_cmd = [str(tc_cache_script), "save", "--fallback-ok"]
+                if merge_base:
+                    save_cmd.extend(["--base", merge_base])
+                run_cmd(save_cmd, REPO_ROOT)
+            if rc != 0:
+                status = rc
+            continue
+
         script = "typecheck:typescript" if (pkg == ci_scope.RUNNER_PACKAGE and not needs_runner_rust) else "typecheck"
         log(f"typecheck {pkg} ({script})")
-        rc = run_cmd(["pnpm", "--filter", pkg, "run", script], REPO_ROOT, {"PAPERCLIP_TYPECHECK_LOW_MEMORY": "1"})
+        rc = run_cmd(["pnpm", "--filter", pkg, "run", script], REPO_ROOT, {"PAPERCLIP_TYPECHECK_LOW_MEMORY": low_mem})
         if rc != 0:
             status = rc
 
@@ -550,6 +681,22 @@ def cmd_run_tests(argv):
             for nf in routed["runner_e2e_node"]:
                 rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
                 records.append({"bucket": "runner-e2e-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
+                if rc != 0:
+                    overall_status = rc
+
+        if routed["root_node"]:
+            log(f"test root node ({len(routed['root_node'])} file(s))")
+            for nf in routed["root_node"]:
+                rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
+                records.append({"bucket": "root-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
+                if rc != 0:
+                    overall_status = rc
+
+        if routed["script_node"]:
+            log(f"test scripts node ({len(routed['script_node'])} file(s))")
+            for nf in routed["script_node"]:
+                rc = run_cmd(["node", "scripts/ci-profile/node-test.mjs", nf], REPO_ROOT)
+                records.append({"bucket": "scripts-node", "dir": ".", "exit_code": rc, "json_path": "", "files": [nf]})
                 if rc != 0:
                     overall_status = rc
 

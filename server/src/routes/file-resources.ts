@@ -1,5 +1,5 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { createReadStream } from "node:fs";
-import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { ZodError } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -14,6 +14,7 @@ import {
   type WorkspaceFileListResponse,
 } from "@paperclipai/shared";
 import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
+import { pipelineToResponse } from "../http/response-pipeline.js";
 import { workspaceFileResourceService } from "../services/workspace-file-resources.js";
 import type { PreparedWorkspaceFileDownload } from "../services/workspace-file-resources.js";
 import type { RemoteWorkspaceFiles } from "../services/remote-workspace-files.js";
@@ -810,6 +811,7 @@ export function fileResourceRoutes(db: Db, opts: {
       throw error;
     }
     const issue = await serviceFor(req).getIssue(req.params.issueId);
+    describeDownload(res, { companyId: issue.companyId });
     const actor = getActorInfo(req);
     try {
       if (!hasCompanyAccess(req, issue.companyId)) {
@@ -900,15 +902,15 @@ export function fileResourceRoutes(db: Db, opts: {
             }),
           });
 
+          res.attachment(safeAttachmentFilename(result.resource.title));
           res.setHeader("Content-Type", result.resource.contentType ?? "application/octet-stream");
           if (result.resource.byteSize != null) {
             res.setHeader("Content-Length", String(result.resource.byteSize));
           }
           res.setHeader("Cache-Control", "private, max-age=60");
           res.setHeader("X-Content-Type-Options", "nosniff");
-          res.setHeader("Content-Disposition", `attachment; filename="${safeAttachmentFilename(result.resource.title)}"`);
-          if ("stream" in result) await pipeline(result.stream, res);
-          else await pipeline(createReadStream(result.realPath), res);
+          if ("stream" in result) await pipelineToResponse(result.stream, res);
+          else await pipelineToResponse(createReadStream(result.realPath), res);
         } finally { if ("stream" in result) await result.cleanup(); }
         return;
       }

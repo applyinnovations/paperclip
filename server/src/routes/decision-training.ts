@@ -1,3 +1,4 @@
+import { describeDownload } from "../middleware/download-context.js";
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
@@ -28,7 +29,7 @@ function requireHumanUser(req: Request, res: Response) {
     return null;
   }
   if (!req.actor.userId) {
-    res.status(403).json({ error: "Board user context required" });
+    res.status(403).json({ error: "User context required" });
     return null;
   }
   return req.actor.userId;
@@ -171,6 +172,7 @@ export function decisionTrainingRoutes(db: Db) {
       entityId: companyId,
       details: { exampleCount: rows.length, exampleIds: rows.map(({ example }) => example.id) },
     });
+    describeDownload(res, { objectCount: rows.length });
     res.type("application/x-ndjson").send(body ? `${body}\n` : "");
   });
 

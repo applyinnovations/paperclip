@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import {
   agentWakeupRequests,
   heartbeatRuns,
@@ -14,6 +14,7 @@ import { logger } from "../middleware/logger.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { issueMonitorAgentHoldCause, type IssueMonitorAgentHoldCause } from "./heartbeat/issue-monitor-agent-hold.js";
 import { pauseWakeIntentSql } from "./heartbeat/pause-wake-intents.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "./issue-assignment-wakeup.js";
@@ -49,7 +50,10 @@ export const ROUTINE_DISPATCH_HOLD_MAX_MS = 6 * 60 * 60 * 1000;
 export const ROUTINE_DISPATCH_HOLD_RETRY_MS = 60 * 1000;
 /** A retry claim older than this is treated as abandoned (a crashed process). */
 const HOLD_CLAIM_STALE_MS = 5 * 60 * 1000;
+/** A pending post-commit wakeup claim older than this is recovered by the scheduler. */
+export const ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS = 60 * 1000;
 const HOLD_KEY = "dispatchHold";
+const WAKEUP_KEY = "dispatchWakeup";
 const FAILURE_FINGERPRINT_PREFIX = "dispatch_failed:";
 
 export interface RoutineDispatchHold {
@@ -61,6 +65,27 @@ export interface RoutineDispatchHold {
   claimedAt?: string | null;
   resolvedAt?: string;
   outcome?: "dispatched" | "superseded" | "wake_saved" | "expired";
+}
+
+/**
+ * APP-3841: wakeup intent persisted atomically inside the routine dispatch
+ * transaction and consumed after commit, so a transaction rollback never leaves
+ * an accepted durable heartbeat wakeup behind.
+ */
+export interface RoutineDispatchWakeupIntent {
+  issueId: string;
+  mutation: "create" | "coalesce";
+  responsibleUserId?: string | null;
+  requestedByActorType?: "user" | "agent" | "system";
+  requestedByActorId?: string | null;
+  requestedByActorCompanyId?: string;
+  source: RoutineRunSource;
+  triggeredAt: string;
+  nextRunAt?: string | null;
+  claimedAt: string;
+  hadTriggerPayload: boolean;
+  previousLastEnqueuedAt?: string | null;
+  triggerId?: string | null;
 }
 
 /** How dispatch handles a refused assignment wake. */
@@ -84,15 +109,72 @@ const openHoldSql = sql`${routineRuns.triggerPayload} -> ${HOLD_KEY} is not null
 const holdTimeSql = (field: "deadline" | "lastAttemptAt" | "since" | "claimedAt") =>
   sql`(${routineRuns.triggerPayload} -> ${HOLD_KEY} ->> ${field})::timestamptz`;
 
+const openPendingWakeupSql = sql`${routineRuns.triggerPayload} -> ${WAKEUP_KEY} is not null`;
+const pendingWakeupTimeSql = (field: "claimedAt" | "triggeredAt") =>
+  sql`(${routineRuns.triggerPayload} -> ${WAKEUP_KEY} ->> ${field})::timestamptz`;
+const stripPendingWakeupPayloadSql = sql<Record<string, unknown> | null>`
+  case
+    when (${routineRuns.triggerPayload} -> ${WAKEUP_KEY} ->> 'hadTriggerPayload') = 'false'
+      and (${routineRuns.triggerPayload} - ${WAKEUP_KEY}) = '{}'::jsonb
+    then null
+    else ${routineRuns.triggerPayload} - ${WAKEUP_KEY}
+  end
+`;
+
 function readHold(payload: unknown): RoutineDispatchHold | null {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const hold = (payload as Record<string, unknown>)[HOLD_KEY];
   return hold && typeof hold === "object" && !Array.isArray(hold) ? hold as RoutineDispatchHold : null;
 }
 
+function readPendingWakeup(payload: unknown): RoutineDispatchWakeupIntent | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const intent = (payload as Record<string, unknown>)[WAKEUP_KEY];
+  return intent && typeof intent === "object" && !Array.isArray(intent)
+    ? intent as RoutineDispatchWakeupIntent
+    : null;
+}
+
 function withHold(payload: unknown, hold: RoutineDispatchHold): Record<string, unknown> {
   const base = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
   return { ...base, [HOLD_KEY]: hold };
+}
+
+export function withPendingDispatchWakeup(
+  payload: unknown,
+  intent: Omit<RoutineDispatchWakeupIntent, "hadTriggerPayload">,
+): { triggerPayload: Record<string, unknown>; intent: RoutineDispatchWakeupIntent } {
+  const hadTriggerPayload = Boolean(payload && typeof payload === "object" && !Array.isArray(payload));
+  const base = hadTriggerPayload ? (payload as Record<string, unknown>) : {};
+  const fullIntent: RoutineDispatchWakeupIntent = { ...intent, hadTriggerPayload };
+  return {
+    triggerPayload: { ...base, [WAKEUP_KEY]: fullIntent },
+    intent: fullIntent,
+  };
+}
+
+function stripPendingDispatchWakeup(payload: unknown): Record<string, unknown> | null {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const intent = readPendingWakeup(record);
+  const { [WAKEUP_KEY]: _removed, ...rest } = record;
+  if (intent?.hadTriggerPayload === false && Object.keys(rest).length === 0) return null;
+  return rest;
+}
+
+/** True when a committed routine run holds an unconsumed post-commit wakeup intent for the issue. */
+export function hasPendingRoutineDispatchWakeupSql(
+  companyIdCol: SQLWrapper,
+  issueIdCol: SQLWrapper,
+  statuses: readonly ("issue_created" | "coalesced")[] = ["issue_created", "coalesced"],
+) {
+  return sql`exists (
+    select 1 from ${routineRuns} rr
+    where rr.company_id = ${companyIdCol}
+      and rr.linked_issue_id = ${issueIdCol}
+      and rr.status in (${sql.join(statuses.map((s) => sql`${s}`), sql`, `)})
+      and rr.trigger_payload -> ${WAKEUP_KEY} is not null
+  )`;
 }
 
 /**
@@ -307,9 +389,9 @@ export async function surfaceRoutineDispatchFailure(db: Db, routine: RoutineRow,
   }
 }
 
-/** Earliest time a held run is due for another wake attempt, or null when none is held. */
+/** Earliest time a held run or stale pending wakeup intent is due for retry, or null when none exists. */
 export async function nextHeldRoutineRunRetryAt(db: Db): Promise<number | null> {
-  const [row] = await db
+  const [holdRow] = await db
     .select({
       at: sql<string | null>`min(least(
         coalesce(${holdTimeSql("lastAttemptAt")}, ${holdTimeSql("since")}) + ${`${ROUTINE_DISPATCH_HOLD_RETRY_MS} milliseconds`}::interval,
@@ -317,7 +399,19 @@ export async function nextHeldRoutineRunRetryAt(db: Db): Promise<number | null> 
     })
     .from(routineRuns)
     .where(and(eq(routineRuns.status, "issue_created"), openHoldSql));
-  return row?.at ? new Date(row.at).getTime() : null;
+  const [pendingRow] = await db
+    .select({
+      at: sql<string | null>`min(
+        coalesce(${pendingWakeupTimeSql("claimedAt")}, ${routineRuns.triggeredAt})
+          + ${`${ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS} milliseconds`}::interval)`,
+    })
+    .from(routineRuns)
+    .where(and(inArray(routineRuns.status, ["issue_created", "coalesced"]), openPendingWakeupSql));
+  const holdAt = holdRow?.at ? new Date(holdRow.at).getTime() : null;
+  const pendingAt = pendingRow?.at ? new Date(pendingRow.at).getTime() : null;
+  if (holdAt === null) return pendingAt;
+  if (pendingAt === null) return holdAt;
+  return Math.min(holdAt, pendingAt);
 }
 
 function resolveHoldPayload(run: { triggerPayload: unknown }, hold: RoutineDispatchHold, outcome: NonNullable<RoutineDispatchHold["outcome"]>, now: Date) {
@@ -327,7 +421,10 @@ function resolveHoldPayload(run: { triggerPayload: unknown }, hold: RoutineDispa
 async function issueHasExecutionPath(db: Db, companyId: string, issueId: string) {
   const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
-    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    or(
+      eq(heartbeatRuns.issueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    ),
   )).limit(1);
   if (run) return true;
   const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -338,12 +435,302 @@ async function issueHasExecutionPath(db: Db, companyId: string, issueId: string)
   return Boolean(wake);
 }
 
+async function issueHasLiveExecutionPath(db: Db, companyId: string, issueId: string) {
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+    or(
+      eq(heartbeatRuns.issueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+    ),
+  )).limit(1);
+  if (run) return true;
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId),
+    inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+    sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+  )).limit(1);
+  return Boolean(wake);
+}
+
+async function clearPendingDispatchWakeup(db: Db, run: RoutineRunRow, now: Date): Promise<RoutineRunRow> {
+  try {
+    const [updated] = await db
+      .update(routineRuns)
+      .set({
+        triggerPayload: stripPendingWakeupPayloadSql,
+        updatedAt: now,
+      })
+      .where(and(eq(routineRuns.id, run.id), openPendingWakeupSql))
+      .returning();
+    if (updated) return updated;
+  } catch (err) {
+    logger.warn({ err, routineId: run.routineId, routineRunId: run.id },
+      "failed to clear routine dispatch wakeup intent; scheduler will reconcile");
+  }
+  return { ...run, triggerPayload: stripPendingDispatchWakeup(run.triggerPayload) };
+}
+
 /**
- * Retry the assignment wake of each held routine run that is due. A run whose
- * hold lifted is dispatched once; a run whose window ended fails, its issue is
- * removed (as dispatch does for any refused run) and the failure is surfaced.
- * Called from the routine scheduler tick, before due triggers fire, so an
- * expired run never coalesces the next firing into its issue.
+ * APP-3841: consume a wakeup intent that was persisted atomically inside the
+ * routine dispatch transaction. Called immediately after commit by
+ * `dispatchRoutineRun`, and on crash recovery by `retryHeldRoutineRuns`.
+ */
+export async function consumeRoutineDispatchWakeup(db: Db, input: {
+  run: RoutineRunRow;
+  intent: RoutineDispatchWakeupIntent;
+  heartbeat: IssueAssignmentWakeupDeps;
+  retryTransientErrors?: boolean;
+  now?: Date;
+}): Promise<{
+  run: RoutineRunRow;
+  refusal: RoutineDispatchRefusal | null;
+  failureDetails: unknown;
+  outcome: "dispatched" | "wake_saved" | "held" | "failed" | "superseded" | "retry_later";
+}> {
+  const now = input.now ?? new Date();
+  const { run, intent } = input;
+  const [issue] = await db.select().from(issues).where(eq(issues.id, intent.issueId));
+  const alreadyHasPath = issue
+    ? (intent.mutation === "coalesce"
+      ? await issueHasLiveExecutionPath(db, issue.companyId, issue.id)
+      : await issueHasExecutionPath(db, issue.companyId, issue.id))
+    : false;
+  if (!issue || issue.status !== "todo" || !issue.assigneeAgentId || issue.hiddenAt || alreadyHasPath) {
+    const cleared = await clearPendingDispatchWakeup(db, run, now);
+    return { run: cleared, refusal: null, failureDetails: null, outcome: "superseded" };
+  }
+
+  let wakeError: unknown;
+  try {
+    await queueIssueAssignmentWakeup({
+      heartbeat: input.heartbeat,
+      issue,
+      reason: "issue_assigned",
+      mutation: intent.mutation,
+      contextSource: "routine.dispatch",
+      responsibleUserId: intent.responsibleUserId ?? null,
+      requestedByActorType: intent.requestedByActorType,
+      requestedByActorId: intent.requestedByActorId ?? null,
+      requestedByActorCompanyId: intent.requestedByActorCompanyId,
+      rethrowOnError: true,
+    });
+  } catch (error) {
+    wakeError = error;
+  }
+
+  if (wakeError === undefined) {
+    const cleared = await clearPendingDispatchWakeup(db, run, now);
+    return { run: cleared, refusal: null, failureDetails: null, outcome: "dispatched" };
+  }
+
+  const triggeredAt = new Date(intent.triggeredAt);
+  const nextRunAt = intent.nextRunAt ? new Date(intent.nextRunAt) : null;
+  const refusal = classifyRoutineDispatchRefusal(wakeError, {
+    source: intent.source,
+    triggeredAt,
+    nextRunAt,
+  });
+
+  if (intent.mutation === "coalesce") {
+    if (refusal) {
+      const cleared = await clearPendingDispatchWakeup(db, run, now);
+      return { run: cleared, refusal: null, failureDetails: null, outcome: "wake_saved" };
+    }
+    if (input.retryTransientErrors && !(wakeError instanceof HttpError)) {
+      logger.warn({ err: wakeError, routineId: run.routineId, routineRunId: run.id, issueId: issue.id },
+        "routine coalesce wakeup intent retry errored; retrying after claim expires");
+      return { run, refusal: null, failureDetails: null, outcome: "retry_later" };
+    }
+    const failureReason = wakeError instanceof Error ? wakeError.message : String(wakeError);
+    const failureDetails = wakeError instanceof HttpError ? wakeError.details ?? null : null;
+    const failed = await db.transaction(async (tx) => {
+      const txDb = tx as unknown as Db;
+      await tx.execute(
+        sql`select id from ${routines} where ${routines.id} = ${run.routineId} and ${routines.companyId} = ${run.companyId} for update`,
+      );
+      const [updated] = await txDb
+        .update(routineRuns)
+        .set({
+          status: "failed",
+          linkedIssueId: null,
+          coalescedIntoRunId: null,
+          failureReason,
+          completedAt: now,
+          triggerPayload: stripPendingWakeupPayloadSql,
+          updatedAt: now,
+        })
+        .where(eq(routineRuns.id, run.id))
+        .returning();
+      await txDb
+        .update(routines)
+        .set({
+          lastEnqueuedAt: intent.previousLastEnqueuedAt ? new Date(intent.previousLastEnqueuedAt) : null,
+          updatedAt: now,
+        })
+        .where(and(eq(routines.id, run.routineId), eq(routines.lastEnqueuedAt, triggeredAt)));
+      if (intent.triggerId) {
+        await txDb
+          .update(routineTriggers)
+          .set({ lastResult: "Execution failed", updatedAt: now })
+          .where(and(eq(routineTriggers.id, intent.triggerId), eq(routineTriggers.lastFiredAt, triggeredAt)));
+      }
+      return updated ?? run;
+    });
+    return { run: failed, refusal: null, failureDetails, outcome: "failed" };
+  }
+
+  // mutation === "create"
+  if (refusal?.kind === "wake_saved") {
+    const cleared = await clearPendingDispatchWakeup(db, run, now);
+    return { run: cleared, refusal, failureDetails: null, outcome: "wake_saved" };
+  }
+
+  if (refusal?.kind === "held") {
+    const hold: RoutineDispatchHold = { ...refusal.hold, lastAttemptAt: now.toISOString() };
+    const recordedRefusal: RoutineDispatchRefusal = { ...refusal, hold };
+    try {
+      const updated = await db.transaction(async (tx) => {
+        const txDb = tx as unknown as Db;
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
+        const [row] = await txDb
+          .update(routineRuns)
+          .set({
+            triggerPayload: sql`coalesce(${routineRuns.triggerPayload} - ${WAKEUP_KEY}, '{}'::jsonb) || jsonb_build_object(${HOLD_KEY}::text, ${JSON.stringify(hold)}::jsonb)`,
+            updatedAt: now,
+          })
+          .where(and(eq(routineRuns.id, run.id), openPendingWakeupSql))
+          .returning();
+        return row ?? null;
+      });
+      return {
+        run: updated ?? { ...run, triggerPayload: withHold(stripPendingDispatchWakeup(run.triggerPayload), hold) },
+        refusal: recordedRefusal,
+        failureDetails: null,
+        outcome: "held",
+      };
+    } catch (err) {
+      logger.warn({ err, routineId: run.routineId, routineRunId: run.id },
+        "failed to transition routine dispatch wakeup intent to hold; scheduler will retry");
+      return { run, refusal: recordedRefusal, failureDetails: null, outcome: "held" };
+    }
+  }
+
+  if (input.retryTransientErrors && !(wakeError instanceof HttpError)) {
+    logger.warn({ err: wakeError, routineId: run.routineId, routineRunId: run.id, issueId: issue.id },
+      "routine dispatch wakeup intent retry errored; retrying after claim expires");
+    return { run, refusal: null, failureDetails: null, outcome: "retry_later" };
+  }
+
+  const failureReason = wakeError instanceof Error ? wakeError.message : String(wakeError);
+  const failureDetails = wakeError instanceof HttpError ? wakeError.details ?? null : null;
+  const settled = await db.transaction(async (tx) => {
+    const txDb = tx as unknown as Db;
+    await tx.execute(
+      sql`select id from ${routines} where ${routines.id} = ${run.routineId} and ${routines.companyId} = ${run.companyId} for update`,
+    );
+    // Never remove an issue that already has an execution path.
+    if (await issueHasExecutionPath(txDb, issue.companyId, issue.id)) {
+      const [kept] = await txDb
+        .update(routineRuns)
+        .set({ triggerPayload: stripPendingWakeupPayloadSql, updatedAt: now })
+        .where(and(eq(routineRuns.id, run.id), openPendingWakeupSql))
+        .returning();
+      return { kept: true as const, run: kept ?? { ...run, triggerPayload: stripPendingDispatchWakeup(run.triggerPayload) } };
+    }
+    await notifyApprovalWork(txDb, issue.companyId);
+    await notifyDecisionTargetIssueRemoval(txDb, issue.id);
+    await notifyStatusCardIssueChange(txDb, issue.companyId);
+    await txDb.delete(issues).where(and(eq(issues.id, issue.id), eq(issues.status, "todo")));
+    const [failed] = await txDb
+      .update(routineRuns)
+      .set({
+        status: "failed",
+        linkedIssueId: null,
+        failureReason,
+        completedAt: now,
+        triggerPayload: stripPendingWakeupPayloadSql,
+        updatedAt: now,
+      })
+      .where(eq(routineRuns.id, run.id))
+      .returning();
+    await txDb
+      .update(routines)
+      .set({
+        lastEnqueuedAt: intent.previousLastEnqueuedAt ? new Date(intent.previousLastEnqueuedAt) : null,
+        updatedAt: now,
+      })
+      .where(and(eq(routines.id, run.routineId), eq(routines.lastEnqueuedAt, triggeredAt)));
+    if (intent.triggerId) {
+      await txDb
+        .update(routineTriggers)
+        .set({ lastResult: "Execution failed", updatedAt: now })
+        .where(and(eq(routineTriggers.id, intent.triggerId), eq(routineTriggers.lastFiredAt, triggeredAt)));
+    }
+    return { kept: false as const, run: failed ?? run };
+  });
+  if (settled.kept) {
+    return { run: settled.run, refusal: null, failureDetails: null, outcome: "superseded" };
+  }
+  return { run: settled.run, refusal: null, failureDetails, outcome: "failed" };
+}
+
+async function retryPendingWakeupRun(db: Db, runId: string, heartbeat: IssueAssignmentWakeupDeps, now: Date) {
+  const [claimed] = await db
+    .update(routineRuns)
+    .set({
+      triggerPayload: sql`jsonb_set(${routineRuns.triggerPayload}, ${`{${WAKEUP_KEY},claimedAt}`}::text[], to_jsonb(${now.toISOString()}::text))`,
+      updatedAt: now,
+    })
+    .where(and(
+      eq(routineRuns.id, runId),
+      inArray(routineRuns.status, ["issue_created", "coalesced"]),
+      openPendingWakeupSql,
+      sql`coalesce(${pendingWakeupTimeSql("claimedAt")}, ${routineRuns.triggeredAt})
+        <= ${now.toISOString()}::timestamptz - ${`${ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS} milliseconds`}::interval`,
+    ))
+    .returning();
+  if (!claimed) return null;
+  const intent = readPendingWakeup(claimed.triggerPayload);
+  if (!intent) return null;
+  const consumed = await consumeRoutineDispatchWakeup(db, {
+    run: claimed,
+    intent,
+    heartbeat,
+    retryTransientErrors: true,
+    now,
+  });
+  if (consumed.outcome === "failed" || consumed.outcome === "held" || consumed.outcome === "wake_saved") {
+    const [routine] = await db.select().from(routines).where(eq(routines.id, claimed.routineId));
+    if (routine) {
+      try {
+        await reportRoutineDispatchOutcome(db, {
+          routine,
+          run: consumed.run,
+          assigneeAgentId: routine.assigneeAgentId ?? "",
+          refusal: consumed.refusal,
+          failureDetails: consumed.failureDetails,
+        });
+      } catch (err) {
+        logger.warn({ err, routineId: routine.id, runId: claimed.id },
+          "failed to report recovered routine dispatch outcome");
+      }
+    }
+  }
+  if (consumed.outcome === "dispatched") return "dispatched" as const;
+  if (consumed.outcome === "held" || consumed.outcome === "retry_later") return "waiting" as const;
+  if (consumed.outcome === "failed") return "expired" as const;
+  return "superseded" as const;
+}
+
+/**
+ * Retry any stale post-commit dispatch wakeup intents (e.g. after a crash
+ * between dispatch commit and wakeup) and then retry held routine runs that are
+ * due. A run whose hold lifted is dispatched once; a run whose window ended
+ * fails, its issue is removed (as dispatch does for any refused run) and the
+ * failure is surfaced. Called from the routine scheduler tick, before due
+ * triggers fire, so an expired run never coalesces the next firing into its
+ * issue.
  */
 export async function retryHeldRoutineRuns(db: Db, input: {
   heartbeat: IssueAssignmentWakeupDeps;
@@ -352,6 +739,27 @@ export async function retryHeldRoutineRuns(db: Db, input: {
 }) {
   const now = input.now ?? new Date();
   const result = { dispatched: 0, waiting: 0, expired: 0, superseded: 0 };
+  const duePendingWakeups = await db
+    .select({ id: routineRuns.id })
+    .from(routineRuns)
+    .where(and(
+      inArray(routineRuns.status, ["issue_created", "coalesced"]),
+      openPendingWakeupSql,
+      sql`coalesce(${pendingWakeupTimeSql("claimedAt")}, ${routineRuns.triggeredAt})
+        <= ${now.toISOString()}::timestamptz - ${`${ROUTINE_DISPATCH_WAKEUP_CLAIM_STALE_MS} milliseconds`}::interval`,
+    ))
+    .orderBy(asc(routineRuns.createdAt))
+    .limit(50);
+  for (const { id } of duePendingWakeups) {
+    if (input.canContinue && !input.canContinue()) break;
+    try {
+      const outcome = await retryPendingWakeupRun(db, id, input.heartbeat, now);
+      if (outcome) result[outcome] += 1;
+    } catch (err) {
+      logger.error({ err, event: "routine.run_wakeup_intent_retry_failed", routineRunId: id },
+        "failed to retry a pending routine dispatch wakeup intent");
+    }
+  }
   const due = await db
     .select({ id: routineRuns.id })
     .from(routineRuns)
@@ -515,8 +923,8 @@ export async function assigneeHoldOwnsIssue(db: Db, input: {
   const [held] = await db.select({ id: routineRuns.id }).from(routineRuns).where(and(
     eq(routineRuns.companyId, input.companyId),
     eq(routineRuns.linkedIssueId, input.issueId),
-    eq(routineRuns.status, "issue_created"),
-    openHoldSql,
+    inArray(routineRuns.status, ["issue_created", "coalesced"]),
+    sql`(${openHoldSql} or ${openPendingWakeupSql})`,
   )).limit(1);
   return Boolean(held);
 }

@@ -4,7 +4,7 @@ import {
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
-  EXECUTION_RECONCILIATION_CAUSES, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
+  EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -31,9 +31,10 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
-import { isActiveAgentReviewStage } from "./issue-execution-policy.js";
+import { hasPendingAgentExecutionStage, isActiveAgentReviewStage, REVIEW_STAGE_RECOVERY_RESTORED } from "./issue-execution-policy.js";
 import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
+import { PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
@@ -536,7 +537,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       and ${heartbeatRuns.errorCode} = 'execution_reconciliation_required', false)`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
       sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
-  if (newer || typeof object(coordinator?.failureDetail).successorRunId === "string"
+  // A successor the run recorded (e.g. a refused resume's fresh session) only
+  // follows it while that successor can still run: one the execution gate
+  // cancelled before it started never continued the task.
+  const recordedSuccessorId = object(coordinator?.failureDetail).successorRunId;
+  const [recordedSuccessor] = typeof recordedSuccessorId === "string" && isUuidLike(recordedSuccessorId)
+    ? await tx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, recordedSuccessorId))).limit(1)
+    : [];
+  const recordedSuccessorFollows = typeof recordedSuccessorId === "string" && !(recordedSuccessor
+    && recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
+    && recordedSuccessor.errorCode === "execution_reconciliation_required");
+  if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 
@@ -583,6 +595,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" ||
     hasRequiredWorkspaceRecovery(run.resultJson) ||
     holds.some(hold => isRestoreHold(hold) && readSystemRecovery(hold.evidence)?.state !== "complete");
+  if (input.trigger === "held_recovery" && run.errorCode === "runner_remote_provider_artifact_incompatible" && !personAsked)
+    return { kind: "person_owned", reason: run.errorCode };
   const isHardPersonOwnedCode =
     isPersonOwnedFailureCode(run.errorCode) && !STOP_CANCELLATION_ERROR_CODES.has(run.errorCode ?? "");
   const isPermanentFailureCode =
@@ -630,7 +644,19 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return { kind: "person_owned", reason: run.errorCode ?? "person_owned" };
   }
   if (!input.explicitWake) {
-    if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run)))
+    // Older controllers misreported missing OpenCode launch inputs as a bad pack.
+    // Only the live native interruption can repair that gap. A stamped artifact
+    // wait or a Runner refusal still belongs to the dedicated recovery policy.
+    const legacyLaunchGap = input.trigger === "recovery_refused" && run.runtimeMode === "native"
+      && run.status === "failed" && run.nativePhase === "terminal_failure"
+      && isLegacyLaunchUnpreparedFailure(run.errorCode, run)
+      && run.scheduledRetryReason !== PROVIDER_ARTIFACT_WAIT_RETRY_REASON
+      && !run.contextSnapshot?.[PROVIDER_ARTIFACT_WAIT_KEY] && !run.resultJson?.providerArtifactFailure
+      && ownedHolds.some(hold => hold.kind === "active_run_watchdog" && hold.cause === run.errorCode
+        && ["active", "escalated"].includes(hold.status) && !hold.wakePolicy)
+      && !holds.some(({ evidence }) => evidence.providerArtifact || evidence.providerArtifactAutoRecovery
+        || evidence.providerArtifactReplayDenied || evidence.providerSessionEstablished === true);
+    if (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !legacyLaunchGap && !continuationCauseIsSystemOwned(run)))
       return { kind: "person_owned", reason: run.errorCode! };
     // A Stop a person (or an agent acting on the task) asked for is never undone
     // by an unsolicited background sweep.
@@ -806,12 +832,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
   if (issue.status === "blocked") {
-    const restoredStatus = blockedReviewPreviousStatus ?? "todo";
+    const pendingReviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+    const restoredStatus = blockedReviewPreviousStatus ?? (pendingReviewStage ? "in_review" : "todo");
     await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: issue.assigneeAgentId, runId: run.id,
       details: { status: restoredStatus, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
+        ...(restoredStatus === "in_review" && pendingReviewStage ? { reasonCode: REVIEW_STAGE_RECOVERY_RESTORED } : {}),
         _previous: { status: "blocked" } } });
   }
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
@@ -874,11 +902,14 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
   if (ownsBlock) {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    const pendingReviewStage = hasPendingAgentExecutionStage(issue, issue.assigneeAgentId);
+    const status = pendingReviewStage ? "in_review" : "todo";
+    await tx.update(issues).set({ status, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
-      details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
+      details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
+        ...(pendingReviewStage ? { reasonCode: REVIEW_STAGE_RECOVERY_RESTORED } : {}),
         _previous: { status: "blocked" } } });
   }
 }

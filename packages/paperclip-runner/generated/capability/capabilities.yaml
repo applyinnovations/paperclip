@@ -157,8 +157,8 @@
     {
       "id": "skill:skills/paperclip/SKILL.md:399",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L399:requesting-board-approval",
-      "heading": "Requesting Board Approval",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L399:requesting-approval",
+      "heading": "Requesting Approval",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -202,125 +202,125 @@
     {
       "id": "skill:skills/paperclip/SKILL.md:606",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L606:cases",
-      "heading": "Cases",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/SKILL.md:611",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L611:company-skills-workflow",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L606:company-skills-workflow",
       "heading": "Company Skills Workflow",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:622",
+      "id": "skill:skills/paperclip/SKILL.md:617",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L622:routines",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L617:routines",
       "heading": "Routines",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:634",
+      "id": "skill:skills/paperclip/SKILL.md:629",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L634:task-files-and-workspace-choices",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L629:task-files-and-workspace-choices",
       "heading": "Task Files and Workspace Choices",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:642",
+      "id": "skill:skills/paperclip/SKILL.md:637",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L642:issue-workspace-runtime-controls",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L637:issue-workspace-runtime-controls",
       "heading": "Issue Workspace Runtime Controls",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:649",
+      "id": "skill:skills/paperclip/SKILL.md:644",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L649:proposing-credentials-safely",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L644:proposing-credentials-safely",
       "heading": "Proposing Credentials Safely",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:656",
+      "id": "skill:skills/paperclip/SKILL.md:651",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L656:reading-granted-secrets",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L651:reading-granted-secrets",
       "heading": "Reading Granted Secrets",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:682",
+      "id": "skill:skills/paperclip/SKILL.md:677",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L682:critical-rules",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L677:critical-rules",
       "heading": "Critical Rules",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:703",
+      "id": "skill:skills/paperclip/SKILL.md:698",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L703:comment-style-required",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L698:comment-style-required",
       "heading": "Comment Style (Required)",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "report_progress",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:739",
+      "id": "skill:skills/paperclip/SKILL.md:734",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L739:update",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L734:update",
       "heading": "Update",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:749",
+      "id": "skill:skills/paperclip/SKILL.md:744",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L749:task-documents-and-deliverables",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L744:task-documents-and-deliverables",
       "heading": "Task Documents and Deliverables",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "write_document",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:763",
+      "id": "skill:skills/paperclip/SKILL.md:758",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L763:planning-required-when-planning-requested",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L758:planning-required-when-planning-requested",
       "heading": "Planning (Required when planning requested)",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "write_document",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:794",
+      "id": "skill:skills/paperclip/SKILL.md:789",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L794:key-endpoints-hot-routes",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L789:key-endpoints-hot-routes",
       "heading": "Key Endpoints (Hot Routes)",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:824",
+      "id": "skill:skills/paperclip/SKILL.md:820",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L824:searching-issues",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L820:searching-issues",
       "heading": "Searching Issues",
+      "primaryDisposition": "control_plane_owned",
+      "semanticOperation": "runtime_reconciliation",
+      "expectedMockState": "runtime_decision_record"
+    },
+    {
+      "id": "skill:skills/paperclip/SKILL.md:830",
+      "kind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L830:full-reference",
+      "heading": "Full Reference",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
@@ -328,25 +328,16 @@
     {
       "id": "skill:skills/paperclip/SKILL.md:834",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L834:full-reference",
-      "heading": "Full Reference",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/SKILL.md:838",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L838:conversational-confirmation-answers",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L834:conversational-confirmation-answers",
       "heading": "Conversational confirmation answers",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "call_api",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/SKILL.md:855",
+      "id": "skill:skills/paperclip/SKILL.md:851",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/SKILL.md#L855:incidental-feedback",
+      "sourceAnchor": "skills/paperclip/SKILL.md#L851:incidental-feedback",
       "heading": "Incidental feedback",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
@@ -526,8 +517,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:505",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L505:worked-example-report-a-board-user-s-mine-inbox",
-      "heading": "Worked Example: Report A Board User's Mine Inbox",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L505:worked-example-report-a-user-s-mine-inbox",
+      "heading": "Worked Example: Report a User's Mine Inbox",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "report_progress",
       "expectedMockState": "operation_result"
@@ -535,8 +526,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:510",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L510:board-user-created-the-requesting-issue",
-      "heading": "Board user created the requesting issue.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L510:the-user-created-the-requesting-issue",
+      "heading": "The user created the requesting issue.",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -544,8 +535,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:514",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L514:fetch-the-board-user-s-mine-inbox-issues",
-      "heading": "Fetch the board user's Mine inbox issues.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L514:fetch-the-requesting-user-s-mine-inbox-issues",
+      "heading": "Fetch the requesting user's Mine inbox issues.",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -553,8 +544,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:528",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L528:summarize-it-back-to-the-board-in-a-comment-or-document",
-      "heading": "Summarize it back to the board in a comment or document.",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L528:summarize-it-for-the-requester-in-a-comment-or-document",
+      "heading": "Summarize it for the requester in a comment or document.",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "write_document",
       "expectedMockState": "operation_result"
@@ -733,8 +724,8 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:709",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L709:company-branding-ceo-board",
-      "heading": "Company Branding (CEO / Board)",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L709:company-branding-ceo-users",
+      "heading": "Company Branding (CEO / Users)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -758,199 +749,190 @@
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:781",
+      "id": "skill:skills/paperclip/references/api-reference.md:793",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L781:project-setup-create-workspace",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L793:project-setup-create-workspace",
       "heading": "Project Setup (Create + Workspace)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:805",
+      "id": "skill:skills/paperclip/references/api-reference.md:817",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L805:option-a-one-call-create-with-workspace",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L817:option-a-one-call-create-with-workspace",
       "heading": "Option A: One-call create with workspace",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:824",
+      "id": "skill:skills/paperclip/references/api-reference.md:836",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L824:option-b-two-calls-project-first-then-workspace",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L836:option-b-two-calls-project-first-then-workspace",
       "heading": "Option B: Two calls (project first, then workspace)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:853",
+      "id": "skill:skills/paperclip/references/api-reference.md:865",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L853:governance-and-approvals",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L865:governance-and-approvals",
       "heading": "Governance and Approvals",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:857",
+      "id": "skill:skills/paperclip/references/api-reference.md:869",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L857:requesting-a-hire-management-only",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L869:requesting-a-hire-management-only",
       "heading": "Requesting a hire (management only)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:922",
+      "id": "skill:skills/paperclip/references/api-reference.md:934",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L922:ceo-strategy-approval",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L934:ceo-strategy-approval",
       "heading": "CEO strategy approval",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:931",
+      "id": "skill:skills/paperclip/references/api-reference.md:943",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L931:questions-and-waiting-for-human-input",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L943:questions-and-waiting-for-human-input",
       "heading": "Questions and waiting for human input",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "request_human_input",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1035",
+      "id": "skill:skills/paperclip/references/api-reference.md:1047",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1035:issue-thread-confirmations",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1047:issue-thread-confirmations",
       "heading": "Issue-thread confirmations",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1093",
+      "id": "skill:skills/paperclip/references/api-reference.md:1105",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1093:conversational-confirmation-answers",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1105:conversational-confirmation-answers",
       "heading": "Conversational confirmation answers",
       "primaryDisposition": "always_agent_tool",
       "semanticOperation": "call_api",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1099",
+      "id": "skill:skills/paperclip/references/api-reference.md:1111",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1099:checkbox-confirmations",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1111:checkbox-confirmations",
       "heading": "Checkbox confirmations",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1214",
+      "id": "skill:skills/paperclip/references/api-reference.md:1226",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1214:item-verdict-requests",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1226:item-verdict-requests",
       "heading": "Item verdict requests",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1324",
+      "id": "skill:skills/paperclip/references/api-reference.md:1336",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1324:checking-approval-status",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1336:checking-approval-status",
       "heading": "Checking approval status",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1330",
+      "id": "skill:skills/paperclip/references/api-reference.md:1350",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1330:approval-follow-up-requesting-agent",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1350:approval-follow-up-requesting-agent",
       "heading": "Approval follow-up (requesting agent)",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1348",
+      "id": "skill:skills/paperclip/references/api-reference.md:1368",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1348:issue-lifecycle",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1368:issue-lifecycle",
       "heading": "Issue Lifecycle",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1380",
+      "id": "skill:skills/paperclip/references/api-reference.md:1400",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1380:error-handling",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1400:error-handling",
       "heading": "Error Handling",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1394",
+      "id": "skill:skills/paperclip/references/api-reference.md:1414",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1394:full-api-reference",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1414:full-api-reference",
       "heading": "Full API Reference",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1396",
+      "id": "skill:skills/paperclip/references/api-reference.md:1416",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1396:agents",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1416:agents",
       "heading": "Agents",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1417",
+      "id": "skill:skills/paperclip/references/api-reference.md:1439",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1417:issues-tasks",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1439:issues-tasks",
       "heading": "Issues (Tasks)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1458",
+      "id": "skill:skills/paperclip/references/api-reference.md:1481",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1458:companies-projects-goals",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1481:companies-projects-goals",
       "heading": "Companies, Projects, Goals",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1482",
+      "id": "skill:skills/paperclip/references/api-reference.md:1505",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1482:routines",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1505:routines",
       "heading": "Routines",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1506",
+      "id": "skill:skills/paperclip/references/api-reference.md:1529",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1506:areas-and-responsibilities",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1529:areas-and-responsibilities",
       "heading": "Areas and responsibilities",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/api-reference.md:1527",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1527:responsibility-bars",
-      "heading": "Responsibility bars",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
@@ -958,79 +940,88 @@
     {
       "id": "skill:skills/paperclip/references/api-reference.md:1550",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1550:automation-conversations-and-standing-checks",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1550:responsibility-bars",
+      "heading": "Responsibility bars",
+      "primaryDisposition": "optional_agent_tool",
+      "semanticOperation": "scoped_discovery",
+      "expectedMockState": "operation_result"
+    },
+    {
+      "id": "skill:skills/paperclip/references/api-reference.md:1573",
+      "kind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1573:automation-conversations-and-standing-checks",
       "heading": "Automation conversations and standing checks",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1566",
+      "id": "skill:skills/paperclip/references/api-reference.md:1589",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1566:dashboard-conversations",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1589:dashboard-conversations",
       "heading": "Dashboard conversations",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1581",
+      "id": "skill:skills/paperclip/references/api-reference.md:1604",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1581:responsibility-status",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1604:responsibility-status",
       "heading": "Responsibility status",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1597",
+      "id": "skill:skills/paperclip/references/api-reference.md:1620",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1597:approvals-costs-activity-dashboard",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1620:approvals-costs-activity-dashboard",
       "heading": "Approvals, Costs, Activity, Dashboard",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1619",
+      "id": "skill:skills/paperclip/references/api-reference.md:1642",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1619:secrets",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1642:secrets",
       "heading": "Secrets",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1632",
+      "id": "skill:skills/paperclip/references/api-reference.md:1655",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1632:agent-secret-proposals",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1655:agent-secret-proposals",
       "heading": "Agent secret proposals",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1685",
+      "id": "skill:skills/paperclip/references/api-reference.md:1708",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1685:re-bind-an-existing-secret-under-a-new-path-no-secret-id",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1708:re-bind-an-existing-secret-under-a-new-path-no-secret-id",
       "heading": "Re-bind an existing secret under a new path (no secret ID)",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1732",
+      "id": "skill:skills/paperclip/references/api-reference.md:1755",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1732:agent-secret-access",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1755:agent-secret-access",
       "heading": "Agent secret access",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:1772",
+      "id": "skill:skills/paperclip/references/api-reference.md:1795",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1772:common-mistakes",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md#L1795:common-mistakes",
       "heading": "Common Mistakes",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
@@ -1053,123 +1044,6 @@
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:1",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L1:cases",
-      "heading": "Cases",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:43",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L43:core-model",
-      "heading": "Core Model",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:62",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L62:upsert-semantics",
-      "heading": "Upsert Semantics",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:100",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L100:start-and-hand-off-work",
-      "heading": "Start And Hand Off Work",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:249",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L249:example-factory-instructions",
-      "heading": "Example factory instructions",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:272",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L272:read-and-search",
-      "heading": "Read And Search",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:355",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L355:task-documents-and-legacy-case-documents",
-      "heading": "Task Documents And Legacy Case Documents",
-      "primaryDisposition": "always_agent_tool",
-      "semanticOperation": "write_document",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:389",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L389:fields",
-      "heading": "Fields",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:422",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L422:issue-links",
-      "heading": "Issue Links",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:447",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L447:child-cases",
-      "heading": "Child Cases",
-      "primaryDisposition": "optional_agent_tool",
-      "semanticOperation": "scoped_discovery",
-      "expectedMockState": "operation_result"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:466",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L466:attachments",
-      "heading": "Attachments",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:479",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L479:lifecycle",
-      "heading": "Lifecycle",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
-    },
-    {
-      "id": "skill:skills/paperclip/references/cases.md:493",
-      "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/cases.md#L493:worked-blog-post-example",
-      "heading": "Worked Blog Post Example",
-      "primaryDisposition": "control_plane_owned",
-      "semanticOperation": "runtime_reconciliation",
-      "expectedMockState": "runtime_decision_record"
     },
     {
       "id": "skill:skills/paperclip/references/company-skills.md:1",
@@ -1442,99 +1316,99 @@
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:78",
+      "id": "skill:skills/paperclip/references/routines.md:79",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L78:catch-up-policies",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L79:catch-up-policies",
       "heading": "Catch-Up Policies",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:89",
+      "id": "skill:skills/paperclip/references/routines.md:90",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L89:activity-gated-scheduled-runs",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L90:activity-gated-scheduled-runs",
       "heading": "Activity-Gated Scheduled Runs",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:109",
+      "id": "skill:skills/paperclip/references/routines.md:110",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L109:example-skip-quiet-nights",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L110:example-skip-quiet-nights",
       "heading": "Example: skip quiet nights",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:128",
+      "id": "skill:skills/paperclip/references/routines.md:129",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L128:adding-triggers",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L129:adding-triggers",
       "heading": "Adding Triggers",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:138",
+      "id": "skill:skills/paperclip/references/routines.md:139",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L138:schedule-cron",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L139:schedule-cron",
       "heading": "Schedule (cron)",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:152",
+      "id": "skill:skills/paperclip/references/routines.md:153",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L152:webhook",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L153:webhook",
       "heading": "Webhook",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:169",
+      "id": "skill:skills/paperclip/references/routines.md:170",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L169:api-manual-only",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L170:api-manual-only",
       "heading": "API (manual only)",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:181",
+      "id": "skill:skills/paperclip/references/routines.md:182",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L181:updating-and-deleting-triggers",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L182:updating-and-deleting-triggers",
       "heading": "Updating and Deleting Triggers",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:198",
+      "id": "skill:skills/paperclip/references/routines.md:199",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L198:manual-run",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L199:manual-run",
       "heading": "Manual Run",
       "primaryDisposition": "control_plane_owned",
       "semanticOperation": "runtime_reconciliation",
       "expectedMockState": "runtime_decision_record"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:214",
+      "id": "skill:skills/paperclip/references/routines.md:215",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L214:updating-a-routine",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L215:updating-a-routine",
       "heading": "Updating a Routine",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",
       "expectedMockState": "operation_result"
     },
     {
-      "id": "skill:skills/paperclip/references/routines.md:225",
+      "id": "skill:skills/paperclip/references/routines.md:226",
       "kind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/routines.md#L225:reading-routines-and-runs",
+      "sourceAnchor": "skills/paperclip/references/routines.md#L226:reading-routines-and-runs",
       "heading": "Reading Routines and Runs",
       "primaryDisposition": "optional_agent_tool",
       "semanticOperation": "scoped_discovery",

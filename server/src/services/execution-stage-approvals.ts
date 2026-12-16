@@ -30,6 +30,7 @@ import {
   type IssueStatus,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { isUuidShaped } from "../lib/uuid-shape.js";
 import { logger } from "../middleware/logger.js";
 import { runAfterResponse } from "./run-after-response.js";
 import {
@@ -61,6 +62,7 @@ import {
   type IssuePostCommitAction,
 } from "./issues.js";
 import { loadStageParticipantLoads } from "./stage-participant-loads.js";
+import { sortApprovalsForList } from "./approvals.js";
 import type { heartbeatService } from "./heartbeat.js";
 
 const GITHUB_PR_URL_RE =
@@ -377,11 +379,13 @@ export function buildApprovalPullRequests(
 }
 
 /**
- * A review stage handed to a human after an agent requested changes — the
- * exhausted agent review loop with no agent manager to escalate to. The
- * reviewer did not approve, so this is never a Board approval card; the human
- * still sees it as an issue assigned to them. A human's own changes request
- * resets `changesRequestedCount`, so a resubmission they asked for still shows.
+ * A review stage handed to a human after an agent requested changes. New
+ * exhausted loops with no agent manager now block the issue instead (no
+ * pending stage), so this matches holds escalated before that change, which
+ * stay pending until their human decides. The reviewer did not approve, so
+ * this is never a Board approval card; the human still sees it as an issue
+ * assigned to them. A human's own changes request resets
+ * `changesRequestedCount`, so a resubmission they asked for still shows.
  */
 export function isChangesRequestedReviewHandoff(state: IssueExecutionState | null | undefined): boolean {
   return (
@@ -479,6 +483,7 @@ function toProjectedApproval(input: {
     decidedAt: input.decidedAt ?? null,
     createdAt: input.createdAt,
     updatedAt: input.updatedAt,
+    linkedIssuePriority: input.payload.priority ?? null,
   };
 }
 
@@ -778,7 +783,7 @@ export async function listPendingExecutionStageApprovals(
     if (!liveByExternalId.has(key)) liveByExternalId.set(key, toPullRequestLiveState(row));
   }
 
-  return pending.map((entry) => {
+  const projected = pending.map((entry) => {
     const { row, state, stageId, stageType, participantUserId } = entry;
     const policy = policyByIssueId.get(row.id) ?? null;
     const selectedDecision = selectedDecisionByIssueId.get(row.id) ?? null;
@@ -879,6 +884,8 @@ export async function listPendingExecutionStageApprovals(
       updatedAt: row.updatedAt,
     });
   });
+
+  return sortApprovalsForList(projected, "pending");
 }
 
 export async function getPendingExecutionStageApproval(
@@ -887,6 +894,7 @@ export async function getPendingExecutionStageApproval(
   stageId: string,
   readCondition?: SQL<boolean>,
 ): Promise<Approval | null> {
+  if (!isUuidShaped(issueId)) return null;
   const [row] = await db
     .select({ id: issues.id, companyId: issues.companyId })
     .from(issues)

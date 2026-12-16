@@ -226,6 +226,23 @@ export async function readChatControlRecoveryStop(
       return { kind: "unresolved" };
     if (run.agentId !== scope.agentId)
       return { kind: depth > 0 ? "clear" : "unresolved" };
+    if (depth === 0) {
+      // A committed chat close requires a chat_conversations row bound to
+      // (companyId, issueId). Short-circuit non-chat issues after validating
+      // the starting run so long continuation chains (>MAX_ANCESTRY) do not
+      // walk the entire history and falsely fall through to "unresolved".
+      const [linkedConversation] = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .where(
+          and(
+            eq(chatConversations.companyId, scope.companyId),
+            eq(chatConversations.issueId, scope.issueId),
+          ),
+        )
+        .limit(1);
+      if (!linkedConversation) return { kind: "clear" };
+    }
     const [wake] = run.wakeupRequestId
       ? await db
           .select()

@@ -8,8 +8,8 @@ import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
-import { evaluateBlockerAgentHandoff } from "./blocker-owner-handoff.js";
 import { hasNativeWorkspaceFinalizationOwner } from "./native-workspace-finalization-recovery-state.js";
+import { isNativeWorkspaceFinalizationDeferral } from "./native-workspace-finalization-state.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { lockCurrentNativeCompletionContract } from "./completion-contracts.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
@@ -61,6 +61,7 @@ import {
   type NativeStatusDecision,
   type NativeStatusEffect,
 } from "./status-arbiter.js";
+import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -79,7 +80,16 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
-import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
+import {
+  COMPLETION_REVIEW_STAGE_REASON,
+  COMPLETION_REVIEW_STAGE_REJECTED_REASON,
+  EXECUTION_STAGE_HAND_BACK_REASON,
+  FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS,
+  completionReviewStageEntry,
+  finalStageApprovalOutcome,
+  parseIssueExecutionState,
+} from "../issue-execution-policy.js";
+import { executionStageApprovalByRun, executionStageApprovedByRun } from "./execution-stage-approval.js";
 import { companySkillService } from "../company-skills.js";
 import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -658,7 +668,7 @@ async function materializeDecisionEffect(input: {
         idempotencyKey: `native-attention:${input.decisionId}`,
         sourceRunId: input.runId,
         title: "Native attention request",
-        summary: "The native runner requires a board response.",
+        summary: "The native runner requires a user response.",
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
@@ -1181,6 +1191,16 @@ async function materializeDecisionEffect(input: {
           ),
         );
     }
+    const [existingRun] = await input.tx
+      .select({ resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.id, input.runId),
+          eq(heartbeatRuns.companyId, input.companyId),
+        ),
+      )
+      .for("update");
     await notifyExternalAgentSettlement(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyInstructionCollection(input.tx, { companyId: input.companyId, runId: input.runId });
     await notifyCancelledWorkspacePreservation(input.tx, { companyId: input.companyId, runId: input.runId });
@@ -1190,6 +1210,21 @@ async function materializeDecisionEffect(input: {
       .update(heartbeatRuns)
       .set({
         status: "cancelled",
+        // Stamp the cancellation with attribution, like every other
+        // run-cancellation write. Without an errorCode and a resultJson
+        // marker the terminalised run is indistinguishable from agent
+        // stranding, and recovery can re-wake an agent that a status
+        // decision deliberately stopped.
+        errorCode: "native_cancelled_continuations",
+        error: "Cancelled by native status decision (cancel_continuations)",
+        resultJson: {
+          ...(existingRun?.resultJson ?? {}),
+          stopReason: "cancelled",
+          cancelledByActorType: "system",
+          cancelledByActorId: "native-status-committer",
+          cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+          cancelledInteractionIds: interactionRows.map((row) => row.id),
+        },
         finishedAt: new Date(),
         updatedAt: new Date(),
       })
@@ -1201,6 +1236,25 @@ async function materializeDecisionEffect(input: {
       )
       .returning();
     if (!run) throw new Error("native_continuation_cancellation_run_missing");
+    await persistActivity(input.tx, {
+      companyId: input.companyId,
+      actorType: "system",
+      actorId: "native-status-committer",
+      action: "heartbeat.cancelled",
+      entityType: "heartbeat_run",
+      entityId: run.id,
+      agentId: run.agentId,
+      runId: run.id,
+      issueId: input.issue.id,
+      details: {
+        source: "native_status_decision",
+        decisionId: input.decisionId,
+        stopReason: "cancelled",
+        errorCode: "native_cancelled_continuations",
+        cancelledWakeRequestIds: wakeRows.map((row) => row.id),
+        cancelledInteractionIds: interactionRows.map((row) => row.id),
+      },
+    });
     input.terminalRunsToEmit?.push(run);
     return {
       effectKind: effect.kind,
@@ -1684,6 +1738,18 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/** Whether the run recorded the final-stage approval on the task's current state (unlocked read). */
+async function runRecordedFinalStageApproval(db: Db, input: { companyId: string; issueId: string; runId: string }) {
+  const [row] = await db.select({ agentId: heartbeatRuns.agentId, executionState: issues.executionState })
+    .from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+    .limit(1);
+  if (!row?.agentId) return false;
+  return executionStageApprovedByRun(db, { id: input.runId, companyId: input.companyId, agentId: row.agentId },
+    { id: input.issueId, executionState: row.executionState });
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1719,6 +1785,11 @@ export async function commitNativeStatusDecision(input: {
     resultId: string;
     gateId: string;
   };
+  /**
+   * The caller found that this run recorded the final-stage approval that
+   * closes the task. A hint only: it is re-verified under the issue lock.
+   */
+  executionStageApprovedByRun?: boolean;
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -1730,11 +1801,15 @@ export async function commitNativeStatusDecision(input: {
   if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
-      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE) && !input.requireProviderFailureOwner) {
+      || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
   }
   let verifiedMergedPullRequests: ReadonlySet<string> | undefined;
-  if (input.decision.statusAction === "done") {
+  // A stage reviewer closing the task with its own recorded final-stage
+  // approval delivered the review, not the implementer's pull request or files.
+  const closesByOwnStageApproval = input.decision.statusAction === "done" &&
+    (input.executionStageApprovedByRun ?? await runRecordedFinalStageApproval(input.db, input));
+  if (input.decision.statusAction === "done" && !closesByOwnStageApproval) {
     try { verifiedMergedPullRequests = await verifyNativePullRequestCompletion(input.db, input); }
     catch (error) {
       if (error instanceof NativePullRequestCompletionError) throw new NativeStatusRaceError();
@@ -1786,15 +1861,28 @@ export async function commitNativeStatusDecision(input: {
     const [originRun] = await tx.select({
       agentId: heartbeatRuns.agentId,
       responsibleUserId: heartbeatRuns.responsibleUserId,
-      driverKind: heartbeatRuns.driverKind,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
-      runnerProfileJson: heartbeatRuns.runnerProfileJson,
     }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (input.requireReassessmentSource) {
       const expected = input.requireReassessmentSource;
       const now = Date.now();
+      const pendingDecision = coordinator.phase !== "committed" && coordinator.decisionId
+        ? await tx.select({ reasonCode: statusDecisions.reasonCode })
+            .from(statusDecisions)
+            .where(and(
+              eq(statusDecisions.id, coordinator.decisionId),
+              eq(statusDecisions.companyId, input.companyId),
+              eq(statusDecisions.issueId, input.issueId),
+            ))
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : null;
       if (coordinator.phase === "terminal_failure" || coordinator.phase !== expected.phase ||
+          isNativeWorkspaceFinalizationDeferral({
+            coordinatorPhase: coordinator.phase,
+            failureCode: coordinator.failureCode,
+            decisionReasonCode: pendingDecision?.reasonCode,
+          }) ||
           coordinator.resultId !== expected.resultId || coordinator.assessmentId !== expected.assessmentId ||
           coordinator.decisionId !== expected.decisionId ||
           (coordinator.nextAttemptAt !== null && coordinator.nextAttemptAt.getTime() > now) ||
@@ -1920,37 +2008,14 @@ export async function commitNativeStatusDecision(input: {
         throw error;
       }
     }
-    if (input.decision.handoffAgentId) {
-      try {
-        const handoff = await evaluateBlockerAgentHandoff(tx as unknown as Db, {
-          companyId: input.companyId,
-          issue,
-          runId: input.runId,
-          actorAgentId: originRun?.agentId ?? null,
-          responsibleUserId: originRun?.responsibleUserId ?? null,
-          driverKind: originRun?.driverKind ?? null,
-          contextSnapshot: originRun?.contextSnapshot,
-          runnerProfileJson: originRun?.runnerProfileJson,
-          targetAgentId: input.decision.handoffAgentId,
-          unblockAction: input.decision.unblockDescriptor?.action ?? "",
-          requireTaskOwner: true,
-          lockSources: true,
-        });
-        if (!handoff.allowed) throw new NativeStatusRaceError();
-      } catch (error) {
-        if (error instanceof NativeStatusRaceError || record(error).code === "55P03" || record(record(error).cause).code === "55P03") {
-          throw new NativeStatusRaceError();
-        }
-        throw error;
-      }
-    }
     // Recheck under the issue lock, retaining run/proposal/document proof until
     // commit. A newer decision cannot race an earlier first-task Done assessment.
     if (input.decision.statusAction === "done" && !await onboardingFirstTaskCompletionAllowed(tx as unknown as Db, {
       companyId: input.companyId, issueId: input.issueId, runId: input.runId,
     })) throw new NativeStatusRaceError();
     if ((input.decision.statusAction === "done" || input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON ||
-        input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REJECTED_REASON) &&
+        input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REJECTED_REASON ||
+        input.decision.reasonCode === EXECUTION_STAGE_HAND_BACK_REASON) &&
         !isConversation(issue) && heldByAnotherRun(issue, input.runId)) {
       throw new NativeStatusRaceError();
     }
@@ -1961,7 +2026,12 @@ export async function commitNativeStatusDecision(input: {
         completionReviewStageEntry(issue, originRun?.agentId ?? "").kind !== "none") {
       throw new NativeStatusRaceError();
     }
-    if (input.decision.statusAction === "done") {
+    // Re-verify the stage approval under the issue lock; a concurrent change
+    // falls through to the deliverable checks and fails closed.
+    const lockedStageApproved = closesByOwnStageApproval && Boolean(originRun?.agentId &&
+      await executionStageApprovedByRun(tx as unknown as Db,
+        { id: input.runId, companyId: input.companyId, agentId: originRun.agentId }, issue));
+    if (input.decision.statusAction === "done" && !lockedStageApproved) {
       try {
         const [saved] = await tx.select({ context: heartbeatRuns.contextSnapshot, receipts: heartbeatRuns.resultJson,
           envelope: nativeRunResults.resultJson }).from(heartbeatRuns)
@@ -2464,6 +2534,24 @@ export async function commitNativeStatusDecision(input: {
       const reviewStage = input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
         ? completionReviewStageEntry(issue, originRun?.agentId ?? "") : null;
       if (reviewStage && reviewStage.kind !== "starts") throw new NativeStatusRaceError();
+      // Fork APP-306: this run's final-stage approval hands delivery back to
+      // the executor. Re-derive the outcome from the locked task and its saved
+      // decision, as the issue route decides it; a changed task makes the
+      // saved decision stale.
+      let handBack: { outcome: Extract<ReturnType<typeof finalStageApprovalOutcome>, { kind: "hand_back" }>;
+        approval: { stageId: string; stageType: string } } | null = null;
+      if (reasonCode === EXECUTION_STAGE_HAND_BACK_REASON) {
+        const approval = originRun?.agentId && issue.status === "in_review" &&
+          issue.assigneeAgentId === originRun.agentId && !issue.assigneeUserId
+          ? await executionStageApprovalByRun(tx as unknown as Db,
+            { id: input.runId, companyId: input.companyId, agentId: originRun.agentId }, issue)
+          : null;
+        const outcome = approval ? finalStageApprovalOutcome(parseIssueExecutionState(issue.executionState)) : null;
+        if (!approval || outcome?.kind !== "hand_back" || outcome.status !== input.decision.toStatus) {
+          throw new NativeStatusRaceError();
+        }
+        handBack = { outcome, approval };
+      }
       const projected = await issueService(tx as unknown as Db).update(
         input.issueId,
         {
@@ -2472,11 +2560,7 @@ export async function commitNativeStatusDecision(input: {
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,
           unblockDescriptor: input.decision.unblockDescriptor,
-          // A blocker naming another agent hands it the task, so its blocker
-          // wake is delivered. Only the reporting assignee can hand it off.
-          ...(input.decision.handoffAgentId && !issue.assigneeUserId &&
-            originRun?.agentId && issue.assigneeAgentId === originRun.agentId
-            ? { assigneeAgentId: input.decision.handoffAgentId } : {}),
+          ...(handBack ? handBack.outcome.assigneePatch : {}),
           actorAgentId: originRun?.agentId ?? null,
           actorUserId: null,
         },
@@ -2497,6 +2581,22 @@ export async function commitNativeStatusDecision(input: {
           lastDecisionOutcome: state.lastDecisionOutcome, allowedActions: ["approve", "request_changes"] };
         await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
           agentId: participant.agentId, reason, idempotencyKey: `native-status:${decisionRow.id}:execution-stage`,
+          payload: { mutation: "update", executionStage },
+          contextSnapshot: { executionStage, executionStageSource: "issue.execution_stage" } });
+      }
+      // The executor gets the task back with the same wake the issue route
+      // sends for a hand-back approval.
+      const returnAssignee = handBack?.outcome.returnAssignee;
+      if (handBack && returnAssignee?.type === "agent" && returnAssignee.agentId) {
+        const state = parseIssueExecutionState(updated.executionState);
+        const executionStage = { wakeRole: "executor", stageId: handBack.approval.stageId,
+          stageType: handBack.approval.stageType, currentParticipant: state?.currentParticipant ?? null,
+          returnAssignee, reviewRequest: state?.reviewRequest ?? null,
+          lastDecisionOutcome: state?.lastDecisionOutcome ?? null,
+          allowedActions: [...FINAL_APPROVAL_HAND_BACK_ALLOWED_ACTIONS] };
+        await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,
+          agentId: returnAssignee.agentId, reason: "issue_assigned",
+          idempotencyKey: `native-status:${decisionRow.id}:execution-stage-hand-back`,
           payload: { mutation: "update", executionStage },
           contextSnapshot: { executionStage, executionStageSource: "issue.execution_stage" } });
       }
@@ -2763,8 +2863,50 @@ export async function commitNativeStatusDecision(input: {
         toStatus: input.decision.toStatus,
         reasonCode,
         effectCount: materialized.length,
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId
+          ? {
+              previousAssigneeAgentId: issue.assigneeAgentId,
+              assigneeAgentId: updated.assigneeAgentId,
+            }
+          : {}),
+        ...(updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              previousAssigneeUserId: issue.assigneeUserId,
+              assigneeUserId: updated.assigneeUserId,
+            }
+          : {}),
+        ...(updated.assigneeAgentId !== issue.assigneeAgentId ||
+        updated.assigneeUserId !== issue.assigneeUserId
+          ? {
+              changes: {
+                ...(updated.assigneeAgentId !== issue.assigneeAgentId
+                  ? {
+                      assigneeAgentId: {
+                        from: issue.assigneeAgentId,
+                        to: updated.assigneeAgentId,
+                      },
+                    }
+                  : {}),
+                ...(updated.assigneeUserId !== issue.assigneeUserId
+                  ? {
+                      assigneeUserId: {
+                        from: issue.assigneeUserId,
+                        to: updated.assigneeUserId,
+                      },
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       },
     });
+    // A superseding assessment only links decision history for this chat. The
+    // linked-task panels read task handoffs, questions and human decisions.
+    if (issue.conversationAgentId && input.decision.statusAction === "preserve" &&
+        reasonCode === "prior_status_terminal_preserved" && materialized.length === 1 &&
+        materialized[0]?.effectKind === "append_superseding_assessment") {
+      publication.payload.chatTaskPanelsUnchanged = true;
+    }
     publications.push(publication);
     return {
       decision: { ...decisionRow, applicationState },

@@ -1,6 +1,6 @@
 import { and, eq, gt, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import {
-  agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, type Db,
+  activityLog, agents, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, type Db,
 } from "@paperclipai/db";
 import { ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON } from "@paperclipai/shared";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
@@ -122,30 +122,67 @@ const FAILED_RUN_PROBE_BATCH_SIZE = 1000;
 export async function listFailedRunsWithNewerRun(db: Db, companyId: string, failedRuns: FailedRunProbe[]) {
   const withNewerRun = new Set<string>();
   const keyed = failedRuns.filter(run => run.issueId !== null);
-  for (let start = 0; start < keyed.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
-    const batch = keyed.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
-    for (const id of await listFailedRunBatchWithNewerRun(db, companyId, batch)) withNewerRun.add(id);
-  }
   const unkeyed = failedRuns.filter(run => run.issueId === null);
-  if (unkeyed.length === 0) return withNewerRun;
-  const agentIds = [...new Set(unkeyed.map(run => run.agentId))];
-  const oldestCreatedAt = unkeyed.reduce((oldest, run) => run.createdAt < oldest ? run.createdAt : oldest,
-    unkeyed[0]!.createdAt);
-  const latestByAgent = new Map<string, Date>();
-  for (let start = 0; start < agentIds.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
-    const rows = await db.select({
-      agentId: heartbeatRuns.agentId,
-      createdAt: sql<Date>`max(${heartbeatRuns.createdAt})`.mapWith(heartbeatRuns.createdAt),
-    }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId),
-      inArray(heartbeatRuns.agentId, agentIds.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE)),
-      gt(heartbeatRuns.createdAt, oldestCreatedAt),
-      sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId', '') = ''`,
-    )).groupBy(heartbeatRuns.agentId);
-    for (const row of rows) latestByAgent.set(row.agentId, row.createdAt);
-  }
+
+  const [keyedBatches, unkeyedIds] = await Promise.all([
+    (async () => {
+      const ids: string[] = [];
+      for (let start = 0; start < keyed.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
+        const batch = keyed.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
+        ids.push(...(await listFailedRunBatchWithNewerRun(db, companyId, batch)));
+      }
+      return ids;
+    })(),
+    listUnkeyedFailedRunsWithNewerRun(db, companyId, unkeyed),
+  ]);
+
+  for (const id of keyedBatches) withNewerRun.add(id);
+  for (const id of unkeyedIds) withNewerRun.add(id);
+  return withNewerRun;
+}
+
+async function listUnkeyedFailedRunsWithNewerRun(db: Db, companyId: string, unkeyed: FailedRunProbe[]) {
+  if (unkeyed.length === 0) return [];
+  const oldestByAgent = new Map<string, Date>();
   for (const run of unkeyed) {
-    if ((latestByAgent.get(run.agentId)?.getTime() ?? 0) > run.createdAt.getTime()) withNewerRun.add(run.id);
+    const existing = oldestByAgent.get(run.agentId);
+    if (!existing || run.createdAt < existing) oldestByAgent.set(run.agentId, run.createdAt);
+  }
+  const agentEntries = [...oldestByAgent.entries()];
+  const latestByAgent = new Map<string, Date>();
+  for (let start = 0; start < agentEntries.length; start += FAILED_RUN_PROBE_BATCH_SIZE) {
+    const batch = agentEntries.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
+    const agentIds = batch.map(([agentId]) => agentId);
+    const oldestDates = batch.map(([, createdAt]) => createdAt.toISOString());
+    // Probe one newest unkeyed run per unique agent via LATERAL LIMIT 1 so
+    // thousands of failed runs for one agent still execute one query while
+    // stopping at the newest unkeyed run instead of scanning the full window.
+    const rows = await db.execute(sql`
+      select probe.agent_id as "agentId", latest.created_at as "createdAt"
+      from unnest(
+        ${sql.param(agentIds)}::uuid[],
+        ${sql.param(oldestDates)}::text[]
+      ) as probe(agent_id, oldest_created_at)
+      cross join lateral (
+        select ${heartbeatRuns.createdAt} as created_at
+        from ${heartbeatRuns}
+        where ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.agentId} = probe.agent_id
+          and ${heartbeatRuns.createdAt} > probe.oldest_created_at::timestamptz
+          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId', '') = ''
+        order by ${heartbeatRuns.createdAt} desc
+        limit 1
+      ) latest
+    `) as unknown as Array<{ agentId: string; createdAt: Date | string }>;
+    for (const row of rows) {
+      latestByAgent.set(row.agentId, row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt));
+    }
+  }
+  const withNewerRun: string[] = [];
+  for (const run of unkeyed) {
+    if ((latestByAgent.get(run.agentId)?.getTime() ?? 0) > run.createdAt.getTime()) {
+      withNewerRun.push(run.id);
+    }
   }
   return withNewerRun;
 }
@@ -161,7 +198,7 @@ async function listFailedRunBatchWithNewerRun(db: Db, companyId: string, failedR
   const newerRunExists = (match: SQL) => sql`exists (
     select 1 from ${heartbeatRuns}
     where ${heartbeatRuns.companyId} = ${companyId}
-      and ${heartbeatRuns.agentId} = failed.agent_id
+      and (${heartbeatRuns.agentId} = failed.agent_id or ${heartbeatRuns.status} = 'succeeded')
       and ${heartbeatRuns.createdAt} >= failed.newer_from
       and ${match}
   )`;
@@ -189,6 +226,40 @@ export function terminalBlockerIsStranded<T extends { state?: string; blockingTr
 }
 
 /**
+ * Whether a blocked issue has an unresolved upstream terminal blocker distinct
+ * from itself (APP-5695). Intermediate blocked issues behind an upstream root
+ * collapse onto the root blocker card rather than emitting separate
+ * `blocked-owner:` cards.
+ */
+export function hasUnresolvedUpstreamTerminalBlocker(
+  issueId: string,
+  attention: { terminalBlockerIssueId?: string | null } | null | undefined,
+) {
+  return Boolean(attention?.terminalBlockerIssueId && attention.terminalBlockerIssueId !== issueId);
+}
+
+/** Activity action recorded when a stranded terminal blocker is escalated to the owner's manager (APP-2066). */
+export const TERMINAL_BLOCKER_MANAGER_ESCALATION_ACTION = "issue.terminal_blocker_manager_escalation";
+/** Default SLA before an unresolved manager-escalated terminal blocker surfaces to the board (APP-5695). */
+export const DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS = 24 * 60 * 60 * 1000;
+
+export function resolveBlockerManagerEscalationSlaMs(env: NodeJS.ProcessEnv = process.env) {
+  const raw = env.PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS;
+  if (!raw) return DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_BLOCKER_MANAGER_ESCALATION_SLA_MS;
+  return Math.floor(parsed);
+}
+
+/**
+ * One key per terminal blocker and stall fingerprint. It is not an auto-wake
+ * attempt key (`<reason>:<issueId>:…`), so it never counts as an owner attempt.
+ */
+export function terminalBlockerManagerWakeKey(issueId: string, fingerprint: string) {
+  return `${ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON}:manager:${issueId}:${fingerprint}`;
+}
+
+/**
  * Whether a stranded terminal blocker needs the board now. An agent-owned
  * blocker that Paperclip is still auto-waking (APP-761) does not: its owner
  * gets the wake first, and the card appears only once a human is needed.
@@ -196,9 +267,215 @@ export function terminalBlockerIsStranded<T extends { state?: string; blockingTr
  */
 export function terminalBlockerRequiresAttention<T extends { state?: string; blockingTreeLive?: boolean }>(
   attention: T | null | undefined,
-  autoWake: TerminalBlockerAutoWakeState | null | undefined,
+  autoWake?: TerminalBlockerAutoWakeState | null,
+  routing?: TerminalBlockerRouting | null,
+  now = Date.now(),
+  slaMs = resolveBlockerManagerEscalationSlaMs(),
 ): attention is T & { state: "stalled" | "needs_attention" } {
-  return terminalBlockerIsStranded(attention) && !terminalBlockerAutoWakeHoldsCard(autoWake);
+  return terminalBlockerIsStranded(attention) && !terminalBlockerAutoWakeHoldsCard(autoWake)
+    && terminalBlockerRoutesToBoard(routing, now, slaMs);
+}
+
+/** Manager escalation state recorded for a terminal blocker's current stall fingerprint (APP-5695). */
+export type TerminalBlockerManagerEscalation = {
+  /** Timestamp (ms) when `issue.terminal_blocker_manager_escalation` was recorded for this stall fingerprint. */
+  escalatedAt: number;
+  /** True while a run or wake for this terminal blocker is still active within activeStaleMs. */
+  active: boolean;
+  /** Reachable manager's name, for the collapsed Board card's whyNow once the SLA expires. */
+  managerAgentName?: string | null;
+};
+
+/** Who owns a terminal blocker and who hears about it when it stalls (APP-2066, APP-5695). */
+export type TerminalBlockerRouting = {
+  assigneeAgentId: string | null;
+  assigneeUserId: string | null;
+  /**
+   * The owning agent's manager (`agents.reportsTo`) when it can take a wake.
+   * Null for a root agent or an unreachable manager: then the board is the
+   * manager and keeps the card.
+   */
+  managerAgentId: string | null;
+  /** The blocker has at least one open, visible issue in its `blocks` relations. */
+  blocksTasks: boolean;
+  /** Present once the owner's manager has been escalated for the current stall fingerprint. */
+  managerEscalation?: TerminalBlockerManagerEscalation | null;
+};
+
+/** Whether a manager-routed terminal blocker has exceeded its manager-escalation SLA without progress (APP-5695). */
+export function terminalBlockerManagerEscalationSlaExpired(
+  routing: TerminalBlockerRouting | null | undefined,
+  now = Date.now(),
+  slaMs = resolveBlockerManagerEscalationSlaMs(),
+) {
+  if (!routing?.assigneeAgentId || !routing.managerAgentId || !routing.blocksTasks) return false;
+  const escalation = routing.managerEscalation;
+  if (!escalation || escalation.active) return false;
+  return now - escalation.escalatedAt >= slaMs;
+}
+
+/**
+ * Whether a stranded terminal blocker's card goes to the board (APP-2066, APP-5695).
+ *
+ * - A user-assigned blocker always does: that user is a human owner.
+ * - A blocker that blocks no task does not: there is nothing for the board to
+ *   unblock ("Blocks 0 tasks").
+ * - An agent-owned blocker with a reachable manager stays off the board while
+ *   within the manager-escalation SLA (`PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS`,
+ *   default 24h) after `issue.terminal_blocker_manager_escalation`, then surfaces
+ *   one collapsed board card once the SLA expires on the same stall fingerprint
+ *   with no live run.
+ * - An unassigned blocker or one with no reachable manager surfaces immediately.
+ *
+ * Unknown routing (the blocker row could not be read) keeps the card.
+ */
+export function terminalBlockerRoutesToBoard(
+  routing: TerminalBlockerRouting | null | undefined,
+  now = Date.now(),
+  slaMs = resolveBlockerManagerEscalationSlaMs(),
+) {
+  if (!routing) return true;
+  if (routing.assigneeUserId) return true;
+  if (!routing.blocksTasks) return false;
+  if (routing.assigneeAgentId) {
+    if (routing.managerAgentId === null) return true;
+    return terminalBlockerManagerEscalationSlaExpired(routing, now, slaMs);
+  }
+  return true;
+}
+
+/** The manager that may take a wake about `agent`'s stalled work, or null. */
+export function reachableManager(agent: { reportsTo: string | null } | undefined,
+  managersById: ReadonlyMap<string, Pick<typeof agents.$inferSelect, "id" | "status" | "runtimeConfig">>) {
+  const manager = agent?.reportsTo ? managersById.get(agent.reportsTo) : undefined;
+  if (!manager || AUTO_WAKE_NON_INVOKABLE_AGENT_STATUSES.includes(manager.status)) return null;
+  return isHeartbeatWakeOnDemandEnabled(manager) ? manager : null;
+}
+
+/**
+ * Routing of each terminal blocker, from durable rows only, so the Inbox feed,
+ * its badge count and decision retention route a blocker the same way.
+ */
+export async function loadTerminalBlockerRouting(db: Db, companyId: string, issueIds: readonly string[], now = Date.now()) {
+  const ids = [...new Set(issueIds)];
+  const routing = new Map<string, TerminalBlockerRouting>();
+  if (ids.length === 0) return routing;
+  const rows = await db.select({
+    id: issues.id, status: issues.status, statusVersion: issues.statusVersion,
+    assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+  }).from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, ids)));
+  if (rows.length === 0) return routing;
+  const ownerIds = [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))];
+  const [owners, blocking] = await Promise.all([
+    ownerIds.length === 0 ? [] : db.select({ id: agents.id, reportsTo: agents.reportsTo }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, ownerIds))),
+    // The same edges blockedWorkCountMap (attention.ts) starts from.
+    db.selectDistinct({ id: issueRelations.issueId }).from(issueRelations)
+      .innerJoin(issues, and(eq(issues.id, issueRelations.relatedIssueId), eq(issues.companyId, issueRelations.companyId)))
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
+        inArray(issueRelations.issueId, rows.map(row => row.id)),
+        sql`${issueRelations.relatedIssueId} <> ${issueRelations.issueId}`,
+        notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt))),
+  ]);
+  const managerIds = [...new Set(owners.map(owner => owner.reportsTo).filter((id): id is string => Boolean(id)))];
+  const managers = managerIds.length === 0 ? [] : await db.select({
+    id: agents.id, name: agents.name, status: agents.status, runtimeConfig: agents.runtimeConfig,
+  }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, managerIds)));
+  const ownersById = new Map(owners.map(owner => [owner.id, owner]));
+  const managersById = new Map(managers.map(manager => [manager.id, manager]));
+  const blockingIds = new Set(blocking.map(row => row.id));
+
+  const managerRouted = rows.flatMap((row) => {
+    if (row.assigneeUserId || !row.assigneeAgentId || !blockingIds.has(row.id)) return [];
+    const owner = ownersById.get(row.assigneeAgentId);
+    const manager = reachableManager(owner, managersById);
+    if (!manager) return [];
+    return [{ row, managerName: managersById.get(manager.id)?.name ?? null }];
+  });
+
+  const escalationByIssueId = new Map<string, TerminalBlockerManagerEscalation>();
+  if (managerRouted.length > 0) {
+    const routedIds = managerRouted.map(entry => entry.row.id);
+    const lockRunIds = [...new Set(managerRouted.flatMap(entry =>
+      [entry.row.executionRunId, entry.row.checkoutRunId].filter((id): id is string => Boolean(id))))];
+    const staleBefore = new Date(now - TERMINAL_BLOCKER_AUTO_WAKE.activeStaleMs);
+    const staleBeforeSql = sql`${staleBefore.toISOString()}::timestamptz`;
+    const runIssueId = sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`;
+    const wakeIssueId = sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`;
+    const activityFingerprint = sql<string | null>`${activityLog.details} ->> 'fingerprint'`;
+    const [escalationActivities, managerWakes, activeRunRows, activeLockRuns, activeWakeRows] = await Promise.all([
+      db.select({ issueId: activityLog.entityId, fingerprint: activityFingerprint, createdAt: activityLog.createdAt })
+        .from(activityLog).where(and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          inArray(activityLog.entityId, routedIds),
+          eq(activityLog.action, TERMINAL_BLOCKER_MANAGER_ESCALATION_ACTION),
+        )),
+      db.select({ issueId: wakeIssueId, idempotencyKey: agentWakeupRequests.idempotencyKey, requestedAt: agentWakeupRequests.requestedAt })
+        .from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId),
+          inArray(wakeIssueId, routedIds),
+          eq(agentWakeupRequests.reason, ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON),
+          or(...routedIds.map(id => sql`${agentWakeupRequests.idempotencyKey} like ${`${ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON}:manager:${id}:%`}`)),
+        )),
+      db.selectDistinct({ issueId: runIssueId }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        inArray(runIssueId, routedIds),
+        inArray(heartbeatRuns.status, AUTO_WAKE_ACTIVE_RUN_STATUSES),
+        sql`greatest(${heartbeatRuns.updatedAt}, coalesce(${heartbeatRuns.scheduledRetryAt}, ${heartbeatRuns.updatedAt})) > ${staleBeforeSql}`,
+      )),
+      lockRunIds.length === 0 ? [] : db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.id, lockRunIds),
+        inArray(heartbeatRuns.status, AUTO_WAKE_ACTIVE_RUN_STATUSES),
+        gt(heartbeatRuns.updatedAt, staleBefore),
+      )),
+      db.selectDistinct({ issueId: wakeIssueId }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        inArray(wakeIssueId, routedIds),
+        inArray(agentWakeupRequests.status, AUTO_WAKE_PENDING_WAKE_STATUSES),
+        gt(agentWakeupRequests.updatedAt, staleBefore),
+      )),
+    ]);
+    const activeRunIssues = new Set(activeRunRows.map(row => row.issueId));
+    const activeLockRunIds = new Set(activeLockRuns.map(row => row.id));
+    const activeWakeIssues = new Set(activeWakeRows.map(row => row.issueId));
+    for (const { row, managerName } of managerRouted) {
+      const fingerprint = terminalBlockerAutoWakeFingerprint(row);
+      const expectedKey = terminalBlockerManagerWakeKey(row.id, fingerprint);
+      const activityTimes = escalationActivities
+        .filter(entry => entry.issueId === row.id && entry.fingerprint === fingerprint)
+        .map(entry => entry.createdAt.getTime());
+      const wakeTimes = activityTimes.length === 0
+        ? managerWakes
+          .filter(entry => entry.issueId === row.id && entry.idempotencyKey === expectedKey)
+          .map(entry => entry.requestedAt.getTime())
+        : [];
+      const escalatedAt = activityTimes.length > 0
+        ? Math.min(...activityTimes)
+        : wakeTimes.length > 0
+          ? Math.min(...wakeTimes)
+          : null;
+      if (escalatedAt === null) continue;
+      const active = activeRunIssues.has(row.id)
+        || activeWakeIssues.has(row.id)
+        || [row.executionRunId, row.checkoutRunId].some(id => id !== null && activeLockRunIds.has(id));
+      escalationByIssueId.set(row.id, { escalatedAt, active, managerAgentName: managerName });
+    }
+  }
+
+  for (const row of rows) {
+    const owner = row.assigneeAgentId ? ownersById.get(row.assigneeAgentId) : undefined;
+    const manager = reachableManager(owner, managersById);
+    routing.set(row.id, {
+      assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+      managerAgentId: manager?.id ?? null,
+      blocksTasks: blockingIds.has(row.id),
+      managerEscalation: escalationByIssueId.get(row.id) ?? null,
+    });
+  }
+  return routing;
 }
 
 /**
@@ -302,8 +579,28 @@ export function terminalBlockerAutoWakeHoldsCard(state: TerminalBlockerAutoWakeS
   return state?.kind === "active" || (state?.kind === "pending" && !state.overdue);
 }
 
-/** The board card's whyNow when auto-wake gave up or never ran. Null keeps the default text. */
-export function terminalBlockerAutoWakeWhyNow(state: TerminalBlockerAutoWakeState | null | undefined) {
+function formatManagerEscalationAge(elapsedMs: number) {
+  const totalMinutes = Math.floor(elapsedMs / 60_000);
+  if (totalMinutes < 60) return `${Math.max(1, totalMinutes)}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  if (totalHours < 48) return `${totalHours}h`;
+  const totalDays = Math.floor(totalHours / 24);
+  const remainingHours = totalHours % 24;
+  return remainingHours > 0 ? `${totalDays}d ${remainingHours}h` : `${totalDays}d`;
+}
+
+/** The board card's whyNow when auto-wake gave up, manager SLA expired, or wake never ran. Null keeps the default text. */
+export function terminalBlockerAutoWakeWhyNow(
+  state: TerminalBlockerAutoWakeState | null | undefined,
+  routing?: TerminalBlockerRouting | null,
+  now = Date.now(),
+  slaMs = resolveBlockerManagerEscalationSlaMs(),
+) {
+  if (terminalBlockerManagerEscalationSlaExpired(routing, now, slaMs) && routing?.managerEscalation) {
+    const age = formatManagerEscalationAge(Math.max(0, now - routing.managerEscalation.escalatedAt));
+    const manager = routing.managerEscalation.managerAgentName ?? "manager";
+    return `Manager escalation (${manager}) unresolved for ${age}.`;
+  }
   if (state?.kind === "exhausted") return `Auto-woke ${state.agentName} ${state.attempts}×, no progress.`;
   if (state?.kind === "pending" && state.overdue) return `Auto-wake of ${state.agentName} is overdue.`;
   return null;

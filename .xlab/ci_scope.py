@@ -8,17 +8,20 @@ Reads pnpm-workspace.yaml and every workspace package.json to build the
 workspace dependency graph, then classifies the paths changed between BASE_REF
 and HEAD into one of three modes:
 
-  skip    Only non-code, documentation or fork-CI metadata paths changed and
-          no test files were selected: skip pnpm install, typecheck, build and
-          vitest after running .xlab unit tests and validating ci-test-map.txt.
-  scoped  Only specific workspace packages, excluded standalone packages, or
-          test directories changed: typecheck and build only the changed
-          packages and their transitive workspace dependents. Skip the cold
-          Rust compilation of packages/paperclip-runner unless that package (or
-          a runner-binary test) is affected.
-  full    Root configuration, lockfile, patches, shared scripts, toolchain
-          pins (.xlab/flake.*) or unrecognized paths changed: run the full
-          workspace typecheck and build.
+  skip    Only non-code, documentation, fork-CI metadata, container/skill
+          assets, or standalone scripts/test harnesses changed and no test
+          files were selected: skip pnpm install, typecheck, build and vitest
+          after running .xlab unit tests and validating ci-test-map.txt.
+  scoped  Only specific workspace packages, workspace-specific build scripts,
+          excluded standalone packages, or test/script paths with selected
+          tests changed: typecheck and build only the changed packages and
+          their transitive workspace dependents. Skip the cold Rust
+          compilation of packages/paperclip-runner unless that package (or a
+          runner-binary test) is affected.
+  full    Root configuration, lockfile, patches, shared install/typecheck/
+          vitest scripts, toolchain pins (.xlab/flake.*), root Dockerfile, or
+          unrecognized paths changed: run the full workspace typecheck and
+          build.
 
 Stdlib only. Prints JSON to stdout and a short summary to stderr.
 """
@@ -40,12 +43,27 @@ CLI_PACKAGE = "paperclipai"
 UI_PACKAGE = "@paperclipai/ui"
 
 SERVER_PREPARE_RUNNER_PREFIX = "pnpm run prepare:runner-vendor && "
+SERVER_TYPECHECK_PREP_PREFIX = (
+    "pnpm --filter @paperclipai/paperclip-runner run build:typescript && "
+    "pnpm --filter @paperclipai/plugin-sdk ensure-build-deps && "
+)
 
-# Top-level directories whose contents never affect Node/TS/Rust builds or
-# workspace test suites. .xlab/flake.nix and .xlab/flake.lock are handled
-# separately as full-scope toolchain inputs. announcements/ is deliberately
-# absent: ui/src/lib/announcement-preview.ts imports an asset from it with
-# ?raw, so changes there fall through to the full-scope fallback.
+# Top-level directories whose contents never affect Node/TS/Rust workspace
+# typecheck or build steps.
+# - .xlab/flake.nix and .xlab/flake.lock are handled separately as full-scope
+#   toolchain inputs.
+# - docker/ holds container Dockerfiles, compose/quadlet manifests, and image
+#   smoke scripts; root Dockerfile and .dockerignore stay outside docker/ and
+#   still trigger full scope.
+# - skills/ holds runtime markdown skills and standalone helper scripts read
+#   from disk at runtime (and copied into packages only during release.sh); no
+#   workspace typecheck or build reads skills/ (packages/skills-catalog/ is a
+#   workspace package and scopes normally. Mapped skill docs run the Node
+#   capability checks without compiling Rust). Any tests edited alongside docker/ or
+#   skills/ still run in scoped mode.
+# - announcements/ is deliberately absent: ui/src/lib/announcement-preview.ts
+#   imports an asset from it with ?raw, so changes there fall through to the
+#   full-scope fallback.
 NON_CODE_PREFIXES = (
     ".xlab/",
     ".tekton/",
@@ -57,6 +75,8 @@ NON_CODE_PREFIXES = (
     ".agents/",
     "docs/",
     "doc/",
+    "docker/",
+    "skills/",
     "screenshots/",
     "report/",
 )
@@ -72,7 +92,45 @@ NON_CODE_ROOT_FILES = frozenset({
     ".env.runner-e2e.example",
 })
 
-# Toolchain pins under .xlab/ that still require full verification.
+# Shared scripts under scripts/ that participate in install/workspace linking,
+# workspace-wide typecheck/build, or root Vitest/node:test execution. Changes
+# here can affect every package or test run, so they remain full-scope.
+FULL_SCOPE_SCRIPTS = frozenset({
+    # Install, workspace symlinks, and plugin SDK build prep
+    "scripts/link-plugin-dev-sdk.mjs",
+    "scripts/ensure-workspace-package-links.mjs",
+    "scripts/ensure-workspace-package-links.ts",
+    "scripts/ensure-plugin-build-deps.mjs",
+    # Shared TypeScript / typecheck / build-gap infrastructure
+    "scripts/run-tsc.mjs",
+    "scripts/typecheck-low-memory.mjs",
+    "scripts/typecheck-test-programs.mjs",
+    "scripts/typecheck-test-projects.mjs",
+    "scripts/ci-typecheck-lane.mjs",
+    "scripts/run-typecheck-build-gaps.mjs",
+    # Root Vitest config, reporters, shard runner, and node:test runner
+    "scripts/run-vitest-stable.mjs",
+    "scripts/general-server-shard.mjs",
+    "scripts/ci/nightly-only-suites.mjs",
+    "scripts/ci/nightly-only-suites.json",
+    "scripts/ci/run-selected-vitest.mjs",
+    "scripts/ci/vitest-retry.mjs",
+    "scripts/ci/stalled-file-reporter.mjs",
+    "scripts/ci/retry-reporter.mjs",
+    "scripts/ci/oversized-test-files.mjs",
+    "scripts/ci/test-timing-reporter.mjs",
+    "scripts/ci/vitest-shared-postgres.mjs",
+    "scripts/ci/vitest-workers.mjs",
+    "scripts/ci/workspaces-b-shard.mjs",
+    "scripts/ci/test-selection-manifest.mjs",
+    "scripts/ci-profile/node-test.mjs",
+    "scripts/ci-profile/vitest-reporter.mjs",
+    "scripts/ci-profile/node-reporter.mjs",
+    "scripts/ci-profile/record.mjs",
+})
+
+# Toolchain pins, root manifests/configs, and shared scripts that still require
+# full verification.
 FULL_SCOPE_EXACT = frozenset({
     ".xlab/flake.nix",
     ".xlab/flake.lock",
@@ -85,12 +143,40 @@ FULL_SCOPE_EXACT = frozenset({
     "turbo.json",
     ".npmrc",
     ".nvmrc",
+}) | FULL_SCOPE_SCRIPTS
+
+# Fork-CI files that decide how dependencies install (niks3 pnpm store
+# restore, offline install, postinstall runner). A change to one runs the
+# install on the PR, with no workspace typechecked, built or tested, instead
+# of fast-skipping like the rest of .xlab/ (APP-3537).
+INSTALL_SCOPE_EXACT = frozenset({
+    ".xlab/pnpm_install.sh",
+    ".xlab/pnpm_cache.sh",
+    ".xlab/pnpm_cache_stream.py",
+    ".xlab/pnpm-deps.json",
+    ".xlab/postinstall_fast.mjs",
 })
 
 FULL_SCOPE_PREFIXES = (
     "patches/",
-    "scripts/",
+    "scripts/typecheck-sandbox-providers/",
 )
+
+# Scripts under scripts/ invoked by a specific workspace's typecheck or build
+# (including their transitive local imports under scripts/).
+SCRIPT_WORKSPACE_MAP = {
+    "scripts/storybook-catalog.mjs": (UI_PACKAGE,),
+    "scripts/storybook-catalog.d.mts": (UI_PACKAGE,),
+    "scripts/storybook-feature-index.mjs": (UI_PACKAGE,),
+    "scripts/check-maps.mjs": (UI_PACKAGE,),
+    "scripts/feature-map.mjs": (UI_PACKAGE,),
+    "scripts/feature-map.d.mts": (UI_PACKAGE,),
+    "scripts/storybook-agent-avatar-assets.mjs": (UI_PACKAGE,),
+    "scripts/storybook-agent-avatar-assets.d.mts": (UI_PACKAGE,),
+    "scripts/storybook-button-usage.mjs": (UI_PACKAGE,),
+    "scripts/generate-ui-package-json.mjs": (UI_PACKAGE,),
+    "scripts/cli-bundled-npm-dependencies.mjs": (CLI_PACKAGE,),
+}
 
 # Implicit cross-workspace edges not declared in package.json dependencies
 # (cli/tsconfig.json includes create-paperclip-plugin/src; cli/esbuild.config.mjs
@@ -115,13 +201,14 @@ UI_SHARED_WITH_SERVER_FILES = frozenset({
 
 # Test path patterns that require the compiled native paperclip-runnerd binary.
 RUNNER_BINARY_TEST_RE = re.compile(
-    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd)"
+    r"(^packages/paperclip-runner/|prepare-runner-vendor|runner-binary|dev-runner-native-binary|runnerd"
+    r"|/runner-api\.integration\.test\.ts$)"
 )
 
 
 def is_non_code_path(path):
     """True if path cannot affect Node/TypeScript/Rust builds or tests."""
-    if path in FULL_SCOPE_EXACT:
+    if path in FULL_SCOPE_EXACT or path in INSTALL_SCOPE_EXACT:
         return False
     if path.startswith(NON_CODE_PREFIXES):
         return True
@@ -296,8 +383,13 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
     direct_packages = set()
     standalone_dirs = set()
     full_triggers = []
+    install_paths = []
 
     for path in code_paths:
+        if path in INSTALL_SCOPE_EXACT:
+            install_paths.append(path)
+            continue
+
         if path in FULL_SCOPE_EXACT or path.startswith(FULL_SCOPE_PREFIXES):
             full_triggers.append(path)
             continue
@@ -313,14 +405,23 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
                     direct_packages.add(SERVER_PACKAGE)
             continue
 
+        script_owners = SCRIPT_WORKSPACE_MAP.get(path)
+        if script_owners is not None:
+            for owner in script_owners:
+                if owner in packages:
+                    direct_packages.add(owner)
+            continue
+
         standalone = _find_standalone_package_dir(path, workspace_dirs, repo_root)
         if standalone is not None:
             standalone_dirs.add(standalone)
             continue
 
-        if path.startswith("tests/"):
-            # Test-only harnesses (e.g. tests/runner-e2e/*) run their own tests
-            # without needing a full monorepo rebuild.
+        if path.startswith(("tests/", "scripts/")):
+            # Standalone scripts (scripts/__tests__/*, scripts/ci/* selection
+            # tools, worktree/smoke/release scripts) and test-only harnesses
+            # (e.g. tests/runner-e2e/*) run only their own selected tests
+            # without triggering workspace typechecks or builds.
             continue
 
         full_triggers.append(path)
@@ -343,6 +444,20 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
             "needs_runner_rust": True,
         }
 
+    if not direct_packages and not standalone_dirs and not selected_tests and not install_paths:
+        return {
+            "mode": "skip",
+            "reason": "only standalone scripts or test harnesses changed with no selected tests",
+            "run_install": False,
+            "affected_packages": [],
+            "typecheck_packages": [],
+            "build_packages": [],
+            "standalone_dirs": [],
+            "needs_plugin_sdk_deps": False,
+            "needs_runner_ts_deps": False,
+            "needs_runner_rust": False,
+        }
+
     affected = reverse_closure(direct_packages, packages)
     deps_needed = set(forward_closure(affected, packages))
 
@@ -351,7 +466,11 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
     needs_runner_ts_deps = RUNNER_PACKAGE in deps_needed
     needs_runner_rust = (
         RUNNER_PACKAGE in affected
-        or any(RUNNER_BINARY_TEST_RE.search(t) for t in selected_tests)
+        or any(
+            RUNNER_BINARY_TEST_RE.search(t)
+            for t in selected_tests
+            if t != "packages/paperclip-runner/test/capability-contract.test.mjs"
+        )
     )
 
     reason_parts = []
@@ -359,6 +478,8 @@ def plan_scope(changed_paths, packages, selected_tests=(), repo_root=REPO_ROOT):
         reason_parts.append(f"changed workspaces: {', '.join(sorted(direct_packages))}")
     if standalone_dirs:
         reason_parts.append(f"standalone packages: {', '.join(sorted(standalone_dirs))}")
+    if install_paths:
+        reason_parts.append(f"install path changed: {', '.join(sorted(install_paths))}")
     if not reason_parts:
         reason_parts.append("test-only paths changed")
 
@@ -394,6 +515,23 @@ def server_fast_build_command(server_package_json=None):
     return None
 
 
+def server_fast_typecheck_command(server_package_json=None):
+    """Return server's typecheck script without runner/plugin-sdk prep, or None.
+
+    When pr-check or ci.sh has just built @paperclipai/plugin-sdk build deps
+    and @paperclipai/paperclip-runner TypeScript dist, stripping that prefix
+    avoids running build:typescript a second time (~18 s) while still running
+    `node scripts/typecheck-layers.mjs`. Returns None if upstream changes
+    server/package.json's typecheck prefix so callers fall back cleanly.
+    """
+    path = pathlib.Path(server_package_json) if server_package_json else (REPO_ROOT / "server" / "package.json")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    tc_cmd = (manifest.get("scripts") or {}).get("typecheck", "")
+    if tc_cmd.startswith(SERVER_TYPECHECK_PREP_PREFIX):
+        return tc_cmd[len(SERVER_TYPECHECK_PREP_PREFIX):]
+    return None
+
+
 def git_lines(*args):
     result = subprocess.run(["git", *args], check=True, capture_output=True, text=True)
     return [line for line in result.stdout.splitlines() if line]
@@ -402,6 +540,13 @@ def git_lines(*args):
 def main(argv):
     if len(argv) >= 2 and argv[1] == "server-fast-build-cmd":
         cmd = server_fast_build_command()
+        if not cmd:
+            return 1
+        print(cmd)
+        return 0
+
+    if len(argv) >= 2 and argv[1] == "server-fast-typecheck-cmd":
+        cmd = server_fast_typecheck_command()
         if not cmd:
             return 1
         print(cmd)

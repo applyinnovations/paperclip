@@ -1,11 +1,16 @@
 export type OidcProvider = { providerId: string; displayName: string };
 
+/** `unavailable` while a configured provider cannot be reached; the server keeps retrying. */
+export type OidcProviderState = OidcProvider | "unavailable" | null;
+
+export const OIDC_UNAVAILABLE_MESSAGE = "Single sign-on is temporarily unavailable. Try again in a moment.";
+
 export const oidcApi = {
-  getProvider: async (): Promise<OidcProvider | null> => {
+  getProvider: async (): Promise<OidcProviderState> => {
     const response = await fetch("/api/auth/oidc/provider", { credentials: "include", cache: "no-store" });
     if (!response.ok) throw new Error("Cannot check single sign-on.");
-    const result = await response.json() as { provider: OidcProvider | null };
-    return result.provider;
+    const result = await response.json() as { provider: OidcProvider | null; unavailable?: boolean };
+    return result.provider ?? (result.unavailable ? "unavailable" : null);
   },
   begin: async (providerId: string, callbackURL: string, password?: string) => {
     const target = new URL(callbackURL, window.location.origin);
@@ -22,6 +27,7 @@ export const oidcApi = {
         ...(password === undefined ? {} : { additionalData: { password } }),
       }),
     });
+    if (response.status === 503) throw new Error(OIDC_UNAVAILABLE_MESSAGE);
     const result = await response.json() as { url?: string };
     if (!response.ok || !result.url) throw new Error(password === undefined
       ? "Single sign-on failed. Try again or use your Paperclip password."

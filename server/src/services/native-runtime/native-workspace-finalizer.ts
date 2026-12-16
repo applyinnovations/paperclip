@@ -5,7 +5,12 @@ import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
 import { restoreNativeWorkspaceBestEffort } from "./native-workspace-best-effort.js";
-import { withNativeWorkspaceFinalizationOwnership, type NativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
+import {
+  isWorkspaceFinalizationHoldDeadlineError,
+  withNativeWorkspaceFinalizationOwnership,
+  type NativeWorkspaceFinalizationOwnership,
+} from "./native-workspace-finalization-ownership.js";
 import { settleSupersededNativeWorkspaceFinalizations } from "./native-workspace-finalization-supersession.js";
 import { logger } from "../../middleware/logger.js";
 import fs from "node:fs/promises";
@@ -52,6 +57,21 @@ function workspaceSyncFailure(
   };
 }
 
+export function holdDeadlineWorkspaceFinalizationFailure() {
+  return {
+    kind: "failed" as const,
+    operation: {
+      stderrExcerpt: "workspace_lock_lease_lost:hold_deadline",
+      metadata: {
+        workspaceSync: {
+          code: "workspace_sync_out_failed",
+          cause: "workspace_lock_lease_lost:hold_deadline",
+        },
+      },
+    },
+  };
+}
+
 /**
  * Resume the real workspace-finalization action for a result-bearing native
  * run. Durable sandbox-backed runs export and merge the remote workspace;
@@ -63,11 +83,14 @@ export async function attemptNativeWorkspaceFinalization(input: {
   runId: string;
   environmentRuntime?: EnvironmentRuntimeService;
   pluginWorkerManager?: WorkspaceWorkers;
+  maxHoldMs?: number;
 }) {
   const bound = await input.db.select({
     companyId: heartbeatRuns.companyId,
     agentId: heartbeatRuns.agentId,
     runtimeMode: heartbeatRuns.runtimeMode,
+    driverKind: heartbeatRuns.driverKind,
+    nativeIssueId: heartbeatRuns.nativeIssueId,
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
     issueId: nativeRunFinalizations.issueId,
     resultId: nativeRunFinalizations.resultId,
@@ -100,9 +123,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
       logger.warn({ runId: input.runId, error }, "Superseded workspace finalization could not be settled");
     }
   };
-  const owned = await withNativeWorkspaceFinalizationOwnership({
-    db: input.db, companyId: bound.companyId, runId: input.runId,
-  }, async (ownership) => {
+  let owned;
+  try {
+    owned = await withNativeWorkspaceFinalizationOwnership({
+      db: input.db, companyId: bound.companyId, runId: input.runId,
+      ...(input.maxHoldMs !== undefined ? { maxHoldMs: input.maxHoldMs } : {}),
+    }, async (ownership) => {
   // A sweep can be admitted before the live owner publishes a permanent
   // failure or retry delay, then acquire ownership after that owner releases.
   // Recheck admission inside the lock before any copyback or operation receipt.
@@ -147,8 +173,9 @@ export async function attemptNativeWorkspaceFinalization(input: {
   const nativeWorkspaceSync = readNativeWorkspaceSyncReference(
     record(bound.runnerProfileJson).nativeWorkspaceSync,
   );
+  const hasNoWorkspace = Boolean(nativeWorkspaceSync && nativeRunHasNoWorkspaceAccess({ ...bound, id: input.runId }));
   const binding = record(persistedInput.binding);
-  const workspaceId = previous?.executionWorkspaceId
+  const workspaceId = hasNoWorkspace ? null : previous?.executionWorkspaceId
     ?? bound.issueWorkspaceId
     ?? readString(binding.executionWorkspaceId);
   const workspace = workspaceId
@@ -190,12 +217,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
       resumedFromOperationId: previous?.id ?? null,
       owningService: "native_workspace_finalizer",
       ...(recordedTaskLease ? { pluginWorkspaceTaskLease: recordedTaskLease } : {}),
-      observation: workspace?.strategyType === "git_worktree"
+      observation: hasNoWorkspace ? "no_workspace_access" : workspace?.strategyType === "git_worktree"
         ? "managed_git_worktree_branch"
         : "workspace_directory",
     },
     run: async () => {
       await ownership.assertHeld();
+      if (hasNoWorkspace) return { status: "succeeded", exitCode: 0, system: "The external run had no workspace files to restore.\n" };
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
         if (!input.environmentRuntime || !remoteAuthority.location) {
@@ -386,7 +414,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
   });
   await settleSuperseded(ownership, operation);
   return { kind: "completed", operation } as const;
-  });
+    });
+  } catch (error) {
+    if (isWorkspaceFinalizationHoldDeadlineError(error)) {
+      return holdDeadlineWorkspaceFinalizationFailure();
+    }
+    throw error;
+  }
   return owned.acquired ? owned.value : { kind: "waiting", reason: owned.reason } as const;
 }
 
