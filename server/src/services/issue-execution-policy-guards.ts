@@ -1,9 +1,10 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { issueExecutionDecisions } from "@paperclipai/db";
+import { approvals, issueExecutionDecisions } from "@paperclipai/db";
 import type {
   IssueExecutionDecision,
   IssueExecutionPolicy,
+  IssueExecutionStage,
   IssueExecutionState,
 } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
@@ -12,6 +13,8 @@ import {
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
   hydrateLegacyCycleDecisionIds,
+  isBoardApprovalStage,
+  stagePreserved,
   type ExecutionPolicyDecisionLike,
 } from "./issue-execution-policy.js";
 import {
@@ -27,6 +30,22 @@ const UNSATISFIED_EXECUTION_POLICY_STAGES_MESSAGE =
 const PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE =
   "Agents cannot remove or replace unsatisfied review or approval stages in executionPolicy. " +
   'Submit a structured review decision (decision: "approve" or "request_changes" with a comment including Reviewed-SHA) instead.';
+
+const BOARD_APPROVAL_STAGE_NOT_ALLOWED_MESSAGE =
+  "Agents cannot add a Board approval stage (user participants) directly to executionPolicy. " +
+  "Let paperclip-plugin-github add it automatically for sensitive paths, or set boardDecisionRef " +
+  "on the stage to the id of an approved approval in this company.";
+
+const INVALID_BOARD_DECISION_REF_MESSAGE =
+  "boardDecisionRef must reference an approved approval in this company.";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type WaivedExecutionPolicyStage = {
+  id: string;
+  type: IssueExecutionStage["type"];
+  addedBy: IssueExecutionStage["addedBy"] | null;
+};
 
 async function loadRecordedStageDecisions(
   db: Db,
@@ -139,13 +158,95 @@ export async function assertAgentExecutionPolicyStagesSatisfied(
 }
 
 /**
+ * Enforce that an agent cannot add a new Board `approval` stage (with any
+ * `user` participant) unless that stage carries `boardDecisionRef` pointing to
+ * an approved approval in the same company. Also validates any newly set or
+ * changed `boardDecisionRef` on agent-written stages.
+ */
+export async function assertAgentBoardApprovalStagesAllowed(
+  db: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    previousPolicy: IssueExecutionPolicy | null | undefined;
+    nextPolicy: IssueExecutionPolicy | null | undefined;
+  },
+): Promise<void> {
+  if (!input.nextPolicy || input.nextPolicy.stages.length === 0) return;
+  const previousById = new Map(
+    (input.previousPolicy?.stages ?? []).map((stage) => [stage.id, stage]),
+  );
+  const refsToValidate: Array<{ stageId: string; boardDecisionRef: string }> = [];
+
+  for (const stage of input.nextPolicy.stages) {
+    const previousStage = previousById.get(stage.id);
+    const isExistingBoardApprovalStage =
+      Boolean(previousStage) &&
+      isBoardApprovalStage(previousStage!) &&
+      stagePreserved(previousStage!, stage);
+
+    if (isBoardApprovalStage(stage) && !isExistingBoardApprovalStage) {
+      const ref = stage.boardDecisionRef?.trim();
+      if (!ref) {
+        throw unprocessable(BOARD_APPROVAL_STAGE_NOT_ALLOWED_MESSAGE, {
+          code: "board_approval_stage_not_allowed",
+          stageId: stage.id,
+        });
+      }
+      refsToValidate.push({ stageId: stage.id, boardDecisionRef: ref });
+      continue;
+    }
+
+    const ref = stage.boardDecisionRef?.trim();
+    if (ref && ref !== previousStage?.boardDecisionRef) {
+      refsToValidate.push({ stageId: stage.id, boardDecisionRef: ref });
+    }
+  }
+
+  if (refsToValidate.length === 0) return;
+
+  for (const entry of refsToValidate) {
+    if (!UUID_RE.test(entry.boardDecisionRef)) {
+      throw unprocessable(INVALID_BOARD_DECISION_REF_MESSAGE, {
+        code: "invalid_board_decision_ref",
+        stageId: entry.stageId,
+        boardDecisionRef: entry.boardDecisionRef,
+      });
+    }
+  }
+
+  const uniqueIds = [...new Set(refsToValidate.map((entry) => entry.boardDecisionRef))];
+  const approvedRows = await db
+    .select({ id: approvals.id })
+    .from(approvals)
+    .where(
+      and(
+        eq(approvals.companyId, input.companyId),
+        inArray(approvals.id, uniqueIds),
+        eq(approvals.status, "approved"),
+      ),
+    );
+  const approvedIds = new Set(approvedRows.map((row) => row.id));
+  for (const entry of refsToValidate) {
+    if (!approvedIds.has(entry.boardDecisionRef)) {
+      throw unprocessable(INVALID_BOARD_DECISION_REF_MESSAGE, {
+        code: "invalid_board_decision_ref",
+        stageId: entry.stageId,
+        boardDecisionRef: entry.boardDecisionRef,
+      });
+    }
+  }
+}
+
+/**
  * Enforce that an agent cannot bypass required review/approval stages by stripping
  * or replacing unsatisfied stages from `executionPolicy`.
  *
  * With `stageWaiver`, the company's CTO may drop unsatisfied SHA-flagged review
- * stages on an issue with no pull request, with a recorded reason (APP-3779,
- * `execution-policy-stage-waiver.ts`). Returns the waived stage ids (empty when
- * nothing unsatisfied was removed); a refusal adds `reason` to the 422.
+ * stages on an issue with no pull request (APP-3779), or misrouted agent-added
+ * Board approval stages without `boardDecisionRef` even on issues with a pull
+ * request (APP-4682), with a recorded reason (`execution-policy-stage-waiver.ts`).
+ * Returns the waived stage summaries (empty when nothing unsatisfied was
+ * removed); a refusal adds `reason` to the 422.
  */
 export async function assertAgentExecutionPolicyStagesNotRemoved(
   db: Db,
@@ -157,7 +258,7 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
     executionState: IssueExecutionState | null;
     stageWaiver?: ExecutionPolicyStageWaiverRequest;
   },
-): Promise<string[]> {
+): Promise<WaivedExecutionPolicyStage[]> {
   const removedStages = hasRemovedRequiredExecutionStages(
     input.previousPolicy,
     input.nextPolicy,
@@ -177,15 +278,22 @@ export async function assertAgentExecutionPolicyStagesNotRemoved(
 
   if (evaluation.satisfied) return [];
   const unsatisfiedIds = new Set(evaluation.unsatisfiedStages.map((stage) => stage.stageId));
+  const unsatisfiedStages = removedStages.filter((stage) => unsatisfiedIds.has(stage.id));
   const waiver = input.stageWaiver
     ? await evaluateExecutionPolicyStageWaiver(db, {
         ...input.stageWaiver,
         companyId: input.companyId,
         issueId: input.issueId,
-        stages: removedStages.filter((stage) => unsatisfiedIds.has(stage.id)),
+        stages: unsatisfiedStages,
       })
     : null;
-  if (waiver?.allowed) return [...unsatisfiedIds];
+  if (waiver?.allowed) {
+    return unsatisfiedStages.map((stage) => ({
+      id: stage.id,
+      type: stage.type,
+      addedBy: stage.addedBy ?? null,
+    }));
+  }
   throw unprocessable(PROTECTED_EXECUTION_POLICY_STAGES_MESSAGE, {
     code: "execution_policy_stages_protected",
     unsatisfiedStages: evaluation.unsatisfiedStages,

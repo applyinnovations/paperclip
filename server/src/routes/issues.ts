@@ -415,9 +415,11 @@ import {
   type CompanySearchRateLimiter,
 } from "../services/company-search-rate-limit.js";
 import {
+  applyExecutionPolicyStageProvenance,
   applyIssueExecutionPolicyTransition,
   getRequiredExecutionStages,
   hasRemovedRequiredExecutionStages,
+  isBoardApprovalStage,
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
@@ -425,9 +427,11 @@ import {
   withRecordedExecutionDecision,
 } from "../services/issue-execution-policy.js";
 import {
+  assertAgentBoardApprovalStagesAllowed,
   assertAgentExecutionPolicyStagesNotRemoved,
   assertAgentExecutionPolicyStagesSatisfied,
   loadHydratedLegacyCycleDecisionIds,
+  type WaivedExecutionPolicyStage,
 } from "../services/issue-execution-policy-guards.js";
 import {
   attestIssueExecutionDecisionReviewedSha,
@@ -4458,8 +4462,18 @@ export function issueRoutes(
     projectId: string | null,
     requestedPolicy: unknown,
   ) {
-    const policy = normalizeIssueExecutionPolicy(requestedPolicy);
+    const actor = getActorInfo(req);
+    const policy = applyExecutionPolicyStageProvenance({
+      previousPolicy: null,
+      nextPolicy: normalizeIssueExecutionPolicy(requestedPolicy),
+      actor: { type: actor.actorType, id: actor.actorId },
+    });
     if (req.actor.type !== "agent") return policy;
+    await assertAgentBoardApprovalStagesAllowed(db, {
+      companyId,
+      previousPolicy: null,
+      nextPolicy: policy,
+    });
     const trust = await resolveAgentTrustForIssue(
       { agentId: req.actor.agentId, runId: req.actor.runId },
       companyId,
@@ -14525,9 +14539,20 @@ export function issueRoutes(
       const normalizedChildren = [];
       for (const child of requestedChildren) {
         const executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(child.executionPolicy),
+          applyExecutionPolicyStageProvenance({
+            previousPolicy: null,
+            nextPolicy: normalizeIssueExecutionPolicy(child.executionPolicy),
+            actor: { type: actor.actorType, id: actor.actorId },
+          }),
           actor.actorType,
         );
+        if (req.actor.type === "agent") {
+          await assertAgentBoardApprovalStagesAllowed(db, {
+            companyId: sourceIssue.companyId,
+            previousPolicy: null,
+            nextPolicy: executionPolicy,
+          });
+        }
         await assertCanManageIssueMonitor(
           access,
           req,
@@ -15925,27 +15950,32 @@ export function issueRoutes(
           }
         }
       }
+      const previousExecutionPolicy = normalizeIssueExecutionPolicy(
+        existing.executionPolicy ?? null,
+      );
+      let monitorOnlyPolicy = false;
       if (req.body.executionPolicy !== undefined) {
         // A body that only carries `monitor` schedules or clears a wait. It
         // merges onto the stored policy, as the native set_task_monitor tool
         // does, so a review participant can wait on CI without replacing the
         // policy and dissolving the review stage it is pending on. A
         // snapshot-guarded update keeps its full-replacement contract.
-        const monitorOnlyPolicy =
+        monitorOnlyPolicy =
           expectedExecutionPolicy === undefined &&
           isMonitorOnlyExecutionPolicyBody(req.body.executionPolicy);
-        updateFields.executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(
-            monitorOnlyPolicy && existing.executionPolicy
-              ? { ...existing.executionPolicy, monitor: req.body.executionPolicy.monitor }
-              : req.body.executionPolicy,
+        updateFields.executionPolicy = applyExecutionPolicyStageProvenance({
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: applyActorMonitorScheduledBy(
+            normalizeIssueExecutionPolicy(
+              monitorOnlyPolicy && existing.executionPolicy
+                ? { ...existing.executionPolicy, monitor: req.body.executionPolicy.monitor }
+                : req.body.executionPolicy,
+            ),
+            actor.actorType,
           ),
-          actor.actorType,
-        );
+          actor: { type: actor.actorType, id: actor.actorId },
+        });
       }
-      const previousExecutionPolicy = normalizeIssueExecutionPolicy(
-        existing.executionPolicy ?? null,
-      );
       const nextExecutionPolicy =
         updateFields.executionPolicy !== undefined
           ? (updateFields.executionPolicy as NormalizedExecutionPolicy | null)
@@ -15974,14 +16004,21 @@ export function issueRoutes(
       const currentCycleExecutionState = reopeningFromTerminal
         ? null
         : existingExecutionState;
+      const agentUpdatingExecutionPolicy =
+        req.actor.type === "agent" && req.body.executionPolicy !== undefined;
       const agentRemovingExecutionPolicyStages =
-        req.actor.type === "agent" &&
-        req.body.executionPolicy !== undefined &&
+        agentUpdatingExecutionPolicy &&
         hasRemovedRequiredExecutionStages(
           previousExecutionPolicy,
           nextExecutionPolicy,
         ).length > 0;
-      if (req.actor.type === "agent" && req.body.executionPolicy !== undefined) {
+      const agentMutatingBoardApprovalOrRef =
+        agentUpdatingExecutionPolicy &&
+        !monitorOnlyPolicy &&
+        (nextExecutionPolicy?.stages ?? []).some(
+          (stage) => isBoardApprovalStage(stage) || Boolean(stage.boardDecisionRef),
+        );
+      if (agentUpdatingExecutionPolicy) {
         await assertAgentExecutionPolicyStagesNotRemoved(db, {
           companyId: existing.companyId,
           issueId: existing.id,
@@ -15989,6 +16026,11 @@ export function issueRoutes(
           nextPolicy: nextExecutionPolicy,
           executionState: currentCycleExecutionState,
           stageWaiver: { actorAgentId: actor.agentId, commentBody },
+        });
+        await assertAgentBoardApprovalStagesAllowed(db, {
+          companyId: existing.companyId,
+          previousPolicy: previousExecutionPolicy,
+          nextPolicy: nextExecutionPolicy,
         });
       }
 
@@ -16778,7 +16820,7 @@ export function issueRoutes(
         transition.decision && decisionId ? transition.decision : null;
       let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
         null;
-      let waivedExecutionPolicyStageIds: string[] = [];
+      let waivedExecutionPolicyStages: WaivedExecutionPolicyStage[] = [];
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -16802,7 +16844,8 @@ export function issueRoutes(
         persistReviewActivityTransactionally ||
         reviewPolicySensitiveMutationRequested ||
         agentCompletingGatedIssue ||
-        agentRemovingExecutionPolicyStages;
+        agentRemovingExecutionPolicyStages ||
+        agentMutatingBoardApprovalOrRef;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -16823,7 +16866,8 @@ export function issueRoutes(
               return null;
             if (
               agentCompletingGatedIssue ||
-              agentRemovingExecutionPolicyStages
+              agentRemovingExecutionPolicyStages ||
+              agentMutatingBoardApprovalOrRef
             ) {
               const lockedIssue = await svc.getByIdForUpdate(id, tx);
               if (!lockedIssue) return null;
@@ -16832,8 +16876,16 @@ export function issueRoutes(
               );
               const lockedNextPolicy =
                 updateFields.executionPolicy !== undefined
-                  ? normalizeIssueExecutionPolicy(updateFields.executionPolicy)
+                  ? applyExecutionPolicyStageProvenance({
+                      previousPolicy: lockedPreviousPolicy,
+                      nextPolicy: normalizeIssueExecutionPolicy(updateFields.executionPolicy),
+                      actor: { type: actor.actorType, id: actor.actorId },
+                    })
                   : lockedPreviousPolicy;
+              if (updateFields.executionPolicy !== undefined) {
+                updateFields.executionPolicy = lockedNextPolicy;
+                issueUpdateData.executionPolicy = lockedNextPolicy;
+              }
               const lockedReopeningFromTerminal =
                 (lockedIssue.status === "done" ||
                   lockedIssue.status === "cancelled") &&
@@ -16843,8 +16895,8 @@ export function issueRoutes(
               const lockedCycleExecutionState = lockedReopeningFromTerminal
                 ? null
                 : parseIssueExecutionState(lockedIssue.executionState);
-              if (agentRemovingExecutionPolicyStages) {
-                waivedExecutionPolicyStageIds = await assertAgentExecutionPolicyStagesNotRemoved(
+              if (agentUpdatingExecutionPolicy) {
+                waivedExecutionPolicyStages = await assertAgentExecutionPolicyStagesNotRemoved(
                   tx as unknown as Db,
                   {
                     companyId: lockedIssue.companyId,
@@ -16855,6 +16907,11 @@ export function issueRoutes(
                     stageWaiver: { actorAgentId: actor.agentId, commentBody },
                   },
                 );
+                await assertAgentBoardApprovalStagesAllowed(tx as unknown as Db, {
+                  companyId: lockedIssue.companyId,
+                  previousPolicy: lockedPreviousPolicy,
+                  nextPolicy: lockedNextPolicy,
+                });
               }
               if (agentCompletingGatedIssue) {
                 const lockedRequiredPolicy =
@@ -16932,7 +16989,7 @@ export function issueRoutes(
             }
 
             await persistReviewTransitionActivity(tx, updated);
-            if (waivedExecutionPolicyStageIds.length > 0) {
+            if (waivedExecutionPolicyStages.length > 0) {
               await logActivity(
                 tx as unknown as Db,
                 {
@@ -16947,8 +17004,10 @@ export function issueRoutes(
                   entityId: updated.id,
                   details: {
                     identifier: updated.identifier,
-                    stageIds: waivedExecutionPolicyStageIds,
+                    stageIds: waivedExecutionPolicyStages.map((stage) => stage.id),
+                    stages: waivedExecutionPolicyStages,
                     commentId: transactionalComment?.id ?? null,
+                    reason: commentBody?.trim() ?? null,
                   },
                 },
                 postCommitActivityPublications,

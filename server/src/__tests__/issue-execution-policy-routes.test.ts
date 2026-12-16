@@ -1336,7 +1336,13 @@ describe("issue execution policy routes", () => {
     expect(mockIssueService.update).toHaveBeenCalledWith(
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       expect.objectContaining({
-        executionPolicy: policy,
+        executionPolicy: {
+          ...policy,
+          stages: policy.stages.map((stage) => ({
+            ...stage,
+            addedBy: { type: "user", id: "local-board" },
+          })),
+        },
         actorAgentId: null,
         actorUserId: "local-board",
       }),

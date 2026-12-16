@@ -798,6 +798,13 @@ export interface IssueExecutionStageParticipant extends IssueExecutionStagePrinc
   id: string;
 }
 
+export type IssueExecutionStageAddedByType = "agent" | "user" | "plugin";
+
+export interface IssueExecutionStageAddedBy {
+  type: IssueExecutionStageAddedByType;
+  id: string;
+}
+
 export interface IssueExecutionStage {
   id: string;
   type: IssueExecutionStageType;
@@ -810,6 +817,16 @@ export interface IssueExecutionStage {
    * `reviewed_sha_required` and nothing is recorded.
    */
   requireReviewedSha?: boolean;
+  /**
+   * Server-recorded provenance of the actor that added this stage.
+   * Client-supplied values are ignored; existing stages preserve their stored value.
+   */
+  addedBy?: IssueExecutionStageAddedBy;
+  /**
+   * Approval stages only. References an approved board approval in the same
+   * company authorizing an agent-added Board approval stage.
+   */
+  boardDecisionRef?: string;
 }
 
 export interface IssueExecutionMonitorPolicy {

@@ -1286,6 +1286,8 @@ export type {
   QualityReviewBinding,
   IssueExecutionState,
   IssueExecutionStage,
+  IssueExecutionStageAddedBy,
+  IssueExecutionStageAddedByType,
   IssueExecutionStageParticipant,
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,

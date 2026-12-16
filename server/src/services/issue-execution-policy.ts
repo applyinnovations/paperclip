@@ -7,6 +7,7 @@ import type {
   IssueExecutionMonitorState,
   IssueExecutionPolicy,
   IssueExecutionStage,
+  IssueExecutionStageAddedBy,
   IssueExecutionStagePrincipal,
   IssueExecutionState,
   IssueMonitorScheduledBy,
@@ -535,12 +536,15 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
       }
 
       if (dedupedParticipants.length === 0) return null;
+      const boardDecisionRef = stage.boardDecisionRef?.trim();
       return {
         id: stage.id ?? randomUUID(),
         type: stage.type,
         approvalsNeeded: 1 as const,
         participants: dedupedParticipants,
         ...(stage.requireReviewedSha ? { requireReviewedSha: true } : {}),
+        ...(stage.addedBy ? { addedBy: { type: stage.addedBy.type, id: stage.addedBy.id } } : {}),
+        ...(boardDecisionRef ? { boardDecisionRef } : {}),
       };
     })
     .filter((stage): stage is NonNullable<typeof stage> => stage !== null);
@@ -1034,7 +1038,16 @@ function participantKeys(stage: IssueExecutionStage): Set<string> {
   return keys;
 }
 
-function stagePreserved(
+export function isBoardApprovalStage(
+  stage: Pick<IssueExecutionStage, "type" | "participants">,
+): boolean {
+  return (
+    stage.type === "approval" &&
+    stage.participants.some((participant) => participant.type === "user" && Boolean(participant.userId))
+  );
+}
+
+export function stagePreserved(
   previousStage: IssueExecutionStage,
   nextStage: IssueExecutionStage | undefined,
 ): boolean {
@@ -1044,6 +1057,11 @@ function stagePreserved(
   // Dropping the Reviewed-SHA requirement weakens the stage just like
   // lowering approvalsNeeded does.
   if (previousStage.requireReviewedSha === true && nextStage.requireReviewedSha !== true) return false;
+  // Dropping or altering a boardDecisionRef marker removes protection on a
+  // board-authorized approval stage.
+  if (previousStage.boardDecisionRef && nextStage.boardDecisionRef !== previousStage.boardDecisionRef) {
+    return false;
+  }
   const prevKeys = participantKeys(previousStage);
   const nextKeys = participantKeys(nextStage);
   if (prevKeys.size !== nextKeys.size) return false;
@@ -1051,6 +1069,41 @@ function stagePreserved(
     if (!nextKeys.has(key)) return false;
   }
   return true;
+}
+
+/**
+ * Stamp server-side stage provenance (`addedBy`) onto a normalized policy.
+ * Client-supplied `addedBy` values are always stripped/ignored: preserved
+ * existing stages keep their stored `addedBy` (including `undefined` for
+ * pre-existing or project-default stages), while new or replaced stages
+ * record the acting principal.
+ */
+export function applyExecutionPolicyStageProvenance(input: {
+  previousPolicy: IssueExecutionPolicy | null | undefined;
+  nextPolicy: IssueExecutionPolicy | null;
+  actor: IssueExecutionStageAddedBy | null;
+}): IssueExecutionPolicy | null {
+  if (!input.nextPolicy) return null;
+  const previousById = new Map(
+    (input.previousPolicy?.stages ?? []).map((stage) => [stage.id, stage]),
+  );
+  const stampedActor = input.actor
+    ? { type: input.actor.type, id: input.actor.id }
+    : null;
+  const stages = input.nextPolicy.stages.map((stage) => {
+    const { addedBy: _ignoredClientAddedBy, ...rest } = stage;
+    const previousStage = previousById.get(stage.id);
+    if (previousStage && stagePreserved(previousStage, stage)) {
+      return previousStage.addedBy
+        ? { ...rest, addedBy: { type: previousStage.addedBy.type, id: previousStage.addedBy.id } }
+        : rest;
+    }
+    return stampedActor ? { ...rest, addedBy: stampedActor } : rest;
+  });
+  return {
+    ...input.nextPolicy,
+    stages,
+  };
 }
 
 export function hasRemovedRequiredExecutionStages(
