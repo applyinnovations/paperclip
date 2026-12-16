@@ -4,6 +4,8 @@ import {
   GITHUB_TOKEN_PROFILE_PERMISSIONS,
   type GitHubTokenProfile,
 } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import type { GitCredential } from "./git-credentials.js";
 import {
@@ -60,6 +62,45 @@ export type GitHubAppTokenResult =
       installationId: string;
     };
 
+const MINT_FAILED_ERROR =
+  "The GitHub App could not issue an installation token; check the App ID, private key and installation";
+
+type DownScopedProfile = Exclude<GitHubTokenProfile, "write">;
+
+/** `<permission>:<access>` for every permission a down-scoped profile requests, e.g. `contents:read`. */
+function requestedPermissions(profile: DownScopedProfile): string[] {
+  return Object.entries(GITHUB_TOKEN_PROFILE_PERMISSIONS[profile]).map(([name, access]) => `${name}:${access}`);
+}
+
+/**
+ * GitHub answered the token exchange with HTTP 422. Classified on GitHub's own status
+ * (`providerStatus`), because `githubBotRequest` reports every non-OK response as a 422 HttpError.
+ */
+function isProviderUnprocessable(error: unknown): boolean {
+  return (
+    error instanceof HttpError &&
+    !!error.details &&
+    typeof error.details === "object" &&
+    (error.details as { providerStatus?: unknown }).providerStatus === 422
+  );
+}
+
+/** A down-scoped mint GitHub refused because the installation lacks a requested permission. */
+class InstallationPermissionsRejected extends Error {
+  constructor(readonly profile: DownScopedProfile, readonly installationId: string) {
+    super("GitHub refused the permissions requested for this installation token");
+  }
+
+  /** Fixed template: names only the profile, installation and requested permissions, never provider output. */
+  get operatorMessage() {
+    return (
+      `The GitHub App installation ${this.installationId} is missing one or more permissions required by ` +
+      `the "${this.profile}" token profile (requested: ${requestedPermissions(this.profile).join(", ")}). ` +
+      "Update the GitHub App's repository permissions and accept the permission update on the installation"
+    );
+  }
+}
+
 /** Refresh this long before GitHub's expiry so a token never dies mid-operation. */
 export const GITHUB_APP_TOKEN_REFRESH_MARGIN_MS = 10 * 60_000;
 
@@ -71,10 +112,12 @@ export function createGitHubAppInstallationTokenSource(deps: {
   readPrivateKey?: (path: string) => Promise<string>;
   readConfigFile?: (path: string) => string;
   now?: () => Date;
+  logger?: Pick<typeof logger, "warn">;
 } = {}) {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const readPrivateKey = deps.readPrivateKey ?? ((path: string) => readFile(path, "utf8"));
   const now = deps.now ?? (() => new Date());
+  const log = deps.logger ?? logger;
   type Identity = { userId: string; login: string };
   type CachedToken = { token: string; expiresAtMs: number; identity?: Identity };
   type AppTokenState = { cached: CachedToken | null; inflight: Promise<CachedToken> | null };
@@ -105,6 +148,7 @@ export function createGitHubAppInstallationTokenSource(deps: {
   };
 
   const mint = async (
+    companyId: string,
     config: GitHubAppInstallationConfig,
     profile: GitHubTokenProfile,
     previous: Identity | undefined,
@@ -115,15 +159,35 @@ export function createGitHubAppInstallationTokenSource(deps: {
       ...(config.repositories.length > 0 ? { repositories: config.repositories } : {}),
       ...(profile === "write" ? {} : { permissions: GITHUB_TOKEN_PROFILE_PERMISSIONS[profile] }),
     };
-    const minted = await githubBotRequest<InstallationToken>(
-      fetchImpl,
-      jwt,
-      `/app/installations/${config.installationId}/access_tokens`,
-      {
-        method: "POST",
-        ...(Object.keys(body).length > 0 ? { body } : {}),
-      },
-    );
+    let minted: InstallationToken;
+    try {
+      minted = await githubBotRequest<InstallationToken>(
+        fetchImpl,
+        jwt,
+        `/app/installations/${config.installationId}/access_tokens`,
+        {
+          method: "POST",
+          ...(Object.keys(body).length > 0 ? { body } : {}),
+        },
+      );
+    } catch (error) {
+      // GitHub answers 422 when a down-scoped token asks for a permission the installation
+      // was not granted. `write` requests no permissions, so its 422s stay generic.
+      if (profile === "write" || !isProviderUnprocessable(error)) throw error;
+      log.warn(
+        {
+          kind: "github_app_installation_permission_rejected",
+          providerStatus: 422,
+          companyId,
+          appId: config.appId,
+          installationId: config.installationId,
+          profile,
+          requestedPermissions: requestedPermissions(profile),
+        },
+        "GitHub refused the permissions a down-scoped GitHub App installation token requested",
+      );
+      throw new InstallationPermissionsRejected(profile, config.installationId);
+    }
     const expiresAtMs = Date.parse(minted.expires_at);
     if (!minted.token || !Number.isFinite(expiresAtMs)) throw new Error("GitHub returned an invalid installation token");
     // Commit identity is best effort: a token without it still authenticates.
@@ -167,17 +231,17 @@ export function createGitHubAppInstallationTokenSource(deps: {
       const state = stateFor(companyId, app, profile);
       let current = state.cached;
       if (!current || current.expiresAtMs - GITHUB_APP_TOKEN_REFRESH_MARGIN_MS <= now().getTime()) {
-        state.inflight ??= mint(app, profile, state.cached?.identity).finally(() => {
+        state.inflight ??= mint(companyId, app, profile, state.cached?.identity).finally(() => {
           state.inflight = null;
         });
         try {
           current = state.cached = await state.inflight;
-        } catch {
+        } catch (error) {
           // Never surface provider bodies or key-parsing errors: they can echo credential material.
           state.cached = null;
           return {
             status: "unavailable",
-            error: "The GitHub App could not issue an installation token; check the App ID, private key and installation",
+            error: error instanceof InstallationPermissionsRejected ? error.operatorMessage : MINT_FAILED_ERROR,
           };
         }
       }
