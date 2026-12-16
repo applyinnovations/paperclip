@@ -99,7 +99,17 @@ describe("process metrics", () => {
     recordEnvironmentProviderWait("requeued", refused);
     // A scrape reports the running total, never a delta.
     expect(await registry.metrics()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 3');
+    const capacity = environmentProviderWaitReason({
+      httpStatus: null,
+      errorCode: null,
+      waitReason: "cold_start_limit",
+      cause: "capacity_wait",
+    });
+    expect(capacity).toBe("cold_start_limit");
+    recordEnvironmentProviderWait("requeued", capacity);
+    expect(await registry.metrics()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="cold_start_limit"} 1');
     expect(environmentProviderWaitReason({ httpStatus: null, errorCode: "free text" })).toBe("unknown");
+    expect(environmentProviderWaitReason({ httpStatus: null, errorCode: null, waitReason: "INVALID TOKEN", cause: "capacity_wait" })).toBe("capacity_wait");
     resetEnvironmentProviderWaitCounts();
   });
 

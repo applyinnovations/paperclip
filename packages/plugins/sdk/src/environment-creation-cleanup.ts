@@ -13,6 +13,12 @@ export interface PluginEnvironmentCreationCleanup {
 
 export const ENVIRONMENT_CREATION_CLEANUP_SCHEMA = "paperclip/environment-creation-cleanup/v1";
 export const ENVIRONMENT_ACQUIRE_ERROR_SCHEMA = "paperclip/environment-acquire-error/v1";
+export const ENVIRONMENT_CAPACITY_WAIT_REASON_RE = /^[a-z_]{1,40}$/;
+
+/** Closed, sanitised wait-reason token carried on capacity-wait acquisition diagnostics. */
+export function isEnvironmentCapacityWaitReason(value: unknown): value is string {
+  return typeof value === "string" && ENVIRONMENT_CAPACITY_WAIT_REASON_RE.test(value);
+}
 
 /** The step observed at the first acquisition failure, not its upstream cause. */
 export interface PluginEnvironmentAcquisitionDiagnostic {
@@ -25,11 +31,16 @@ export interface PluginEnvironmentAcquisitionDiagnostic {
    * deadline. Only a fixed set of states is reported; it is not the cause.
    */
   providerState?: PluginEnvironmentAcquisitionProviderState;
+  /**
+   * Closed, sanitised capacity-wait reason token (`^[a-z_]{1,40}$`), carried
+   * only when `providerState === "queued"`.
+   */
+  waitReason?: string;
 }
 
 export const ENVIRONMENT_ACQUISITION_PROVIDER_STATES = [
   "absent", "creating", "pending_build", "building_snapshot", "pulling_snapshot",
-  "starting", "started", "error", "build_failed", "other", "unavailable",
+  "starting", "started", "queued", "error", "build_failed", "other", "unavailable",
 ] as const;
 export type PluginEnvironmentAcquisitionProviderState = typeof ENVIRONMENT_ACQUISITION_PROVIDER_STATES[number];
 
@@ -58,8 +69,12 @@ export function readEnvironmentAcquisitionDiagnostic(error: unknown): PluginEnvi
         typeof budgetMs !== "number" || !Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > 86_400_000) return null;
     // An unknown optional state is omitted; it never invalidates the observation.
     const knownState = ENVIRONMENT_ACQUISITION_PROVIDER_STATES.find(value => value === providerState);
+    const rawWaitReason = fields.waitReason?.value;
+    const waitReason = knownState === "queued" && isEnvironmentCapacityWaitReason(rawWaitReason)
+      ? rawWaitReason : undefined;
     return { phase: phase as PluginEnvironmentAcquisitionDiagnostic["phase"], elapsedMs, budgetMs,
-      ...(knownState ? { providerState: knownState } : {}) };
+      ...(knownState ? { providerState: knownState } : {}),
+      ...(waitReason ? { waitReason } : {}) };
   } catch { return null; }
 }
 

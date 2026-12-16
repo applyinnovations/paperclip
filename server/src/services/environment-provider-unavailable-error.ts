@@ -1,4 +1,12 @@
-import { isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquireErrorDiagnostic, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
+import {
+  isEnvironmentCapacityWaitReason,
+  isRetryableEnvironmentErrorCode,
+  isRetryableEnvironmentHttpStatus,
+  JsonRpcCallError,
+  PLUGIN_RPC_ERROR_CODES,
+  readEnvironmentAcquireErrorDiagnostic,
+  readEnvironmentAcquisitionDiagnostic,
+} from "@paperclipai/plugin-sdk";
 import type { ProviderFailure } from "@paperclipai/shared";
 import { getEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 
@@ -20,7 +28,15 @@ export const ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE = "environment_provider_unava
  * control-plane database query failed while the lease was taken.
  */
 type TransientLeaseFailureReason = "acquisition_incomplete" | "provider_start_failed" | "database_error";
-type TransientProviderEvidence = { httpStatus?: number; errorCode?: string; acquisitionTimedOut?: true; reason?: TransientLeaseFailureReason };
+export type EnvironmentProviderUnavailableWaitCause = "provider_unavailable" | "capacity_wait";
+type TransientProviderEvidence = {
+  httpStatus?: number;
+  errorCode?: string;
+  acquisitionTimedOut?: true;
+  reason?: TransientLeaseFailureReason;
+  capacityWait?: true;
+  waitReason?: string;
+};
 
 function own(value: unknown, key: string): unknown {
   try {
@@ -28,27 +44,52 @@ function own(value: unknown, key: string): unknown {
   } catch { return undefined; }
 }
 
+function ownCapacityWaitReason(error: unknown): string | undefined {
+  const raw = own(error, "capacityWait");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const candidate = own(raw, "waitReason") ?? own(raw, "reason");
+  return isEnvironmentCapacityWaitReason(candidate) ? candidate : undefined;
+}
+
 /**
  * Read transient provider evidence from structured fields only: the validated
- * plugin RPC envelope, or the status/errno an in-process provider attached to
- * its error. An acquisition whose first failure was its own deadline is
- * transient too. Message text is never parsed.
+ * plugin RPC envelope, or the status/errno/capacity-wait an in-process provider
+ * attached to its error. An acquisition whose first failure was its own
+ * deadline is transient too. Message text is never parsed.
  */
 export function readTransientEnvironmentProviderFailure(error: unknown): TransientProviderEvidence | null {
   for (let cause = error, depth = 0; cause && depth < 5; cause = own(cause, "cause"), depth++) {
-    const acquisition = readEnvironmentAcquisitionDiagnostic(cause);
-    if (acquisition && acquisition.elapsedMs >= acquisition.budgetMs) return { acquisitionTimedOut: true };
     const envelope = readEnvironmentAcquireErrorDiagnostic(cause);
     const statusValue = envelope?.httpStatus ?? [own(cause, "status"), own(cause, "statusCode")]
       .find(value => Number.isInteger(value));
+    // A definite non-transient status is authoritative for this layer.
+    if (typeof statusValue === "number" && statusValue >= 400 && !isRetryableEnvironmentHttpStatus(statusValue)) {
+      return null;
+    }
+    const acquisition = readEnvironmentAcquisitionDiagnostic(cause);
+    if (acquisition?.providerState === "queued") {
+      return {
+        capacityWait: true,
+        ...(acquisition.waitReason ? { waitReason: acquisition.waitReason } : {}),
+      };
+    }
+    if (envelope?.providerState === "queued") {
+      return {
+        capacityWait: true,
+        ...(envelope.waitReason ? { waitReason: envelope.waitReason } : {}),
+      };
+    }
+    const inProcessWaitReason = ownCapacityWaitReason(cause);
+    if (inProcessWaitReason !== undefined) {
+      return { capacityWait: true, waitReason: inProcessWaitReason };
+    }
+    if (acquisition && acquisition.elapsedMs >= acquisition.budgetMs) return { acquisitionTimedOut: true };
     const codeValue = envelope?.errorCode ?? own(cause, "code");
     const httpStatus = typeof statusValue === "number" && isRetryableEnvironmentHttpStatus(statusValue) ? statusValue : undefined;
     const errorCode = typeof codeValue === "string" && isRetryableEnvironmentErrorCode(codeValue) ? codeValue : undefined;
     if (httpStatus !== undefined || errorCode !== undefined) {
       return { ...(httpStatus !== undefined ? { httpStatus } : {}), ...(errorCode !== undefined ? { errorCode } : {}) };
     }
-    // A definite non-transient status is authoritative for this layer.
-    if (typeof statusValue === "number" && statusValue >= 400) return null;
   }
   return null;
 }
@@ -65,6 +106,14 @@ export function readTransientSandboxCreationRefusal(error: unknown): { message: 
   if (!(error instanceof JsonRpcCallError)) return null;
   const acquisition = readEnvironmentAcquisitionDiagnostic(error);
   const envelope = readEnvironmentAcquireErrorDiagnostic(error);
+  if (acquisition?.providerState === "queued" || envelope?.providerState === "queued") {
+    const waitReason = acquisition?.waitReason ?? envelope?.waitReason;
+    return {
+      message: waitReason
+        ? `The sandbox provider is waiting for capacity (${waitReason}). Try again in a few minutes.`
+        : "The sandbox provider is waiting for capacity. Try again in a few minutes.",
+    };
+  }
   const timedOut = acquisition !== null && acquisition.elapsedMs >= acquisition.budgetMs;
   const httpStatus = envelope?.httpStatus !== undefined && isRetryableEnvironmentHttpStatus(envelope.httpStatus) ? envelope.httpStatus : undefined;
   const errorCode = envelope?.errorCode !== undefined && isRetryableEnvironmentErrorCode(envelope.errorCode) ? envelope.errorCode : undefined;
@@ -147,37 +196,54 @@ function category(evidence: TransientProviderEvidence): ProviderFailure["categor
   return "overloaded";
 }
 
-/** A lease acquisition the environment provider refused transiently. */
+/** A lease acquisition the environment provider refused transiently or queued for capacity. */
 export class EnvironmentProviderUnavailableError extends Error {
   readonly code = ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
   readonly httpStatus: number | null;
   readonly errorCode: string | null;
+  readonly waitCause: EnvironmentProviderUnavailableWaitCause;
+  readonly waitReason: string | null;
   readonly environmentId: string | null;
   readonly environmentName: string;
   /** Read by the setup-failure path and shown on the task as the reason. */
   readonly providerFailure: ProviderFailure;
 
   constructor(input: { environmentId?: string; environmentName: string; driver: string; evidence: TransientProviderEvidence; cause: unknown }) {
+    const isCapacityWait = input.evidence.capacityWait === true;
+    const waitReason = isCapacityWait && isEnvironmentCapacityWaitReason(input.evidence.waitReason)
+      ? input.evidence.waitReason
+      : null;
     const status = input.evidence.httpStatus !== undefined ? `HTTP ${input.evidence.httpStatus}`
       : input.evidence.errorCode ?? (input.evidence.reason ? REASON_LABELS[input.evidence.reason] : undefined);
-    super(status
-      ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
-      : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`, { cause: input.cause });
+    super(
+      isCapacityWait
+        ? `Waiting for "${input.environmentName}"${waitReason ? ` (${waitReason})` : ""}. Paperclip continues this task automatically.`
+        : status
+          ? `Environment provider for "${input.environmentName}" was temporarily unavailable (${status}).`
+          : `Environment provider for "${input.environmentName}" did not finish starting the sandbox in time.`,
+      { cause: input.cause },
+    );
     this.name = "EnvironmentProviderUnavailableError";
     this.httpStatus = input.evidence.httpStatus ?? null;
     this.errorCode = input.evidence.errorCode ?? null;
+    this.waitCause = isCapacityWait ? "capacity_wait" : "provider_unavailable";
+    this.waitReason = waitReason;
     this.environmentId = input.environmentId ?? null;
     this.environmentName = input.environmentName;
-    const providerCode = input.evidence.errorCode ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
+    const providerCode = isCapacityWait
+      ? waitReason ?? "capacity_wait"
+      : input.evidence.errorCode ?? (input.evidence.httpStatus === undefined ? input.evidence.reason : undefined);
     this.providerFailure = {
       schema: "paperclip.provider-failure.v1",
       provider: /^[a-zA-Z0-9_.:/-]{1,80}$/.test(input.driver) ? input.driver : "environment",
       phase: "startup",
       category: category(input.evidence),
-      message: (status
-        ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
-        : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
-        + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
+      message: isCapacityWait
+        ? `Waiting for "${input.environmentName}"${waitReason ? ` (${waitReason})` : ""}. Paperclip continues this task automatically.`
+        : (status
+          ? `The provider for "${input.environmentName}" was temporarily unavailable while Paperclip was starting it (${status}). `
+          : `The sandbox for "${input.environmentName}" did not finish starting in time. `)
+          + "No agent work had started. Paperclip keeps retrying automatically until the provider is back; if it stays unavailable for 30 minutes, use Retry once it is available.",
       ...(input.evidence.httpStatus !== undefined ? { httpStatus: input.evidence.httpStatus } : {}),
       ...(providerCode !== undefined ? { providerCode } : {}),
       retryability: "transient",

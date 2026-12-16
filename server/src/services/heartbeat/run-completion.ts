@@ -46,6 +46,10 @@ import { findRunMcpUnavailableError, RUN_MCP_UNAVAILABLE_CODE } from "../run-mcp
 import { recordSandboxEndpointUnreachableIfApplicable } from "../sandbox-endpoint-unreachable.js";
 import { scheduleKubernetesApiUnavailableRetry } from "./kubernetes-api-retry-guard.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
+import {
+  environmentProviderWaitEntersImmediately,
+  recordEnvironmentProviderWaitSettlement,
+} from "../environment-provider-wait.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
   findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
@@ -1984,7 +1988,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(environmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: environmentProviderUnavailable.environmentId,
-        environmentName: environmentProviderUnavailable.environmentName } } : {}),
+        environmentName: environmentProviderUnavailable.environmentName,
+        ...(environmentProviderUnavailable.waitCause !== "provider_unavailable" ? {
+          waitCause: environmentProviderUnavailable.waitCause,
+          ...(environmentProviderUnavailable.waitReason ? { waitReason: environmentProviderUnavailable.waitReason } : {}),
+        } : {}),
+      } } : {}),
       ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
       // Names the configured setup command that exited non-zero, for the task page.
       ...setupCommandFailureResultJson(outerErr, readFailureReportSecrets()),
@@ -2046,6 +2055,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     const failedRun = await getRun(runId).catch(() => null);
     let updateWaitScheduled = false;
+    let providerWaitScheduled = false;
     if (setupFailureWrite.updated && failedRun) {
       // Emit a run-log event so the failure is visible in the run timeline,
       // consistent with what the inner catch block does for adapter failures.
@@ -2116,6 +2126,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           const interactionOwnsRetry = (isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             || livenessRun.errorCode === RUN_MCP_UNAVAILABLE_CODE
             || livenessRun.errorCode === KUBERNETES_API_UNAVAILABLE_CODE)
+            && !environmentProviderWaitEntersImmediately(livenessRun)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
@@ -2138,6 +2149,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           updateWaitScheduled = setupRetryScheduled
             && (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
               || livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE);
+          providerWaitScheduled = setupRetryScheduled
+            && livenessRun.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+          await recordEnvironmentProviderWaitSettlement({
+            run: livenessRun,
+            issueId: setupFailureIssueId,
+            providerError: environmentProviderUnavailable,
+            retry,
+            logger,
+            appendRunEvent,
+          });
           storageWait = retry;
           storageWaitScheduled = livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
             && (retry?.outcome === "scheduled" || retry?.outcome === "retry_exhausted");
@@ -2146,7 +2167,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
       await settleStorageWaitMessage(livenessRun, storageWait, outerErr);
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: storageWaitScheduled || providerWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -2191,7 +2212,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled || environmentLeaseAcquireFailed,
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || updateWaitScheduled || providerWaitScheduled || environmentLeaseAcquireFailed,
       }).catch(() => undefined);
     }
   }
