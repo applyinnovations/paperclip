@@ -29,6 +29,7 @@ import { quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-
 import { reconcileRetainedAiCleanup, retainAiCredentialCleanup } from "../services/retained-ai-credential-cleanup.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { resetSharedGrantProbeCacheForTests } from "../services/shared-ai-grant-auth-failure.js";
 import { defaultAiConnectionForHire } from "../services/agent-ai-connection-default.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { syncConnectionCredentialBindings } from "../services/connection-credential-bindings.js";
@@ -1542,7 +1543,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await fail();
       expect(await status()).toBe("active");
       expect(fetchSpy).not.toHaveBeenCalled();
-      // Passive-only Anthropic subscriptions revoke directly without making an outbound HTTP probe.
+      // Passive-only Anthropic subscriptions are never probed; one failure alone does not revoke (APP-5366).
       fetchSpy.mockClear();
       const anthropicSecret = "shared-anthropic-revoke-secret";
       const anthropicAccount = await service.save(companyId, "alice", { provider: "anthropic", method: "subscription", ownership: "shared", name: "Shared passive revoke check", loginSessionId: "fixture", agentIds: [], allAgents: true }, anthropicSecret);
@@ -1551,7 +1552,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         provider: "anthropic", method: "subscription", connectionId: anthropicAccount.connectionId, grantId: anthropicAccount.grantId,
         mode: "shared", responsibleUserId: null, identity: `${anthropicAccount.grantId}:shared:${anthropicGeneration}`,
       } as never });
-      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, anthropicAccount.grantId)))[0].status).toBe("needs_reauthorization");
+      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, anthropicAccount.grantId)))[0].status).toBe("active");
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally { fetchSpy.mockRestore(); }
   });
@@ -3506,3 +3507,156 @@ function deferredSignal() {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+describe("shared AI grant authentication failures (APP-5366)", () => {
+  const GOOGLE_SCOPES = ["https://www.googleapis.com/auth/cloud-platform", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/aicode"];
+  const googleCredential = (refresh: string, withSecret = true) => JSON.stringify({
+    client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+    ...(withSecret ? { client_secret: "fixture-google-client-secret" } : {}),
+    refresh_token: refresh, token_uri: "https://oauth2.googleapis.com/token", scopes: GOOGLE_SCOPES,
+    ...(withSecret ? {} : { auth_method: "consumer" }),
+  });
+  const reply = (status: number, body: unknown = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+  async function sharedAccount(provider: string, method: "api_key" | "subscription", secret: string, extra: Record<string, unknown> = {}, ownership: "shared" | "personal" = "shared") {
+    const name = `APP-5366 ${provider} ${method} ${randomUUID().slice(0, 8)}`;
+    const account = await service.save(companyId, "alice", {
+      provider, method, ownership, name, agentIds: [], allAgents: true,
+      ...(method === "api_key" ? { apiKey: secret } : { loginSessionId: "fixture" }), ...extra,
+    } as never, secret, undefined, undefined, undefined, provider === "google" && method === "subscription" ? "a@example.test" : undefined);
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, account.connectionId));
+    const stored = await service.credential({ connection, grant });
+    const generation = createHash("sha256").update(stored).digest("hex").slice(0, 16);
+    const responsibleUserId = ownership === "shared" ? null : "alice";
+    const attribution = { provider, method, connectionId: account.connectionId, grantId: account.grantId, mode: ownership === "shared" ? "shared" : "delegated",
+      responsibleUserId, identity: `${account.grantId}:${responsibleUserId ?? "shared"}:${generation}` } as never;
+    const run = async (status: "failed" | "succeeded" = "failed") => {
+      const id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, status, responsibleUserId: "alice",
+        contextSnapshot: { aiConnection: { grantId: account.grantId } }, ...(status === "succeeded" ? { finishedAt: new Date() } : {}) });
+      return id;
+    };
+    const fail = async (runId?: string) => {
+      resetSharedGrantProbeCacheForTests();
+      await service.markAuthenticationFailed({ companyId, agentId, runId, runStartedAt: new Date(), attribution });
+      await new Promise(resolve => setTimeout(resolve, 5));
+    };
+    const status = async () => (await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId)))[0].status;
+    const events = (action: string) => db.select().from(activityLog).where(and(eq(activityLog.entityId, account.connectionId), eq(activityLog.action, action)));
+    return { account, connection, grant, attribution, run, fail, status, events, secret };
+  }
+
+  const probed = [
+    { label: "github/api_key", provider: "github", method: "api_key", secret: () => "github_pat_app5366_fixture", reject: () => reply(401), transient: [() => reply(403), () => reply(429), () => reply(502)] },
+    { label: "google/api_key", provider: "google", method: "api_key", secret: () => "AIza-app5366-fixture", reject: () => reply(400, { error: { details: [{ reason: "API_KEY_INVALID" }] } }), transient: [() => reply(403), () => reply(503)] },
+    { label: "anthropic/api_key", provider: "anthropic", method: "api_key", secret: () => "sk-ant-app5366-fixture", reject: () => reply(401), transient: [() => reply(403), () => reply(529)] },
+    { label: "openai/api_key", provider: "openai", method: "api_key", secret: () => "sk-app5366-fixture", reject: () => reply(401), transient: [() => reply(429), () => reply(500)] },
+    { label: "xai/api_key", provider: "xai", method: "api_key", secret: () => "xai-app5366-fixture", reject: () => reply(401), transient: [() => reply(403), () => reply(503)] },
+    { label: "google/subscription with client secret", provider: "google", method: "subscription", secret: () => googleCredential(`refresh-${randomUUID()}`), reject: () => reply(400, { error: "invalid_grant", error_description: "Token has been expired or revoked." }), transient: [() => reply(429), () => reply(503)] },
+  ] as const;
+
+  it.each(probed)("keeps a shared $label grant through a valid or transient check and revokes on provider rejection", async ({ provider, method, secret, reject, transient }) => {
+    const account = await sharedAccount(provider, method, secret());
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      fetchSpy.mockResolvedValueOnce(reply(200, { access_token: "fixture-access", data: [] }));
+      await account.fail(await account.run());
+      expect(await account.status()).toBe("active");
+      for (const next of [...transient, () => { throw new TypeError("fetch failed"); }]) {
+        fetchSpy.mockImplementationOnce(async () => next());
+        await account.fail(await account.run());
+        expect(await account.status()).toBe("active");
+      }
+      const unconfirmed = await account.events("ai_connection.authentication_failure_unconfirmed");
+      expect(unconfirmed.map(event => event.details?.probeStatus)).toEqual(expect.arrayContaining(["valid", "transient_error"]));
+      // Transient check failures are retried by the next run and never accumulate into a revocation.
+      expect(unconfirmed.find(event => event.details?.probeStatus === "valid")?.details).toMatchObject({
+        provider, method, grantId: account.account.grantId, grantKind: "organization", probeReason: "provider_ok" });
+
+      fetchSpy.mockResolvedValueOnce(reject());
+      const rejectedRun = await account.run();
+      await account.fail(rejectedRun);
+      expect(await account.status()).toBe("needs_reauthorization");
+      const [revoked] = await account.events("ai_connection.authentication_failed");
+      expect(revoked.details).toMatchObject({ provider, method, grantId: account.account.grantId, grantKind: "organization",
+        triggeringRunId: rejectedRun, triggeringAgentId: agentId, probeStatus: "rejected", verificationMode: method === "subscription" ? "oauth_probe" : "api_key_probe" });
+      expect(JSON.stringify([...unconfirmed, revoked])).not.toContain(account.secret);
+      for (const [, init] of fetchSpy.mock.calls) expect(init?.redirect).toBe("error");
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  const unprobed = [
+    { label: "consumer google/subscription", provider: "google", method: "subscription", secret: () => googleCredential(`consumer-${randomUUID()}`, false), extra: {} },
+    { label: "anthropic/subscription", provider: "anthropic", method: "subscription", secret: () => `anthropic-sub-${randomUUID()}`, extra: {} },
+    { label: "routed gateway", provider: "openai", method: "api_key", secret: () => `gateway-${randomUUID()}`,
+      extra: { routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "https://gateway.example/v1", models: [{ id: "gateway-model" }] } } },
+  ] as const;
+
+  it.each(unprobed)("revokes an unprobed shared $label grant only after three distinct failed runs", async ({ provider, method, secret, extra }) => {
+    const account = await sharedAccount(provider, method, secret(), extra);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const first = await account.run();
+      await account.fail(first);
+      await account.fail(first); // The same run reporting twice is one witness.
+      await account.fail(); // Outside a run (an environment test) never revokes or counts.
+      await account.fail(await account.run());
+      expect(await account.status()).toBe("active");
+      const third = await account.run();
+      await account.fail(third);
+      expect(await account.status()).toBe("needs_reauthorization");
+      const [revoked] = await account.events("ai_connection.authentication_failed");
+      expect(revoked.details).toMatchObject({ verificationMode: "corroboration", probeStatus: "unsupported", triggeringRunId: third,
+        corroborationCount: 3, corroborationThreshold: 3, windowMinutes: 15, grantKind: "organization" });
+      expect(revoked.details?.corroboratingRunIds).toEqual(expect.arrayContaining([first, third]));
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("does not accumulate isolated failures across a successful run on the shared grant", async () => {
+    const account = await sharedAccount("github", "subscription", `copilot-${randomUUID()}`);
+    await account.fail(await account.run());
+    await account.fail(await account.run());
+    await account.run("succeeded");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await account.fail(await account.run());
+    await account.fail(await account.run());
+    expect(await account.status()).toBe("active");
+    await account.fail(await account.run());
+    expect(await account.status()).toBe("needs_reauthorization");
+  });
+
+  it("saves a refresh token Google rotates during the check without revoking the grant", async () => {
+    const original = googleCredential(`rotate-${randomUUID()}`);
+    const account = await sharedAccount("google", "subscription", original);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(reply(200, { access_token: "fixture-access", refresh_token: "fixture-rotated-refresh" }));
+    try {
+      await account.fail(await account.run());
+      expect(await account.status()).toBe("active");
+      const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.account.grantId));
+      expect(JSON.parse(await service.credential({ connection: account.connection, grant }))).toMatchObject({
+        refresh_token: "fixture-rotated-refresh", client_secret: "fixture-google-client-secret" });
+      const [refreshed] = await account.events("ai_connection.credential_refreshed");
+      expect(refreshed.details).toMatchObject({ provider: "google", grantId: grant.id, source: "validity_probe" });
+      expect(JSON.stringify(refreshed.details)).not.toContain("fixture-rotated-refresh");
+      // A late failure from a run on the replaced generation cannot revoke the new one.
+      fetchSpy.mockResolvedValueOnce(reply(400, { error: "invalid_grant" }));
+      await account.fail(await account.run());
+      expect(await account.status()).toBe("active");
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it("revokes a personal grant directly and records structured details", async () => {
+    const account = await sharedAccount("github", "api_key", `github_pat_personal_${randomUUID()}`, {}, "personal");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const runId = await account.run();
+      await account.fail(runId);
+      expect(await account.status()).toBe("needs_reauthorization");
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const [revoked] = await account.events("ai_connection.authentication_failed");
+      expect(revoked.details).toMatchObject({ provider: "github", method: "api_key", grantKind: "user", triggeringRunId: runId, verificationMode: null });
+    } finally { fetchSpy.mockRestore(); }
+  });
+});

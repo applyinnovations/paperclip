@@ -155,3 +155,7 @@ server/src/index.ts server/src/middleware/download-audit.ts -> server/src/__test
 
 # Owner assertions must never become provider observations or survive loss of access.
 server/src/services/ai-owner-report.ts server/src/routes/ai-connections.ts server/src/process-metrics.ts -> server/src/__tests__/ai-connections.test.ts
+
+# A shared AI grant revokes only on a provider rejection or corroboration by distinct runs (APP-5366).
+server/src/services/shared-ai-grant-auth-failure.ts server/src/services/ai-credential-validity.ts -> server/src/__tests__/ai-connections.test.ts server/src/services/ai-credential-validity.test.ts
+server/src/services/ai-connection-usage.ts -> server/src/services/ai-credential-validity.test.ts

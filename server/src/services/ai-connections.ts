@@ -33,7 +33,6 @@ import {
   aiConnectionMetadataSchema,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
-  isPassiveOnlyAiUsageProvider,
   supportsAiConnectionUsage,
   supportsBackgroundAiUsagePolling,
   type AiConnectionBinding,
@@ -51,6 +50,9 @@ import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailur
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
+import {
+  SHARED_GRANT_AUTH_FAILURE_UNCONFIRMED, attributionCredentialGeneration, corroborateSharedGrantAuthFailure, verifySharedGrantCredential,
+} from "./shared-ai-grant-auth-failure.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
@@ -1523,52 +1525,60 @@ export function aiConnectionService(db: Db) {
   }
 
   /**
-   * True unless this is a shared grant whose credential the provider still
-   * accepts. Personal grants, and methods without a usage probe, keep the
-   * existing behaviour: the run's auth failure is enough to revoke.
+   * Decide whether a run's authentication failure may revoke its grant.
+   * Personal grants revoke directly. A shared grant revokes only when the
+   * provider confirms the rejection or distinct runs corroborate it
+   * (APP-199, APP-5366). Details are non-secret diagnostics for the log.
    */
   async function sharedCredentialRejectedByProvider(input: {
     companyId: string;
     runId?: string;
     agentId?: string;
     attribution: AiConnectionAttribution & { identity: string };
-  }): Promise<boolean> {
+  }): Promise<{ revoke: boolean; details: Record<string, unknown> }> {
     const { attribution } = input;
+    const details: Record<string, unknown> = {
+      provider: attribution.provider, method: attribution.method, grantId: attribution.grantId,
+      triggeringRunId: input.runId ?? null, triggeringAgentId: input.agentId ?? null,
+      verificationMode: null, probeStatus: null, probeReason: null,
+    };
     const [grant] = await db.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, input.companyId),
       eq(connectionGrants.id, attribution.grantId),
       eq(connectionGrants.connectionId, attribution.connectionId),
     ));
-    if (!grant || grant.status !== "active" || grant.kind !== "organization") return true;
+    details.grantKind = grant?.kind ?? null;
+    // Personal grants keep direct revocation; a missing or inactive grant is a no-op later.
+    if (!grant || grant.status !== "active" || grant.kind !== "organization") return { revoke: true, details };
     const [connection] = await db.select().from(toolConnections).where(and(
       eq(toolConnections.companyId, input.companyId),
       eq(toolConnections.id, attribution.connectionId),
       eq(toolConnections.connectionPurpose, "ai"),
     ));
-    if (!connection) return true;
+    if (!connection) return { revoke: true, details };
     const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
-    if (!metadata.success || !supportsAiConnectionUsage(metadata.data.provider, metadata.data.method)
-      || isPassiveOnlyAiUsageProvider(metadata.data.provider, metadata.data.method)
-      || metadata.data.provider === "google") return true;
-    let probe: Awaited<ReturnType<typeof probeAiConnectionUsage>>;
-    try {
-      // A failed run alone cannot attest that a shared Codex credential
-      // was revoked. Never retry with its bearer or consume its refresh token.
-      const value = metadata.data.provider === "openai" ? "" : await credential({ connection, grant });
-      probe = await probeAiConnectionUsage(metadata.data, value);
-    } catch (error) {
-      logger.warn({ err: error, grantId: grant.id }, "Shared AI credential verification failed; keeping the grant active");
-      probe = { ...metadata.data, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null,
-        status: "error", errorCode: "provider_unavailable", message: "Verification failed" };
-    }
-    if (probe.errorCode === "authentication_required") return true;
+    const credentialGeneration = attributionCredentialGeneration(attribution.identity);
+    const probe = metadata.success
+      ? await verifySharedGrantCredential(db, { row: { connection, grant }, metadata: metadata.data, credentialGeneration,
+        readCredential: (row, tx) => tx ? aiConnectionService(tx).credential(row) : credential(row) })
+      : { status: "unsupported" as const, verificationMode: "corroboration" as const, reason: "unsupported" as const };
+    Object.assign(details, { credentialGeneration, verificationMode: probe.verificationMode, probeStatus: probe.status, probeReason: probe.reason });
+    if (probe.status === "rejected") return { revoke: true, details };
     await logActivity(db, {
       companyId: input.companyId, actorType: "system", actorId: input.runId ? "heartbeat" : "adapter_test",
-      agentId: input.agentId, runId: input.runId, action: "ai_connection.authentication_failure_unconfirmed",
-      entityType: "tool_connection", entityId: connection.id,
-      details: { provider: attribution.provider, grantId: grant.id, probeStatus: probe.status, probeErrorCode: probe.errorCode ?? null },
+      agentId: input.agentId, runId: input.runId, action: SHARED_GRANT_AUTH_FAILURE_UNCONFIRMED,
+      entityType: "tool_connection", entityId: connection.id, details,
     });
-    return false;
+    // A provider that accepts the credential, a check that failed transiently,
+    // or a failure outside a run never revokes. Only uncheckable credentials
+    // fall back to corroboration by distinct runs.
+    if (probe.status !== "unsupported" || !input.runId) return { revoke: false, details };
+    const corroboration = await corroborateSharedGrantAuthFailure(db, {
+      companyId: input.companyId, connectionId: connection.id, grantId: grant.id,
+      credentialGeneration, grantUpdatedAt: grant.updatedAt,
+    });
+    if (!corroboration.corroborated) return { revoke: false, details };
+    return { revoke: true, details: { ...details, verificationMode: "corroboration", ...corroboration } };
   }
   /** A late failure must never invalidate credentials that were refreshed or reconnected meanwhile. */
   async function markAuthenticationFailed(input: {
@@ -1580,8 +1590,9 @@ export function aiConnectionService(db: Db) {
   }) {
     // One failed run must not take a whole company offline (APP-199). Before
     // revoking a shared grant, ask the provider whether the credential still
-    // works. Revoke only when the provider also rejects it.
-    if (!await sharedCredentialRejectedByProvider(input)) return;
+    // works, or wait for distinct runs to corroborate the failure (APP-5366).
+    const decision = await sharedCredentialRejectedByProvider(input);
+    if (!decision.revoke) return;
     return withAccountHomeSecretMutationLock(undefined, input.companyId, async () => {
       let recovered = false;
       await db.transaction(async (tx) => {
@@ -1620,7 +1631,7 @@ export function aiConnectionService(db: Db) {
           companyId: input.companyId, actorType: "system", actorId: input.runId ? "heartbeat" : "adapter_test",
           agentId: input.agentId, runId: input.runId, action: "ai_connection.authentication_failed",
           entityType: "tool_connection", entityId: connection.id,
-          details: { provider: attribution.provider, grantId: grant.id },
+          details: { ...decision.details, provider: attribution.provider, grantId: grant.id, grantKind: grant.kind },
         });
       });
       if (recovered) await quotaCredentialRecovery(input.companyId, input.attribution.grantId).clear()
