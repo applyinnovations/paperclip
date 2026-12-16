@@ -1,7 +1,11 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import type { ExecutionAgentQueue } from "@paperclipai/shared";
+import {
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+  ISSUE_BLOCKER_STALLED_WAKE_REASON,
+  type ExecutionAgentQueue,
+} from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
   CROSS_PRIORITY_DISPATCH_SHARE,
@@ -24,6 +28,11 @@ type Agent = typeof agents.$inferSelect;
 
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PERSON_ORIGIN_CHAIN_DEPTH = 8;
+/** Wakes that `claimQueuedRun` admits while the issue has unresolved blockers. */
+const DEPENDENCY_BLOCKED_EXCEPTION_WAKE_REASONS: ReadonlySet<string> = new Set([
+  ISSUE_BLOCKER_STALLED_WAKE_REASON,
+  ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+]);
 
 /** The run fields dispatch ordering reads. */
 export type QueuedRunDispatchRun = Pick<HeartbeatRun, "id" | "createdAt" | "wakeupRequestId" | "retryOfRunId" | "contextSnapshot">;
@@ -187,14 +196,18 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     const ready = issueId ? (dependencyReadiness.get(issueId)?.isDependencyReady ?? true) : true;
     const issue = issueId ? issueById.get(issueId) : null;
     const sourceRunId = sourceRunIdOf(run);
+    const wakeReason = wakeReasonOf(run);
+    const dependencyBlockedException = Boolean(wakeReason && DEPENDENCY_BLOCKED_EXCEPTION_WAKE_REASONS.has(wakeReason));
     return {
       run,
       id: run.id,
       createdAt: run.createdAt,
-      wakeReason: wakeReasonOf(run),
+      wakeReason,
       requestedByUser: requestedByUser(run),
       sourceEndedAt: sourceRunId ? sourceEndedAt.get(sourceRunId) ?? null : null,
-      readinessRank: issueId ? (ready ? (issue?.status === "in_progress" ? 0 : 1) : 3) : 2,
+      readinessRank: issueId
+        ? (ready ? (issue?.status === "in_progress" ? 0 : 1) : dependencyBlockedException ? 2 : 3)
+        : 2,
       priorityRank: issueRunPriorityRank(issue?.priority),
       shareDeferred: input.shareDeferred?.(run.id) ?? false,
       personTask: Boolean(issue?.createdByUserId) || Boolean(issueId && personTreeIssueIds.has(issueId)),

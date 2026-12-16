@@ -43,6 +43,7 @@ import { preparedStatements } from "../prepared-statements.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { waiterStallWakeSetup } from "./stall-wake-setup-prerequisites.js";
+import { pruneObsoleteQueuedBlockerExceptionRuns } from "./blocker-stall-run-pruning.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"];
 /** Waiters that may be woken: not finished, and not parked in the backlog by the board. */
@@ -273,9 +274,17 @@ export async function listStalledDependencies(db: Db, input: { companyId: string
 }
 
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
-  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
-  const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
+  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number; maxPrunedRuns?: number } = {}) {
+  const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, pruned: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
+  // Fork (APP-7365): cancel obsolete queued blocker-stall / blocker-cancelled runs before waking new stalls.
+  const pruned = await pruneObsoleteQueuedBlockerExceptionRuns(db, verifyDependencyBlockedExceptionWake, {
+    companyId: opts.companyId,
+    issueId: opts.issueId,
+    maxRuns: opts.maxPrunedRuns,
+  });
+  result.pruned = pruned.cancelled;
+  if (pruned.hasMore) retryAt(Date.now());
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
   let stalled: StallRow[];
   if (opts.issueId) {
@@ -479,4 +488,15 @@ export async function verifyDependencyBlockedExceptionWake(db: Db, input: {
 }): Promise<boolean> {
   if (input.contextSnapshot?.blockerCancelled) return verifyBlockerCancelledWake(db, input);
   return verifyBlockerStallWake(db, input);
+}
+
+/**
+ * Fork (APP-7365): prune obsolete queued `issue_blocker_stalled` and
+ * `issue_blocker_cancelled` runs.
+ */
+export async function pruneObsoleteQueuedBlockerStallRuns(
+  db: Db,
+  opts: { companyId?: string | null; issueId?: string | null; maxRuns?: number } = {},
+) {
+  return pruneObsoleteQueuedBlockerExceptionRuns(db, verifyDependencyBlockedExceptionWake, opts);
 }

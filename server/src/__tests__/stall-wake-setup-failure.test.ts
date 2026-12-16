@@ -2,9 +2,14 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueRecoveryActions, issues, type Db,
+  agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, type Db,
 } from "@paperclipai/db";
+import { ISSUE_BLOCKER_CANCELLED_WAKE_REASON, ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
+import {
+  clearBlockerStallPruneCursors,
+  listCompaniesWithQueuedBlockerExceptionRuns,
+} from "../services/recovery/blocker-stall-run-pruning.js";
 import { isDeterministicSetupFailureCode } from "../services/recovery/stall-wake-setup-prerequisites.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
@@ -23,7 +28,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     db = createDb(external ?? temporary!.connectionString);
     db.$client.options.onnotice = () => {};
   }, 30_000);
-  afterEach(async () => { vi.restoreAllMocks(); await db.execute(sql`truncate companies cascade`); });
+  afterEach(async () => { vi.restoreAllMocks(); clearBlockerStallPruneCursors(); await db.execute(sql`truncate companies cascade`); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
 
   // Records each wake the way the queue does, so the idempotency check sees it.
@@ -174,5 +179,273 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
     expect(calls).toHaveLength(2);
     expect(new Set(calls.map(call => call.input.contextSnapshot.blockerStall.stalledIssueId))).toEqual(new Set([f.child.id, second.id]));
+  });
+
+  // APP-7365: obsolete queued issue_blocker_stalled / issue_blocker_cancelled runs
+  // are pruned during the blocker-stall sweep while active ones remain queued.
+  async function insertQueuedStallRun(input: {
+    companyId: string;
+    agentId: string;
+    waiterIssueId: string;
+    stalledIssueId: string;
+    actionId: string;
+    createdAt?: Date;
+  }) {
+    const wakeId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId: input.companyId,
+      agentId: input.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
+      requestedByActorType: "system",
+      requestedByActorId: "issue-blocker-stall",
+      payload: { issueId: input.waiterIssueId },
+      idempotencyKey: `${ISSUE_BLOCKER_STALLED_WAKE_REASON}:${input.waiterIssueId}:${input.stalledIssueId}:${input.actionId}`,
+      status: "queued",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: input.companyId,
+      agentId: input.agentId,
+      scopeKind: "issue",
+      issueId: input.waiterIssueId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: wakeId,
+      ...(input.createdAt ? { createdAt: input.createdAt } : {}),
+      contextSnapshot: {
+        issueId: input.waiterIssueId,
+        taskId: input.waiterIssueId,
+        wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
+        source: "issue.blocker_stalled",
+        blockerStall: {
+          stalledIssueId: input.stalledIssueId,
+          stalledIssueIdentifier: null,
+          stalledIssueTitle: "Child",
+          stalledIssueStatus: "blocked",
+          relation: "child",
+          recoveryAction: {
+            id: input.actionId,
+            kind: "run_recovery",
+            cause: "execution_recovery_budget_exhausted",
+            status: "escalated",
+            ownerType: "board",
+            nextAction: "Retry",
+          },
+        },
+      },
+    });
+    await db.update(agentWakeupRequests).set({ runId }).where(eq(agentWakeupRequests.id, wakeId));
+    return { runId, wakeId };
+  }
+
+  it("prunes stale queued issue_blocker_stalled runs when the stall resolves and keeps active ones queued", async () => {
+    const f = await fixture();
+    const { runId, wakeId } = await insertQueuedStallRun({
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      waiterIssueId: f.parent.id,
+      stalledIssueId: f.child.id,
+      actionId: f.action.id,
+    });
+    const { enqueueWakeup } = wakeRecorder();
+
+    // While the recovery action is still active/escalated, the queued run stays queued.
+    const activeSweep = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(activeSweep.pruned).toBe(0);
+    const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(stillQueued?.status).toBe("queued");
+
+    // Once the recovery action resolves (stall cleared), even with no open recovery
+    // actions left in the company, the worker query finds the company and the sweep cancels the run.
+    await db.update(issueRecoveryActions)
+      .set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, f.action.id));
+    expect(await listCompaniesWithQueuedBlockerExceptionRuns(db, { companyId: f.companyId, limit: 10 }))
+      .toEqual([{ id: f.companyId, companyId: f.companyId }]);
+
+    const resolvedSweep = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(resolvedSweep.pruned).toBe(1);
+    const [cancelledRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(cancelledRun).toMatchObject({ status: "cancelled", errorCode: "blocker_stall_no_longer_active" });
+    const [skippedWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(skippedWake?.status).toBe("skipped");
+    expect(await listCompaniesWithQueuedBlockerExceptionRuns(db, { companyId: f.companyId, limit: 10 })).toEqual([]);
+  });
+
+  it("prunes queued issue_blocker_stalled runs when the waiter cancels, finishes, moves to backlog, or is reassigned", async () => {
+    const { enqueueWakeup } = wakeRecorder();
+
+    for (const status of ["done", "cancelled", "backlog"] as const) {
+      const f = await fixture();
+      const { runId, wakeId } = await insertQueuedStallRun({
+        companyId: f.companyId,
+        agentId: f.parentAgent,
+        waiterIssueId: f.parent.id,
+        stalledIssueId: f.child.id,
+        actionId: f.action.id,
+      });
+      await db.update(issues).set({ status }).where(eq(issues.id, f.parent.id));
+
+      const sweep = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+      expect(sweep.pruned).toBe(1);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_closed_before_start" });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake?.status).toBe("skipped");
+    }
+
+    // Reassigned waiter: old assignee's queued run is cancelled with issue_reassigned.
+    const f = await fixture();
+    const otherAgent = randomUUID();
+    await db.insert(agents).values({ id: otherAgent, companyId: f.companyId, name: "Other", role: "engineer", status: "idle" });
+    companyIdOf.set(otherAgent, f.companyId);
+    const { runId, wakeId } = await insertQueuedStallRun({
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      waiterIssueId: f.parent.id,
+      stalledIssueId: f.child.id,
+      actionId: f.action.id,
+    });
+    await db.update(issues).set({ assigneeAgentId: otherAgent }).where(eq(issues.id, f.parent.id));
+
+    const reassignedSweep = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(reassignedSweep.pruned).toBe(1);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(wake?.status).toBe("skipped");
+  });
+
+  it("prunes obsolete queued issue_blocker_cancelled runs and paginates bounded batches", async () => {
+    const f = await fixture();
+    const [blocker] = await db.insert(issues).values({
+      companyId: f.companyId,
+      title: "Cancelled blocker",
+      status: "cancelled",
+      statusVersion: 2,
+    }).returning();
+    await db.insert(issueRelations).values({
+      companyId: f.companyId,
+      issueId: blocker!.id,
+      relatedIssueId: f.parent.id,
+      type: "blocks",
+    });
+
+    const cancelledWakeId = randomUUID();
+    const cancelledRunId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: cancelledWakeId,
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      source: "automation",
+      triggerDetail: "system",
+      reason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+      requestedByActorType: "system",
+      requestedByActorId: "issue-blocker-cancelled",
+      payload: { issueId: f.parent.id },
+      idempotencyKey: `${ISSUE_BLOCKER_CANCELLED_WAKE_REASON}:${f.parent.id}:${blocker!.id}:2`,
+      status: "queued",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: cancelledRunId,
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      scopeKind: "issue",
+      issueId: f.parent.id,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId: cancelledWakeId,
+      createdAt: new Date("2026-12-13T13:41:00Z"),
+      contextSnapshot: {
+        issueId: f.parent.id,
+        taskId: f.parent.id,
+        wakeReason: ISSUE_BLOCKER_CANCELLED_WAKE_REASON,
+        source: "issue.blocker_cancelled",
+        blockerCancelled: {
+          cancelledBlockerIssueId: blocker!.id,
+          cancelledBlockerIssueIdentifier: null,
+          cancelledBlockerIssueTitle: "Cancelled blocker",
+          cancelledBlockerStatusVersion: 2,
+          blockerIssueIds: [blocker!.id],
+        },
+      },
+    });
+    await db.update(agentWakeupRequests).set({ runId: cancelledRunId }).where(eq(agentWakeupRequests.id, cancelledWakeId));
+
+    // Add a second (newer) obsolete stall run to verify bounded batching with maxPrunedRuns=1.
+    const { runId: obsoleteStallRunId } = await insertQueuedStallRun({
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      waiterIssueId: f.parent.id,
+      stalledIssueId: f.child.id,
+      actionId: randomUUID(), // non-matching recovery action -> obsolete
+      createdAt: new Date("2026-12-13T13:42:00Z"),
+    });
+    const { enqueueWakeup } = wakeRecorder();
+
+    // Pass 1 (maxPrunedRuns=1): sees the still-valid blocker-cancelled run, leaves it queued, signals retryAt for batch 2.
+    const pass1 = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId, maxPrunedRuns: 1 });
+    expect(pass1.pruned).toBe(0);
+    expect(pass1.retryAt).not.toBeNull();
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, cancelledRunId)))[0]?.status).toBe("queued");
+
+    // Pass 2 (maxPrunedRuns=1): reaches and cancels the obsolete stall run.
+    const pass2 = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId, maxPrunedRuns: 1 });
+    expect(pass2.pruned).toBe(1);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, obsoleteStallRunId)))[0]).toMatchObject({
+      status: "cancelled",
+      errorCode: "blocker_stall_no_longer_active",
+    });
+
+    // Pass 3: reaches end of queue and clears cursor.
+    const pass3 = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId, maxPrunedRuns: 1 });
+    expect(pass3.pruned).toBe(0);
+
+    // Reopening the cancelled blocker invalidates the blocker-cancelled run on the next sweep.
+    await db.update(issues).set({ status: "in_progress", statusVersion: 3 }).where(eq(issues.id, blocker!.id));
+    const pass4 = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(pass4.pruned).toBe(1);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, cancelledRunId)))[0]).toMatchObject({
+      status: "cancelled",
+      errorCode: "blocker_stall_no_longer_active",
+    });
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, cancelledWakeId)))[0]?.status).toBe("skipped");
+  });
+
+  it("does not prune a queued blocker-stall run that carries an undelivered user comment", async () => {
+    const f = await fixture();
+    const [comment] = await db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: f.parent.id,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: "Please handle this next",
+    }).returning();
+    const { runId, wakeId } = await insertQueuedStallRun({
+      companyId: f.companyId,
+      agentId: f.parentAgent,
+      waiterIssueId: f.parent.id,
+      stalledIssueId: f.child.id,
+      actionId: f.action.id,
+    });
+    const [existing] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({
+      contextSnapshot: { ...(existing!.contextSnapshot ?? {}), wakeCommentId: comment!.id },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issueRecoveryActions)
+      .set({ status: "resolved", outcome: "restored", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, f.action.id));
+
+    const { enqueueWakeup } = wakeRecorder();
+    const sweep = await wakeWaitersOfStalledIssues(db, enqueueWakeup as never, { companyId: f.companyId });
+    expect(sweep.pruned).toBe(0);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.status).toBe("queued");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId)))[0]?.status).toBe("queued");
   });
 });
