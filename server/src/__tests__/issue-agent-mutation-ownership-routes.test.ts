@@ -3763,6 +3763,62 @@ describe("agent issue mutation checkout ownership", () => {
       expect(mockIssueService.update).not.toHaveBeenCalled();
     });
 
+    // APP-6399: clearing or replacing the blockers and resuming in one PATCH
+    // was refused because the guard read the blockers being replaced.
+    describe("when the same request sets the blockers", () => {
+      const doneBlockerId = "77777777-7777-4777-8777-777777777773";
+      const pendingFinalizeBlockerId = "77777777-7777-4777-8777-777777777774";
+      const statuses: Record<string, "cancelled" | "todo" | "done" | "pending_finalize"> = {
+        [cancelledBlockerId]: "cancelled", [openBlockerId]: "todo", [doneBlockerId]: "done",
+        [pendingFinalizeBlockerId]: "pending_finalize",
+      };
+      beforeEach(() => {
+        mockIssueService.getById.mockResolvedValue(makeIssue({ status: "blocked", assigneeAgentId: ownerAgentId }));
+        mockIssueService.getRelationSummaries.mockResolvedValue({ blockedBy: [], blocks: [] });
+        // Stored blockers: one cancelled. Every guard must judge the ones the request sets.
+        mockIssueService.getDependencyReadiness.mockImplementation(async (_id: string, _db?: unknown,
+          options: { blockerIssueIds?: string[] } = {}) => {
+          if (!options.blockerIssueIds) return readiness([{ id: cancelledBlockerId, status: "cancelled" }]);
+          const ids = options.blockerIssueIds;
+          const unresolved = ids.filter((id) => statuses[id] !== "done");
+          return {
+            issueId, blockerIssueIds: ids, unresolvedBlockerIssueIds: unresolved, unresolvedBlockerCount: unresolved.length,
+            cancelledBlockerIssueIds: ids.filter((id) => statuses[id] === "cancelled"),
+            pendingFinalizeBlockerIssueIds: ids.filter((id) => statuses[id] === "pending_finalize"),
+            allBlockersDone: unresolved.length === 0, isDependencyReady: unresolved.length === 0, missingBlockerIssueIds: [],
+          };
+        });
+      });
+
+      // The 200 paths (clear or replace to done, owner and peer, with and
+      // without resume) are in issue-comment-reopen-routes.test.ts, whose
+      // harness runs a blocked issue's comment path end to end.
+      it.each([
+        ["still open", openBlockerId],
+        ["cancelled", cancelledBlockerId],
+        ["done but not finalized", pendingFinalizeBlockerId],
+      ])("keeps the 409 when a blocker it sets is %s", async (_label, blockerId) => {
+        for (const resume of [false, true]) {
+          mockIssueService.update.mockClear();
+          const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+            .send({ blockedByIssueIds: [blockerId], status: "todo", comment: "Trying to resume.", ...(resume ? { resume: true } : {}) });
+          expect(res.status, JSON.stringify(res.body)).toBe(409);
+          expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+          expect(mockIssueService.update).not.toHaveBeenCalled();
+        }
+      });
+
+      it("keeps the 409 for a move to todo that does not set the blockers", async () => {
+        const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "todo", comment: "Trying to resume." });
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+        expect(mockIssueService.getDependencyReadiness).not.toHaveBeenCalledWith(issueId, undefined,
+          expect.objectContaining({ blockerIssueIds: expect.anything() }));
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
+    });
+
     it("rejects replacementIssueId without a move to cancelled", async () => {
       mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
       const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)

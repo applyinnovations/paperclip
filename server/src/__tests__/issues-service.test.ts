@@ -4912,6 +4912,51 @@ const dependencyTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ISSU
     });
   });
 
+  // APP-6399: a request that sets the blockers is judged by them, with the
+  // same rules as stored blockers. Before, a `done` blocker whose workspace
+  // had not finalized passed when supplied in `blockedByIssueIds`.
+  it("judges supplied blockers by the stored-blocker rules, the finalize barrier included", async () => {
+    const { companyId, executionWorkspaceId, blockerId, dependentId } = await seedSharedWorkspaceDependency();
+    await db.insert(workspaceOperations).values({
+      companyId, executionWorkspaceId, issueId: blockerId, phase: "worktree_prepare", status: "succeeded",
+      startedAt: new Date("2026-05-23T22:00:00.000Z"),
+    });
+    const cancelledId = randomUUID(), openId = randomUUID(), doneId = randomUUID(), missingId = randomUUID();
+    const foreignCompanyId = randomUUID(), foreignId = randomUUID();
+    await seedIssueCompany(db, foreignCompanyId);
+    await db.insert(issues).values([
+      { id: cancelledId, companyId, title: "Cancelled", status: "cancelled", priority: "medium" },
+      { id: openId, companyId, title: "Open", status: "todo", priority: "medium" },
+      { id: doneId, companyId, title: "Done", status: "done", priority: "medium" },
+      { id: foreignId, companyId: foreignCompanyId, title: "Foreign done", status: "done", priority: "medium" },
+    ]);
+    const judge = (blockerIssueIds: string[]) => svc.getDependencyReadiness(dependentId, undefined, { blockerIssueIds });
+
+    // Stored: the pending-finalize blocker.
+    await expect(svc.getDependencyReadiness(dependentId)).resolves.toMatchObject({ unresolvedBlockerCount: 1 });
+    await expect(judge([])).resolves.toMatchObject({ unresolvedBlockerCount: 0, isDependencyReady: true });
+    await expect(judge([doneId])).resolves.toMatchObject({ unresolvedBlockerCount: 0, isDependencyReady: true });
+    await expect(judge([blockerId])).resolves.toMatchObject({
+      unresolvedBlockerCount: 1, unresolvedBlockerIssueIds: [blockerId], pendingFinalizeBlockerIssueIds: [blockerId],
+    });
+    await expect(judge([cancelledId, doneId])).resolves.toMatchObject({
+      unresolvedBlockerCount: 1, unresolvedBlockerIssueIds: [cancelledId], cancelledBlockerIssueIds: [cancelledId],
+    });
+    await expect(judge([openId])).resolves.toMatchObject({ unresolvedBlockerCount: 1, unresolvedBlockerIssueIds: [openId] });
+    // Missing and cross-company ids never pass.
+    await expect(judge([missingId, foreignId])).resolves.toMatchObject({
+      unresolvedBlockerCount: 2, missingBlockerIssueIds: [missingId, foreignId],
+    });
+
+    // The finalize barrier holds when the update supplies the blocker itself.
+    await expect(svc.update(dependentId, { status: "in_progress", blockedByIssueIds: [blockerId] }))
+      .rejects.toMatchObject({ status: 422, details: { unresolvedBlockerIssueIds: [blockerId],
+        unresolvedBlockers: [expect.objectContaining({ issueId: blockerId, reason: "pending_finalize" })] } });
+    // A done, finalized replacement lets it start.
+    await expect(svc.update(dependentId, { status: "in_progress", blockedByIssueIds: [doneId] }))
+      .resolves.toMatchObject({ status: "in_progress" });
+  });
+
   it("gates dependents on the blocker's own workspace-finalize barrier until sync-back succeeds", async () => {
     const {
       companyId,
