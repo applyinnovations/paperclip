@@ -88,6 +88,15 @@ describe("PluginMetricsBridge", () => {
     expect(bridge.record("example.github", "paperclip_agent_runs_queued", 12)).toBe(false);
     expect(bridge.record("example.github", "paperclip_issues_blocked_by_attention", 4)).toBe(false);
     expect(bridge.record("example.github", "paperclip_issues_open_age_seconds_quantile", 500)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_e2e_duration_seconds_quantile", 120)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_e2e_sample_count", 3)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_e2e_verify_count", 3)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_flow_efficiency_ratio", 0.5)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_flow_active_seconds_sum", 100)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_flow_wall_seconds_sum", 200)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_flow_issues_count", 4)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_board_wait_seconds_quantile", 90)).toBe(false);
+    expect(bridge.record("example.github", "paperclip_delivery_board_wait_decisions_count", 2)).toBe(false);
     expect(bridge.record("example.github", "nodejs_array_buffers_bytes", 123)).toBe(false);
     // Normal metric fits into the 1-series budget; second normal metric hits the cap.
     expect(bridge.record("example.github", "paperclip_github_prs_open", 3, { repo: "a" })).toBe(true);
@@ -96,11 +105,14 @@ describe("PluginMetricsBridge", () => {
     const out = bridge.renderPrometheus();
     assertValidPrometheusExposition(out);
     expect(out.match(/# TYPE paperclip_plugin_metrics_dropped_total /g)?.length).toBe(1);
-    expect(out).toContain('paperclip_plugin_metrics_dropped_total{plugin_id="example.github"} 7');
+    expect(out).toContain('paperclip_plugin_metrics_dropped_total{plugin_id="example.github"} 16');
     expect(out).not.toContain("paperclip_runs_active");
     expect(out).not.toContain("paperclip_agent_runs_queued");
     expect(out).not.toContain("paperclip_issues_blocked_by_attention");
     expect(out).not.toContain("paperclip_issues_open_age_seconds_quantile");
+    expect(out).not.toContain("paperclip_delivery_e2e_");
+    expect(out).not.toContain("paperclip_delivery_flow_");
+    expect(out).not.toContain("paperclip_delivery_board_wait_");
   });
 
   it("enforces one metric type per family across plugins", () => {

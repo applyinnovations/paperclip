@@ -3,9 +3,22 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Registry } from "@prometheus-io/client";
 import { eq } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issueRelations, issues, projects } from "@paperclipai/db";
+import {
+  activityLog,
+  agents,
+  companies,
+  createDb,
+  heartbeatRuns,
+  issueExecutionDecisions,
+  issueRelations,
+  issues,
+  projects,
+} from "@paperclipai/db";
 import {
   BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY,
+  DELIVERY_BOARD_WAIT_QUERY,
+  DELIVERY_E2E_QUERY,
+  DELIVERY_FLOW_EFFICIENCY_QUERY,
   ISSUE_BLOCKED_ATTENTION_QUERY,
   ISSUE_OPEN_AGE_QUANTILES_QUERY,
   APPROVAL_DECISIONS_QUERY,
@@ -155,6 +168,80 @@ const SAMPLE_SNAPSHOT: DeliveryLifecycleSnapshot = {
       wait_count: 0,
       wait_sum_seconds: 0,
       wait_buckets: [0, 0, 0, 0, 0, 0, 0],
+    },
+  ],
+  deliveryE2e: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "current_7d",
+      verified_chain_p50_seconds: 10_800,
+      verified_chain_p90_seconds: 28_800,
+      verified_chain_count: 5,
+      all_done_p50_seconds: 3_600,
+      all_done_p90_seconds: 18_000,
+      all_done_count: 20,
+      verify_linked_count: 5,
+      verify_unlinked_count: 1,
+      verify_excluded_non_delivery_count: 2,
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "prior_7d",
+      verified_chain_p50_seconds: 0,
+      verified_chain_p90_seconds: 0,
+      verified_chain_count: 0,
+      all_done_p50_seconds: 0,
+      all_done_p90_seconds: 0,
+      all_done_count: 0,
+      verify_linked_count: 0,
+      verify_unlinked_count: 0,
+      verify_excluded_non_delivery_count: 0,
+    },
+  ],
+  deliveryFlowEfficiency: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "current_7d",
+      flow_efficiency_ratio: 0.4,
+      active_seconds_sum: 4_000,
+      wall_seconds_sum: 10_000,
+      issues_with_runs_count: 8,
+      issues_without_runs_count: 2,
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "prior_7d",
+      flow_efficiency_ratio: 0,
+      active_seconds_sum: 0,
+      wall_seconds_sum: 0,
+      issues_with_runs_count: 0,
+      issues_without_runs_count: 0,
+    },
+  ],
+  deliveryBoardWait: [
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "current_7d",
+      p50_seconds: 900,
+      p90_seconds: 5_400,
+      prev_decision_count: 4,
+      activity_log_count: 2,
+      issue_or_run_count: 1,
+    },
+    {
+      company_id: "c1",
+      company: "Acme Corp",
+      window: "prior_7d",
+      p50_seconds: 0,
+      p90_seconds: 0,
+      prev_decision_count: 0,
+      activity_log_count: 0,
+      issue_or_run_count: 0,
     },
   ],
 };
@@ -449,11 +536,56 @@ describe("delivery lifecycle metrics", () => {
     expect(executed).toContain(APPROVALS_PENDING_QUERY);
     expect(executed).toContain(APPROVAL_DECISIONS_QUERY);
     expect(executed).toContain(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY);
-    expect(fakeDb.execute).toHaveBeenCalledTimes(10);
+    expect(executed).toContain(DELIVERY_E2E_QUERY);
+    expect(executed).toContain(DELIVERY_FLOW_EFFICIENCY_QUERY);
+    expect(executed).toContain(DELIVERY_BOARD_WAIT_QUERY);
+    expect(fakeDb.execute).toHaveBeenCalledTimes(13);
     expect(snap.agents).toEqual([]);
     expect(snap.blockedAttention).toEqual([]);
     expect(snap.blockedRootsWithoutWakeTarget).toEqual([]);
     expect(snap.openIssueAgeQuantiles).toEqual([]);
+    expect(snap.deliveryE2e).toEqual([]);
+    expect(snap.deliveryFlowEfficiency).toEqual([]);
+    expect(snap.deliveryBoardWait).toEqual([]);
+  });
+
+  it("exports cross-company E2E verified, deduplicated flow efficiency, and Board wait metrics for both windows", async () => {
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, null, { loadSnapshot: async () => SAMPLE_SNAPSHOT });
+
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    // E2E verified + all_done quantiles, sample counts, and verify linkage coverage
+    expect(body).toContain('paperclip_delivery_e2e_duration_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",cohort="verified_chain",quantile="0.5"} 10800');
+    expect(body).toContain('paperclip_delivery_e2e_duration_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",cohort="verified_chain",quantile="0.9"} 28800');
+    expect(body).toContain('paperclip_delivery_e2e_duration_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",cohort="all_done",quantile="0.5"} 3600');
+    expect(body).toContain('paperclip_delivery_e2e_duration_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",cohort="all_done",quantile="0.9"} 18000');
+    expect(body).toContain('paperclip_delivery_e2e_sample_count{company_id="c1",company="Acme Corp",window="current_7d",cohort="verified_chain"} 5');
+    expect(body).toContain('paperclip_delivery_e2e_sample_count{company_id="c1",company="Acme Corp",window="current_7d",cohort="all_done"} 20');
+    expect(body).toContain('paperclip_delivery_e2e_verify_count{company_id="c1",company="Acme Corp",window="current_7d",linkage="linked"} 5');
+    expect(body).toContain('paperclip_delivery_e2e_verify_count{company_id="c1",company="Acme Corp",window="current_7d",linkage="unlinked"} 1');
+    expect(body).toContain('paperclip_delivery_e2e_verify_count{company_id="c1",company="Acme Corp",window="current_7d",linkage="excluded_non_delivery"} 2');
+    // Zero-filled prior_7d series
+    expect(body).toContain('paperclip_delivery_e2e_sample_count{company_id="c1",company="Acme Corp",window="prior_7d",cohort="verified_chain"} 0');
+    expect(body).toContain('paperclip_delivery_e2e_verify_count{company_id="c1",company="Acme Corp",window="prior_7d",linkage="linked"} 0');
+
+    // Deduplicated Flow Efficiency
+    expect(body).toContain('paperclip_delivery_flow_efficiency_ratio{company_id="c1",company="Acme Corp",window="current_7d"} 0.4');
+    expect(body).toContain('paperclip_delivery_flow_active_seconds_sum{company_id="c1",company="Acme Corp",window="current_7d"} 4000');
+    expect(body).toContain('paperclip_delivery_flow_wall_seconds_sum{company_id="c1",company="Acme Corp",window="current_7d"} 10000');
+    expect(body).toContain('paperclip_delivery_flow_issues_count{company_id="c1",company="Acme Corp",window="current_7d",coverage="with_runs"} 8');
+    expect(body).toContain('paperclip_delivery_flow_issues_count{company_id="c1",company="Acme Corp",window="current_7d",coverage="without_runs"} 2');
+    expect(body).toContain('paperclip_delivery_flow_efficiency_ratio{company_id="c1",company="Acme Corp",window="prior_7d"} 0');
+
+    // Completed Board-stage wait
+    expect(body).toContain('paperclip_delivery_board_wait_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",quantile="0.5"} 900');
+    expect(body).toContain('paperclip_delivery_board_wait_seconds_quantile{company_id="c1",company="Acme Corp",window="current_7d",quantile="0.9"} 5400');
+    expect(body).toContain('paperclip_delivery_board_wait_decisions_count{company_id="c1",company="Acme Corp",window="current_7d",entry_source="prev_decision"} 4');
+    expect(body).toContain('paperclip_delivery_board_wait_decisions_count{company_id="c1",company="Acme Corp",window="current_7d",entry_source="activity_log"} 2');
+    expect(body).toContain('paperclip_delivery_board_wait_decisions_count{company_id="c1",company="Acme Corp",window="current_7d",entry_source="issue_or_run"} 1');
+    expect(body).toContain('paperclip_delivery_board_wait_seconds_quantile{company_id="c1",company="Acme Corp",window="prior_7d",quantile="0.5"} 0');
+    expect(body).toContain('paperclip_delivery_board_wait_decisions_count{company_id="c1",company="Acme Corp",window="prior_7d",entry_source="prev_decision"} 0');
   });
 
   it("serves valid combined /metrics and blocks plugin collisions with server-owned families", async () => {
@@ -626,6 +758,7 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueExecutionDecisions);
     await db.delete(activityLog);
     await db.delete(issueRelations);
     await db.delete(issues);
@@ -959,5 +1092,461 @@ describeEmbeddedPostgres("delivery lifecycle metrics SQL", () => {
       .set({ status: "failed", nativePhase: "terminal_failure" })
       .where(eq(heartbeatRuns.id, finalizingRunId));
     expect(await scrape()).toEqual({ failed: 4, succeeded: 1, running: 0, scheduledRetry: 0 });
+  });
+
+  it("computes cross-company E2E verified cycle time with parent_id walk, blocks fallback, exclusions, and zero-fill", async () => {
+    const alphaId = randomUUID();
+    const betaId = randomUUID();
+    const gammaId = randomUUID();
+    const alphaVerifierId = randomUUID();
+    const alphaEngineerId = randomUUID();
+    const betaVerifierId = randomUUID();
+    await db.insert(companies).values([
+      { id: alphaId, name: "AlphaCo", issuePrefix: `A${alphaId.slice(0, 6)}` },
+      { id: betaId, name: "BetaCo", issuePrefix: `B${betaId.slice(0, 6)}` },
+      { id: gammaId, name: "GammaCo", issuePrefix: `G${gammaId.slice(0, 6)}` },
+    ]);
+    await db.insert(agents).values([
+      { id: alphaVerifierId, companyId: alphaId, name: "Verifier", role: "qa", status: "idle", adapterType: "claude_local" },
+      { id: alphaEngineerId, companyId: alphaId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+      { id: betaVerifierId, companyId: betaId, name: "Verifier", role: "qa", status: "idle", adapterType: "claude_local" },
+    ]);
+
+    const nowMs = Date.now();
+    const at = (secondsAgo: number) => new Date(nowMs - secondsAgo * 1000);
+    const DAY = 86_400;
+
+    // AlphaCo current_7d:
+    // 1) parent_id chain: shaped (created 10_000s ago) -> build -> verify (completed 1_000s ago) => E2E = 9_000s
+    const aShapedId = randomUUID();
+    const aBuildId = randomUUID();
+    const aVerifyParentId = randomUUID();
+    // 2) blocks fallback (no parent_id): build (created 20_000s ago) -blocks-> release -blocks-> verify (completed 2_000s ago) => E2E = 18_000s
+    //    Also attach a routine issue blocking build to confirm routine upstream is excluded from min(created_at).
+    const aRoutineBlockerId = randomUUID();
+    const aBlocksBuildId = randomUUID();
+    const aBlocksReleaseId = randomUUID();
+    const aVerifyBlocksId = randomUUID();
+    // 3) Unlinked verify (no parent_id, no non-routine blocks) => linkage="unlinked", excluded from verified_chain
+    const aUnlinkedVerifyId = randomUUID();
+    // 4) Excluded non-delivery verify issues: routine, routine_execution, Evidence title, Cycle time review title
+    const aRoutineVerifyId = randomUUID();
+    const aRoutineExecVerifyId = randomUUID();
+    const aEvidenceVerifyId = randomUUID();
+    const aCycleReviewVerifyId = randomUUID();
+    // 5) Hidden verify issue (must be completely excluded)
+    const aHiddenVerifyId = randomUUID();
+
+    // BetaCo prior_7d:
+    // 1) parent_id chain completed 10 days ago: shaped (10d + 5_000s ago) -> verify (10d ago) => E2E = 5_000s
+    const bShapedId = randomUUID();
+    const bVerifyPriorId = randomUUID();
+    // 2) Too old (completed 20 days ago) => excluded from both windows
+    const bTooOldVerifyId = randomUUID();
+
+    await db.insert(issues).values([
+      // AlphaCo parent chain
+      { id: aShapedId, companyId: alphaId, title: "Shaped feature", status: "done", assigneeAgentId: alphaEngineerId, createdAt: at(10_000), completedAt: at(1_000) },
+      { id: aBuildId, companyId: alphaId, parentId: aShapedId, title: "Build feature", status: "done", assigneeAgentId: alphaEngineerId, createdAt: at(6_000), completedAt: at(2_000) },
+      { id: aVerifyParentId, companyId: alphaId, parentId: aBuildId, title: "Verify feature live", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(3_000), completedAt: at(1_000) },
+      // AlphaCo blocks chain fallback
+      { id: aRoutineBlockerId, companyId: alphaId, title: "Nightly sweep", originKind: "routine", status: "done", assigneeAgentId: alphaEngineerId, createdAt: at(90_000), completedAt: at(80_000) },
+      { id: aBlocksBuildId, companyId: alphaId, title: "Standalone build", status: "done", assigneeAgentId: alphaEngineerId, createdAt: at(20_000), completedAt: at(5_000) },
+      { id: aBlocksReleaseId, companyId: alphaId, title: "Release build", status: "done", assigneeAgentId: alphaEngineerId, createdAt: at(10_000), completedAt: at(3_000) },
+      { id: aVerifyBlocksId, companyId: alphaId, title: "Verify release live", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(4_000), completedAt: at(2_000) },
+      // AlphaCo unlinked verify
+      { id: aUnlinkedVerifyId, companyId: alphaId, title: "Ad-hoc verify", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(1_500), completedAt: at(500) },
+      // AlphaCo excluded non-delivery verify issues
+      { id: aRoutineVerifyId, companyId: alphaId, title: "Scheduled check", originKind: "routine", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(2_000), completedAt: at(1_000) },
+      { id: aRoutineExecVerifyId, companyId: alphaId, title: "Scheduled exec check", originKind: "routine_execution", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(2_000), completedAt: at(1_000) },
+      { id: aEvidenceVerifyId, companyId: alphaId, title: "Evidence: weekly metrics pull", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(2_000), completedAt: at(1_000) },
+      { id: aCycleReviewVerifyId, companyId: alphaId, title: "Cycle time review follow-up", status: "done", assigneeAgentId: alphaVerifierId, createdAt: at(2_000), completedAt: at(1_000) },
+      // AlphaCo hidden verify
+      { id: aHiddenVerifyId, companyId: alphaId, parentId: aShapedId, title: "Hidden verify", status: "done", assigneeAgentId: alphaVerifierId, hiddenAt: at(100), createdAt: at(1_000), completedAt: at(500) },
+
+      // BetaCo prior_7d
+      { id: bShapedId, companyId: betaId, title: "Beta shaped", status: "done", createdAt: at(10 * DAY + 5_000), completedAt: at(10 * DAY) },
+      { id: bVerifyPriorId, companyId: betaId, parentId: bShapedId, title: "Beta verify", status: "done", assigneeAgentId: betaVerifierId, createdAt: at(10 * DAY + 1_000), completedAt: at(10 * DAY) },
+      // BetaCo outside 14d window
+      { id: bTooOldVerifyId, companyId: betaId, parentId: bShapedId, title: "Too old verify", status: "done", assigneeAgentId: betaVerifierId, createdAt: at(20 * DAY + 500), completedAt: at(20 * DAY) },
+    ]);
+
+    await db.insert(issueRelations).values([
+      { companyId: alphaId, issueId: aRoutineBlockerId, relatedIssueId: aBlocksBuildId, type: "blocks" },
+      { companyId: alphaId, issueId: aBlocksBuildId, relatedIssueId: aBlocksReleaseId, type: "blocks" },
+      { companyId: alphaId, issueId: aBlocksReleaseId, relatedIssueId: aVerifyBlocksId, type: "blocks" },
+      // Introduce a blocks cycle (release <-> build) to prove cycle guard terminates cleanly
+      { companyId: alphaId, issueId: aBlocksReleaseId, relatedIssueId: aBlocksBuildId, type: "blocks" },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db);
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    const metric = (name: string, labels: Record<string, string>) => {
+      const pair = Object.entries(labels).map(([k, v]) => `${k}="${v}"`).join(",");
+      const escaped = pair.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = body.match(new RegExp(`^${name}\\{${escaped}\\} (\\S+)$`, "m"));
+      expect(match, `${name}{${pair}}`).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    // AlphaCo current_7d verified_chain: samples = [9_000, 18_000] => p50 = 13_500, p90 = 17_100
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", cohort: "verified_chain" })).toBe(2);
+    expect(metric("paperclip_delivery_e2e_duration_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "current_7d", cohort: "verified_chain", quantile: "0.5" })).toBeCloseTo(13_500, 1);
+    expect(metric("paperclip_delivery_e2e_duration_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "current_7d", cohort: "verified_chain", quantile: "0.9" })).toBeCloseTo(17_100, 1);
+    expect(metric("paperclip_delivery_e2e_verify_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", linkage: "linked" })).toBe(2);
+    expect(metric("paperclip_delivery_e2e_verify_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", linkage: "unlinked" })).toBe(1);
+    expect(metric("paperclip_delivery_e2e_verify_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", linkage: "excluded_non_delivery" })).toBe(4);
+    // AlphaCo current_7d all_done: 12 non-hidden completed issues (hidden excluded)
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", cohort: "all_done" })).toBe(12);
+    // AlphaCo prior_7d is zero-filled
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", cohort: "verified_chain" })).toBe(0);
+    expect(metric("paperclip_delivery_e2e_duration_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", cohort: "verified_chain", quantile: "0.5" })).toBe(0);
+
+    // BetaCo isolated to prior_7d (5_000s); current_7d is zero-filled; 20d-old verify excluded
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: betaId, company: "BetaCo", window: "current_7d", cohort: "verified_chain" })).toBe(0);
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: betaId, company: "BetaCo", window: "prior_7d", cohort: "verified_chain" })).toBe(1);
+    expect(metric("paperclip_delivery_e2e_duration_seconds_quantile", { company_id: betaId, company: "BetaCo", window: "prior_7d", cohort: "verified_chain", quantile: "0.5" })).toBeCloseTo(5_000, 1);
+    expect(metric("paperclip_delivery_e2e_duration_seconds_quantile", { company_id: betaId, company: "BetaCo", window: "prior_7d", cohort: "verified_chain", quantile: "0.9" })).toBeCloseTo(5_000, 1);
+    expect(metric("paperclip_delivery_e2e_sample_count", { company_id: betaId, company: "BetaCo", window: "prior_7d", cohort: "all_done" })).toBe(2);
+
+    // GammaCo zero-filled across both windows
+    for (const win of ["current_7d", "prior_7d"] as const) {
+      expect(metric("paperclip_delivery_e2e_sample_count", { company_id: gammaId, company: "GammaCo", window: win, cohort: "verified_chain" })).toBe(0);
+      expect(metric("paperclip_delivery_e2e_sample_count", { company_id: gammaId, company: "GammaCo", window: win, cohort: "all_done" })).toBe(0);
+      expect(metric("paperclip_delivery_e2e_verify_count", { company_id: gammaId, company: "GammaCo", window: win, linkage: "linked" })).toBe(0);
+      expect(metric("paperclip_delivery_e2e_verify_count", { company_id: gammaId, company: "GammaCo", window: win, linkage: "unlinked" })).toBe(0);
+      expect(metric("paperclip_delivery_e2e_verify_count", { company_id: gammaId, company: "GammaCo", window: win, linkage: "excluded_non_delivery" })).toBe(0);
+    }
+
+    // No issue titles leaked into exposition
+    expect(body).not.toContain("Shaped feature");
+    expect(body).not.toContain("Evidence: weekly metrics pull");
+  });
+
+  it("computes deduplicated flow efficiency with overlapping issue_id/native_issue_id runs, clipping, and zero-fill", async () => {
+    const alphaId = randomUUID();
+    const emptyId = randomUUID();
+    const engId = randomUUID();
+    await db.insert(companies).values([
+      { id: alphaId, name: "AlphaCo", issuePrefix: `F${alphaId.slice(0, 6)}` },
+      { id: emptyId, name: "QuietCo", issuePrefix: `Q${emptyId.slice(0, 6)}` },
+    ]);
+    await db.insert(agents).values([
+      { id: engId, companyId: alphaId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+    ]);
+
+    const nowMs = Date.now();
+    const at = (secondsAgo: number) => new Date(nowMs - secondsAgo * 1000);
+    const DAY = 86_400;
+
+    // Issue 1 (current_7d): lifetime [t-1000, t-0] => wall = 1000s
+    // Runs:
+    //  - issue_id run [t-1200, t-700] -> clipped to [t-1000, t-700] (300s)
+    //  - native_issue_id run [t-850, t-600] -> overlaps above! Union = [t-1000, t-600] (400s)
+    //  - nested run with both issue_id & native_issue_id [t-900, t-800] -> fully inside union (0 extra)
+    //  - disjoint native_issue_id run [t-200, null] -> clipped to [t-200, t-0] (200s)
+    //  - post-completion run [t+10, t+50] -> dropped (e <= s after clip)
+    // Total dedup active for Issue 1 = 400 + 200 = 600s (naive sum would be >1000s!)
+    const issue1Id = randomUUID();
+    // Issue 2 (current_7d): lifetime [t-500, t-0] => wall = 500s, NO runs => without_runs
+    const issue2Id = randomUUID();
+    // Issue 3 (prior_7d): lifetime [10d+400, 10d] => wall = 400s
+    // Identical & overlapping runs covering entire lifetime and beyond => clipped & deduped = 400s (ratio = 1.0, never > 1.0)
+    const issue3Id = randomUUID();
+    // Hidden done issue: excluded
+    const hiddenIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: issue1Id, companyId: alphaId, title: "Parallel runs issue", status: "done", createdAt: at(1_000), completedAt: at(0) },
+      { id: issue2Id, companyId: alphaId, title: "Human closed issue", status: "done", createdAt: at(500), completedAt: at(0) },
+      { id: issue3Id, companyId: alphaId, title: "Prior week clipped issue", status: "done", createdAt: at(10 * DAY + 400), completedAt: at(10 * DAY) },
+      { id: hiddenIssueId, companyId: alphaId, title: "Hidden done", status: "done", hiddenAt: at(10), createdAt: at(2_000), completedAt: at(100) },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      // Issue 1 runs
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue1Id, status: "succeeded", startedAt: at(1_200), finishedAt: at(700) },
+      { companyId: alphaId, agentId: engId, scopeKind: "company", nativeIssueId: issue1Id, status: "succeeded", startedAt: at(850), finishedAt: at(600) },
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue1Id, nativeIssueId: issue1Id, status: "succeeded", startedAt: at(900), finishedAt: at(800) },
+      { companyId: alphaId, agentId: engId, scopeKind: "company", nativeIssueId: issue1Id, status: "running", startedAt: at(200), finishedAt: null },
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue1Id, status: "succeeded", startedAt: at(-10), finishedAt: at(-50) },
+      // Cancelled run with startedAt = null on Issue 2 (must not count as with_runs)
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue2Id, status: "cancelled", startedAt: null, finishedAt: null },
+      // Issue 3 overlapping runs exceeding wall time (including two identical intervals to prove deterministic sweep-line tie-breaking)
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue3Id, status: "succeeded", startedAt: at(10 * DAY + 600), finishedAt: at(10 * DAY - 200) },
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issue3Id, status: "succeeded", startedAt: at(10 * DAY + 600), finishedAt: at(10 * DAY - 200) },
+      { companyId: alphaId, agentId: engId, scopeKind: "company", nativeIssueId: issue3Id, status: "succeeded", startedAt: at(10 * DAY + 500), finishedAt: at(10 * DAY - 100) },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db);
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    const metric = (name: string, labels: Record<string, string>) => {
+      const pair = Object.entries(labels).map(([k, v]) => `${k}="${v}"`).join(",");
+      const escaped = pair.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = body.match(new RegExp(`^${name}\\{${escaped}\\} (\\S+)$`, "m"));
+      expect(match, `${name}{${pair}}`).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    // AlphaCo current_7d: active = 600, wall = 1000 + 500 = 1500 => ratio = 0.4
+    expect(metric("paperclip_delivery_flow_active_seconds_sum", { company_id: alphaId, company: "AlphaCo", window: "current_7d" })).toBeCloseTo(600, 1);
+    expect(metric("paperclip_delivery_flow_wall_seconds_sum", { company_id: alphaId, company: "AlphaCo", window: "current_7d" })).toBeCloseTo(1_500, 1);
+    expect(metric("paperclip_delivery_flow_efficiency_ratio", { company_id: alphaId, company: "AlphaCo", window: "current_7d" })).toBeCloseTo(0.4, 4);
+    expect(metric("paperclip_delivery_flow_issues_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", coverage: "with_runs" })).toBe(1);
+    expect(metric("paperclip_delivery_flow_issues_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", coverage: "without_runs" })).toBe(1);
+
+    // AlphaCo prior_7d: clipped & deduped active = 400, wall = 400 => ratio = 1.0 (never > 1.0)
+    expect(metric("paperclip_delivery_flow_active_seconds_sum", { company_id: alphaId, company: "AlphaCo", window: "prior_7d" })).toBeCloseTo(400, 1);
+    expect(metric("paperclip_delivery_flow_wall_seconds_sum", { company_id: alphaId, company: "AlphaCo", window: "prior_7d" })).toBeCloseTo(400, 1);
+    expect(metric("paperclip_delivery_flow_efficiency_ratio", { company_id: alphaId, company: "AlphaCo", window: "prior_7d" })).toBeLessThanOrEqual(1);
+    expect(metric("paperclip_delivery_flow_efficiency_ratio", { company_id: alphaId, company: "AlphaCo", window: "prior_7d" })).toBeCloseTo(1, 4);
+    expect(metric("paperclip_delivery_flow_issues_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", coverage: "with_runs" })).toBe(1);
+    expect(metric("paperclip_delivery_flow_issues_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", coverage: "without_runs" })).toBe(0);
+
+    // QuietCo zero-filled across both windows
+    for (const win of ["current_7d", "prior_7d"] as const) {
+      expect(metric("paperclip_delivery_flow_efficiency_ratio", { company_id: emptyId, company: "QuietCo", window: win })).toBe(0);
+      expect(metric("paperclip_delivery_flow_active_seconds_sum", { company_id: emptyId, company: "QuietCo", window: win })).toBe(0);
+      expect(metric("paperclip_delivery_flow_wall_seconds_sum", { company_id: emptyId, company: "QuietCo", window: win })).toBe(0);
+      expect(metric("paperclip_delivery_flow_issues_count", { company_id: emptyId, company: "QuietCo", window: win, coverage: "with_runs" })).toBe(0);
+      expect(metric("paperclip_delivery_flow_issues_count", { company_id: emptyId, company: "QuietCo", window: win, coverage: "without_runs" })).toBe(0);
+    }
+  });
+
+  it("computes completed Board-stage wait across prev_decision, activity_log, and issue_or_run paths in both windows", async () => {
+    const alphaId = randomUUID();
+    const emptyId = randomUUID();
+    const reviewerId = randomUUID();
+    const engId = randomUUID();
+    await db.insert(companies).values([
+      { id: alphaId, name: "AlphaCo", issuePrefix: `W${alphaId.slice(0, 6)}` },
+      { id: emptyId, name: "QuietCo", issuePrefix: `Z${emptyId.slice(0, 6)}` },
+    ]);
+    await db.insert(agents).values([
+      { id: reviewerId, companyId: alphaId, name: "Code Reviewer", role: "reviewer", status: "idle", adapterType: "claude_local" },
+      { id: engId, companyId: alphaId, name: "Engineer", role: "engineer", status: "idle", adapterType: "claude_local" },
+    ]);
+
+    const nowMs = Date.now();
+    const at = (secondsAgo: number) => new Date(nowMs - secondsAgo * 1000);
+    const DAY = 86_400;
+
+    // 1) prev_decision path (current_7d): review decision at t-4000, approval decision at t-3000 => wait = 1_000s
+    const issuePrevDecId = randomUUID();
+    // 2) activity_log path (current_7d): no prior decision; activity_log status='in_review' at t-5000, decision at t-2000 => wait = 3_000s
+    const issueActivityId = randomUUID();
+    // 3) issue_or_run path via finished run (current_7d): no prior decision, no matching activity_log;
+    //    issue created t-10_000, native run finished t-6_000, approval changes_requested at t-1_000 => wait = 5_000s
+    const issueRunFallbackId = randomUUID();
+    // 4) issue_or_run path via issue.created_at (prior_7d): no prior decision, no activity_log, no runs;
+    //    issue created 10d+2_400s ago, approval rejected 10d ago => wait = 2_400s
+    const issueCreatedFallbackId = randomUUID();
+    // 5) activity_log path via executionState.currentStageType='approval' (prior_7d):
+    //    activity_log at 10d+600s, approval approved at 10d => wait = 600s
+    const issueApprovalStageLogId = randomUUID();
+    // 6) Hidden issue approval decision: must be excluded
+    const hiddenIssueId = randomUUID();
+    // 7) Old issue (>14d ago) approval decision: must be excluded from both windows
+    const oldDecisionIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: issuePrevDecId, companyId: alphaId, title: "Prev decision issue", status: "done", createdAt: at(10_000) },
+      { id: issueActivityId, companyId: alphaId, title: "Activity log issue", status: "done", createdAt: at(10_000) },
+      { id: issueRunFallbackId, companyId: alphaId, title: "Run fallback issue", status: "in_progress", createdAt: at(10_000) },
+      { id: issueCreatedFallbackId, companyId: alphaId, title: "Issue created fallback", status: "cancelled", createdAt: at(10 * DAY + 2_400) },
+      { id: issueApprovalStageLogId, companyId: alphaId, title: "Stage log prior week", status: "done", createdAt: at(10 * DAY + 8_000) },
+      { id: hiddenIssueId, companyId: alphaId, title: "Hidden approval issue", status: "done", hiddenAt: at(50), createdAt: at(10_000) },
+      { id: oldDecisionIssueId, companyId: alphaId, title: "Old approval issue", status: "done", createdAt: at(21 * DAY) },
+    ]);
+
+    const reviewStageId = randomUUID();
+    const approvalStageId = randomUUID();
+
+    await db.insert(issueExecutionDecisions).values([
+      // Issue 1: prior review decision + Board approval decision
+      {
+        companyId: alphaId,
+        issueId: issuePrevDecId,
+        stageId: reviewStageId,
+        stageType: "review",
+        actorAgentId: reviewerId,
+        outcome: "approved",
+        body: "LGTM",
+        createdAt: at(4_000),
+      },
+      {
+        companyId: alphaId,
+        issueId: issuePrevDecId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "approved",
+        body: "Approved",
+        createdAt: at(3_000),
+      },
+      // Issue 2: Board approval via activity_log
+      {
+        companyId: alphaId,
+        issueId: issueActivityId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "approved",
+        body: "Approved",
+        createdAt: at(2_000),
+      },
+      // Issue 3: Board changes_requested via issue_or_run (finished run)
+      {
+        companyId: alphaId,
+        issueId: issueRunFallbackId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "changes_requested",
+        body: "Need edits",
+        createdAt: at(1_000),
+      },
+      // Issue 4 (prior_7d): Board rejected via issue_or_run (issue.created_at)
+      {
+        companyId: alphaId,
+        issueId: issueCreatedFallbackId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "rejected",
+        body: "Rejected",
+        createdAt: at(10 * DAY),
+      },
+      // Issue 5 (prior_7d): Board approved via activity_log executionState.currentStageType = 'approval'
+      {
+        companyId: alphaId,
+        issueId: issueApprovalStageLogId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "approved",
+        body: "Approved",
+        createdAt: at(10 * DAY),
+      },
+      // Hidden issue decision (excluded)
+      {
+        companyId: alphaId,
+        issueId: hiddenIssueId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "approved",
+        body: "Hidden",
+        createdAt: at(500),
+      },
+      // Decision older than 14 days (excluded)
+      {
+        companyId: alphaId,
+        issueId: oldDecisionIssueId,
+        stageId: approvalStageId,
+        stageType: "approval",
+        actorUserId: "board-user",
+        outcome: "approved",
+        body: "Old",
+        createdAt: at(20 * DAY),
+      },
+    ]);
+
+    await db.insert(activityLog).values([
+      // Issue 2: earlier irrelevant event, matching in_review event at t-5000, and later event after decision (ignored)
+      {
+        companyId: alphaId,
+        actorType: "agent",
+        actorId: engId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueActivityId,
+        details: { status: "in_progress" },
+        createdAt: at(8_000),
+      },
+      {
+        companyId: alphaId,
+        actorType: "agent",
+        actorId: engId,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueActivityId,
+        details: { status: "in_review" },
+        createdAt: at(5_000),
+      },
+      {
+        companyId: alphaId,
+        actorType: "user",
+        actorId: "board-user",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueActivityId,
+        details: { status: "in_review" },
+        createdAt: at(1_500),
+      },
+      // Issue 5 (prior_7d): executionState.currentStageType = 'approval'
+      {
+        companyId: alphaId,
+        actorType: "system",
+        actorId: "system",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueApprovalStageLogId,
+        details: { executionState: { currentStageType: "approval" } },
+        createdAt: at(10 * DAY + 600),
+      },
+    ]);
+
+    await db.insert(heartbeatRuns).values([
+      // Issue 3: native_issue_id run finishing at t-6000 (selected) and another finishing after decision at t-500 (ignored)
+      { companyId: alphaId, agentId: engId, scopeKind: "company", nativeIssueId: issueRunFallbackId, status: "succeeded", startedAt: at(7_000), finishedAt: at(6_000) },
+      { companyId: alphaId, agentId: engId, scopeKind: "issue", issueId: issueRunFallbackId, status: "succeeded", startedAt: at(800), finishedAt: at(500) },
+    ]);
+
+    const registry = new Registry();
+    registerDeliveryLifecycleMetrics(registry, db);
+    const body = await registry.metrics();
+    assertValidPrometheusExposition(body);
+
+    const metric = (name: string, labels: Record<string, string>) => {
+      const pair = Object.entries(labels).map(([k, v]) => `${k}="${v}"`).join(",");
+      const escaped = pair.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = body.match(new RegExp(`^${name}\\{${escaped}\\} (\\S+)$`, "m"));
+      expect(match, `${name}{${pair}}`).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    // AlphaCo current_7d waits: [1_000, 3_000, 5_000] => p50 = 3_000, p90 = 4_600
+    expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "current_7d", quantile: "0.5" })).toBeCloseTo(3_000, 1);
+    expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "current_7d", quantile: "0.9" })).toBeCloseTo(4_600, 1);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", entry_source: "prev_decision" })).toBe(1);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", entry_source: "activity_log" })).toBe(1);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "current_7d", entry_source: "issue_or_run" })).toBe(1);
+
+    // AlphaCo prior_7d waits: [600 (activity_log), 2_400 (issue_or_run)] => p50 = 1_500, p90 = 2_220
+    expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", quantile: "0.5" })).toBeCloseTo(1_500, 1);
+    expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", quantile: "0.9" })).toBeCloseTo(2_220, 1);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", entry_source: "prev_decision" })).toBe(0);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", entry_source: "activity_log" })).toBe(1);
+    expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: alphaId, company: "AlphaCo", window: "prior_7d", entry_source: "issue_or_run" })).toBe(1);
+
+    // QuietCo zero-filled across both windows
+    for (const win of ["current_7d", "prior_7d"] as const) {
+      expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: emptyId, company: "QuietCo", window: win, quantile: "0.5" })).toBe(0);
+      expect(metric("paperclip_delivery_board_wait_seconds_quantile", { company_id: emptyId, company: "QuietCo", window: win, quantile: "0.9" })).toBe(0);
+      expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: emptyId, company: "QuietCo", window: win, entry_source: "prev_decision" })).toBe(0);
+      expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: emptyId, company: "QuietCo", window: win, entry_source: "activity_log" })).toBe(0);
+      expect(metric("paperclip_delivery_board_wait_decisions_count", { company_id: emptyId, company: "QuietCo", window: win, entry_source: "issue_or_run" })).toBe(0);
+    }
+
+    // No user IDs or issue titles leaked into exposition
+    expect(body).not.toContain("board-user");
+    expect(body).not.toContain("Prev decision issue");
   });
 });

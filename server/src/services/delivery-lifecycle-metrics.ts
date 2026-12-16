@@ -53,6 +53,20 @@
  * Waits are measured from when the item *entered* the pending approval stage
  * (stage entry recorded in `activity_log`, or governance creation/resubmission),
  * never from issue creation.
+ *
+ * Cross-company delivery KPIs (both `current_7d` and `prior_7d` windows,
+ * zero-filled per company):
+ * - E2E verified cycle time (`paperclip_delivery_e2e_duration_seconds_quantile`,
+ *   `paperclip_delivery_e2e_sample_count`, `paperclip_delivery_e2e_verify_count`)
+ *   walking `parent_id` (max depth 8) with `blocks`-relation fallback (max depth 4).
+ * - Deduplicated flow efficiency (`paperclip_delivery_flow_efficiency_ratio`,
+ *   `paperclip_delivery_flow_active_seconds_sum`,
+ *   `paperclip_delivery_flow_wall_seconds_sum`,
+ *   `paperclip_delivery_flow_issues_count`) merging overlapping/concurrent run
+ *   intervals per issue via SQL sweep-line.
+ * - Completed Board-stage wait (`paperclip_delivery_board_wait_seconds_quantile`,
+ *   `paperclip_delivery_board_wait_decisions_count`) attributing entry time from
+ *   `prev_decision`, `activity_log`, or `issue_or_run`.
  */
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -170,6 +184,45 @@ export interface ApprovalDecisionRow {
   wait_buckets: number[];
 }
 
+export type DeliveryWindow = "current_7d" | "prior_7d";
+
+export interface DeliveryE2eRow {
+  company_id: string;
+  company: string;
+  window: DeliveryWindow;
+  verified_chain_p50_seconds: number;
+  verified_chain_p90_seconds: number;
+  verified_chain_count: number;
+  all_done_p50_seconds: number;
+  all_done_p90_seconds: number;
+  all_done_count: number;
+  verify_linked_count: number;
+  verify_unlinked_count: number;
+  verify_excluded_non_delivery_count: number;
+}
+
+export interface DeliveryFlowEfficiencyRow {
+  company_id: string;
+  company: string;
+  window: DeliveryWindow;
+  flow_efficiency_ratio: number;
+  active_seconds_sum: number;
+  wall_seconds_sum: number;
+  issues_with_runs_count: number;
+  issues_without_runs_count: number;
+}
+
+export interface DeliveryBoardWaitRow {
+  company_id: string;
+  company: string;
+  window: DeliveryWindow;
+  p50_seconds: number;
+  p90_seconds: number;
+  prev_decision_count: number;
+  activity_log_count: number;
+  issue_or_run_count: number;
+}
+
 export interface DeliveryLifecycleSnapshot {
   issuePhases: IssuePhaseRow[];
   issueThroughput: IssueThroughputRow[];
@@ -185,6 +238,12 @@ export interface DeliveryLifecycleSnapshot {
   openIssueAgeQuantiles?: OpenIssueAgeQuantileRow[];
   approvalsPending?: ApprovalPendingRow[];
   approvalDecisions?: ApprovalDecisionRow[];
+  /** Per-company E2E delivery duration quantiles and verify linkage counts (current_7d / prior_7d). */
+  deliveryE2e?: DeliveryE2eRow[];
+  /** Per-company deduplicated flow efficiency and run-attribution coverage (current_7d / prior_7d). */
+  deliveryFlowEfficiency?: DeliveryFlowEfficiencyRow[];
+  /** Per-company completed Board-stage wait quantiles and entry-source coverage (current_7d / prior_7d). */
+  deliveryBoardWait?: DeliveryBoardWaitRow[];
 }
 
 export interface DeliveryLifecycleMetricsOptions {
@@ -744,6 +803,529 @@ export const APPROVAL_DECISIONS_QUERY = sql`
   GROUP BY 1, 2, 3, 4
 `;
 
+/**
+ * Cross-company Issue Created -> Live Verified quantiles (`verified_chain` and
+ * `all_done`) plus verify linkage counts across `current_7d` and `prior_7d`.
+ * Zero-filled for every company x window.
+ */
+export const DELIVERY_E2E_QUERY = sql`
+  WITH RECURSIVE ref AS (
+    SELECT now() AS ref_now
+  ),
+  windows(window_name) AS (
+    VALUES ('current_7d'), ('prior_7d')
+  ),
+  done_issues AS (
+    SELECT
+      i.id,
+      i.company_id,
+      i.parent_id,
+      i.assignee_agent_id,
+      i.origin_kind,
+      i.title,
+      i.created_at,
+      i.completed_at,
+      CASE
+        WHEN i.completed_at >= ref.ref_now - interval '7 days' THEN 'current_7d'
+        ELSE 'prior_7d'
+      END AS window_name
+    FROM issues i
+    CROSS JOIN ref
+    WHERE i.hidden_at IS NULL
+      AND i.status = 'done'
+      AND i.completed_at IS NOT NULL
+      AND i.completed_at >= ref.ref_now - interval '14 days'
+      AND i.completed_at <= ref.ref_now
+  ),
+  all_done_agg AS (
+    SELECT
+      company_id,
+      window_name,
+      count(*)::int AS all_done_count,
+      coalesce(
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY greatest(extract(epoch FROM completed_at - created_at), 0)),
+        0
+      )::float8 AS all_done_p50_seconds,
+      coalesce(
+        percentile_cont(0.9) WITHIN GROUP (ORDER BY greatest(extract(epoch FROM completed_at - created_at), 0)),
+        0
+      )::float8 AS all_done_p90_seconds
+    FROM done_issues
+    GROUP BY company_id, window_name
+  ),
+  verify_issues AS (
+    SELECT
+      i.id,
+      i.company_id,
+      i.parent_id,
+      i.created_at,
+      i.completed_at,
+      i.window_name,
+      (
+        i.origin_kind IN ('routine', 'routine_execution')
+        OR btrim(i.title) ILIKE 'Evidence%'
+        OR btrim(i.title) ILIKE 'Cycle time review%'
+      ) AS is_excluded_non_delivery
+    FROM done_issues i
+    JOIN agents a
+      ON a.id = i.assignee_agent_id
+      AND a.company_id = i.company_id
+    WHERE a.name = 'Verifier'
+  ),
+  delivery_verify AS (
+    SELECT *
+    FROM verify_issues
+    WHERE NOT is_excluded_non_delivery
+  ),
+  parent_walk AS (
+    SELECT
+      v.id AS verify_id,
+      v.company_id,
+      p.id AS current_id,
+      p.parent_id AS next_parent_id,
+      p.created_at AS ancestor_created_at,
+      1 AS depth,
+      ARRAY[v.id, p.id] AS visited
+    FROM delivery_verify v
+    JOIN issues p
+      ON p.id = v.parent_id
+      AND p.company_id = v.company_id
+    WHERE v.parent_id IS NOT NULL
+      AND p.id <> v.id
+      AND p.hidden_at IS NULL
+      AND p.origin_kind NOT IN ('routine', 'routine_execution')
+    UNION ALL
+    SELECT
+      pw.verify_id,
+      pw.company_id,
+      p.id AS current_id,
+      p.parent_id AS next_parent_id,
+      p.created_at AS ancestor_created_at,
+      pw.depth + 1 AS depth,
+      pw.visited || p.id AS visited
+    FROM parent_walk pw
+    JOIN issues p
+      ON p.id = pw.next_parent_id
+      AND p.company_id = pw.company_id
+    WHERE pw.depth < 8
+      AND pw.next_parent_id IS NOT NULL
+      AND p.hidden_at IS NULL
+      AND p.origin_kind NOT IN ('routine', 'routine_execution')
+      AND NOT (p.id = ANY(pw.visited))
+  ),
+  parent_origins AS (
+    SELECT
+      verify_id,
+      min(ancestor_created_at) AS origin_created_at
+    FROM parent_walk
+    GROUP BY verify_id
+  ),
+  blocks_walk AS (
+    SELECT
+      v.id AS verify_id,
+      v.company_id,
+      u.id AS current_id,
+      u.created_at AS upstream_created_at,
+      1 AS depth,
+      ARRAY[v.id, u.id] AS visited
+    FROM delivery_verify v
+    LEFT JOIN parent_origins po ON po.verify_id = v.id
+    JOIN issue_relations r
+      ON r.company_id = v.company_id
+      AND r.related_issue_id = v.id
+      AND r.type = 'blocks'
+    JOIN issues u
+      ON u.id = r.issue_id
+      AND u.company_id = v.company_id
+    WHERE po.verify_id IS NULL
+      AND u.id <> v.id
+      AND u.hidden_at IS NULL
+      AND u.origin_kind NOT IN ('routine', 'routine_execution')
+    UNION ALL
+    SELECT
+      bw.verify_id,
+      bw.company_id,
+      u.id AS current_id,
+      u.created_at AS upstream_created_at,
+      bw.depth + 1 AS depth,
+      bw.visited || u.id AS visited
+    FROM blocks_walk bw
+    JOIN issue_relations r
+      ON r.company_id = bw.company_id
+      AND r.related_issue_id = bw.current_id
+      AND r.type = 'blocks'
+    JOIN issues u
+      ON u.id = r.issue_id
+      AND u.company_id = bw.company_id
+    WHERE bw.depth < 4
+      AND u.hidden_at IS NULL
+      AND u.origin_kind NOT IN ('routine', 'routine_execution')
+      AND NOT (u.id = ANY(bw.visited))
+  ),
+  blocks_origins AS (
+    SELECT
+      verify_id,
+      min(upstream_created_at) AS origin_created_at
+    FROM blocks_walk
+    GROUP BY verify_id
+  ),
+  verify_classified AS (
+    SELECT
+      v.company_id,
+      v.window_name,
+      CASE
+        WHEN v.is_excluded_non_delivery THEN 'excluded_non_delivery'
+        WHEN coalesce(po.origin_created_at, bo.origin_created_at) IS NOT NULL THEN 'linked'
+        ELSE 'unlinked'
+      END AS linkage,
+      CASE
+        WHEN NOT v.is_excluded_non_delivery
+          AND coalesce(po.origin_created_at, bo.origin_created_at) IS NOT NULL
+        THEN greatest(extract(epoch FROM v.completed_at - coalesce(po.origin_created_at, bo.origin_created_at)), 0)
+        ELSE NULL
+      END AS e2e_duration_seconds
+    FROM verify_issues v
+    LEFT JOIN parent_origins po ON po.verify_id = v.id
+    LEFT JOIN blocks_origins bo ON bo.verify_id = v.id
+  ),
+  verify_agg AS (
+    SELECT
+      company_id,
+      window_name,
+      count(*) FILTER (WHERE linkage = 'linked')::int AS verify_linked_count,
+      count(*) FILTER (WHERE linkage = 'unlinked')::int AS verify_unlinked_count,
+      count(*) FILTER (WHERE linkage = 'excluded_non_delivery')::int AS verify_excluded_non_delivery_count,
+      coalesce(
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY e2e_duration_seconds)
+          FILTER (WHERE e2e_duration_seconds IS NOT NULL),
+        0
+      )::float8 AS verified_chain_p50_seconds,
+      coalesce(
+        percentile_cont(0.9) WITHIN GROUP (ORDER BY e2e_duration_seconds)
+          FILTER (WHERE e2e_duration_seconds IS NOT NULL),
+        0
+      )::float8 AS verified_chain_p90_seconds
+    FROM verify_classified
+    GROUP BY company_id, window_name
+  )
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    w.window_name AS window,
+    coalesce(va.verified_chain_p50_seconds, 0)::float8 AS verified_chain_p50_seconds,
+    coalesce(va.verified_chain_p90_seconds, 0)::float8 AS verified_chain_p90_seconds,
+    coalesce(va.verify_linked_count, 0)::int AS verified_chain_count,
+    coalesce(ada.all_done_p50_seconds, 0)::float8 AS all_done_p50_seconds,
+    coalesce(ada.all_done_p90_seconds, 0)::float8 AS all_done_p90_seconds,
+    coalesce(ada.all_done_count, 0)::int AS all_done_count,
+    coalesce(va.verify_linked_count, 0)::int AS verify_linked_count,
+    coalesce(va.verify_unlinked_count, 0)::int AS verify_unlinked_count,
+    coalesce(va.verify_excluded_non_delivery_count, 0)::int AS verify_excluded_non_delivery_count
+  FROM companies c
+  CROSS JOIN windows w
+  LEFT JOIN all_done_agg ada
+    ON ada.company_id = c.id
+    AND ada.window_name = w.window_name
+  LEFT JOIN verify_agg va
+    ON va.company_id = c.id
+    AND va.window_name = w.window_name
+`;
+
+/**
+ * Cross-company deduplicated Flow Efficiency across `current_7d` and `prior_7d`.
+ * Joins runs via separate index-friendly `issue_id` and `native_issue_id`
+ * branches, clips each run to `[created_at, completed_at]`, and merges
+ * overlapping/concurrent intervals per issue via a sweep-line window function
+ * so active time never exceeds wall time. Zero-filled per company x window.
+ */
+export const DELIVERY_FLOW_EFFICIENCY_QUERY = sql`
+  WITH ref AS (
+    SELECT now() AS ref_now
+  ),
+  windows(window_name) AS (
+    VALUES ('current_7d'), ('prior_7d')
+  ),
+  done_issues AS (
+    SELECT
+      i.id,
+      i.company_id,
+      i.created_at,
+      i.completed_at,
+      extract(epoch FROM i.completed_at - i.created_at)::float8 AS wall_seconds,
+      CASE
+        WHEN i.completed_at >= ref.ref_now - interval '7 days' THEN 'current_7d'
+        ELSE 'prior_7d'
+      END AS window_name
+    FROM issues i
+    CROSS JOIN ref
+    WHERE i.hidden_at IS NULL
+      AND i.status = 'done'
+      AND i.completed_at IS NOT NULL
+      AND i.completed_at > i.created_at
+      AND i.completed_at >= ref.ref_now - interval '14 days'
+      AND i.completed_at <= ref.ref_now
+  ),
+  matched_runs AS (
+    SELECT
+      i.company_id,
+      i.id AS issue_id,
+      i.window_name,
+      greatest(r.started_at, i.created_at) AS s,
+      least(coalesce(r.finished_at, i.completed_at), i.completed_at) AS e
+    FROM done_issues i
+    JOIN heartbeat_runs r
+      ON r.company_id = i.company_id
+      AND r.issue_id = i.id
+    WHERE r.started_at IS NOT NULL
+      AND r.started_at < i.completed_at
+      AND coalesce(r.finished_at, i.completed_at) > i.created_at
+    UNION ALL
+    SELECT
+      i.company_id,
+      i.id AS issue_id,
+      i.window_name,
+      greatest(r.started_at, i.created_at) AS s,
+      least(coalesce(r.finished_at, i.completed_at), i.completed_at) AS e
+    FROM done_issues i
+    JOIN heartbeat_runs r
+      ON r.company_id = i.company_id
+      AND r.native_issue_id = i.id
+      AND r.issue_id IS DISTINCT FROM i.id
+    WHERE r.started_at IS NOT NULL
+      AND r.started_at < i.completed_at
+      AND coalesce(r.finished_at, i.completed_at) > i.created_at
+  ),
+  clipped AS (
+    SELECT DISTINCT company_id, issue_id, window_name, s, e
+    FROM matched_runs
+    WHERE e > s
+  ),
+  ordered AS (
+    SELECT
+      company_id,
+      issue_id,
+      window_name,
+      s,
+      e,
+      max(e) OVER (
+        PARTITION BY company_id, issue_id
+        ORDER BY s ASC, e ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+      ) AS prev_max_e
+    FROM clipped
+  ),
+  island_tagged AS (
+    SELECT
+      company_id,
+      issue_id,
+      window_name,
+      s,
+      e,
+      sum(CASE WHEN prev_max_e IS NULL OR s > prev_max_e THEN 1 ELSE 0 END) OVER (
+        PARTITION BY company_id, issue_id
+        ORDER BY s ASC, e ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS island_id
+    FROM ordered
+  ),
+  islands AS (
+    SELECT
+      company_id,
+      issue_id,
+      window_name,
+      island_id,
+      extract(epoch FROM max(e) - min(s))::float8 AS island_seconds
+    FROM island_tagged
+    GROUP BY company_id, issue_id, window_name, island_id
+  ),
+  per_issue_active AS (
+    SELECT
+      company_id,
+      issue_id,
+      window_name,
+      sum(island_seconds)::float8 AS active_seconds
+    FROM islands
+    GROUP BY company_id, issue_id, window_name
+  ),
+  per_issue AS (
+    SELECT
+      i.company_id,
+      i.window_name,
+      i.wall_seconds,
+      least(greatest(coalesce(a.active_seconds, 0), 0), i.wall_seconds)::float8 AS active_seconds
+    FROM done_issues i
+    LEFT JOIN per_issue_active a
+      ON a.company_id = i.company_id
+      AND a.issue_id = i.id
+      AND a.window_name = i.window_name
+  ),
+  agg AS (
+    SELECT
+      company_id,
+      window_name,
+      coalesce(sum(active_seconds), 0)::float8 AS active_seconds_sum,
+      coalesce(sum(wall_seconds), 0)::float8 AS wall_seconds_sum,
+      count(*) FILTER (WHERE active_seconds > 0)::int AS issues_with_runs_count,
+      count(*) FILTER (WHERE active_seconds <= 0)::int AS issues_without_runs_count
+    FROM per_issue
+    GROUP BY company_id, window_name
+  )
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    w.window_name AS window,
+    CASE
+      WHEN coalesce(agg.wall_seconds_sum, 0) > 0
+      THEN least(greatest(coalesce(agg.active_seconds_sum, 0) / agg.wall_seconds_sum, 0), 1)
+      ELSE 0
+    END::float8 AS flow_efficiency_ratio,
+    coalesce(agg.active_seconds_sum, 0)::float8 AS active_seconds_sum,
+    coalesce(agg.wall_seconds_sum, 0)::float8 AS wall_seconds_sum,
+    coalesce(agg.issues_with_runs_count, 0)::int AS issues_with_runs_count,
+    coalesce(agg.issues_without_runs_count, 0)::int AS issues_without_runs_count
+  FROM companies c
+  CROSS JOIN windows w
+  LEFT JOIN agg
+    ON agg.company_id = c.id
+    AND agg.window_name = w.window_name
+`;
+
+/**
+ * Cross-company Completed Board-stage wait quantiles (p50/p90) and entry-source
+ * attribution counts across `current_7d` and `prior_7d`. Uses lateral
+ * index-backed lookups per decision row bounded to the 14-day window so
+ * `activity_log` and `heartbeat_runs` are never full-scanned. Zero-filled per
+ * company x window.
+ */
+export const DELIVERY_BOARD_WAIT_QUERY = sql`
+  WITH ref AS (
+    SELECT now() AS ref_now
+  ),
+  windows(window_name) AS (
+    VALUES ('current_7d'), ('prior_7d')
+  ),
+  board_decisions AS (
+    SELECT
+      d.id,
+      d.company_id,
+      d.issue_id,
+      d.created_at AS decided_at,
+      i.created_at AS issue_created_at,
+      CASE
+        WHEN d.created_at >= ref.ref_now - interval '7 days' THEN 'current_7d'
+        ELSE 'prior_7d'
+      END AS window_name
+    FROM issue_execution_decisions d
+    JOIN issues i
+      ON i.id = d.issue_id
+      AND i.company_id = d.company_id
+    CROSS JOIN ref
+    WHERE i.hidden_at IS NULL
+      AND d.stage_type = 'approval'
+      AND d.outcome IN ('approved', 'changes_requested', 'rejected')
+      AND d.created_at >= ref.ref_now - interval '14 days'
+      AND d.created_at <= ref.ref_now
+  ),
+  attributed AS (
+    SELECT
+      bd.company_id,
+      bd.window_name,
+      CASE
+        WHEN prev_dec.entered_at IS NOT NULL THEN 'prev_decision'
+        WHEN act_entry.entered_at IS NOT NULL THEN 'activity_log'
+        ELSE 'issue_or_run'
+      END AS entry_source,
+      greatest(
+        extract(
+          epoch FROM bd.decided_at - CASE
+            WHEN prev_dec.entered_at IS NOT NULL THEN prev_dec.entered_at
+            WHEN act_entry.entered_at IS NOT NULL THEN act_entry.entered_at
+            ELSE greatest(coalesce(run_entry.last_run_finished_at, bd.issue_created_at), bd.issue_created_at)
+          END
+        ),
+        0
+      )::float8 AS wait_seconds
+    FROM board_decisions bd
+    LEFT JOIN LATERAL (
+      SELECT pd.created_at AS entered_at
+      FROM issue_execution_decisions pd
+      WHERE pd.company_id = bd.company_id
+        AND pd.issue_id = bd.issue_id
+        AND pd.id <> bd.id
+        AND pd.created_at < bd.decided_at
+      ORDER BY pd.created_at DESC
+      LIMIT 1
+    ) prev_dec ON true
+    LEFT JOIN LATERAL (
+      SELECT al.created_at AS entered_at
+      FROM activity_log al
+      WHERE prev_dec.entered_at IS NULL
+        AND al.company_id = bd.company_id
+        AND al.entity_type = 'issue'
+        AND al.entity_id = bd.issue_id::text
+        AND al.created_at <= bd.decided_at
+        AND (
+          al.details->'executionState'->>'currentStageType' = 'approval'
+          OR al.details->>'currentStageType' = 'approval'
+          OR al.details->>'status' = 'in_review'
+          OR al.details->>'toStatus' = 'in_review'
+          OR al.details->'patch'->>'status' = 'in_review'
+        )
+      ORDER BY al.created_at DESC
+      LIMIT 1
+    ) act_entry ON true
+    LEFT JOIN LATERAL (
+      SELECT max(finished_at) AS last_run_finished_at
+      FROM (
+        SELECT r.finished_at
+        FROM heartbeat_runs r
+        WHERE prev_dec.entered_at IS NULL
+          AND act_entry.entered_at IS NULL
+          AND r.company_id = bd.company_id
+          AND r.issue_id = bd.issue_id
+          AND r.finished_at IS NOT NULL
+          AND r.finished_at <= bd.decided_at
+        UNION ALL
+        SELECT r.finished_at
+        FROM heartbeat_runs r
+        WHERE prev_dec.entered_at IS NULL
+          AND act_entry.entered_at IS NULL
+          AND r.company_id = bd.company_id
+          AND r.native_issue_id = bd.issue_id
+          AND r.issue_id IS DISTINCT FROM bd.issue_id
+          AND r.finished_at IS NOT NULL
+          AND r.finished_at <= bd.decided_at
+      ) rr
+    ) run_entry ON true
+  ),
+  agg AS (
+    SELECT
+      company_id,
+      window_name,
+      coalesce(percentile_cont(0.5) WITHIN GROUP (ORDER BY wait_seconds), 0)::float8 AS p50_seconds,
+      coalesce(percentile_cont(0.9) WITHIN GROUP (ORDER BY wait_seconds), 0)::float8 AS p90_seconds,
+      count(*) FILTER (WHERE entry_source = 'prev_decision')::int AS prev_decision_count,
+      count(*) FILTER (WHERE entry_source = 'activity_log')::int AS activity_log_count,
+      count(*) FILTER (WHERE entry_source = 'issue_or_run')::int AS issue_or_run_count
+    FROM attributed
+    GROUP BY company_id, window_name
+  )
+  SELECT
+    c.id::text AS company_id,
+    c.name AS company,
+    w.window_name AS window,
+    coalesce(agg.p50_seconds, 0)::float8 AS p50_seconds,
+    coalesce(agg.p90_seconds, 0)::float8 AS p90_seconds,
+    coalesce(agg.prev_decision_count, 0)::int AS prev_decision_count,
+    coalesce(agg.activity_log_count, 0)::int AS activity_log_count,
+    coalesce(agg.issue_or_run_count, 0)::int AS issue_or_run_count
+  FROM companies c
+  CROSS JOIN windows w
+  LEFT JOIN agg
+    ON agg.company_id = c.id
+    AND agg.window_name = w.window_name
+`;
+
 function normalizeApprovalPendingRows(rows: Record<string, unknown>[]): ApprovalPendingRow[] {
   return rows.map((r) => ({
     company_id: String(r.company_id),
@@ -773,6 +1355,10 @@ function normalizeApprovalDecisionRows(rows: Record<string, unknown>[]): Approva
   }));
 }
 
+function normalizeDeliveryWindow(raw: unknown): DeliveryWindow {
+  return String(raw) === "prior_7d" ? "prior_7d" : "current_7d";
+}
+
 export async function queryDeliveryLifecycleSnapshot(
   db: Db,
   now: () => Date = () => new Date(),
@@ -788,6 +1374,9 @@ export async function queryDeliveryLifecycleSnapshot(
     approvalsPendingRes,
     approvalDecisionsRes,
     blockedRootsWithoutWakeTargetRes,
+    deliveryE2eRes,
+    deliveryFlowRes,
+    deliveryBoardWaitRes,
   ] = await Promise.all([
     db.execute(sql`
       SELECT
@@ -850,6 +1439,9 @@ export async function queryDeliveryLifecycleSnapshot(
     db.execute(APPROVALS_PENDING_QUERY),
     db.execute(APPROVAL_DECISIONS_QUERY),
     db.execute(BLOCKED_ROOTS_WITHOUT_WAKE_TARGET_QUERY),
+    db.execute(DELIVERY_E2E_QUERY),
+    db.execute(DELIVERY_FLOW_EFFICIENCY_QUERY),
+    db.execute(DELIVERY_BOARD_WAIT_QUERY),
   ]);
   const policyNow = now();
 
@@ -920,6 +1512,43 @@ export async function queryDeliveryLifecycleSnapshot(
     blockedRootsWithoutWakeTarget: normalizeBlockedRootsWithoutWakeTargetRows(
       extractRows<Record<string, unknown>>(blockedRootsWithoutWakeTargetRes),
     ),
+    deliveryE2e: extractRows<DeliveryE2eRow>(deliveryE2eRes).map((r) => ({
+      company_id: String(r.company_id),
+      company: String(r.company),
+      window: normalizeDeliveryWindow(r.window),
+      verified_chain_p50_seconds: Number(r.verified_chain_p50_seconds) || 0,
+      verified_chain_p90_seconds: Number(r.verified_chain_p90_seconds) || 0,
+      verified_chain_count: Number(r.verified_chain_count) || 0,
+      all_done_p50_seconds: Number(r.all_done_p50_seconds) || 0,
+      all_done_p90_seconds: Number(r.all_done_p90_seconds) || 0,
+      all_done_count: Number(r.all_done_count) || 0,
+      verify_linked_count: Number(r.verify_linked_count) || 0,
+      verify_unlinked_count: Number(r.verify_unlinked_count) || 0,
+      verify_excluded_non_delivery_count: Number(r.verify_excluded_non_delivery_count) || 0,
+    })),
+    deliveryFlowEfficiency: extractRows<DeliveryFlowEfficiencyRow>(deliveryFlowRes).map((r) => {
+      const rawRatio = Number(r.flow_efficiency_ratio) || 0;
+      return {
+        company_id: String(r.company_id),
+        company: String(r.company),
+        window: normalizeDeliveryWindow(r.window),
+        flow_efficiency_ratio: Math.min(Math.max(rawRatio, 0), 1),
+        active_seconds_sum: Number(r.active_seconds_sum) || 0,
+        wall_seconds_sum: Number(r.wall_seconds_sum) || 0,
+        issues_with_runs_count: Number(r.issues_with_runs_count) || 0,
+        issues_without_runs_count: Number(r.issues_without_runs_count) || 0,
+      };
+    }),
+    deliveryBoardWait: extractRows<DeliveryBoardWaitRow>(deliveryBoardWaitRes).map((r) => ({
+      company_id: String(r.company_id),
+      company: String(r.company),
+      window: normalizeDeliveryWindow(r.window),
+      p50_seconds: Number(r.p50_seconds) || 0,
+      p90_seconds: Number(r.p90_seconds) || 0,
+      prev_decision_count: Number(r.prev_decision_count) || 0,
+      activity_log_count: Number(r.activity_log_count) || 0,
+      issue_or_run_count: Number(r.issue_or_run_count) || 0,
+    })),
   };
 }
 
@@ -1601,4 +2230,206 @@ function registerApprovalMetrics(
       APPROVAL_WAIT_BUCKETS,
     ) as unknown as Parameters<Registry["registerMetric"]>[0],
   );
+
+  new Gauge({
+    name: "paperclip_delivery_e2e_duration_seconds_quantile",
+    help: "Issue Created to Live Verified (and all-done) duration quantiles (p50 and p90) in seconds per company and 7-day window.",
+    labelNames: ["company_id", "company", "window", "cohort", "quantile"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryE2e) return;
+      for (const row of snap.deliveryE2e) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "verified_chain", quantile: "0.5" },
+          row.verified_chain_p50_seconds,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "verified_chain", quantile: "0.9" },
+          row.verified_chain_p90_seconds,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "all_done", quantile: "0.5" },
+          row.all_done_p50_seconds,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "all_done", quantile: "0.9" },
+          row.all_done_p90_seconds,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_e2e_sample_count",
+    help: "Sample count backing E2E delivery duration quantiles per company, window, and cohort.",
+    labelNames: ["company_id", "company", "window", "cohort"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryE2e) return;
+      for (const row of snap.deliveryE2e) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "verified_chain" },
+          row.verified_chain_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, cohort: "all_done" },
+          row.all_done_count,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_e2e_verify_count",
+    help: "Completed Verifier issues grouped by upstream delivery linkage classification per company and window.",
+    labelNames: ["company_id", "company", "window", "linkage"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryE2e) return;
+      for (const row of snap.deliveryE2e) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, linkage: "linked" },
+          row.verify_linked_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, linkage: "unlinked" },
+          row.verify_unlinked_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, linkage: "excluded_non_delivery" },
+          row.verify_excluded_non_delivery_count,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_flow_efficiency_ratio",
+    help: "Deduplicated active run time divided by total issue wall time for completed issues per company and window (bounded [0, 1]).",
+    labelNames: ["company_id", "company", "window"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryFlowEfficiency) return;
+      for (const row of snap.deliveryFlowEfficiency) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window },
+          row.flow_efficiency_ratio,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_flow_active_seconds_sum",
+    help: "Sum of deduplicated active heartbeat run seconds clipped to issue lifetimes per company and window.",
+    labelNames: ["company_id", "company", "window"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryFlowEfficiency) return;
+      for (const row of snap.deliveryFlowEfficiency) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window },
+          row.active_seconds_sum,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_flow_wall_seconds_sum",
+    help: "Sum of completed issue wall-clock lifetime seconds per company and window.",
+    labelNames: ["company_id", "company", "window"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryFlowEfficiency) return;
+      for (const row of snap.deliveryFlowEfficiency) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window },
+          row.wall_seconds_sum,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_flow_issues_count",
+    help: "Completed issues in the Flow Efficiency population split by heartbeat run attribution coverage per company and window.",
+    labelNames: ["company_id", "company", "window", "coverage"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryFlowEfficiency) return;
+      for (const row of snap.deliveryFlowEfficiency) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, coverage: "with_runs" },
+          row.issues_with_runs_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, coverage: "without_runs" },
+          row.issues_without_runs_count,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_board_wait_seconds_quantile",
+    help: "Completed Board-stage approval wait duration quantiles (p50 and p90) in seconds per company and window.",
+    labelNames: ["company_id", "company", "window", "quantile"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryBoardWait) return;
+      for (const row of snap.deliveryBoardWait) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, quantile: "0.5" },
+          row.p50_seconds,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, quantile: "0.9" },
+          row.p90_seconds,
+        );
+      }
+    },
+  });
+
+  new Gauge({
+    name: "paperclip_delivery_board_wait_decisions_count",
+    help: "Completed Board-stage approval decisions grouped by wait-start entry attribution source per company and window.",
+    labelNames: ["company_id", "company", "window", "entry_source"],
+    registers: [registry],
+    async collect() {
+      const snap = await getSnapshot();
+      this.reset();
+      if (!snap?.deliveryBoardWait) return;
+      for (const row of snap.deliveryBoardWait) {
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, entry_source: "prev_decision" },
+          row.prev_decision_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, entry_source: "activity_log" },
+          row.activity_log_count,
+        );
+        this.set(
+          { company_id: row.company_id, company: row.company, window: row.window, entry_source: "issue_or_run" },
+          row.issue_or_run_count,
+        );
+      }
+    },
+  });
 }
