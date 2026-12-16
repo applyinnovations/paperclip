@@ -1,6 +1,6 @@
 # Separate opt-in owner readings for Claude Code
 
-- Branch: `fix/owner-claude-statusline`
+- Branch: `fix/owner-claude-statusline`, `fix/owner-quota-refresh-20261217` ([#484](https://github.com/applyinnovations/paperclip/pull/484))
 - Upstream status: Not yet offered
 - Disposition: upstream-pr
 
@@ -10,4 +10,10 @@ Server-side grant checks cover ingestion and collection. Owner reports use isola
 
 The offline publisher tests and embedded database tests cover redaction, binding, expiration, grant changes and isolation from quota enforcement. Setup and removal are documented in `.xlab/claude-statusline.md`.
 
-The optional local owner reader can also confirm an unchanged window with a new SDK measurement. Use only the published Agent SDK client on the owner's computer. A bound reader checks the current account locally and drops reports on profile changes. Normal redraws retain the original freshness rules.
+The optional reader uses the published Agent SDK on the owner's computer.
+A bound reader checks the account locally and stops on profile changes.
+Only a fresh, independent SDK observation can confirm an unchanged value.
+A redraw cannot renew a reading. Missing windows retain their original
+expiry. Offline SDK fixtures cover these cases alongside the server tests.
+The personal timer is a separate opt-in. Stop it before rollback. See
+[owner setup and removal](../claude-statusline.md).

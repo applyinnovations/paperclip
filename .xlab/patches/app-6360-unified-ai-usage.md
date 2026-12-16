@@ -1,6 +1,6 @@
 # Unified AI provider usage store, passive telemetry posture, and burn-rate forecasts (APP-6360)
 
-- Branch: `feat/usage-metrics`
+- Branch: `feat/usage-metrics`, `fix/owner-quota-refresh-20261217` ([#484](https://github.com/applyinnovations/paperclip/pull/484))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — unifies passive Paperclip Runner rate-limit telemetry and manual/public usage checks into one account+window model with burn-rate forecasting
 
@@ -8,9 +8,22 @@ Manual subscription checks use only an existing authorised session. Codex uses
 the app-server rate-limit request. Google uses the pinned client's zero-turn
 usage command when the pilot is enabled. Claude reports status, resets and
 optional percentages through its normal events. A separate opt-in local
-status line is available for interactive sessions. An explicit owner scope permits a refresh inside an
-already running Codex or Antigravity client. No poll opens a subscription. A recovery administrator cannot widen an audience that
-the creator has restricted to their own account.
+status line is available for interactive sessions. A recovery administrator
+cannot widen an audience that the creator has restricted to their own account.
+
+Automatic checks require an explicit list of approved owner grants in
+`PAPERCLIP_ACTIVE_QUOTA_SCOPES`. An empty or invalid list disables them.
+Only an existing Codex or Antigravity client can supply a reading. The
+listener rechecks the owner and session after each read, shares the manual
+cache and backoff, and cancels pending work when the last client detaches.
+Remove the list to stop automatic checks. Google also requires its pilot.
+
+The store, checkpoint and exporter preserve known Codex plan labels and
+their measurement times. A plan change excludes earlier samples from the
+forecast. A reset or activity event alone cannot establish a percentage.
+The scoped tests cover ownership, session lifetime, backoff, checkpoint
+recovery and metrics. Verify deployed values against the client at the
+original observation time. No database migration is required.
 
 The Google pilot requires `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT=scoped-v1`
 and an exact `PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE` company, connection
