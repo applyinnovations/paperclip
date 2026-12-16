@@ -36,6 +36,13 @@ import { PERMANENT_FAILURE_CODES, RESTART_CLASS_FAILURE_CODES, continuationCause
   from "./continuation-cause.js";
 import { PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON } from "./provider-artifact-wait.js";
 import { sharedContinuationAttempts } from "./recovery/continuation-ledger.js";
+import {
+  detectRepeatedEquivalentFailure,
+  repeatedFailureBrakeEvidence,
+  repeatedFailureCheckMarker,
+  repeatedFailureHaltNote,
+  type RepeatedFailureHalt,
+} from "./recovery/repeated-failure-continuation-brake.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, failureOwnsBlock, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
   liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
@@ -151,6 +158,7 @@ export type FreshContinuationResult =
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
   | { kind: "person_owned"; reason: string }
+  | RepeatedFailureHalt
   | { kind: "backoff"; retryAt: Date }
   | { kind: "exact_recovery_pending"; reason: string; retryAt: Date; progressAt?: number; savedWorkSignature?: string }
   | { kind: "not_applicable"; reason: string };
@@ -618,7 +626,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let cachedUnverifiedActions: string[] | null = null;
   const readUnverifiedActions = async () => (cachedUnverifiedActions ??= await unverifiedActions(tx, run));
   const readSavedUserInput = async () => {
-    const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
+      requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(5);
     for (const wake of savedWakes) {
@@ -631,7 +640,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     return undefined;
   };
   let savedInputLoaded = false;
-  let savedInput: { id: string } | undefined;
+  let savedInput: { id: string; payload: Record<string, unknown> | null; requestedAt: Date } | undefined;
   const getSavedInput = async () => {
     if (!savedInputLoaded) {
       savedInput = await readSavedUserInput();
@@ -700,16 +709,27 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
+  // Saved user input (a message or a Retry the person pressed) continues the
+  // task through normal admission once nothing blocks it; a second, automatic
+  // continuation would run after it.
+  const resolvedSavedInput = await getSavedInput();
+  const hasPostFailureUserInput = Boolean(
+    resolvedSavedInput && (
+      resolvedSavedInput.requestedAt.getTime() > run.finishedAt.getTime()
+      || queuedCommentIdsFromWakePayload(resolvedSavedInput.payload).length > 0
+    ),
+  );
+  if (!input.explicitWake && !personAsked && !hasPostFailureUserInput) {
+    const repeatedHalt = await detectRepeatedEquivalentFailure(tx, { companyId, issueId: issue.id, run });
+    if (repeatedHalt) return repeatedHalt;
+  }
+
   // (c) Bounded per task: the restart lane's hourly cap, then back off.
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   if (attempts.length >= FRESH_CONTINUATIONS_PER_HOUR) {
     return { kind: "backoff", retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) };
   }
 
-  // Saved user input (a message or a Retry the person pressed) continues the
-  // task through normal admission once nothing blocks it; a second, automatic
-  // continuation would run after it.
-  const resolvedSavedInput = await getSavedInput();
   let delivery: "recorded" | "caller_owns" | "saved_input" = input.delivery === "caller_owns" ? "caller_owns"
     : resolvedSavedInput ? "saved_input" : "recorded";
 
@@ -792,7 +812,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       const primary = hold.id === ownerHold.id;
       // The earlier no-replay decision stays on the hold as history, and the
       // fallback is recorded beside it as its own attributed system decision.
-      const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
+      const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, repeatedFailureBrake: _brake, ...evidence } = hold.evidence;
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
         returnOwnerAgentId: primary ? issue.assigneeAgentId : hold.returnOwnerAgentId, nextAction: USER_TEXT,
@@ -927,10 +947,23 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   const checks = same && typeof prior.checks === "number" ? prior.checks + 1 : 1;
   const firstPendingAt = result.kind === "exact_recovery_pending"
     ? (same && typeof prior.firstPendingAt === "number" ? prior.firstPendingAt : now.getTime()) : null;
-  const marker = { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
-    ...(firstPendingAt !== null ? { firstPendingAt,
-      progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
-      savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };
+  const marker = result.kind === "repeated_failure_halted"
+    ? repeatedFailureCheckMarker(result, now, checks)
+    : { kind: result.kind, reason: "reason" in result ? result.reason : null, checks, checkedAt: now.getTime(), nextCheckAt,
+      ...(firstPendingAt !== null ? { firstPendingAt,
+        progressAt: result.kind === "exact_recovery_pending" ? result.progressAt ?? null : null,
+        savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };
+  if (result.kind === "repeated_failure_halted") {
+    const brake = repeatedFailureBrakeEvidence(result, now);
+    await db.update(issueRecoveryActions).set({
+      nextAction: repeatedFailureHaltNote(result),
+      updatedAt: now,
+      evidence: sql`${issueRecoveryActions.evidence}
+        || jsonb_build_object(${FRESH_CONTINUATION_CHECK_KEY}::text, ${JSON.stringify(marker)}::jsonb,
+          'repeatedFailureBrake'::text, ${JSON.stringify(brake)}::jsonb)`,
+    }).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+    return;
+  }
   await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
     || jsonb_build_object(${FRESH_CONTINUATION_CHECK_KEY}::text, ${JSON.stringify(marker)}::jsonb)` }).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
@@ -960,11 +993,16 @@ export function freshContinuationCheckDue(now: Date) {
  * way is excluded (it is checked again by its owner and here afterwards).
  */
 export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
+  const eligibility = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
+    issueId: sql`${issueRecoveryActions.sourceIssueId}`, sourceRunId: heldRunIdSql() });
   return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
+    .where(and(heldExecutionWhere(), or(
+      and(freshContinuationCheckDue(now), sql`(${eligibility.recent} or ${eligibility.personAsked})`),
+      and(sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'repeated_failure_halted'`, eligibility.personAsked),
+    )))
     // Newest interruption first: the most recent work is the work someone is waiting for.
     .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
       and source.id = ${sourceRunKey(heldRunIdSql())})`),

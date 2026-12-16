@@ -1469,7 +1469,7 @@ export function createPostgresRunDispatchAdapter(
     if (!issue || issue.conversationAgentId) return;
     const fresh = await continueFreshInTransaction(tx, { companyId: run.companyId, runId: blocker.runId,
       trigger: "continuation_wake", delivery: "record", now });
-    if (fresh.kind === "exact_recovery_pending")
+    if (fresh.kind === "exact_recovery_pending" || fresh.kind === "repeated_failure_halted")
       await recordFreshContinuationCheck(tx, { companyId: run.companyId, actionId: blocker.recoveryActionId }, fresh, now);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
   }
