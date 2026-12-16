@@ -388,48 +388,136 @@ function managedCheckoutProver(db: Db, workspace: Workspace, auth: GitRemoteAuth
   };
 }
 
-// A superseded row can name the very checkout still bound to the terminal
-// task. Retire only an idle alias, under both lifecycle locks. Never run
-// physical cleanup for the alias. The bound workspace owns the restore recipe.
-async function archiveIdleAliases(tx: Tx, workspace: Workspace, now: Date) {
+const OPEN_ALIAS_STATUSES = ["active", "idle", "in_review"] as const;
+
+function aliasIdentityMatches(a: Workspace, b: Workspace): boolean {
+  return a.providerType === b.providerType
+    && a.providerRef === b.providerRef
+    && a.strategyType === b.strategyType
+    && a.mode === b.mode
+    && a.projectId === b.projectId
+    && a.repoUrl === b.repoUrl
+    && a.branchName === b.branchName;
+}
+
+function aliasMetadataRetirable(row: Workspace): boolean {
+  return !row.closedAt
+    && !row.metadata?.reopenPendingConsumption
+    && !row.metadata?.remoteWorkspace
+    && !row.metadata?.remoteWorkspaceMigration
+    && !row.metadata?.[TASK_DIRECTORY_RETENTION_KEY]
+    && !hasPendingGitExpiration(row);
+}
+
+async function retireSupersededAliasRow(
+  tx: Tx,
+  alias: Workspace,
+  boundWorkspaceId: string,
+  now: Date,
+  idleCutoff?: Date,
+): Promise<boolean> {
+  const boundCheck = idleCutoff
+    ? sql`EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND id = w.source_issue_id
+        AND execution_workspace_id = ${boundWorkspaceId})
+      AND NOT EXISTS (SELECT 1 FROM tree WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM bound WHERE updated_at > ${idleCutoff.toISOString()}::timestamptz)
+      AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE greatest(created_at, started_at, finished_at) > ${idleCutoff.toISOString()}::timestamptz)`
+    : sql`EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND id = w.source_issue_id
+        AND execution_workspace_id = ${boundWorkspaceId} AND status IN ('done','cancelled'))
+      AND NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done','cancelled'))`;
+  const updated = await tx.execute<{ id: string }>(sql`${expirationScope(alias)}
+    UPDATE execution_workspaces w SET status = 'archived', closed_at = ${now.toISOString()}::timestamptz,
+      updated_at = ${now.toISOString()}::timestamptz, cleanup_reason = 'superseded_git_workspace_alias',
+      metadata = coalesce(w.metadata, '{}'::jsonb) || jsonb_build_object('lifecycleGeneration', coalesce((w.metadata->>'lifecycleGeneration')::int, 0) + 1)
+    WHERE w.id = ${alias.id} AND w.company_id = ${alias.companyId}
+      AND w.status IN ('active', 'idle', 'in_review') AND w.closed_at IS NULL
+      AND date_trunc('milliseconds', w.updated_at) = ${alias.updatedAt.toISOString()}::timestamptz AND w.cwd = ${alias.cwd}
+      AND w.metadata IS NOT DISTINCT FROM ${alias.metadata ? JSON.stringify(alias.metadata) : null}::jsonb
+      AND ${boundCheck}
+      AND NOT EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND (execution_workspace_id = w.id
+        OR workspace_selection#>>'{selection,workspaceId}' = w.id::text
+        OR workspace_pending_selection#>>'{intent,selection,workspaceId}' = w.id::text))
+      AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE finished_at IS NULL OR controller_lease_expires_at > now()
+        OR status NOT IN ('succeeded','failed','timed_out','cancelled','interrupted'))
+      AND NOT EXISTS (SELECT 1 FROM native_run_finalizations WHERE company_id = w.company_id
+        AND run_id IN (SELECT id FROM relevant_runs) AND (lease_owner IS NOT NULL OR phase NOT IN ('committed','terminal_failure')))
+      AND NOT EXISTS (SELECT 1 FROM environment_leases l WHERE l.execution_workspace_id = w.id AND
+        (l.status = 'pending_cleanup' OR l.cleanup_status = 'failed' OR l.metadata ? 'nativeWorkspaceExportResume'
+          OR (l.released_at IS NULL AND NOT coalesce(l.status = 'retained' AND l.lease_policy = 'reuse_by_environment' AND l.cleanup_status = 'success', false))))
+      AND NOT EXISTS (SELECT 1 FROM workspace_operations WHERE execution_workspace_id = w.id
+        AND (status IN ('running','pending') OR metadata->>'uncertain' = 'true'))
+      AND NOT EXISTS (SELECT 1 FROM workspace_runtime_services WHERE execution_workspace_id = w.id AND status <> 'stopped')
+    RETURNING w.id`);
+  return updated.length > 0;
+}
+
+// A superseded duplicate row (`active`, `idle`, or `in_review`) can name the
+// exact same checkout still bound to the issue. Retire only unbound same-issue
+// aliases under both lifecycle locks and never run physical cleanup for the
+// alias; the bound workspace owns the checkout and its restore recipe.
+export async function archiveSupersededAliases(
+  tx: Tx,
+  workspace: Workspace,
+  now: Date,
+  idleCutoff?: Date,
+): Promise<"none" | "archived_siblings" | "self_archived"> {
   if (!workspace.cwd || !workspace.sourceIssueId || workspace.strategyType !== "git_worktree"
-    || !["active", "idle", "in_review"].includes(workspace.status)) return;
+    || !OPEN_ALIAS_STATUSES.includes(workspace.status as (typeof OPEN_ALIAS_STATUSES)[number])) {
+    return "none";
+  }
+  const [sourceIssue] = await tx.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+    .where(and(eq(issues.companyId, workspace.companyId), eq(issues.id, workspace.sourceIssueId)))
+    .limit(1);
+  const boundId = sourceIssue?.executionWorkspaceId;
+  if (!boundId) return "none";
+
+  if (boundId !== workspace.id) {
+    if (!aliasMetadataRetirable(workspace)) return "none";
+    const [boundRow] = await tx.select().from(executionWorkspaces).where(and(
+      eq(executionWorkspaces.companyId, workspace.companyId),
+      eq(executionWorkspaces.id, boundId),
+    )).limit(1);
+    if (!boundRow || !OPEN_ALIAS_STATUSES.includes(boundRow.status as (typeof OPEN_ALIAS_STATUSES)[number])
+      || boundRow.closedAt || boundRow.cwd !== workspace.cwd || !aliasIdentityMatches(workspace, boundRow)) {
+      return "none";
+    }
+    const archived = await retireSupersededAliasRow(tx, workspace, boundRow.id, now, idleCutoff);
+    if (archived) {
+      logger.info({
+        event: "execution_workspace.superseded_alias_archived",
+        executionWorkspaceId: workspace.id,
+        boundExecutionWorkspaceId: boundRow.id,
+        companyId: workspace.companyId,
+        issueId: workspace.sourceIssueId,
+      }, "Archived superseded execution workspace alias");
+      return "self_archived";
+    }
+    return "none";
+  }
+
   const aliases = await tx.select().from(executionWorkspaces).where(and(
     eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.sourceIssueId, workspace.sourceIssueId),
     ne(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.cwd, workspace.cwd),
-    eq(executionWorkspaces.status, "idle"),
+    inArray(executionWorkspaces.status, [...OPEN_ALIAS_STATUSES]),
   ));
+  let archivedAny = false;
   for (const alias of aliases) {
-    if (alias.providerType !== workspace.providerType || alias.providerRef !== workspace.providerRef
-      || alias.strategyType !== workspace.strategyType || alias.mode !== workspace.mode || alias.projectId !== workspace.projectId
-      || alias.repoUrl !== workspace.repoUrl || alias.branchName !== workspace.branchName || alias.closedAt
-      || alias.metadata?.reopenPendingConsumption || alias.metadata?.remoteWorkspace || alias.metadata?.remoteWorkspaceMigration
-      || alias.metadata?.[TASK_DIRECTORY_RETENTION_KEY] || alias.metadata?.[EXPIRATION_KEY]) continue;
+    if (!aliasIdentityMatches(alias, workspace) || !aliasMetadataRetirable(alias)) continue;
     const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${"execution_workspace_lifecycle:" + alias.id}, 0)) as acquired`);
     if (!lock?.acquired) continue;
-    await tx.execute(sql`${expirationScope(alias)}
-      UPDATE execution_workspaces w SET status = 'archived', closed_at = ${now.toISOString()}::timestamptz,
-        updated_at = ${now.toISOString()}::timestamptz, cleanup_reason = 'superseded_git_workspace_alias',
-        metadata = coalesce(w.metadata, '{}'::jsonb) || jsonb_build_object('lifecycleGeneration', coalesce((w.metadata->>'lifecycleGeneration')::int, 0) + 1)
-      WHERE w.id = ${alias.id} AND w.company_id = ${workspace.companyId} AND w.status = 'idle'
-        AND date_trunc('milliseconds', w.updated_at) = ${alias.updatedAt.toISOString()}::timestamptz AND w.cwd = ${workspace.cwd}
-        AND w.metadata IS NOT DISTINCT FROM ${alias.metadata ? JSON.stringify(alias.metadata) : null}::jsonb
-        AND EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND id = w.source_issue_id
-          AND execution_workspace_id = ${workspace.id} AND status IN ('done','cancelled'))
-        AND NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done','cancelled'))
-        AND NOT EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND (execution_workspace_id = w.id
-          OR workspace_selection#>>'{selection,workspaceId}' = w.id::text
-          OR workspace_pending_selection#>>'{intent,selection,workspaceId}' = w.id::text))
-        AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE finished_at IS NULL OR controller_lease_expires_at > now()
-          OR status NOT IN ('succeeded','failed','timed_out','cancelled','interrupted'))
-        AND NOT EXISTS (SELECT 1 FROM native_run_finalizations WHERE company_id = w.company_id
-          AND run_id IN (SELECT id FROM relevant_runs) AND (lease_owner IS NOT NULL OR phase NOT IN ('committed','terminal_failure')))
-        AND NOT EXISTS (SELECT 1 FROM environment_leases WHERE execution_workspace_id = w.id AND
-          (released_at IS NULL OR status = 'pending_cleanup' OR cleanup_status = 'failed' OR metadata ? 'nativeWorkspaceExportResume'))
-        AND NOT EXISTS (SELECT 1 FROM workspace_operations WHERE execution_workspace_id = w.id
-          AND (status IN ('running','pending') OR metadata->>'uncertain' = 'true'))
-        AND NOT EXISTS (SELECT 1 FROM workspace_runtime_services WHERE execution_workspace_id = w.id AND status <> 'stopped')`);
+    const archived = await retireSupersededAliasRow(tx, alias, workspace.id, now, idleCutoff);
+    if (archived) {
+      archivedAny = true;
+      logger.info({
+        event: "execution_workspace.superseded_alias_archived",
+        executionWorkspaceId: alias.id,
+        boundExecutionWorkspaceId: workspace.id,
+        companyId: workspace.companyId,
+        issueId: workspace.sourceIssueId,
+      }, "Archived superseded execution workspace alias");
+    }
   }
+  return archivedAny ? "archived_siblings" : "none";
 }
 
 export async function expireReconstructableGitWorkspace(db: Db, snapshot: Workspace, options: {
@@ -462,7 +550,11 @@ export async function expireReconstructableGitWorkspace(db: Db, snapshot: Worksp
         const eligibility = { closedSiblingsAllowed: true };
         let initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff, eligibility);
         if (initialBlocker === "sibling_workspace" && !options.dryRun) {
-          await archiveIdleAliases(tx, workspace, options.now);
+          const aliasOutcome = await archiveSupersededAliases(tx, workspace, options.now, options.idleCutoff);
+          if (aliasOutcome === "self_archived") {
+            result.skipReason = "superseded_alias_archived";
+            return result;
+          }
           initialBlocker = await gitWorkspaceExpirationBlocker(tx, workspace, options.now, options.idleCutoff, eligibility);
         }
         if (initialBlocker) {
