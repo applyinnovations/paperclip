@@ -821,12 +821,14 @@ export const resolveIssueRecoveryActionSchema = z
       return;
     }
 
+    // `backlog` parks the source without waking its assignee. It is a valid
+    // target for every non-restoring outcome; restoring resumes the work.
     if (value.outcome === "blocked") {
-      if (value.sourceIssueStatus !== "blocked") {
+      if (value.sourceIssueStatus !== "blocked" && value.sourceIssueStatus !== "backlog") {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message:
-            "Blocked recovery actions must move the source issue to blocked",
+            "Blocked recovery actions must move the source issue to blocked or backlog",
           path: ["sourceIssueStatus"],
         });
       }
@@ -836,12 +838,13 @@ export const resolveIssueRecoveryActionSchema = z
     if (value.outcome === "false_positive" || value.outcome === "cancelled") {
       if (
         value.sourceIssueStatus !== "done" &&
-        value.sourceIssueStatus !== "in_review"
+        value.sourceIssueStatus !== "in_review" &&
+        value.sourceIssueStatus !== "backlog"
       ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message:
-            "This recovery outcome requires sourceIssueStatus to be done or in_review",
+            "This recovery outcome requires sourceIssueStatus to be done, in_review, or backlog",
           path: ["sourceIssueStatus"],
         });
       }
