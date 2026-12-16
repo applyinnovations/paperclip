@@ -1547,6 +1547,7 @@ async function startServerWithDatabaseTeardown(
     duty: "backups",
     dryRun: config.nativeHarnessBackupExpirationDryRun,
     closedForDays: config.nativeHarnessBackupExpirationDays,
+    checkpointRetentionHours: config.nativeCheckpointRetentionHours,
     evidenceRetentionDays: config.nativeRunnerEvidenceRetentionDays,
     shouldContinue: () => !heartbeatSchedulerStopped && !isIdleTaskDrainActive() && !isWarmStandby(),
   });
@@ -1585,7 +1586,11 @@ async function startServerWithDatabaseTeardown(
     (tx, now, owner) => externalObjects.readIdleSchedule(tx, now, owner),
     () => ({ coverage: { kind: "external_objects" } }));
   if (config.nativeHarnessBackupExpirationEnabled) {
-    nativeHarnessBackupExpiration.registerCheckpointExpiration(deliveryWork);
+    const checkpointExpirationWork = nativeHarnessBackupExpiration.registerCheckpointExpiration(deliveryWork);
+    if (checkpointExpirationWork) {
+      trackHeartbeatSchedulerWork(checkpointExpirationWork.ready);
+      server.on("close", checkpointExpirationWork.stop);
+    }
     const backupExpirationWork = registerNativeHarnessBackupExpirationWork(deliveryWork, db as any, {
       dryRun: config.nativeHarnessBackupExpirationDryRun,
       closedForDays: config.nativeHarnessBackupExpirationDays,
