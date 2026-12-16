@@ -1,6 +1,6 @@
 # Restore agent assignee on stage return and fix review-stage reconciliation deadlocks (APP-4274)
 
-- Branch: `fix/APP-4274-stage-return-and-review-recovery`; `APP-7161-build-restore-in_review-when-retry-recovery-admits-a-pending-review-stage-run-paperclip`
+- Branch: `fix/APP-4274-stage-return-and-review-recovery`; `APP-7161-build-restore-in_review-when-retry-recovery-admits-a-pending-review-stage-run-paperclip`; APP-7475 follow-up ([#456](https://github.com/applyinnovations/paperclip/pull/456))
 - Upstream status: Not yet offered; generic bug fixes, upstream candidate.
 - Disposition: upstream-pr
 
