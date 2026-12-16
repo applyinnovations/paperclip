@@ -1,6 +1,6 @@
 # Restore agent assignee on stage return and fix review-stage reconciliation deadlocks (APP-4274)
 
-- Branch: `fix/APP-4274-stage-return-and-review-recovery`
+- Branch: `fix/APP-4274-stage-return-and-review-recovery`; `APP-7161-build-restore-in_review-when-retry-recovery-admits-a-pending-review-stage-run-paperclip`
 - Upstream status: Not yet offered; generic bug fixes, upstream candidate.
 - Disposition: upstream-pr
 
@@ -15,14 +15,20 @@ Fixes two classes of execution liveness deadlocks in the server:
    - Terminal `legacy` conversation-adapter runs without a local OS PID and with an expired controller lease no longer deadlock on `process_identity_missing` in `explicit-native-continuation.ts`, and `confirmUnidentifiedLocalRunnerStopped` accepts finished legacy runs without a recorded PID.
    - `POST /api/issues/:id/recovery-actions/resolve`, `validateExecutionReconciliation`, and `requestTaskRetry` now allow preserving a pending `in_review` governed stage (including when the blocked legacy run belonged to the prior implementer agent) instead of deadlocking between `sourceIssueStatus !== "todo"` and `recovery_governed_stage_pending`.
 
+3. **Recovery retry restores a stalled pending review stage to `in_review` (APP-7161):**
+   Stalled-review recovery (`execution_review_participant_recovery`) parks an issue `blocked` while its agent `review`/`approval` stage stays pending. A Board Retry (`resumeTaskRetry`) queued the reviewer's run but left the issue `blocked` (and `liftInterruptionBlock` hardcoded `todo`), so the reviewer's decision `PATCH` hit `409 native_run_status_reported_by_finish`, which only accepts a stage decision from `in_review`. `hasPendingAgentExecutionStage` (status-independent sibling of `isActiveAgentReviewStage`) identifies the pending agent stage participant; `restoreBlockedPendingStageForAdmittedRun` restores `in_review` under the issue lock when `enqueueWakeup` admits a retry/recovery run, with an idempotent backstop when `claimQueuedRun` claims a queued retry run. It fails closed on a declared `unblockDescriptor`, an open `blocks` dependency, a subtree pause, an execution blocker hold, a person-made block, or any non-participant/human stage; it resolves only stalled-review holds and logs `issue.updated` with `reasonCode: "review_stage_recovery_retry_restored"`. `liftInterruptionBlock`, fresh continuation, workspace-recovery fallback and the assigned-work sweep's live-run lift restore `in_review` instead of `todo`/`in_progress` for the same pending stage. The route guards (`409`, `422 reviewed_sha_required`, `403 execution_stage_removal_locked`) are unchanged.
+
 ## Footprint (`upstream-pr`)
 
 | File | Kind | Why it stays |
 | --- | --- | --- |
 | `server/src/services/issue-execution-return-assignee.ts` | fork seam | Holds `restoreAgentReturnAssigneePatch` so `issue-execution-policy.ts` changes stay minimal |
-| `server/src/services/issue-execution-policy.ts` | upstream | Wires atomic agent `returnAssignee` restoration on stage exit/reopen and exports `isActiveAgentReviewStage` |
+| `server/src/services/issue-execution-policy.ts` | upstream | Wires atomic agent `returnAssignee` restoration on stage exit/reopen and exports `isActiveAgentReviewStage` and `hasPendingAgentExecutionStage` |
+| `server/src/services/interruption-block-release.ts` | upstream | `restoreBlockedPendingStageForAdmittedRun`, and `liftInterruptionBlock` restores `in_review` for a pending agent stage |
+| `server/src/services/workspace-recovery-fallback.ts` | upstream | Releases an owned recovery block to `in_review` for a pending agent stage |
+| `server/src/services/recovery/assigned-work-sweep.ts` | upstream | Lifts a block behind a live run to `in_review` for a pending agent stage |
 | `server/src/services/fresh-continuation-fallback.ts` | upstream | Allows active agent review stages and explicit wake signals to settle retryable / read-only legacy holds |
-| `server/src/services/heartbeat/queue.ts` | upstream | Preserves delivery for active agent review stages and routes explicit comment/assignment/stage wakes through fresh continuation |
+| `server/src/services/heartbeat/queue.ts` | upstream | Preserves delivery for active agent review stages, routes explicit comment/assignment/stage wakes through fresh continuation, and restores a recovery-blocked pending stage when a retry/recovery run is admitted or claimed |
 | `server/src/modules/wake-queue/adapters/postgres.ts` | upstream | Includes `executionState` on `issueAdmissionFields` so wake admission can detect active agent review stages |
 | `server/src/services/explicit-native-continuation.ts` | upstream | Avoids `process_identity_missing` deadlock on terminal legacy runs without local PID and allows cross-agent legacy runs on active review stages |
 | `server/src/services/native-local-process-stop.ts` | upstream | Allows board stop confirmation for terminal legacy runs without local PID |
@@ -30,4 +36,5 @@ Fixes two classes of execution liveness deadlocks in the server:
 | `server/src/services/task-retry.ts` | upstream | Allows `POST /retry` on active agent review stages blocked by a prior implementer's terminal legacy run |
 | `server/src/routes/issues.ts` | upstream | Allows `POST /recovery-actions/resolve` to preserve `sourceIssueStatus: "in_review"` for pending governed stages |
 | `server/src/__tests__/issue-execution-return-assignee.test.ts` | fork test file | Unit tests for atomic agent `returnAssignee` restoration and caller override preservation |
-| `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, and all five legacy reconciliation deadlocks |
+| `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, all five legacy reconciliation deadlocks, and retry/claim restoration of stalled review stages |
+| `server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts` | upstream test | Pins that a reviewer's stage decision is still refused while the task is `blocked` |

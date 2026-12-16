@@ -2233,3 +2233,37 @@ export function isActiveAgentReviewStage(
     state.currentParticipant.agentId === agentId
   );
 }
+
+/** Reason recorded when a recovery path restores a pending agent review/approval stage to `in_review`. */
+export const REVIEW_STAGE_RECOVERY_RESTORED = "review_stage_recovery_restored";
+
+/**
+ * True when `agentId` is the assigned agent participant of the issue's
+ * currently pending `review` or `approval` execution stage, regardless of
+ * the issue's workflow status. Recovery paths use this to restore a stage
+ * that a blocked recovery hold parked back to `in_review` instead of
+ * downgrading it to `todo`/`in_progress`.
+ */
+export function hasPendingAgentExecutionStage(
+  issue: Pick<IssueLike, "assigneeAgentId" | "assigneeUserId" | "executionState" | "executionPolicy">,
+  agentId: string | null | undefined,
+): boolean {
+  if (!agentId || issue.assigneeUserId || issue.assigneeAgentId !== agentId) return false;
+  const state = parseIssueExecutionState(issue.executionState);
+  if (
+    state?.status !== PENDING_STATUS ||
+    (state.currentStageType !== "review" && state.currentStageType !== "approval") ||
+    state.currentParticipant?.type !== "agent" ||
+    state.currentParticipant.agentId !== agentId
+  ) {
+    return false;
+  }
+  let policy: IssueExecutionPolicy | null;
+  try {
+    policy = normalizeIssueExecutionPolicy(issue.executionPolicy ?? null);
+  } catch {
+    return false;
+  }
+  const stage = policy ? findStageById(policy, state.currentStageId) : null;
+  return stage?.type === "review" || stage?.type === "approval";
+}
