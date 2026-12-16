@@ -1,6 +1,6 @@
 # Workspace source locks: bounded waiters and holders, quarantine after a lost lease
 
-- Branch: `APP-1500-fix-paperclip-workspace-finalization-lock-postgres-connection-leak-and-unbounded-advisory-lock-waiter-fan-out` ([#191](https://github.com/applyinnovations/paperclip/pull/191)) · [APP-7061 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7061-build-workspace-source-in-process-gate-held-for-hours-with-no-db-lock-behind-it-strands-every-run-on-the-paperc)
+- Branch: `APP-1500-fix-paperclip-workspace-finalization-lock-postgres-connection-leak-and-unbounded-advisory-lock-waiter-fan-out` ([#191](https://github.com/applyinnovations/paperclip/pull/191)) · [APP-7061 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7061-build-workspace-source-in-process-gate-held-for-hours-with-no-db-lock-behind-it-strands-every-run-on-the-paperc) · [APP-4698 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-4698-resolve-paperclip-191-merge-conflicts-and-restore-final-head-approval)
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr
 
@@ -12,6 +12,7 @@ Under about 50 concurrent runs, `withWorkspaceSourceLocks` used up the `papercli
 - Blocking waits have a deadline (`PAPERCLIP_WORKSPACE_SOURCE_LOCK_WAIT_MS`, `lock_timeout`) and fail with `workspace_source_busy`. They fail with `WorkspaceSourceReentrant` when the key belongs to the caller's own scope.
 - A holder fails at `PAPERCLIP_WORKSPACE_SOURCE_LOCK_MAX_HOLD_MS`, or when a probe finds its session gone. Its session has local `idle_in_transaction_session_timeout` and `statement_timeout` values. On failure its work is aborted and its connection closed.
 - Each holder writes a hold record under the instance root (`workspace-source-holds/`) and removes it only once its work has stopped. A successor that finds a record whose holder is not proven stopped (same process: its work still runs; another process: the owner-proof rules) refuses the source with `workspace_source_quarantined`. No time limit lifts this.
+- APP-4698 excludes controller lease state from filesystem hold takeover. A database fence cannot stop a pending write. Across PID spaces, the source stays quarantined until the writer releases its hold or independent evidence proves it stopped.
 - Dedicated connections name their subsystem in `application_name`.
 
 No schema migration.

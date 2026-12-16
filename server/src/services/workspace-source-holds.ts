@@ -4,7 +4,7 @@ import path from "node:path";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId, currentProcessStartedAtMs } from "./controller-process-identity.js";
-import { currentLocalOwnerStamp, proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
+import { currentLocalOwnerStamp, currentProcessProbe, proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
 
 /**
  * Durable fence for workspace source locks.
@@ -95,7 +95,11 @@ async function holderStopped(record: WorkspaceSourceHoldRecord): Promise<{ stopp
     return runningHolders.has(record.holderId)
       ? { stopped: false, reason: "holder_running" } : { stopped: true, reason: "holder_stopped" };
   }
-  const proof = await proveOwnerGone(record.owner);
+  // A controller lease can be fenced or closed while filesystem work is
+  // still in flight. Only use process evidence for these durable holds.
+  const probe = currentProcessProbe();
+  delete probe.controllerInstance;
+  const proof = await proveOwnerGone(record.owner, probe);
   return { stopped: proof.verdict === "gone", reason: proof.reason, proof };
 }
 
