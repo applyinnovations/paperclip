@@ -7,10 +7,13 @@ import {
   agents,
   companies,
   createDb,
+  executionWorkspaces,
   heartbeatRuns,
+  issueRecoveryActions,
   issueRelations,
   issues,
   projects,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import {
@@ -136,6 +139,68 @@ async function blockIssue(db: Db, companyId: string, blockerIssueId: string, blo
   });
 }
 
+/**
+ * An active execution recovery hold the agent cannot leave `blocked` past
+ * (`assertAgentMayLeaveBlocked` answers 409): a failed native run with an
+ * active watchdog recovery action that has no automatic continuation.
+ */
+async function seedExecutionRecoveryHold(db: Db, companyId: string, agentId: string, issueId: string) {
+  const runId = randomUUID();
+  await db.insert(heartbeatRuns).values({
+    id: runId,
+    companyId,
+    agentId,
+    issueId,
+    scopeKind: "issue",
+    status: "failed",
+    runtimeMode: "native",
+    finishedAt: new Date(Date.now() - 60_000),
+    contextSnapshot: { issueId },
+  });
+  const [action] = await db.insert(issueRecoveryActions).values({
+    companyId,
+    sourceIssueId: issueId,
+    kind: "active_run_watchdog",
+    status: "active",
+    cause: "native_restart_recovery_blocked",
+    fingerprint: runId,
+    nextAction: "Inspect the interrupted run before continuing.",
+    evidence: { runId },
+  }).returning();
+  return action!;
+}
+
+/** A done blocker whose execution workspace has not recorded workspace_finalize. */
+async function seedPendingFinalizeBlocker(db: Db, input: { companyId: string; projectId: string; title: string }) {
+  const [workspace] = await db.insert(executionWorkspaces).values({
+    companyId: input.companyId,
+    projectId: input.projectId,
+    mode: "shared_workspace",
+    strategyType: "project_primary",
+    name: "Blocker workspace",
+    status: "active",
+    providerType: "local_fs",
+  }).returning();
+  const [blocker] = await db.insert(issues).values({
+    companyId: input.companyId,
+    projectId: input.projectId,
+    title: input.title,
+    status: "done",
+    priority: "medium",
+    responsibleUserId: "board-user",
+    executionWorkspaceId: workspace!.id,
+  }).returning();
+  await db.insert(workspaceOperations).values({
+    companyId: input.companyId,
+    executionWorkspaceId: workspace!.id,
+    issueId: blocker!.id,
+    phase: "worktree_prepare",
+    status: "succeeded",
+    startedAt: new Date(Date.now() - 60_000),
+  });
+  return blocker!;
+}
+
 async function attachLowTrustRun(db: Db, fixture: {
   company: CompanyRow;
   agent: AgentRow;
@@ -194,9 +259,12 @@ describeEmbeddedPostgres("issue blocker diagnostics route", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(issueRecoveryActions);
+    await db.delete(workspaceOperations);
     await db.delete(issueRelations);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
+    await db.delete(executionWorkspaces);
     await db.delete(agents);
     await db.delete(projects);
     await db.delete(companies);
@@ -240,6 +308,7 @@ describeEmbeddedPostgres("issue blocker diagnostics route", () => {
       omittedUnauthorizedBlockerCount: 0,
       truncated: false,
     });
+    expect(res.body.executionRecoveryHold).toBeNull();
     expect(res.body.blockers).toHaveLength(1);
     expect(res.body.blockers[0]).toMatchObject({
       id: blocker.id,
@@ -247,6 +316,177 @@ describeEmbeddedPostgres("issue blocker diagnostics route", () => {
       isDependencyReady: true,
       flags: ["done_but_blocking"],
     });
+  });
+
+  it("does not flag done_but_blocking on a mixed open and done blocker set", async () => {
+    const company = await seedCompany(db);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Mixed root", status: "blocked" });
+    const doneBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Done sibling", status: "done" });
+    const openBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Open sibling", status: "in_progress" });
+    await blockIssue(db, company.id, doneBlocker.id, root.id);
+    await blockIssue(db, company.id, openBlocker.id, root.id);
+
+    const res = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.readiness).toMatchObject({ isDependencyReady: false, unresolvedBlockerCount: 1 });
+    expect(res.body.diagnosis).toContain("Open sibling, which is in_progress");
+    expect(res.body.diagnosis).not.toContain("stale blocker hold");
+    expect(res.body.executionRecoveryHold).toBeNull();
+    const byId = new Map(res.body.blockers.map((blocker: { id: string }) => [blocker.id, blocker]));
+    expect(byId.get(doneBlocker.id)).toMatchObject({ isUnresolved: false, isDependencyReady: true, flags: [] });
+    expect(byId.get(openBlocker.id)).toMatchObject({ isUnresolved: true, isDependencyReady: false, flags: [] });
+  });
+
+  it("reports workspace_finalize_pending without done_but_blocking while a done blocker is finalizing", async () => {
+    const company = await seedCompany(db);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Finalize root", status: "blocked" });
+    const finalizing = await seedPendingFinalizeBlocker(db, { companyId: company.id, projectId: project.id, title: "Finalizing blocker" });
+    const doneBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Finalized blocker", status: "done" });
+    await blockIssue(db, company.id, finalizing.id, root.id);
+    await blockIssue(db, company.id, doneBlocker.id, root.id);
+
+    const res = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.readiness).toMatchObject({ isDependencyReady: false, pendingFinalizeBlockerCount: 1 });
+    expect(res.body.diagnosis).toContain("finish workspace finalization");
+    const byId = new Map(res.body.blockers.map((blocker: { id: string }) => [blocker.id, blocker]));
+    expect(byId.get(finalizing.id)).toMatchObject({
+      status: "done",
+      isPendingFinalize: true,
+      isDependencyReady: false,
+      flags: ["workspace_finalize_pending"],
+    });
+    expect(byId.get(doneBlocker.id)).toMatchObject({ isPendingFinalize: false, flags: [] });
+  });
+
+  it("flags a cancelled blocker without a false done_but_blocking on its done siblings", async () => {
+    const company = await seedCompany(db);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Cancelled root", status: "blocked" });
+    const doneBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Done sibling", status: "done" });
+    const cancelledBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Cancelled sibling", status: "cancelled" });
+    await blockIssue(db, company.id, doneBlocker.id, root.id);
+    await blockIssue(db, company.id, cancelledBlocker.id, root.id);
+
+    const res = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.readiness).toMatchObject({ isDependencyReady: false });
+    expect(res.body.diagnosis).toContain("which is cancelled");
+    const byId = new Map(res.body.blockers.map((blocker: { id: string }) => [blocker.id, blocker]));
+    expect(byId.get(cancelledBlocker.id)).toMatchObject({ flags: ["cancelled_blocker_in_set"] });
+    expect(byId.get(doneBlocker.id)).toMatchObject({ flags: [] });
+  });
+
+  it("surfaces an active execution recovery hold instead of done_but_blocking on an all-done blocked issue", async () => {
+    const company = await seedCompany(db);
+    const agent = await seedAgent(db, company.id);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, {
+      companyId: company.id,
+      projectId: project.id,
+      title: "Recovery held root",
+      status: "blocked",
+      assigneeAgentId: agent.id,
+    });
+    const doneBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Done blocker", status: "done" });
+    await blockIssue(db, company.id, doneBlocker.id, root.id);
+    const action = await seedExecutionRecoveryHold(db, company.id, agent.id, root.id);
+
+    const app = createApp(db, boardActor(company));
+    const res = await request(app).get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.readiness).toMatchObject({ allBlockersDone: true, isDependencyReady: true });
+    expect(res.body.executionRecoveryHold).toEqual({
+      recoveryActionId: action.id,
+      cause: "native_restart_recovery_blocked",
+      nextAction: expect.any(String),
+    });
+    expect(res.body.blockers[0]).toMatchObject({ id: doneBlocker.id, isDependencyReady: true, flags: [] });
+    expect(res.body.diagnosis).toContain("active execution recovery hold (native_restart_recovery_blocked)");
+    expect(res.body.diagnosis).toContain("not a stale blocker hold");
+
+    const wakes = await request(app).get(`/api/issues/${root.id}/diagnostics/wakes`);
+    expect(wakes.status, JSON.stringify(wakes.body)).toBe(200);
+    expect(wakes.body.diagnosis).toContain("active execution recovery hold");
+    expect(wakes.body.diagnosis).not.toContain("likely a stale blocker hold");
+
+    const subtree = await request(app).get(`/api/issues/${root.id}/diagnostics/subtree`);
+    expect(subtree.status, JSON.stringify(subtree.body)).toBe(200);
+    const rootNode = subtree.body.nodes.find((node: { issue: { id: string } }) => node.issue.id === root.id);
+    expect(rootNode).toMatchObject({
+      executionRecoveryHold: { recoveryActionId: action.id },
+      blockers: [expect.objectContaining({ id: doneBlocker.id, flags: [] })],
+    });
+
+    // The hold is the gate the diagnostics describe: the assignee agent cannot
+    // move the all-done issue out of blocked until the hold is released.
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: agent.id,
+      status: "running",
+      contextSnapshot: { issueId: root.id },
+    }).returning();
+    const leave = await request(createApp(db, agentActor(company, agent, run!.id)))
+      .patch(`/api/issues/${root.id}`)
+      .send({ status: "todo" });
+    expect(leave.status, JSON.stringify(leave.body)).toBe(409);
+    expect(leave.body.details).toMatchObject({ recoveryActionId: action.id });
+  });
+
+  it("keeps the stale-hold diagnosis on an all-done blocked issue once its recovery hold is resolved", async () => {
+    const company = await seedCompany(db);
+    const agent = await seedAgent(db, company.id);
+    const project = await seedProject(db, company.id, "Core");
+    const root = await seedIssue(db, {
+      companyId: company.id,
+      projectId: project.id,
+      title: "Released root",
+      status: "blocked",
+      assigneeAgentId: agent.id,
+    });
+    const doneBlocker = await seedIssue(db, { companyId: company.id, projectId: project.id, title: "Done blocker", status: "done" });
+    await blockIssue(db, company.id, doneBlocker.id, root.id);
+    const action = await seedExecutionRecoveryHold(db, company.id, agent.id, root.id);
+    await db.update(issueRecoveryActions)
+      .set({ status: "resolved", outcome: "blocked", resolvedAt: new Date() })
+      .where(eq(issueRecoveryActions.id, action.id));
+
+    const res = await request(createApp(db, boardActor(company)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.executionRecoveryHold).toBeNull();
+    expect(res.body.diagnosis).toContain("stale blocker hold");
+    expect(res.body.blockers[0]).toMatchObject({ id: doneBlocker.id, flags: ["done_but_blocking"] });
+  });
+
+  it("does not flag done_but_blocking when part of the blocker set is outside the actor's authorization boundary", async () => {
+    const company = await seedCompany(db);
+    const agent = await seedAgent(db, company.id);
+    const allowedProject = await seedProject(db, company.id, "Allowed");
+    const hiddenProject = await seedProject(db, company.id, "Hidden");
+    const root = await seedIssue(db, { companyId: company.id, projectId: allowedProject.id, title: "Scoped root", status: "blocked" });
+    const visibleBlocker = await seedIssue(db, { companyId: company.id, projectId: allowedProject.id, title: "Visible done", status: "done" });
+    const hiddenBlocker = await seedIssue(db, { companyId: company.id, projectId: hiddenProject.id, title: "Hidden done", status: "done" });
+    await blockIssue(db, company.id, visibleBlocker.id, root.id);
+    await blockIssue(db, company.id, hiddenBlocker.id, root.id);
+    const run = await attachLowTrustRun(db, { company, agent, allowedProject, root, visibleBlocker });
+
+    const res = await request(createApp(db, agentActor(company, agent, run.id)))
+      .get(`/api/issues/${root.id}/diagnostics/blockers`);
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.omittedUnauthorizedBlockerCount).toBe(1);
+    expect(res.body.blockers).toEqual([expect.objectContaining({ id: visibleBlocker.id, flags: [] })]);
   });
 
   it("returns null diagnosis for an unblocked issue with no blocker relations", async () => {

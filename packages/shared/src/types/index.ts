@@ -759,6 +759,7 @@ export type {
   IssueBlockerDiagnosticFlag,
   IssueBlockerDiagnosticIssueSummary,
   IssueBlockerDiagnosticNode,
+  IssueBlockerDiagnosticRecoveryHold,
   IssueBlockerDiagnosticsReadiness,
   IssueBlockerDiagnosticsResponse,
   IssueWakeDiagnosticActivityRecord,

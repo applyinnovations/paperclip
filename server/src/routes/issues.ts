@@ -91,7 +91,7 @@ import {
   structuredUnblockWakeTarget,
 } from "../services/unblock-wake-target.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
-import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { getExecutionBlocker, listExecutionBlockersForIssues } from "../services/execution-blocker.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
 import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
 import { REVIEWED_SHA_RELAXED_ACTIVITY_ACTION } from "../services/reviewed-sha-relax.js";
@@ -211,6 +211,7 @@ import {
   type IssueBlockerDiagnosticFlag,
   type IssueBlockerDiagnosticIssueSummary,
   type IssueBlockerDiagnosticNode,
+  type IssueBlockerDiagnosticRecoveryHold,
   type IssueBlockerDiagnosticsReadiness,
   type IssueBlockerDiagnosticsResponse,
   type IssueSubtreeDiagnosticEdge,
@@ -1435,8 +1436,12 @@ function buildIssueBlockerDiagnosticsResponse(input: {
   };
   truncated: boolean;
   maxBlockers?: number;
+  /** Active execution recovery hold on the dependent issue, if any. */
+  executionRecoveryHold?: IssueBlockerDiagnosticRecoveryHold | null;
 }): IssueBlockerDiagnosticsResponse {
   const issue = toIssueBlockerDiagnosticSummary(input.issue);
+  const executionRecoveryHold =
+    issue.status === "blocked" ? (input.executionRecoveryHold ?? null) : null;
   const visibleBlockerIds = new Set(
     input.visibleBlockers.map((blocker) => blocker.id),
   );
@@ -1449,6 +1454,15 @@ function buildIssueBlockerDiagnosticsResponse(input: {
   const pendingFinalizeIds = new Set(
     input.readiness.pendingFinalizeBlockerIssueIds,
   );
+  // A done blocker only "still blocks" when nothing else explains the hold:
+  // the whole blocker set is visible, every blocker is done with its workspace
+  // finalized (no open, cancelled or finalize-pending sibling), and no
+  // execution recovery hold is keeping the issue blocked on purpose.
+  const staleBlockerHold =
+    issue.status === "blocked" &&
+    completeVisibleSet &&
+    input.readiness.isDependencyReady &&
+    executionRecoveryHold === null;
 
   const blockers: IssueBlockerDiagnosticNode[] = input.visibleBlockers.map(
     (blockerRow) => {
@@ -1456,7 +1470,7 @@ function buildIssueBlockerDiagnosticsResponse(input: {
       const isPendingFinalize = pendingFinalizeIds.has(blocker.id);
       const isUnresolved = unresolvedIds.has(blocker.id);
       const flags: IssueBlockerDiagnosticFlag[] = [];
-      if (issue.status === "blocked" && blocker.status === "done")
+      if (staleBlockerHold && blocker.status === "done")
         flags.push("done_but_blocking");
       if (blocker.status === "cancelled")
         flags.push("cancelled_blocker_in_set");
@@ -1492,11 +1506,13 @@ function buildIssueBlockerDiagnosticsResponse(input: {
       issue,
       blockers,
       readiness,
+      executionRecoveryHold,
       omittedUnauthorizedBlockerCount: reportedOmittedUnauthorizedBlockerCount,
       truncated: input.truncated,
       maxBlockers: input.maxBlockers ?? ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS,
     }),
     readiness,
+    executionRecoveryHold,
     blockers,
     omittedUnauthorizedBlockerCount: reportedOmittedUnauthorizedBlockerCount,
     truncated: input.truncated,
@@ -1506,7 +1522,36 @@ function buildIssueBlockerDiagnosticsResponse(input: {
   };
 }
 
+function executionRecoveryHoldPhrase(hold: IssueBlockerDiagnosticRecoveryHold) {
+  return `an active execution recovery hold (${hold.cause})`;
+}
+
 function buildIssueBlockerDiagnosis(input: {
+  issue: IssueBlockerDiagnosticIssueSummary;
+  blockers: IssueBlockerDiagnosticNode[];
+  readiness: IssueBlockerDiagnosticsReadiness | null;
+  executionRecoveryHold: IssueBlockerDiagnosticRecoveryHold | null;
+  omittedUnauthorizedBlockerCount: number | null;
+  truncated: boolean;
+  maxBlockers: number;
+}) {
+  const hold = input.executionRecoveryHold;
+  const diagnosis = buildIssueBlockerRelationDiagnosis(input);
+  if (!hold) return diagnosis;
+  const label = blockerDiagnosticLabel(input.issue);
+  if (input.blockers.length === 0 && !input.truncated && (input.omittedUnauthorizedBlockerCount ?? 0) === 0) {
+    return `${label} is blocked by ${executionRecoveryHoldPhrase(hold)} and has no first-class blocker relations; it stays blocked until the hold is released. ${hold.nextAction}`;
+  }
+  if (input.readiness?.isDependencyReady) {
+    return `All blockers for ${label} are resolved, but ${label} stays blocked under ${executionRecoveryHoldPhrase(
+      hold,
+    )}; this is not a stale blocker hold. ${hold.nextAction}`;
+  }
+  const holdSentence = `${label} is also held by ${executionRecoveryHoldPhrase(hold)} until it is released.`;
+  return diagnosis ? `${diagnosis} ${holdSentence}` : holdSentence;
+}
+
+function buildIssueBlockerRelationDiagnosis(input: {
   issue: IssueBlockerDiagnosticIssueSummary;
   blockers: IssueBlockerDiagnosticNode[];
   readiness: IssueBlockerDiagnosticsReadiness | null;
@@ -1817,6 +1862,19 @@ function buildIssueWakeDiagnosis(input: {
       input.issue,
     )} in the bounded window, and one or more blockers are outside this actor's authorization boundary.`;
   }
+  const recoveryHold = blockerDiagnostics.executionRecoveryHold;
+  if (
+    recoveryHold &&
+    input.issue.status === "blocked" &&
+    (blockerDiagnostics.blockers.length === 0 ||
+      blockerDiagnostics.readiness?.isDependencyReady)
+  ) {
+    return `No wake row exists for ${blockerDiagnosticLabel(
+      input.issue,
+    )} in the bounded window. It stays blocked under ${executionRecoveryHoldPhrase(
+      recoveryHold,
+    )}, not a stale blocker hold; a dependency wake cannot move it out of blocked until the hold is released. ${recoveryHold.nextAction}`;
+  }
   if (
     input.issue.status !== "blocked" ||
     blockerDiagnostics.blockers.length === 0
@@ -2062,6 +2120,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
   truncatedActivityIssueIds: Set<string>;
   includeInternalIds: boolean;
   caps: IssueSubtreeDiagnosticsResponse["caps"];
+  executionRecoveryHoldByIssueId?: Map<string, IssueBlockerDiagnosticRecoveryHold>;
 }): IssueSubtreeDiagnosticsResponse {
   const issue = toIssueBlockerDiagnosticSummary(input.issue);
   const visibleNodeIds = new Set(input.visibleNodes.map((node) => node.id));
@@ -2090,6 +2149,8 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
       },
       truncated: input.truncatedBlockerIssueIds.has(node.id),
       maxBlockers: input.caps.maxBlockersPerNode,
+      executionRecoveryHold:
+        input.executionRecoveryHoldByIssueId?.get(node.id) ?? null,
     });
     const wakeResponse = buildIssueWakeDiagnosticsResponse({
       issue: node,
@@ -2152,6 +2213,7 @@ function buildIssueSubtreeDiagnosticsResponse(input: {
       likelyReason: nodeDiagnosis,
       blockers: blockerResponse.blockers,
       blockerReadiness: blockerResponse.readiness,
+      executionRecoveryHold: blockerResponse.executionRecoveryHold,
       omittedUnauthorizedBlockerCount:
         blockerResponse.omittedUnauthorizedBlockerCount,
       wakeEvents: wakeResponse.events,
@@ -7673,6 +7735,28 @@ export function issueRoutes(
     return false;
   }
 
+  /**
+   * The same recovery-hold lookup `assertAgentMayLeaveBlocked` enforces, as a
+   * diagnostics projection. Only `blocked` issues are checked: the hold is what
+   * keeps them blocked independently of their blocker relations.
+   */
+  async function loadDiagnosticRecoveryHolds(
+    companyId: string,
+    issueRows: Array<{ id: string; status: string }>,
+  ): Promise<Map<string, IssueBlockerDiagnosticRecoveryHold>> {
+    const holds = new Map<string, IssueBlockerDiagnosticRecoveryHold>();
+    const blockedIds = issueRows.filter((row) => row.status === "blocked").map((row) => row.id);
+    if (blockedIds.length === 0) return holds;
+    const blockers = blockedIds.length === 1
+      ? new Map([[blockedIds[0]!, await getExecutionBlocker(db, companyId, blockedIds[0]!, { recoveryHoldOnly: true })]])
+      : await listExecutionBlockersForIssues(db, companyId, blockedIds, { recoveryHoldOnly: true });
+    for (const [issueId, hold] of blockers) {
+      if (!hold?.recoveryActionId) continue;
+      holds.set(issueId, { recoveryActionId: hold.recoveryActionId, cause: hold.cause, nextAction: hold.nextAction });
+    }
+    return holds;
+  }
+
   async function assertAgentMayLeaveBlocked(
     req: Request,
     res: Response,
@@ -10468,7 +10552,10 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
-    const diagnostic = await svc.getBlockerDiagnostics(issue.id);
+    const [diagnostic, recoveryHolds] = await Promise.all([
+      svc.getBlockerDiagnostics(issue.id),
+      loadDiagnosticRecoveryHolds(issue.companyId, [issue]),
+    ]);
     const visibleBlockers = await filterIssuesForActor(
       req,
       diagnostic.blockers,
@@ -10479,6 +10566,7 @@ export function issueRoutes(
       visibleBlockers,
       readiness: diagnostic.readiness,
       truncated: diagnostic.truncated,
+      executionRecoveryHold: recoveryHolds.get(issue.id) ?? null,
     });
 
     logger.info(
@@ -10489,6 +10577,7 @@ export function issueRoutes(
         visibleBlockerCount: response.blockers.length,
         omittedUnauthorizedBlockerCount:
           response.omittedUnauthorizedBlockerCount,
+        executionRecoveryHeld: response.executionRecoveryHold !== null,
         truncated: response.truncated,
       },
       "issue blocker diagnostics read",
@@ -10508,11 +10597,12 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
 
-    const [wakeDiagnostic, blockerDiagnostic, includeInternalIds] =
+    const [wakeDiagnostic, blockerDiagnostic, includeInternalIds, recoveryHolds] =
       await Promise.all([
         svc.getWakeDiagnostics(issue.id),
         svc.getBlockerDiagnostics(issue.id),
         actorCanReadCompanyScope(req, issue.companyId),
+        loadDiagnosticRecoveryHolds(issue.companyId, [issue]),
       ]);
     const visibleBlockers = await filterIssuesForActor(
       req,
@@ -10524,6 +10614,7 @@ export function issueRoutes(
       visibleBlockers,
       readiness: blockerDiagnostic.readiness,
       truncated: blockerDiagnostic.truncated,
+      executionRecoveryHold: recoveryHolds.get(issue.id) ?? null,
     });
     const response = buildIssueWakeDiagnosticsResponse({
       issue,
@@ -10571,6 +10662,10 @@ export function issueRoutes(
       filterIssuesForActor(req, diagnostic.nodes),
       filterIssuesForActor(req, allBlockers),
     ]);
+    const executionRecoveryHoldByIssueId = await loadDiagnosticRecoveryHolds(
+      issue.companyId,
+      visibleNodes,
+    );
     const response = buildIssueSubtreeDiagnosticsResponse({
       issue,
       nodes: diagnostic.nodes,
@@ -10587,6 +10682,7 @@ export function issueRoutes(
       truncatedActivityIssueIds: diagnostic.truncatedActivityIssueIds,
       includeInternalIds,
       caps: diagnostic.caps,
+      executionRecoveryHoldByIssueId,
     });
 
     logger.info(

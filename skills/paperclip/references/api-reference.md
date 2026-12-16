@@ -249,13 +249,13 @@ Clients that need only a compact receipt can send `Prefer: return=minimal`. The 
 
 Use this read-only diagnostic when an issue appears stuck on dependencies, especially after an `issue_blockers_resolved` wake or when an issue looks blocked against a blocker that is already `done`.
 
-Read `diagnosis` first. It is a deterministic, nullable explanation derived only from fields included in the response. The endpoint also returns bounded structured blocker rows with status, readiness, and anomaly flags:
+Read `diagnosis` first. It is a deterministic, nullable explanation derived only from fields included in the response. `done_but_blocking` marks a likely stale blocker hold: it is set on `done` blockers only when the issue is `blocked`, the whole blocker set is visible and not truncated, every blocker is `done` with its workspace finalized (`readiness.isDependencyReady`), and there is no active execution recovery hold. `executionRecoveryHold` (`{ recoveryActionId, cause, nextAction }` or `null`, also on wake and subtree diagnostics) reports an active execution recovery hold on a `blocked` issue: it keeps the issue blocked even when every blocker is resolved, and an agent's attempt to leave `blocked` returns 409 until it is released. The endpoint also returns bounded structured blocker rows with status, readiness, and anomaly flags:
 
 ```json
 {
   "issue": { "id": "issue-99", "identifier": "PAP-99", "title": "Ship API", "status": "blocked", "priority": "medium", "assigneeAgentId": "agent-1", "assigneeUserId": null },
   "diagnosis": "All blockers for PAP-99 are resolved, but the issue is still blocked; this is likely a stale blocker hold.",
-  "readiness": { "allBlockersDone": true, "isDependencyReady": true, "unresolvedBlockerCount": 0, "pendingFinalizeBlockerCount": 0 },
+  "readiness": { "allBlockersDone": true, "isDependencyReady": true, "unresolvedBlockerCount": 0, "pendingFinalizeBlockerCount": 0 }, "executionRecoveryHold": null,
   "blockers": [
     {
       "id": "issue-80",

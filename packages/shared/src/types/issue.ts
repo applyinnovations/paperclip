@@ -352,10 +352,25 @@ export interface IssueBlockerDiagnosticsReadiness {
   pendingFinalizeBlockerCount: number;
 }
 
+/**
+ * An active execution recovery hold (`issue_recovery_actions` in `active` or
+ * `escalated`) that keeps a `blocked` issue blocked independently of its
+ * blocker relations. Agents get HTTP 409 when they try to leave `blocked`
+ * while it is held, so an all-done blocker set under this hold is not a stale
+ * blocker hold.
+ */
+export interface IssueBlockerDiagnosticRecoveryHold {
+  recoveryActionId: string;
+  cause: string;
+  nextAction: string;
+}
+
 export interface IssueBlockerDiagnosticsResponse {
   issue: IssueBlockerDiagnosticIssueSummary;
   diagnosis: string | null;
   readiness: IssueBlockerDiagnosticsReadiness | null;
+  /** Null unless the issue is `blocked` under an active execution recovery hold. */
+  executionRecoveryHold: IssueBlockerDiagnosticRecoveryHold | null;
   blockers: IssueBlockerDiagnosticNode[];
   omittedUnauthorizedBlockerCount: number | null;
   truncated: boolean;
@@ -426,6 +441,7 @@ export interface IssueSubtreeDiagnosticNode {
   likelyReason: string | null;
   blockers: IssueBlockerDiagnosticNode[];
   blockerReadiness: IssueBlockerDiagnosticsReadiness | null;
+  executionRecoveryHold: IssueBlockerDiagnosticRecoveryHold | null;
   omittedUnauthorizedBlockerCount: number | null;
   wakeEvents: IssueWakeDiagnosticEvent[];
   wakeRequestCount: number;

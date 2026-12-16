@@ -37,6 +37,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { logger } from "../middleware/logger.js";
 
 const mockAdapterExecute = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -1438,6 +1439,7 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     const fixture = await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
     await seedFailedDependencyWakes({ ...fixture, count: 3, lastFinishedAt: new Date(Date.now() - 30_000) });
     const deadlines: number[] = [];
+    const warn = vi.spyOn(logger, "warn");
 
     const result = await heartbeatService(db).reconcileResolvedDependencyWakes({
       issueId: fixture.blockedIssueId, onDeferredDeadline: (at: number) => deadlines.push(at),
@@ -1446,6 +1448,12 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(result.healed).toBe(0);
     expect(result.failedWakeBackoffSkipped).toBe(1);
     expect(result.repeatedFailureIssueIds).toEqual([fixture.blockedIssueId]);
+    // Company context lets log alerts group the backoff by company.
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: fixture.companyId, issueIds: [fixture.blockedIssueId] }),
+      "issue graph liveness backstop is backing off blocked tasks whose resolved-dependency runs keep failing",
+    );
+    warn.mockRestore();
     expect(deadlines).toHaveLength(1);
     expect(deadlines[0]).toBeGreaterThan(Date.now() + 20 * 60_000);
     expect(await countDependencyWakes(fixture.companyId)).toBe(3);
