@@ -1,6 +1,6 @@
 # Sandbox `/tmp` 8Gi and `/workspace` 16Gi; exec failures without an exit code keep the Kubernetes status
 
-- Branch: `APP-128-incident-sandboxed-agent-runs-fail-in-the-post-run-git-export-step-git-delta-bundle-exit-1-so-their-work-is-lost`, `APP-5734-prevent-workspace-and-nix-volume-evictions-during-supported-agent-builds`
+- Branch: `APP-128-incident-sandboxed-agent-runs-fail-in-the-post-run-git-export-step-git-delta-bundle-exit-1-so-their-work-is-lost`, `APP-5734-prevent-workspace-and-nix-volume-evictions-during-supported-agent-builds` ([#447](https://github.com/applyinnovations/paperclip/pull/447))
 - Upstream status: Not yet offered
 - Disposition: upstream-pr — generic post-run export bug fix
 
