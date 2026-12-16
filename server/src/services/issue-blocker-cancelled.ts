@@ -127,6 +127,8 @@ export async function repointDependentsOfCancelledIssue(tx: Tx, input: {
   cancelledIssueId: string;
   replacementIssueId: string;
   actor: { agentId?: string | null; userId?: string | null };
+  /** Only these dependents (`dependentDisposition: "repoint"`); default every open one. */
+  dependentIssueIds?: readonly string[];
 }): Promise<RepointedDependent[]> {
   const { companyId, cancelledIssueId, replacementIssueId } = input;
   if (replacementIssueId === cancelledIssueId) {
@@ -145,7 +147,8 @@ export async function repointDependentsOfCancelledIssue(tx: Tx, input: {
       eq(issueRelations.issueId, cancelledIssueId),
       sql`${issues.status} not in ('done', 'cancelled')`,
     ));
-  const dependentIds = [...new Set(dependents.map(row => row.id))].sort();
+  const only = input.dependentIssueIds ? new Set(input.dependentIssueIds) : null;
+  const dependentIds = [...new Set(dependents.map(row => row.id))].filter(id => !only || only.has(id)).sort();
   if (dependentIds.length === 0) return [];
   if (dependentIds.includes(replacementIssueId)) {
     throw unprocessable("Issue cannot be blocked by itself");

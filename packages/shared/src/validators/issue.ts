@@ -15,6 +15,7 @@ import {
   ISSUE_EXECUTION_POLICY_MODES,
   ISSUE_EXECUTION_STAGE_TYPES,
   ISSUE_EXECUTION_STATE_STATUSES,
+  ISSUE_CANCEL_DEPENDENT_DISPOSITIONS,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
   ISSUE_COMMENT_PRESENTATION_KINDS,
@@ -1239,6 +1240,16 @@ export const updateIssueSchema = objectWithoutDefaults(
      * same company). A failed check leaves the cancel undone.
      */
     replacementIssueId: z.string().guid().optional(),
+    /**
+     * Only with `status: "cancelled"`: what happens to the open issues this
+     * one blocks. `keep_blocked` (the default) leaves them for their owners;
+     * `repoint` needs `repointBlockerIssueId`; `clear` drops the edge;
+     * `cancel_chain` cancels dependents whose only open blocker was this one.
+     * Dependents the caller may not change are skipped and reported.
+     */
+    dependentDisposition: z.enum(ISSUE_CANCEL_DEPENDENT_DISPOSITIONS).optional(),
+    /** Only with `dependentDisposition: "repoint"`: the issue that replaces this one as a blocker. */
+    repointBlockerIssueId: z.string().guid().optional(),
   });
 
 export type UpdateIssue = z.infer<typeof updateIssueSchema>;

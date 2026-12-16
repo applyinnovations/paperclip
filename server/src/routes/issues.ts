@@ -92,6 +92,12 @@ import {
 } from "../services/unblock-wake-target.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import {
+  cancelChainDependents,
+  logCancelDependentDisposition,
+  planCancelDependentDisposition,
+  validateCancelDependentDispositionRequest,
+} from "../services/issue-cancel-dependent-disposition.js";
 import { linkedPullRequestsForReviewedShaWaiver } from "../services/issue-linked-pull-requests.js";
 import { EXECUTION_POLICY_STAGE_WAIVED_ACTION } from "../services/execution-policy-stage-waiver.js";
 import { REVIEWED_SHA_RELAXED_ACTIVITY_ACTION } from "../services/reviewed-sha-relax.js";
@@ -15906,6 +15912,25 @@ export function issueRoutes(
         }
         if (!(await assertIssueReadAllowed(req, res, replacement))) return;
       }
+      // `dependentDisposition` on a cancel: decide here which dependents the
+      // caller may change (issue-cancel-dependent-disposition.ts).
+      const cancelDisposition = validateCancelDependentDispositionRequest(req.body, existing);
+      if (cancelDisposition === "repoint") {
+        const target = await svc.getById(req.body.repointBlockerIssueId!);
+        if (!target || target.companyId !== existing.companyId) {
+          throw unprocessable("repointBlockerIssueId must name an issue in the same company");
+        }
+        if (!(await assertIssueReadAllowed(req, res, target))) return;
+        if (target.status === "cancelled") throw unprocessable("repointBlockerIssueId must not name a cancelled issue");
+      }
+      const cancelDispositionPlan = cancelDisposition && cancelDisposition !== "keep_blocked" && req.body.replacementIssueId === undefined
+        ? await planCancelDependentDisposition(db, {
+          existing,
+          disposition: cancelDisposition,
+          repointBlockerIssueId: req.body.repointBlockerIssueId ?? null,
+          canMutate: async (dependent) => (await decideIssueAccess(req, dependent, "issue:mutate")).allowed,
+        })
+        : null;
       if (req.body.expectedStatusVersion !== undefined && (
         existing.statusVersion !== req.body.expectedStatusVersion || existing.status !== "backlog"
       )) {
@@ -16004,6 +16029,8 @@ export function issueRoutes(
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
         onBehalfOfUserId: _requestedOnBehalfOfUserId,
+        dependentDisposition: _dependentDisposition,
+        repointBlockerIssueId: _repointBlockerIssueId,
         ...updateFields
       } = req.body;
       if (expectedExecutionStageAttemptId !== undefined && expectedExecutionStageId === undefined) {
@@ -16250,7 +16277,8 @@ export function issueRoutes(
         (reopenRequested === true ||
           resumeRequested === true ||
           Array.isArray(req.body.blockedByIssueIds) ||
-          req.body.replacementIssueId !== undefined) &&
+          req.body.replacementIssueId !== undefined ||
+          req.body.dependentDisposition !== undefined) &&
         (await assertLowTrustControlPlaneDenied(
           req,
           res,
@@ -17367,6 +17395,7 @@ export function issueRoutes(
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,
         actorRunHandsOffIssue: ownRunStageHandoff,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
+        ...(cancelDispositionPlan ? { cancelDependentDisposition: cancelDispositionPlan } : {}),
       };
       const shouldCollectCompletionPublication =
         actor.actorType === "user" &&
@@ -18767,6 +18796,25 @@ export function issueRoutes(
           }
         }
 
+        // `dependentDisposition: "clear"`: a dependent left with only done
+        // blockers, or none, is woken as if its last blocker finished.
+        for (const cleared of cancelDispositionPlan?.summary.affected ?? []) {
+          if (cleared.action !== "cleared" || typeof dependencyReadinessSvc.getDependencyReadiness !== "function") continue;
+          const dependent = await svc.getById(cleared.issueId);
+          if (!dependent?.assigneeAgentId || ["backlog", "done", "cancelled"].includes(dependent.status)) continue;
+          const readiness = await dependencyReadinessSvc.getDependencyReadiness(dependent.id);
+          if (!readiness.isDependencyReady) continue;
+          await addDependencyResolvedWakeup({
+            agentId: dependent.assigneeAgentId,
+            dependentIssueId: dependent.id,
+            resolvedBlockerIssueId: issue.id,
+            blockerIssueIds: readiness.blockerIssueIds,
+            blockedTransitionAt: dependent.blockedTransitionAt,
+            source: "issue.blocker_cleared",
+            mutation: "blocker_cleared",
+          });
+        }
+
         const becameDone =
           existing.status !== "done" && issue.status === "done";
         if (becameDone) {
@@ -18965,6 +19013,29 @@ export function issueRoutes(
         }
       })();
 
+      if (cancelDispositionPlan && issue.status === "cancelled") {
+        const dispositionActor = {
+          agentId: actor.agentId ?? null,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.agentId ? actor.runId : null,
+        };
+        if (cancelDispositionPlan.disposition === "cancel_chain") {
+          await cancelChainDependents(db, {
+            cancelled: issue,
+            plan: cancelDispositionPlan,
+            actor: dispositionActor,
+            cancelIssue: (dependentId) => svc.update(dependentId, {
+              status: "cancelled",
+              actorAgentId: dispositionActor.agentId,
+              actorRunId: dispositionActor.runId,
+              actorUserId: dispositionActor.userId,
+              workspaceSelectionActor: req.actor,
+            }),
+            addComment: svc.addComment as never,
+          });
+        }
+        await logCancelDependentDisposition(db, { cancelled: issue, plan: cancelDispositionPlan, actor: dispositionActor });
+      }
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
       if (prefersMinimalIssueUpdateResponse(req)) {
@@ -18976,6 +19047,7 @@ export function issueRoutes(
           changes,
           comment,
           ...(parentAdjusted ? { parentAdjusted } : {}),
+          ...(cancelDispositionPlan ? { dependentDisposition: cancelDispositionPlan.summary } : {}),
         });
         return;
       }
@@ -18986,6 +19058,7 @@ export function issueRoutes(
         changes,
         comment,
         ...(parentAdjusted ? { parentAdjusted } : {}),
+        ...(cancelDispositionPlan ? { dependentDisposition: cancelDispositionPlan.summary } : {}),
       });
     },
   );

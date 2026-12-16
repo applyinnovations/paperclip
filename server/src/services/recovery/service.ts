@@ -250,6 +250,7 @@ import { getExecutionBlocker } from "../execution-blocker.js";
 import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { autoHealResolvedDependencyBlockedIssue } from "./resolved-dependency-auto-heal.js";
 import {
   buildUnavailableOwnerNoticeSeed,
   resolveUnavailableOwnerDelegate,
@@ -7186,8 +7187,11 @@ export function recoveryService(
       candidateLimitSkipped: 0,
       deferredOrFailed: 0,
       enqueueFailed: 0,
+      /** Moved back to `todo` before the wake (resolved-dependency-auto-heal.ts). */
+      autoHealed: 0,
       issueIds: [] as string[],
       repeatedFailureIssueIds: [] as string[],
+      autoHealedIssueIds: [] as string[],
     };
 
     const source = opts?.source ?? "issue_graph_liveness.backstop";
@@ -7226,6 +7230,7 @@ export function recoveryService(
             identifier: issues.identifier,
             assigneeAgentId: issues.assigneeAgentId,
             blockedTransitionAt: issues.blockedTransitionAt,
+            unblockDescriptor: issues.unblockDescriptor,
             totalCount: sql<number>`count(*) over()::int`,
           })
           .from(issueRelations)
@@ -7242,6 +7247,7 @@ export function recoveryService(
           identifier: issues.identifier,
           assigneeAgentId: issues.assigneeAgentId,
           blockedTransitionAt: issues.blockedTransitionAt,
+          unblockDescriptor: issues.unblockDescriptor,
           totalCount: sql<number>`count(*) over()::int`,
         })
         .from(issues)
@@ -7343,16 +7349,19 @@ export function recoveryService(
             blockerIssueIds: readiness.blockerIssueIds,
             blockedTransitionAt: candidate.blockedTransitionAt,
           });
-        if (existingWake) {
-          result.existingWakeSkipped += 1;
-          continue;
-        }
+        // The wake for this ready state already went out. The issue can still
+        // be stranded `blocked` (its run ended without moving it), so it may
+        // still be healed below, under the same guards, but is not woken again.
+        // Its skips keep counting as existing-wake skips.
+        const skip = (counter: "selfBlockedSkipped" | "livePathSkipped" | "interactionSkipped" | "pauseHoldSkipped" | "failedWakeBackoffSkipped") => {
+          result[existingWake ? "existingWakeSkipped" : counter] += 1;
+        };
         // The assignee agent opened this blocked cycle itself, knowing its recorded
         // blockers were resolved: it is waiting on something outside the blocker
         // graph. Re-waking it here made it re-block on every sweep (each re-block
         // stamps a new cycle, so the ready-state key never repeats).
         if (await wasBlockedByAssigneeAgent(companyId, candidate.id, agentId, candidate.blockedTransitionAt, readiness.blockerIssueIds)) {
-          result.selfBlockedSkipped += 1;
+          skip("selfBlockedSkipped");
           continue;
         }
 
@@ -7360,12 +7369,12 @@ export function recoveryService(
           (await hasActiveExecutionPath(companyId, candidate.id, agentId)) ||
           (await hasQueuedIssueWake(companyId, candidate.id, agentId))
         ) {
-          result.livePathSkipped += 1;
+          skip("livePathSkipped");
           continue;
         }
 
         if (await hasPendingWakeInteraction(db, companyId, candidate.id)) {
-          result.interactionSkipped += 1;
+          skip("interactionSkipped");
           continue;
         }
 
@@ -7377,7 +7386,7 @@ export function recoveryService(
             treeControlSvc,
           )
         ) {
-          result.pauseHoldSkipped += 1;
+          skip("pauseHoldSkipped");
           continue;
         }
 
@@ -7391,7 +7400,7 @@ export function recoveryService(
           blockerIssueIds: readiness.blockerIssueIds,
         });
         if (circuit.state === "backoff") {
-          result.failedWakeBackoffSkipped += 1;
+          skip("failedWakeBackoffSkipped");
           if (circuit.consecutiveFailures >= DEPENDENCY_WAKE_REPEATED_FAILURE_STREAK) {
             result.repeatedFailureIssueIds.push(candidate.id);
           }
@@ -7400,6 +7409,28 @@ export function recoveryService(
         }
 
         try {
+          // Every blocker is done and nothing above keeps the issue blocked on
+          // purpose: move it back to `todo` before the wake, unless it declared
+          // an external wait or a recovery hold has it.
+          const heal = await autoHealResolvedDependencyBlockedIssue(db, issuesSvc.update as never, {
+            companyId,
+            issueId: candidate.id,
+            agentId,
+            blockedTransitionAt: candidate.blockedTransitionAt,
+            unblockDescriptor: candidate.unblockDescriptor,
+            blockerIssueIds: readiness.blockerIssueIds,
+            source,
+            triggerRunId: opts?.runId ?? null,
+          });
+          if (heal === "healed") {
+            result.autoHealed += 1;
+            result.autoHealedIssueIds.push(candidate.id);
+          }
+          if (existingWake) {
+            result.existingWakeSkipped += 1;
+            continue;
+          }
+          if (heal === "raced") continue;
           const wake = await deps.enqueueWakeup(agentId, {
             source: "automation",
             triggerDetail: "system",
@@ -7409,6 +7440,7 @@ export function recoveryService(
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,
               backstop: payloadBackstop,
+              ...(heal === "healed" ? { autoHealed: true } : {}),
             },
             idempotencyKey,
             requestedByActorType: "system",
@@ -7467,6 +7499,7 @@ export function recoveryService(
         {
           healed: result.healed,
           issueIds: result.issueIds,
+          autoHealedIssueIds: result.autoHealedIssueIds,
           source,
           blockerIssueId: opts?.blockerIssueId ?? null,
         },

@@ -511,6 +511,18 @@ export const ISSUE_TERMINAL_BLOCKER_STRANDED_WAKE_REASON = "issue_terminal_block
  * re-point the dependency to its replacement, clear it, or close the issue.
  */
 export const ISSUE_BLOCKER_CANCELLED_WAKE_REASON = "issue_blocker_cancelled" as const;
+/**
+ * What a cancel (`PATCH /issues/:id` with `status: "cancelled"`) does to the
+ * open issues the cancelled one blocks:
+ * - `keep_blocked` (default): nothing; each owner is told and decides.
+ * - `repoint`: swap the cancelled blocker for `repointBlockerIssueId`.
+ * - `clear`: remove the cancelled blocker.
+ * - `cancel_chain`: cancel each dependent whose only open blocker was this one.
+ * Only dependents the caller may change are touched; the rest are reported as
+ * skipped.
+ */
+export const ISSUE_CANCEL_DEPENDENT_DISPOSITIONS = ["keep_blocked", "repoint", "clear", "cancel_chain"] as const;
+export type IssueCancelDependentDisposition = (typeof ISSUE_CANCEL_DEPENDENT_DISPOSITIONS)[number];
 export const ISSUE_BLOCKER_STALL_RELATIONS = ["child", "blocker"] as const;
 export type IssueBlockerStallRelation = (typeof ISSUE_BLOCKER_STALL_RELATIONS)[number];
 

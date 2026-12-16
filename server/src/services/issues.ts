@@ -20,6 +20,12 @@ import {
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
+import {
+  clearCancelledBlockerFromDependents,
+  listOpenDependentRows,
+  recordRepointedDependents,
+  type CancelDependentDispositionPlan,
+} from "./issue-cancel-dependent-disposition.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
@@ -7955,14 +7961,16 @@ export function issueService(db: Db) {
     replacementIssueId: string,
     actor: { agentId: string | null; userId: string | null; runId: string | null },
     publications: ActivityPublication[],
+    dependentIssueIds?: readonly string[],
   ) {
     const repointed = await repointDependentsOfCancelledIssue(tx, {
       companyId: cancelled.companyId,
       cancelledIssueId: cancelled.id,
       replacementIssueId,
       actor,
+      dependentIssueIds,
     });
-    if (repointed.length === 0) return;
+    if (repointed.length === 0) return repointed;
     const ids = [...new Set([replacementIssueId, ...repointed.flatMap((row) => [row.dependentIssueId, ...row.blockerIssueIds])])];
     const rows: Array<{ id: string; identifier: string | null; status: string }> =
       await tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status })
@@ -8013,6 +8021,26 @@ export function issueService(db: Db) {
       await notifyIssueGraphRecovery(tx, { companyId: cancelled.companyId, issueId: dependentIssueId });
     }
     await notifyDeferredExecutionEligibility(tx, { companyId: cancelled.companyId });
+    return repointed;
+  }
+
+  /** The in-transaction half of `dependentDisposition` (issue-cancel-dependent-disposition.ts). */
+  async function applyCancelDependentDispositionInTx(
+    tx: any,
+    cancelled: typeof issues.$inferSelect,
+    plan: CancelDependentDispositionPlan,
+    actor: { agentId: string | null; userId: string | null; runId: string | null },
+    publications: ActivityPublication[],
+  ) {
+    if (plan.disposition === "repoint" && plan.repointBlockerIssueId) {
+      const current = await listOpenDependentRows(tx, cancelled.companyId, cancelled.id);
+      const repointed = await repointCancelledIssueDependents(tx, cancelled, plan.repointBlockerIssueId, actor,
+        publications, plan.authorizedDependentIssueIds);
+      recordRepointedDependents(plan, current, repointed.map((row) => row.dependentIssueId));
+    } else if (plan.disposition === "clear") {
+      await clearCancelledBlockerFromDependents(tx, { cancelled, plan, actor, publications,
+        addComment: service.addComment as never });
+    }
   }
 
   /**
@@ -12077,6 +12105,8 @@ export function issueService(db: Db) {
          * issue to the replacement in the same transaction (APP-1133).
          */
         replacementIssueId?: string;
+        /** Only with a move to `cancelled`: `dependentDisposition` as planned by the route. */
+        cancelDependentDisposition?: CancelDependentDispositionPlan;
         actorAgentId?: string | null;
         actorRunId?: string | null;
         actorRunStopId?: string | null;
@@ -12198,6 +12228,7 @@ export function issueService(db: Db) {
         beforeLockedUpdate,
         blockedByIssueIds,
         replacementIssueId,
+        cancelDependentDisposition,
         actorAgentId,
         actorRunId,
         actorRunStopId,
@@ -12224,6 +12255,11 @@ export function issueService(db: Db) {
         nextLabelIds !== undefined || kvLabelsPatch !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined || expectedExecutionStageId !== undefined || expectedExecutionStageAttemptId !== undefined
       )) {
         throw unprocessable("expectedStatusVersion requires a status-only backlog-to-todo promotion");
+      }
+      if (cancelDependentDisposition !== undefined && (issueData.status !== "cancelled" || existing.status === "cancelled")) {
+        throw unprocessable('dependentDisposition requires moving the issue to "cancelled"', {
+          code: "dependent_disposition_requires_cancel",
+        });
       }
       if (replacementIssueId !== undefined && (issueData.status !== "cancelled" || existing.status === "cancelled")) {
         throw unprocessable('replacementIssueId requires moving the issue to "cancelled"', {
@@ -13240,6 +13276,13 @@ export function issueService(db: Db) {
         }
         if (replacementIssueId !== undefined && updated.status === "cancelled") {
           await repointCancelledIssueDependents(tx, updated, replacementIssueId, {
+            agentId: actorAgentId ?? null,
+            userId: actorUserId ?? null,
+            runId: actorRunId ?? null,
+          }, activityPublications);
+        }
+        if (cancelDependentDisposition !== undefined && updated.status === "cancelled") {
+          await applyCancelDependentDispositionInTx(tx, updated, cancelDependentDisposition, {
             agentId: actorAgentId ?? null,
             userId: actorUserId ?? null,
             runId: actorRunId ?? null,
