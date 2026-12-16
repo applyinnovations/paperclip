@@ -4,6 +4,10 @@ import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import { shellQuote } from "./ssh.js";
 import { createSandboxRunProcessControl, type SandboxRunProcessControl } from "./sandbox-run-process-control.js";
+import {
+  createAdaptivePollBackoff,
+  DEFAULT_TAIL_MAX_IDLE_POLL_INTERVAL_MS,
+} from "./sandbox-callback-bridge-polling.js";
 
 // Sandbox providers execute commands through batch RPCs, so agent CLI output
 // normally only reaches the host when the process exits. This module streams
@@ -61,6 +65,7 @@ export interface SandboxRunLogTailFactoryOptions {
   logsDir: string;
   shellCommand?: "bash" | "sh" | null;
   pollIntervalMs?: number | null;
+  maxIdlePollIntervalMs?: number | null;
   maxChunkBytesPerTick?: number | null;
   tickTimeoutMs?: number | null;
   maxConsecutiveFailures?: number | null;
@@ -90,6 +95,10 @@ export function createSandboxRunLogTailFactory(
 ): SandboxRunLogTailFactory {
   const shellCommand = preferredShellForSandbox(options.shellCommand);
   const pollIntervalMs = normalizePositiveInt(options.pollIntervalMs, DEFAULT_TAIL_POLL_INTERVAL_MS);
+  const maxIdlePollIntervalMs = Math.max(
+    pollIntervalMs,
+    normalizePositiveInt(options.maxIdlePollIntervalMs, DEFAULT_TAIL_MAX_IDLE_POLL_INTERVAL_MS),
+  );
   const maxChunkBytes = normalizePositiveInt(options.maxChunkBytesPerTick, DEFAULT_TAIL_MAX_CHUNK_BYTES);
   const tickTimeoutMs = normalizePositiveInt(options.tickTimeoutMs, DEFAULT_TAIL_TICK_TIMEOUT_MS);
   const maxConsecutiveFailures = normalizePositiveInt(
@@ -169,7 +178,7 @@ export function createSandboxRunLogTailFactory(
       }
     }
 
-    async function tick(): Promise<void> {
+    async function tick(): Promise<boolean> {
       const result = await options.runner.execute({
         command: shellCommand,
         args: shellCommandArgs(buildTickScript()),
@@ -188,22 +197,35 @@ export function createSandboxRunLogTailFactory(
       }
       await emitBytes(streams[0], sections.stdout);
       await emitBytes(streams[1], sections.stderr);
+      return sections.stdout.length > 0 || sections.stderr.length > 0;
     }
 
     async function loop(): Promise<void> {
+      const idleBackoff = createAdaptivePollBackoff({
+        baseIntervalMs: pollIntervalMs,
+        maxIntervalMs: maxIdlePollIntervalMs,
+      });
       let consecutiveFailures = 0;
+      let nextDelayMs = pollIntervalMs;
       while (!stopped) {
-        await sleep(pollIntervalMs);
+        await sleep(nextDelayMs);
         if (stopped) break;
         try {
-          await tick();
+          const hadOutput = await tick();
           consecutiveFailures = 0;
+          if (hadOutput) {
+            idleBackoff.reset();
+            nextDelayMs = pollIntervalMs;
+          } else {
+            nextDelayMs = idleBackoff.nextIdleDelayMs();
+          }
         } catch {
           consecutiveFailures += 1;
           if (consecutiveFailures >= maxConsecutiveFailures) {
             degraded = true;
             break;
           }
+          nextDelayMs = idleBackoff.nextIdleDelayMs();
         }
       }
     }

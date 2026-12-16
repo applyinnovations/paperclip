@@ -14,6 +14,13 @@ import {
   type SandboxCallbackBridgeBody,
 } from "./sandbox-callback-bridge-body.js";
 import { createBridgeRequestTiming, reportSlowBridgeRequest, withBridgeRequestTiming, type BridgeRequestTiming } from "./sandbox-callback-bridge-timing.js";
+import {
+  createAdaptivePollBackoff,
+  createBridgePollCircuitBreaker,
+  createCancelableSleep,
+  resolveWatchdogSafeMaxIdlePollIntervalMs,
+  type BridgePollFailureOutcome,
+} from "./sandbox-callback-bridge-polling.js";
 import type { BridgeBodyReservation } from "./http2-bridge-server.js";
 
 import {
@@ -877,6 +884,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
   pollIntervalMs?: number | null;
+  maxIdlePollIntervalMs?: number | null;
+  maxConsecutiveTransportErrors?: number | null;
+  maxConsecutivePollFailures?: number | null;
   // Per-iteration timeout for one poll-loop client call (the `listJsonFiles`
   // poll and one `processRequestFile`). On timeout the loop `catch` runs
   // `failPendingRequests`. Defaults to DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
@@ -922,6 +932,20 @@ export async function startSandboxCallbackBridgeWorker(input: {
   const pollIntervalMs = normalizeTimeoutMs(input.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
   const iterationTimeoutMs = normalizeTimeoutMs(input.iterationTimeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS);
   const watchdogTimeoutMs = normalizeTimeoutMs(input.watchdogTimeoutMs, DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS);
+  const maxIdlePollIntervalMs = resolveWatchdogSafeMaxIdlePollIntervalMs({
+    pollIntervalMs,
+    watchdogTimeoutMs,
+    requestedMaxIdlePollIntervalMs: input.maxIdlePollIntervalMs,
+  });
+  const idleBackoff = createAdaptivePollBackoff({
+    baseIntervalMs: pollIntervalMs,
+    maxIntervalMs: maxIdlePollIntervalMs,
+  });
+  const pollCircuitBreaker = createBridgePollCircuitBreaker({
+    maxConsecutiveTransportErrors: input.maxConsecutiveTransportErrors,
+    maxConsecutivePollFailures: input.maxConsecutivePollFailures,
+  });
+  const sleepController = createCancelableSleep();
   const abortedHandlerGraceMs = normalizeTimeoutMs(
     input.abortedHandlerGraceMs,
     DEFAULT_BRIDGE_ABORTED_HANDLER_GRACE_MS,
@@ -1074,6 +1098,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
         clearTimeout(guard.backstopTimer);
         guard.backstopTimer = undefined;
       }
+      if (pollCircuitBreaker.isOpen()) {
+        return;
+      }
       // Write the handler response, bounded by the per-iteration timeout so a
       // hung sandbox channel never strands the caller until its own generic
       // deadline. Retry a transient write failure, exactly like the 504 backstop
@@ -1105,6 +1132,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // can proceed; it re-fences, retries the 504 write, and removes the request
       // file. Await it, so the request file does not linger for the poll loop
       // while the loop still runs.
+      if (pollCircuitBreaker.isOpen()) {
+        return;
+      }
       guard.finalized = false;
       await writeAbortedHandlerBackstop(fileName, guard, lastWriteError);
     };
@@ -1293,7 +1323,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     message: string,
   ) => {
     guard.backstopTimer = undefined;
-    if (guard.finalized) {
+    if (guard.finalized || pollCircuitBreaker.isOpen()) {
       return;
     }
     guard.finalized = true;
@@ -1345,6 +1375,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // fence before the re-arm, because `scheduleAbortedHandlerBackstop` bails on
     // a set fence. The re-arm only re-writes the 504 response; it never re-runs
     // the mutation, so a retry cannot apply the mutation twice.
+    if (pollCircuitBreaker.isOpen()) {
+      return;
+    }
     guard.finalized = false;
     scheduleAbortedHandlerBackstop(fileName, guard, message);
   };
@@ -1539,6 +1572,27 @@ export async function startSandboxCallbackBridgeWorker(input: {
     }
   };
 
+  const abortInFlightWithoutClientCalls = (message: string) => {
+    for (const guard of inFlightRequestGuards.values()) {
+      if (guard.backstopTimer !== undefined) {
+        clearTimeout(guard.backstopTimer);
+        guard.backstopTimer = undefined;
+      }
+      if (guard.claim === "unclaimed") {
+        guard.claim = "abandon";
+      }
+      if (guard.claim === "handler") {
+        guard.controller.abort(new Error(message));
+      }
+    }
+  };
+
+  const stopAfterCircuitBreakerTrip = async (error: unknown, outcome: BridgePollFailureOutcome) => {
+    const message = `${buildWorkerFailureMessage(error)} (${pollCircuitBreaker.formatTripReason(outcome)})`;
+    await surfaceRunError(new Error(message));
+    abortInFlightWithoutClientCalls(message);
+  };
+
   // The timestamp of the last successful loop iteration. The watchdog compares
   // it to the current time. The idle branch and every processed request update
   // it, so steady progress keeps the watchdog re-armed.
@@ -1573,7 +1627,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // per-iteration timeout does not catch. `unref` keeps it from holding the
     // process open. The loop `finally` clears it on every exit.
     const watchdogTimer = setInterval(() => {
-      if (settled || stopping) return;
+      if (settled || stopping || pollCircuitBreaker.isOpen()) return;
       const idleMs = Date.now() - lastSuccessfulIterationAt;
       if (idleMs < watchdogTimeoutMs) return;
       // Fire once per hang period. Re-arm only after the loop advances
@@ -1600,8 +1654,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // sustained outage — it fires after `watchdogTimeoutMs` without a
       // successful iteration and fails the queued requests fast, while this loop
       // keeps probing for recovery.
-      let consecutivePollFailures = 0;
-      let sandboxLost = false;
+      let terminalStop = false;
       while (true) {
         let fileNames: string[];
         try {
@@ -1610,7 +1663,6 @@ export async function startSandboxCallbackBridgeWorker(input: {
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
-          consecutivePollFailures = 0;
         } catch (error) {
           if (stopping) {
             break;
@@ -1622,9 +1674,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await stopAfterSandboxLost(error);
             break;
           }
-          consecutivePollFailures += 1;
-          const message = `${buildWorkerFailureMessage(error)} (transient poll failure ${consecutivePollFailures}; retrying)`;
-          if (consecutivePollFailures === 1) {
+          const outcome = pollCircuitBreaker.recordPollFailure(error);
+          if (outcome.tripped) {
+            await stopAfterCircuitBreakerTrip(error, outcome);
+            break;
+          }
+          const message = `${buildWorkerFailureMessage(error)} (transient poll failure ${outcome.consecutiveFailures}; retrying)`;
+          if (outcome.consecutiveFailures === 1) {
             // Put the first failure of a streak on the run trace; later repeats
             // only warn, so a flapping channel does not spam failed spans.
             await surfaceRunError(new Error(message));
@@ -1632,10 +1688,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
             console.warn(`[paperclip] ${message}`);
           }
           const backoffMs = Math.min(
-            pollIntervalMs * 2 ** consecutivePollFailures,
+            pollIntervalMs * 2 ** outcome.consecutiveFailures,
             MAX_TRANSIENT_ITERATION_BACKOFF_MS,
           );
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          await sleepController.sleep(backoffMs);
+          if (stopping) {
+            break;
+          }
           continue;
         }
         // A file whose attempt is still in flight (or waiting on its 504
@@ -1647,13 +1706,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
         // (including the guard's own backstop and abort timers).
         const actionableFileNames = fileNames.filter((fileName) => !inFlightRequestGuards.has(fileName));
         if (actionableFileNames.length === 0) {
+          pollCircuitBreaker.recordPollSuccess({ idle: true });
           lastSuccessfulIterationAt = Date.now();
           if (stopping) {
             break;
           }
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+          await sleepController.sleep(idleBackoff.nextIdleDelayMs());
           continue;
         }
+        pollCircuitBreaker.recordPollSuccess({ idle: false });
+        idleBackoff.reset();
         for (const fileName of actionableFileNames) {
           if (stopping && Date.now() >= stopDeadline) break;
           inFlight += 1;
@@ -1679,6 +1741,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
             );
+            pollCircuitBreaker.recordRequestSuccess();
             lastSuccessfulIterationAt = Date.now();
             reportSlowBridgeRequest(fileName, requestTiming, iterationTimeoutMs);
           } catch (error) {
@@ -1691,7 +1754,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // request to strand instead.
             if (isSandboxLostError(error)) {
               await stopAfterSandboxLost(error);
-              sandboxLost = true;
+              terminalStop = true;
+              break;
+            }
+            const transportOutcome = pollCircuitBreaker.recordRequestTransportFailure(error);
+            if (transportOutcome.tripped) {
+              await stopAfterCircuitBreakerTrip(error, transportOutcome);
+              terminalStop = true;
               break;
             }
             const message = buildWorkerFailureMessage(error);
@@ -1707,7 +1776,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
             inFlight -= 1;
           }
         }
-        if (sandboxLost) break;
+        if (terminalStop) break;
         lastSuccessfulIterationAt = Date.now();
         if (stopping && Date.now() >= stopDeadline) {
           break;
@@ -1737,6 +1806,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   return {
     stop: async (options = {}) => {
       stopping = true;
+      sleepController.wake();
       const drainMs = normalizeTimeoutMs(options.drainTimeoutMs, DEFAULT_BRIDGE_STOP_TIMEOUT_MS);
       stopDeadline = Date.now() + drainMs;
       if (!settled) {
@@ -1744,6 +1814,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
           settledPromise,
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
         ]);
+      }
+      if (pollCircuitBreaker.isOpen()) {
+        abortInFlightWithoutClientCalls("Bridge worker stopped after circuit breaker tripped.");
+        return;
       }
       await failPendingRequests("Bridge worker stopped before request could be handled.");
     },
