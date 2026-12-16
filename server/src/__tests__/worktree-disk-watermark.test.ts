@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, applyPendingMigrations, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { compactIdleWorktreesUnderPressure, DEFAULT_WORKTREE_DISK_WATERMARK, readWorktreeDiskWatermarkConfig, registerWorktreeDiskWatermarkWork,
@@ -71,9 +71,9 @@ describeDb("worktree disk watermark", () => {
   }
 
   async function workspace(companyId: string, input: { status: string; idleHours: number; agentId?: string | null;
-    cwd?: string; repoUrl?: string; runStatus?: string; workspaceStatus?: string; id?: string }) {
+    projectId?: string | null; cwd?: string; repoUrl?: string; runStatus?: string; workspaceStatus?: string; id?: string }) {
     const at = new Date(Date.now() - input.idleHours * HOUR);
-    const [issue] = await db.insert(issues).values({ companyId, title: `${input.status} work`, status: input.status,
+    const [issue] = await db.insert(issues).values({ companyId, projectId: input.projectId ?? null, title: `${input.status} work`, status: input.status,
       assigneeAgentId: input.agentId ?? null, updatedAt: at, createdAt: at }).returning();
     if (input.runStatus) {
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: input.agentId!, issueId: issue!.id,
@@ -81,7 +81,8 @@ describeDb("worktree disk watermark", () => {
       await db.update(issues).set({ executionRunId: run!.id, updatedAt: at }).where(eq(issues.id, issue!.id));
     }
     const cwd = input.cwd ?? path.join(tmpdir(), `missing-${randomUUID()}`);
-    const [row] = await db.insert(executionWorkspaces).values({ ...(input.id ? { id: input.id } : {}), companyId, sourceIssueId: issue!.id, name: issue!.title,
+    const [row] = await db.insert(executionWorkspaces).values({ ...(input.id ? { id: input.id } : {}), companyId, projectId: input.projectId ?? null,
+      sourceIssueId: issue!.id, name: issue!.title,
       mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree", status: input.workspaceStatus ?? "active",
       cwd, providerRef: cwd, repoUrl: input.repoUrl ?? "https://github.com/example/repo", branchName: "feature", baseRef: "master",
       createdAt: at, updatedAt: at, lastUsedAt: at, openedAt: at }).returning();
@@ -761,5 +762,144 @@ describeDb("worktree disk watermark", () => {
     const swept = await svc.sweep();
     expect(persistWip).not.toHaveBeenCalled();
     expect(swept.skipped.not_linked_worktree).toBe(1);
+  });
+
+  it("pages past a busy project under disk pressure and evicts free projects in the same sweep without burning budget on busy rows", async () => {
+    const c = await company();
+    const [busyProject] = await db.insert(projects).values({ companyId: c.id, name: "Busy Project" }).returning();
+    const [freeProject] = await db.insert(projects).values({ companyId: c.id, name: "Free Project" }).returning();
+    // 5 older worktrees in the busy project, followed by 3 newer worktrees in the free project.
+    // With maxEvictionsPerSweep=3, a single-page LIMIT 3 would only see the busy project and evict 0.
+    const r = await repo();
+    for (let i = 0; i < 5; i += 1) {
+      await workspace(c.id, { status: "done", idleHours: 30 - i, projectId: busyProject!.id, cwd: r.cwd, repoUrl: r.remote });
+    }
+    const freeIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const w = await workspace(c.id, { status: "done", idleHours: 10 - i, projectId: freeProject!.id });
+      freeIds.push(w.workspace.id);
+    }
+    const evictedIds: string[] = [];
+    const expire = vi.fn(async (_db: unknown, row: { id: string }) => {
+      evictedIds.push(row.id);
+      return expired();
+    });
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxEvictionsPerSweep: 3, maxWipPerSweep: 0, idleEvictionMs: 0, wipGraceMs: 0 },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+
+    await withWorkspaceSourceLocks(db, { companyId: c.id, projectIds: [busyProject!.id] }, async () => {
+      const result = await svc.sweep();
+      expect(evictedIds).toEqual(freeIds);
+      expect(result.evicted).toBe(3);
+      // Only 1 probe hit workspace_source_busy for the busy project; the other 4 were skipped via busyProjects.
+      expect(result.skipped.workspace_source_busy).toBe(1);
+    });
+  });
+
+  it("retries a previously busy project in the same pressure sweep once its in-process gate releases during other evictions", async () => {
+    const c = await company();
+    const [busyProject] = await db.insert(projects).values({ companyId: c.id, name: "Transiently Busy" }).returning();
+    const [freeProject] = await db.insert(projects).values({ companyId: c.id, name: "Free Project" }).returning();
+    const r = await repo();
+    const busyA = await workspace(c.id, { status: "done", idleHours: 30, projectId: busyProject!.id, cwd: r.cwd, repoUrl: r.remote });
+    const busyB = await workspace(c.id, { status: "done", idleHours: 29, projectId: busyProject!.id, cwd: r.cwd, repoUrl: r.remote });
+    const free = await workspace(c.id, { status: "done", idleHours: 10, projectId: freeProject!.id });
+
+    let releaseLock!: () => void;
+    let enteredLock!: () => void;
+    const lockEntered = new Promise<void>(resolve => { enteredLock = resolve; });
+    const lockDone = new Promise<void>(resolve => { releaseLock = resolve; });
+    const holder = withWorkspaceSourceLocks(db, { companyId: c.id, projectIds: [busyProject!.id] }, async () => {
+      enteredLock();
+      await lockDone;
+    });
+    await lockEntered;
+
+    const evictedIds: string[] = [];
+    const expire = vi.fn(async (_db: unknown, row: { id: string }) => {
+      evictedIds.push(row.id);
+      if (row.id === free.workspace.id) {
+        releaseLock();
+        await holder;
+      }
+      return expired();
+    });
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxEvictionsPerSweep: 5, maxWipPerSweep: 0, idleEvictionMs: 0, wipGraceMs: 0 },
+      readUsage: async () => usage(85),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+
+    const result = await svc.sweep();
+    expect(evictedIds).toEqual([free.workspace.id, busyA.workspace.id, busyB.workspace.id]);
+    expect(result.evicted).toBe(3);
+  });
+
+  it("completes the fair pass past busy-project worktrees and isolates contention across sweep phases", async () => {
+    const c = await company();
+    const [busyProject] = await db.insert(projects).values({ companyId: c.id, name: "Busy Pass Project" }).returning();
+    const [freeProject] = await db.insert(projects).values({ companyId: c.id, name: "Free Pass Project" }).returning();
+    const r = await repo();
+    // 3 busy-project rows with lower UUIDs before 1 free-project row, with maxWipPerSweep=2.
+    for (let i = 0; i < 3; i += 1) {
+      await workspace(c.id, {
+        status: "done", idleHours: 10, projectId: busyProject!.id, cwd: r.cwd, repoUrl: r.remote,
+        id: `00000000-0000-4000-8000-00000000000${i}`,
+      });
+    }
+    const free = await workspace(c.id, {
+      status: "done", idleHours: 10, projectId: freeProject!.id,
+      id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    });
+    const evictedIds: string[] = [];
+    const expire = vi.fn(async (_db: unknown, row: { id: string }) => {
+      evictedIds.push(row.id);
+      return expired();
+    });
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxWipPerSweep: 2, idleEvictionMs: 1 * HOUR, wipGraceMs: 0 },
+      readUsage: async () => usage(20),
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+
+    await withWorkspaceSourceLocks(db, { companyId: c.id, projectIds: [busyProject!.id] }, async () => {
+      const result = await svc.sweep();
+      // Busy skips must not exhaust maxWipPerSweep=2 before reaching the free row and completing the pass.
+      expect(result.passComplete).toBe(true);
+      expect(evictedIds).toEqual([free.workspace.id]);
+    });
+  });
+
+  it("does not let workspace_source_busy in retryCleanupFailed poison watermark eviction in the same sweep", async () => {
+    const c = await company();
+    const [project] = await db.insert(projects).values({ companyId: c.id, name: "Recovered Project" }).returning();
+    const r = await repo();
+    const w = await workspace(c.id, { status: "done", idleHours: 10, projectId: project!.id, cwd: r.cwd, repoUrl: r.remote });
+    const expire = vi.fn(async (_db: unknown, _row: { id: string }) => expired());
+    const svc = worktreeDiskWatermarkService(db, {
+      config: { ...DEFAULT_WORKTREE_DISK_WATERMARK, path: "/", maxWipPerSweep: 0, idleEvictionMs: 0, wipGraceMs: 0 },
+      readUsage: async () => usage(85),
+      retryCleanupFailed: async () => {
+        // Simulate a brief contention on `project` during cleanup retry that resolves before watermark eviction.
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"managed_project_source:" + c.id + ":" + project!.id}, 0))`);
+          await withWorkspaceSourceLocks(db, { companyId: c.id, projectIds: [project!.id] }, async () => undefined).catch(() => undefined);
+        });
+        return { retried: 1, recovered: 0 };
+      },
+      expire: expire as never,
+      resolveGitAuth: () => async () => null,
+    });
+
+    const result = await svc.sweep();
+    expect(result.evicted).toBe(1);
+    expect(expire).toHaveBeenCalledTimes(1);
+    expect((expire.mock.calls[0]![1] as { id: string }).id).toBe(w.workspace.id);
   });
 });

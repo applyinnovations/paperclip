@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { acquireGitExpirationLocks } from "./git-workspace-expiration-locks.js";
 import { logger } from "../middleware/logger.js";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import { executionWorkspaces, issues, heartbeatRuns, nativeRunFinalizations, environmentLeases,
   workspaceRuntimeServices, issueRecoveryActions, projectWorkspaces, workspaceOperations, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { createIssueGitRemoteAuthProvider } from "./git-credentials.js";
@@ -390,14 +390,13 @@ function managedCheckoutProver(db: Db, workspace: Workspace, auth: GitRemoteAuth
 
 const OPEN_ALIAS_STATUSES = ["active", "idle", "in_review"] as const;
 
-function aliasIdentityMatches(a: Workspace, b: Workspace): boolean {
-  return a.providerType === b.providerType
-    && a.providerRef === b.providerRef
-    && a.strategyType === b.strategyType
-    && a.mode === b.mode
-    && a.projectId === b.projectId
-    && a.repoUrl === b.repoUrl
-    && a.branchName === b.branchName;
+function aliasPathSafe(row: Workspace, targetCwd: string): boolean {
+  return row.providerType !== "plugin"
+    && row.strategyType === "git_worktree"
+    && row.mode === "isolated_workspace"
+    && (row.cwd === targetCwd || row.providerRef === targetCwd)
+    && (row.cwd === null || row.cwd === targetCwd)
+    && (row.providerRef === null || row.providerRef === targetCwd);
 }
 
 function aliasMetadataRetirable(row: Workspace): boolean {
@@ -424,14 +423,18 @@ async function retireSupersededAliasRow(
       AND NOT EXISTS (SELECT 1 FROM relevant_runs WHERE greatest(created_at, started_at, finished_at) > ${idleCutoff.toISOString()}::timestamptz)`
     : sql`EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND id = w.source_issue_id
         AND execution_workspace_id = ${boundWorkspaceId} AND status IN ('done','cancelled'))
-      AND NOT EXISTS (SELECT 1 FROM tree WHERE status NOT IN ('done','cancelled'))`;
+      AND NOT EXISTS (SELECT 1 FROM ${issues} WHERE ${issues.companyId} = w.company_id
+        AND ${issues.id} IN (SELECT id FROM tree) AND ${issueUsesWorkspace(alias)}
+        AND ${issues.status} NOT IN ('done','cancelled'))`;
   const updated = await tx.execute<{ id: string }>(sql`${expirationScope(alias)}
     UPDATE execution_workspaces w SET status = 'archived', closed_at = ${now.toISOString()}::timestamptz,
       updated_at = ${now.toISOString()}::timestamptz, cleanup_reason = 'superseded_git_workspace_alias',
       metadata = coalesce(w.metadata, '{}'::jsonb) || jsonb_build_object('lifecycleGeneration', coalesce((w.metadata->>'lifecycleGeneration')::int, 0) + 1)
     WHERE w.id = ${alias.id} AND w.company_id = ${alias.companyId}
       AND w.status IN ('active', 'idle', 'in_review') AND w.closed_at IS NULL
-      AND date_trunc('milliseconds', w.updated_at) = ${alias.updatedAt.toISOString()}::timestamptz AND w.cwd = ${alias.cwd}
+      AND date_trunc('milliseconds', w.updated_at) = ${alias.updatedAt.toISOString()}::timestamptz
+      AND w.cwd IS NOT DISTINCT FROM ${alias.cwd}
+      AND w.provider_ref IS NOT DISTINCT FROM ${alias.providerRef}
       AND w.metadata IS NOT DISTINCT FROM ${alias.metadata ? JSON.stringify(alias.metadata) : null}::jsonb
       AND ${boundCheck}
       AND NOT EXISTS (SELECT 1 FROM issues WHERE company_id = w.company_id AND (execution_workspace_id = w.id
@@ -452,9 +455,10 @@ async function retireSupersededAliasRow(
 }
 
 // A superseded duplicate row (`active`, `idle`, or `in_review`) can name the
-// exact same checkout still bound to the issue. Retire only unbound same-issue
-// aliases under both lifecycle locks and never run physical cleanup for the
-// alias; the bound workspace owns the checkout and its restore recipe.
+// exact same checkout still owned by another open row. Retire only unbound
+// superseded aliases under both lifecycle locks and never run physical cleanup
+// for the alias; the remaining open row owns the checkout and its restore
+// recipe.
 export async function archiveSupersededAliases(
   tx: Tx,
   workspace: Workspace,
@@ -472,21 +476,23 @@ export async function archiveSupersededAliases(
   if (!boundId) return "none";
 
   if (boundId !== workspace.id) {
-    if (!aliasMetadataRetirable(workspace)) return "none";
-    const [boundRow] = await tx.select().from(executionWorkspaces).where(and(
+    if (!aliasMetadataRetirable(workspace) || !aliasPathSafe(workspace, workspace.cwd)) return "none";
+    // Require another open row to keep owning `workspace.cwd` so retiring this
+    // alias in the database never orphans the physical worktree directory.
+    const [keeper] = await tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
       eq(executionWorkspaces.companyId, workspace.companyId),
-      eq(executionWorkspaces.id, boundId),
+      ne(executionWorkspaces.id, workspace.id),
+      or(eq(executionWorkspaces.cwd, workspace.cwd), eq(executionWorkspaces.providerRef, workspace.cwd)),
+      inArray(executionWorkspaces.status, [...OPEN_ALIAS_STATUSES]),
+      sql`${executionWorkspaces.closedAt} IS NULL`,
     )).limit(1);
-    if (!boundRow || !OPEN_ALIAS_STATUSES.includes(boundRow.status as (typeof OPEN_ALIAS_STATUSES)[number])
-      || boundRow.closedAt || boundRow.cwd !== workspace.cwd || !aliasIdentityMatches(workspace, boundRow)) {
-      return "none";
-    }
-    const archived = await retireSupersededAliasRow(tx, workspace, boundRow.id, now, idleCutoff);
+    if (!keeper) return "none";
+    const archived = await retireSupersededAliasRow(tx, workspace, boundId, now, idleCutoff);
     if (archived) {
       logger.info({
         event: "execution_workspace.superseded_alias_archived",
         executionWorkspaceId: workspace.id,
-        boundExecutionWorkspaceId: boundRow.id,
+        boundExecutionWorkspaceId: boundId,
         companyId: workspace.companyId,
         issueId: workspace.sourceIssueId,
       }, "Archived superseded execution workspace alias");
@@ -496,24 +502,33 @@ export async function archiveSupersededAliases(
   }
 
   const aliases = await tx.select().from(executionWorkspaces).where(and(
-    eq(executionWorkspaces.companyId, workspace.companyId), eq(executionWorkspaces.sourceIssueId, workspace.sourceIssueId),
-    ne(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.cwd, workspace.cwd),
+    eq(executionWorkspaces.companyId, workspace.companyId),
+    ne(executionWorkspaces.id, workspace.id),
+    or(eq(executionWorkspaces.cwd, workspace.cwd), eq(executionWorkspaces.providerRef, workspace.cwd)),
     inArray(executionWorkspaces.status, [...OPEN_ALIAS_STATUSES]),
   ));
   let archivedAny = false;
   for (const alias of aliases) {
-    if (!aliasIdentityMatches(alias, workspace) || !aliasMetadataRetirable(alias)) continue;
+    if (!alias.sourceIssueId || !aliasPathSafe(alias, workspace.cwd) || !aliasMetadataRetirable(alias)) continue;
+    let aliasBoundId: string | null = alias.sourceIssueId === workspace.sourceIssueId ? workspace.id : null;
+    if (!aliasBoundId) {
+      const [aliasIssue] = await tx.select({ executionWorkspaceId: issues.executionWorkspaceId }).from(issues)
+        .where(and(eq(issues.companyId, alias.companyId), eq(issues.id, alias.sourceIssueId)))
+        .limit(1);
+      aliasBoundId = aliasIssue?.executionWorkspaceId ?? null;
+    }
+    if (!aliasBoundId || aliasBoundId === alias.id) continue;
     const [lock] = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${"execution_workspace_lifecycle:" + alias.id}, 0)) as acquired`);
     if (!lock?.acquired) continue;
-    const archived = await retireSupersededAliasRow(tx, alias, workspace.id, now, idleCutoff);
+    const archived = await retireSupersededAliasRow(tx, alias, aliasBoundId, now, idleCutoff);
     if (archived) {
       archivedAny = true;
       logger.info({
         event: "execution_workspace.superseded_alias_archived",
         executionWorkspaceId: alias.id,
-        boundExecutionWorkspaceId: workspace.id,
-        companyId: workspace.companyId,
-        issueId: workspace.sourceIssueId,
+        boundExecutionWorkspaceId: aliasBoundId,
+        companyId: alias.companyId,
+        issueId: alias.sourceIssueId,
       }, "Archived superseded execution workspace alias");
     }
   }

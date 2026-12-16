@@ -34,6 +34,7 @@ import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-r
 import type { environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import { ExecutionWorkspaceReopenFailure } from "../workspace-reopen-failure.js";
+import { outsideWorkspaceSourceScope } from "../workspace-source-lock.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../../modules/run-dispatch/index.js";
@@ -170,13 +171,14 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId)));
     if (!boundIssue) throw new Error("Execution workspace issue is unavailable");
     const actor = { agentId: agent.id, actorType: "agent" };
-    const reopened = await executionWorkspacesSvc.reopenClosedIsolatedExecutionWorkspaceForIssue({
-      workspaceId: existingExecutionWorkspace.id,
+    const workspaceIdToReopen = existingExecutionWorkspace.id;
+    const reopened = await outsideWorkspaceSourceScope(() => executionWorkspacesSvc.reopenClosedIsolatedExecutionWorkspaceForIssue({
+      workspaceId: workspaceIdToReopen,
       issue: boundIssue,
       actor,
       authorizationActor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_jwt", runId: run.id,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
-    });
+    }));
     // APP-3029: an issue-owned binding whose rebuild failed falls back to a fresh workspace below.
     // Refusals (`not_reopenable`) and authorization errors still fail the run.
     if (!reopened.ok && (reopened.code !== "rebuild_failed" || bindingPinnedByRun
@@ -185,9 +187,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     }
     if (!reopened.ok) restorationFailure = reopened.message;
     else if (reopened.reopened) {
-      await executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
-        workspaceId: existingExecutionWorkspace.id, issue: boundIssue, actor, expectedGeneration: reopened.generation,
-      });
+      await outsideWorkspaceSourceScope(() => executionWorkspacesSvc.clearReopenPendingConsumptionForUnconsumedReopen({
+        workspaceId: workspaceIdToReopen, issue: boundIssue, actor, expectedGeneration: reopened.generation,
+      }));
     }
     if (reopened.ok && !reopened.reopened && reopened.detached) {
       const detachedWorkspaceId = existingExecutionWorkspace.id;
