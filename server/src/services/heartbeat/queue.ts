@@ -6,6 +6,7 @@ import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isActiveAgentReviewStage, isFreshIsolatedContinuationWake, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { isActiveAgentExecutionStageParticipant } from "../issue-execution-policy.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -4224,7 +4225,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             && !executionReconciliationWake;
           // A recorded fresh continuation that has no run yet is this task's
           // next run: another system wake is coalesced into it, never a second run.
-          if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id)) {
+          // Once the task was handed to an execution-stage participant, only that
+          // participant's own continuation can own its next run: a former
+          // executor's continuation must not swallow the reviewer's stage wake
+          // or the review sweep's re-dispatch (APP-7475).
+          const stageParticipantWake = isActiveAgentExecutionStageParticipant(issue, agentId);
+          if (systemWake && !executionBlocker && await hasPendingFreshContinuation(tx as unknown as Db, issue.companyId, issue.id,
+            stageParticipantWake ? { ownerAgentId: agentId } : undefined)) {
             await tx.insert(agentWakeupRequests).values({
               ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
               reason: "issue_continuation_pending", payload, status: "skipped",

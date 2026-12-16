@@ -48,6 +48,13 @@ import { nonIdleSlackIssueCondition } from "./slack-conversation-state.js";
 import { activeWakeupRequestStatusCondition } from "./successful-run-handoff-state.js";
 
 const REVIEW_ATTENTION_ISSUE_CHUNK_SIZE = 500;
+/**
+ * How long a new agent execution-stage participant may have no run and no
+ * wake before its review stops counting as covered. Matches the execution
+ * review sweep's dispatch grace (`EXECUTION_REVIEW_DISPATCH_GRACE_MS`), which
+ * re-dispatches that participant (APP-7475).
+ */
+export const AGENT_REVIEW_PARTICIPANT_GRACE_MS = 2 * 60_000;
 const TOOL_ACTION_RESPONSE_PREFIX = "tool-action-response:";
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -473,10 +480,11 @@ export async function listIssueReviewAttentionMap(
       )
     : Promise.resolve([]);
 
-  const companyActiveRunsPromise = runSubPhase("active_runs", async (setAttrs) => {
+  const companyLiveRunsPromise = runSubPhase("active_runs", async (setAttrs) => {
     // Literal active statuses guarantee index scans on `(company_id, status)`
     // under generic prepared plans instead of bitmap-scanning historical runs
-    // by `context_snapshot->>'issueId'`.
+    // by `context_snapshot->>'issueId'`. A scheduled retry is not an active run
+    // path, but it still keeps an agent stage participant live (APP-7475).
     const rows = await dbOrTx
       .select({
         id: heartbeatRuns.id,
@@ -490,7 +498,7 @@ export async function listIssueReviewAttentionMap(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          sql`${heartbeatRuns.status} IN ('queued', 'running')`,
+          sql`${heartbeatRuns.status} IN ('queued', 'running', 'scheduled_retry')`,
         ),
       );
     setAttrs({
@@ -501,6 +509,9 @@ export async function listIssueReviewAttentionMap(
     });
     return rows;
   });
+
+  const companyActiveRunsPromise = companyLiveRunsPromise.then((rows) =>
+    rows.filter((row) => row.status !== "scheduled_retry"));
 
   const companyActiveWakesPromise = runSubPhase("wakes", async (setAttrs) => {
     // Scans the small partial index `agent_wakeup_requests_company_active_issue_idx`
@@ -829,6 +840,10 @@ export async function listIssueReviewAttentionMap(
       : Promise.resolve([]),
   ]);
 
+  // Settled with `companyActiveRunRows` above.
+  const scheduledRetryParticipantKeys = new Set((await companyLiveRunsPromise)
+    .filter((row) => row.status === "scheduled_retry" && row.issueId !== null)
+    .map((row) => `${row.issueId}:${row.agentId}`));
   const activeRunRows = companyActiveRunRows.filter(
     (row) => row.issueId !== null && reviewIdSet.has(row.issueId),
   );
@@ -910,6 +925,7 @@ export async function listIssueReviewAttentionMap(
       ]),
     );
 
+    const classifiedAtMs = Date.now();
     // One index of the agents and paths for every review of the request.
     const reviewPathsOf = createIssueReviewPathClassifier(livenessInput);
     for (const [reviewIndex, issue] of reviewIssues.entries()) {
@@ -962,14 +978,43 @@ export async function listIssueReviewAttentionMap(
         };
       });
 
-      if (paths.length > 0) {
+      // An agent participant is a path only while it has a run or a wake on
+      // the task. Without either it will never act, however long the review
+      // waits, so past the hand-off grace it is not a maintained path; the
+      // execution review sweep re-dispatches it (APP-7475).
+      const idleParticipantIndex = pathFacts.findIndex((path) =>
+        path.kind === "execution_participant" &&
+        Boolean(path.agentId) &&
+        !scheduledRetryParticipantKeys.has(`${issue.id}:${path.agentId}`) &&
+        !pathFacts.some((other) =>
+          (other.kind === "active_run" || other.kind === "queued_wake") &&
+          other.agentId === path.agentId));
+      const idleParticipant =
+        idleParticipantIndex >= 0 &&
+        classifiedAtMs - issue.updatedAt.getTime() >= AGENT_REVIEW_PARTICIPANT_GRACE_MS
+          ? paths[idleParticipantIndex]!
+          : null;
+      const coveringPaths = idleParticipant
+        ? paths.filter((_path, index) => index !== idleParticipantIndex)
+        : paths;
+
+      if (idleParticipant && coveringPaths.length === 0) {
+        result.set(issue.id, {
+          state: "stalled",
+          paths,
+          reason: `${idleParticipant.responder ?? "The agent participant"} owns the pending execution stage but has no active run or queued wake.`,
+        });
+        continue;
+      }
+
+      if (coveringPaths.length > 0) {
         result.set(issue.id, {
           state: "covered",
-          paths,
+          paths: coveringPaths,
           reason:
-            paths.length === 1
+            coveringPaths.length === 1
               ? "Review has a maintained action path."
-              : `Review has ${paths.length} maintained action paths.`,
+              : `Review has ${coveringPaths.length} maintained action paths.`,
         });
         continue;
       }

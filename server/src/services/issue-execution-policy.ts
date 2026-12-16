@@ -2213,6 +2213,26 @@ export function applyIssueMonitorPolicyTransition(input: TransitionInput): Trans
 }
 
 /**
+ * True when an issue is in `in_review` and `agentId` is both the assignee and
+ * the current agent participant of its pending execution stage (review or
+ * approval). That participant owns the task's next run (APP-7475).
+ */
+export function isActiveAgentExecutionStageParticipant(
+  issue: Pick<IssueLike, "status" | "assigneeAgentId" | "assigneeUserId" | "executionState">,
+  agentId: string | null | undefined,
+): boolean {
+  if (issue.status !== "in_review" || !agentId || issue.assigneeUserId || issue.assigneeAgentId !== agentId) {
+    return false;
+  }
+  const state = parseIssueExecutionState(issue.executionState);
+  return (
+    state?.status === "pending" &&
+    state.currentParticipant?.type === "agent" &&
+    state.currentParticipant.agentId === agentId
+  );
+}
+
+/**
  * True when an issue is in `in_review` and its active pending execution stage
  * is a read-only `review` stage owned by `agentId`. Unlike an implementation
  * task parked in `in_review` waiting on a human reviewer, an interrupted or

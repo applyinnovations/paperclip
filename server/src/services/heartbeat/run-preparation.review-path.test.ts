@@ -53,4 +53,11 @@ describe("review-path recovery prompt delivery", () => {
     const legacy = await buildWake({ issueId: issueSummary.id, wakeReason: "issue_disposition_repair", legacyDispositionEpisode: { fingerprint: "episode-1" }, dispositionRepairAttempt: 2, dispositionRepairMaxAttempts: 5, retryOfRunId: "legacy-source", dispositionRepairInstruction: "Save the requested task disposition." });
     expect(legacy?.dispositionRepair).toEqual({ attempt: 2, maxAttempts: 5, sourceRunId: "legacy-source", instruction: "Save the requested task disposition." });
   });
+
+  it("leaves an idle agent execution-stage participant to the execution review sweep (APP-7475)", () => {
+    const decision = decideIssueReviewPathRecovery({ issueId: issueSummary.id, sourceRunId: "source-run", assigneeAgentId: "reviewer-1",
+      contextSnapshot: {}, existingWake: false, reviewAttention: { state: "stalled", reason: "Reviewer owns the pending execution stage but has no active run or queued wake.",
+        paths: [{ kind: "execution_participant", label: "Execution review participant", responder: "Reviewer", since: null, ref: "reviewer-1" }] } });
+    expect(decision).toEqual({ kind: "skip", reason: "execution review sweep re-dispatches the idle stage participant" });
+  });
 });

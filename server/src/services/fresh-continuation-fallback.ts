@@ -1064,10 +1064,18 @@ export async function settleCoalescedFreshContinuationHolds(db: Db, input: { com
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'coalesced'`));
 }
 
-export async function hasPendingFreshContinuation(db: Db, companyId: string, issueId: string) {
+/**
+ * Whether a recorded fresh continuation still owns this task's next run.
+ * `ownerAgentId` limits the check to continuations returned to that agent: a
+ * former executor's continuation does not own the next run of the agent the
+ * task was since handed to as its execution-stage participant (APP-7475).
+ */
+export async function hasPendingFreshContinuation(db: Db, companyId: string, issueId: string,
+  opts?: { ownerAgentId?: string }) {
   const [row] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     eq(issueRecoveryActions.status, "resolved"),
+    opts?.ownerAgentId ? eq(issueRecoveryActions.returnOwnerAgentId, opts.ownerAgentId) : undefined,
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`)).limit(1);
   if (!row) return false;

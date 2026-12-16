@@ -204,6 +204,13 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
   await insertChunks(approvalRows, chunk => db.insert(issueApprovals).values(chunk.map(row => ({
     companyId, issueId: row.issueId, approvalId: row.id,
   }))));
+  // The agent participant of a handed-off review stage has its stage wake. A
+  // participant with neither a run nor a wake past the hand-off grace is a
+  // stalled review (APP-7475; see issue-review-attention.test.ts).
+  await insertChunks(reviewsOf(5), chunk => db.insert(agentWakeupRequests).values(chunk.map(review => ({
+    companyId, agentId: String((review.executionState as { currentParticipant: { agentId: string } }).currentParticipant.agentId),
+    source: "automation", reason: "execution_review_requested", status: "queued", payload: { issueId: review.id },
+  }))));
   await insertChunks(reviewsOf(11), chunk => db.insert(agentWakeupRequests).values(chunk.map(review => ({
     companyId, agentId: review.assigneeAgentId!, source: "automation", reason: "issue_commented", status: "queued",
     payload: { issueId: review.id },
@@ -242,7 +249,7 @@ export async function seedReviewAttentionFixture(db: Db, options: ReviewAttentio
   // What the fixture is built to produce, stated without the classification:
   // the kinds of the paths that cover each review, or why it is stalled.
   const kindsByVariant: Record<number, string[]> = {
-    4: ["human_reviewer"], 5: ["execution_participant"], 7: ["execution_participant"], 8: ["monitor"],
+    4: ["human_reviewer"], 5: ["execution_participant", "queued_wake"], 7: ["execution_participant"], 8: ["monitor"],
     9: ["interaction"], 10: ["approval"], 11: ["queued_wake"], 12: ["active_run"], 13: ["recovery"],
     15: externalWaits.length > 0 ? ["external_response"] : [],
   };
