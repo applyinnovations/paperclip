@@ -16,7 +16,7 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
-import { queuedRunDispatchFacts } from "./queued-run-line.js";
+import { listUnblockerIssueIds, queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
@@ -655,6 +655,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
   }
 
+  async function listQueuedRunUnblockerIssueIds(
+    companyId: string,
+    queuedRuns: Array<Pick<HeartbeatRun, "contextSnapshot">>,
+  ) {
+    const issueIds = [
+      ...new Set(
+        queuedRuns
+          .map((run) =>
+            readNonEmptyString(parseObject(run.contextSnapshot).issueId),
+          )
+          .filter((issueId): issueId is string => Boolean(issueId)),
+      ),
+    ];
+    if (issueIds.length === 0) return new Set<string>();
+    return listUnblockerIssueIds(db, companyId, issueIds);
+  }
+
   async function countRunningRunsForAgent(agentId: string) {
     const [{ count }] = await db
       .select({ count: sql<number>`count(*)` })
@@ -1053,6 +1070,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
     slots?: { full: boolean },
+    queuePriorityReason?: "unblocker",
   ) {
     if (run.status !== "queued") return run;
     // Every start path ends here (dispatch passes, executeRun of a queued run,
@@ -1516,6 +1534,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw error;
       });
     }
+    const mergeQueuePriorityReasonSql = (reason: "unblocker") =>
+      sql`(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object' then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) || ${JSON.stringify({ queuePriorityReason: reason })}::jsonb`;
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
     if (
@@ -1709,6 +1729,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   .set({
                     status: "running",
                     runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType } })}::jsonb`,
+                    ...(queuePriorityReason ? { contextSnapshot: mergeQueuePriorityReasonSql(queuePriorityReason) } : {}),
                     ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
@@ -1815,6 +1836,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   updatedAt: claimedAt,
                 })
                 .where(eq(agentWakeupRequests.id, wake.id));
+              const nextContextSnapshot = withQueuedCommentIdsInRunContext(
+                lockedRun.contextSnapshot,
+                liveIds,
+              );
               const [claimedRun] = await tx
                 .update(heartbeatRuns)
                 .set({
@@ -1823,10 +1848,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ...legacyControllerClaim(run.runtimeMode),
                   responsibleUserId,
                   startedAt: lockedRun.startedAt ?? claimedAt,
-                  contextSnapshot: withQueuedCommentIdsInRunContext(
-                    lockedRun.contextSnapshot,
-                    liveIds,
-                  ),
+                  contextSnapshot: queuePriorityReason
+                    ? { ...nextContextSnapshot, queuePriorityReason }
+                    : nextContextSnapshot,
                   updatedAt: claimedAt,
                 })
                 .where(
@@ -1892,6 +1916,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           const claimValues = {
             status: "running",
             runnerProfileJson: sql`(case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object' then ${heartbeatRuns.runnerProfileJson} else '{}'::jsonb end) || ${JSON.stringify({ adapterDispatch: { adapterType: agent.adapterType } })}::jsonb`,
+            ...(queuePriorityReason ? { contextSnapshot: mergeQueuePriorityReasonSql(queuePriorityReason) } : {}),
             ...legacyControllerClaim(run.runtimeMode),
             responsibleUserId,
             startedAt: run.startedAt ?? claimedAt,
@@ -1942,6 +1967,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           throw error;
         });
     if (!claimed) return null;
+
+    if (queuePriorityReason) {
+      logger.info(
+        {
+          runId: claimed.id,
+          agentId: claimed.agentId,
+          companyId: claimed.companyId,
+          issueId,
+          queuePriorityReason,
+          queuedForMs: Math.max(0, claimedAt.getTime() - claimed.createdAt.getTime()),
+        },
+        "claimQueuedRun: claimed unblocker run ahead of older queued work",
+      );
+    }
 
     // The claim transaction has committed: this run is `running` and the issue
     // execution lock is bound when this agent owns the issue. Everything below
@@ -2605,6 +2644,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     agent: typeof agents.$inferSelect,
     queuedRuns: QueuedRunCandidate[],
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>,
+    unblockerIssueIds: ReadonlySet<string>,
     issueById: Map<string, { status: string; priority: string | null; updatedAt: Date; executionRunId: string | null;
       createdByUserId: string | null }>,
   ) {
@@ -2612,7 +2652,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     pruneDeclinedAgedClaims(now);
     const runById = new Map(queuedRuns.map(run => [run.id, run]));
     const { facts, dispatchInput, personOriginChecked } = await queuedRunDispatchFacts(db, {
-      agent, queuedRuns, dependencyReadiness, issueById, now,
+      agent, queuedRuns, dependencyReadiness, unblockerIssueIds, issueById, now,
       shareDeferred: runId => declinedAgedClaimAt.has(runId) || claimBackedOff(runId, now, queuedRunTaskStamp(runById.get(runId)!, issueById)) });
     const dispatcher = createQueuedRunDispatcher(facts, dispatchInput);
     const byRun = new Map(facts.map(entry => [entry.run, entry]));
@@ -2624,6 +2664,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return Boolean(entry && queuedRunDispatchClass(entry, now) === "person" && isPersonRequestedRun(entry));
       },
       personOrigin: (run: QueuedRunCandidate) => personOriginChecked ? byRun.get(run)?.requestedByUser ?? false : undefined,
+      queuePriorityReason: (run: QueuedRunCandidate, claimedIds: ReadonlySet<string>): "unblocker" | undefined => {
+        const entry = byRun.get(run);
+        if (!entry || !entry.isUnblocker || entry.readinessRank >= 3) return undefined;
+        const bypassedOlderWork = facts.some(
+          (other) =>
+            other.run.id !== run.id &&
+            !claimedIds.has(other.run.id) &&
+            other.readinessRank < 3 &&
+            other.createdAt.getTime() < entry.createdAt.getTime(),
+        );
+        return bypassedOlderWork ? "unblocker" : undefined;
+      },
     };
   }
 
@@ -2705,7 +2757,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
-      const dependencyReadiness = await listQueuedRunDependencyReadiness(agent.companyId, queuedRuns);
+      const [dependencyReadiness, unblockerIssueIds] = await Promise.all([
+        listQueuedRunDependencyReadiness(agent.companyId, queuedRuns),
+        listQueuedRunUnblockerIssueIds(agent.companyId, queuedRuns),
+      ]);
       const queuedIssueIds = [...new Set(queuedRuns.flatMap((run) => {
         const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
         return issueId ? [issueId] : [];
@@ -2717,9 +2772,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         : [];
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
-      const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, unblockerIssueIds, issueById);
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+      const claimedRunIds = new Set<string>();
       const slots = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
@@ -2747,9 +2803,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await start.release();
           continue;
         }
+        const queuePriorityReason = dispatcher.queuePriorityReason(candidate, claimedRunIds);
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
+          claimed = await claimQueuedRun(
+            queuedRun,
+            companyAgents,
+            deferredPostCommitEffects,
+            deferredCancellations,
+            slots,
+            queuePriorityReason,
+          );
         } catch (err) {
           await start.release();
           if (isPermanentClaimRejection(err)) {
@@ -2786,6 +2850,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         claimedRuns.push(claimed);
+        claimedRunIds.add(claimed.id);
         dispatcher.claimed(candidate);
         declinedAgedClaimAt.delete(candidate.id);
         claimBackoffs.delete(candidate.id);

@@ -763,3 +763,56 @@ describe("bounded 6h cross-priority anti-starvation share (APP-7366)", () => {
     expect(counters.startsSinceCrossPriorityAged).toBe(0);
   });
 });
+
+describe("unblocker-first heartbeat queue dispatch", () => {
+  it("ranks a ready unblocker ahead of every non-unblocker, even in_progress, higher-priority, person-requested, or share-due runs", () => {
+    const olderInProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(300) });
+    const criticalNormal = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 0, createdAt: minutesAgo(120) });
+    const personNormal = run({ wakeReason: "task_retry", requestedByUser: true, readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(90) });
+    const agedRecovery = run({ wakeReason: "issue_continuation_needed", readinessRank: 0, priorityRank: 3, createdAt: minutesAgo(240), sourceEndedAt: minutesAgo(245) });
+    const agedLow = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 3, createdAt: minutesAgo(8 * 60) });
+    const newerUnblocker = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 2, createdAt: minutesAgo(1), isUnblocker: true });
+
+    const queue = [olderInProgress, criticalNormal, personNormal, agedRecovery, agedLow, newerUnblocker];
+    const input = {
+      now,
+      startsSinceRecovery: RECOVERY_DISPATCH_SHARE - 1,
+      startsSinceOldest: OLDEST_DISPATCH_SHARE - 1,
+      startsSinceCrossPriorityAged: CROSS_PRIORITY_DISPATCH_SHARE - 1,
+    };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(ordered[0]).toBe(newerUnblocker);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+  });
+
+  it("keeps existing order among ready unblockers (priority, class, in_progress before todo, then createdAt)", () => {
+    const olderTodoHigh = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 1, createdAt: minutesAgo(30), isUnblocker: true });
+    const newerInProgressHigh = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(5), isUnblocker: true });
+    const olderInProgressHigh = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 1, createdAt: minutesAgo(20), isUnblocker: true });
+    const criticalTodo = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 0, createdAt: minutesAgo(1), isUnblocker: true });
+    const normalCriticalInProgress = run({ wakeReason: "issue_assigned", readinessRank: 0, priorityRank: 0, createdAt: minutesAgo(60) });
+
+    const queue = [normalCriticalInProgress, olderTodoHigh, newerInProgressHigh, olderInProgressHigh, criticalTodo];
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(ordered.map(entry => entry.id)).toEqual([
+      criticalTodo.id,
+      olderInProgressHigh.id,
+      newerInProgressHigh.id,
+      olderTodoHigh.id,
+      normalCriticalInProgress.id,
+    ]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+  });
+
+  it("keeps dependency-blocked unblockers last, behind ready non-unblockers", () => {
+    const blockedUnblocker = run({ wakeReason: "issue_assigned", readinessRank: 3, priorityRank: 0, createdAt: minutesAgo(60), isUnblocker: true });
+    const readyNormal = run({ wakeReason: "issue_assigned", readinessRank: 1, priorityRank: 3, createdAt: minutesAgo(1) });
+
+    const queue = [blockedUnblocker, readyNormal];
+    const input = { now, startsSinceRecovery: 0, startsSinceOldest: 0 };
+    const ordered = orderQueuedRunsForDispatch(queue, input);
+    expect(ordered.map(entry => entry.id)).toEqual([readyNormal.id, blockedUnblocker.id]);
+    expect(queuedRunDispatchLine(queue, input)).toEqual(ordered);
+  });
+});

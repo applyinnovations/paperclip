@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatActions, chatCompletionDeliveries, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, toolApplications, toolConnections } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatActions, chatCompletionDeliveries, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatMessageLinks, chatPublications, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -25,6 +25,7 @@ import { logger } from "../../middleware/logger.js";
 import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtures.js";
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
+import { listIssueDependencyReadinessMap } from "../issues.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, readChatControlRecoveryStop } from "../chat-control-recovery-stop.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
 
@@ -2156,6 +2157,187 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  async function twoSlotQueueFixture() {
+    const [company] = await db.insert(companies).values({ name: "Unblocker Queue", issuePrefix: "UQ" }).returning();
+    const [agent] = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Engineer",
+      role: "engineer",
+      status: "running",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 2 } },
+    }).returning();
+    const runningRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
+    for (let slot = 0; slot < 2; slot += 1) {
+      const [slotIssue] = await db.insert(issues).values({
+        companyId: company.id,
+        title: `Active slot ${slot}`,
+        status: "in_progress",
+        priority: "high",
+        assigneeAgentId: agent.id,
+      }).returning();
+      const [slotRun] = await db.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: agent.id,
+        status: "running",
+        invocationSource: "assignment",
+        responsibleUserId: "queue-test-user",
+        issueId: slotIssue.id,
+        startedAt: new Date(Date.now() - (60 - slot) * 60_000),
+        createdAt: new Date(Date.now() - (60 - slot) * 60_000),
+        contextSnapshot: { issueId: slotIssue.id, wakeReason: "issue_assigned" },
+      }).returning();
+      runningRuns.push(slotRun);
+    }
+    const queueIssueRun = async (input: {
+      title: string;
+      status?: "todo" | "in_progress" | "blocked";
+      priority?: "critical" | "high" | "medium" | "low";
+      createdMsAgo: number;
+    }) => {
+      const [issue] = await db.insert(issues).values({
+        companyId: company.id,
+        title: input.title,
+        status: input.status ?? "todo",
+        priority: input.priority ?? "high",
+        assigneeAgentId: agent.id,
+      }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId: company.id,
+        agentId: agent.id,
+        source: "assignment",
+        reason: "issue_assigned",
+        status: "queued",
+      }).returning();
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: agent.id,
+        status: "queued",
+        invocationSource: "assignment",
+        wakeupRequestId: wake.id,
+        responsibleUserId: "queue-test-user",
+        issueId: issue.id,
+        createdAt: new Date(Date.now() - input.createdMsAgo),
+        contextSnapshot: { issueId: issue.id, wakeReason: "issue_assigned" },
+      }).returning();
+      return { issue, run };
+    };
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    deps.issuesSvc.listDependencyReadiness.mockImplementation((companyId, issueIds) =>
+      listIssueDependencyReadinessMap(db, companyId, issueIds));
+    const queue = createHeartbeatQueue(db, deps);
+    const freeOneSlot = async () => {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runningRuns[0]!.id));
+    };
+    return { company, agent, deps, queue, queueIssueRun, freeOneSlot };
+  }
+
+  it("starts a newer unblocker ahead of an older normal run when one of two slots frees and records queuePriorityReason", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older in-progress normal task", status: "in_progress", priority: "high", createdMsAgo: 30_000 });
+    const newerUnblocker = await f.queueIssueRun({ title: "Newer unblocker task", status: "todo", priority: "high", createdMsAgo: 5_000 });
+    const [blockedDependent] = await db.insert(issues).values({
+      companyId: f.company.id,
+      title: "Waiting on unblocker",
+      status: "blocked",
+      priority: "medium",
+    }).returning();
+    await db.insert(issueRelations).values({
+      companyId: f.company.id,
+      issueId: newerUnblocker.issue.id,
+      relatedIssueId: blockedDependent.id,
+      type: "blocks",
+    });
+
+    // Both slots are still busy, so nothing starts yet.
+    expect(await f.queue.startNextQueuedRunForAgent(f.agent.id)).toEqual([]);
+
+    await f.freeOneSlot();
+    const infoSpy = vi.spyOn(logger, "info");
+    try {
+      const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+      expect(claimed.map(run => run.id)).toEqual([newerUnblocker.run.id]);
+      expect(claimed[0]!.contextSnapshot).toMatchObject({ queuePriorityReason: "unblocker" });
+      expect(infoSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId: newerUnblocker.run.id,
+          issueId: newerUnblocker.issue.id,
+          queuePriorityReason: "unblocker",
+        }),
+        expect.stringContaining("unblocker"),
+      );
+    } finally {
+      infoSpy.mockRestore();
+    }
+
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(newerUnblocker.run.id);
+    const [persistedUnblocker] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, newerUnblocker.run.id));
+    expect(persistedUnblocker!.contextSnapshot).toMatchObject({ queuePriorityReason: "unblocker" });
+    const [persistedNormal] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, olderNormal.run.id));
+    expect(persistedNormal!.status).toBe("queued");
+  });
+
+  it("fills a freed slot with normal work when no unblocker is queued so no slot sits idle", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older normal task", status: "todo", priority: "medium", createdMsAgo: 20_000 });
+    const newerNormal = await f.queueIssueRun({ title: "Newer normal task", status: "todo", priority: "medium", createdMsAgo: 5_000 });
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([olderNormal.run.id]);
+    expect(claimed[0]!.contextSnapshot).not.toHaveProperty("queuePriorityReason");
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(olderNormal.run.id);
+    const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, newerNormal.run.id));
+    expect(stillQueued!.status).toBe("queued");
+  });
+
+  it("does not treat an issue whose only blocks targets are done or cancelled as an unblocker", async () => {
+    const f = await twoSlotQueueFixture();
+    const olderNormal = await f.queueIssueRun({ title: "Older normal task", status: "todo", priority: "high", createdMsAgo: 30_000 });
+    const closedLinksOnly = await f.queueIssueRun({ title: "Closed-links task", status: "todo", priority: "high", createdMsAgo: 5_000 });
+    const [doneDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Done dependent", status: "done", priority: "medium",
+    }).returning();
+    const [cancelledDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Cancelled dependent", status: "cancelled", priority: "medium",
+    }).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.company.id, issueId: closedLinksOnly.issue.id, relatedIssueId: doneDependent.id, type: "blocks" },
+      { companyId: f.company.id, issueId: closedLinksOnly.issue.id, relatedIssueId: cancelledDependent.id, type: "blocks" },
+    ]);
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([olderNormal.run.id]);
+    expect(claimed[0]!.contextSnapshot).not.toHaveProperty("queuePriorityReason");
+    const [stillQueued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, closedLinksOnly.run.id));
+    expect(stillQueued!.status).toBe("queued");
+  });
+
+  it("keeps an unblocker whose own dependencies are unresolved behind ready normal work", async () => {
+    const f = await twoSlotQueueFixture();
+    const readyNormal = await f.queueIssueRun({ title: "Ready normal task", status: "todo", priority: "low", createdMsAgo: 5_000 });
+    const blockedUnblocker = await f.queueIssueRun({ title: "Blocked unblocker task", status: "blocked", priority: "critical", createdMsAgo: 30_000 });
+    const [upstreamBlocker] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Upstream blocker", status: "in_progress", priority: "critical",
+    }).returning();
+    const [downstreamDependent] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Downstream dependent", status: "blocked", priority: "high",
+    }).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.company.id, issueId: upstreamBlocker.id, relatedIssueId: blockedUnblocker.issue.id, type: "blocks" },
+      { companyId: f.company.id, issueId: blockedUnblocker.issue.id, relatedIssueId: downstreamDependent.id, type: "blocks" },
+    ]);
+
+    await f.freeOneSlot();
+    const claimed = await f.queue.startNextQueuedRunForAgent(f.agent.id);
+    expect(claimed.map(run => run.id)).toEqual([readyNormal.run.id]);
+    expect(f.deps.executeRun).toHaveBeenCalledExactlyOnceWith(readyNormal.run.id);
   });
 });
 
