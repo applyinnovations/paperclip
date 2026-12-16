@@ -95,6 +95,15 @@ vi.mock("../services/workspace-runtime.js", async (importActual) => {
   };
 });
 
+const mockManagerAuthz = vi.hoisted(() => ({
+  assertCanReconcileExecutionWorkspaceAsManager: vi.fn(),
+}));
+
+vi.mock("../routes/workspace-runtime-service-authz.js", async (importActual) => ({
+  ...await importActual<typeof import("../routes/workspace-runtime-service-authz.js")>(),
+  assertCanReconcileExecutionWorkspaceAsManager: mockManagerAuthz.assertCanReconcileExecutionWorkspaceAsManager,
+}));
+
 function createApp(actor: Record<string, unknown> = {
   type: "board",
   userId: "local-board",
@@ -116,6 +125,10 @@ function createApp(actor: Record<string, unknown> = {
 describe("execution workspace routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockManagerAuthz.assertCanReconcileExecutionWorkspaceAsManager.mockImplementation(async () => {
+      const { forbidden } = await import("../errors.js");
+      throw forbidden("Only the Board or a manager of this workspace's assignee can reconcile or rebind it");
+    });
     mockAccessService.decide.mockResolvedValue({
       allowed: true,
       action: "company_scope:read",
@@ -243,7 +256,7 @@ describe("execution workspace routes", () => {
     ["forward", { mode: "forward" }],
     ["override", { mode: "override", reason: "operator break-glass" }],
     ["quarantine_restore", { mode: "quarantine_restore", reason: "rescue dirty branch" }],
-  ])("rejects agent actors for %s branch reconciliation", async (_mode, body) => {
+  ])("rejects non-manager agent actors for %s branch reconciliation", async (_mode, body) => {
     mockExecutionWorkspaceService.getById.mockResolvedValue({
       id: "workspace-1",
       companyId: "company-1",
@@ -261,6 +274,60 @@ describe("execution workspace routes", () => {
       .send(body);
 
     expect(res.status).toBe(403);
+    expect(mockExecutionWorkspaceService.reconcileExecutionWorkspaceBranch).not.toHaveBeenCalled();
+    expect(mockLogActivity).not.toHaveBeenCalled();
+  });
+
+  it("lets a manager agent reconcile a workspace and records its provenance", async () => {
+    const agentActor = { type: "agent", agentId: "cto-1", companyId: "company-1", source: "agent_jwt", runId: "run-9" };
+    mockExecutionWorkspaceService.getById.mockResolvedValue({ id: "workspace-1", companyId: "company-1", sourceIssueId: "issue-1" });
+    mockManagerAuthz.assertCanReconcileExecutionWorkspaceAsManager.mockResolvedValue({
+      actorType: "agent", agentId: "cto-1", runId: "run-9", issueId: null });
+    mockExecutionWorkspaceService.reconcileExecutionWorkspaceBranch.mockResolvedValue({
+      workspace: { id: "workspace-1", companyId: "company-1", sourceIssueId: "issue-1", branchName: "feature/current" },
+      inspection: { fingerprint: "fp", worktreePath: "/tmp/worktree", repoRoot: "/tmp/repo", fromBranch: "feature/recorded",
+        toBranch: "feature/current", fromSha: "1111111", toSha: "2222222", ancestryVerdict: "ancestor",
+        cleanliness: "clean", statusEntryCount: 0, plainLanguageReason: "forward" },
+      recoveryAction: null, auditCommentId: null, rescueRef: null, restoredSourceIssue: null, sourceIssueStatusChanged: false,
+    });
+
+    const res = await request(createApp(agentActor))
+      .post("/api/execution-workspaces/workspace-1/reconcile-branch")
+      .send({ mode: "forward" });
+
+    expect(res.status).toBe(200);
+    expect(mockManagerAuthz.assertCanReconcileExecutionWorkspaceAsManager).toHaveBeenCalledWith(expect.anything(),
+      expect.anything(), { companyId: "company-1", executionWorkspaceId: "workspace-1", sourceIssueId: "issue-1" });
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "runtime:manage" }));
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "execution_workspace.branch_reconciled",
+      actorType: "agent",
+      agentId: "cto-1",
+      runId: "run-9",
+      details: expect.objectContaining({
+        oldWorkspaceId: "workspace-1",
+        newWorkspaceId: "workspace-1",
+        safetyVerdict: "no_local_delta_discarded",
+        actor: expect.objectContaining({ type: "agent", agentId: "cto-1", runId: "run-9" }),
+      }),
+    }));
+  });
+
+  it("keeps override reconciliation and workspace login handoff Board-only for manager agents", async () => {
+    const agentActor = { type: "agent", agentId: "cto-1", companyId: "company-1", source: "agent_jwt", runId: "run-9" };
+    mockExecutionWorkspaceService.getById.mockResolvedValue({ id: "workspace-1", companyId: "company-1", sourceIssueId: "issue-1" });
+    mockManagerAuthz.assertCanReconcileExecutionWorkspaceAsManager.mockResolvedValue({
+      actorType: "agent", agentId: "cto-1", runId: "run-9", issueId: null });
+
+    const override = await request(createApp(agentActor))
+      .post("/api/execution-workspaces/workspace-1/reconcile-branch")
+      .send({ mode: "override", reason: "manager override" });
+    const handoff = await request(createApp(agentActor))
+      .post("/api/execution-workspaces/workspace-1/login-handoff")
+      .send({});
+
+    expect(override.status).toBe(403);
+    expect(handoff.status).toBe(403);
     expect(mockExecutionWorkspaceService.reconcileExecutionWorkspaceBranch).not.toHaveBeenCalled();
     expect(mockLogActivity).not.toHaveBeenCalled();
   });

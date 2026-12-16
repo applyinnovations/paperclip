@@ -56,7 +56,7 @@ import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectExecutionWorkspaceCommandPaths,
 } from "./workspace-command-authz.js";
-import { assertCanManageExecutionWorkspaceRuntimeServices } from "./workspace-runtime-service-authz.js";
+import { assertCanManageExecutionWorkspaceRuntimeServices, assertCanReconcileExecutionWorkspaceAsManager } from "./workspace-runtime-service-authz.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -68,7 +68,7 @@ import {
   issueWorkspaceLoginHandoff,
   workspaceLoginHandoffFailureStatus,
 } from "../services/workspace-login-handoff-issuer.js";
-import { conflict, unprocessable } from "../errors.js";
+import { conflict, forbidden, unprocessable } from "../errors.js";
 import { logWakeError } from "../services/deferred-execution-wait.js";
 import {
   cleanupArchivedIsolatedTaskDirectory,
@@ -1115,7 +1115,21 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Execution workspace not found");
     if (!existing) return;
     if (!(await assertWorkspacePrivacy(req, res, existing.id))) return;
-    assertBoard(req);
+    // The Board, or a manager agent (APP-7450). An agent may only use the
+    // modes that discard no local delta: `forward` keeps the recorded branch's
+    // history and `quarantine_restore` preserves dirty work on a rescue ref.
+    if (req.actor.type === "agent") {
+      if (req.body.mode === "override") {
+        throw forbidden("Override branch reconciliation can abandon the recorded branch's commits, so only the Board can request it");
+      }
+      await assertCanReconcileExecutionWorkspaceAsManager(db, req, {
+        companyId: existing.companyId,
+        executionWorkspaceId: existing.id,
+        sourceIssueId: existing.sourceIssueId,
+      });
+    } else {
+      assertBoard(req);
+    }
     if (!(await assertRuntimeManageAllowed(req, res, existing.companyId))) return;
 
     const actor = getActorInfo(req);
@@ -1154,10 +1168,17 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
         recoveryActionId: result.recoveryAction?.id ?? null,
         rescueRef: result.rescueRef,
         sourceIssueStatus: result.restoredSourceIssue?.status ?? null,
+        oldWorkspaceId: existing.id,
+        newWorkspaceId: result.workspace.id,
+        safetyVerdict: req.body.mode === "quarantine_restore"
+          ? "rescue_ref_preserved"
+          : req.body.mode === "forward" ? "no_local_delta_discarded" : "board_override",
         actor: {
           type: actor.actorType,
           id: actor.actorId,
           source: actor.actorSource,
+          agentId: actor.agentId,
+          runId: actor.runId,
         },
       },
     });

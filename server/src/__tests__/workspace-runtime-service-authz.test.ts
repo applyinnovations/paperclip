@@ -19,6 +19,7 @@ import {
 import {
   assertCanManageExecutionWorkspaceRuntimeServices,
   assertCanManageProjectWorkspaceRuntimeServices,
+  assertCanReconcileExecutionWorkspaceAsManager,
 } from "../routes/workspace-runtime-service-authz.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -421,5 +422,36 @@ describeEmbeddedPostgres("workspace runtime service authz helper", () => {
       status: 403,
       message: "Missing permission to manage workspace runtime services",
     });
+  });
+
+  it("lets only the board or a manager above the assignee reconcile an execution workspace", async () => {
+    const companyId = await seedCompany();
+    const { projectId, projectWorkspaceId } = await seedProjectWorkspace(companyId);
+    const executionWorkspaceId = await seedExecutionWorkspace(companyId, projectId, projectWorkspaceId);
+    const ctoId = await seedAgent(companyId, { role: "cto", name: "CTO" });
+    const leadId = await seedAgent(companyId, { role: "engineer", reportsTo: ctoId, name: "Lead" });
+    const engineerId = await seedAgent(companyId, { reportsTo: leadId, name: "Engineer" });
+    const peerId = await seedAgent(companyId, { reportsTo: ctoId, name: "Peer" });
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, projectId, projectWorkspaceId, executionWorkspaceId,
+      title: "Stranded workspace", status: "blocked", priority: "high", assigneeAgentId: engineerId,
+    });
+    const agentReq = (agentId: string) => ({ actor: { type: "agent", agentId, companyId, source: "agent_key" } }) as any;
+    const input = { companyId, executionWorkspaceId, sourceIssueId: issueId };
+
+    // The CTO two levels up and the direct lead are managers of the assignee.
+    await expect(assertCanReconcileExecutionWorkspaceAsManager(db, agentReq(ctoId), input))
+      .resolves.toMatchObject({ actorType: "agent", agentId: ctoId });
+    await expect(assertCanReconcileExecutionWorkspaceAsManager(db, agentReq(leadId), input))
+      .resolves.toMatchObject({ actorType: "agent", agentId: leadId });
+    // The assignee may manage its own runtime services but cannot rebind its own workspace.
+    await expect(assertCanManageExecutionWorkspaceRuntimeServices(db, agentReq(engineerId), input)).resolves.toBeTruthy();
+    await expect(assertCanReconcileExecutionWorkspaceAsManager(db, agentReq(engineerId), input)).rejects.toMatchObject({
+      status: 403, message: "Only the Board or a manager of this workspace's assignee can reconcile or rebind it" });
+    await expect(assertCanReconcileExecutionWorkspaceAsManager(db, agentReq(peerId), input)).rejects.toMatchObject({ status: 403 });
+    await expect(assertCanReconcileExecutionWorkspaceAsManager(db, {
+      actor: { type: "board", userId: "board-user", companyIds: [companyId], source: "session", isInstanceAdmin: false },
+    } as any, input)).resolves.toMatchObject({ actorType: "board" });
   });
 });
