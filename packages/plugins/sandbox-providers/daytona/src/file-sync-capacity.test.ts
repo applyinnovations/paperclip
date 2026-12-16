@@ -33,8 +33,11 @@ async function sandboxEnvironment(bin: string) {
   // SIGXFSZ child instead of printing "File size limit exceeded" like dash.
   // The product scripts must classify SIGXFSZ themselves rather than relying
   // on whichever `/bin/sh` the sandbox or test host ships.
+  // Keep the child environment minimal instead of spreading process.env so
+  // inherited runner startup variables (such as BASH_ENV/ENV or HOME/SSH rc
+  // hooks) cannot overwrite PATH and bypass fixture shims.
   await fs.symlink(requiredTools.bash!, path.join(bin, "sh"));
-  return { ...process.env, LC_ALL: "C", PATH: `${bin}:${process.env.PATH}` };
+  return { LC_ALL: "C", PATH: `${bin}:${process.env.PATH ?? ""}` };
 }
 
 const ptyRelay = `
@@ -339,8 +342,21 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
   await fs.mkdir(remote); await fs.mkdir(bin);
   for (const name of ["dd", "base64", "bash"] as const) await fs.symlink(requiredTools[name]!, path.join(bin, name));
   const env = await sandboxEnvironment(bin);
-  const failTool = mode === "exit 25" ? "#!/bin/sh\nexit 25\n" : "#!/bin/sh\nkill -9 $$\n";
-  await fs.writeFile(path.join(bin, kind === "file" ? "cp" : "tar"), failTool, { mode: 0o755 });
+  const toolName = kind === "file" ? "cp" : "tar";
+  const shimPath = path.join(bin, toolName);
+  const shimMarker = path.join(root, "shim-invoked");
+  const quotedMarker = `'${shimMarker.replace(/'/g, `'"'"'`)}'`;
+  const failTool = mode === "exit 25"
+    ? `#!/bin/sh\nprintf '%s\\n' "$0" > ${quotedMarker}\nexit 25\n`
+    : `#!/bin/sh\nprintf '%s\\n' "$0" > ${quotedMarker}\nkill -9 $$\n`;
+  await fs.writeFile(shimPath, failTool, { mode: 0o755 });
+  const probe = spawnSync(
+    requiredTools.bash!,
+    ["-c", 'exec sh -c "$1"', "bash", `printf '%s\\n%s\\n' "$(command -v sh)" "$(command -v ${toolName})"`],
+    { env, encoding: "utf8" },
+  );
+  expect(probe.status).toBe(0);
+  expect(probe.stdout.trim().split("\n")).toEqual([path.join(bin, "sh"), shimPath]);
   const source = path.join(remote, "result.bin");
   await fs.writeFile(source, "retained bytes", { mode: 0o600 });
   let streams = 0;
@@ -377,5 +393,6 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
     : mode === "exit 25"
       ? /syncOut tar command failed \(exit 25\)/
       : /syncOut tar command failed \(exit 137\)/);
+  expect((await fs.readFile(shimMarker, "utf8")).trim()).toBe(shimPath);
   expect(streams).toBe(0);
 }, 30_000);

@@ -15,11 +15,11 @@ That message came from the shell, not from `cp` or `tar`: `dash` prints `File si
 
 `fileSizeLimitReport` and `reportingFileSizeLimit` inspect the child exit status inside the sandbox shell (`[ "$_pc_status" -gt 128 ]` and `kill -l "$_pc_status"` matching `XFSZ|SIGXFSZ`) and emit `File size limit exceeded` on stderr while preserving the exit status. Plain exit codes (`<= 128`, including `25`), non-`SIGXFSZ` signals (such as `SIGKILL` / `137`), symlink escapes (`42`), replaced sources (`44`), non-regular files (`45`), permission errors, and transport failures continue to fail closed.
 
-`file-sync-capacity.test.ts` replaces the temporary `c6ebdb8b` `exec bash` test wrapper with a `sh -> bash` symlink (bash-as-`sh`, POSIX mode) so the regression tests the silent shell directly, clears inherited setgid bits on the test fixture's temp root so group-sticky `/tmp` directories do not trip the special-mode guard on non-special-mode cases, and adds fail-closed regression cases for exit `25` and `SIGKILL` on both file and directory sync paths.
+`file-sync-capacity.test.ts` replaces the temporary `c6ebdb8b` `exec bash` test wrapper with a `sh -> bash` symlink (bash-as-`sh`, POSIX mode) in a minimal isolated `LC_ALL`/`PATH` environment so the regression tests the silent shell directly without inherited runner hooks overriding `PATH`, clears inherited setgid bits on the test fixture's temp root so group-sticky `/tmp` directories do not trip the special-mode guard on non-special-mode cases, and adds fail-closed regression cases for exit `25` and `SIGKILL` on both file and directory sync paths with explicit shim resolution and invocation assertions.
 
 ## Footprint (`upstream-pr`)
 
 | File | Kind | Why it stays |
 | --- | --- | --- |
 | `packages/plugins/sandbox-providers/daytona/src/file-sync.ts` | upstream | Adds `fileSizeLimitReport` and `reportingFileSizeLimit` and wires them into `snapshotOutboundFileSources` (`cp`) and `syncOutDirectoryMapping` (`syncOut tar`) |
-| `packages/plugins/sandbox-providers/daytona/src/file-sync-capacity.test.ts` | upstream test | Pins bash-as-`sh` in `sandboxEnvironment`, clears inherited setgid on fixture temp root, and adds non-`SIGXFSZ` fail-closed tests |
+| `packages/plugins/sandbox-providers/daytona/src/file-sync-capacity.test.ts` | upstream test | Pins bash-as-`sh` in an isolated `LC_ALL`/`PATH` `sandboxEnvironment`, clears inherited setgid on fixture temp root, and adds non-`SIGXFSZ` fail-closed tests asserting shim selection and invocation |
