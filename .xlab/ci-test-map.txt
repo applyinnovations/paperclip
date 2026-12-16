@@ -161,3 +161,7 @@ packages/plugins/sandbox-providers/kubernetes/src/manifest.ts -> server/src/__te
 packages/plugins/sandbox-providers/kubernetes/src/types.ts packages/plugins/sandbox-providers/kubernetes/src/manifest.ts packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
 server/src/services/plugin-worker-manager.ts packages/plugins/sdk/src/protocol.ts -> server/src/__tests__/plugin-worker-manager.test.ts
 packages/plugins/sandbox-providers/kubernetes/src/acquire-deadline.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts packages/plugins/sandbox-providers/kubernetes/src/sandbox-cr-orchestrator.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/sandbox-cr-orchestrator.test.ts
+
+# A failed acquire is recovered through the plugin's creation identity and the host cleanup sweep.
+packages/plugins/sandbox-providers/kubernetes/src/creation-recovery.ts packages/plugins/sandbox-providers/kubernetes/src/plugin.ts -> packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-lease-lifecycle.test.ts packages/plugins/sandbox-providers/kubernetes/test/unit/plugin-acquire-ready.test.ts
+server/src/services/sandbox-creation-operations.ts -> server/src/__tests__/environment-runtime.test.ts

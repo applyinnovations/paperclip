@@ -739,3 +739,68 @@ describe("onEnvironmentInspectLease", () => {
     });
   });
 });
+
+describe.each(["sandbox-cr", "job"])("creation recovery for %s", backend => {
+  const id = "01234567-89ab-cdef-0123-456789abcdef";
+  const runId = "00000000-0000-4000-8000-000000000001";
+  const name = "pc-0123456789abcdef0123456789abcdef";
+  const params = { driverKey: "kubernetes", companyId: "acme", environmentId: "env-1", config: { ...CONFIG, backend } };
+  const inspect = (run = runId) => plugin.definition.onEnvironmentInspectLease!({
+    ...params, providerLeaseId: id, creationOperation: { id, runId: run },
+  });
+  const destroy = (failedCreateCleanup: unknown) => plugin.definition.onEnvironmentDestroyLease!({
+    ...params, providerLeaseId: name, leaseMetadata: { failedCreateCleanup, creationOperationId: id },
+  });
+  const labels = {
+    "paperclip.io/company-id": "acme", "paperclip.io/run-id": runId, "paperclip.io/creation-operation-id": id,
+  };
+  const get = vi.fn();
+  const remove = vi.fn();
+  beforeEach(() => {
+    get.mockReset().mockResolvedValue({ metadata: { name, uid: "uid-1", labels } });
+    remove.mockReset().mockResolvedValue({});
+    h.clients = backend === "job"
+      ? { batch: { readNamespacedJob: get, deleteNamespacedJob: remove } }
+      : { custom: { getNamespacedCustomObject: get, deleteNamespacedCustomObject: remove } };
+  });
+
+  it("gets only the named object and deletes by observed UID", async () => {
+    const result = await inspect();
+    expect(get).toHaveBeenCalledWith(expect.objectContaining({ name, namespace: "paperclip-acme" }));
+    expect(result).toMatchObject({ state: "active", providerLeaseId: name, creationCleanup: {
+      providerLeaseId: name, observedProviderLeaseId: "uid-1", companyId: "acme", environmentId: "env-1",
+      attemptId: id, runId, accountFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
+    } });
+    get.mockResolvedValueOnce({ metadata: { name, uid: "uid-1", labels } }).mockRejectedValueOnce(notFound());
+    await expect(destroy(result.creationCleanup)).resolves.toEqual({ providerLeaseId: name, state: "destroyed" });
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ name, body: { preconditions: { uid: "uid-1" } } }));
+    get.mockRejectedValueOnce(notFound());
+    await expect(destroy(result.creationCleanup)).resolves.toMatchObject({ state: "destroyed" });
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
+  it("retries a terminating workload and accepts a delete racing with expiry", async () => {
+    const { creationCleanup } = await inspect();
+    await expect(destroy(creationCleanup)).rejects.toThrow("still terminating");
+    remove.mockRejectedValueOnce(notFound());
+    await expect(destroy(creationCleanup)).resolves.toMatchObject({ state: "destroyed" });
+  });
+
+  it("refuses malformed identities, foreign resources and replacements", async () => {
+    await expect(inspect("bad")).rejects.toThrow();
+    expect(get).not.toHaveBeenCalled();
+    const { creationCleanup } = await inspect();
+    await expect(destroy({ ...creationCleanup, accountFingerprint: "0".repeat(64) })).rejects.toThrow();
+    get.mockResolvedValueOnce({ metadata: { name, uid: "uid-1", labels: { ...labels, "paperclip.io/company-id": "other" } } });
+    await expect(inspect()).rejects.toThrow();
+    get.mockResolvedValueOnce({ metadata: { name, uid: "replacement", labels } });
+    await expect(destroy(creationCleanup)).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("treats only a 404 as absence", async () => {
+    get.mockRejectedValueOnce(notFound()).mockRejectedValueOnce(new Error("unavailable"));
+    await expect(inspect()).resolves.toEqual({ providerLeaseId: name, state: "destroyed" });
+    await expect(inspect()).rejects.toThrow("unavailable");
+  });
+});

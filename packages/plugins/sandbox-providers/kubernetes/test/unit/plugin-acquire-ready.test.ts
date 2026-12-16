@@ -62,12 +62,13 @@ import plugin from "../../src/plugin.js";
 import manifest from "../../src/manifest.js";
 import { SandboxCrTimeoutError } from "../../src/sandbox-cr-orchestrator.js";
 
-function acquire(config: Record<string, unknown> = {}, acquireDeadlineAt?: string, requestedExpiresAt?: string) {
+function acquire(config: Record<string, unknown> = {}, acquireDeadlineAt?: string, requestedExpiresAt?: string, creationOperationId?: string) {
   return plugin.definition.onEnvironmentAcquireLease!({
     driverKey: "kubernetes",
     companyId: "company-1",
     environmentId: "env-1",
     runId: "run-1",
+    creationOperationId,
     acquireDeadlineAt,
     requestedExpiresAt,
     // Built-in adapters always carry a hostname list, which egressMode=standard
@@ -293,4 +294,17 @@ describe("onEnvironmentAcquireLease while the Kubernetes API is unreachable", ()
     expect(info).toHaveBeenCalledWith(expect.stringContaining("Kubernetes API reachable again"),
       expect.objectContaining({ event: "kubernetes_api_availability", available: true, unavailableForMs: 90_000 }));
   });
+});
+
+it("derives the workload and secret names from the creation operation", async () => {
+  const id = "01234567-89ab-cdef-0123-456789abcdef";
+  const name = "pc-0123456789abcdef0123456789abcdef";
+  const lease = await acquire({}, undefined, undefined, id);
+  expect(lease.providerLeaseId).toBe(name);
+  expect(lease.metadata?.secretName).toBe(name + "-env");
+  expect(h.claim).toHaveBeenCalledWith(expect.anything(), expect.any(String), expect.objectContaining({
+    metadata: expect.objectContaining({ name, labels: expect.objectContaining({
+      "paperclip.io/creation-operation-id": id, "paperclip.io/company-id": "company-1", "paperclip.io/run-id": "run-1",
+    }) }),
+  }));
 });
