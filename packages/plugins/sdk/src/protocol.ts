@@ -749,6 +749,9 @@ export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDr
   loginCommandKey?: PluginLoginCommandKey;
   runId: string;
   creationOperationId?: string;
+  /** Absolute ISO timestamp when the host stops accepting this acquire reply.
+   * This bounds provisioning only. requestedExpiresAt bounds the lease itself. */
+  acquireDeadlineAt?: string;
   /** Explicit platform probes may request a provider-owned immutable snapshot
    * identity. Supporting providers create by that ID and return snapshotIdentity
    * in lease metadata. Older providers may omit it; the host then cannot qualify
