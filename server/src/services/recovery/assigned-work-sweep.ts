@@ -25,6 +25,7 @@ import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { issueService } from "../issues.js";
+import { hasPendingAgentExecutionStage } from "../issue-execution-policy.js";
 import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
@@ -1001,14 +1002,17 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   async function liftBlockBehindLiveRun(issue: IssueRow, at: Date): Promise<boolean> {
     const publications: ActivityPublication[] = [];
     const lifted = await db.transaction(async tx => {
-      const [current] = await tx.select(issueColumns).from(issues)
+      const [locked] = await tx.select({ ...issueColumns, executionPolicy: issues.executionPolicy }).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
-      if (!current || current.status !== "blocked" || current.statusVersion !== issue.statusVersion) return false;
+      if (!locked || locked.status !== "blocked" || locked.statusVersion !== issue.statusVersion) return false;
+      const { executionPolicy, ...current } = locked;
       const fresh = (await loadFacts(issue.companyId, [current], { database: tx as unknown as Db, proveOwners: false })).get(current.id)!;
       const verdict = evaluateAssignedWork(fresh, at);
       if (verdict.kind !== "violation" || verdict.reason !== "blocked_with_live_run") return false;
       const running = fresh.activeRuns.some(run => run.id === verdict.runId && run.status === "running");
-      const status = running ? "in_progress" : "todo";
+      // A pending agent review/approval stage goes back to its reviewer, not to implementation.
+      const status = hasPendingAgentExecutionStage({ ...current, executionPolicy }, current.assigneeAgentId)
+        ? "in_review" : running ? "in_progress" : "todo";
       await issueService(tx as unknown as Db).update(issue.id, { status }, tx);
       await logActivity(tx as unknown as Db, {
         companyId: issue.companyId, actorType: "system", actorId: "system", agentId: issue.assigneeAgentId, runId: null,

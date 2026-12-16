@@ -3578,6 +3578,19 @@ describe("agent issue mutation checkout ownership", () => {
         expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
       });
 
+      it("keeps refusing the approval while recovery still holds the pending stage blocked", async () => {
+        // Recovery restores `in_review` when it admits the reviewer again; the
+        // route itself never accepts a stage decision from a blocked task.
+        mockIssueService.getById.mockResolvedValue({ ...reviewIssue([finalStage]), status: "blocked" });
+
+        const res = await request(createApp(runActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "done", comment: "Approved." });
+
+        expect(res.status, JSON.stringify(res.body)).toBe(409);
+        expect(res.body.details).toMatchObject({ code: "native_run_status_reported_by_finish", requestedStatus: "done" });
+        expect(mockIssueService.update).not.toHaveBeenCalled();
+      });
+
       it("keeps refusing the approval when this run is not the active participant", async () => {
         const issue = reviewIssue([finalStage]);
         mockIssueService.getById.mockResolvedValue({ ...issue,

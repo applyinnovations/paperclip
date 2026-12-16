@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  activityLog,
   agents,
   authUsers,
   companies,
@@ -12,7 +13,9 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueRelations,
   issues,
+  type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -28,6 +31,9 @@ import {
   hasNativeLocalProcessStop,
 } from "../services/native-local-process-stop.js";
 import { requestTaskRetry } from "../services/task-retry.js";
+import { liftInterruptionBlock, restoreBlockedPendingStageForAdmittedRun } from "../services/interruption-block-release.js";
+import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -620,5 +626,182 @@ suite("review stage recovery and legacy reconciliation deadlocks", () => {
       observedRunId: f.run.id,
     });
     expect(retry).toMatchObject({ accepted: true, stale: false, observedRunId: f.run.id });
+  }, 60_000);
+
+  // A stalled-review recovery hold can leave a pending agent review/approval
+  // stage `blocked`. When a retry or recovery admits the stage's participant
+  // again, the issue must be `in_review` so the reviewer can decide.
+  async function seedStalledReview(options: {
+    stageType?: "review" | "approval";
+    participant?: "reviewer" | "other_agent" | "user";
+    noPendingStage?: boolean;
+  } = {}) {
+    const stageType = options.stageType ?? "review";
+    const participant = options.participant ?? "reviewer";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [{
+        type: stageType,
+        requireReviewedSha: stageType === "review" ? true : undefined,
+        participants: [participant === "user" ? { type: "user", userId }
+          : { type: "agent", agentId: participant === "other_agent" ? flowAgentId : reviewerId }],
+      }],
+    })!;
+    const stage = policy.stages[0]!;
+    const executionState = options.noPendingStage ? null : {
+      status: "pending",
+      currentStageId: stage.id,
+      currentStageIndex: 0,
+      currentStageType: stageType,
+      currentParticipant: participant === "user" ? { type: "user", userId, agentId: null }
+        : { type: "agent", agentId: participant === "other_agent" ? flowAgentId : reviewerId, userId: null },
+      returnAssignee: { type: "agent", agentId: engineerId, userId: null },
+      reviewRequest: null,
+      completedStageIds: [],
+      lastDecisionId: null,
+      lastDecisionOutcome: null,
+    };
+    const blockedAt = new Date(Date.now() - 30_000);
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: `Stalled review ${randomUUID().slice(0, 8)}`,
+      status: "blocked",
+      assigneeAgentId: reviewerId,
+      executionPolicy: policy as unknown as Record<string, unknown>,
+      executionState,
+      lastStatusDecisionId: randomUUID(),
+      blockedTransitionAt: blockedAt,
+    }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: reviewerId,
+      issueId: issue!.id,
+      runtimeMode: "legacy",
+      status: "failed",
+      errorCode: "adapter_failed",
+      error: "Reviewer stopped before deciding",
+      startedAt: new Date(blockedAt.getTime() - 60_000),
+      finishedAt: new Date(blockedAt.getTime() - 1_000),
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } },
+      resultJson: {},
+      contextSnapshot: { issueId: issue!.id, taskId: issue!.id },
+    }).returning();
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issue!.id,
+      kind: "stranded_assigned_issue",
+      status: "escalated",
+      ownerType: "board",
+      returnOwnerAgentId: reviewerId,
+      cause: "execution_review_participant_recovery",
+      fingerprint: `stalled-review:${issue!.id}`,
+      nextAction: "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again.",
+      evidence: { runId: run!.id },
+    }).returning();
+    await db.insert(activityLog).values({
+      companyId, actorType: "system", actorId: "recovery", action: "issue.updated", entityType: "issue",
+      entityId: issue!.id, createdAt: blockedAt,
+      details: { status: "blocked", previousStatus: "in_review", source: "execution_review_participant_recovery" },
+    });
+    return { issue: issue!, run: run!, hold: hold!, stage };
+  }
+
+  async function readIssue(issueId: string) {
+    return (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+  }
+
+  async function restoreActivity(issueId: string) {
+    return db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated"),
+      eq(activityLog.actorId, "task-recovery")));
+  }
+
+  it.each(["review", "approval"] as const)(
+    "restores a stalled pending agent %s stage to in_review when the Board retries its reviewer", async stageType => {
+      const f = await seedStalledReview({ stageType });
+      const receipt = await requestTaskRetry({ db, companyId, issueId: f.issue.id, actorId: userId,
+        idempotencyKey: randomUUID(), observedRunId: f.run.id });
+      expect(receipt).toMatchObject({ accepted: true });
+      const releaseSlot = await occupyAgentSlot(reviewerId);
+      try {
+        await heartbeatService(db).resumeTaskRetry(companyId, receipt.requestId!);
+      } finally {
+        await releaseSlot();
+      }
+      const [queued] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, reviewerId), eq(heartbeatRuns.issueId, f.issue.id), eq(heartbeatRuns.status, "queued")));
+      expect(queued).toBeDefined();
+      const restored = await readIssue(f.issue.id);
+      expect(restored).toMatchObject({ status: "in_review", blockedTransitionAt: null, blockedOwnerNotifiedAt: null });
+      expect(restored.statusVersion).toBeGreaterThan(f.issue.statusVersion);
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id)))[0])
+        .toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "review_stage_recovery_retry_restored" });
+      const [activity] = await restoreActivity(f.issue.id);
+      expect(activity?.details).toMatchObject({ status: "in_review", previousStatus: "blocked",
+        reasonCode: "review_stage_recovery_retry_restored", stageId: f.stage.id, stageType,
+        successorRunId: queued!.id, taskRetryRequestId: receipt.requestId });
+    }, 60_000);
+
+  it.each(["no_pending_stage", "open_dependency", "declared_unblock", "person_block", "other_agent_stage", "human_stage"] as const)(
+    "keeps a recovery-held blocked issue blocked when a retry run is admitted: %s", async scenario => {
+      const f = await seedStalledReview({
+        noPendingStage: scenario === "no_pending_stage",
+        participant: scenario === "other_agent_stage" ? "other_agent" : scenario === "human_stage" ? "user" : "reviewer",
+        stageType: scenario === "human_stage" ? "approval" : "review",
+      });
+      if (scenario === "open_dependency") {
+        const [blocker] = await db.insert(issues).values({ companyId, title: "Dependency", status: "todo" }).returning();
+        await db.insert(issueRelations).values({ companyId, issueId: blocker!.id, relatedIssueId: f.issue.id, type: "blocks" });
+      }
+      if (scenario === "declared_unblock") await db.update(issues)
+        .set({ unblockDescriptor: { owner: { userId }, action: "Provide the key" } }).where(eq(issues.id, f.issue.id));
+      if (scenario === "person_block") await db.insert(activityLog).values({ companyId, actorType: "user", actorId: userId,
+        action: "issue.updated", entityType: "issue", entityId: f.issue.id, createdAt: f.issue.blockedTransitionAt!,
+        details: { status: "blocked", previousStatus: "in_review" } });
+      const task = await readIssue(f.issue.id);
+      const [successor] = await db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, issueId: f.issue.id,
+        status: "queued", contextSnapshot: { issueId: f.issue.id, wakeReason: "task_retry" } }).returning();
+      const publication = await db.transaction(async tx => restoreBlockedPendingStageForAdmittedRun(tx as unknown as Db, {
+        task, agentId: reviewerId, successorRunId: successor!.id, source: "test" }));
+      expect(publication).toBeNull();
+      expect((await readIssue(f.issue.id)).status).toBe("blocked");
+      expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id)))[0]!.status)
+        .toBe("escalated");
+      expect(await restoreActivity(f.issue.id)).toHaveLength(0);
+    }, 60_000);
+
+  it("restores a pending agent review stage to in_review, not todo, when its own failure block is lifted", async () => {
+    for (const withStage of [true, false]) {
+      const f = await seedStalledReview({ noPendingStage: !withStage });
+      await db.update(issues).set({ lastStatusDecisionId: null }).where(eq(issues.id, f.issue.id));
+      const task = await readIssue(f.issue.id);
+      const [successor] = await db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, issueId: f.issue.id,
+        status: "queued", contextSnapshot: { issueId: f.issue.id } }).returning();
+      await liftInterruptionBlock(db, task, [f.hold], [f.run], successor!.id);
+      const lifted = await readIssue(f.issue.id);
+      expect(lifted.status, `withStage=${withStage}`).toBe(withStage ? "in_review" : "todo");
+      const [activity] = await restoreActivity(f.issue.id);
+      expect(activity?.details).toMatchObject(withStage
+        ? { status: "in_review", reasonCode: "review_stage_recovery_retry_restored", stageId: f.stage.id, stageType: "review" }
+        : { status: "todo", reason: "continuation_queued" });
+    }
+  }, 60_000);
+
+  it("restores in_review when an already queued retry run claims a still-blocked pending review stage", async () => {
+    const f = await seedStalledReview();
+    // Earlier cases leave reviewer runs behind; free the reviewer's single run slot.
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(and(
+      eq(heartbeatRuns.agentId, reviewerId), inArray(heartbeatRuns.status, ["queued", "running"])));
+    const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, issueId: f.issue.id,
+      status: "queued", invocationSource: "on_demand",
+      contextSnapshot: { issueId: f.issue.id, taskId: f.issue.id, wakeReason: "task_retry" } }).returning();
+    const deps = createHeartbeatQueueTestDependencies(db);
+    const [reviewer] = await db.select().from(agents).where(eq(agents.id, reviewerId));
+    deps.getAgent.mockResolvedValue(reviewer!);
+    const claimed = await createHeartbeatQueue(db, deps).claimQueuedRun(queued!);
+    expect(claimed).toMatchObject({ id: queued!.id, status: "running" });
+    expect(await readIssue(f.issue.id)).toMatchObject({ status: "in_review", executionRunId: queued!.id });
+    const [activity] = await restoreActivity(f.issue.id);
+    expect(activity?.details).toMatchObject({ status: "in_review", source: "claim_queued_recovery_retry",
+      reasonCode: "review_stage_recovery_retry_restored", successorRunId: queued!.id });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, queued!.id));
   }, 60_000);
 });
