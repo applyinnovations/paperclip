@@ -29,9 +29,11 @@ const requiredTools = {
   python3: executable(["python3"], "Python 3."),
 };
 async function sandboxEnvironment(bin: string) {
-  // Force a shell that reports SIGXFSZ as "File size limit exceeded".
-  // A host sh (even Bash in POSIX mode) can silently return 153 instead.
-  await fs.writeFile(path.join(bin, "sh"), `#!/bin/sh\nexec '${requiredTools.bash}' "$@"\n`, { mode: 0o755 });
+  // Pin bash invoked as `sh` (POSIX mode), which silently exits 153 on a
+  // SIGXFSZ child instead of printing "File size limit exceeded" like dash.
+  // The product scripts must classify SIGXFSZ themselves rather than relying
+  // on whichever `/bin/sh` the sandbox or test host ships.
+  await fs.symlink(requiredTools.bash!, path.join(bin, "sh"));
   return { ...process.env, LC_ALL: "C", PATH: `${bin}:${process.env.PATH}` };
 }
 
@@ -67,6 +69,9 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each(["success", "pr
   const sparseOverBudget = scenario === "sparse archive over budget";
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "daytona-capacity-"));
   roots.push(root);
+  // Clear any inherited setgid bit from a group-sticky /tmp so non-special-mode
+  // fixtures do not falsely trip the special-mode extraction guard.
+  await fs.chmod(root, 0o700);
   const remote = path.join(root, "remote");
   const output = path.join(root, "output");
   const bin = path.join(root, "bin");
@@ -320,3 +325,57 @@ it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
   expect(closed).toBe(sessions);
   expect((await fs.readdir(remote)).filter(name => name.startsWith(".paperclip-upload"))).toEqual([]);
 }, 40_000);
+
+it.skipIf(Object.values(requiredTools).some(tool => !tool)).each([
+  { kind: "file" as const, mode: "exit 25" as const },
+  { kind: "file" as const, mode: "SIGKILL" as const },
+  { kind: "directory" as const, mode: "exit 25" as const },
+  { kind: "directory" as const, mode: "SIGKILL" as const },
+])("fails closed under bash-as-sh when $kind sync hits non-SIGXFSZ failure ($mode)", async ({ kind, mode }) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "daytona-non-xfsz-"));
+  roots.push(root);
+  await fs.chmod(root, 0o700);
+  const remote = path.join(root, "remote"), output = path.join(root, "output"), bin = path.join(root, "bin");
+  await fs.mkdir(remote); await fs.mkdir(bin);
+  for (const name of ["dd", "base64", "bash"] as const) await fs.symlink(requiredTools[name]!, path.join(bin, name));
+  const env = await sandboxEnvironment(bin);
+  const failTool = mode === "exit 25" ? "#!/bin/sh\nexit 25\n" : "#!/bin/sh\nkill -9 $$\n";
+  await fs.writeFile(path.join(bin, kind === "file" ? "cp" : "tar"), failTool, { mode: 0o755 });
+  const source = path.join(remote, "result.bin");
+  await fs.writeFile(source, "retained bytes", { mode: 0o600 });
+  let streams = 0;
+  const sandbox = {
+    disk: 1,
+    process: {
+      executeCommand: async (command: string) => {
+        const result = spawnSync(requiredTools.bash!, ["-c", 'exec sh -c "$1"', "bash", command], { env, encoding: "utf8" });
+        return { exitCode: result.status ?? 1, result: result.stdout + result.stderr };
+      },
+      createPty: async () => {
+        streams += 1;
+        throw new Error("streaming fallback must not run on non-SIGXFSZ failure");
+      },
+    },
+    fs: {
+      downloadFiles: async () => { throw new Error("downloadFiles must not run after failed guard or tar"); },
+      deleteFile: (file: string) => fs.rm(file, { force: true }),
+    },
+  };
+  const sync = performSyncOut({
+    sandbox: sandbox as never,
+    remoteDir: remote,
+    timeoutSeconds: 30,
+    operations: [{
+      operationId: "fail-closed",
+      files: [kind === "file"
+        ? { sourcePath: source, targetPath: path.join(root, "saved.bin"), kind: "file", mode: 0o600 }
+        : { sourcePath: remote, targetPath: output, kind: "directory" }],
+    }],
+  });
+  await expect(sync).rejects.toThrow(kind === "file"
+    ? /outbound symlink-escape guard command failed \(exit 43\)/
+    : mode === "exit 25"
+      ? /syncOut tar command failed \(exit 25\)/
+      : /syncOut tar command failed \(exit 137\)/);
+  expect(streams).toBe(0);
+}, 30_000);
