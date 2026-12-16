@@ -74,6 +74,92 @@ export function requiredProviderAssetNames(
   return null;
 }
 
+/** Every artifact a provider pack manifest declares. */
+export const PROVIDER_PACK_ARTIFACT_NAMES = [
+  "nodeCommand", "productionLock", "opencodeCommand", "opencodeExecutable", "opencodeProxy", "acpxSidecar", "grokLauncher",
+] as const;
+export type ProviderPackArtifactName = typeof PROVIDER_PACK_ARTIFACT_NAMES[number];
+
+/** Each pinned package in a provider pack and the `payload.pins` key holding its version. */
+export const PROVIDER_PACK_PACKAGE_PINS = {
+  acpx: "acpx",
+  "@agentclientprotocol/claude-agent-acp": "claudeAcp",
+  "@agentclientprotocol/codex-acp": "codexAcp",
+  "opencode-ai": "opencode",
+} as const;
+export type ProviderPackPackageName = keyof typeof PROVIDER_PACK_PACKAGE_PINS;
+
+/**
+ * What one remote verification checks. The manifest, Node version, target,
+ * production lock and `dist/` digest are always checked; the rest is the
+ * selected provider's own surface, so a broken binary another provider ships
+ * cannot fail this provider's run.
+ */
+export type ProviderPackVerificationPlan = {
+  /** Bounded label for this scope; also isolates sealed reuse between scopes. */
+  scopeKey: string;
+  requiredArtifacts: readonly ProviderPackArtifactName[];
+  /** Package name -> `payload.pins` key of its expected version. */
+  requiredPackages: Readonly<Partial<Record<ProviderPackPackageName, string>>>;
+  /** Asset trees to check, or null for every declared tree. */
+  requiredAssets: readonly string[] | null;
+  /** Whether `<opencodeCommand> --version` must run and report the pinned version. */
+  verifyOpenCodeBinary: boolean;
+};
+
+const SAFE_SCOPE_AGENT = /[^a-z0-9-]/g;
+
+/**
+ * A bounded label for the verification scope of `provider`: `all` (whole
+ * pack), `opencode`, or `acpx:<agent>`, prefixed `core:` for core-only checks.
+ */
+export function providerPackScopeKey(provider?: PackProvider, options?: { coreOnly?: boolean }): string {
+  const base = !provider ? "all"
+    : provider.kind === "opencode" ? "opencode"
+    : `acpx:${provider.agent.toLowerCase().replace(SAFE_SCOPE_AGENT, "_").slice(0, 40) || "unknown"}`;
+  return options?.coreOnly ? `core:${base}` : base;
+}
+
+const OPENCODE_ARTIFACTS = ["nodeCommand", "productionLock", "opencodeCommand", "opencodeExecutable", "opencodeProxy"] as const;
+const ACPX_CORE_ARTIFACTS = ["nodeCommand", "productionLock", "acpxSidecar"] as const;
+
+/**
+ * The single source of what `verifyRemoteProviderPack` checks for `provider`.
+ * With no provider it checks the whole pack (build and install verification).
+ * `coreOnly` checks the provider's core without any asset tree, for deciding
+ * whether a staged pack can be supplemented in place.
+ */
+export function providerPackVerificationPlan(
+  provider?: PackProvider,
+  manifest?: Pick<ProviderPackIdentity, "payload">,
+  options?: { coreOnly?: boolean },
+): ProviderPackVerificationPlan {
+  const coreOnly = options?.coreOnly === true;
+  const scopeKey = providerPackScopeKey(provider, { coreOnly });
+  if (!provider) {
+    return coreOnly
+      ? { scopeKey, requiredArtifacts: [...ACPX_CORE_ARTIFACTS], requiredPackages: { acpx: "acpx" }, requiredAssets: [], verifyOpenCodeBinary: false }
+      : { scopeKey, requiredArtifacts: [...PROVIDER_PACK_ARTIFACT_NAMES], requiredPackages: { ...PROVIDER_PACK_PACKAGE_PINS },
+          requiredAssets: null, verifyOpenCodeBinary: true };
+  }
+  if (provider.kind === "opencode") {
+    return { scopeKey, requiredArtifacts: [...OPENCODE_ARTIFACTS], requiredPackages: { "opencode-ai": "opencode" },
+      requiredAssets: [], verifyOpenCodeBinary: true };
+  }
+  const agent = provider.agent;
+  return {
+    scopeKey,
+    requiredArtifacts: [...ACPX_CORE_ARTIFACTS, ...(agent === "grok" ? ["grokLauncher" as const] : [])],
+    requiredPackages: {
+      acpx: "acpx",
+      ...(agent === "claude" ? { "@agentclientprotocol/claude-agent-acp": "claudeAcp" } : {}),
+      ...(agent === "codex" ? { "@agentclientprotocol/codex-acp": "codexAcp" } : {}),
+    },
+    requiredAssets: coreOnly ? [] : requiredProviderAssetNames(provider, manifest),
+    verifyOpenCodeBinary: false,
+  };
+}
+
 /** True when a pack-relative path belongs to the staged subset for `required`. */
 export function isProviderAssetPathIncluded(
   relativePath: string,

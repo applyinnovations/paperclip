@@ -8,6 +8,11 @@ import {
 } from "./process-metrics.js";
 import { setOidcProviderReady } from "./auth/oidc-status.js";
 import {
+  recordProviderPackDiagnosticHealth,
+  recordProviderPackProbe,
+  resetProviderPackMetricsForTest,
+} from "./services/native-runtime/provider-pack-probe-metrics.js";
+import {
   environmentProviderWaitReason,
   recordEnvironmentProviderWait,
   resetEnvironmentProviderWaitCounts,
@@ -51,6 +56,29 @@ describe("process metrics", () => {
     expect(text).toMatch(/^paperclip_sandbox_transfers_active 3$/m);
     expect(text).toMatch(/^paperclip_sandbox_transfers_queued 9$/m);
     expect(text).toMatch(/^paperclip_sandbox_transfers_limit 4$/m);
+  });
+
+  it("exports provider pack probe outcomes with closed labels only", async () => {
+    resetProviderPackMetricsForTest();
+    try {
+      recordProviderPackProbe({ scope: "runtime", scopeKey: "acpx:claude", outcome: "ok" });
+      recordProviderPackProbe({ scope: "runtime", scopeKey: "core:acpx:cursor", outcome: "ok" });
+      recordProviderPackProbe({ scope: "full", scopeKey: "all", outcome: "incompatible", check: "manifest_mismatch:runnerSourceRevision" });
+      recordProviderPackProbe({ scope: "runtime", scopeKey: "acpx:some-tenant-agent", outcome: "incompatible", check: "/home/user/secret path" });
+      recordProviderPackDiagnosticHealth("opencode", "opencode_version");
+      recordProviderPackDiagnosticHealth("opencode", "opencode_verifier_failed");
+      const text = await createProcessMetricsRegistry().metrics();
+      expect(text).toMatch(/^paperclip_provider_pack_probe_total\{scope="runtime",provider="acpx:claude",outcome="ok",check="none"\} 1$/m);
+      expect(text).toMatch(/^paperclip_provider_pack_probe_total\{scope="runtime",provider="acpx:cursor",outcome="ok",check="none"\} 1$/m);
+      expect(text).toMatch(/^paperclip_provider_pack_probe_total\{scope="full",provider="all",outcome="incompatible",check="manifest_mismatch"\} 1$/m);
+      expect(text).toMatch(/^paperclip_provider_pack_probe_total\{scope="runtime",provider="acpx:other",outcome="incompatible",check="other"\} 1$/m);
+      expect(text).toMatch(/^paperclip_provider_pack_diagnostic_unhealthy\{provider="opencode",check="opencode_version"\} 0$/m);
+      expect(text).toMatch(/^paperclip_provider_pack_diagnostic_unhealthy\{provider="opencode",check="opencode_verifier_failed"\} 1$/m);
+      expect(text).not.toContain("some-tenant-agent");
+      expect(text).not.toContain("secret");
+    } finally {
+      resetProviderPackMetricsForTest();
+    }
   });
 
   it("exports OIDC provider readiness only when OIDC is configured", async () => {

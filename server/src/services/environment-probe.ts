@@ -14,6 +14,7 @@ import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import { fingerprintEnvironmentSandboxProviderConfig, SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import type { SandboxEnvironmentConfig } from "@paperclipai/shared";
+import { probeSandboxProviderPackHealth } from "./native-runtime/provider-pack-diagnostics.js";
 import { isQualifiableDaytonaSnapshot, qualifiedSandboxSnapshotId, readSnapshotIdentity, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 
 export const SANDBOX_PLATFORM_PROBE_COMMAND = "uname -s; uname -m; if version=$(getconf GNU_LIBC_VERSION 2>/dev/null) && [ -n \"$version\" ]; then printf 'glibc\\n%s\\n' \"$version\"; else case \"$(ldd --version 2>&1)\" in *musl*) printf 'musl\\n' ;; *) printf 'unknown\\n' ;; esac; fi";
@@ -185,6 +186,27 @@ export async function probeEnvironment(
           } catch {
             details.platformQualificationDiagnostic = "Platform qualification could not complete; connection readiness does not establish native compatibility. Check the image and probe again.";
           }
+        }
+        // Best effort: report the image's provider pack health per provider.
+        // An unhealthy provider never fails the probe or its qualification.
+        try {
+          const lease = leaseRecord.lease;
+          const providerPackHealth = await probeSandboxProviderPackHealth({
+            environmentId: environment.id,
+            platform: details.platform ? record(details.platform) : null,
+            runner: {
+              execute: async (request) => {
+                const timeoutMs = request.timeoutMs ?? 30_000;
+                const result = await runtime.execute({ environment: probeEnvironmentConfig, lease, command: request.command,
+                  args: request.args, cwd: request.cwd, bypassSession: true, timeoutMs, commandTimeoutMs: timeoutMs });
+                return { exitCode: result.exitCode ?? null, signal: result.signal ?? null, timedOut: result.timedOut === true,
+                  stdout: result.stdout ?? "", stderr: result.stderr ?? "", pid: null, startedAt: null };
+              },
+            },
+          });
+          if (providerPackHealth) details.providerPackHealth = providerPackHealth;
+        } catch {
+          // Diagnostics never change the probe result.
         }
         return {
           ok: true,

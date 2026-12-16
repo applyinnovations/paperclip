@@ -36,6 +36,12 @@ vi.mock("../services/environment-runtime.js", () => ({
 import { probeEnvironment, readSandboxPlatformQualification, SANDBOX_PLATFORM_PROBE_COMMAND } from "../services/environment-probe.ts";
 import * as configRuntime from "../services/environment-config.js";
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY, resolveActiveEnvironmentCustomImageTemplateForRuntime } from "../services/environment-custom-image-runtime.js";
+import { DISCOVER_PREINSTALLED_PROVIDER_PACK_COMMAND } from "../services/native-runtime/provider-pack-diagnostics.js";
+import { resetProviderPackMetricsForTest } from "../services/native-runtime/provider-pack-probe-metrics.js";
+import { BROKEN_OPENCODE_PLACEHOLDER, localCommandRunner, writeProviderPackFixture } from "./helpers/provider-pack-fixture.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 describe("probeEnvironment", () => {
   beforeEach(() => {
@@ -140,6 +146,44 @@ describe("probeEnvironment", () => {
     expect(mockRecordPlatformProbe).toHaveBeenCalledTimes(1);
     expect(mockRecordPlatformProbe.mock.calls[0]![0].proof).toBeNull();
   });
+  it("reports an unhealthy unused provider in the image's pack without failing the probe or its qualification", async () => {
+    const root = await mkdtemp(join(tmpdir(), "probe-provider-pack-"));
+    const previousPackPath = process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH;
+    try {
+      const manifest = await writeProviderPackFixture(root, { opencodeCommand: BROKEN_OPENCODE_PLACEHOLDER });
+      process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH = root;
+      vi.doMock("../services/native-runtime/native-session-executor.js", () => ({
+        resolveRemoteProviderPackSource: (configured: string) => ({ configuredRoot: configured, manifest }),
+      }));
+      const image = `registry.example.test/runtime@sha256:${"a".repeat(64)}`;
+      const environment = { id: "env", driver: "sandbox", status: "active", config: { provider: "daytona", image }, metadata: null } as any;
+      vi.spyOn(configRuntime, "resolveEnvironmentDriverConfigForRuntime").mockResolvedValue({ driver: "sandbox", config: environment.config });
+      mockRuntimeAcquireRunLease.mockResolvedValue({ lease: { id: "lease", provider: "daytona", metadata: { image } } });
+      const local = localCommandRunner(root);
+      const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+      mockRuntimeExecute.mockImplementation(async (request: { args?: string[] }) =>
+        request.args?.[1] === SANDBOX_PLATFORM_PROBE_COMMAND ? { exitCode: 0, stdout: `Linux\n${arch}\nglibc\nglibc 2.39\n` }
+          : request.args?.[1] === DISCOVER_PREINSTALLED_PROVIDER_PACK_COMMAND ? { exitCode: 0, timedOut: false, stdout: `PAPERCLIP_PACK_ROOT=${root}\n`, stderr: "" }
+            : local.execute(request as Parameters<typeof local.execute>[0]));
+      const result = await probeEnvironment({} as any, environment, { companyId: "company", acquireSandboxRuntimeLease: true });
+      expect(result.ok).toBe(true);
+      expect(result.details?.platformQualificationRecorded).toBe(true);
+      expect(result.details?.providerPackHealth).toEqual({
+        ok: false,
+        packDigest: manifest.digest,
+        checkedProviders: ["opencode", "acpx:claude", "acpx:codex", "acpx:grok"],
+        unhealthyProviders: [{ provider: "opencode", check: "opencode_verifier_failed", outcome: "incompatible" }],
+      });
+      expect(mockRuntimeExecute).toHaveBeenCalledWith(expect.objectContaining({ command: "sh",
+        args: ["-c", DISCOVER_PREINSTALLED_PROVIDER_PACK_COMMAND], bypassSession: true }));
+    } finally {
+      vi.doUnmock("../services/native-runtime/native-session-executor.js");
+      if (previousPackPath === undefined) delete process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH;
+      else process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH = previousPackPath;
+      resetProviderPackMetricsForTest();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
   it("reads an effective custom image without touching its usage timestamp", async () => {
     const update = vi.fn();
     const capturedAt = new Date("2026-10-12T00:00:00Z");
