@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
+import type { AddressInfo } from "node:net";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, agentTaskSessions, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { HttpError } from "../../errors.js";
+import { logger } from "../../middleware/logger.js";
+import { startProcessMetricsServer } from "../../process-metrics.js";
 import { closeTestDatabase, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { ENVIRONMENT_PROVIDER_WAIT, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../environment-provider-wait.js";
+import { resetEnvironmentProviderWaitCounts } from "../environment-provider-wait-metrics.js";
 import * as legacy from "../heartbeat.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import * as extracted from "./retries.js";
@@ -741,6 +746,116 @@ describePostgres("heartbeat retry module database wiring", () => {
     } });
     expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, now })).toMatchObject({ outcome: "already_promoted" });
+  });
+
+  it("counts environment provider wait requeues and exhaustions on /metrics without double-counting reused retries", async () => {
+    resetEnvironmentProviderWaitCounts();
+    const warnSpy = vi.spyOn(logger, "warn");
+    const metricsServer = await startProcessMetricsServer({ config: { port: 0, host: "127.0.0.1" } });
+    const { port } = metricsServer.address() as AddressInfo;
+    const scrape = async () => (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+    const environmentId = randomUUID();
+    const provider = { environmentId, environmentName: "Kubernetes Sandbox" };
+    const bootstrap = { kind: "bootstrap", providerWorkStarted: false };
+    const failure = (extra: { httpStatus?: number; providerCode?: string }) => ({
+      schema: "paperclip.provider-failure.v1", provider: "kubernetes", phase: "startup",
+      category: "overloaded", message: "Sandbox provider temporarily unavailable", retryability: "transient", ...extra,
+    });
+    try {
+      const { retries } = boundRetries();
+      // Fast transient retries before the wait lane do not increment the wait-lane counter.
+      const fastFixture = await fixture();
+      const [fastRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 503 }) },
+      }).where(eq(heartbeatRuns.id, fastFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(fastRefusal!, fastFixture.agent, { now, random: () => 0 }))
+        .toMatchObject({ outcome: "scheduled", attempt: 1 });
+      expect(await scrape()).not.toMatch(/^paperclip_environment_provider_unavailable_total\{/m);
+
+      // Once the fast retries are spent, entering the wait lane counts `requeued` once even if retried again (e.g. by recovery).
+      const waitFixture = await fixture();
+      const [waitEntry] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: "transient_failure",
+        scheduledRetryAttempt: 2,
+        contextSnapshot: { ...waitFixture.run.contextSnapshot, executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 503 }) },
+      }).where(eq(heartbeatRuns.id, waitFixture.run.id)).returning();
+      const firstWait = await retries.scheduleBoundedRetryForRun(waitEntry!, waitFixture.agent, { now });
+      expect(firstWait).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      if (firstWait.outcome !== "scheduled") throw new Error("Expected first wait retry");
+      expect(firstWait.run.scheduledRetryReason).toBe(ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON);
+      expect(await retries.scheduleBoundedRetryForRun(waitEntry!, waitFixture.agent, { now }))
+        .toMatchObject({ outcome: "scheduled", reusedExisting: true, run: { id: firstWait.run.id } });
+      expect(await scrape()).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="http_503"} 1');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "environment_provider_wait", outcome: "requeued", reason: "http_503", runId: waitEntry!.id }),
+        expect.stringContaining("environment_provider_wait"),
+      );
+
+      // A later wait-lane refusal with an errno counts under that errno.
+      const [secondRefusal] = await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ providerCode: "ECONNREFUSED" }) },
+      }).where(eq(heartbeatRuns.id, firstWait.run.id)).returning();
+      const secondWait = await retries.scheduleBoundedRetryForRun(secondRefusal!, waitFixture.agent, { now: new Date(now.getTime() + 60_000) });
+      expect(secondWait).toMatchObject({ outcome: "scheduled", attempt: 2, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+      if (secondWait.outcome !== "scheduled") throw new Error("Expected second wait retry");
+
+      // Past the 30-minute ceiling, the lane exhausts and counts `exhausted`.
+      const [finalRefusal] = await db.update(heartbeatRuns).set({
+        status: "failed",
+        errorCode: "environment_provider_unavailable",
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ providerCode: "ECONNREFUSED" }) },
+      }).where(eq(heartbeatRuns.id, secondWait.run.id)).returning();
+      const exhausted = await retries.scheduleBoundedRetryForRun(finalRefusal!, waitFixture.agent, {
+        now: new Date(now.getTime() + ENVIRONMENT_PROVIDER_WAIT.ceilingMs + 1_000),
+      });
+      expect(exhausted).toMatchObject({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+
+      // Reaching maxAttempts without structured refusal details exhausts with reason="unknown".
+      const capFixture = await fixture();
+      const [capRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        scheduledRetryAttempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts,
+        contextSnapshot: { ...capFixture.run.contextSnapshot, environmentProviderWait: { ...provider, waitingSince: now.toISOString() } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider },
+      }).where(eq(heartbeatRuns.id, capFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(capRefusal!, capFixture.agent, { now: new Date(now.getTime() + 60_000) }))
+        .toMatchObject({ outcome: "retry_exhausted", attempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts + 1, maxAttempts: ENVIRONMENT_PROVIDER_WAIT.maxAttempts });
+
+      // A suppressed retry (e.g. paused/uninvokable agent) does not count as requeued or exhausted.
+      const pausedFixture = await fixture();
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, pausedFixture.agent.id));
+      const [pausedAgent] = await db.select().from(agents).where(eq(agents.id, pausedFixture.agent.id));
+      const [pausedRefusal] = await db.update(heartbeatRuns).set({
+        errorCode: "environment_provider_unavailable",
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        scheduledRetryAttempt: 1,
+        contextSnapshot: { ...pausedFixture.run.contextSnapshot, environmentProviderWait: { ...provider, waitingSince: now.toISOString() } },
+        resultJson: { executionRecovery: bootstrap, environmentProvider: provider, providerFailure: failure({ httpStatus: 502 }) },
+      }).where(eq(heartbeatRuns.id, pausedFixture.run.id)).returning();
+      expect(await retries.scheduleBoundedRetryForRun(pausedRefusal!, pausedAgent!, { now: new Date(now.getTime() + 60_000) }))
+        .toMatchObject({ outcome: "not_scheduled", errorCode: "agent_not_invokable" });
+
+      const metrics = await scrape();
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="http_503"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="requeued",reason="ECONNREFUSED"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="exhausted",reason="ECONNREFUSED"} 1');
+      expect(metrics).toContain('paperclip_environment_provider_unavailable_total{outcome="exhausted",reason="unknown"} 1');
+      expect(metrics).not.toContain('reason="http_502"');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "environment_provider_wait", outcome: "exhausted", reason: "ECONNREFUSED", runId: finalRefusal!.id }),
+        expect.stringContaining("environment_provider_wait"),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      resetEnvironmentProviderWaitCounts();
+      await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+    }
   });
 });
 

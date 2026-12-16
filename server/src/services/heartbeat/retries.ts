@@ -48,6 +48,7 @@ import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABL
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
+import { recordEnvironmentProviderWaitDecision } from "../environment-provider-wait-metrics.js";
 import { sandboxLostRetryBudgetSpent, withSandboxLostRetry } from "./sandbox-lost-retry.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -677,6 +678,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
+      if (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) {
+        recordEnvironmentProviderWaitDecision("exhausted", run, { attempt: consumedAttempts, maxAttempts });
+      }
       // An answered interaction whose preparation wait ran out gets the same handoff as an exhausted interaction retry.
       if (retryReason === INTERACTION_CONTINUATION_INFRA_RETRY_REASON || ((retryReason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON
           || retryReason === WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason)
@@ -1495,6 +1499,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         maxAttempts: schedule.maxAttempts,
         reusedExisting: true,
       };
+    }
+
+    if (retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) {
+      recordEnvironmentProviderWaitDecision("requeued", run, {
+        retryRunId: retryRun.id,
+        attempt: schedule.attempt,
+        maxAttempts: schedule.maxAttempts,
+        delayMs: schedule.delayMs,
+      });
     }
 
     await appendRunEvent(run, {
