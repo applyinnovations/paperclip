@@ -1,6 +1,6 @@
 # Auto-wake stranded agent-owned terminal blockers before the board card (`issue_terminal_blocker_stranded`)
 
-- Branch: `APP-769-build-app-761-auto-wake-stranded-agent-owned-terminal-blockers-before-surfacing-blocker_attention` ([#141](https://github.com/applyinnovations/paperclip/pull/141)); `APP-2066-attention-suppress-agent-owned-and-zero-impact-terminal-blocker_attention-cards`
+- Branch: `APP-769-build-app-761-auto-wake-stranded-agent-owned-terminal-blockers-before-surfacing-blocker_attention` ([#141](https://github.com/applyinnovations/paperclip/pull/141)); `APP-2066-attention-suppress-agent-owned-and-zero-impact-terminal-blocker_attention-cards`; `APP-5695-build-collapse-attention-blocker_attention-chains-by-terminalblockerissueid-and-add-manager-escalation-sla`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — generic stranded terminal-blocker handling (auto-wake, then route to the owner's manager or no card); offer as one upstream PR
 - Review-by: 2027-03-14
@@ -38,3 +38,11 @@ The human `unblockDescriptor` card (`blocked-owner:`) and the cancelled-blocker 
 | `packages/shared/src/types/issue.ts` | APP-769 fork type | Optional `escalation` on `IssueTerminalBlockerStrandedWakeContext` |
 | `packages/adapter-utils/src/server-utils.ts` | APP-769 fork section | Manager variant of the stranded-blocker prompt |
 | `server/src/__tests__/attention-service.test.ts`, `issue-terminal-blocker-auto-wake.test.ts`, `server/src/services/terminal-blocker-auto-wake-gate.test.ts`, `packages/adapter-utils/src/server-utils.test.ts` | tests | Feed and badge suppression, manager wake once per fingerprint, retention agreement, prompt |
+
+### Collapse intermediate blocker chains and bound manager-escalation SLA (APP-5695)
+
+Extends the APP-769 / APP-2066 terminal-blocker gate so each stalled root blocker emits at most one Board card and manager-routed blockers cannot stall silently forever:
+
+- `hasUnresolvedUpstreamTerminalBlocker` in `attention-source-eligibility.ts` suppresses intermediate `blocked-owner:` cards in both `attention.ts` and `decision-retention.ts` whenever `terminalBlockerIssueId && terminalBlockerIssueId !== issue.id`, collapsing multi-hop chains onto the single root card (and suppressing duplicate `blocker:<id>` when a leaf `blocked-owner:` or collapsed `cancelled-blocker:` card already represents that root).
+- `loadTerminalBlockerRouting`, `terminalBlockerRoutesToBoard`, and `terminalBlockerAutoWakeWhyNow` bound manager suppression with `PAPERCLIP_BLOCKER_MANAGER_ESCALATION_SLA_MS` (default 24h) after `issue.terminal_blocker_manager_escalation` for the current stall fingerprint. Once the SLA expires with no status change, reassignment, or live run/wake, one collapsed `blocker:<terminalIssueId>` card surfaces naming `"Blocks N tasks"` and the manager-escalation age; progress or reassignment changes the stall fingerprint and re-suppresses immediately.
+- `blockedWorkCountMap` runs for visible blocker cards in `summaryOnly: true` (non-`countsOnly`) reads too (and respects `readCondition`), keeping `"Blocks N tasks"`, `blockedTaskCount`, and badge counts consistent across full feed, `summaryOnly`, and `decision-retention.ts`. No schema change.

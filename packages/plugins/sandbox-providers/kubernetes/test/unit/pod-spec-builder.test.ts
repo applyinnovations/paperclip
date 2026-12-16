@@ -64,6 +64,8 @@ describe("buildJobManifest", () => {
     expect(volumes.every((v: { emptyDir?: unknown }) => v.emptyDir !== undefined)).toBe(true);
     // HOME and XDG dirs live under /tmp in a run; 2Gi evicted agents (APP-128).
     expect(volumes.find((v: { name: string }) => v.name === "tmp").emptyDir.sizeLimit).toBe("8Gi");
+    // A pnpm monorepo install reached 6.5G of the workspace; 8Gi evicted agents (APP-5734).
+    expect(volumes.find((v: { name: string }) => v.name === "workspace").emptyDir.sizeLimit).toBe("16Gi");
   });
 
   it("envFrom references the per-run secret", () => {

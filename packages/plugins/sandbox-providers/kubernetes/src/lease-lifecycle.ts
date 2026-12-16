@@ -220,6 +220,14 @@ export interface InspectLeaseInput {
   backend: "sandbox-cr" | "job";
   /** The lease's pod, when known; checked when the workload is already gone or terminal. */
   podName: string | null;
+  /**
+   * UID of the pod the lease started on (sandbox-cr only). The agent-sandbox
+   * controller recreates an evicted or deleted pod empty under the same name
+   * while the Sandbox CR lives on, so a present CR alone does not mean the
+   * lease's sandbox still exists. Absent on legacy leases: then a present CR
+   * always reads as active.
+   */
+  podUid?: string | null;
 }
 
 type JobStatusBody = {
@@ -238,6 +246,7 @@ type JobStatusBody = {
 type PodLike = {
   metadata?: {
     name?: string;
+    uid?: string;
     deletionTimestamp?: unknown;
   };
   status?: {
@@ -293,13 +302,46 @@ async function readPodIfPresent(
 }
 
 /**
- * Read-only observation of a lease's Kubernetes workload and backing pod(s).
- * Returns `"destroyed"` only when both the workload and any backing pods return
+ * True when the Sandbox's pod is provably no longer the lease's sandbox:
+ * replaced by a pod with another UID, gone, or the original pod terminally
+ * stopped. Needs the UID the lease started on; without one, nothing is
+ * provable. A pod without a UID, or the original pod still running or
+ * terminating, is not a loss. Non-404 API errors propagate.
+ */
+async function recordedSandboxPodLost(
+  clients: KubeClients,
+  input: InspectLeaseInput,
+): Promise<boolean> {
+  if (!input.podUid) return false;
+  const pod = await readPodIfPresent(clients, input.namespace, input.podName ?? input.name);
+  // The pod existed when its UID was recorded and pods are never renamed, so a
+  // missing pod means the original is gone, even if a replacement follows.
+  if (!pod) return true;
+  const uid = typeof pod.metadata?.uid === "string" && pod.metadata.uid ? pod.metadata.uid : null;
+  if (!uid) return false;
+  if (uid !== input.podUid) return true;
+  return isPodTerminallyStopped(pod);
+}
+
+/**
+ * Observation of a lease's Kubernetes workload and backing pod(s).
+ * Returns `"destroyed"` when both the workload and any backing pods return
  * 404 / empty (so nothing of the lease can still execute). For the Job backend,
  * returns `"stopped"` only when the Job carries an authoritative terminal
  * condition (`Complete=True` or `Failed=True`), reports `active === 0` and
  * `terminating === 0`, and backing pod inspection confirms no pod can still
  * execute. Otherwise fails closed with `"active"`. Non-404 API errors propagate.
+ *
+ * A Sandbox CR that outlives the lease's pod is the one exception to the
+ * read-only rule. When kubelet evicts the pod, the agent-sandbox controller
+ * keeps the CR and starts an empty replacement pod under the same name. The
+ * lease's agent and its emptyDir workspace are gone, and the lease can never
+ * resume onto the replacement (checkLeaseResumable rejects it). So when the
+ * recorded pod UID proves the original pod is replaced, gone or terminally
+ * stopped, this deletes the orphaned CR, which would otherwise hold a tenant
+ * quota slot until its shutdownTime, and reports `"destroyed"`. A stop-only
+ * cleanup then settles at once as source unavailable. Without a recorded UID,
+ * or while the original pod is alive, the CR reads as `"active"`.
  */
 export async function inspectLeaseResources(
   clients: KubeClients,
@@ -313,7 +355,11 @@ export async function inspectLeaseResources(
       if (isKubeNotFoundError(err)) workloadPresent = false;
       else throw err;
     }
-    if (workloadPresent) return "active";
+    if (workloadPresent) {
+      if (!(await recordedSandboxPodLost(clients, input))) return "active";
+      await ignoreNotFound(deleteSandboxCr(clients, input.namespace, input.name));
+      return "destroyed";
+    }
     if (input.podName) {
       const recordedPod = await readPodIfPresent(clients, input.namespace, input.podName);
       if (recordedPod) return "active";

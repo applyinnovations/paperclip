@@ -259,6 +259,56 @@ describeEmbeddedPostgres("reconstructable Git expiration", () => {
     expect(dup?.cleanupReason).toBe("superseded_git_workspace_alias");
   });
 
+  it("retires superseded unbound aliases with null providerRef, moved source issue, or unrelated open child issue", async () => {
+    // 1. Same-issue duplicate with providerRef=null + unrelated open child issue in the terminal tree.
+    const f = await fixture(true, true);
+    await db.insert(issues).values({ companyId: f.companyId, parentId: f.issueId, title: "Unrelated open child", status: "in_progress" });
+    const nullRefDupId = randomUUID();
+    await db.insert(executionWorkspaces).values({ ...await f.row(), id: nullRefDupId, providerRef: null, branchName: "stale-branch", status: "active" });
+    // 2. Cross-issue unbound alias whose own source issue already moved to a different bound workspace.
+    const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Moved issue", status: "done", completedAt: new Date() }).returning();
+    const otherBoundId = randomUUID();
+    const crossAliasId = randomUUID();
+    await db.insert(executionWorkspaces).values([
+      { ...await f.row(), id: otherBoundId, sourceIssueId: otherIssue!.id, cwd: path.join(path.dirname(f.cwd), "moved-other"), providerRef: null, status: "active" },
+      { ...await f.row(), id: crossAliasId, sourceIssueId: otherIssue!.id, status: "active" },
+    ]);
+    await db.update(issues).set({ executionWorkspaceId: otherBoundId }).where(eq(issues.id, otherIssue!.id));
+
+    expect(await f.expire({ expireBase: false })).toMatchObject({ expired: true });
+    const archived = await db.select().from(executionWorkspaces).where(inArray(executionWorkspaces.id, [nullRefDupId, crossAliasId]));
+    expect(archived).toHaveLength(2);
+    for (const row of archived) {
+      expect(row.status).toBe("archived");
+      expect(row.cleanupReason).toBe("superseded_git_workspace_alias");
+    }
+  });
+
+  it("self-archives an unbound superseded alias even when its source issue's bound row moved to a different cwd, leaving the sibling to expire disk", async () => {
+    const f = await fixture(true, true);
+    const staleAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await db.update(issues).set({ updatedAt: staleAt, completedAt: staleAt }).where(eq(issues.id, f.issueId));
+    await db.update(executionWorkspaces).set({ updatedAt: staleAt, lastUsedAt: staleAt }).where(eq(executionWorkspaces.id, f.workspaceId));
+    const [movedIssue] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Moved issue", status: "done", completedAt: staleAt, updatedAt: staleAt,
+    }).returning();
+    const movedBoundId = randomUUID();
+    const orphanAliasId = randomUUID();
+    await db.insert(executionWorkspaces).values([
+      { ...await f.row(), id: movedBoundId, sourceIssueId: movedIssue!.id, cwd: path.join(path.dirname(f.cwd), "elsewhere"), providerRef: null, status: "archived", closedAt: staleAt },
+      { ...await f.row(), id: orphanAliasId, sourceIssueId: movedIssue!.id, status: "active", updatedAt: staleAt, lastUsedAt: staleAt },
+    ]);
+    await db.update(issues).set({ executionWorkspaceId: movedBoundId }).where(eq(issues.id, movedIssue!.id));
+
+    const [orphanRow] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, orphanAliasId));
+    expect(await expireReconstructableGitWorkspace(db, orphanRow!, {
+      dryRun: false, expireBase: false, now: new Date(), idleCutoff: new Date(Date.now() - 10 * 60 * 1000),
+    })).toMatchObject({ expired: false, skipReason: "superseded_alias_archived" });
+    expect(await exists(f.cwd)).toBe(true);
+    expect(await f.expire({ expireBase: false, idleCutoff: new Date(Date.now() - 10 * 60 * 1000) })).toMatchObject({ expired: true });
+    expect(await exists(f.cwd)).toBe(false);
+  });
+
   it("expires and reopens a managed .paperclip/worktrees checkout with createdByRuntime=false without deleting its branch", async () => {
     const f = await fixture(true, true);
     const row = await f.row();
