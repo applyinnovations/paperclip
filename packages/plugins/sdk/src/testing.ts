@@ -738,7 +738,25 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
    * Mirror the host's wake rules, including how it reports a refusal: a
    * `JsonRpcCallError` with code `WAKE_REFUSED` and typed `data`.
    */
-  function assertHarnessIssueWakeable(record: Issue): void {
+  /**
+   * Mirror the host's comment-backed wake check: the supplied comment ids
+   * that are live comments on the issue not written by its assignee.
+   */
+  function verifiedHarnessWakeCommentIds(
+    record: Issue,
+    options?: { commentId?: string | null; commentIds?: string[] },
+  ): string[] {
+    const requested = [...new Set([...(options?.commentIds ?? []), options?.commentId ?? ""]
+      .filter((id): id is string => typeof id === "string" && id.trim().length > 0))];
+    if (requested.length === 0) return [];
+    const comments = issueComments.get(record.id) ?? [];
+    return requested.filter((id) => comments.some((comment) =>
+      comment.id === id
+      && !comment.deletedAt
+      && !(comment.authorAgentId && comment.authorAgentId === record.assigneeAgentId)));
+  }
+
+  function assertHarnessIssueWakeable(record: Issue, options?: { allowUnresolvedBlockers?: boolean }): void {
     const refuse = (message: string, data: Omit<PluginWakeRefusalData, "kind" | "issueId" | "issueIdentifier">): never => {
       throw new JsonRpcCallError({
         code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
@@ -751,7 +769,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       refuse(`Issue is not wakeable in status: ${record.status}`, { reason: "not_wakeable_status", status: record.status });
     }
     const unresolved = issueRelationSummary(record.id).blockedBy.filter((blocker) => blocker.status !== "done");
-    if (unresolved.length > 0) {
+    if (unresolved.length > 0 && !options?.allowUnresolvedBlockers) {
       refuse("Issue is blocked by unresolved blockers", {
         reason: "blocked_by_unresolved_blockers",
         blockerIssueIds: unresolved.map((blocker) => blocker.id),
@@ -1841,11 +1859,13 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           adoptedFromRunId: null,
         };
       },
-      async requestWakeup(issueId, companyId) {
+      async requestWakeup(issueId, companyId, options) {
         requireCapability(manifest, capabilitySet, "issues.wakeup");
         const record = issues.get(issueId);
         if (!isInCompany(record, companyId)) throw new Error(`Issue not found: ${issueId}`);
-        assertHarnessIssueWakeable(record);
+        assertHarnessIssueWakeable(record, {
+          allowUnresolvedBlockers: verifiedHarnessWakeCommentIds(record, options).length > 0,
+        });
         return { queued: true, runId: randomUUID() };
       },
       async requestWakeups(issueIds, companyId) {

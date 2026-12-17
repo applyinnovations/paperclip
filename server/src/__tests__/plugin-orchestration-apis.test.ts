@@ -794,6 +794,146 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     });
   });
 
+  async function seedDependencyBlockedIssue() {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const blockerIssueId = randomUUID();
+    const blockedIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: blockerIssueId, companyId, title: "Unresolved blocker", status: "todo", priority: "medium" },
+      {
+        id: blockedIssueId,
+        companyId,
+        title: "Blocked intake",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      },
+    ]);
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: blockerIssueId,
+      relatedIssueId: blockedIssueId,
+      type: "blocks",
+    });
+    // Keep the new run queued: a running run at maxConcurrentRuns 1 stops the
+    // heartbeat from claiming and executing it in the background.
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.insert(heartbeatRuns).values({
+      companyId,
+      agentId,
+      status: "running",
+      invocationSource: "assignment",
+      contextSnapshot: {},
+    });
+    return { companyId, agentId, blockerIssueId, blockedIssueId };
+  }
+
+  it("refuses comment-backed plugin wakeups on blocked issues unless a comment verifies", async () => {
+    const { companyId, agentId, blockerIssueId, blockedIssueId } = await seedDependencyBlockedIssue();
+    const other = await seedCompanyAndAgent();
+    const otherIssueId = randomUUID();
+    const otherCompanyIssueId = randomUUID();
+    await db.insert(issues).values([
+      { id: otherIssueId, companyId, title: "Sibling", status: "todo", priority: "medium" },
+      { id: otherCompanyIssueId, companyId: other.companyId, title: "Elsewhere", status: "todo", priority: "medium" },
+    ]);
+    const [selfComment, deletedComment, crossIssueComment, crossCompanyComment] = await db.insert(issueComments).values([
+      { companyId, issueId: blockedIssueId, authorAgentId: agentId, body: "my own note" },
+      { companyId, issueId: blockedIssueId, authorUserId: "external", body: "deleted", deletedAt: new Date() },
+      { companyId, issueId: otherIssueId, authorUserId: "external", body: "other issue" },
+      { companyId: other.companyId, issueId: otherCompanyIssueId, authorUserId: "external", body: "other company" },
+    ]).returning({ id: issueComments.id });
+
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.github-sync", createEventBusStub());
+    for (const options of [
+      {},
+      { commentId: randomUUID() },
+      { commentId: "not-a-uuid" },
+      { commentIds: [selfComment!.id] },
+      { commentIds: [deletedComment!.id] },
+      { commentIds: [crossIssueComment!.id] },
+      { commentIds: [crossCompanyComment!.id] },
+    ]) {
+      await expect(
+        services.issues.requestWakeup({ issueId: blockedIssueId, companyId, reason: "github_comment", ...options }),
+      ).rejects.toMatchObject({
+        name: "PluginWakeRefusedError",
+        message: "Issue is blocked by unresolved blockers",
+        data: { reason: "blocked_by_unresolved_blockers", issueId: blockedIssueId, blockerIssueIds: [blockerIssueId] },
+      });
+    }
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toEqual([]);
+  });
+
+  it("wakes a blocked issue's assignee for a verified mirrored comment without clearing its blockers", async () => {
+    const { companyId, agentId, blockerIssueId, blockedIssueId } = await seedDependencyBlockedIssue();
+    const [selfComment, mirrored] = await db.insert(issueComments).values([
+      { companyId, issueId: blockedIssueId, authorAgentId: agentId, body: "my own note" },
+      { companyId, issueId: blockedIssueId, authorUserId: "github-bot", body: "Mirrored GitHub comment" },
+    ]).returning({ id: issueComments.id });
+
+    const services = buildHostServices(
+      db,
+      "plugin-record-id",
+      "paperclip.github-sync",
+      createEventBusStub(),
+      undefined,
+      { heartbeatRuntimeEnv: {} },
+    );
+    const result = await services.issues.requestWakeup({
+      issueId: blockedIssueId,
+      companyId,
+      reason: "github_comment",
+      commentIds: [selfComment!.id, mirrored!.id],
+    });
+    expect(result).toMatchObject({ queued: true, runId: expect.any(String) });
+
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, result.runId!));
+    expect(run).toMatchObject({ agentId, companyId, status: "queued" });
+    expect(run!.contextSnapshot).toMatchObject({
+      issueId: blockedIssueId,
+      pluginId: "plugin-record-id",
+      pluginCommentWake: true,
+      commentId: mirrored!.id,
+      wakeCommentId: mirrored!.id,
+      wakeCommentIds: [mirrored!.id],
+      dependencyBlockedInteraction: true,
+      unresolvedBlockerIssueIds: [blockerIssueId],
+      unresolvedBlockerCount: 1,
+    });
+    const [wakeRequest] = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+    expect(wakeRequest).toMatchObject({ requestedByActorType: "system", requestedByActorId: "plugin-record-id" });
+    expect(wakeRequest!.payload).toMatchObject({ commentId: mirrored!.id, wakeCommentIds: [mirrored!.id] });
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, blockedIssueId));
+    expect(issue).toMatchObject({ status: "blocked", checkoutRunId: null });
+    const relations = await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, blockedIssueId));
+    expect(relations.map((row) => row.issueId)).toEqual([blockerIssueId]);
+  });
+
+  it("keeps the other wake refusals for comment-backed plugin wakeups", async () => {
+    const { companyId, agentId, blockedIssueId } = await seedDependencyBlockedIssue();
+    const [mirrored] = await db.insert(issueComments).values(
+      { companyId, issueId: blockedIssueId, authorUserId: "github-bot", body: "Mirrored GitHub comment" },
+    ).returning({ id: issueComments.id });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.github-sync", createEventBusStub());
+
+    for (const status of ["done", "cancelled", "backlog"] as const) {
+      await db.update(issues).set({ status }).where(eq(issues.id, blockedIssueId));
+      await expect(
+        services.issues.requestWakeup({ issueId: blockedIssueId, companyId, commentId: mirrored!.id }),
+      ).rejects.toMatchObject({ data: { reason: "not_wakeable_status", status } });
+    }
+    await db.update(issues).set({ status: "blocked", assigneeAgentId: null }).where(eq(issues.id, blockedIssueId));
+    await expect(
+      services.issues.requestWakeup({ issueId: blockedIssueId, companyId, commentId: mirrored!.id }),
+    ).rejects.toMatchObject({ data: { reason: "no_assignee" } });
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+    expect(wakes).toEqual([]);
+  });
+
   it("refuses plugin wakeups for an issue whose assignee is paused as a typed agent_not_invokable refusal", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
