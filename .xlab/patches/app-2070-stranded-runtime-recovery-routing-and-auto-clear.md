@@ -1,6 +1,6 @@
 # Route and debounce stranded runtime recovery away from Board Inbox; auto-clear on recovery
 
-- Branch: `APP-2070-build-route-and-debounce-stranded_assigned_issue-recovery-away-from-board-inbox-auto-clear-on-recovery`
+- Branch: `APP-2070-build-route-and-debounce-stranded_assigned_issue-recovery-away-from-board-inbox-auto-clear-on-recovery` ([APP-7666 PR](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+head%3AAPP-7666-fix-align-execution-permittedactions-with-tasks-retry-manager-authority-and-clear-non-reconciliation-recovery-o))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: `keep-minimal` — cohesive seam module (`stranded-runtime-routing.ts`) with minimal wiring in stranded recovery and sweep; offer upstream once proven in production
 - Review-by: 2027-03-15
@@ -22,3 +22,9 @@ Transient runtime/infrastructure outages (sandbox or workspace setup failures, d
   - Guards `buildNestedStrandedRecoveryLine` with `isUuidLike` for non-UUID `runtime_outage:*` `originId` values.
 - **`server/src/__tests__/stranded-runtime-routing-and-auto-clear.test.ts`**, **`server/src/__tests__/issue-recovery-actions.test.ts`**, and **`server/src/__tests__/paused-owner-recovery-delegate.test.ts`**:
   - DB-backed regression tests covering N-to-1 manager routing and burst debouncing with 0 Board Inbox cards, Platform Reliability fallback, board fallback when no agent owner exists, private-title redaction, quota/config preservation, and auto-clear on succeeded run, running run, source unblocked, pre-deploy stale rows, and agent-routed recovery actions.
+
+APP-7666 adds caller-specific retry and resolution actions to the issue execution
+response. The PATCH transaction now settles stranded cards on blocked → todo
+and rejects reconciliation holds. A plugin cannot share the source row lock or
+supply per-request actions on this core route. Keep the tests in
+`issue-recovery-actions.test.ts` until upstream covers both paths.

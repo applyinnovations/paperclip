@@ -12148,6 +12148,7 @@ export function issueService(db: Db) {
          * transaction; the terminal-close settlement leaves it to the caller.
          */
         callerResolvesRecoveryActionId?: string | null;
+        settleStrandedOnUnblock?: boolean;
       } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
@@ -13068,6 +13069,10 @@ export function issueService(db: Db) {
           userId: actorUserId ?? null,
         });
         await recordChatCompletion(tx, receiptExisting, updated);
+        if (options.settleStrandedOnUnblock && receiptExisting.status === "blocked" && updated.status === "todo") {
+          const { settleStrandedRecoveryOnUnblock } = await import("./stranded-recovery.js");
+          await settleStrandedRecoveryOnUnblock(tx as unknown as Db, updated, actorRunId ?? null, activityPublications);
+        }
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {
