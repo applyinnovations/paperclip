@@ -759,9 +759,11 @@ async function settleSaveInvocation(input: { db: Db; workspace: Workspace; runId
 
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
+  signal?: AbortSignal;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
 }) {
+  input.signal?.throwIfAborted();
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
@@ -842,6 +844,7 @@ export async function saveRemoteWorkspace(input: {
   // original save's timing instead of overwriting it with an empty record.
   let replayedCommittedSave = false;
   try {
+    input.signal?.throwIfAborted();
     const snapshot = await beginWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId, workspaceId: input.workspace.id,
       operationId: operation.id, runId: input.runId, parentSnapshotId: operation.metadata?.parentSnapshotId as string | null,
       generation: operation.metadata?.generation as number, epoch: expected.epoch });
@@ -871,20 +874,21 @@ export async function saveRemoteWorkspace(input: {
     const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;
+    input.signal?.throwIfAborted();
     captured = existingUpload ? null : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing });
+      operationId: operation.id, timing, signal: input.signal });
     await input.assertOwned();
     const uploadStarted = performance.now();
     const storage = input.storage ?? getStorageService();
     const storageTiming = timing.storage ??= newWorkspaceSnapshotStorageTiming();
     const unchanged = captured && readSaveWork(operation.metadata)?.unknown === false
       ? await findUnchangedWorkspaceSnapshot({ db: input.db, storage, snapshot, manifestDigest: captured.manifestDigest,
-        archiveSha256: captured.sha256, archiveBytes: captured.byteSize, timing: storageTiming }) : null;
+        archiveSha256: captured.sha256, archiveBytes: captured.byteSize, signal: input.signal, timing: storageTiming }) : null;
     const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
       companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
-      manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
+      manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, signal: input.signal, timing: storageTiming,
       ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
     timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
     await input.assertOwned();
@@ -893,13 +897,16 @@ export async function saveRemoteWorkspace(input: {
     if (!publicationArchive) {
       publicationScratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-publication-"));
       publicationArchive = path.join(publicationScratch, "workspace.pcws");
-      await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
+      await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, signal: input.signal, targetPath: publicationArchive });
     }
+    input.signal?.throwIfAborted();
     const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    input.signal?.throwIfAborted();
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
       const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
+      input.signal?.throwIfAborted();
       const current = readRemoteWorkspaceAuthority(workspace.metadata);
       if (unchanged) {
         const [published] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.id, operation.id),

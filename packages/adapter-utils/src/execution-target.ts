@@ -300,7 +300,7 @@ export interface PreparedAdapterExecutionTargetRuntime {
   } | null;
   cleanupWorkspaceSnapshot?(): Promise<void>;
   disposeRuntime?(): Promise<void>;
-  restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
+  restoreWorkspace(onProgress?: RuntimeProgressSink, signal?: AbortSignal): Promise<void>;
 }
 
 export interface AdapterExecutionTargetProcessOptions {

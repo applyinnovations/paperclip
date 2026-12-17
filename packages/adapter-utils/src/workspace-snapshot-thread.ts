@@ -20,9 +20,21 @@ export type SnapshotThreadResponse =
 let active = 0;
 const waiting: Array<() => void> = [];
 
-async function acquire() {
+async function acquire(signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (active < 2) { active++; return; }
-  await new Promise<void>(resolve => waiting.push(resolve));
+  await new Promise<void>((resolve, reject) => {
+    const ready = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      waiting.splice(waiting.indexOf(ready), 1);
+      reject(signal?.reason);
+    };
+    waiting.push(ready);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 function release() {
@@ -31,16 +43,17 @@ function release() {
   else active--;
 }
 
-export async function runSnapshotThread(request: SnapshotThreadRequest): Promise<{
+export async function runSnapshotThread(request: SnapshotThreadRequest, signal?: AbortSignal): Promise<{
   snapshot: Extract<SerializedDirectorySnapshot, { version: 2 }>;
   directory: string;
 }> {
-  await acquire();
+  await acquire(signal);
   let directory: string | undefined;
   let worker: Worker | undefined;
   let published = false;
   try {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-snapshot-thread-"));
+    signal?.throwIfAborted();
     const source = new URL(import.meta.url).pathname.endsWith(".ts");
     const url = new URL(source ? "./workspace-snapshot-thread-worker.ts" : "./workspace-snapshot-thread-worker.js", import.meta.url);
     const options = { workerData: request, env: { ...process.env, TMPDIR: directory, TMP: directory, TEMP: directory } };
@@ -50,9 +63,12 @@ export async function runSnapshotThread(request: SnapshotThreadRequest): Promise
     const child = worker;
     const response = await new Promise<SnapshotThreadResponse>((resolve, reject) => {
       let result: SnapshotThreadResponse | undefined;
+      const abort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", abort, { once: true });
       child.once("message", value => { result = value; });
       child.once("error", reject);
       child.once("exit", code => {
+        signal?.removeEventListener("abort", abort);
         if (code === 0 && result) resolve(result);
         else reject(new Error(`Workspace snapshot worker exited without a result (${code})`));
       });

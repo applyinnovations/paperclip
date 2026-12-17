@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import type { WorkspaceCheckpointMetrics } from "./workspace-checkpoint.js";
 import { workspaceSeedGeneration, workspaceSeedCloneSnapshot, readWorkspaceSeedGeneration, publishWorkspaceSeedGeneration } from "./workspace-seed-cache.js";
 import { writeCheckpointBaseline, workspaceCheckpointScript, readCheckpointSnapshot, validateCheckpointPayload } from "./workspace-checkpoint.js";
@@ -80,6 +81,20 @@ const SANDBOX_WORKSPACE_HEAVY_DIR_NAMES = [
   ".next",
   ".turbo",
   ".cache",
+  "provider-assets",
+  "target",
+  "storybook-static",
+  "dist-runtime",
+  "ui-dist",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".vite",
+  ".nuxt",
+  ".parcel-cache",
+  ".svelte-kit",
+  ".pnpm-store",
 ] as const;
 const SANDBOX_WORKSPACE_HEAVY_DIR_EXCLUDES = SANDBOX_WORKSPACE_HEAVY_DIR_NAMES.flatMap((entry) => [
   entry,
@@ -358,19 +373,25 @@ export function postRunRestoreCommandTimeoutMs(runTimeoutMs: number): number {
  */
 async function retryWorkspaceRestoreBeforeHostWrite(
   delaysMs: readonly number[],
+  signal: AbortSignal | undefined,
   attempt: (markHostWriteStarted: () => void) => Promise<void>,
 ): Promise<void> {
   for (let retry = 0; ; retry++) {
+    signal?.throwIfAborted();
     let hostWriteStarted = false;
     try {
       await attempt(() => { hostWriteStarted = true; });
       return;
     } catch (error) {
+      signal?.throwIfAborted();
       const code = classifyWorkspaceRestoreFailure(error);
       // A lost sandbox never comes back; another attempt only fails again.
       const retryable = (code === "restore_failed" || code === "restore_lock_timeout") && !isSandboxLostError(error);
       if (hostWriteStarted || !retryable || retry >= delaysMs.length) throw error;
-      await delay(delaysMs[retry]!);
+      await sleep(delaysMs[retry]!, undefined, { signal }).catch(error => {
+        signal?.throwIfAborted();
+        throw error;
+      });
     }
   }
 }
@@ -661,7 +682,7 @@ export interface PreparedSandboxManagedRuntime {
     repositories?: NonNullable<GitWorkspaceSnapshot["repositories"]>;
   } | null;
   cleanupWorkspaceSnapshot(): Promise<void>;
-  restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
+  restoreWorkspace(onProgress?: RuntimeProgressSink, signal?: AbortSignal): Promise<void>;
 }
 
 export type WorkspaceInboundMode =
@@ -2022,8 +2043,9 @@ export async function prepareSandboxManagedRuntime(input: {
         ? { baseline: baselineSnapshot, gitSnapshot, ...(!gitSnapshot && repositories.length ? { repositories } : {}) }
         : null,
     cleanupWorkspaceSnapshot,
-    restoreWorkspace: async (onProgress?: RuntimeProgressSink) => {
+    restoreWorkspace: async (onProgress, signal) => {
       try {
+      signal?.throwIfAborted();
       const restoreSink = onProgress ?? input.onProgress;
 
       // Build the ordered outbound restore task list. Each task runs one
@@ -2053,6 +2075,7 @@ export async function prepareSandboxManagedRuntime(input: {
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
             for (const repository of repositories) {
+              signal?.throwIfAborted();
               const prefix = `${repository.path}/`;
               const localDir = path.join(input.workspaceLocalDir, repository.path);
               if (await fs.realpath(localDir) !== path.join(await fs.realpath(input.workspaceLocalDir), repository.path)) {
@@ -2083,16 +2106,18 @@ export async function prepareSandboxManagedRuntime(input: {
                 onRuntimeProgress: input.onRuntimeProgress,
                 workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
               });
-              await nested.restoreWorkspace(restoreSink);
+              await nested.restoreWorkspace(restoreSink, signal);
             }
             await retryWorkspaceRestoreBeforeHostWrite(
               input.workspaceRestoreRetryDelaysMs ?? WORKSPACE_RESTORE_RETRY_DELAYS_MS,
+              signal,
               (markHostWriteStarted) => withTempDir("paperclip-sandbox-restore-", async (tempDir) => {
               let importedRef: string | null = null;
               let importedHead: string | null = null;
               let remoteWorkspaceStatus = "dirty";
               let checkpointSnapshot: DirectorySnapshot | undefined;
               try {
+                signal?.throwIfAborted();
                 if (gitSnapshot) {
                   await emitRuntimeStatus(input.onRuntimeProgress, "export", "Exporting git changes from environment");
                   importedRef = createImportedGitRef("sandbox");
@@ -2111,6 +2136,7 @@ export async function prepareSandboxManagedRuntime(input: {
                   // than discard the completed run.
                   const exportAndImport = async (forceFullBundle: boolean): Promise<string> => withWorkspaceRestoreStep("git_export", async () => {
                     try {
+                      signal?.throwIfAborted();
                       await input.client.run(
                         `sh -c ${shellQuote(buildRemoteGitDeltaBundleScript({
                           remoteDir: workspaceRemoteDir,
@@ -2132,6 +2158,7 @@ export async function prepareSandboxManagedRuntime(input: {
                         throw new GitShallowMetadataError(`Git shallow metadata exceeds its byte limit (> ${GIT_SHALLOW_MAX_BYTES})`);
                       throw error;
                     }
+                    signal?.throwIfAborted();
                     const gitExport = makeTransferProgress(
                       restoreSink,
                       "Exporting git history",
@@ -2190,6 +2217,7 @@ export async function prepareSandboxManagedRuntime(input: {
                       remoteWorkspaceStatus = remoteWorkspaceStatus === "clean" ? "clean" : "dirty";
                       await input.client.remove(remoteWorkspaceStatusPath).catch(() => undefined);
                     }
+                    signal?.throwIfAborted();
                     return withWorkspaceRestoreStep("git_import", () => fetchGitBundleIntoLocalRef({
                       localDir: input.workspaceLocalDir,
                       bundlePath: localBundlePath,
@@ -2208,6 +2236,7 @@ export async function prepareSandboxManagedRuntime(input: {
                   }
                 }
 
+                signal?.throwIfAborted();
                 await emitRuntimeStatus(input.onRuntimeProgress, "restore", "Restoring workspace from environment");
                 const extractedDir = path.join(tempDir, "workspace");
                 let sparseSupported = false;
@@ -2217,6 +2246,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     { timeoutMs: 15_000 },
                   ).then(() => true, () => false);
                 }
+                signal?.throwIfAborted();
                 if (sparseSupported) {
                   const checkpointBaseline = repositories.length === 0 ? baselineSnapshot! : await selectDirectorySnapshot(baselineSnapshot!, {
                     omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
@@ -2235,15 +2265,18 @@ export async function prepareSandboxManagedRuntime(input: {
                       { sourcePath: helper, targetPath: remoteHelper, kind: "file" },
                     ] }];
                     assertSyncOperationsConfined(inbound, { sourceRoots: [tempDir], targetRoots: [runtimeRootDir] });
+                    signal?.throwIfAborted();
                     await input.client.syncIn!(inbound);
                     try {
                       let captured = false;
                       try {
+                        signal?.throwIfAborted();
                         await input.client.run(["node", remoteHelper, workspaceRemoteDir, remoteManifest, remoteOutput, JSON.stringify(workspaceRestoreExclude)].map(shellQuote).join(" "), { timeoutMs: postRunRestoreCommandTimeoutMs(input.spec.timeoutMs) });
                         captured = true;
                       } catch (error) {
                         if (!isCheckpointCaptureCapacityError(error)) throw error;
                       }
+                      signal?.throwIfAborted();
                       if (captured) {
                         const output = path.join(tempDir, "checkpoint");
                         // The checkpoint output is an exact copy that the host validates entry
@@ -2254,6 +2287,7 @@ export async function prepareSandboxManagedRuntime(input: {
                         ] }];
                         assertSyncOperationsConfined(outbound, { sourceRoots: [runtimeRootDir], targetRoots: [tempDir] });
                         await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(outbound));
+                        signal?.throwIfAborted();
                         checkpointSnapshot = readCheckpointSnapshot(path.join(output, "manifest.sqlite"), checkpointBaseline);
                         await fs.rename(path.join(output, "payload"), extractedDir);
                         const metrics = await validateCheckpointPayload({ baseline: checkpointBaseline, snapshot: checkpointSnapshot, payload: extractedDir });
@@ -2265,6 +2299,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     } finally { await input.client.remove(remoteRoot).catch(() => undefined); }
                   } finally { if (checkpointBaseline !== baselineSnapshot) await disposeDirectorySnapshot(checkpointBaseline); }
                 }
+                signal?.throwIfAborted();
                 if (input.workspaceCheckpoint && !checkpointSnapshot) await input.onWorkspaceCheckpoint?.({ mode: "full", scannedEntries: null, changedFiles: null, payloadBytes: null }).catch(() => undefined);
                 if (!checkpointSnapshot && nativeSyncOut) {
                   // Native outbound: the provider materializes the sandbox workspace into
@@ -2294,6 +2329,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     "workspace",
                     { sink: input.onRuntimeProgress, phase: "restore" },
                   );
+                  signal?.throwIfAborted();
                   const syncResult = await withWorkspaceRestoreStep("workspace_transfer", () => input.client.syncOut!(operations));
                   const transferredBytes = sumSyncResultBytes(syncResult);
                   await workspaceRestore.finish(transferredBytes, transferredBytes);
@@ -2314,11 +2350,13 @@ export async function prepareSandboxManagedRuntime(input: {
                     "workspace",
                     { sink: input.onRuntimeProgress, phase: "restore" },
                   );
+                  signal?.throwIfAborted();
                   const archiveBytes = await withWorkspaceRestoreStep("workspace_transfer", () => input.client.readFile(remoteWorkspaceTar, workspaceRestore.options));
                   const archiveBuffer = toBuffer(archiveBytes);
                   await workspaceRestore.finish(archiveBuffer.byteLength, archiveBuffer.byteLength);
                   await input.client.remove(remoteWorkspaceTar).catch(() => undefined);
                   const localArchivePath = path.join(tempDir, "workspace.tar");
+                  signal?.throwIfAborted();
                   await withWorkspaceRestoreStep("workspace_extract", async () => {
                     await fs.writeFile(localArchivePath, archiveBuffer);
                     await extractTarballToDirectory({
@@ -2327,14 +2365,17 @@ export async function prepareSandboxManagedRuntime(input: {
                     });
                   });
                 }
+                signal?.throwIfAborted();
                 if (!checkpointSnapshot) await confineFullWorkspaceExport(extractedDir);
                 const gitHeadToIntegrate = importedHead;
+                signal?.throwIfAborted();
                 await withWorkspaceRestoreStep("directory_merge", async () => {
                   const mergeBaseline = repositories.length === 0 ? baselineSnapshot! : await selectDirectorySnapshot(baselineSnapshot!, {
                     omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
                   });
                   try {
                     await mergeDirectoryWithBaseline({
+                      signal,
                       workspaceSnapshotIsolation: input.workspaceSnapshotIsolation,
                       baseline: mergeBaseline,
                       sourceDir: extractedDir,
@@ -2386,6 +2427,7 @@ export async function prepareSandboxManagedRuntime(input: {
             "asset",
             () => runStepSpan(`restore.asset.${assetKey}`, async () => {
               await withTempDir("paperclip-sandbox-restore-", async (tempDir) => {
+                signal?.throwIfAborted();
                 await withWorkspaceRestoreStep("asset_restore", () => assetRestore({
                   assetDir: path.posix.join(runtimeRootDir, assetKey),
                   readFile: async (remotePath) => toBuffer(await input.client.readFile(remotePath)),
@@ -2409,6 +2451,7 @@ export async function prepareSandboxManagedRuntime(input: {
       // Every outbound restore is a required operation: a rejection is fatal.
       // The workspace comes first, then each asset in order. Raise the first
       // rejection in stable task order, so two failures raise the earlier one.
+      signal?.throwIfAborted();
       for (const [index, result] of outboundResults.entries()) {
         if (result.status === "rejected") {
           recordWorkspaceRestoreDiagnostic(result.reason, outboundDiagnostics[index]);

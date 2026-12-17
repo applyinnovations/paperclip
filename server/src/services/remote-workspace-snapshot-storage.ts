@@ -103,9 +103,10 @@ export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; w
 
 export async function findUnchangedWorkspaceSnapshot(input: {
   db: Db; storage: StorageService; snapshot: SnapshotRow; manifestDigest: string; archiveSha256: string; archiveBytes: number;
-  timing?: WorkspaceSnapshotStorageTiming;
+  signal?: AbortSignal; timing?: WorkspaceSnapshotStorageTiming;
 }): Promise<WorkspaceSnapshotRef | null> {
   return withRequestStats(input.timing, async () => {
+    input.signal?.throwIfAborted();
     const { snapshot } = input;
     if (!snapshot.parentSnapshotId || snapshot.status !== "pending" || snapshot.objectKey !== null
       || snapshot.sha256 !== null || snapshot.byteSize !== null || snapshot.key !== null || snapshot.manifestDigest !== null
@@ -121,7 +122,7 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     const ref = reference(parent);
     const key = await snapshotKey(ref);
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
-    const head = await input.storage.headObject(ref.companyId, ref.objectKey);
+    const head = await input.storage.headObject(ref.companyId, ref.objectKey, { signal: input.signal });
     return head.exists && head.contentLength === ref.byteSize ? ref : null;
   });
 }
