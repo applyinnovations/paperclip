@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import type { Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { logger } from "../middleware/logger.js";
 import { currentControllerBootId, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { currentLocalOwnerStamp, currentProcessProbe, proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
+import { currentSingleReplicaLeaseBoot, verifySingleReplicaLeaseHeld } from "./single-replica-lease.js";
 
 /**
  * Durable fence for workspace source locks.
@@ -21,20 +23,30 @@ import { currentLocalOwnerStamp, currentProcessProbe, proveOwnerGone, type Local
  *
  * "Stopped" is proven, never assumed from elapsed time: in this process the
  * holder's work has settled; in another process the owner-proof rules apply
- * (`proveOwnerGone`), so a live or unprovable owner keeps the quarantine.
+ * (`proveOwnerGone`) or an exclusive replacement proves a prior boot stopped.
  */
 export type WorkspaceSourceHoldRecord = {
   version: 1;
   key: string;
   holderId: string;
   owner: LocalOwnerStamp;
+  serverBootEpoch?: number | null;
   acquiredAt: string;
   lostAt?: string | null;
   lostReason?: string | null;
 };
 
+type HoldProof = OwnerProof | {
+  reason: "single_replica_lease";
+  bootId: string;
+  epoch: number;
+  priorBootId: string;
+  priorHostname: string | null;
+  priorServerBootEpoch: number | null;
+};
+
 export type WorkspaceSourceHoldClaim =
-  | { claimed: true; tookOverFrom?: WorkspaceSourceHoldRecord; proof?: OwnerProof }
+  | { claimed: true; tookOverFrom?: WorkspaceSourceHoldRecord; proof?: HoldProof }
   | { claimed: false; previous: WorkspaceSourceHoldRecord | null; reason: string };
 
 /** Holders in this process whose work has not stopped. */
@@ -90,29 +102,49 @@ async function writeHold(record: WorkspaceSourceHoldRecord, writes?: WorkspaceSo
 }
 
 /** Whether the holder that wrote `record` is proven to have stopped. */
-async function holderStopped(record: WorkspaceSourceHoldRecord): Promise<{ stopped: boolean; reason: string; proof?: OwnerProof }> {
-  if (record.owner.bootId === currentControllerBootId()) {
+async function holderStopped(record: WorkspaceSourceHoldRecord, db?: Db): Promise<{ stopped: boolean; reason: string; proof?: HoldProof }> {
+  const priorBootId = record.owner.bootId;
+  if (typeof priorBootId !== "string" || !priorBootId) return { stopped: false, reason: "missing_identity" };
+  if (priorBootId === currentControllerBootId()) {
     return runningHolders.has(record.holderId)
       ? { stopped: false, reason: "holder_running" } : { stopped: true, reason: "holder_stopped" };
   }
   // A controller lease can be fenced or closed while filesystem work is
-  // still in flight. Only use process evidence for these durable holds.
+  // still in flight. Never use that fence to take over a durable hold.
   const probe = currentProcessProbe();
   delete probe.controllerInstance;
   const proof = await proveOwnerGone(record.owner, probe);
-  return { stopped: proof.verdict === "gone", reason: proof.reason, proof };
+  if (proof.verdict === "gone") return { stopped: true, reason: proof.reason, proof };
+
+  // Only exclusive deployments guarantee the previous container and its
+  // children stopped before replacement. Pre-rollout records have no epoch.
+  if (db) {
+    const lease = await verifySingleReplicaLeaseHeld(db);
+    const epoch = record.serverBootEpoch;
+    if (lease.held && lease.bootId === currentControllerBootId()
+      && (epoch == null || (Number.isSafeInteger(epoch) && epoch > 0 && epoch < lease.epoch))) {
+      const reason = "single_replica_lease";
+      return { stopped: true, reason, proof: {
+        reason, bootId: lease.bootId, epoch: lease.epoch, priorBootId,
+        priorHostname: record.owner.host, priorServerBootEpoch: epoch ?? null,
+      } };
+    }
+  }
+  return { stopped: false, reason: proof.reason, proof };
 }
 
 /**
  * Records `holderId` as the holder of `key`. Call it only while holding the
  * key's advisory lock. Refuses when an earlier holder may still be running.
  */
-export async function claimWorkspaceSourceHold(key: string, holderId: string, writes?: WorkspaceSourceHoldWrites): Promise<WorkspaceSourceHoldClaim> {
+export async function claimWorkspaceSourceHold(
+  key: string, holderId: string, writes?: WorkspaceSourceHoldWrites, db?: Db,
+): Promise<WorkspaceSourceHoldClaim> {
   const existing = await readHold(key);
   let tookOverFrom: WorkspaceSourceHoldRecord | undefined;
-  let proof: OwnerProof | undefined;
+  let proof: HoldProof | undefined;
   if (existing.record && existing.record.holderId !== holderId) {
-    const verdict = await holderStopped(existing.record);
+    const verdict = await holderStopped(existing.record, db);
     if (!verdict.stopped) return { claimed: false, previous: existing.record, reason: verdict.reason };
     tookOverFrom = existing.record;
     proof = verdict.proof;
@@ -123,8 +155,10 @@ export async function claimWorkspaceSourceHold(key: string, holderId: string, wr
   if (existing.record?.holderId !== holderId) {
     // The start time makes the stamp provable from another process.
     await currentProcessStartedAtMs().catch(() => null);
+    const boot = db && currentSingleReplicaLeaseBoot(db);
     await writeHold({
       version: 1, key, holderId, owner: { ...currentLocalOwnerStamp("workspace_source_hold"), touchedAt: new Date().toISOString() },
+      serverBootEpoch: boot?.bootId === currentControllerBootId() ? boot.epoch : undefined,
       acquiredAt: new Date().toISOString(),
     }, writes);
   }

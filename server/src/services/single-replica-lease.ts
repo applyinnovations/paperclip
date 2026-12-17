@@ -76,10 +76,19 @@ export async function acquireSingleReplicaLease(db: Db, options: { bootId?: stri
   }
 }
 
+function activeWriter(db?: Db) {
+  return process.env.PAPERCLIP_SINGLE_REPLICA === "true" && (!db || db === writer?.db) ? writer : undefined;
+}
+
+/** Cached identity for new records only. Takeover requires a live session check. */
+export function currentSingleReplicaLeaseBoot(db: Db): Readonly<Boot> | undefined {
+  return activeWriter(db)?.boot;
+}
+
 /** Never reacquire on a reconnected session. pg_locks splits a bigint key into two unsigned halves. */
 export async function verifySingleReplicaLeaseHeld(db?: Db): Promise<({ held: true } & Boot) | { held: false }> {
-  const current = writer;
-  if (process.env.PAPERCLIP_SINGLE_REPLICA !== "true" || !current || (db && db !== current.db)) return { held: false };
+  const current = activeWriter(db);
+  if (!current) return { held: false };
   try {
     const [lock] = await bounded(current.session.execute(sql`select 1 from pg_locks
       where locktype = 'advisory' and pid = pg_backend_pid() and granted and mode = 'ExclusiveLock'
