@@ -100,7 +100,7 @@ async function liveCodexReader(grantId: string, userId: string, percentages = [4
   const release = registerSubscriptionReader({
     companyId, provider: "openai", accountIdentity: `${grant.id}:${userId}:${secret.id}:${secret.aiSessionEpoch}`,
   }, { readSubscriptionQuota: read, readSubscriptionIdentity: async () => ({ email: "owner@example.test" }) });
-  return { read, release };
+  return { read, release, accountIdentity: `${grant.id}:${userId}:${secret.id}:${secret.aiSessionEpoch}` };
 }
 
 describe("managed AI connections", () => {
@@ -754,6 +754,60 @@ describe("managed AI connections", () => {
     } finally { await runtime.cleanup(); }
   });
 
+  it("refreshes only an admitted sole-owner session, fences rotation and suppresses replays after a grant change", async () => {
+    const owner = "active-quota-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "shared",
+      name: "Live owner", loginSessionId: "fixture", agentIds: [], allAgents: true },
+      JSON.stringify({ tokens: { access_token: "fixture", account_id: "test" } }));
+    const client = await liveCodexReader(account.grantId, owner);
+    const target = { provider: "openai" as const, accountIdentity: client.accountIdentity,
+      active: () => true, companyId, grantId: account.grantId, connectionId: account.connectionId };
+    const member = { companyId, grantId: account.grantId, subjectType: "user" as const, subjectId: owner };
+    const getPlan = async () => (await service.usageSummary(companyId, owner)).find(row => row.accountId === account.connectionId)?.planType;
+    try {
+      await service.refreshActiveQuota(target);
+      await db.insert(connectionGrantMembers).values(member);
+      await service.refreshActiveQuota({ ...target, provider: "google" });
+      await service.refreshActiveQuota({ ...target, accountIdentity: client.accountIdentity + "0" });
+      await service.refreshActiveQuota({ ...target, active: () => false });
+      expect(client.read).not.toHaveBeenCalled();
+      const [a, b] = await Promise.all([service.refreshActiveQuota(target), service.probeUsage(companyId, owner, target.connectionId)]);
+      expect(a).toMatchObject({ source: "codex_rpc", planType: "pro" });
+      expect(b).toEqual(a);
+      expect(client.read).toHaveBeenCalledTimes(1);
+      expect(await getPlan()).toBe("pro");
+      await db.insert(connectionGrantMembers).values({ ...member, subjectId: "bob" });
+      expect(await service.refreshActiveQuota(target)).toMatchObject({ errorCode: "connection_unavailable" });
+      await db.update(connectionGrants).set({ updatedAt: new Date(Date.now() + 1000) }).where(eq(connectionGrants.id, target.grantId));
+      expect(await getPlan()).toBeNull();
+    } finally { client.release(); }
+  });
+
+  it("drops an independent quota read if the owner loses the live session during the request", async () => {
+    const { aiUsageStore } = await import("../services/ai-usage-store.js");
+    const owner = "ended-quota-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "openai", method: "subscription", ownership: "personal",
+      name: "Ended quota", loginSessionId: "fixture", agentIds: [], allAgents: true },
+      JSON.stringify({ tokens: { access_token: "fixture", account_id: "ended" } }));
+    const client = await liveCodexReader(account.grantId, owner);
+    let open = true;
+    const original = client.read.getMockImplementation()!;
+    client.read.mockImplementationOnce(async () => {
+      const snapshot = await original();
+      open = false;
+      return snapshot;
+    });
+    try {
+      const result = await service.refreshActiveQuota({ provider: "openai", accountIdentity: client.accountIdentity,
+        active: () => open, companyId, grantId: account.grantId, connectionId: account.connectionId });
+      expect(client.read).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ errorCode: "connection_unavailable", limits: [] });
+      expect(aiUsageStore.getAccount("openai", account.connectionId, "ait")?.windows ?? []).toHaveLength(0);
+    } finally { client.release(); }
+  });
+
   it("coalesces live quota reads without opening a credential and fences rotation and revocation", async () => {
     const owner = "quota-cache-owner";
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
@@ -1214,6 +1268,10 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       }
       expect(cache).not.toHaveBeenCalled();
       expect(read).not.toHaveBeenCalled();
+      const target = { provider: "google" as const, accountIdentity: `${grant.id}:${owner}:${secret.id}:${secret.aiSessionEpoch}`,
+        active: () => true, companyId, grantId: account.grantId, connectionId: account.connectionId };
+      await service.refreshActiveQuota(target);
+      expect(read).not.toHaveBeenCalled();
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       await expect(service.probeUsage(companyId, "bob", account.connectionId)).rejects.toThrow("not found");
       // Revoking the scope during a live read must prevent both storage and delivery.
@@ -1225,7 +1283,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       expect(await check()).toMatchObject({ errorCode: "passive_telemetry_only" });
       process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE = scope;
       expect(await check()).toMatchObject({ status: "ok", source: "antigravity_cli", limits: [{ usedPercent: null, remaining: 3 }] });
-      expect(await check()).toMatchObject({ source: "antigravity_cli", limits: [{ remaining: 3 }] });
+      expect(await service.refreshActiveQuota(target)).toMatchObject({ source: "antigravity_cli", limits: [{ remaining: 3 }] });
       cache.mockImplementationOnce(async (key, probe) => {
         const cached = await observe(key, probe);
         delete process.env.PAPERCLIP_ANTIGRAVITY_USAGE_PILOT_SCOPE;
@@ -1314,7 +1372,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       { five_hour: { used_percentage: 101 } }, { five_hour: { used_percentage: null } },
       { five_hour: { used_percentage: 1, resets_at: observedAt - 1 } },
       { five_hour: { used_percentage: 1, resets_at: observedAt + 86400 } },
-      { provider: "google" }, { account_id: "spoofed" }, { five_hour: { used_percentage: 1, extra: true } }]) {
+      { provider: "google" }, { source: "unknown" }, { account_id: "spoofed" }, { five_hour: { used_percentage: 1, extra: true } }]) {
       await request(app).post(url).send({ ...body, ...invalid }).expect(422);
     }
     await request(app).post(url).send(body).expect(204);
@@ -1342,6 +1400,34 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       eq(activityLog.action, "ai_connection.owner_reported_usage")));
     expect(audit).toHaveLength(1);
     expect(JSON.stringify(audit[0]!.details)).not.toContain("used_percentage");
+    // A new owner SDK read may confirm an unchanged value. Replays, older
+    // snapshots and ordinary status-line redraws must not extend its life.
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const fresh = { grantId, observedAt: observedAt + 1801, source: "claude_sdk_usage", seven_day: body.seven_day };
+      clock.mockReturnValue(fresh.observedAt * 1000);
+      await request(app).post(url).send(fresh).expect(204);
+      const confirmed = await registry.metrics();
+      expect(confirmed).toContain(`} ${fresh.observedAt}\n`);
+      expect(confirmed).toContain("claude.seven_day");
+      expect(confirmed).not.toContain("claude.five_hour");
+      await request(app).post(url).send(fresh).expect(204);
+      await request(app).post(url).send({ ...fresh, observedAt: fresh.observedAt - 1, seven_day: { used_percentage: 91 } }).expect(204);
+      await request(app).post(url).send({ ...fresh, observedAt: fresh.observedAt - 61 }).expect(422);
+      await request(app).post(url).send({ ...fresh, observedAt: fresh.observedAt + 1 }).expect(422);
+      clock.mockReturnValue((fresh.observedAt + 120) * 1000);
+      await request(app).post(url).send({ grantId, observedAt: fresh.observedAt + 120, seven_day: body.seven_day }).expect(204);
+      expect(await registry.metrics()).toEqual(confirmed);
+      expect(aiUsageStore.getAccount("anthropic", connectionId, "ait")?.windows ?? []).toHaveLength(0);
+      await request(app).post(url).send({ ...fresh, observedAt: fresh.observedAt + 120, seven_day: { used_percentage: 51 } }).expect(204);
+      clock.mockReturnValue((fresh.observedAt + 500) * 1000);
+      await request(app).post(url).send({ grantId, observedAt: fresh.observedAt + 500, seven_day: body.seven_day }).expect(204);
+      expect(await registry.metrics()).toMatch(/paperclip_ai_owner_report_used_percent\{[^}]*window_id="claude.seven_day"[^}]*\} 51/);
+      clock.mockReturnValue((fresh.observedAt + 1800) * 1000);
+      expect(await registry.metrics()).toContain("claude.seven_day");
+      clock.mockReturnValue((fresh.observedAt + 1920) * 1000);
+      expect(await registry.metrics()).not.toContain("claude.seven_day");
+    } finally { clock.mockRestore(); }
     await db.insert(connectionGrantMembers).values(audience("bob"));
     expect(await registry.metrics()).not.toContain("claude.seven_day");
     await request(app).post(url).send(body).expect(404);

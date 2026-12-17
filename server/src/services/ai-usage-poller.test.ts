@@ -8,6 +8,7 @@ import {
   DEFAULT_AI_USAGE_POLL_INTERVAL_MS,
   type AiUsagePollTarget,
 } from "./ai-usage-poller.js";
+import { registerSubscriptionReader } from "./runner-subscription-reads.js";
 import { logger } from "../middleware/logger.js";
 import { aiUsageStore, createAiUsageStore } from "./ai-usage-store.js";
 
@@ -54,6 +55,30 @@ describe("ai-usage-poller", () => {
         PAPERCLIP_AI_USAGE_POLL_INITIAL_DELAY_MS: "5000",
       }),
     ).toEqual({ intervalMs: 120_000, initialDelayMs: 5_000 });
+  });
+
+  it("starts the scoped owner listener without a discovery scan and stops it with the poller", async () => {
+    vi.useFakeTimers();
+    const { db, service } = mockInventory();
+    const companyId = "aaaa0000-0000-4000-8000-000000000001";
+    const connectionId = "bbbb0000-0000-4000-8000-000000000002";
+    const grantId = "cccc0000-0000-4000-8000-000000000003";
+    const inventory = vi.spyOn(service, "listUsageTargets").mockResolvedValue([]);
+    const read = vi.spyOn(service, "refreshActiveQuota").mockResolvedValue(null);
+    const env = { PAPERCLIP_ACTIVE_QUOTA_SCOPES: ["openai", companyId, connectionId, grantId].join(":") };
+    const binding = { provider: "openai" as const, companyId, accountIdentity: grantId + ":alice:session:2" };
+    const release = registerSubscriptionReader(binding, {});
+    try {
+      expect(await startConfiguredAiUsagePoller(db, { ...env, PAPERCLIP_AI_USAGE_POLL_INTERVAL_MS: "0" })).toBeNull();
+      const poller = await startConfiguredAiUsagePoller(db, env);
+      try {
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(read).toHaveBeenCalledOnce();
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ ...binding, grantId, connectionId }));
+        expect(inventory).not.toHaveBeenCalled();
+      } finally { await poller?.stop(); }
+      expect(read.mock.calls[0]![0].active()).toBe(false);
+    } finally { release(); }
   });
 
   it("runs an initial poll after initialDelayMs and periodic polls every intervalMs", async () => {

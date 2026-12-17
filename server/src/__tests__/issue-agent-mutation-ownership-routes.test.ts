@@ -3793,6 +3793,43 @@ describe("agent issue mutation checkout ownership", () => {
         expect.objectContaining({ status: "cancelled", replacementIssueId: openBlockerId }),
         expect.anything(), undefined, expect.any(Array));
     });
+
+    // APP-7449: `dependentDisposition` rides only on a cancel and is checked before it.
+    it.each([
+      [{ status: "done", dependentDisposition: "clear" }, "dependent_disposition_requires_cancel"],
+      [{ status: "cancelled", dependentDisposition: "repoint" }, "repoint_blocker_required"],
+      [{ status: "cancelled", dependentDisposition: "clear", repointBlockerIssueId: openBlockerId }, "repoint_blocker_requires_repoint"],
+    ])("rejects %j with 422", async (body, code) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`).send(body);
+      expect(res.status, JSON.stringify(res.body)).toBe(422);
+      expect(res.body.details).toMatchObject({ code });
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects a repoint to a cancelled or foreign issue before cancelling", async () => {
+      for (const target of [{ status: "cancelled" }, { companyId: "99999999-9999-4999-8999-999999999999" }]) {
+        mockIssueService.getById.mockImplementation(async (id: string) => id === issueId
+          ? makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId })
+          : makeIssue({ id, ...target }));
+        const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+          .send({ status: "cancelled", dependentDisposition: "repoint", repointBlockerIssueId: openBlockerId });
+        expect(res.status, JSON.stringify(res.body)).toBe(422);
+      }
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    });
+
+    it("passes the planned disposition to the cancel and returns its summary", async () => {
+      mockIssueService.getById.mockResolvedValue(makeIssue({ status: "in_progress", assigneeAgentId: ownerAgentId }));
+      const res = await request(await createApp(ownerActor())).patch(`/api/issues/${issueId}`)
+        .send({ status: "cancelled", dependentDisposition: "clear" });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      const data = mockIssueService.update.mock.calls[0]?.[1];
+      expect(data).toMatchObject({ status: "cancelled",
+        cancelDependentDisposition: { disposition: "clear", authorizedDependentIssueIds: [] } });
+      expect(data).not.toHaveProperty("dependentDisposition");
+      expect(res.body.dependentDisposition).toEqual({ disposition: "clear", repointBlockerIssueId: null, affected: [], skipped: [] });
+    });
   });
 
   describe("agent status change on a task another run is executing", () => {

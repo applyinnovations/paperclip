@@ -11,6 +11,7 @@ import { supportsBackgroundAiUsagePolling, type AiAuthMethod, type AiConnectionU
 import { logger } from "../middleware/logger.js";
 import { usageErrorDiagnostics } from "./ai-connection-usage.js";
 import { aiConnectionService, warnUsageCheckFailure } from "./ai-connections.js";
+import { startActiveSubscriptionUsage } from "./active-subscription-usage.js";
 import { startUsageCheckpoint } from "./ai-usage-checkpoint.js";
 import { aiUsageStore, type AiUsageStore } from "./ai-usage-store.js";
 
@@ -241,10 +242,15 @@ export async function startConfiguredAiUsagePoller(
     // The service logs inside observe(). Its return value can be a cached failure.
     probeTarget: async target => { await service.probeBackgroundUsageTarget(target); },
   }) : null;
+  // A separate opt-in listener only reacts to managed clients. It never
+  // changes public-API polling eligibility or acquires a credential.
+  const active = config && env.PAPERCLIP_ACTIVE_QUOTA_SCOPES
+    ? startActiveSubscriptionUsage(env.PAPERCLIP_ACTIVE_QUOTA_SCOPES, service.refreshActiveQuota)
+    : null;
   poller?.start();
   if (config) logger.info(config, "background AI usage poller started");
   return { async stop() {
-    await poller?.stop();
+    await Promise.all([active?.stop(), poller?.stop()]);
     await flush?.();
   } };
 }

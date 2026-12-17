@@ -19,6 +19,9 @@
  * The sweep runs from the recovery delivery worker, so a cancel by any path
  * (issue route, issues service, plugin host, native runtime, tree cancel) is
  * covered, within the worker's reconstruction interval at the latest.
+ *
+ * A notice still unresolved a day later is escalated to the owner's manager or
+ * the CTO (`blocker-cancelled-escalations.ts`), once per notice key.
  */
 import { and, eq, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -38,6 +41,7 @@ import {
 } from "../issue-blocker-cancelled.js";
 import { issueService } from "../issues.js";
 import { logger } from "../../middleware/logger.js";
+import { escalateUnactionedCancelledBlockers, type BlockerCancelledEscalationWakeup } from "./blocker-cancelled-escalations.js";
 
 /** Dependents whose agent may be woken: not parked in the backlog by the board. */
 export const BLOCKER_CANCELLED_WAKEABLE_STATUSES = ["todo", "in_progress", "in_review", "blocked"];
@@ -109,7 +113,20 @@ async function readPending(db: Db, opts: { companyId?: string | null; cancelledI
 type PendingRow = Awaited<ReturnType<typeof readPending>>[number];
 
 export async function notifyDependentsOfCancelledBlockers(db: Db, enqueueWakeup: BlockerCancelledWakeup,
-  opts: { companyId?: string | null; cancelledIssueId?: string | null; maxNotices?: number } = {}) {
+  opts: { companyId?: string | null; cancelledIssueId?: string | null; maxNotices?: number; now?: number } = {}) {
+  const result = { ...await notifyOwners(db, enqueueWakeup, opts), escalated: 0 };
+  // A cancel-scoped pass is the prompt notice only; escalation waits a day.
+  if (opts.cancelledIssueId) return result;
+  const escalation = await escalateUnactionedCancelledBlockers(db, enqueueWakeup as unknown as BlockerCancelledEscalationWakeup,
+    { companyId: opts.companyId, now: opts.now });
+  result.escalated = escalation.escalated;
+  result.failed += escalation.failed;
+  result.more ||= escalation.more;
+  return result;
+}
+
+async function notifyOwners(db: Db, enqueueWakeup: BlockerCancelledWakeup,
+  opts: { companyId?: string | null; cancelledIssueId?: string | null; maxNotices?: number }) {
   const result = { notices: 0, woken: 0, deferred: 0, failed: 0, more: false };
   const maxNotices = opts.maxNotices ?? MAX_NOTICES_PER_PASS;
   const pending = await readPending(db, opts, maxNotices);

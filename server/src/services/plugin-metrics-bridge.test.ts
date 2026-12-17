@@ -78,6 +78,16 @@ describe("PluginMetricsBridge", () => {
     expect(out).not.toContain("_type");
   });
 
+  it.each([
+    "paperclip_pending_connection_interactions",
+    "paperclip_pending_connection_interactions_newest_created_timestamp_seconds",
+    "paperclip_connection_requests_suppressed_total",
+    "paperclip_connection_interaction_metrics_snapshot_timestamp_seconds",
+    "paperclip_connection_interaction_metrics_refresh_failures_total",
+  ])("reserves %s before registration", name => {
+    expect(new PluginMetricsBridge().record("example.github", name, 1)).toBe(false);
+  });
+
   it("rejects bridge-owned and server-reserved metric names without corrupting exposition", () => {
     const bridge = new PluginMetricsBridge({ maxSeriesPerPlugin: 1 });
 

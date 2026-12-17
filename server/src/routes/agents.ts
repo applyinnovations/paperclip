@@ -8241,7 +8241,16 @@ export function agentRoutes(
       eq(heartbeatRuns.companyId, issue.companyId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
     )).orderBy(sql`case when ${heartbeatRuns.id} = ${issue.executionRunId} then 0 when ${heartbeatRuns.status} = 'running' then 1 else 2 end`, desc(heartbeatRuns.createdAt)).limit(1);
-    res.json(run ? { runId: run.id, agentId: run.agentId, recoveryAction: await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id), execution: await executionProjectionForRun(db, issue.companyId, run.id) } : null);
+    if (!run) return res.json(null);
+    const [recoveryAction, execution] = await Promise.all([
+      issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id),
+      executionProjectionForRun(db, issue.companyId, run.id),
+    ]);
+    if (recoveryAction && req.actor.type === "agent") {
+      const { addAgentRecoveryActions } = await import("../services/issue-recovery-access.js");
+      await addAgentRecoveryActions(db, access, req.actor, issue, run, recoveryAction, execution);
+    }
+    res.json({ runId: run.id, agentId: run.agentId, recoveryAction, execution });
   });
 
   router.get("/issues/:issueId/active-run", async (req, res) => {

@@ -77,6 +77,48 @@ class Publish(unittest.TestCase):
         self.render()
         self.assertEqual(self.client.call_count, 2)
 
+    def sdk(self, data, mode="--sdk-read"):
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", ["publish", mode, *self.binding]), \
+                patch("sys.stdin") as stdin, patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            stdin.buffer = io.BytesIO(json.dumps(data).encode())
+            code = module["main"]()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "Claude owner report unavailable\n" if code else "")
+        return code
+
+    def test_sdk_delivery_replay_redraw_and_fresh_unchanged_value(self):
+        self.render()
+        data = {"source": "claude_sdk_usage", "observedAt": NOW - 2, "rate_limits": self.windows}
+        self.assertEqual(self.sdk(data), 0)
+        sent = json.loads(self.connection.request.call_args.kwargs["body"])
+        self.assertEqual(sent, {"grantId": self.binding[2], "source": data["source"],
+                                "observedAt": NOW - 2, **self.windows})
+        self.assertEqual(self.sdk(data), 0)
+        self.render()
+        self.assertEqual(self.client.call_count, 2)
+        self.assertEqual(self.sdk({**data, "observedAt": NOW - 1}), 0)
+        self.assertEqual(self.client.call_count, 3)
+        self.response.status = 422
+        self.assertEqual(self.sdk({**data, "observedAt": NOW}), 1)
+        self.assertEqual(self.client.call_count, 4)  # No silent protocol downgrade.
+        self.response.status = 204
+        self.assertEqual(self.sdk({**data, "observedAt": NOW}, "--sdk-legacy"), 0)
+        self.assertEqual(json.loads(self.connection.request.call_args.kwargs["body"]),
+                         {"grantId": self.binding[2], "observedAt": NOW, **self.windows})
+
+    def test_sdk_rejects_replays_and_unexpected_data_before_accessing_board_credentials(self):
+        data = {"source": "claude_sdk_usage", "observedAt": NOW, "rate_limits": self.windows}
+        with patch("os.open") as open_file:
+            for invalid in [None, [], {}, {**data, "source": "private"}, {**data, "observedAt": NOW + 1},
+                            {**data, "observedAt": NOW - 61}, {**data, "session": "private"},
+                            {**data, "rate_limits": {"five_hour": {"used_percentage": 101}}},
+                            {**data, "observedAt": NOW - 3, "rate_limits": {
+                                "five_hour": {"used_percentage": 0, "resets_at": NOW - 2}}}]:
+                self.assertEqual(self.sdk(invalid), 1)
+            self.assertEqual(self.render(json.dumps(data).encode()), "")
+            open_file.assert_not_called()
+
     def test_rejects_entire_list_before_io_for_any_invalid_target(self):
         original = self.binding
         second = [str(uuid4()) for _ in range(3)]

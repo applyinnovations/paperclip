@@ -42,4 +42,30 @@ During normal interactive work, compare the local line with the owner-reported G
 
 The server exposes separate `paperclip_ai_owner_report_used_percent`, `paperclip_ai_owner_report_observed_timestamp_seconds` and `paperclip_ai_owner_report_reset_timestamp_seconds` metrics. Filter on `provider="anthropic"`, `company_slug`, `account_id` (the connection UUID), and `window_id` (`claude.five_hour` or `claude.seven_day`). These personal observations are visible to readers of the metrics system. They cannot change scheduling, admission, billing or official provider usage. Each window expires on reset or 30 minutes after the last distinct reading, whichever comes first. Repeated identical redraws do not refresh it. Missing readings mean unknown. A server restart clears current reports.
 
-To disable one binding, remove its entire triplet from the personal command. To stop all forwarding, restore the previous personal setting. Existing time-series samples follow normal metrics retention. Run the offline tests with `python3 -B -m unittest discover -s .xlab -p 'test_claude_statusline*.py'`.
+To disable one binding, remove its entire triplet from the personal command. To stop status-line forwarding, restore the previous personal setting. Existing time-series samples follow normal metrics retention.
+
+## One explicit owner usage read
+
+An interactive redraw can carry the previous response's data. A separate local command can request a new reading through the [experimental Anthropic SDK usage method](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md#03169). Use it only on the subscription owner's trusted personal computer, after confirming the default signed-in profile still belongs to the selected grants. This command makes a provider request. It never supplies a prompt or uses the terminal's input. The SDK starts its bundled Claude Code client with session persistence off, an empty working directory, [safe mode](https://code.claude.com/docs/en/cli-reference), no configured tools or MCP servers, and a request to skip transcript analysis. The official client handles its own sign-in and cache. Admin-managed policies can still apply.
+
+Install `claude_owner_usage.mjs`, `claude_statusline.py` and `claude_statusline_publish.py` in a private directory outside project checkouts, mode 0700. Alongside them, install the published `@anthropic-ai/claude-agent-sdk` **0.3.328** and its matching native dependency (for example `@anthropic-ai/claude-agent-sdk-linux-x64` **0.3.328**) under `node_modules/@anthropic-ai/`. Retain their verified package contents and dependencies. The reader rejects SDK versions other than the tested one and package entry points resolving outside this directory. Use an absolute path to a trusted Node binary. Run this from the private directory only with the owner's explicit permission.
+
+```sh
+/usr/bin/env -i /absolute/path/node "$PWD/claude_owner_usage.mjs" --read
+```
+
+The only successful output is JSON containing `source`, `observedAt` in Unix seconds and five-hour or seven-day observations under `rate_limits`. The SDK's usage reply already expresses utilization on a 0–100 scale. The client ignores missing or invalid windows, including expired resets. No locally estimated token totals are used. Exit 3 means there was no usable plan reading, which can happen with insufficient profile scope. Exit 1 indicates a read failure and exit 2 indicates missing consent via `--read`. Stop on an unavailable reading or failure. Do not scrape the terminal, change sign-in, or retry through a private endpoint.
+
+For a separately authorized submission, use the same owner-only triplets and private Paperclip CLI profile described above. Supply the **new** output directly to the publisher. A saved reading must never be replayed with a new timestamp.
+
+```bash
+set -o pipefail
+/usr/bin/env -i /absolute/path/node "$PWD/claude_owner_usage.mjs" --read |
+  /usr/bin/env -i /usr/bin/python3 -I -S "$PWD/claude_statusline_publish.py" --sdk-read COMPANY_UUID CONNECTION_UUID GRANT_UUID
+```
+
+The publisher forwards only the eligible windows, grant, original observation time and `source=claude_sdk_usage` to the existing Board-only route. A newer independent read can confirm an unchanged percentage. Older observations and unchanged status-line redraws cannot refresh it. Missing windows retain their original expiry. The source is owner-asserted, so these readings remain informational. On a known older server, an explicitly authorized owner may use `--sdk-legacy` instead. That mode omits the unsupported source field and cannot reconfirm an unchanged reading. There is no automatic downgrade. The scripts do not install a recurring job.
+
+For a separately authorized owner-local timer, run the reader once with `--bind-owner` in place of `--read`. It requires a successful reading, saves a private fingerprint of the signed-in account and organization beside the reader, and refuses to overwrite it. Use `--read-bound` thereafter. A changed or missing identity blocks the read. Never rebind automatically. Keep the directory private, pin the destination list and executable, and use a bounded service with no parallel runs. Allow at least 15 minutes between reads. Back off on errors and disable the timer on a persistent failure or before switching profiles. The SDK publisher has a separate 12-second budget. Disable the timer and remove the local fingerprint to revoke this opt-in. No Paperclip process gets access to the owner's Claude session.
+
+Run offline fixture tests with `python3 -B -m unittest discover -s .xlab -p 'test_claude*.py'`.

@@ -773,6 +773,7 @@ Required capabilities:
 
 | API | Capability |
 |-----|------------|
+| `ctx.issues.enterReviewStage` | `issues.update` and `issues.wakeup` |
 | `ctx.issues.listExecutionDecisions` | `issues.read` |
 | `ctx.issues.relations.get` | `issue.relations.read` |
 | `ctx.issues.relations.setBlockedBy` / `addBlockers` / `removeBlockers` | `issue.relations.write` |

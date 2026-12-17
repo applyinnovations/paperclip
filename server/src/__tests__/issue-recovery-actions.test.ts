@@ -17,6 +17,8 @@ import {
   agentWakeupRequests,
   activityLog,
   companies,
+  companyMemberships,
+  principalPermissionGrants,
   createDb,
   documentRevisions,
   documents,
@@ -39,6 +41,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { buildPaperclipWakePayload, heartbeatService } from "../services/heartbeat.js";
 import { deliverReconciledExecutions, markExecutionReconciliation } from "../services/execution-recovery-resolution.js";
@@ -212,6 +215,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(projects);
     await db.delete(agentRuntimeState);
     await db.delete(agents);
+    await db.delete(principalPermissionGrants);
+    await db.delete(companyMemberships);
     await db.delete(companies);
     await db.delete(authUsers);
   });
@@ -2249,6 +2254,88 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(recorded!.evidence).toMatchObject({ executionReconciliation: { runId }, continuationDelivery: "pending" });
     await request(app).post(`/api/issues/${sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action!.id)))[0]).toEqual(recorded);
+  });
+
+  async function seedStrandedTask(cause = "stranded_assigned_issue") {
+    const f = await seedCompany();
+    const { companyId, coderId, sourceIssueId } = f;
+    const runId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId, issueId: sourceIssueId, status: "failed" });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, sourceIssueId));
+    const recovery = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId, sourceIssueId, kind: "stranded_assigned_issue", ownerType: "board",
+      returnOwnerAgentId: coderId, cause, fingerprint: runId, nextAction: "Review the failure.",
+      evidence: cause === "stranded_assigned_issue" ? {} : { runId },
+    });
+    return { ...f, recovery };
+  }
+
+  it("projects stranded recovery actions per caller without spending a retry", async () => {
+    const { companyId, managerId, sourceIssueId, recovery } = await seedStrandedTask();
+    const peer = randomUUID();
+    await db.insert(agents).values({ id: peer, companyId, name: "Peer", role: "engineer", adapterType: "codex_local" });
+    const reader = async (agentId: string, runId = randomUUID()) => {
+      await seedHeartbeatRun({ companyId, agentId, runId });
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = { type: "agent", agentId, companyId, runId, source: "agent_jwt", keyScope: { kind: "standard" } };
+        next();
+      });
+      app.use("/api", agentRoutes(db));
+      app.use(errorHandler);
+      return async () => (await request(app).get(`/api/issues/${sourceIssueId}/execution`).expect(200))
+        .body.execution.permittedActions;
+    };
+    const peerActions = await reader(peer);
+    const managerRun = randomUUID();
+    const managerActions = await reader(managerId, managerRun);
+    expect(await peerActions()).toEqual(["inspect_run"]);
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "operator",
+      status: "active", membershipRole: "admin" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: peer,
+      permissionKey: "tasks:retry", grantedByUserId: "operator" });
+    expect(await peerActions()).toEqual(["inspect_run", "retry"]);
+    expect(await managerActions()).toEqual(["inspect_run", "resolve"]);
+    for (const cause of ["native_continuation_requires_reconciliation", "execution_reconciliation_required",
+      "legacy_execution_requires_reconciliation"]) {
+      await db.update(issueRecoveryActions).set({ cause }).where(eq(issueRecoveryActions.id, recovery.id));
+      for (const actions of [peerActions, managerActions]) {
+        expect(await actions()).toEqual(["inspect_run"]);
+      }
+    }
+    expect(await db.select().from(activityLog).where(eq(activityLog.companyId, companyId))).toHaveLength(0);
+    await db.update(issueRecoveryActions).set({ cause: "stranded_assigned_issue" }).where(eq(issueRecoveryActions.id, recovery.id));
+    const { CROSS_ISSUE_INFLUENCE_LIMIT } = await import("../services/cross-issue-influence-limit.js");
+    const { AGENT_TASK_RETRY_DAILY_CAP } = await import("../services/agent-task-retry.js");
+    const event = { companyId, actorType: "agent", entityType: "issue", entityId: sourceIssueId };
+    await db.insert(activityLog).values([
+      ...Array.from({ length: AGENT_TASK_RETRY_DAILY_CAP }, () =>
+        ({ ...event, actorId: peer, action: "issue.retry_requested_by_agent" })),
+      ...Array.from({ length: CROSS_ISSUE_INFLUENCE_LIMIT }, () =>
+        ({ ...event, actorId: managerId, runId: managerRun, action: "issue.cross_issue_influence_observed" })),
+    ]);
+    expect(await peerActions()).toEqual(["inspect_run"]);
+    expect(await managerActions()).toEqual(["inspect_run"]);
+  });
+
+  it("settles the stranded recovery in the blocked to todo update", async () => {
+    const { companyId, sourceIssueId, recovery } = await seedStrandedTask();
+    const patched = await request(createApp()).patch(`/api/issues/${sourceIssueId}`).send({ status: "todo" }).expect(200);
+    expect(patched.body).toMatchObject({ status: "todo", activeRecoveryAction: null });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toBeNull();
+    const [row] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, recovery.id));
+    expect(row).toMatchObject({ status: "resolved", resolutionNote: expect.stringContaining("todo") });
+    const events = await db.select().from(activityLog).where(and(eq(activityLog.entityId, sourceIssueId),
+      eq(activityLog.action, "issue.recovery_action_resolved")));
+    expect(events).toMatchObject([{ actorType: "system", details: { recoveryActionId: recovery.id } }]);
+  });
+
+  it.each(["native_continuation_requires_reconciliation", "execution_reconciliation_required",
+    "legacy_execution_requires_reconciliation"])("keeps the %s hold on blocked to todo", async cause => {
+    const { companyId, sourceIssueId, recovery } = await seedStrandedTask(cause);
+    await request(createApp()).patch(`/api/issues/${sourceIssueId}`).send({ status: "todo" }).expect(409);
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toMatchObject({ id: recovery.id, cause });
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0]!.status).toBe("blocked");
   });
 
   async function seedHeldBlockedTask() {

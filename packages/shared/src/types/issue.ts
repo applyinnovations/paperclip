@@ -719,6 +719,19 @@ export interface IssueBlockerCancelledWakeContext {
   cancelledBlockerStatusVersion: number;
   /** Every blocker the issue still lists, the cancelled one included. */
   blockerIssueIds: string[];
+  /**
+   * Set when the woken agent is not the issue's owner: the cancelled blocker
+   * has been left unresolved for a day, so its owner's manager (or the CTO)
+   * is asked to decide instead.
+   */
+  escalation?: {
+    ownerAgentId: string | null;
+    ownerAgentName: string | null;
+    ownerUserId: string | null;
+    /** When the owner was first told, ISO 8601. */
+    noticedAt: string;
+    target: "manager" | "cto";
+  };
 }
 
 export interface IssueRecoveryAction {

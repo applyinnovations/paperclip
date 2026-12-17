@@ -2231,7 +2231,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       existingWake: Boolean(existingWake),
     });
     if (decision.kind === "exhausted") {
-      await escalateExhaustedIssueReviewPathRecovery(db, { run, issueId: issue.id });
+      // A corrective run that never completed is re-queued (bounded) instead
+      // of spending the single recovery attempt.
+      await escalateExhaustedIssueReviewPathRecovery(db, { run, issueId: issue.id, enqueueWakeup });
       return;
     }
     if (decision.kind !== "enqueue") return;
