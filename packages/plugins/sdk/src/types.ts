@@ -1833,6 +1833,59 @@ export interface PluginIssueExecutionDecision extends PluginIssueExecutionDecisi
   body: string;
 }
 
+export interface PluginIssueEnterReviewStageInput {
+  issueId: string;
+  companyId: string;
+  reason?: string;
+  contextSource?: string;
+  idempotencyKey?: string | null;
+  /** Defaults to false. Only opt in for a deliberate re-review. */
+  allowFromChangesRequested?: boolean;
+  metadata?: Record<string, unknown>;
+}
+
+export type PluginIssueEnterReviewStageResult =
+  | {
+      outcome: "entered";
+      issue: Issue;
+      stageId: string;
+      participantAgentId: string;
+      /** If false, retry only requestWakeup. The stage is already committed. */
+      wakeQueued: boolean;
+      runId: string | null;
+      settledRecoveryActionId: string | null;
+    }
+  | { outcome: "already_in_review"; issue: Issue }
+  | {
+      outcome: "refused";
+      issue: Issue;
+      refusalCode:
+        | "terminal_status"
+        | "no_review_stage"
+        | "changes_requested_active"
+        | "pending_approval_stage"
+        | "human_assigned"
+        | "subtree_pause_hold"
+        | "unresolved_dependencies"
+        | "human_hold"
+        | "human_hold_pending_interaction"
+        | "human_hold_pending_approval"
+        | "explicit_blocker_hold"
+        | "execution_recovery_reconciliation_hold"
+        | "blocked_non_recovery_hold"
+        | "active_execution_in_progress"
+        | "no_eligible_reviewer"
+        | "reviewer_paused"
+        | "reviewer_not_invokable"
+        | "budget_blocked";
+      message: string;
+      owner: {
+        assigneeAgentId: string | null;
+        assigneeUserId: string | null;
+        returnAssigneeAgentId: string | null;
+      };
+    };
+
 /**
  * `ctx.issues` — read and mutate issues plus comments.
  *
@@ -1855,6 +1908,9 @@ export interface PluginIssueExecutionDecision extends PluginIssueExecutionDecisi
  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
  */
 export interface PluginIssuesClient {
+  /** Enter the configured review stage and wake its agent. Requires issues.update and issues.wakeup. */
+  enterReviewStage(input: PluginIssueEnterReviewStageInput): Promise<PluginIssueEnterReviewStageResult>;
+
   list(input: {
     companyId: string;
     projectId?: string;
