@@ -984,6 +984,49 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     }
   });
 
+  it("holds a queued stage participant run behind a handed-off legacy predecessor until execution and lease cleanup finish, then wakes dispatch", async () => {
+    const f = await reassignedPredecessorFixture("running");
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "legacy",
+      resultJson: { issueHandoffIssueId: f.issue.id },
+    }).where(eq(heartbeatRuns.id, f.previous.id));
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId: f.company.id,
+      issueId: f.issue.id,
+      heartbeatRunId: f.previous.id,
+      status: "active",
+      provider: "kubernetes",
+      providerLeaseId: `sandbox-${f.previous.id}`,
+    }).returning();
+    f.deps.activeRunExecutions.delete(f.previous.id);
+
+    // Still running -> reviewer stays queued.
+    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
+    // Terminal in DB, but still live in-process -> reviewer stays queued.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.previous.id));
+    f.deps.liveRunExecutions.has.mockImplementation(id => id === f.previous.id);
+    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
+    // Left liveRunExecutions, but sandbox lease still active -> reviewer stays queued.
+    f.deps.liveRunExecutions.has.mockReturnValue(false);
+    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
+    // Lease released -> notifyOtherAgentsQueuedOnSettledIssue fires and claim succeeds.
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(eq(environmentLeases.id, lease!.id));
+    let wakes = 0;
+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => { wakes += 1; });
+    try {
+      const settledLegacy = { ...f.previous, runtimeMode: "legacy", resultJson: { issueHandoffIssueId: f.issue.id } };
+      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, settledLegacy)).toBe(true);
+      await vi.waitFor(() => expect(wakes).toBeGreaterThan(0));
+      // A non-handed-off legacy run does not emit an unrelated cross-agent wake.
+      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, { ...settledLegacy, resultJson: {} })).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+    expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
+  });
+
   it("keeps a retry queued after failed cleanup and until its local executor releases", async () => {
     const f = await pendingPredecessorFixture();
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "failed" })
