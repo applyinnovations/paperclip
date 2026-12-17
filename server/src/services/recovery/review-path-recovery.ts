@@ -76,6 +76,100 @@ export function isReviewPathRecoveryIdempotencyConflict(error: unknown): boolean
   return false;
 }
 
+/**
+ * A corrective review-path run that never completed (an infrastructure,
+ * setup, adapter, timeout or cancellation failure) has not used its single
+ * recovery attempt: the agent never got to restore a path. Paperclip queues
+ * the same repair again, at most this many times per consumed path, before it
+ * asks the board for a disposition.
+ */
+export const REVIEW_PATH_TRANSIENT_RETRY_MAX = 3;
+
+/**
+ * Failures a new attempt cannot fix: a person stopped the work, or the
+ * account, agent or company needs someone to act first. These escalate at once.
+ */
+const REVIEW_PATH_NON_TRANSIENT_ERROR_CODES = new Set([
+  "operator_interrupted",
+  "company_emergency_stop",
+  "agent_not_invokable",
+  "configuration_incomplete",
+  "github_access_denied",
+  "issue_reassigned",
+  "issue_closed_before_start",
+  "provider_quota",
+  "native_provider_usage_limit",
+  "sandbox_disk_full",
+  "missing_low_trust_boundary_scope",
+  "unsupported",
+]);
+
+export function readReviewPathTransientRetryCount(contextSnapshot: Record<string, unknown> | null | undefined) {
+  const value = contextSnapshot?.reviewPathTransientRetryCount;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Whether a finished corrective run ended before the agent could act on the
+ * repair. Only a `succeeded` run has spent the single recovery attempt.
+ */
+export function isTransientReviewPathRecoveryFailure(run: { status: string; errorCode?: string | null }) {
+  if (run.status === "succeeded") return false;
+  if (run.errorCode && REVIEW_PATH_NON_TRANSIENT_ERROR_CODES.has(run.errorCode)) return false;
+  return run.status === "failed" || run.status === "cancelled" || run.status === "timed_out"
+    || run.status === "interrupted";
+}
+
+export type ReviewPathTransientRetryWake = {
+  attempt: number;
+  idempotencyKey: string;
+  payload: Record<string, unknown>;
+  contextSnapshot: Record<string, unknown>;
+};
+
+/**
+ * The next wake for a corrective run that ended transiently, or null when the
+ * run completed, the failure is not transient, or the retry cap is spent.
+ */
+export function buildReviewPathTransientRetryWake(input: {
+  issueId: string;
+  run: { id: string; status: string; errorCode?: string | null; contextSnapshot: Record<string, unknown> | null | undefined };
+}): ReviewPathTransientRetryWake | null {
+  if (!isTransientReviewPathRecoveryFailure(input.run)) return null;
+  const context = input.run.contextSnapshot ?? {};
+  const attempt = readReviewPathTransientRetryCount(context) + 1;
+  if (attempt > REVIEW_PATH_TRANSIENT_RETRY_MAX) return null;
+  const consumedPathRef = reviewPathConsumedRefFromRun({
+    runId: input.run.id, issueId: input.issueId, contextSnapshot: context,
+  });
+  const payload = withRecoveryContext({
+    issueId: input.issueId,
+    taskId: input.issueId,
+    sourceIssueId: input.issueId,
+    sourceRunId: readNonEmptyString(context.sourceRunId) ?? input.run.id,
+    transientFailureRunId: input.run.id,
+    reviewPathLost: true,
+    reviewPathConsumedRef: consumedPathRef,
+    reviewPathRecoveryAttempt: 1,
+    maxReviewPathRecoveryAttempts: 1,
+    reviewPathTransientRetryCount: attempt,
+    maxReviewPathTransientRetries: REVIEW_PATH_TRANSIENT_RETRY_MAX,
+    instruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
+  }, "normal_model");
+  return {
+    attempt,
+    // Stays under the review-path idempotency index (`issue_review_path_lost:`
+    // prefix), so concurrent finalizers of the same run queue one wake.
+    idempotencyKey: `${buildIssueReviewPathLostIdempotencyKey({ issueId: input.issueId, consumedPathRef })}:transient:${attempt}`,
+    payload,
+    contextSnapshot: withRecoveryContext({
+      ...payload,
+      wakeReason: ISSUE_REVIEW_PATH_LOST_WAKE_REASON,
+      source: readNonEmptyString(context.source) ?? "heartbeat.review_path_disposition",
+    }, "normal_model"),
+  };
+}
+
 export type IssueReviewPathRecoveryDecision =
   | {
       kind: "enqueue";

@@ -87,7 +87,9 @@ export function buildJobManifest(input: BuildJobManifestInput): Record<string, u
             },
           ],
           volumes: [
-            { name: "workspace", emptyDir: { sizeLimit: "8Gi" } },
+            // Same sizing as sandbox-cr-builder.ts: a pnpm monorepo checkout
+            // reached 6.5G after install; 8Gi evicted agents mid-run.
+            { name: "workspace", emptyDir: { sizeLimit: "16Gi" } },
             { name: "home", emptyDir: { sizeLimit: "1Gi" } },
             { name: "cache", emptyDir: { sizeLimit: "1Gi" } },
             // The run points HOME, XDG_* and provider homes under /tmp, so package

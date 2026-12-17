@@ -33,6 +33,10 @@ const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
+// Match HTTP2_BRIDGE_MAX_CONCURRENT_STREAMS (4) and the queue gateway's own
+// aggregate body-byte ledger so multiple queued requests forward concurrently
+// without head-of-line blocking behind one slow host API call.
+const DEFAULT_BRIDGE_MAX_CONCURRENT_REQUESTS = 4;
 // A `BridgeBodyReservation` owner (`http2-bridge-server.ts`) now bounds the
 // process-wide total of live request and response body bytes at
 // `HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES` (1 GiB), so this per-body limit can
@@ -877,13 +881,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
   client: SandboxCallbackBridgeQueueClient;
   queueDir: string;
   pollIntervalMs?: number | null;
-  // Per-iteration timeout for one poll-loop client call (the `listJsonFiles`
-  // poll and one `processRequestFile`). On timeout the loop `catch` runs
-  // `failPendingRequests`. Defaults to DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
+  // Per-request timeout for one poll-loop `listJsonFiles` call or one
+  // `processRequestFile` attempt. A single request timeout isolates its
+  // recovery (abort/504 backstop or 503) to that request alone; it never fails
+  // unrelated queued requests. Defaults to DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS.
   iterationTimeoutMs?: number | null;
-  // Watchdog threshold. When the loop makes no successful iteration within this
-  // time, the watchdog runs `failPendingRequests` and surfaces a run-level error
-  // through `runtimeSpan`. Defaults to DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS.
+  // Maximum number of queued requests forwarded concurrently by this worker.
+  // Defaults to DEFAULT_BRIDGE_MAX_CONCURRENT_REQUESTS.
+  maxConcurrentRequests?: number | null;
+  // Watchdog threshold. When sandbox-channel I/O makes no progress within this
+  // time, the watchdog runs `failPendingRequests` and surfaces a run-level
+  // error through `runtimeSpan`. Host-side `handleRequest` latency does not
+  // hold this back. Defaults to DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS.
   watchdogTimeoutMs?: number | null;
   // Grace the recovery path gives an aborted in-flight handler to finalize its
   // own response before the recovery path writes a non-retryable 504 backstop.
@@ -921,6 +930,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
 }): Promise<SandboxCallbackBridgeWorkerHandle> {
   const pollIntervalMs = normalizeTimeoutMs(input.pollIntervalMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS);
   const iterationTimeoutMs = normalizeTimeoutMs(input.iterationTimeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS);
+  const maxConcurrentRequests = normalizeTimeoutMs(
+    input.maxConcurrentRequests,
+    DEFAULT_BRIDGE_MAX_CONCURRENT_REQUESTS,
+  );
   const watchdogTimeoutMs = normalizeTimeoutMs(input.watchdogTimeoutMs, DEFAULT_BRIDGE_WATCHDOG_TIMEOUT_MS);
   const abortedHandlerGraceMs = normalizeTimeoutMs(
     input.abortedHandlerGraceMs,
@@ -949,13 +962,63 @@ export async function startSandboxCallbackBridgeWorker(input: {
   }
 
   let stopping = false;
-  let inFlight = 0;
   let settled = false;
   let stopDeadline = Number.POSITIVE_INFINITY;
   let settleResolve: (() => void) | null = null;
   const settledPromise = new Promise<void>((resolve) => {
     settleResolve = resolve;
   });
+  const activeTasks = new Set<symbol>();
+  const slotWaiters: Array<() => void> = [];
+  const stopWaiters: Array<() => void> = [];
+  const notifySlotAvailable = () => {
+    while (slotWaiters.length > 0) {
+      slotWaiters.shift()?.();
+    }
+  };
+  const notifyStop = () => {
+    while (stopWaiters.length > 0) {
+      stopWaiters.shift()?.();
+    }
+    notifySlotAvailable();
+  };
+  const waitWithWake = (delayMs: number, wakeOnSlot: boolean): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        const stopIdx = stopWaiters.indexOf(finish);
+        if (stopIdx !== -1) {
+          stopWaiters.splice(stopIdx, 1);
+        }
+        if (wakeOnSlot) {
+          const slotIdx = slotWaiters.indexOf(finish);
+          if (slotIdx !== -1) {
+            slotWaiters.splice(slotIdx, 1);
+          }
+        }
+        resolve();
+      };
+      stopWaiters.push(finish);
+      if (wakeOnSlot) {
+        slotWaiters.push(finish);
+      }
+      timer = setTimeout(finish, delayMs);
+    });
+  // Timestamp of the last confirmed healthy sandbox-channel I/O (`listJsonFiles`,
+  // `fileSize`, `readTextFile`, `writeBridgeResponse`, `remove`) or wake from a
+  // healthy inter-poll sleep. Decoupled from host-side `handleRequest` latency
+  // so slow Paperclip API calls never false-trip the sandbox-unresponsive watchdog.
+  let lastSandboxChannelActivityAt = Date.now();
+  let inHealthyPollSleep = false;
+  const recordSandboxChannelActivity = () => {
+    lastSandboxChannelActivityAt = Date.now();
+  };
   const authorizeRequest = input.authorizeRequest ??
     ((request: SandboxCallbackBridgeRequest) => authorizeSandboxCallbackBridgeRequestWithRoutes(request));
   const buildWorkerFailureMessage = (error: unknown) =>
@@ -1019,26 +1082,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
 
   const processRequestFile = async (
     fileName: string,
+    guard: RequestFinalizeGuard,
     timing: BridgeRequestTiming = createBridgeRequestTiming(),
+    onIntakeSettled?: () => void,
+    shouldKeepGuardOnExit?: () => boolean,
   ) => {
-    // Skip a request that already has an active attempt. The guard map holds only
-    // in-flight attempts; the attempt's finally removes its guard when it ends. A
-    // file that still has a guard is in flight, or it waits for its aborted-handler
-    // 504 backstop. A second attempt would register a new guard and re-run the host
-    // mutation, so the mutation could apply twice.
-    if (inFlightRequestGuards.has(fileName)) {
-      return;
-    }
     const requestPath = path.posix.join(directories.requestsDir, fileName);
     const responsePath = path.posix.join(directories.responsesDir, fileName);
-    const guard: RequestFinalizeGuard = {
-      claim: "unclaimed",
-      controller: new AbortController(),
-      finalized: false,
-    };
-    inFlightRequestGuards.set(fileName, guard);
     const reservation = createBridgeBodyReservation();
     const envelopeReadReservation = createBridgeBodyReservation();
+    let processThrew = false;
     // Claim the request for the handler. Return `false` when the recovery path
     // already claimed it; the caller must then not run the mutation and must not
     // write a response, because the recovery path writes a 503 and the caller
@@ -1086,7 +1139,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
             iterationTimeoutMs,
             `Sandbox callback bridge write response for ${response.id}`,
           );
-          await input.client.remove(requestPath).catch(() => undefined);
+          recordSandboxChannelActivity();
+          await input.client.remove(requestPath)
+            .then(() => {
+              recordSandboxChannelActivity();
+            })
+            .catch(() => undefined);
           return;
         } catch (error) {
           lastWriteError = error instanceof Error ? error.message : String(error);
@@ -1114,7 +1172,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
       const envelopeBytes = input.client.fileSize
-        ? await input.client.fileSize(requestPath).catch(() => maxEnvelopeBytes)
+        ? await input.client.fileSize(requestPath)
+            .then((size) => {
+              recordSandboxChannelActivity();
+              return size;
+            })
+            .catch(() => maxEnvelopeBytes)
         : maxEnvelopeBytes;
       if (envelopeBytes > maxEnvelopeBytes) {
         await finalize({
@@ -1138,6 +1201,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       timing.enter("read");
       try {
         raw = await input.client.readTextFile(requestPath, readLimit);
+        recordSandboxChannelActivity();
       } catch (error) {
         // The gateway deletes a request file when its caller stops waiting
         // (client-side timeout cleanup). A read that fails because the file is
@@ -1145,7 +1209,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
         // vanished and skip quietly instead of escalating into a recovery
         // pass. A file that is still listed rethrows, so a real read fault
         // keeps its existing handling.
-        const remaining = await input.client.listJsonFiles(directories.requestsDir).catch(() => null);
+        const remaining = await input.client.listJsonFiles(directories.requestsDir)
+          .then((files) => {
+            recordSandboxChannelActivity();
+            return files;
+          })
+          .catch(() => null);
         if (remaining !== null && !remaining.includes(fileName)) {
           return;
         }
@@ -1207,9 +1276,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
       timing.enter("forward");
       try {
         const { bodyEncoding, ...forwardRequest } = request;
-        const result = await input.handleRequest({ ...forwardRequest,
-          body: bodyEncoding === "base64" ? decodeSandboxBridgeBody(request, maxBodyBytes) : request.body,
-        }, { signal: guard.controller.signal, reservation });
+        const handlePromise = Promise.resolve(
+          input.handleRequest({
+            ...forwardRequest,
+            body: bodyEncoding === "base64" ? decodeSandboxBridgeBody(request, maxBodyBytes) : request.body,
+          }, { signal: guard.controller.signal, reservation }),
+        );
+        // Intake (stat/read/authorize) is complete and the host handler has
+        // started. Release the poll loop so other queued requests can be
+        // dispatched concurrently up to `maxConcurrentRequests` without
+        // head-of-line blocking behind a slow host API call.
+        onIntakeSettled?.();
+        const result = await handlePromise;
         handlerReturned = true;
         const responseBytes = Buffer.byteLength(result.body ?? "");
         if (responseBytes > maxBodyBytes) throw new Error("Bridge response body exceeded the configured size limit.");
@@ -1266,17 +1344,21 @@ export async function startSandboxCallbackBridgeWorker(input: {
         }
       }
       await finalize(response);
+    } catch (error) {
+      processThrew = true;
+      throw error;
     } finally {
+      onIntakeSettled?.();
       envelopeReadReservation.release();
       reservation.release();
-      // Drop the guard only when it still points to this attempt. A retry can
-      // register a new attempt under the same file name; that new guard must
-      // stay in the map. Keep the guard when a backstop is still pending: a
-      // failed terminal write re-arms the backstop and keeps the request file,
-      // so the guard must stay in the map. The poll loop then skips the file and
-      // does not re-run a possibly-committed mutation before the backstop writes
-      // its 504.
-      if (guard.backstopTimer === undefined && inFlightRequestGuards.get(fileName) === guard) {
+      // Drop the guard only when it still points to this attempt, no backstop
+      // is pending, and no outer recovery pass owns cleanup for a thrown error.
+      if (
+        !processThrew &&
+        !shouldKeepGuardOnExit?.() &&
+        guard.backstopTimer === undefined &&
+        inFlightRequestGuards.get(fileName) === guard
+      ) {
         inFlightRequestGuards.delete(fileName);
       }
     }
@@ -1320,7 +1402,15 @@ export async function startSandboxCallbackBridgeWorker(input: {
         );
         // The 504 backstop reached the caller. Remove the request file, so the
         // poll loop does not list it again and re-run the mutation.
-        await input.client.remove(requestPath).catch(() => undefined);
+        recordSandboxChannelActivity();
+        await input.client.remove(requestPath)
+          .then(() => {
+            recordSandboxChannelActivity();
+          })
+          .catch(() => undefined);
+        if (inFlightRequestGuards.get(fileName) === guard) {
+          inFlightRequestGuards.delete(fileName);
+        }
         return;
       } catch (error) {
         console.warn(
@@ -1369,31 +1459,127 @@ export async function startSandboxCallbackBridgeWorker(input: {
     }
   };
 
+  // Write a retry-safe 503 response for one unclaimed/abandoned request file
+  // and remove the request file only after the write lands. Shared between
+  // single-request failure isolation (`failSingleRequest`) and full-queue
+  // recovery (`failPendingRequests` on sandbox-lost, watchdog trip, or stop).
+  const writeRecovery503ForFile = async (
+    fileName: string,
+    message: string,
+    options: { recordActivity?: boolean } = {},
+  ) => {
+    const requestPath = path.posix.join(directories.requestsDir, fileName);
+    const responsePath = path.posix.join(directories.responsesDir, fileName);
+    const requestId = fileName.replace(/\.json$/i, "") || randomUUID();
+    let responseId = requestId;
+    try {
+      const raw = await withTimeout(
+        input.client.readTextFile(requestPath),
+        iterationTimeoutMs,
+        `Sandbox callback bridge read pending request ${requestId}`,
+      );
+      if (options.recordActivity) {
+        recordSandboxChannelActivity();
+      }
+      const parsed = JSON.parse(raw) as Partial<SandboxCallbackBridgeRequest>;
+      if (typeof parsed.id === "string" && parsed.id.length > 0) {
+        responseId = parsed.id;
+      }
+    } catch (error) {
+      // The read or the parse failed, most likely on the same dead channel that
+      // triggered this recovery. Keep the request file, so a later recovery pass
+      // can still read it and deliver a terminal 503. A remove here drops the
+      // request and strands the caller until its own deadline.
+      console.warn(
+        `[paperclip] sandbox callback bridge could not read pending request ${requestId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    // Write the 503 first, then remove the request file only after the write
+    // lands. Retry a transient failure, bounded by the per-iteration timeout,
+    // exactly like the finalize and 504 backstop writes. When every attempt
+    // fails, keep the request file. A later recovery pass, or the caller retry,
+    // then still finds the queued request and delivers a terminal 503, instead
+    // of a silent drop that strands the caller until its own deadline. The
+    // request is unclaimed or abandoned, so its host mutation never ran; a later
+    // 503 stays exactly-once.
+    let wrote503 = false;
+    let lastWriteError = "Sandbox callback bridge could not write the recovery 503.";
+    for (let attempt = 1; attempt <= MAX_BACKSTOP_WRITE_ATTEMPTS; attempt += 1) {
+      try {
+        await withTimeout(
+          writeBridgeResponse(input.client, requestPath, responsePath, {
+            id: responseId,
+            status: 503,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ error: message }),
+            completedAt: new Date().toISOString(),
+          }, {
+            requireRequestPath: false,
+          }),
+          iterationTimeoutMs,
+          `Sandbox callback bridge write 503 for ${requestId}`,
+        );
+        if (options.recordActivity) {
+          recordSandboxChannelActivity();
+        }
+        wrote503 = true;
+        break;
+      } catch (error) {
+        lastWriteError = error instanceof Error ? error.message : String(error);
+        console.warn(
+          `[paperclip] sandbox callback bridge failed to write recovery 503 for ${requestId} (attempt ${attempt}/${MAX_BACKSTOP_WRITE_ATTEMPTS}): ${lastWriteError}`,
+        );
+        if (attempt < MAX_BACKSTOP_WRITE_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, BACKSTOP_WRITE_RETRY_MS));
+        }
+      }
+    }
+    if (wrote503) {
+      // The 503 landed. Remove the request file, so the poll loop does not
+      // re-process it.
+      await input.client.remove(requestPath)
+        .then(() => {
+          if (options.recordActivity) {
+            recordSandboxChannelActivity();
+          }
+        })
+        .catch(() => undefined);
+    } else {
+      // Every 503 write failed. Keep the request file for a later recovery pass.
+      console.warn(
+        `[paperclip] sandbox callback bridge kept queued request ${requestId} after every recovery 503 write failed: ${lastWriteError}`,
+      );
+    }
+  };
+
+  // Isolate a single request timeout or failure to that specific request file
+  // and guard. Never abort or write 503 to unrelated queued requests; full-queue
+  // `failPendingRequests` is reserved for sandbox-lost, watchdog unresponsiveness,
+  // and worker stop/drain.
+  const failSingleRequest = async (
+    fileName: string,
+    guard: RequestFinalizeGuard,
+    message: string,
+  ) => {
+    if (guard.claim === "handler") {
+      guard.controller.abort(new Error(message));
+      scheduleAbortedHandlerBackstop(fileName, guard, message);
+      return;
+    }
+    guard.claim = "abandon";
+    await writeRecovery503ForFile(fileName, message, { recordActivity: true });
+  };
+
   // Abort every queued request with a 503. The `abandonInFlight` option controls
   // the completion fence for a request a `processRequestFile` attempt still owns.
-  // The timeout and watchdog recovery pass `true`: the loop already gave up on
-  // the request. When the handler did not yet start the host operation, claim the
-  // request so a later handler claim bails, then write the 503. When the handler
-  // already started, skip the 503; the recovery cannot cancel an in-flight host
-  // operation, and a 503 there would make the caller retry and apply the mutation
-  // twice. The stop drain passes `false` (the default): a request the loop
-  // already picked up keeps its normal completion, so a late handler result still
-  // wins over the drain 503, exactly like the earlier stop behavior.
+  // Reserved strictly for sandbox-lost, genuine sandbox-channel watchdog trips,
+  // and worker stop/drain.
   const failPendingRequests = async (
     message: string,
     options: { abandonInFlight?: boolean } = {},
   ) => {
     if (options.abandonInFlight) {
-      // Abort every in-flight handler first, then arm its 504 backstop. The loop
-      // already gave up on the request. A handler that threads the signal into
-      // its work stops, rejects, and finalizes with its own error response inside
-      // the grace, so the request does not strand. A handler that ignores the
-      // signal and never settles does not finalize inside the grace; the backstop
-      // timer then writes a non-retryable 504, so the request still never
-      // strands. This reads the guard map directly, so it runs even when the
-      // request listing below fails on the same dead channel. It never writes a
-      // 503 for a handler-owned request: the recovery cannot cancel a committed
-      // host mutation, so a retryable status there could apply the mutation twice.
       for (const [fileName, guard] of inFlightRequestGuards.entries()) {
         if (guard.claim === "handler") {
           guard.controller.abort(new Error(message));
@@ -1401,10 +1587,6 @@ export async function startSandboxCallbackBridgeWorker(input: {
         }
       }
     }
-    // Wrap each client call in the per-iteration timeout. When the sandbox
-    // channel is unresponsive, a client call hangs with no reject. The timeout
-    // keeps this recovery path fail-fast, so it never re-hangs on the same dead
-    // channel that triggered the recovery.
     const fileNames = await withTimeout(
       input.client.listJsonFiles(directories.requestsDir),
       iterationTimeoutMs,
@@ -1413,96 +1595,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
     for (const fileName of fileNames) {
       const guard = inFlightRequestGuards.get(fileName);
       if (guard && guard.claim === "handler" && (options.abandonInFlight || guard.controller.signal.aborted)) {
-        // The handler already started this request's host operation, or it already
-        // finalized the request. The timeout and watchdog cannot cancel a host
-        // operation that is in flight. A competing 503 here makes the caller retry
-        // while the original mutation still completes, so the mutation applies
-        // twice. Leave the request for the handler to finalize, or for the 504
-        // backstop to finalize when the handler never settles. The recovery path
-        // reaches this skip through `abandonInFlight`. The stop drain reaches it
-        // only when the recovery path already aborted the handler, so a request
-        // whose 504 backstop write failed and kept its file never gets a competing
-        // 503 on stop. A normal in-flight handler at a graceful stop is not
-        // aborted, so it still gets the stop drain 503.
         continue;
       }
       if (options.abandonInFlight && guard) {
-        // The handler did not start the host operation yet. Claim the request, so
-        // the handler bails at its host-operation claim instead of running the
-        // mutation. A retry after the 503 then applies the mutation once.
         guard.claim = "abandon";
       }
-      const requestPath = path.posix.join(directories.requestsDir, fileName);
-      const responsePath = path.posix.join(directories.responsesDir, fileName);
-      const requestId = fileName.replace(/\.json$/i, "") || randomUUID();
-      let responseId = requestId;
-      try {
-        const raw = await withTimeout(
-          input.client.readTextFile(requestPath),
-          iterationTimeoutMs,
-          `Sandbox callback bridge read pending request ${requestId}`,
-        );
-        const parsed = JSON.parse(raw) as Partial<SandboxCallbackBridgeRequest>;
-        if (typeof parsed.id === "string" && parsed.id.length > 0) {
-          responseId = parsed.id;
-        }
-      } catch (error) {
-        // The read or the parse failed, most likely on the same dead channel that
-        // triggered this recovery. Keep the request file, so a later recovery pass
-        // can still read it and deliver a terminal 503. A remove here drops the
-        // request and strands the caller until its own deadline.
-        console.warn(
-          `[paperclip] sandbox callback bridge could not read pending request ${requestId}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        continue;
-      }
-      // Write the 503 first, then remove the request file only after the write
-      // lands. Retry a transient failure, bounded by the per-iteration timeout,
-      // exactly like the finalize and 504 backstop writes. When every attempt
-      // fails, keep the request file. A later recovery pass, or the caller retry,
-      // then still finds the queued request and delivers a terminal 503, instead
-      // of a silent drop that strands the caller until its own deadline. The
-      // request is unclaimed or abandoned, so its host mutation never ran; a later
-      // 503 stays exactly-once.
-      let wrote503 = false;
-      let lastWriteError = "Sandbox callback bridge could not write the recovery 503.";
-      for (let attempt = 1; attempt <= MAX_BACKSTOP_WRITE_ATTEMPTS; attempt += 1) {
-        try {
-          await withTimeout(
-            writeBridgeResponse(input.client, requestPath, responsePath, {
-              id: responseId,
-              status: 503,
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ error: message }),
-              completedAt: new Date().toISOString(),
-            }, {
-              requireRequestPath: false,
-            }),
-            iterationTimeoutMs,
-            `Sandbox callback bridge write 503 for ${requestId}`,
-          );
-          wrote503 = true;
-          break;
-        } catch (error) {
-          lastWriteError = error instanceof Error ? error.message : String(error);
-          console.warn(
-            `[paperclip] sandbox callback bridge failed to write recovery 503 for ${requestId} (attempt ${attempt}/${MAX_BACKSTOP_WRITE_ATTEMPTS}): ${lastWriteError}`,
-          );
-          if (attempt < MAX_BACKSTOP_WRITE_ATTEMPTS) {
-            await new Promise((resolve) => setTimeout(resolve, BACKSTOP_WRITE_RETRY_MS));
-          }
-        }
-      }
-      if (wrote503) {
-        // The 503 landed. Remove the request file, so the poll loop does not
-        // re-process it.
-        await input.client.remove(requestPath).catch(() => undefined);
-      } else {
-        // Every 503 write failed. Keep the request file for a later recovery pass.
-        console.warn(
-          `[paperclip] sandbox callback bridge kept queued request ${requestId} after every recovery 503 write failed: ${lastWriteError}`,
-        );
-      }
+      await writeRecovery503ForFile(fileName, message, { recordActivity: false });
     }
   };
 
@@ -1527,7 +1625,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
 
   // The sandbox is gone: report it once, fail every queued request (nothing in
   // the sandbox can read a response any more) and let the loop exit.
+  let sandboxLost = false;
+  let sandboxLostHandled = false;
   const stopAfterSandboxLost = async (error: unknown) => {
+    sandboxLost = true;
+    notifyStop();
+    if (sandboxLostHandled) return;
+    sandboxLostHandled = true;
     const message = `${buildWorkerFailureMessage(error)} (sandbox lost; bridge worker stopped)`;
     await surfaceRunError(new Error(message));
     try {
@@ -1539,10 +1643,6 @@ export async function startSandboxCallbackBridgeWorker(input: {
     }
   };
 
-  // The timestamp of the last successful loop iteration. The watchdog compares
-  // it to the current time. The idle branch and every processed request update
-  // it, so steady progress keeps the watchdog re-armed.
-  let lastSuccessfulIterationAt = Date.now();
   let watchdogTrippedAt: number | null = null;
   let watchdogTripInFlight = false;
   // Check often enough to fire soon after the threshold, but not so often that
@@ -1561,6 +1661,100 @@ export async function startSandboxCallbackBridgeWorker(input: {
     }
   };
 
+  // Dispatch one request file: keep its intake (`stat`/`read`/`authorize`) on
+  // the poll loop, then let its host-side `forward` + response write finish in
+  // `activeTasks` up to `maxConcurrentRequests` so a single slow API call never
+  // head-of-line blocks unrelated requests or holds back sandbox-channel polls.
+  const dispatchRequestFile = async (fileName: string) => {
+    if (inFlightRequestGuards.has(fileName)) {
+      return;
+    }
+    const guard: RequestFinalizeGuard = {
+      claim: "unclaimed",
+      controller: new AbortController(),
+      finalized: false,
+    };
+    inFlightRequestGuards.set(fileName, guard);
+    const requestTiming = createBridgeRequestTiming();
+    let intakeDone = false;
+    let resolveIntake!: () => void;
+    const intakeSettled = new Promise<void>((resolve) => {
+      resolveIntake = resolve;
+    });
+    const notifyIntakeSettled = () => {
+      if (intakeDone) return;
+      intakeDone = true;
+      resolveIntake();
+    };
+    let processSettled = false;
+    let recoveryInProgress = false;
+    const runProcess = async () => {
+      try {
+        await processRequestFile(
+          fileName,
+          guard,
+          requestTiming,
+          notifyIntakeSettled,
+          () => recoveryInProgress,
+        );
+      } finally {
+        processSettled = true;
+      }
+    };
+
+    const taskToken = Symbol(fileName);
+    activeTasks.add(taskToken);
+    void (async () => {
+      try {
+        // A request is run-time work, not startup work. Wrap it in a
+        // `sandbox.callbackBridge.relayRequest` span, so its read, write, and
+        // remove execs group under one named span that parents to the live
+        // run span. The per-request timeout bounds the whole request attempt.
+        await withTimeout(
+          input.runtimeSpan
+            ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, runProcess)
+            : runWithRuntimeParent(input.getRuntimeParentContext?.(), runProcess),
+          iterationTimeoutMs,
+          `Sandbox callback bridge process request ${fileName}`,
+        );
+        reportSlowBridgeRequest(fileName, requestTiming, iterationTimeoutMs);
+      } catch (error) {
+        recoveryInProgress = true;
+        try {
+          if (isSandboxLostError(error)) {
+            await stopAfterSandboxLost(error);
+            notifyIntakeSettled();
+            return;
+          }
+          const message = buildWorkerFailureMessage(error);
+          await surfaceRunError(new Error(withBridgeRequestTiming(message, requestTiming)));
+          try {
+            await failSingleRequest(fileName, guard, message);
+          } catch (failRequestError) {
+            console.warn(
+              `[paperclip] sandbox callback bridge failed to recover request ${fileName}: ${failRequestError instanceof Error ? failRequestError.message : String(failRequestError)}`,
+            );
+          }
+          notifyIntakeSettled();
+        } finally {
+          recoveryInProgress = false;
+          const keepGuard =
+            guard.backstopTimer !== undefined ||
+            (guard.claim === "handler" && !processSettled && !guard.finalized);
+          if (!keepGuard && inFlightRequestGuards.get(fileName) === guard) {
+            inFlightRequestGuards.delete(fileName);
+          }
+        }
+      } finally {
+        notifyIntakeSettled();
+        activeTasks.delete(taskToken);
+        notifySlotAvailable();
+      }
+    })();
+
+    await intakeSettled;
+  };
+
   // Start the long-lived poll loop outside the measured startup-step store.
   // The `makeDir` calls above are startup work and must keep the active
   // `bridge.paperclip` step. The loop runs run-time execs for the whole run,
@@ -1569,17 +1763,18 @@ export async function startSandboxCallbackBridgeWorker(input: {
   // loop only; Node keeps the empty store on every later poll continuation.
   const loop = runWithoutActiveStep(() => (async () => {
     // The watchdog runs on its own timer, so it fires even while the loop is
-    // stuck on an awaited client call. It is the backstop for a hang the
-    // per-iteration timeout does not catch. `unref` keeps it from holding the
-    // process open. The loop `finally` clears it on every exit.
+    // stuck on an awaited sandbox client call. It measures sandbox-channel I/O
+    // liveness (`lastSandboxChannelActivityAt`), never host-side API forward
+    // duration. `unref` keeps it from holding the process open. The loop
+    // `finally` clears it on every exit.
     const watchdogTimer = setInterval(() => {
-      if (settled || stopping) return;
-      const idleMs = Date.now() - lastSuccessfulIterationAt;
+      if (settled || stopping || inHealthyPollSleep) return;
+      const idleMs = Date.now() - lastSandboxChannelActivityAt;
       if (idleMs < watchdogTimeoutMs) return;
-      // Fire once per hang period. Re-arm only after the loop advances
-      // `lastSuccessfulIterationAt` past the last trip (a new successful
-      // iteration), so a persistent hang never fires the watchdog repeatedly.
-      if (watchdogTrippedAt !== null && watchdogTrippedAt >= lastSuccessfulIterationAt) return;
+      // Fire once per hang period. Re-arm only after sandbox-channel I/O
+      // advances `lastSandboxChannelActivityAt` past the last trip, so a
+      // persistent hang never fires the watchdog repeatedly.
+      if (watchdogTrippedAt !== null && watchdogTrippedAt >= lastSandboxChannelActivityAt) return;
       if (watchdogTripInFlight) return;
       watchdogTrippedAt = Date.now();
       watchdogTripInFlight = true;
@@ -1597,12 +1792,14 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // strands every later API call from the agent (its status writes then look
       // like connection failures and the issue loses its disposition). Back off
       // and retry the poll instead. The watchdog stays the escalation path for a
-      // sustained outage — it fires after `watchdogTimeoutMs` without a
-      // successful iteration and fails the queued requests fast, while this loop
+      // sustained outage — it fires after `watchdogTimeoutMs` without healthy
+      // sandbox-channel I/O and fails the queued requests fast, while this loop
       // keeps probing for recovery.
       let consecutivePollFailures = 0;
-      let sandboxLost = false;
       while (true) {
+        if (sandboxLost) break;
+        if (stopping && Date.now() >= stopDeadline) break;
+
         let fileNames: string[];
         try {
           fileNames = await withTimeout(
@@ -1611,8 +1808,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
             "Sandbox callback bridge list requests",
           );
           consecutivePollFailures = 0;
+          recordSandboxChannelActivity();
         } catch (error) {
-          if (stopping) {
+          if (stopping || sandboxLost) {
             break;
           }
           if (isSandboxLostError(error)) {
@@ -1635,11 +1833,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
             pollIntervalMs * 2 ** consecutivePollFailures,
             MAX_TRANSIENT_ITERATION_BACKOFF_MS,
           );
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          await waitWithWake(backoffMs, false);
           continue;
         }
+        if (sandboxLost) break;
         // A file whose attempt is still in flight (or waiting on its 504
-        // backstop) is not actionable: `processRequestFile` would skip it via
+        // backstop) is not actionable: `dispatchRequestFile` would skip it via
         // the guard map. Treat an all-guarded listing like an empty one and
         // sleep a poll interval. Re-listing immediately would spin the loop —
         // an exec storm against a real sandbox channel, and with an in-memory
@@ -1647,68 +1846,61 @@ export async function startSandboxCallbackBridgeWorker(input: {
         // (including the guard's own backstop and abort timers).
         const actionableFileNames = fileNames.filter((fileName) => !inFlightRequestGuards.has(fileName));
         if (actionableFileNames.length === 0) {
-          lastSuccessfulIterationAt = Date.now();
           if (stopping) {
+            if (activeTasks.size === 0 || Date.now() >= stopDeadline) {
+              break;
+            }
+            const remainingMs = Math.max(1, Math.min(pollIntervalMs, stopDeadline - Date.now()));
+            await waitWithWake(remainingMs, true);
+            continue;
+          }
+          inHealthyPollSleep = true;
+          try {
+            await waitWithWake(pollIntervalMs, false);
+          } finally {
+            inHealthyPollSleep = false;
+          }
+          recordSandboxChannelActivity();
+          continue;
+        }
+        // When stopping, drain one request at a time up to `stopDeadline` so an
+        // in-flight request that misses the deadline does not race ahead and
+        // admit extra queued requests into `handleRequest`.
+        if (stopping && activeTasks.size > 0) {
+          if (Date.now() >= stopDeadline) {
             break;
           }
-          await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+          const remainingMs = Math.max(1, Math.min(pollIntervalMs, stopDeadline - Date.now()));
+          await waitWithWake(remainingMs, true);
+          continue;
+        }
+        // All concurrent request slots are busy. Wait until a slot frees up or
+        // `pollIntervalMs` elapses, then re-poll so sandbox-channel liveness is
+        // still probed while every slot is occupied by slow host API calls.
+        if (activeTasks.size >= maxConcurrentRequests) {
+          inHealthyPollSleep = true;
+          try {
+            await waitWithWake(pollIntervalMs, true);
+          } finally {
+            inHealthyPollSleep = false;
+          }
+          recordSandboxChannelActivity();
           continue;
         }
         for (const fileName of actionableFileNames) {
+          if (sandboxLost) break;
           if (stopping && Date.now() >= stopDeadline) break;
-          inFlight += 1;
-          const requestTiming = createBridgeRequestTiming();
-          try {
-            // A request is run-time work, not startup work. Wrap it in a
-            // `sandbox.callbackBridge.relayRequest` span, so its read, write, and
-            // remove execs group under one named span that parents to the live
-            // run span. The span runner reads the run parent per request: the
-            // live parent switches to `agent.turn` during the turn and back to
-            // `task.run` after it. Without a runner, the request runs under the
-            // run parent with no wrapper span, exactly like the earlier behavior.
-            // The per-iteration timeout wraps the whole request, so a hung
-            // request rejects and the catch below runs the recovery pass.
-            await withTimeout(
-              input.runtimeSpan
-                ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName, requestTiming),
-                  )
-                : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName, requestTiming),
-                  ),
-              iterationTimeoutMs,
-              `Sandbox callback bridge process request ${fileName}`,
-            );
-            lastSuccessfulIterationAt = Date.now();
-            reportSlowBridgeRequest(fileName, requestTiming, iterationTimeoutMs);
-          } catch (error) {
-            // A single request attempt failed or hung. Run the same recovery
-            // pass the loop previously died on — abort the in-flight handler
-            // (its 504 backstop keeps the caller from stranding) and 503 the
-            // unclaimed queued requests — but keep the loop alive afterward. A
-            // caller that sees the retry-safe 503 re-queues, and the recovered
-            // loop serves the retry; the old terminal catch left every later
-            // request to strand instead.
-            if (isSandboxLostError(error)) {
-              await stopAfterSandboxLost(error);
-              sandboxLost = true;
-              break;
+          if (stopping && activeTasks.size > 0) break;
+          if (activeTasks.size >= maxConcurrentRequests) break;
+          await dispatchRequestFile(fileName);
+          if (stopping && activeTasks.size > 0) {
+            while (activeTasks.size > 0 && Date.now() < stopDeadline && !sandboxLost) {
+              const remainingMs = Math.max(1, stopDeadline - Date.now());
+              await waitWithWake(remainingMs, true);
             }
-            const message = buildWorkerFailureMessage(error);
-            await surfaceRunError(new Error(withBridgeRequestTiming(message, requestTiming)));
-            try {
-              await failPendingRequests(message, { abandonInFlight: true });
-            } catch (failPendingError) {
-              console.warn(
-                `[paperclip] sandbox callback bridge failed to abort queued requests after a request failure: ${failPendingError instanceof Error ? failPendingError.message : String(failPendingError)}`,
-              );
-            }
-          } finally {
-            inFlight -= 1;
           }
         }
         if (sandboxLost) break;
-        lastSuccessfulIterationAt = Date.now();
         if (stopping && Date.now() >= stopDeadline) {
           break;
         }
@@ -1739,6 +1931,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
       stopping = true;
       const drainMs = normalizeTimeoutMs(options.drainTimeoutMs, DEFAULT_BRIDGE_STOP_TIMEOUT_MS);
       stopDeadline = Date.now() + drainMs;
+      notifyStop();
       if (!settled) {
         await Promise.race([
           settledPromise,

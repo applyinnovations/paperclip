@@ -111,6 +111,9 @@ export interface AiUnifiedAccountUsageSummary {
   provider: AiProvider;
   accountId: string;
   companySlug: string;
+  /** Current reported tier. A newer quota notice may omit this field. */
+  planType?: string | null;
+  planObservedAt?: string | null;
   status: AiUsageWindowStatus;
   unavailableReason: string | null;
   lastObservedAt: string | null;

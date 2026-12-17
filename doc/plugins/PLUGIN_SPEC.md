@@ -1053,6 +1053,7 @@ Relation and read helpers:
 - `ctx.issues.relations.removeBlockers(issueId, blockerIssueIds, companyId)`
 - `ctx.issues.getSubtree(issueId, companyId, options)`
 - `ctx.issues.summaries.getOrchestration({ issueId, companyId, includeSubtree, billingCode })`
+- `ctx.issues.enterReviewStage({ companyId, issueId, reason?, contextSource?, idempotencyKey?, metadata?, allowFromChangesRequested? })` requires both `issues.update` and `issues.wakeup`. It requests the configured review stage without recording a decision. Holds and unavailable reviewers return `refused` with a reason and owner hint. Re-review after changes requires explicit opt-in. An issue already in review returns `already_in_review` without another wake. For `entered` with `wakeQueued: false`, retry only `requestWakeup`.
 - `ctx.issues.listExecutionDecisions(issueId, companyId)` (`issues.read`) returns the decisions recorded on the issue's execution-policy review and approval stages, oldest first (see §16.3)
 
 Governance helpers:

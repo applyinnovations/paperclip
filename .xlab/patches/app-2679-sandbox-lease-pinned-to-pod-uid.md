@@ -1,6 +1,6 @@
 # Sandbox leases are pinned to their pod UID; a lost or replaced pod is never exec'd into again
 
-- Branch: `APP-2679-sandbox-pod-lost-mid-run`; `APP-2707-server-classify-sandbox-loss-as-its-own-failure-class-with-a-capacity-waiting-retry-app-2679-slice-2`; `APP-2708-sandbox-workspace-survives-pod-loss`; `APP-2709-sandbox-pod-loss-integration-test`
+- Branch: `APP-2679-sandbox-pod-lost-mid-run`; `APP-2707-server-classify-sandbox-loss-as-its-own-failure-class-with-a-capacity-waiting-retry-app-2679-slice-2`; `APP-2708-sandbox-workspace-survives-pod-loss`; `APP-2709-sandbox-pod-loss-integration-test`; `APP-7377-build-detect-evicted-replaced-sandbox-pod-uid-in-kubernetes-inspectleaseresources-to-prevent-1h-stoponlycleanup`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — mid-run Sandbox pod loss (APP-2679 slices 1–4: pod-UID pinning, `sandbox_lost` failure class, preStop export hold, integration tests) is one generic feature; logic sits in new files with one-line hooks; offer as one upstream PR
 - Review-by: 2027-03-14
@@ -11,6 +11,8 @@ Follow-up (APP-1691): a lost sandbox names its cause and the host stops treating
 - `requireSuccessfulResult` reports "failed: the sandbox is gone" instead of "timed out after <budget>";
 - workspace restore does not retry;
 - the callback bridge worker stops polling instead of retrying until the process exits.
+
+Follow-up (APP-7377): lease inspection also checks the recorded pod UID. When kubelet evicts a Sandbox pod (for example, its `workspace` `emptyDir` grows past its limit), the controller keeps the Sandbox CR and starts an empty replacement pod under the same name. `inspectLeaseResources` used to report any present CR as `active`, so a stop-only cleanup waiting on the evicted run looped on `sandbox_still_present` until `shutdownTime` reaped the replacement, about an hour later (APP-7362). `onEnvironmentInspectLease` now passes the lease's `podUid`. When the CR is present and the pod has another UID, is gone, or is the original pod terminally stopped, inspection deletes the orphaned CR, so the empty replacement stops holding tenant quota, and reports `destroyed`. The host then settles the cleanup as `workspace_source_unavailable`. Inspection still reports `active` when no UID was recorded, while the original pod runs or is terminating, and when the pod carries no UID. Non-404 API errors, including a failed CR delete, propagate as before.
 
 ## Folded follow-up records
 

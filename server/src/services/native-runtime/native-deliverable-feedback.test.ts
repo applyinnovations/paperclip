@@ -91,6 +91,17 @@ describe("explicit file output requirements", () => {
     "The board needs you to write report.json.",
     "This task requires the agent to write report.json.",
     "The pipeline requires a token; write manifest.json with the result.",
+    // APP-7637: questions, imperatives and agent-addressed capability still request a file.
+    "Can you write report.json?",
+    "Could you produce report.csv for the board?",
+    "Please produce report.csv.",
+    "You can export report.csv.",
+    "Then you can attach report.pdf.",
+    "We can export the results as report.csv.",
+    "The agent can write report.json.",
+    "Can write report.json.",
+    "The release job cannot run; write report.json with the error.",
+    "Release Manager can review it, but write report.json first.",
   ])("recognizes an explicit output request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
@@ -187,6 +198,23 @@ describe("explicit file output requirements", () => {
     "The release job runs the bump script to write image-proof.json.",
     "The script depends on skopeo to create digest.json and write proof.json.",
     "The CLI calls the registry API to produce manifest.json.",
+    // APP-7637: negated or third-person capability statements describe a role or tool.
+    "No agent can write app-image-proof.json (no registry.example.com pull access in sandboxes): every app server pin is blocked",
+    "Release Manager cannot write app-image-proof.json.",
+    "Release Manager can not write proof.json.",
+    "The runtime can't write proof.json.",
+    "The sandbox couldn't write proof.json.",
+    "The sandbox is unable to write proof.json.",
+    "The runner isn't able to export report.csv.",
+    "Nobody can produce proof.json.",
+    "No one can produce proof.json.",
+    "You cannot write proof.json from the sandbox.",
+    "No agent can create or publish proof.json.",
+    "Release Manager can produce `app-image-proof.json` for a new app pin without a human, shown by a pin PR passing `nix-flake-check-`.",
+    "Release Manager can produce app-image-proof.json for a new app pin without a human, shown by a pin PR passing nix-flake-check-.",
+    "The script can generate manifest.json.",
+    "The CI step could also write proof.json.",
+    "Release Manager will be able to produce proof.json.",
   ])("does not require a file for a text or source-review request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });
@@ -213,6 +241,26 @@ describe("explicit file output requirements", () => {
       "`scripts/bump_image.py app <image>` in deployments needs `skopeo inspect` on that digest to write app-image-proof.json, but the Release Manager runtime gets `denied: unsupported credentials` from the registry (skopeo is only available via nix shell).",
       "",
       "Coordinate the credential fix and mark this issue `done` once the owner has picked it up.",
+    ].join("\n");
+    expect(explicitlyRequestsFileOutput(brief)).toBe(false);
+  });
+
+  it("does not require a file for the APP-7443 escalation brief", () => {
+    const brief = [
+      "No agent can write app-image-proof.json (no registry.example.com pull access in sandboxes): every app server pin is blocked",
+      "",
+      "## What's broken",
+      "Since acme/deployments#1329, any change to the `app` server pin must commit `clusters/prod/app-image-proof.json` (raw OCI manifest + config). Only `clusters/prod/scripts/bump_image.py app <image>` writes it, and it needs skopeo **with registry.example.com pull access**.",
+      "",
+      "No agent sandbox has that access:",
+      "- Release Manager: `skopeo: denied: unsupported credentials`.",
+      "",
+      "## Decision needed / options",
+      "1. **Interim (unblocks now):** someone with registry read access runs `clusters/prod/scripts/bump_image.py app <image>` and pushes the resulting `clusters/prod/app-image-proof.json`. (If you plan this as a board step, it goes via board-handoff.)",
+      "2. **Durable B (no agent credential):** a trusted Tekton step that already holds a registry pull secret fetches the manifest/config for the pinned digest and pushes the proof commit to the PR (or posts it for the PR author).",
+      "",
+      "## Done when",
+      "Release Manager can produce `app-image-proof.json` for a new app pin without a human, shown by a pin PR passing `nix-flake-check-`.",
     ].join("\n");
     expect(explicitlyRequestsFileOutput(brief)).toBe(false);
   });

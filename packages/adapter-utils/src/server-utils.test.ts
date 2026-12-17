@@ -3466,6 +3466,26 @@ describe("renderPaperclipWakePrompt", () => {
     expect(renderPaperclipWakePrompt({ ...payload, blockerCancelled: undefined })).not.toContain("A blocker was cancelled");
   });
 
+  it("tells an escalated manager whose cancelled blocker it is deciding on", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_blocker_cancelled",
+      issue: { id: "dependent-1", identifier: "APP-849", title: "Wire the export", status: "blocked", priority: "high" },
+      blockerCancelled: {
+        cancelledBlockerIssueId: "blocker-1",
+        cancelledBlockerIssueIdentifier: "APP-868",
+        cancelledBlockerIssueTitle: "Old export plan",
+        cancelledBlockerStatusVersion: 4,
+        blockerIssueIds: ["blocker-1"],
+        escalation: { ownerAgentId: "owner-1", ownerAgentName: "Builder", ownerUserId: null,
+          noticedAt: "2026-12-15T00:00:00.000Z", target: "manager" },
+      },
+    });
+    expect(prompt).toContain("## A cancelled blocker was left unresolved");
+    expect(prompt).toContain("Builder has not acted on it");
+    expect(prompt).toContain("the owner's manager");
+    expect(prompt).not.toContain("## A blocker was cancelled");
+  });
+
   it("includes continuation and child issue summaries in structured wake context", () => {
     const payload = {
       reason: "issue_children_completed",

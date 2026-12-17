@@ -39,6 +39,12 @@ export type QueuedRunDispatchFacts = {
    */
   personTask?: boolean;
   cleanContinuation?: boolean;
+  /**
+   * The issue has at least one `blocks` link to a non-done, non-cancelled
+   * issue. Ready unblockers rank ahead of every non-unblocker while keeping
+   * existing order among themselves; dependency-blocked unblockers stay last.
+   */
+  isUnblocker?: boolean;
 };
 
 export type QueuedRunDispatchClass = "person" | "work" | "recovery" | "recovery_backlog";
@@ -77,6 +83,7 @@ const NOT_READY_RANK = 3;
 const CRITICAL_PRIORITY_RANK = 0;
 
 const isReady = (run: QueuedRunDispatchFacts) => run.readinessRank < NOT_READY_RANK;
+const isReadyUnblocker = (run: QueuedRunDispatchFacts) => isReady(run) && Boolean(run.isUnblocker);
 const isPersonRun = (run: QueuedRunDispatchFacts, now: Date) => queuedRunDispatchClass(run, now) === "person";
 const holdsRecoveryShare = (run: QueuedRunDispatchFacts) => isReady(run) && !isSystemRecoveryRun(run) && isPersonRequestedRun(run);
 /** A run a person asked for, or any run on a task tree a person created. */
@@ -292,6 +299,7 @@ export function dispatchCountersFromStarts<T extends QueuedRunDispatchFacts>(run
 
 function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], now: Date): T[] {
   const readyGroup = (run: T) => (isReady(run) ? 0 : 1);
+  const unblockerGroup = (run: T) => (run.isUnblocker ? 0 : 1);
   const tier = (run: T) => {
     const runClass = queuedRunDispatchClass(run, now);
     // Old backlog that has waited past the aging bound rejoins the other recovery, never more.
@@ -299,6 +307,7 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
   };
   return [...runs].sort((left, right) =>
     readyGroup(left) - readyGroup(right)
+    || unblockerGroup(left) - unblockerGroup(right)
     || left.priorityRank - right.priorityRank
     || tier(left) - tier(right)
     || left.readinessRank - right.readinessRank
@@ -316,6 +325,7 @@ export function createQueuedRunDispatcher<T extends QueuedRunDispatchFacts>(
   return {
     next(): T | null {
       if (!remaining.length) return null;
+      if (isReadyUnblocker(remaining[0]!)) return remaining.shift()!;
       const oldest = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? oldestShareCandidate(remaining, input.now) : null;
       const topPriority = highestReadyPriorityRank(remaining);
       if (topPriority !== null && turns.agedDue(topPriority, remaining.some(holdsRecoveryShare), oldest !== null)) {
@@ -412,6 +422,7 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
     oldestRecovery: () => number;
     firstRecovery: () => number;
     readyPeople: number;
+    remainingCount: number;
   };
   const allRecovery: number[] = [];
   const allCrossPriorityPersonWaiting: number[] = [];
@@ -422,15 +433,17 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
     work: number[];
     recovery: number[];
     readyPeople: number;
+    remainingCount: number;
   }>();
   for (let index = 0; index < order.length; index += 1) {
     const run = order[index]!;
     if (!isReady(run)) continue;
     let bucket = buckets.get(run.priorityRank);
     if (!bucket) {
-      bucket = { personWaiting: [], work: [], recovery: [], readyPeople: 0 };
+      bucket = { personWaiting: [], work: [], recovery: [], readyPeople: 0, remainingCount: 0 };
       buckets.set(run.priorityRank, bucket);
     }
+    bucket.remainingCount += 1;
     const eligible = isOldestShareEligible(run);
     const recovery = isSystemRecoveryRun(run);
     if (eligible && isPersonWaitingRun(run, now)) bucket.personWaiting.push(index);
@@ -456,8 +469,20 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
       oldestRecovery: agedFirst(cursor(byAge([...bucket.recovery]))),
       firstRecovery: cursor(bucket.recovery),
       readyPeople: bucket.readyPeople,
+      remainingCount: bucket.remainingCount,
     });
   }
+  const sortedPriorities = [...buckets.keys()].sort((left, right) => left - right);
+  let priorityPointer = 0;
+  const topReadyPriority = () => {
+    while (
+      priorityPointer < sortedPriorities.length &&
+      (cursorsByPriority.get(sortedPriorities[priorityPointer]!)?.remainingCount ?? 0) === 0
+    ) {
+      priorityPointer += 1;
+    }
+    return priorityPointer < sortedPriorities.length ? sortedPriorities[priorityPointer]! : undefined;
+  };
   const oldestRecovery = agedFirst(cursor(byAge(allRecovery)));
   const oldestCrossPriorityPersonWaiting = cursorBelowPriority(byAge(allCrossPriorityPersonWaiting));
   const oldestCrossPriorityWork = cursorBelowPriority(byAge(allCrossPriorityWork));
@@ -469,33 +494,42 @@ export function queuedRunDispatchLine<T extends QueuedRunDispatchFacts>(
   while (result.length < order.length) {
     const first = head();
     const firstRun = order[first]!;
-    const band = isReady(firstRun) ? cursorsByPriority.get(firstRun.priorityRank) : undefined;
+    const topPriority = topReadyPriority();
+    const band = topPriority !== undefined ? cursorsByPriority.get(topPriority) : undefined;
     const candidate = band
       ? (() => { const person = band.oldestPersonWaiting(); return person >= 0 ? person : band.oldestWork(); })()
       : -1;
-    const crossCandidate = band
+    const crossCandidate = band && topPriority !== undefined
       ? (() => {
-        const person = oldestCrossPriorityPersonWaiting(firstRun.priorityRank);
-        return person >= 0 ? person : oldestCrossPriorityWork(firstRun.priorityRank);
+        const person = oldestCrossPriorityPersonWaiting(topPriority);
+        return person >= 0 ? person : oldestCrossPriorityWork(topPriority);
       })()
       : -1;
-    const oldestPick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
     let pick = -1;
-    if (band && turns.agedDue(firstRun.priorityRank, readyPeople > 0, oldestPick >= 0)) {
-      pick = oldestRecovery();
+    if (isReadyUnblocker(firstRun)) {
+      pick = first;
+    } else {
+      const oldestPick = sinceOldest >= OLDEST_DISPATCH_SHARE - 1 ? candidate : -1;
+      if (band && topPriority !== undefined && turns.agedDue(topPriority, readyPeople > 0, oldestPick >= 0)) {
+        pick = oldestRecovery();
+      }
+      if (pick < 0 && band && topPriority !== undefined
+        && crossPriorityAgedDue(sinceCrossPriorityAged, topPriority, band.readyPeople > 0, oldestPick >= 0)) {
+        pick = crossCandidate;
+      }
+      if (pick < 0) pick = oldestPick;
+      if (pick < 0 && band && band.readyPeople === 0 && turns.inBandDue()) {
+        pick = band.oldestRecovery();
+        if (pick < 0) pick = band.firstRecovery();
+      }
+      if (pick < 0) pick = first;
     }
-    if (pick < 0 && band
-      && crossPriorityAgedDue(sinceCrossPriorityAged, firstRun.priorityRank, band.readyPeople > 0, oldestPick >= 0)) {
-      pick = crossCandidate;
-    }
-    if (pick < 0) pick = oldestPick;
-    if (pick < 0 && band && band.readyPeople === 0 && turns.inBandDue()) {
-      pick = band.oldestRecovery();
-      if (pick < 0) pick = band.firstRecovery();
-    }
-    if (pick < 0) pick = first;
     removed[pick] = 1;
     const run = order[pick]!;
+    if (isReady(run)) {
+      const runBand = cursorsByPriority.get(run.priorityRank);
+      if (runBand) runBand.remainingCount -= 1;
+    }
     if (holdsRecoveryShare(run)) {
       readyPeople -= 1;
       const runBand = cursorsByPriority.get(run.priorityRank);

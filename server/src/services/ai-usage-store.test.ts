@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AiConnectionUsage, ProviderRateLimitSnapshot } from "@paperclipai/shared";
 import { PROVIDER_RATE_LIMITS_SCHEMA } from "@paperclipai/shared";
+import { subscriptionUsageFromSnapshot } from "./ai-connection-usage.js";
 import {
   createAiUsageStore,
   normalizeCompanySlug,
@@ -50,6 +51,54 @@ function checkUsage(input: Partial<AiConnectionUsage> & { status: AiConnectionUs
 }
 
 describe("ai-usage-store", () => {
+  it("keeps the Codex plan on sparse runs without refreshing its age or rolling back an upgrade", () => {
+    const start = Date.parse("2026-12-13T10:00:00Z");
+    let now = start;
+    const store = createAiUsageStore({ now: () => now });
+    const key = { provider: "openai" as const, accountId: "conn", companySlug: "app" };
+    const identity = { provider: key.provider, connectionId: key.accountId, grantId: "grant", method: "subscription" as const };
+    const snapshot = (at: number, percent: number) => runSnapshot({
+      provider: key.provider, observedAt: new Date(at).toISOString(),
+      windows: [{ id: "codex.primary", label: "Primary", usedPercent: percent, resetsAt: new Date(start + HOUR).toISOString() }],
+    });
+    store.recordRunObservation({ ...key, snapshot: { ...snapshot(now, 12), planType: "plus" } });
+    now += MINUTE;
+    const upgraded = new Date(now).toISOString();
+    store.recordCheckObservation({ ...key, usage: subscriptionUsageFromSnapshot(identity, {
+      ...snapshot(now, 13), planType: "promax",
+    }) });
+    const upgradedState = store.getAccount("openai", "conn", "app")!;
+    expect(upgradedState.windows[0]?.forecast.burnRatePercentPerHour1h).toBeNull();
+    store.recordRunObservation({ ...key, snapshot: { ...snapshot(start, 12), planType: "plus" } });
+    now += MINUTE;
+    const current = store.recordRunObservation({ ...key, snapshot: snapshot(now, 14) });
+    expect(current).toMatchObject({ planType: "promax", planObservedAt: upgraded });
+    expect(current.windows[0]?.forecast.burnRatePercentPerHour1h).toBe(60);
+    expect(unifiedAccountToPassiveUsage(identity, current)?.planType).toBe("promax");
+    expect(unifiedAccountToLastGood(current)?.planType).toBe("promax");
+    now = start + 31 * MINUTE + 1;
+    const sparse = store.recordRunObservation({ ...key, snapshot: snapshot(now, 16) });
+    expect(unifiedAccountToPassiveUsage(identity, sparse)).toMatchObject({ planType: null, limits: [{ usedPercent: 16 }] });
+  });
+
+  it("does not revive an unknown tier on replay or take plan metadata from failed checks", () => {
+    const now = Date.parse("2026-12-13T10:00:00Z");
+    const store = createAiUsageStore({ now: () => now });
+    const key = { provider: "openai" as const, accountId: "conn", companySlug: "app" };
+    const record = (offset: number, planType: string) => store.recordRunObservation({ ...key, snapshot: {
+      ...runSnapshot({ provider: key.provider, observedAt: new Date(now + offset).toISOString(), windows: [] }),
+      planType,
+    } });
+    record(-2 * MINUTE, "plus");
+    expect(store.recordCheckObservation({ ...key, usage: checkUsage({
+      status: "error", checkedAt: new Date(now - MINUTE).toISOString(), planType: "pro",
+    }) })?.planType).toBe("plus");
+    expect(record(MINUTE, "pro").planType).toBe("plus");
+    expect(record(0, "tenant_identifier").planType).toBeNull();
+    expect(record(-MINUTE, "plus").planType).toBeNull();
+    expect(JSON.stringify(store.checkpoint())).not.toContain("tenant_identifier");
+  });
+
   it("does not refresh retained values or forecast a stale or unbounded window", () => {
     const now = Date.parse("2026-12-13T10:00:00Z");
     const store = createAiUsageStore({ now: () => now });

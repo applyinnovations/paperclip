@@ -1,6 +1,6 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { inUuidArray } from "../../database-id-filter.js";
-import { agentWakeupRequests, agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRuns, issueRelations, issues, type Db } from "@paperclipai/db";
 import type { ExecutionAgentQueue } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import {
@@ -116,6 +116,27 @@ export async function listPersonTreeIssueIds(db: Db, companyId: string, issueIds
   return new Set([...result].map(row => String(row.issue_id)));
 }
 
+export async function listUnblockerIssueIds(
+  db: Pick<Db, "selectDistinct">,
+  companyId: string,
+  issueIds: string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(issueIds.filter(id => RUN_ID_PATTERN.test(id)))];
+  if (!ids.length) return new Set();
+  const rows = await db
+    .selectDistinct({ issueId: issueRelations.issueId })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
+    .where(and(
+      eq(issueRelations.companyId, companyId),
+      eq(issueRelations.type, "blocks"),
+      inArray(issueRelations.issueId, ids),
+      eq(issues.companyId, companyId),
+      notInArray(issues.status, ["done", "cancelled"]),
+    ));
+  return new Set(rows.map(row => row.issueId));
+}
+
 /**
  * The facts and share counters the queued-run dispatcher orders an agent's
  * queued runs by. The dispatch path and the "position in line" a waiting task
@@ -128,6 +149,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     agent: Pick<Agent, "id" | "companyId">;
     queuedRuns: R[];
     dependencyReadiness: Map<string, { isDependencyReady: boolean }>;
+    unblockerIssueIds?: ReadonlySet<string>;
     issueById: Map<string, { status: string; priority: string | null; createdByUserId?: string | null }>;
     shareDeferred?: (runId: string) => boolean;
     now: Date;
@@ -173,6 +195,14 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
     return Boolean(sourceRunId && personSourceRunIds.has(sourceRunId));
   };
   const issueIdOf = (run: R) => readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+  const unblockerIssueIds = input.unblockerIssueIds ?? await listUnblockerIssueIds(
+    db,
+    agent.companyId,
+    queuedRuns.flatMap(run => {
+      const issueId = issueIdOf(run);
+      return issueId ? [issueId] : [];
+    }),
+  );
   const personTreeIssueIds = personOriginChecked
     ? await listPersonTreeIssueIds(db, agent.companyId, queuedRuns.flatMap(run => {
       const issueId = issueIdOf(run);
@@ -199,6 +229,7 @@ export async function queuedRunDispatchFacts<R extends QueuedRunDispatchRun>(
       shareDeferred: input.shareDeferred?.(run.id) ?? false,
       personTask: Boolean(issue?.createdByUserId) || Boolean(issueId && personTreeIssueIds.has(issueId)),
       cleanContinuation: Boolean(cleanSourceRunId && cleanSources.has(cleanSourceRunId)),
+      isUnblocker: Boolean(issueId && unblockerIssueIds.has(issueId)),
     };
   });
   const since = dispatchHistoryStart(facts, now);
@@ -331,17 +362,19 @@ export async function agentQueuedRunLine(
     const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
     return issueId ? [issueId] : [];
   }))];
-  const [dependencyReadiness, issueRows] = issueIds.length
+  const [dependencyReadiness, unblockerIssueIds, issueRows] = issueIds.length
     ? await Promise.all([
       issuesSvc.listDependencyReadiness(agent.companyId, issueIds),
+      listUnblockerIssueIds(db, agent.companyId, issueIds),
       db.select({ id: issues.id, status: issues.status, priority: issues.priority, createdByUserId: issues.createdByUserId }).from(issues)
         .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, issueIds))),
     ])
-    : [new Map<string, { isDependencyReady: boolean }>(), []];
+    : [new Map<string, { isDependencyReady: boolean }>(), new Set<string>(), []];
   const { facts, dispatchInput } = await queuedRunDispatchFacts(db, {
     agent,
     queuedRuns,
     dependencyReadiness,
+    unblockerIssueIds,
     issueById: new Map(issueRows.map(row => [row.id, row])),
     now,
   });

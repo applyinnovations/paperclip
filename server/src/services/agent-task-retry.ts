@@ -41,10 +41,22 @@ export async function agentTaskRetryActor(db: Db, agent: { companyId: string; ag
 
 /** Whether the run id the agent sent names one of its own runs in its company. */
 export async function agentOwnsRun(db: Db, input: { companyId: string; agentId: string; runId: string }) {
-  if (!isUuidLike(input.runId)) return false;
-  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId),
+  return Boolean(await ownedAgentRun(db, input));
+}
+
+export async function ownedAgentRun(db: Db, input: { companyId: string; agentId: string; runId: string }) {
+  if (!isUuidLike(input.runId)) return null;
+  const [run] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId),
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId)));
-  return Boolean(run);
+  return run;
+}
+
+export async function agentHasRetryCapacity(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string }) {
+  const [{ value: recent }] = await db.select({ value: count() }).from(activityLog).where(and(
+    eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, input.issueId), eq(activityLog.action, AGENT_TASK_RETRY_ACTION),
+    eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`)));
+  return recent < AGENT_TASK_RETRY_DAILY_CAP;
 }
 
 /**
@@ -73,11 +85,7 @@ export async function recordAgentTaskRetry(db: Db, input: {
       eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`),
       sql`${activityLog.details}->>'idempotencyKey' = ${input.idempotencyKey}`)).limit(1);
     if (recentReplay) return;
-    const [{ value: recent }] = await tx.select({ value: count() }).from(activityLog).where(and(
-      eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"),
-      eq(activityLog.entityId, input.issueId), eq(activityLog.action, AGENT_TASK_RETRY_ACTION),
-      eq(activityLog.actorId, input.agentId), gt(activityLog.createdAt, sql`now() - interval '1 day'`)));
-    if (recent >= AGENT_TASK_RETRY_DAILY_CAP)
+    if (!(await agentHasRetryCapacity(tx, input)))
       throw new HttpError(429, `An agent can request at most ${AGENT_TASK_RETRY_DAILY_CAP} Retries on a task per day`,
         { code: "agent_task_retry_cap_reached" });
     await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "agent", actorId: input.agentId,

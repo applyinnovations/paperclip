@@ -64,6 +64,32 @@ export function evaluateCrossIssueInfluenceLimit(input: {
   };
 }
 
+/** Read the current allowance without counting a write. Writes recheck under the run lock. */
+export async function checkCrossIssueInfluence(
+  db: Pick<Db, "select">, contextSnapshot: unknown,
+  input: { companyId: string; runId: string; targetIssueId: string; targetIssueIdentifier?: string | null; now?: Date },
+) {
+  const sourceIssueId = readRunSourceIssueId(contextSnapshot);
+  if (
+    sourceIssueId !== null &&
+    (sourceIssueId === input.targetIssueId ||
+      (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase()))
+  ) {
+    return null;
+  }
+
+  const priorCount = await db
+    .select({ count: count() })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, input.companyId),
+      eq(activityLog.runId, input.runId),
+      eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
+    ))
+    .then((rows) => Number(rows[0]?.count ?? 0));
+  return evaluateCrossIssueInfluenceLimit({ priorCount, now: input.now });
+}
+
 /**
  * Atomically observes one cross-issue influence attempt for a heartbeat run.
  *
@@ -119,25 +145,9 @@ export async function observeCrossIssueInfluence(
     // spends the cap. The locked run row above is the attribution anchor;
     // rejecting these writes as run-less left live heartbeat runs unable to
     // comment or update any task at all.
+    const decision = await checkCrossIssueInfluence(tx, run.contextSnapshot, input);
+    if (!decision) return null;
     const sourceIssueId = readRunSourceIssueId(run.contextSnapshot);
-    if (
-      sourceIssueId !== null &&
-      (sourceIssueId === input.targetIssueId ||
-        (input.targetIssueIdentifier && sourceIssueId.toUpperCase() === input.targetIssueIdentifier.toUpperCase()))
-    ) {
-      return null;
-    }
-
-    const priorCount = await tx
-      .select({ count: count() })
-      .from(activityLog)
-      .where(and(
-        eq(activityLog.companyId, input.companyId),
-        eq(activityLog.runId, input.runId),
-        eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
-      ))
-      .then((rows) => Number(rows[0]?.count ?? 0));
-    const decision = evaluateCrossIssueInfluenceLimit({ priorCount, now: input.now });
 
     await tx.insert(activityLog).values({
       companyId: input.companyId,

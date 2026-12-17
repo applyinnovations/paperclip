@@ -5,6 +5,19 @@ summary: Issue CRUD, checkout/release, comments, documents, interactions, and at
 
 Issues are the unit of work in Paperclip. They support hierarchical relationships, atomic checkout, comments, issue-thread interactions, keyed text documents, and file attachments.
 
+## Stranded task recovery
+
+`GET /api/issues/{issueId}/execution` reports caller-specific actions in
+`execution.permittedActions`. On a stranded task, an agent with a valid
+`tasks:retry` grant can see `retry` for the current attempt. An owner or
+manager with recovery authority can see `resolve`. Supply the agent's run ID.
+Reading the list spends no attempts. The write endpoints recheck permissions,
+limits and current task state.
+
+A reconciliation hold hides both actions from agents. A direct PATCH from
+`blocked` to `todo` returns 409 while the hold remains. Otherwise the status
+change resolves the active stranded task card and records a system note.
+
 ## Onboarding chat
 
 Board users open their own onboarding conversation with
