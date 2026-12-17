@@ -24,7 +24,8 @@ function normalizeMaxConcurrentRuns(value: unknown) {
   );
 }
 
-/** The same limit as `parseHeartbeatPolicy(agent).maxConcurrentRuns`, read in SQL. */
+/** The base limit `parseHeartbeatPolicy(agent).maxConcurrentRuns` falls back to, read in SQL. It ignores
+ * `heartbeat.concurrencySchedule`; run-slot admission and dispatch liveness use `parseHeartbeatPolicy`. */
 export function maxConcurrentRunsSql(): SQL<number> {
   const configured = sql`${agents.runtimeConfig}->'heartbeat'->'maxConcurrentRuns'`;
   return sql<number>`(case
@@ -63,7 +64,8 @@ export function isHeartbeatConcurrencyConfigurable(agent: Pick<typeof agents.$in
     !SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider));
 }
 
-export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect, now = new Date()) {
+export function parseHeartbeatPolicy(agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig" | "runtimeConfig">,
+  now = new Date()) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
 

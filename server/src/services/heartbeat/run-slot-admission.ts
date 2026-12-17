@@ -1,7 +1,7 @@
 import { agents, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, notInArray, sql } from "drizzle-orm";
-import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { parseHeartbeatPolicy } from "./timer-policy.js";
 
 /**
  * A `heartbeat_runs` row waiting on board-only workspace-owner stop
@@ -32,7 +32,10 @@ export class AgentRunSlotsFull extends Error {
 
 type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
 
-export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun) {
+/** Refuses the claim when the agent's running runs already fill its cap at `now`: the same
+ * `parseHeartbeatPolicy(agent, now).maxConcurrentRuns` `startNextQueuedRunForAgent` claims under,
+ * so an active `heartbeat.concurrencySchedule` window raises or lowers it alike. */
+export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun, now = new Date()) {
   const previousRunId = (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId;
   const replaced = [run.id, run.retryOfRunId, typeof previousRunId === "string" ? previousRunId : null]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
@@ -40,10 +43,11 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "running"),
     runOccupiesConcurrencySlotSql(),
     notInArray(heartbeatRuns.id, replaced)));
-  const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
+  const [agent] = await tx.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig,
+    runtimeConfig: agents.runtimeConfig }).from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   if (!agent) return;
   const count = Number(running?.count ?? 0);
-  const limit = Number(agent.limit);
+  const limit = parseHeartbeatPolicy(agent, now).maxConcurrentRuns;
   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
 }
