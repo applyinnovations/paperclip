@@ -451,6 +451,24 @@ const SANDBOX_ERRNO_MESSAGES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 /**
+ * Shell fragment that names a SIGXFSZ exit on stderr. POSIX shells disagree on
+ * reporting a child killed by the file-size limit: dash prints "File size limit
+ * exceeded", whereas bash invoked as `sh` (POSIX mode) prints nothing and exits
+ * 153 silently. Capacity classification must not depend on which `sh` the
+ * sandbox ships, so the scripts classify SIGXFSZ themselves. `kill -l <status>`
+ * maps an exit status above 128 to its signal name; at or below 128 it maps a
+ * plain exit code as a signal number, so skip those.
+ */
+function fileSizeLimitReport(statusExpression: string): string {
+  return `if [ ${statusExpression} -gt 128 ]; then case "$(kill -l ${statusExpression} 2>/dev/null)" in XFSZ|SIGXFSZ) echo "File size limit exceeded" >&2 ;; esac; fi`;
+}
+
+/** Run `script` and report a SIGXFSZ ending on stderr, keeping its exit status. */
+function reportingFileSizeLimit(script: string): string {
+  return `( ${script}\n); _pc_status=$?; ${fileSizeLimitReport('"$_pc_status"')}; exit "$_pc_status"`;
+}
+
+/**
  * Map the strerror suffix of a failed command's output to an allowlisted errno.
  * Reads only a bounded tail in memory; the output text itself is never recorded.
  */
@@ -689,7 +707,7 @@ async function snapshotOutboundFileSources(input: {
       `[ -f "$_pc_real" ] || { echo "NOTREG"; exit 45; };`,
       // Copy the confined canonical bytes into the reserved snapshot so the
       // subsequent download reads this immutable copy, not the live source.
-      `cp -- "$_pc_real" ${quotedSnapshot} || { echo "snapshot copy failed"; exit 43; };`,
+      `cp -- "$_pc_real" ${quotedSnapshot} || { _pc_status=$?; ${fileSizeLimitReport('"$_pc_status"')}; echo "snapshot copy failed"; exit 43; };`,
     );
   });
   try {
@@ -1469,7 +1487,7 @@ async function syncOutDirectoryMapping(input: {
         if (!streaming) {
           try {
             await withEnvironmentSyncTransferStep("archive_create", () =>
-              assertSandboxCommandOk(sandbox, `sh -c ${shellQuote(script(remoteTar))}`, timeoutSeconds, "syncOut tar"));
+              assertSandboxCommandOk(sandbox, `sh -c ${shellQuote(reportingFileSizeLimit(script(remoteTar)))}`, timeoutSeconds, "syncOut tar"));
           } catch (error) {
             // GNU tar can report either ENOSPC/EDQUOT or a short write when
             // archive storage is exhausted. Preserve all source files and use
