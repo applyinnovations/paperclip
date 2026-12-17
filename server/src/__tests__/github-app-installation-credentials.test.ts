@@ -5,7 +5,7 @@ import {
   GITHUB_APP_TOKEN_REFRESH_MARGIN_MS,
   readGitHubAppInstallationConfig,
 } from "../services/github-app-installation-credentials.js";
-import type { GitHubTokenProfile } from "@paperclipai/shared";
+import { GITHUB_TOKEN_PROFILE_PERMISSIONS, type GitHubTokenProfile } from "@paperclipai/shared";
 import { buildGitAuthInvocation, createGitRemoteAuthProvider } from "../services/git-credentials.js";
 
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -22,7 +22,18 @@ function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-function githubStub(options: { tokenStatus?: number; expiresInMs?: number; now?: () => Date; rejectPermissions?: boolean } = {}) {
+const GENERIC_MINT_ERROR =
+  "The GitHub App could not issue an installation token; check the App ID, private key and installation";
+const PROVIDER_BODY_SENTINEL = "RAW_PROVIDER_BODY_SENTINEL";
+
+function githubStub(options: {
+  tokenStatus?: number;
+  networkError?: boolean;
+  expiresInMs?: number;
+  now?: () => Date;
+  rejectPermissions?: boolean;
+  rejectAll422?: boolean;
+} = {}) {
   const calls: { url: string; method: string; authorization?: string; body?: unknown }[] = [];
   let minted = 0;
   const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -35,10 +46,15 @@ function githubStub(options: { tokenStatus?: number; expiresInMs?: number; now?:
       body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
     });
     if (url.endsWith("/app/installations/777/access_tokens")) {
+      if (options.networkError) throw new TypeError("fetch failed");
+      if (options.rejectAll422) return json(422, { message: `Unprocessable ${PROVIDER_BODY_SENTINEL}` });
       if (options.tokenStatus && options.tokenStatus !== 201) return json(options.tokenStatus, { message: "Not Found" });
       // GitHub answers 422 when a requested permission exceeds what the installation grants.
       if (options.rejectPermissions && calls.at(-1)?.body && "permissions" in (calls.at(-1)!.body as object)) {
-        return json(422, { message: "The permissions requested are not granted to this installation." });
+        return json(422, {
+          message: "The permissions requested are not granted to this installation.",
+          detail: PROVIDER_BODY_SENTINEL,
+        });
       }
       minted += 1;
       const now = options.now?.() ?? new Date();
@@ -193,6 +209,90 @@ describe("GitHub App installation tokens", () => {
     expect(review.status).toBe("unavailable");
     expect(JSON.stringify(review)).not.toContain("ghs_installation_1");
     expect(await source.resolve(COMPANY)).toMatchObject({ status: "available", credential: { token: "ghs_installation_1" } });
+  });
+
+  it.each(["review", "read-only"] as const)(
+    "explains a %s mint GitHub refuses with HTTP 422 for missing permissions, without leaking",
+    async (profile) => {
+      const github = githubStub({ rejectPermissions: true });
+      const warn = vi.fn();
+      const source = createGitHubAppInstallationTokenSource({
+        env: ENV,
+        fetchImpl: github.fetchImpl,
+        readPrivateKey: async () => PEM,
+        logger: { warn } as never,
+      });
+      // A cached full token must not leak into, or stand in for, the down-scoped failure.
+      expect(await source.resolve(COMPANY)).toMatchObject({ status: "available", credential: { token: "ghs_installation_1" } });
+
+      const result = await source.resolve(COMPANY, { profile });
+      const requested = Object.entries(GITHUB_TOKEN_PROFILE_PERMISSIONS[profile]).map(([name, access]) => `${name}:${access}`);
+      expect(requested.length).toBeGreaterThan(0);
+      expect(result).toEqual({
+        status: "unavailable",
+        error:
+          `The GitHub App installation 777 is missing one or more permissions required by the "${profile}" token profile ` +
+          `(requested: ${requested.join(", ")}). ` +
+          "Update the GitHub App's repository permissions and accept the permission update on the installation",
+      });
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const [fields, message] = warn.mock.calls[0]!;
+      expect(fields).toEqual({
+        kind: "github_app_installation_permission_rejected",
+        providerStatus: 422,
+        companyId: COMPANY,
+        appId: "5462605",
+        installationId: "777",
+        profile,
+        requestedPermissions: requested,
+      });
+      expect(typeof message).toBe("string");
+
+      for (const output of [JSON.stringify(result), JSON.stringify(warn.mock.calls)]) {
+        expect(output).not.toContain(PROVIDER_BODY_SENTINEL);
+        expect(output).not.toContain("ghs_installation_1");
+        expect(output).not.toMatch(/PRIVATE KEY|eyJ|Bearer/);
+      }
+      // The failed profile is not cached; the full token still is.
+      expect(await source.resolve(COMPANY)).toMatchObject({ status: "available", credential: { token: "ghs_installation_1" } });
+    },
+  );
+
+  it.each([
+    ["HTTP 401", { tokenStatus: 401 }, "review"],
+    ["HTTP 404", { tokenStatus: 404 }, "read-only"],
+    ["HTTP 500", { tokenStatus: 500 }, "review"],
+    ["a network error", { networkError: true }, "read-only"],
+    ["an unreadable private key", { readPrivateKey: async () => "not a pem" }, "review"],
+    ["HTTP 422 for the write profile", { rejectAll422: true }, "write"],
+  ] as const)("keeps the generic error and no permission warning for %s", async (_name, options, profile) => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const github = githubStub({
+        tokenStatus: "tokenStatus" in options ? options.tokenStatus : undefined,
+        networkError: "networkError" in options,
+        rejectAll422: "rejectAll422" in options,
+      });
+      const warn = vi.fn();
+      const source = createGitHubAppInstallationTokenSource({
+        env: ENV,
+        fetchImpl: github.fetchImpl,
+        readPrivateKey: "readPrivateKey" in options ? options.readPrivateKey : async () => PEM,
+        logger: { warn } as never,
+      });
+      const pending = source.resolve(COMPANY, { profile });
+      // 5xx and network failures are retried inline; skip the backoff.
+      await vi.runAllTimersAsync();
+      const result = await pending;
+      expect(result).toEqual({ status: "unavailable", error: GENERIC_MINT_ERROR });
+      expect(warn).not.toHaveBeenCalled();
+      if ("rejectAll422" in options) {
+        expect(github.calls.find((call) => call.url.endsWith("/access_tokens"))?.body).toBeUndefined();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hands agents only the installation token, never the App key or JWT", async () => {
