@@ -52,6 +52,9 @@ import {
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { attemptNativeWorkspaceFinalization, resumeNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 import { prepareNativeWorkspaceSync } from "./native-workspace-sync.js";
+import { logger } from "../../middleware/logger.js";
+import { nativeResultCommitWork } from "./native-result-commit-work.js";
+import { NativeRunCoordinatorStore } from "./native-run-coordinator-store.js";
 import { nativeWorkspaceFinalizationWork } from "./native-workspace-finalization-work.js";
 import { reconcileNativeFinalizations } from "./native-finalization-reconciler.js";
 import { environmentService } from "../environments.js";
@@ -251,6 +254,7 @@ describe("native workspace finalization recovery", () => {
   it.each([undefined, "false", "TRUE"])("keeps cross-host ownership fenced for single replica flag %s", async flag => {
     const seed = await seedAbandonedCopyback();
     const work = vi.fn();
+    const infoSpy = vi.spyOn(logger, "info").mockImplementation((() => undefined) as never);
     vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", flag);
     try {
       expect(await acquireSingleReplicaLease(db)).toBeNull();
@@ -258,7 +262,12 @@ describe("native workspace finalization recovery", () => {
       expect(work).not.toHaveBeenCalled();
       const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, seed.actionId));
       expect(action.evidence.workspaceOwnerRecovery).toEqual({ state: "operator_required" });
-    } finally { vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", undefined); }
+      expect(infoSpy).not.toHaveBeenCalledWith(expect.anything(), "single-replica writer lease acquired");
+      expect(infoSpy).not.toHaveBeenCalledWith(expect.anything(), "native workspace finalization auto-resumed after verifying prior owner stopped");
+    } finally {
+      infoSpy.mockRestore();
+      vi.stubEnv("PAPERCLIP_SINGLE_REPLICA", undefined);
+    }
   });
 
   it("excludes a second single replica and fences the previous epoch after disconnect", async () => {
@@ -310,32 +319,213 @@ describe("native workspace finalization recovery", () => {
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, fresh.actionId));
     const [previous] = await db.insert(controllerInstances).values({ bootId: fresh.owner.controllerBootId,
       processSpace: "previous", pid: fresh.owner.pid, leaseExpiresAt: new Date() }).returning();
-    await withWriter(async (leaseDb, lease) => {
-      const queue = nativeWorkspaceFinalizationWork(leaseDb, { onWorkspaceSettled: vi.fn() });
-      await db.update(heartbeatRuns).set({ runnerProfileJson: {
-        nativeWorkspaceFinalizationOwner: { ...fresh.owner, serverBootEpoch: previous.epoch },
-      } }).where(eq(heartbeatRuns.id, fresh.runId));
-      for (const seed of [legacy, fresh]) {
-        await db.insert(workspaceOperations).values({ companyId, issueId: seed.issueId, heartbeatRunId: seed.runId,
-          phase: "workspace_finalize", cwd: workspaceRoot, status: "running" });
-      }
-      const startup = await queue.load();
-      for (const seed of [legacy, fresh]) {
-        const entry = startup.find(item => item.id === seed.runId);
-        expect(entry).toBeDefined();
-        expect(await queue.check(entry!)).toBeNull();
-        const [operation] = await db.select().from(workspaceOperations).where(and(
-          eq(workspaceOperations.heartbeatRunId, seed.runId), eq(workspaceOperations.status, "succeeded")));
-        expect(operation?.phase).toBe("workspace_finalize");
-        const [event] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, seed.issueId),
-          eq(activityLog.action, "issue.workspace_owner_stop_verified")));
-        expect(event.details?.singleReplicaProof).toEqual({ reason: "single_replica_lease", ...lease,
-          priorBootId: seed.owner.controllerBootId, priorHostname: seed.owner.hostname });
-      }
-      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacy.actionId));
-      expect(action.evidence.workspaceOwnerRecovery).toEqual({ state: "resuming" });
-      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+    const infoSpy = vi.spyOn(logger, "info").mockImplementation((() => undefined) as never);
+    try {
+      await withWriter(async (leaseDb, lease) => {
+        expect(infoSpy).toHaveBeenCalledWith(
+          { bootId: lease.bootId, epoch: lease.epoch },
+          "single-replica writer lease acquired",
+        );
+        const queue = nativeWorkspaceFinalizationWork(leaseDb, { onWorkspaceSettled: vi.fn() });
+        await db.update(heartbeatRuns).set({ runnerProfileJson: {
+          nativeWorkspaceFinalizationOwner: { ...fresh.owner, serverBootEpoch: previous.epoch },
+        } }).where(eq(heartbeatRuns.id, fresh.runId));
+        for (const seed of [legacy, fresh]) {
+          await db.insert(workspaceOperations).values({ companyId, issueId: seed.issueId, heartbeatRunId: seed.runId,
+            phase: "workspace_finalize", cwd: workspaceRoot, status: "running" });
+        }
+        const startup = await queue.load();
+        for (const seed of [legacy, fresh]) {
+          const entry = startup.find(item => item.id === seed.runId);
+          expect(entry).toBeDefined();
+          expect(await queue.check(entry!)).toBeNull();
+          const [operation] = await db.select().from(workspaceOperations).where(and(
+            eq(workspaceOperations.heartbeatRunId, seed.runId), eq(workspaceOperations.status, "succeeded")));
+          expect(operation?.phase).toBe("workspace_finalize");
+          const expectedProof = {
+            reason: "single_replica_lease", ...lease,
+            priorBootId: seed.owner.controllerBootId, priorHostname: seed.owner.hostname,
+          };
+          const [event] = await db.select().from(activityLog).where(and(eq(activityLog.entityId, seed.issueId),
+            eq(activityLog.action, "issue.workspace_owner_stop_verified")));
+          expect(event.details?.singleReplicaProof).toEqual(expectedProof);
+          expect(infoSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              companyId,
+              issueId: seed.issueId,
+              runId: seed.runId,
+              priorOwner: {
+                hostname: seed.owner.hostname,
+                controllerBootId: seed.owner.controllerBootId,
+                pid: seed.owner.pid,
+                serverBootEpoch: seed === fresh ? previous.epoch : null,
+              },
+              reason: "single_replica_lease",
+              stopDetails: { singleReplicaProof: expectedProof },
+            }),
+            "native workspace finalization auto-resumed after verifying prior owner stopped",
+          );
+        }
+        const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, legacy.actionId));
+        expect(action.evidence.workspaceOwnerRecovery).toEqual({ state: "resuming" });
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+      });
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("auto-resumes a held finalization through result commit to a terminal run, released issue checkout, and resolved recovery action", async () => {
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const sessionId = randomUUID();
+    const runnerId = randomUUID();
+    const priorBootId = randomUUID();
+    const priorOwner = {
+      token: randomUUID(),
+      hostname: "paperclip-replaced-pod",
+      pid: 7,
+      processStartedAt: "2026-12-15T03:01:12.626Z",
+      controllerBootId: priorBootId,
+    };
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Held finalization auto-resume end-to-end",
+      status: "in_progress",
+      workMode: "standard",
+      assigneeAgentId: agentId,
     });
+    const [contract] = await db.insert(completionContracts).values({
+      companyId,
+      issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "native-workspace-finalizer-test-v1",
+      risk: "low",
+      completionAuthority: "agent_claim_policy",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: {
+        revision: "1",
+        objective: "Finish held finalization",
+        criteria: [{ id: "objective", source: { kind: "description", id: issueId, revision: "1" } }],
+      },
+      canonicalSha256: `contract-${issueId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: issueId,
+      nativeSessionId: sessionId,
+      runnerInstanceId: runnerId,
+      completionContractId: contract.id,
+      completionContractSha256: contract.canonicalSha256,
+      runnerProfileJson: { preserved: "workspace descriptor" },
+    });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const port = new NativeRunCoordinatorStore(db, {
+      companyId, issueId, runId, agentId, normalizedSessionId: sessionId, runnerSourceInstanceId: runnerId,
+      completionContractId: contract.id, completionContractSha256: contract.canonicalSha256,
+      completionContractRevision: "1", completionContractCriterionIds: ["objective"],
+    });
+    await port.completeRun({
+      result: {
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "Saved work ready to finalize after server rollout.",
+        completionClaim: {
+          contractRevision: "1",
+          objectiveSatisfied: true,
+          criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [] }],
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [{ status: "passed", commandOrCheck: "unit-tests", detail: "green" }],
+        attentionRequests: [],
+        artifacts: [],
+      },
+      terminal: {
+        schema: "paperclip.prp.terminal.v1",
+        runTerminalState: "succeeded",
+        turnTerminalState: "completed",
+        reportedWorkDisposition: "done",
+      },
+      turnId: "held-finalization-turn",
+    });
+    await db.update(heartbeatRuns).set({
+      status: "running",
+      nativePhase: "workspace_finalizing",
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: priorOwner, preserved: "workspace descriptor" },
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "workspace_finalizing" }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.insert(workspaceOperations).values({
+      companyId, issueId, heartbeatRunId: runId, phase: "workspace_finalize", cwd: workspaceRoot, status: "running",
+    });
+
+    // Without single-replica proof the cross-host owner stays held at operator_required.
+    const infoSpy = vi.spyOn(logger, "info").mockImplementation((() => undefined) as never);
+    try {
+      expect(await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId }, vi.fn()))
+        .toEqual({ acquired: false, reason: "owner_unverified" });
+      const [heldRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [heldIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const [heldAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(heldRun.status).toBe("running");
+      expect(heldIssue).toMatchObject({ checkoutRunId: runId, executionRunId: runId });
+      expect(heldAction).toMatchObject({
+        cause: "native_workspace_finalization_owner_unverified",
+        status: "active",
+        evidence: expect.objectContaining({ workspaceOwnerRecovery: { state: "operator_required" } }),
+      });
+      expect(infoSpy).not.toHaveBeenCalledWith(expect.anything(), "native workspace finalization auto-resumed after verifying prior owner stopped");
+
+      // Under the single-replica writer lease, startup discovery auto-resumes copyback and
+      // result commit finishes the run, releases checkout, and resolves the recovery hold.
+      await withWriter(async (leaseDb, lease) => {
+        const finalization = nativeWorkspaceFinalizationWork(leaseDb, { onWorkspaceSettled: vi.fn() });
+        const [finalizationEntry] = await finalization.load({ companyId, runId });
+        expect(finalizationEntry).toBeDefined();
+        expect(await finalization.check(finalizationEntry!)).toBeNull();
+
+        const commit = nativeResultCommitWork(leaseDb);
+        const [commitEntry] = await commit.load({ companyId, runId });
+        expect(commitEntry).toBeDefined();
+        expect(await commit.check(commitEntry!)).toBeNull();
+
+        const [finishedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const [releasedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const [resolvedAction] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, heldAction.id));
+        expect(finishedRun.status).toBe("succeeded");
+        expect(finishedRun.finishedAt).toBeInstanceOf(Date);
+        expect(releasedIssue).toMatchObject({ status: "done", checkoutRunId: null, executionRunId: null });
+        expect(resolvedAction).toMatchObject({ status: "resolved", outcome: "restored" });
+
+        const expectedProof = {
+          reason: "single_replica_lease", ...lease, priorBootId, priorHostname: priorOwner.hostname,
+        };
+        const [event] = await db.select().from(activityLog).where(and(
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.workspace_owner_stop_verified"),
+        ));
+        expect(event.details?.singleReplicaProof).toEqual(expectedProof);
+        expect(infoSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            companyId, issueId, runId,
+            priorOwner: { hostname: priorOwner.hostname, controllerBootId: priorBootId, pid: priorOwner.pid, serverBootEpoch: null },
+            reason: "single_replica_lease",
+            stopDetails: { singleReplicaProof: expectedProof },
+          }),
+          "native workspace finalization auto-resumed after verifying prior owner stopped",
+        );
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toHaveLength(0);
+      });
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 
   it("stamps the single replica epoch for retained workspace repair", async () => {
