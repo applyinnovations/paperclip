@@ -1,3 +1,4 @@
+import type { ProcessControlFailure } from "./sandbox-run-process-control.js";
 import type { SandboxRunLogTailHandle } from "./sandbox-run-log-stream.js";
 import type { RunProcessResult, TerminalResultCleanupOptions } from "./server-utils.js";
 
@@ -23,7 +24,7 @@ import type { RunProcessResult, TerminalResultCleanupOptions } from "./server-ut
 // period ends, then sends SIGKILL and checks again. The caller awaits it before
 // it settles the run or restores the workspace. A stop whose cleanup cannot be
 // confirmed (a signal exec failed, marked processes survive SIGKILL, or the
-// survivors cannot be counted) is reported as a failure, not a clean exit.
+// survivors cannot be counted) is recorded separately from the adapter's terminal result.
 
 export const IDLE_AFTER_RESULT_STOP_REASON = "idle_after_result";
 export const IDLE_AFTER_RESULT_CLEANUP_FAILED_ERROR_CODE = "idle_after_result_cleanup_failed";
@@ -47,6 +48,8 @@ export interface IdleAfterResultStopEvidence {
   // carrying the run marker. False means a signal exec failed, marked
   // processes survived SIGKILL, or the survivors could not be counted.
   cleanupConfirmed: boolean;
+  cleanupFailureReason?: "proc_unavailable" | "signal_exec_failed" | "surviving_processes" | "count_exec_failed" | null;
+  cleanupDiagnostic?: string | null;
   // Marked processes still alive after the final check; null when unknown.
   survivingProcesses: number | null;
 }
@@ -70,14 +73,14 @@ export function resolveIdleAfterResultMs(
 
 type IdleAfterResultResult = Pick<RunProcessResult, "idleAfterResult">;
 
-/** True when an idle stop could not confirm its process cleanup: never report that run as done. */
+/** True when an idle stop could not confirm its process cleanup. */
 export function isIdleAfterResultCleanupFailure(result: IdleAfterResultResult): boolean {
   return result.idleAfterResult?.cleanupConfirmed === false;
 }
 
 /**
- * `resultJson` fields for an idle-stopped run: the evidence always, and the
- * `idle_after_result` stop reason only on a succeeded run with confirmed cleanup.
+ * `resultJson` fields for an idle-stopped run: the evidence always, and a
+ * cleanup-specific stop reason only on a succeeded run.
  */
 export function idleAfterResultJsonFields(
   result: IdleAfterResultResult,
@@ -86,7 +89,9 @@ export function idleAfterResultJsonFields(
   const evidence = result.idleAfterResult;
   if (!evidence) return {};
   return {
-    ...(succeeded && evidence.cleanupConfirmed ? { stopReason: IDLE_AFTER_RESULT_STOP_REASON } : {}),
+    ...(succeeded ? {
+      stopReason: evidence.cleanupConfirmed ? IDLE_AFTER_RESULT_STOP_REASON : "idle_after_result_cleanup_unconfirmed",
+    } : {}),
     idleAfterResult: evidence,
   };
 }
@@ -125,7 +130,10 @@ export function createIdleAfterResultMonitor(
   let termSent: Promise<void> | null = null;
   let termCompletedAt = 0;
   let killSent: Promise<void> | null = null;
-  let signalFailed = false;
+  let signalFailure: string | null = null;
+  let countFailure: ProcessControlFailure | undefined;
+  let cleanupFailureReason: IdleAfterResultStopEvidence["cleanupFailureReason"] = null;
+  let cleanupDiagnostic: string | null = null;
   let cleanupConfirmed: boolean | null = null;
   let survivors: number | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -135,14 +143,24 @@ export function createIdleAfterResultMonitor(
     await options.onLog("stderr", `[paperclip] ${line}\n`).catch(() => undefined);
   };
 
-  const sendSignal = async (signal: "TERM" | "KILL") => {
-    try {
-      if (await control.signalProcess(signal)) return;
-      await note(`Idle-after-result stop: the SIG${signal} exec did not complete cleanly.`);
-    } catch (error) {
-      await note(`Idle-after-result stop: the SIG${signal} exec failed (${error instanceof Error ? error.message : String(error)}).`);
+  // Keep raw exec stderr and transport errors out of issue comments.
+  function describeFailure(failure?: ProcessControlFailure) {
+    switch (failure?.kind) {
+      case "exec_failed": return `exec failed (exit ${failure.exitCode ?? "unknown"})`;
+      case "timed_out": return "exec timed out";
+      case "invalid_output": return "exec returned invalid output";
+      case "proc_unavailable": return `/proc is unavailable on ${failure.os}. The CLI tree was targeted via ps, but detached children cannot be audited in the sandbox.`;
+      default: return "exec failed";
     }
-    signalFailed = true;
+  }
+
+  const sendSignal = async (signal: "TERM" | "KILL") => {
+    let failure: ProcessControlFailure | undefined;
+    const sent = await control.signalProcess(signal, (reason) => { failure = reason; }).catch(() => false);
+    if (!sent) {
+      signalFailure = `SIG${signal} ${describeFailure(failure)}`;
+      await note(`Idle-after-result stop: ${signalFailure}`);
+    }
   };
 
   const sendKill = (): Promise<void> => {
@@ -156,11 +174,8 @@ export function createIdleAfterResultMonitor(
   };
 
   const countSurvivors = async (): Promise<number | null> => {
-    try {
-      return await control.countMarkedProcesses();
-    } catch {
-      return null;
-    }
+    countFailure = undefined;
+    return control.countMarkedProcesses((reason) => { countFailure = reason; }).catch(() => null);
   };
 
   const onIdle = () => {
@@ -226,6 +241,11 @@ export function createIdleAfterResultMonitor(
       for (;;) {
         survivors = await countSurvivors();
         if (survivors === 0 || killSent) break;
+        // A missing process filesystem cannot recover on the next poll.
+        if (countFailure?.kind === "proc_unavailable") {
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, killDeadline - Date.now())));
+          break;
+        }
         const remainingMs = killDeadline - Date.now();
         if (remainingMs <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(IDLE_AFTER_RESULT_SURVIVOR_POLL_MS, remainingMs)));
@@ -238,7 +258,7 @@ export function createIdleAfterResultMonitor(
       const confirmDeadline = Date.now() + IDLE_AFTER_RESULT_KILL_CONFIRM_MS;
       for (;;) {
         survivors = await countSurvivors();
-        if (survivors === 0) break;
+        if (survivors === 0 || countFailure?.kind === "proc_unavailable") break;
         const remainingMs = confirmDeadline - Date.now();
         if (remainingMs <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(IDLE_AFTER_RESULT_SURVIVOR_POLL_MS, remainingMs)));
@@ -246,19 +266,24 @@ export function createIdleAfterResultMonitor(
     }
     if (killTimer) clearTimeout(killTimer);
     killTimer = null;
-    // Only a counted zero proves the cleanup. A successful signal exec does
-    // not: it ignores per-process kill errors and, without /proc, reaches
-    // only the CLI's pid. An unknown count is reported as a failure.
-    cleanupConfirmed = !signalFailed && survivors === 0;
-    if (!cleanupConfirmed) {
-      await note(
-        survivors && survivors > 0
-          ? `Idle-after-result stop: ${survivors} marked process(es) survived SIGKILL; the run is reported as failed.`
-          : survivors === null
-            ? "Idle-after-result stop: the surviving marked processes could not be counted, so process cleanup is unconfirmed; the run is reported as failed."
-            : "Idle-after-result stop: process cleanup could not be confirmed; the run is reported as failed.",
-      );
+    // Only a counted zero and successful signal execs prove cleanup.
+    cleanupConfirmed = !signalFailure && survivors === 0;
+    if (cleanupConfirmed) return;
+    const surviving = survivors ? `${survivors} marked process(es) survived SIGKILL` : null;
+    if (signalFailure) {
+      cleanupFailureReason = "signal_exec_failed";
+      cleanupDiagnostic = [signalFailure, surviving].filter(Boolean).join(". ");
+    } else if (surviving) {
+      cleanupFailureReason = "surviving_processes";
+      cleanupDiagnostic = surviving;
+    } else if (countFailure?.kind === "proc_unavailable") {
+      cleanupFailureReason = "proc_unavailable";
+      cleanupDiagnostic = describeFailure(countFailure);
+    } else {
+      cleanupFailureReason = "count_exec_failed";
+      cleanupDiagnostic = `Marked processes could not be counted (${describeFailure(countFailure)})`;
     }
+    await note(`Idle-after-result cleanup unconfirmed: ${cleanupDiagnostic}`);
   };
 
   const applyTo = (result: RunProcessResult): RunProcessResult => {
@@ -273,6 +298,8 @@ export function createIdleAfterResultMonitor(
       forceKilled: stopSignal === "SIGKILL",
       rawExitCode: result.exitCode,
       cleanupConfirmed: confirmed,
+      cleanupFailureReason,
+      cleanupDiagnostic,
       survivingProcesses: survivors,
     };
     if (!confirmed) {

@@ -1198,6 +1198,9 @@ export function createHeartbeatRunState(db: Db) {
       id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode, nativePhase: heartbeatRuns.nativePhase,
+      // Even oversized results must veto warm reuse when cleanup is unconfirmed.
+      resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} #> '{idleAfterResult,cleanupConfirmed}' = 'false'::jsonb
+        then '{"idleAfterResult":{"cleanupConfirmed":false}}'::jsonb end`,
     }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0] ?? null);
   }
 

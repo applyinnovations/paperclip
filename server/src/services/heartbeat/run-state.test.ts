@@ -338,7 +338,7 @@ describePostgres("heartbeat run state database wiring", () => {
       companyId, agentId: agent.id, issueId: issue.id, runtimeMode: "native", status: "failed",
       errorCode: "provider_transport_failed", error: "Retain saved files", nativePhase: "terminal_failure",
       runnerProfileJson: { nativeWorkspaceSync: sync, nativeResourceDisposition: "keep_running", savedInput: bulk },
-      resultJson: { workspaceExportRetry: { requestId: "retry-source" }, stdout: bulk },
+      resultJson: { workspaceExportRetry: { requestId: "retry-source" }, idleAfterResult: { cleanupConfirmed: false }, stdout: bulk },
       contextSnapshot: { timerClaimWasFirstHeartbeat: true, savedInput: bulk },
       stdoutExcerpt: bulk, stderrExcerpt: bulk,
     }).returning();
@@ -350,6 +350,7 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(await state.getRunCleanupState(run.id)).toEqual({
       id: run.id, companyId, agentId: agent.id, runtimeMode: run.runtimeMode,
       status: run.status, errorCode: run.errorCode, nativePhase: run.nativePhase,
+      resultJson: { idleAfterResult: { cleanupConfirmed: false } },
     });
     expect(await state.getRunWorkspaceSettlement(run.id)).toEqual({
       id: run.id, status: run.status, error: run.error,

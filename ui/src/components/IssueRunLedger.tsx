@@ -335,6 +335,7 @@ function stopReasonLabel(run: RunForIssue) {
   if (stopReason === "process_lost") return "process lost";
   if (stopReason === "unmanaged_background_task_stopped")
     return "unmanaged background task stopped";
+  if (stopReason === "idle_after_result_cleanup_unconfirmed") return "completed (idle after result; cleanup unconfirmed)";
   if (stopReason === "idle_after_result") return "completed (idle after result)";
   if (stopReason === "adapter_failed") {
     // Older runs have no recorded cause and keep the plain label.

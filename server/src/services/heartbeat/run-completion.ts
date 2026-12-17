@@ -1,3 +1,4 @@
+import { recordIdleCleanupNotice } from "./idle-after-result-cleanup-notice.js";
 import { artifactWaitDecision, PreTurnArtifactError, PROVIDER_ARTIFACT_INCOMPATIBLE_CODE,
   PROVIDER_ARTIFACT_WAIT_KEY, PROVIDER_ARTIFACT_WAIT_RETRY_REASON, PROVIDER_ARTIFACT_WAIT_WAKE_REASON } from "../provider-artifact-wait.js";
 import { executionRetryAttemptCount } from "../execution-recovery-attempt.js";
@@ -171,6 +172,8 @@ interface RunCompletionInput {
 }
 
 export interface CompleteHeartbeatRunInput extends RunCompletionInput {
+  destroySandbox?: boolean;
+  afterLeaseRelease?: (notice: () => Promise<void>) => void;
   adapterResult: AdapterExecutionResult;
   sessionCodec: ReturnType<typeof getAdapterSessionCodec>;
   taskSessionForRun: TaskSession;
@@ -1048,6 +1051,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           "stderr",
           `[paperclip] Failed to resolve run presentation: ${err instanceof Error ? err.message : String(err)}\n`,
         );
+      }
+      const notice = await recordIdleCleanupNotice(db, {
+        run: finalizedRun, issueId, resultJson: persistedResultJson, appendRunEvent, issuesSvc,
+        sandboxDisposition: input.destroySandbox ? "destroy" : "stop_and_retain",
+      });
+      if (notice) {
+        if (input.afterLeaseRelease) input.afterLeaseRelease(notice);
+        else await notice();
       }
       if (outcome === "failed" && isMaxTurnExhaustionRun(livenessRun)) {
         const policy = parseMaxTurnContinuationPolicy(agent);

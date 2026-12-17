@@ -2,15 +2,15 @@ import { describe, expect, it } from "vitest";
 import { buildHeartbeatRunStopMetadata, mergeHeartbeatRunStopMetadata } from "./heartbeat-stop-metadata.js";
 
 describe("heartbeat stop metadata: idle after result (APP-1422)", () => {
-  it("keeps the adapter's idle_after_result stop reason on a succeeded run only", () => {
+  it.each(["idle_after_result", "idle_after_result_cleanup_unconfirmed"])("keeps %s on a succeeded run only", (stopReason) => {
     const succeeded = mergeHeartbeatRunStopMetadata(
-      { stopReason: "idle_after_result", idleAfterResult: { stopped: true } },
+      { stopReason, idleAfterResult: { stopped: true } },
       buildHeartbeatRunStopMetadata({ adapterType: "claude_local", adapterConfig: {}, outcome: "succeeded" }),
     );
-    expect(succeeded).toMatchObject({ stopReason: "idle_after_result", timeoutFired: false });
+    expect(succeeded).toMatchObject({ stopReason, timeoutFired: false });
 
     const failed = mergeHeartbeatRunStopMetadata(
-      { stopReason: "idle_after_result" },
+      { stopReason },
       buildHeartbeatRunStopMetadata({ adapterType: "claude_local", adapterConfig: {}, outcome: "failed" }),
     );
     expect(failed.stopReason).toBe("adapter_failed");
