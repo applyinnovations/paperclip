@@ -122,7 +122,7 @@ server/src/services/workspace-source-lock.ts -> server/src/services/heartbeat/wo
 
 # The maintenance harness controls synthetic time. Only run the expensive
 # idle-window suite when its harness changes.
-server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts server/src/services/heartbeat-run-event-retention.test.ts
+server/src/__tests__/helpers/maintenance/server-harness.ts -> server/src/__tests__/maintenance-server-routes.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/heartbeat-run-retention.test.ts server/src/services/heartbeat-run-event-retention.test.ts server/src/services/plugin-webhook-delivery-retention.test.ts
 server/src/routes/openapi.ts server/src/routes/ai-connections.ts -> server/src/__tests__/openapi-routes.test.ts
 # Dispatch and the projected queue must agree under sustained contention.
 server/src/services/heartbeat/queue.ts server/src/services/heartbeat/queued-run-dispatch-order.ts server/src/services/heartbeat/queued-run-line.ts -> server/src/services/heartbeat/queue.test.ts server/src/services/heartbeat/queued-run-dispatch-order.test.ts server/src/services/heartbeat/queued-run-line.test.ts server/src/services/execution-projection-agent-queue.test.ts

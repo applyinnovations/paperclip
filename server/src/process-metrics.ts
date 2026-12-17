@@ -70,6 +70,7 @@ import { registerConnectionInteractionMetrics } from "./services/connection-inte
 import { registerDeliveryLifecycleMetrics, type DeliveryLifecycleMetricsOptions } from "./services/delivery-lifecycle-metrics.js";
 import type { PluginMetricsBridge } from "./services/plugin-metrics-bridge.js";
 import type { SchedulerDiagnostics } from "./services/plugin-job-scheduler.js";
+import { registerPluginWebhookDeliveryRetentionMetrics } from "./services/plugin-webhook-delivery-retention.js";
 import { registerPluginWebhookFailureMetrics } from "./services/plugin-webhook-failures.js";
 import { registerRunMcpUnavailableMetrics } from "./services/run-mcp-availability.js";
 import { registerSandboxEndpointUnreachableMetrics } from "./services/sandbox-endpoint-unreachable.js";
@@ -280,6 +281,7 @@ export function createProcessMetricsRegistry(sources: ProcessMetricsSources = {}
 
   if (sources.pluginJobScheduler) registerPluginJobSchedulerMetrics(registry, sources.pluginJobScheduler);
   registerPluginWebhookFailureMetrics(registry);
+  registerPluginWebhookDeliveryRetentionMetrics(registry);
   registerRunMcpUnavailableMetrics(registry);
   registerSandboxEndpointUnreachableMetrics(registry);
   registerAuthOidcMetrics(registry);
