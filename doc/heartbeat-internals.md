@@ -138,6 +138,20 @@ retain the individual-read path with duplicate bindings shared within the reques
 
 Agent, project, environment, secret, skill, and workspace config edits are sampled at the next run boundary. A heartbeat that is already running finishes with the config it started with. Native runners project explicitly configured task environment variables into provider processes and tool commands, including custom `PAPERCLIP_*` names such as `PAPERCLIP_PAGE_BUCKET`. Adding, changing, or removing a projected variable replaces a retained provider process at the next run boundary. Unchanged variables permit process reuse. The projection contains names only; secret values stay in the child environment. Ambient host secrets are not projected. Native projections allow up to 128 variable names, 64 KiB per entry, and 256 KiB of values in total. These native launch limits do not apply to legacy adapter configuration. Runtime authority, provider login credentials, and process-loader settings use their existing restricted paths.
 
+For command-capable sandboxes, heartbeat reads `PAPERCLIP_VITEST_MAX_WORKERS`
+from the container alongside tool caches. A sandbox adapter can set it in
+`defaultEnv`. Runner accepts `auto` or a positive decimal integer without leading
+zeros. Explicit task or agent values take precedence. Invalid settings are omitted
+from the projection. A shell command can still override the setting for one run.
+
+Keep `NODE_OPTIONS` separate. The sandbox probe reads the effective environment
+after configuration has been merged and cannot attest that a heap limit came
+from the operator. Both Runner and runnerd reserve this name. Forwarding it
+would affect Node at startup, including the ACPX sidecar before it sanitizes
+provider input. Even a digits-only limit could starve that process. To cap a
+specific Node child, pass `node --max-old-space-size=3072 script.js` or set
+`NODE_OPTIONS=--max-old-space-size=3072` on that command alone.
+
 Native OpenCode applies that projection when starting `opencode serve`, so its
 shell tools receive both plain bindings and resolved company secrets from
 `adapterConfig.env`. Forwarded values participate in diagnostic and provider-trace

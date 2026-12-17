@@ -3,6 +3,7 @@ import {
   runAdapterExecutionTargetShellCommand,
   type AdapterExecutionTarget,
 } from "@paperclipai/adapter-utils/execution-target";
+import { isVitestWorkerSetting } from "../../vendor/paperclip-runner/index.js";
 
 /**
  * Sandbox tool caches (APP-20 / APP-21).
@@ -61,6 +62,7 @@ const CONTAINER_PRESERVED_DIRECTORY_KEYS = [
 
 const CONTAINER_PRESERVED_SCALAR_KEYS = [
   "COREPACK_ENABLE_DOWNLOAD_PROMPT",
+  "PAPERCLIP_VITEST_MAX_WORKERS",
 ] as const;
 
 const GO_BUILD_CACHE_KEY = "GOCACHE" as const;
@@ -126,6 +128,7 @@ function isSafeOffTmpAbsolutePath(candidate: string): boolean {
 
 function isSafeScalarValue(key: typeof PNPM_IMPORT_METHOD_KEY | ContainerPreservedScalarKey, value: string): boolean {
   if (value.includes("\0") || value.includes("\n") || value.includes("\r")) return false;
+  if (key === "PAPERCLIP_VITEST_MAX_WORKERS") return isVitestWorkerSetting(value);
   if (key === "COREPACK_ENABLE_DOWNLOAD_PROMPT") return /^[01]$/.test(value);
   if (key === PNPM_IMPORT_METHOD_KEY) return /^[a-z][a-z0-9-]{0,31}$/.test(value);
   return false;
@@ -270,6 +273,9 @@ function buildSandboxToolCacheProbeScript(
     hasWork = true;
     const lookup = shellEnvLookupExpression(key);
     lines.push(`val="${lookup}"`);
+    // Reject line breaks before framing. Otherwise a valid first line alone
+    // could pass validation or a second line could introduce another entry.
+    lines.push('case "$val" in', "  *'\n'*|*'\r'*) val= ;;", "esac");
     lines.push('if [ -n "$val" ]; then');
     lines.push(`  printf 'C\\t%s\\t%s\\n' ${shellQuote(key)} "$val"`);
     lines.push("fi");
@@ -333,7 +339,7 @@ function parseSandboxToolCacheProbeOutput(
 
     if (scalarKeys.has(key)) {
       const typedKey = key as typeof PNPM_IMPORT_METHOD_KEY | ContainerPreservedScalarKey;
-      if (!isSafeScalarValue(typedKey, value)) continue;
+      if (source !== "C" || !isSafeScalarValue(typedKey, value)) continue;
       appliedEnv[typedKey] = value;
     }
   }

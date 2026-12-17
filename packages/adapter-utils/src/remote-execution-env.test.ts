@@ -75,6 +75,12 @@ describe("sanitizeRemoteExecutionEnv", () => {
     expect(sanitizeRemoteExecutionEnv({ ...serverEnv }, {}, { serverEnv })).toEqual({ PATH: "/server/bin" });
   });
 
+  it("keeps an explicit worker setting but drops a value inherited from the host", () => {
+    const env = { PAPERCLIP_VITEST_MAX_WORKERS: "auto" };
+    expect(sanitizeRemoteExecutionEnv(env, {}, { serverEnv: env })).toEqual(env);
+    expect(sanitizeRemoteExecutionEnv(env, env, { serverEnv: env })).toEqual({});
+  });
+
   it("keeps explicit tool cache identity keys and COREPACK_ENABLE_DOWNLOAD_PROMPT when the baseline is empty", () => {
     const cacheEnv = {
       npm_config_cache: "/cache/npm",
