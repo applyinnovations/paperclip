@@ -1,6 +1,6 @@
 # Restore agent assignee on stage return and fix review-stage reconciliation deadlocks (APP-4274)
 
-- Branch: `fix/APP-4274-stage-return-and-review-recovery`; `APP-7161-build-restore-in_review-when-retry-recovery-admits-a-pending-review-stage-run-paperclip`
+- Branch: `fix/APP-4274-stage-return-and-review-recovery`; `APP-7161-build-restore-in_review-when-retry-recovery-admits-a-pending-review-stage-run-paperclip`; `APP-5697-build-allow-flow-coordinator-cto-to-return-conflicting-escalated-in_review-issues-to-merge-resolver-and-guard-h`
 - Upstream status: Not yet offered; generic bug fixes, upstream candidate.
 - Disposition: upstream-pr
 
@@ -18,12 +18,16 @@ Fixes two classes of execution liveness deadlocks in the server:
 3. **Recovery retry restores a stalled pending review stage to `in_review` (APP-7161):**
    Stalled-review recovery (`execution_review_participant_recovery`) parks an issue `blocked` while its agent `review`/`approval` stage stays pending. A Board Retry (`resumeTaskRetry`) queued the reviewer's run but left the issue `blocked` (and `liftInterruptionBlock` hardcoded `todo`), so the reviewer's decision `PATCH` hit `409 native_run_status_reported_by_finish`, which only accepts a stage decision from `in_review`. `hasPendingAgentExecutionStage` (status-independent sibling of `isActiveAgentReviewStage`) identifies the pending agent stage participant; `restoreBlockedPendingStageForAdmittedRun` restores `in_review` under the issue lock when `enqueueWakeup` admits a retry/recovery run, with an idempotent backstop when `claimQueuedRun` claims a queued retry run. It fails closed on a declared `unblockDescriptor`, an open `blocks` dependency, a subtree pause, an execution blocker hold, a person-made block, or any non-participant/human stage; it resolves only stalled-review holds and logs `issue.updated` with `reasonCode: "review_stage_recovery_retry_restored"`. `liftInterruptionBlock`, fresh continuation, workspace-recovery fallback and the assigned-work sweep's live-run lift restore `in_review` instead of `todo`/`in_progress` for the same pending stage. The route guards (`409`, `422 reviewed_sha_required`, `403 execution_stage_removal_locked`) are unchanged.
 
+4. **Coordinator conflict-return for pending/escalated `in_review` PR issues (APP-5697):**
+   When an `in_review` PR issue sitting in an exhausted-round `escalatedHold` or awaiting a Stage 2 Board `approval` stage became `CONFLICTING`/`DIRTY`, CTO and Flow Coordinator PATCHes returning it to `todo` assigned to `Merge Resolver` failed with HTTP 422 (`"Only the escalated reviewer can advance the current execution stage"` / non-participant stage lock). `execution-stage-conflict-return.ts` adds a narrow, audited rework-return seam (`loadExecutionStageConflictReturnGrant` + `buildExecutionStageConflictReturnTransition`) allowing a company's CTO (`role === "cto"`), `Flow Coordinator`, or an agent above the `returnAssignee` or target agent in the reporting chain to move a PR-linked / `requireReviewedSha` pending `in_review` issue strictly backward to `status: "todo"` assigned to an agent with a non-empty comment. `executionPolicy` stays 100% intact (no stage removal, approval, or waiver), `executionState` resets to `changes_requested` at stage 0 with `completedStageIds: []`, `cycleDecisionIds: []`, `changesRequestedCount: 0`, and `returnAssignee` updated to the target agent (so rebase must re-earn all stages from scratch), and `issue.execution_stage_returned_for_rework` is logged in `activity_log`. Non-authorized agents, omitted comments, `decision: "approve"`, `status: "done"`, policy edits, human targets, and non-PR issues continue to fail closed.
+
 ## Footprint (`upstream-pr`)
 
 | File | Kind | Why it stays |
 | --- | --- | --- |
+| `server/src/services/execution-stage-conflict-return.ts` | fork seam | Holds `loadExecutionStageConflictReturnGrant` and `buildExecutionStageConflictReturnTransition` (APP-5697) so upstream policy and route files keep thin seams |
 | `server/src/services/issue-execution-return-assignee.ts` | fork seam | Holds `restoreAgentReturnAssigneePatch` so `issue-execution-policy.ts` changes stay minimal |
-| `server/src/services/issue-execution-policy.ts` | upstream | Wires atomic agent `returnAssignee` restoration on stage exit/reopen and exports `isActiveAgentReviewStage` and `hasPendingAgentExecutionStage` |
+| `server/src/services/issue-execution-policy.ts` | upstream | Wires atomic agent `returnAssignee` restoration on stage exit/reopen, coordinator conflict-return on pending stages, and exports `isActiveAgentReviewStage` and `hasPendingAgentExecutionStage` |
 | `server/src/services/interruption-block-release.ts` | upstream | `restoreBlockedPendingStageForAdmittedRun`, and `liftInterruptionBlock` restores `in_review` for a pending agent stage |
 | `server/src/services/workspace-recovery-fallback.ts` | upstream | Releases an owned recovery block to `in_review` for a pending agent stage |
 | `server/src/services/recovery/assigned-work-sweep.ts` | upstream | Lifts a block behind a live run to `in_review` for a pending agent stage |
@@ -34,7 +38,8 @@ Fixes two classes of execution liveness deadlocks in the server:
 | `server/src/services/native-local-process-stop.ts` | upstream | Allows board stop confirmation for terminal legacy runs without local PID |
 | `server/src/services/execution-recovery-resolution.ts` | upstream | Allows `validateExecutionReconciliation` when the current assignee is the active pending stage participant |
 | `server/src/services/task-retry.ts` | upstream | Allows `POST /retry` on active agent review stages blocked by a prior implementer's terminal legacy run |
-| `server/src/routes/issues.ts` | upstream | Allows `POST /recovery-actions/resolve` to preserve `sourceIssueStatus: "in_review"` for pending governed stages |
+| `server/src/routes/issues.ts` | upstream | Allows `POST /recovery-actions/resolve` to preserve `sourceIssueStatus: "in_review"` for pending governed stages, and wires `loadExecutionStageConflictReturnGrant` + `issue.execution_stage_returned_for_rework` activity logging on `PATCH /issues/:id` |
+| `server/src/__tests__/execution-stage-conflict-return-and-human-handoff.test.ts` | fork test file | Route and unit tests for CTO/Flow Coordinator conflict return, fail-closed security invariants, and human-handoff stage inheritance guards |
 | `server/src/__tests__/issue-execution-return-assignee.test.ts` | fork test file | Unit tests for atomic agent `returnAssignee` restoration and caller override preservation |
 | `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, all five legacy reconciliation deadlocks, and retry/claim restoration of stalled review stages |
 | `server/src/__tests__/issue-agent-mutation-ownership-routes.test.ts` | upstream test | Pins that a reviewer's stage decision is still refused while the task is `blocked` |
