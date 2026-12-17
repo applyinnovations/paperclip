@@ -9,5 +9,9 @@
 APP-5568 (part of APP-5543) adds a default-off writer lease for deployments
 that stop the previous container and all of its children before replacement.
 The new server checks its dedicated PostgreSQL session and accepts prior
-receipts without an epoch during rollout. Remove this patch when upstream
-supports equivalent exclusive writer proof for active and retained copyback.
+receipts without an epoch during rollout. APP-7686 adds structured server logs
+when the single-replica writer lease is acquired and when a held workspace
+finalization auto-resumes after verifying the prior owner stopped, plus
+end-to-end coverage proving terminal run transition, issue checkout release,
+and recovery-action resolution. Remove this patch when upstream supports
+equivalent exclusive writer proof for active and retained copyback.

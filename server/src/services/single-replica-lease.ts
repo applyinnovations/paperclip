@@ -66,6 +66,7 @@ export async function acquireSingleReplicaLease(db: Db, options: { bootId?: stri
       if (closed) throw new Error("single_replica_session_closed");
       if (boot) {
         writer = { db, session, boot, lose };
+        logger.info({ bootId: boot.bootId, epoch: boot.epoch }, "single-replica writer lease acquired");
         return boot;
       }
       await delay(Math.min(250, Math.max(0, deadline - performance.now())));
