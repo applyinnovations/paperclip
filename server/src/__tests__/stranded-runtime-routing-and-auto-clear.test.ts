@@ -181,6 +181,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       };
     }
 
+    // `setup_failed` first waits on the bounded transient_infra_wait lane
+    // (APP-7448, transient-infra-wait.test.ts); these cases use a runtime-setup
+    // code that routes to the manager at once.
     it("routes N agent-owned issues stranded by one runtime cause to the manager and collapses them into 1 open recovery issue away from Board Inbox", async () => {
       const { companyId, prefix, managerId, engineerId } = await seedCompany({
         withManager: true,
@@ -201,7 +204,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           previousStatus: "in_progress",
           latestRun: makeFailedRun({
             agentId: engineerId,
-            errorCode: "setup_failed",
+            errorCode: "workspace_provider_failed",
             error: "mkdir /workspace/run: permission denied",
           }),
         });
@@ -307,7 +310,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         previousStatus: "in_progress",
         latestRun: makeFailedRun({
           agentId: engineerId,
-          errorCode: "setup_failed",
+          errorCode: "workspace_provider_failed",
           error: "workspace prepare failed",
         }),
       });
@@ -351,7 +354,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         previousStatus: "in_progress",
         latestRun: makeFailedRun({
           agentId: engineerId,
-          errorCode: "setup_failed",
+          errorCode: "workspace_provider_failed",
           error: "workspace prepare failed again",
         }),
       });
@@ -391,7 +394,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         previousStatus: "in_progress",
         latestRun: makeFailedRun({
           agentId: engineerId,
-          errorCode: "setup_failed",
+          errorCode: "workspace_provider_failed",
           error: "ENOSPC: no space left on device, mkdir '/workspace/build'",
         }),
       });
