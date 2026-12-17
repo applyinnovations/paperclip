@@ -14,7 +14,7 @@ import type {
   Project,
   Routine,
   RoutineRun,
-  Issue,
+  Issue as SharedIssue,
   IssueComment,
   IssueThreadInteraction,
   IssueAttachment,
@@ -46,6 +46,10 @@ import type {
   PluginLocalFolderEntry,
   PluginLocalFolderStatus,
   PluginAccessMember,
+  PluginIssue,
+  PluginIssueDetail,
+  PluginIssueExecutionBlockerSummary,
+  PluginIssueInterruptionSummary,
   PluginIssueExecutionDecision,
   PrincipalPermissionGrant,
   PermissionKey,
@@ -83,6 +87,53 @@ import type {
   PluginPerformActionContext,
 } from "./protocol.js";
 import { validateProjectSnapshotRequest } from "./protocol.js";
+
+function toPluginIssueInterruptionSummary(
+  interruption: SharedIssue["interruption"] | PluginIssue["interruption"],
+): PluginIssueInterruptionSummary | null {
+  if (!interruption) return null;
+  return {
+    state: interruption.state,
+    canRetry: interruption.canRetry,
+    nextRetryAt: interruption.nextRetryAt ?? null,
+    responsibility: interruption.responsibility,
+    observedRunId: interruption.observedRunId ?? null,
+  };
+}
+
+function toPluginIssueExecutionBlockerSummary(
+  blocker: SharedIssue["executionBlocker"] | PluginIssue["executionBlocker"],
+): PluginIssueExecutionBlockerSummary | null {
+  if (!blocker) return null;
+  return {
+    cause: blocker.cause,
+    canContinue: Boolean(blocker.canContinue),
+    canRetry: Boolean(blocker.canRetry),
+    runStatus: blocker.runStatus ?? null,
+  };
+}
+
+function toPluginIssue(issue: SharedIssue | PluginIssue): PluginIssue {
+  const { interruption, executionBlocker, ...rest } = issue;
+  return {
+    ...rest,
+    ...(interruption !== undefined
+      ? { interruption: toPluginIssueInterruptionSummary(interruption) }
+      : {}),
+    ...(executionBlocker !== undefined
+      ? { executionBlocker: toPluginIssueExecutionBlockerSummary(executionBlocker) }
+      : {}),
+  };
+}
+
+function toPluginIssueDetail(issue: SharedIssue | PluginIssue): PluginIssueDetail {
+  const { interruption, executionBlocker, ...rest } = issue;
+  return {
+    ...rest,
+    interruption: toPluginIssueInterruptionSummary(interruption),
+    executionBlocker: toPluginIssueExecutionBlockerSummary(executionBlocker),
+  };
+}
 
 export interface TestHarnessOptions {
   /** Supply the host outcome without emulating the server's execution policy. */
@@ -124,7 +175,7 @@ export interface TestHarness {
     lifecycleEvents?: ResourceLifecycleEvent[];
     projectInstanceSecrets?: Array<{ companyId: string; projectId: string; values: Record<string, string> }>;
     projects?: Project[];
-    issues?: Issue[];
+    issues?: Array<SharedIssue | PluginIssue>;
     issueComments?: IssueComment[];
     issueInteractions?: IssueThreadInteraction[];
     /**
@@ -549,7 +600,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
   const projectInstanceSecrets = new Map<string, Record<string, string>>();
   const routines = new Map<string, Routine>();
   const routineRuns = new Map<string, RoutineRun>();
-  const issues = new Map<string, Issue>();
+  const issues = new Map<string, SharedIssue | PluginIssue>();
   const blockedByIssueIds = new Map<string, string[]>();
   const issueComments = new Map<string, IssueComment[]>();
   const issueInteractions = new Map<string, IssueThreadInteraction[]>();
@@ -740,7 +791,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
    * Mirror the host's wake rules, including how it reports a refusal: a
    * `JsonRpcCallError` with code `WAKE_REFUSED` and typed `data`.
    */
-  function assertHarnessIssueWakeable(record: Issue): void {
+  function assertHarnessIssueWakeable(record: SharedIssue | PluginIssue): void {
     const refuse = (message: string, data: Omit<PluginWakeRefusalData, "kind" | "issueId" | "issueIdentifier">): never => {
       throw new JsonRpcCallError({
         code: PLUGIN_RPC_ERROR_CODES.WAKE_REFUSED,
@@ -1744,12 +1795,12 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         if (input?.status) out = out.filter((issue) => issue.status === input.status);
         if (input?.offset) out = out.slice(input.offset);
         if (input?.limit) out = out.slice(0, input.limit);
-        return out;
+        return out.map((issue) => toPluginIssue(issue));
       },
       async get(issueId, companyId) {
         requireCapability(manifest, capabilitySet, "issues.read");
         const issue = issues.get(issueId);
-        return isInCompany(issue, companyId) ? issue : null;
+        return isInCompany(issue, companyId) ? toPluginIssueDetail(issue) : null;
       },
       async create(input) {
         requireCapability(manifest, capabilitySet, "issues.create");
@@ -1759,7 +1810,7 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
             ? pluginOperationIssueOriginKind(manifest.id)
             : input.originKind,
         );
-        const record: Issue = {
+        const record: PluginIssue = {
           id: randomUUID(),
           companyId: input.companyId,
           projectId: input.projectId ?? null,
@@ -1813,8 +1864,8 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
         if (issuePatch.originKind !== undefined) {
           issuePatch.originKind = normalizePluginOriginKind(issuePatch.originKind);
         }
-        const updated: Issue = {
-          ...record,
+        const updated: PluginIssue = {
+          ...toPluginIssue(record),
           ...issuePatch,
           updatedAt: new Date(),
         };
@@ -2133,7 +2184,10 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
           frontier = children;
         }
         const issueIds = includeRoot ? allIds : allIds.filter((id) => id !== root.id);
-        const subtreeIssues = issueIds.map((id) => issues.get(id)).filter((candidate): candidate is Issue => Boolean(candidate));
+        const subtreeIssues = issueIds
+          .map((id) => issues.get(id))
+          .filter((candidate): candidate is SharedIssue | PluginIssue => Boolean(candidate))
+          .map((candidate) => toPluginIssue(candidate));
         return {
           rootIssueId: root.id,
           companyId,

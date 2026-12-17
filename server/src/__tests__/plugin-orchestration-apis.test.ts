@@ -22,6 +22,7 @@ import {
   issueAttachments,
   issueComments,
   issueDocuments,
+  issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
   issues,
@@ -35,6 +36,9 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { setPluginEventBus } from "../services/activity-log.js";
+import type { PluginEvent } from "@paperclipai/plugin-sdk";
+import type { PluginEventBus } from "../services/plugin-event-bus.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
 // Lets one test make the host's heartbeat.wakeup throw a real fault; every
@@ -132,6 +136,7 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     await db.delete(agentWakeupRequests);
     await db.delete(issueRelations);
     await db.delete(issueComments);
+    await db.delete(issueRecoveryActions);
     await db.delete(issueThreadInteractions);
     await db.delete(issueAttachments);
     await db.delete(assets);
@@ -1672,6 +1677,213 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
       const ids = (await services.issues.list({ companyId })).map((issue) => issue.id);
       expect(ids).toContain(privateIssueId);
       await expect(services.issues.get({ issueId: privateIssueId, companyId })).resolves.toMatchObject({ id: privateIssueId });
+    });
+
+    it("returns null for a private interrupted in_review issue without leaking interruption or hold state", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const privateIssueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({
+        id: privateIssueId,
+        companyId,
+        title: "Private interrupted review",
+        status: "in_review",
+        priority: "high",
+        assigneeAgentId: agentId,
+        visibility: "private",
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        issueId: privateIssueId,
+        status: "failed",
+        errorCode: "native_provider_terminal_failed",
+        error: "Authorization: Bearer private-secret-token",
+        finishedAt: new Date(),
+        contextSnapshot: { issueId: privateIssueId },
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: privateIssueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        ownerType: "board",
+        cause: "native_provider_terminal_failed",
+        fingerprint: `reconciliation:${runId}`,
+        nextAction: "Private operator action",
+        evidence: { runId, cause: "native_provider_terminal_failed" },
+      });
+
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github", createEventBusStub());
+      await expect(services.issues.get({ issueId: privateIssueId, companyId })).resolves.toBeNull();
+    });
+  });
+
+  describe("read-only interruption and execution-hold summaries on issues.get", () => {
+    it("exposes redacted interruption and executionBlocker summaries for an interrupted/reconciliation-held in_review issue", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Reconciliation-held review",
+        status: "in_review",
+        priority: "high",
+        assigneeAgentId: agentId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        issueId,
+        status: "failed",
+        errorCode: "native_provider_terminal_failed",
+        error: "Authorization: Bearer super-secret-token-xyz",
+        finishedAt: new Date(),
+        contextSnapshot: { issueId },
+        resultJson: {
+          failureCause: "native_provider_terminal_failed",
+          providerFailure: {
+            kind: "unknown",
+            message: "raw provider error secret-payload-999",
+          },
+        },
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "active",
+        ownerType: "board",
+        cause: "native_provider_terminal_failed",
+        fingerprint: `reconciliation:${runId}`,
+        nextAction: "Raw operator reconciliation instructions",
+        evidence: { runId, cause: "native_provider_terminal_failed" },
+      });
+
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github", createEventBusStub());
+      const detail = await services.issues.get({ issueId, companyId });
+
+      expect(detail).not.toBeNull();
+      expect(detail?.status).toBe("in_review");
+      expect(detail?.interruption).toEqual({
+        state: "failed",
+        canRetry: true,
+        nextRetryAt: null,
+        responsibility: "system",
+        observedRunId: runId,
+      });
+      expect(detail?.executionBlocker).toEqual({
+        cause: "native_provider_terminal_failed",
+        canContinue: false,
+        canRetry: true,
+        runStatus: "failed",
+      });
+      const serialized = JSON.stringify(detail);
+      expect(serialized).not.toContain("super-secret-token-xyz");
+      expect(serialized).not.toContain("secret-payload-999");
+      expect(serialized).not.toContain("Raw operator reconciliation instructions");
+
+      // Keep issues.list fast with no per-row interruption/executionBlocker fan-out.
+      const listed = await services.issues.list({ companyId });
+      const listedRow = listed.find((row) => row.id === issueId);
+      expect(listedRow).toBeDefined();
+      expect(listedRow?.interruption).toBeUndefined();
+      expect(listedRow?.executionBlocker).toBeUndefined();
+    });
+
+    it("returns null interruption and executionBlocker for a healthy in_review issue", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const issueId = randomUUID();
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Healthy review",
+        status: "in_review",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      });
+
+      const services = buildHostServices(db, "plugin-record-id", "paperclip.github", createEventBusStub());
+      const detail = await services.issues.get({ issueId, companyId });
+
+      expect(detail).not.toBeNull();
+      expect(detail?.status).toBe("in_review");
+      expect(detail?.interruption).toBeNull();
+      expect(detail?.executionBlocker).toBeNull();
+    });
+  });
+
+  describe("plugin issues.update status and blocker relation events", () => {
+    it("emits issue.updated with top-level status and _previous.status and emits issue.relations.updated on blockedByIssueIds edits", async () => {
+      const emitted: PluginEvent[] = [];
+      setPluginEventBus({
+        emit: async (event: PluginEvent) => {
+          emitted.push(event);
+          return { errors: [] };
+        },
+        forPlugin: () => ({ emit: async () => {}, subscribe: () => {} }) as any,
+        clearPlugin: () => {},
+        subscriptionCount: () => 0,
+      } satisfies PluginEventBus);
+
+      try {
+        const { companyId, agentId } = await seedCompanyAndAgent();
+        const blockerId = randomUUID();
+        const dependentId = randomUUID();
+        await db.insert(issues).values([
+          { id: blockerId, companyId, title: "Blocker", status: "todo", priority: "high", assigneeAgentId: agentId },
+          { id: dependentId, companyId, title: "Dependent", status: "todo", priority: "high", assigneeAgentId: agentId },
+        ]);
+
+        const services = buildHostServices(db, "plugin-record-id", "paperclip.github", createEventBusStub());
+        const transitions: Array<{ from: string; to: string }> = [
+          { from: "todo", to: "in_progress" },
+          { from: "in_progress", to: "in_review" },
+          { from: "in_review", to: "blocked" },
+          { from: "blocked", to: "todo" },
+          { from: "todo", to: "done" },
+          { from: "done", to: "cancelled" },
+        ];
+        for (const step of transitions) {
+          emitted.length = 0;
+          await services.issues.update({
+            issueId: blockerId,
+            companyId,
+            patch: { status: step.to },
+          });
+          await new Promise((resolve) => setImmediate(resolve));
+          const updatedEvent = emitted.find((e) => e.eventType === "issue.updated");
+          expect(updatedEvent).toMatchObject({
+            eventType: "issue.updated",
+            entityId: blockerId,
+            companyId,
+            payload: {
+              status: step.to,
+              _previous: expect.objectContaining({ status: step.from }),
+            },
+          });
+        }
+
+        emitted.length = 0;
+        await services.issues.update({
+          issueId: dependentId,
+          companyId,
+          patch: { blockedByIssueIds: [blockerId] },
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(emitted).toContainEqual(
+          expect.objectContaining({
+            eventType: "issue.relations.updated",
+            entityId: dependentId,
+            companyId,
+          }),
+        );
+      } finally {
+        setPluginEventBus(null as unknown as PluginEventBus);
+      }
     });
   });
 });

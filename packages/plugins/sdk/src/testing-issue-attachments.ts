@@ -5,11 +5,11 @@
  * would, without the host's content-type and size checks.
  */
 import { createHash, randomUUID } from "node:crypto";
-import type { Issue, IssueAttachment } from "@paperclipai/shared";
-import type { PluginIssueAttachmentCreateInput } from "./types.js";
+import type { Issue as SharedIssue, IssueAttachment } from "@paperclipai/shared";
+import type { PluginIssue, PluginIssueAttachmentCreateInput } from "./types.js";
 
 export interface TestHarnessIssueAttachmentState {
-  issues: Map<string, Issue>;
+  issues: Map<string, SharedIssue | PluginIssue>;
   issueAttachments: Map<string, IssueAttachment[]>;
   attachmentContentById: Map<string, string>;
 }

@@ -9,6 +9,8 @@ import {
   runWorker,
   type PaperclipPlugin,
   type EnvSecretRefBinding,
+  type Goal,
+  type Issue,
   type PluginContext,
   type PluginEntityQuery,
   type PluginEvent,
@@ -22,7 +24,6 @@ import {
   type ToolResult,
   type ToolRunContext,
 } from "@paperclipai/plugin-sdk";
-import type { Goal, Issue } from "@paperclipai/shared";
 import {
   DEFAULT_CONFIG,
   JOB_KEYS,

@@ -17408,9 +17408,13 @@ export function issueRoutes(
       ) => {
         if (!persistReviewActivityTransactionally) return;
         const changes = updated.changes ?? {};
-        const previous = Object.fromEntries(
+        const previous: Record<string, unknown> = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
         );
+        const statusChanged = existing.status !== updated.status;
+        if (statusChanged && previous.status === undefined) {
+          previous.status = existing.status;
+        }
         await logActivity(
           tx as unknown as Db,
           {
@@ -17427,6 +17431,7 @@ export function issueRoutes(
             details: {
               ...updateFields,
               ...parentAdjustedActivityDetails,
+              ...(statusChanged ? { status: updated.status } : {}),
               identifier: updated.identifier,
               authorizationReason: issueMutationAuthorizationReason,
               changes,
@@ -17436,7 +17441,7 @@ export function issueRoutes(
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
               ...(interruptedRunId ? { interruptedRunId } : {}),
-              _previous: Object.keys(changes).length > 0 ? previous : undefined,
+              _previous: Object.keys(previous).length > 0 ? previous : undefined,
             },
           },
           postCommitActivityPublications,
@@ -17970,6 +17975,10 @@ export function issueRoutes(
           },
         });
       }
+      const statusChanged = existing.status !== issue.status;
+      if (statusChanged && previous.status === undefined) {
+        previous.status = existing.status;
+      }
       if (!persistReviewActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
@@ -17985,6 +17994,7 @@ export function issueRoutes(
           details: {
             ...updateFields,
             ...parentAdjustedActivityDetails,
+            ...(statusChanged ? { status: issue.status } : {}),
             identifier: issue.identifier,
             authorizationReason: issueMutationAuthorizationReason,
             changes: issueChanges,
@@ -18009,7 +18019,7 @@ export function issueRoutes(
             ...(interruptedRunId ? { interruptedRunId } : {}),
             ...(cancelledStatusRunId ? { cancelledStatusRunId } : {}),
             ...(workspaceChange ? { workspaceChange } : {}),
-            _previous: hasFieldChanges ? previous : undefined,
+            _previous: hasFieldChanges || statusChanged ? previous : undefined,
             ...summarizeIssueReferenceActivityDetails(
               updateReferenceDiff
                 ? {
@@ -21708,6 +21718,7 @@ export function issueRoutes(
               ? { resumeIntent: true, followUpRequested: true }
               : {}),
             identifier: currentIssue.identifier,
+            _previous: { status: issue.status },
           },
         });
       }

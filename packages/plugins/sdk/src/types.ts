@@ -19,7 +19,8 @@ import type {
   PluginLauncherDeclaration,
   Company,
   Project,
-  Issue,
+  Issue as SharedIssue,
+  TaskInterruptionPresentation,
   IssueComment,
   IssueDocument,
   IssueDocumentSummary,
@@ -131,7 +132,6 @@ export type {
   PluginBridgeErrorCode,
   Company,
   Project,
-  Issue,
   IssueComment,
   IssueDocument,
   IssueDocumentSummary,
@@ -1907,6 +1907,33 @@ export type PluginIssueEnterReviewStageResult =
  * - `issue.documents.read` for `documents.list` and `documents.get`
  * - `issue.documents.write` for `documents.upsert` and `documents.delete`
  */
+export interface PluginIssueInterruptionSummary {
+  state: TaskInterruptionPresentation["state"];
+  canRetry: boolean;
+  nextRetryAt: string | null;
+  responsibility: TaskInterruptionPresentation["responsibility"];
+  observedRunId: string | null;
+}
+
+export interface PluginIssueExecutionBlockerSummary {
+  cause: string;
+  canContinue: boolean;
+  canRetry: boolean;
+  runStatus: string | null;
+}
+
+export type PluginIssue = Omit<SharedIssue, "interruption" | "executionBlocker"> & {
+  interruption?: PluginIssueInterruptionSummary | null;
+  executionBlocker?: PluginIssueExecutionBlockerSummary | null;
+};
+
+export type PluginIssueDetail = Omit<SharedIssue, "interruption" | "executionBlocker"> & {
+  interruption: PluginIssueInterruptionSummary | null;
+  executionBlocker: PluginIssueExecutionBlockerSummary | null;
+};
+
+export type Issue = PluginIssue;
+
 export interface PluginIssuesClient {
   /** Enter the configured review stage and wake its agent. Requires issues.update and issues.wakeup. */
   enterReviewStage(input: PluginIssueEnterReviewStageInput): Promise<PluginIssueEnterReviewStageResult>;
@@ -1923,7 +1950,7 @@ export interface PluginIssuesClient {
     limit?: number;
     offset?: number;
   }): Promise<Issue[]>;
-  get(issueId: string, companyId: string): Promise<Issue | null>;
+  get(issueId: string, companyId: string): Promise<PluginIssueDetail | null>;
   create(input: {
     companyId: string;
     projectId?: string;
