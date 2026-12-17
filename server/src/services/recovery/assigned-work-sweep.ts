@@ -35,7 +35,7 @@ import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE 
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
-import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
+import { heldRecoveryWakePendingSql, livePendingContinuationSql } from "./pending-continuation-path.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
@@ -404,13 +404,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const pendingContinuations = await database.select({ issueId: issueRecoveryActions.sourceIssueId,
       agentId: issueRecoveryActions.returnOwnerAgentId }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-      eq(issueRecoveryActions.status, "resolved"),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       // Recent, or waiting its turn behind the agent's queued recovery runs.
-      sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,
-        ${issueRecoveryActions.updatedAt}::text)::timestamptz
-        > ${at.toISOString()}::timestamptz - ${`${PENDING_CONTINUATION_BOUND_MS} milliseconds`}::interval
-        or exists (${queuedRecoveryRunsOf(sql`${issueRecoveryActions.companyId}`, sql`${issueRecoveryActions.returnOwnerAgentId}`)}))`));
+      livePendingContinuationSql(at)));
     // A restored task's wake that is waiting its turn behind its assignee's
     // queued recovery runs (see HELD_RECOVERY_WAKE_KEYS) is its pending path too.
     const heldWakes = await database.select({ issueId: issueRecoveryActions.sourceIssueId, agentId: issues.assigneeAgentId })
@@ -418,9 +413,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
       .where(and(
         eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
-        eq(issueRecoveryActions.status, "resolved"),
-        or(...HELD_RECOVERY_WAKE_KEYS.map(key => sql`${issueRecoveryActions.evidence} #>> array[${key}::text, 'wake'] = 'pending'`)),
-        sql`exists (${queuedRecoveryRunsOf(sql`${issues.companyId}`, sql`${issues.assigneeAgentId}`)})`));
+        heldRecoveryWakePendingSql()));
     const wakeCounts = counts(wakes);
     for (const continuation of [...pendingContinuations, ...heldWakes]) {
       const issue = issueRows.find(row => row.id === continuation.issueId);
