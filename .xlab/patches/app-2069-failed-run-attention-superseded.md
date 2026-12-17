@@ -1,7 +1,7 @@
 # Drop `failed_run` attention for terminal or superseded issues (APP-2069)
 
-- Branch: `APP-2069-drop-failed-run-attention-for-terminal-or-superseded-issues` ([#232](https://github.com/applyinnovations/paperclip/pull/232))
-- Upstream status: Partially landed upstream (terminal issue exclusion via `excludeClosedIssues` in `attention-exhausted-runs.ts`); cross-agent `succeeded` supersession carried here as a 1-line addition in `listFailedRunBatchWithNewerRun`.
+- Branch: `APP-2069-build-exclude-failed_run-attention-items-for-terminal-issues-or-superseded-by-a-successful-run` ([#232](https://github.com/applyinnovations/paperclip/pull/232), integrated in [#353](https://github.com/applyinnovations/paperclip/pull/353) and continued on #232)
+- Upstream status: The feed already filters closed issues via `excludeClosedIssues`. The fork also checks retention and successful handoffs.
 - Disposition: upstream-pr
 
-In `server/src/services/attention-source-eligibility.ts`, `listFailedRunBatchWithNewerRun` also treats a newer `succeeded` run on the same issue by any agent (not only the same agent) as superseding an earlier exhausted failed run across both `/attention` and `attention-retention`.
+The feed, badge and retention drop exhausted failures on done or cancelled issues, after a newer run by the same agent, or after a newer success by any agent on the same issue. Explicit issue bindings take precedence over legacy context. Retention checks the current issue status on both load and deadline recheck. Run history stays intact.

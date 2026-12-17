@@ -35,6 +35,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
+import { attentionRetentionService } from "../services/attention-retention.js";
 import { attentionService } from "../services/attention.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { decisionHistoryService } from "../services/decision-history.js";
@@ -242,6 +243,51 @@ describeAttentionEmbeddedPostgres("attention service: failed runs and confirmati
     const afterHandoff = await attentionService(db).list(companyId, { userId: "board-user" });
     expect(afterHandoff.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id))
       .toEqual([unkeyedKeptFailureId]);
+  });
+
+  it("keeps only unresolved failures in the feed, badge and retention after closure or handoff", async () => {
+    const { companyId, workerId, reviewerId } = await seedCompany("ATT");
+    const [done, cancelled, reassigned, open] = await Promise.all(
+      ["done", "cancelled", "in_progress", "todo"].map((status, index) =>
+        insertIssue({ companyId, identifier: `ATT-${index + 1}`, title: status, status })),
+    );
+    const failedAt = new Date();
+    const failures = [
+      { contextSnapshot: { issueId: done } },
+      { contextSnapshot: { taskId: cancelled } },
+      { nativeIssueId: reassigned },
+      { scopeKind: "issue" as const, issueId: open },
+    ].map(binding => ({
+      ...binding, id: randomUUID(), companyId, agentId: workerId, responsibleUserId: "board-user",
+      status: "failed", createdAt: failedAt, updatedAt: failedAt, finishedAt: failedAt,
+    }));
+    await db.insert(heartbeatRuns).values(failures);
+    await db.insert(heartbeatRunEvents).values(failures.map(run => ({
+      companyId, agentId: workerId, runId: run.id, seq: 1, eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts",
+    })));
+
+    const retention = attentionRetentionService(db);
+    const scope = { companyId, sourceKind: "failed_run" as const };
+    const before = await retention.load(scope);
+    const pending = before.rows!.find(row => row.sourceId === failures[2].id)!;
+    expect(pending).toBeDefined();
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId: reviewerId, status: "succeeded", scopeKind: "issue", issueId: reassigned,
+      contextSnapshot: { issueId: open }, createdAt: new Date(failedAt.getTime() + 1000),
+    });
+
+    const service = attentionService(db);
+    const viewer = { userId: "board-user" };
+    const feed = await service.list(companyId, viewer);
+    expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id))
+      .toEqual([failures[3].id]);
+    expect(feed.countsBySourceKind.failed_run).toBe(1);
+    const summary = await service.summary(companyId, viewer);
+    expect(summary.countsBySourceKind.failed_run).toBe(1);
+    expect(summary.deskBadgeCount).toBe(feed.deskBadgeCount);
+    expect((await retention.load(scope)).rows?.map(row => row.sourceId)).toEqual([failures[3].id]);
+    expect(await retention.check(pending)).toBeNull();
   });
 
   it("keeps newer-run response size bounded despite unrelated retained history", async () => {
