@@ -137,11 +137,12 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import {
   isStrandedHoldAutoContinuableOwner,
-  STRANDED_CONTINUATION_MAX_AGE_MS,
   STRANDED_KIND,
+  strandedContinuationMaxAgeMs,
   strandedRunCauseIsTemporary,
   type StrandedHoldRun,
 } from "./stranded-hold-continuation.js";
+import { heldRecoveryWakePendingSql, livePendingContinuationSql } from "./pending-continuation-path.js";
 import {
   buildStrandedRuntimeRecoveryNextAction,
   classifyStrandedRuntimeFailure,
@@ -664,7 +665,10 @@ function assignedWorkSweepOwnsFailedRun(
 ) {
   return Boolean(latestRun && (issue.status === "todo" || issue.status === "in_progress") && !issue.assigneeUserId
     && issue.assigneeAgentId === agentId && latestRun.agentId === agentId
-    && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
+    // The same bound as the stranded hold: a setup failure before provider
+    // work stays the sweep's for as long as it continues blocks at all.
+    && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime()
+      <= strandedContinuationMaxAgeMs({ errorCode: latestRun.errorCode, resultJson: latestRun.resultJson })
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
       contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
@@ -1408,7 +1412,7 @@ export function recoveryService(
     issueId: string,
     agentId?: string | null,
   ) {
-    const [run, deferredWake, nativeRecovery] = await Promise.all([
+    const [run, deferredWake, nativeRecovery, pendingContinuation] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
@@ -1475,9 +1479,35 @@ export function recoveryService(
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
+      // A recorded continuation waiting its turn behind the assignee's paced
+      // recovery queue, or a restored task's held wake, is the task's path:
+      // the same bounded predicate the assigned-work sweep reads.
+      db
+        .select({ id: issueRecoveryActions.id })
+        .from(issueRecoveryActions)
+        .innerJoin(issues, and(
+          eq(issues.companyId, issueRecoveryActions.companyId),
+          eq(issues.id, issueRecoveryActions.sourceIssueId),
+        ))
+        .where(
+          and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            or(
+              and(
+                livePendingContinuationSql(new Date()),
+                eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
+              ),
+              heldRecoveryWakePendingSql(),
+            ),
+            agentId ? eq(issues.assigneeAgentId, agentId) : sql`true`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
     ]);
 
-    return Boolean(run || deferredWake || nativeRecovery);
+    return Boolean(run || deferredWake || nativeRecovery || pendingContinuation);
   }
 
   async function wasBlockedByAssigneeAgent(
