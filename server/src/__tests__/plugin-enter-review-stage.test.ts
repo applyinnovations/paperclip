@@ -205,8 +205,8 @@ describe.skipIf(!support.supported)("plugin review entry under the issue lock", 
     expect(await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, issueId))).toHaveLength(1);
   });
   it("honors effective human resolution", async () => {
-    await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "confirmation",
-      effectiveResolverPolicy: "human_only", payload: { version: 1 } });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation",
+      effectiveResolverPolicy: "human_only", payload: { version: 1, prompt: "Continue?" } });
     await refused("human_hold_pending_interaction");
   });
   it.each(["approved", "pending", "executing"] as const)("honors %s tool requests", async status => {
