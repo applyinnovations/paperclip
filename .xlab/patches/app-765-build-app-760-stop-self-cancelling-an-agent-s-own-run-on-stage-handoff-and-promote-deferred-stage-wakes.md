@@ -1,6 +1,6 @@
 # An agent's own run survives its stage handoff; the stage wake is queued immediately and promoted cleanly (APP-760)
 
-- Branch: `APP-765-build-app-760-stop-self-cancelling-an-agent-s-own-run-on-stage-handoff-and-promote-deferred-stage-wakes` ([#135](https://github.com/applyinnovations/paperclip/pull/135)), `APP-4710-fix-self-submit-reviewer-queue`
+- Branch: `APP-765-build-app-760-stop-self-cancelling-an-agent-s-own-run-on-stage-handoff-and-promote-deferred-stage-wakes` ([#135](https://github.com/applyinnovations/paperclip/pull/135)), `APP-4710-fix-self-submit-reviewer-queue` ([#488](https://github.com/applyinnovations/paperclip/pull/488))
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr — at checkpoint f91e05406d0c our `assertLegacyRunTaskOwnership` was dropped for upstream's native-aware `assertHandedOffRunTaskOwnership` (#20884); the stage-handoff fence, immediate stage-run queuing, and stage-wake delivery remain as small additions to upstream's helpers
 
