@@ -49,15 +49,20 @@ spec:
       podTemplate:
         hostUsers: false
       stepSpecs:
-        # Measured peak over the 14 days to 4 Dec 2026 (535 runs): working set
-        # 14.7 GiB, RSS 11.6 GiB; most days peak at 12-12.5 GiB. Request the
-        # peak (APP-2954) so the scheduler sees the real load: at 10Gi the
-        # run used up to 4.7 GiB more than its node had reserved for it.
+        # Measured over the 7 days to 17 Dec 2026 in Mimir (N = 171
+        # test-affected runs): working set p95 7.31 GiB, p99 8.83 GiB, max
+        # 11.50 GiB; RSS p95 6.87 GiB, max 8.69 GiB. Request 11Gi (APP-7802):
+        # with nix-v1's helper steps the pod requests 12.51 GiB, 3.68 GiB above
+        # p99 and 1.01 GiB above the max, and two test-affected runs (25.02
+        # GiB) fit in ResourceQuota/ci-non-release-headroom (32 GiB). At 15Gi
+        # (sized from a 14.7 GiB peak to 4 Dec, APP-2954) a pod requested
+        # 16.51 GiB and a second run sat in ExceededResourceQuota.
+        # The 24Gi limit keeps headroom for upstream checkpoint PRs.
         # Two CPUs: on one, a checkpoint PR's tests starved on a busy node and
         # hit vitest's 5 s test timeout (test-affected-x7n68, APP-2924).
         - name: run
           computeResources:
-            requests: { cpu: "2", memory: 15Gi }
+            requests: { cpu: "2", memory: 11Gi }
             limits: { memory: 24Gi }
   # Tekton gave checks a 60m TaskRun timeout when it was omitted. That
   # stopped test-affected-2fpvk during passing tests. The TaskRun clock
