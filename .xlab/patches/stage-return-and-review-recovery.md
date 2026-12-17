@@ -1,6 +1,6 @@
 # Restore agent assignee on stage return and fix review-stage reconciliation deadlocks (APP-4274)
 
-- Branch: `fix/APP-4274-stage-return-and-review-recovery`
+- Branch: `fix/APP-4274-stage-return-and-review-recovery` · [APP-7076](https://github.com/applyinnovations/paperclip/pulls?q=is%3Apr+in%3Atitle+APP-7076)
 - Upstream status: Not yet offered; generic bug fixes, upstream candidate.
 - Disposition: upstream-pr
 
@@ -31,3 +31,13 @@ Fixes two classes of execution liveness deadlocks in the server:
 | `server/src/routes/issues.ts` | upstream | Allows `POST /recovery-actions/resolve` to preserve `sourceIssueStatus: "in_review"` for pending governed stages |
 | `server/src/__tests__/issue-execution-return-assignee.test.ts` | fork test file | Unit tests for atomic agent `returnAssignee` restoration and caller override preservation |
 | `server/src/__tests__/stage-return-and-review-recovery.test.ts` | fork test file | Integration tests for review-stage continuation, explicit wake recovery, and all five legacy reconciliation deadlocks |
+
+## Restart during a completion review (APP-7076)
+
+Stage transitions assign the issue to the active reviewer or approver.
+A native completion review instead leaves the worker assigned while the
+reviewer holds the execution lock. Restart recovery now checks the saved
+review context against the pending decision and addressee in the same
+transaction as the claim. A superseded decision cannot resume the run.
+Terminal issues stay closed. This uses the existing saved state and needs
+no migration. A plugin cannot change the ownership check inside the claim.
