@@ -40,6 +40,7 @@ function queue(seed: number, size: number, maxAgeMs = QUEUED_RUN_AGING_MS * 3): 
       shareDeferred: next() < 0.1,
       personTask: next() < 0.3,
       cleanContinuation: next() < 0.2,
+      isUnblocker: next() < 0.2,
     };
   });
 }

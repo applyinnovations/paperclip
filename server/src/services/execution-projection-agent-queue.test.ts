@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { agentQueuedRunLine, agentQueueLinesForRuns, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
@@ -390,5 +390,32 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     clearAgentQueueLineCache();
     expect((await executionProjectionsForRuns(db, f.companyId, [queuedRunId], now)).get(queuedRunId)?.agentQueue)
       .toMatchObject({ maxConcurrentRuns: 1, runningCount: 1, position: 1, queuedCount: 1 });
+  });
+
+  it("places ready unblockers ahead of older normal work in the board queue line and ignores done or cancelled targets", async () => {
+    const f = await fixture({ maxConcurrentRuns: 2, running: 2 });
+    const olderNormal = await f.queue({ priority: "critical", createdMinutesAgo: 30 });
+    const closedTargetsRun = await f.queue({ priority: "medium", createdMinutesAgo: 20 });
+    const newerUnblocker = await f.queue({ priority: "medium", createdMinutesAgo: 5 });
+
+    const [closedIssue] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, closedTargetsRun));
+    const [unblockerIssue] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, newerUnblocker));
+    const [openDependent, doneDependent, cancelledDependent] = await db.insert(issues).values([
+      { companyId: f.companyId, title: "Open dependent", status: "blocked", priority: "high" },
+      { companyId: f.companyId, title: "Done dependent", status: "done", priority: "high" },
+      { companyId: f.companyId, title: "Cancelled dependent", status: "cancelled", priority: "high" },
+    ]).returning();
+    await db.insert(issueRelations).values([
+      { companyId: f.companyId, issueId: unblockerIssue!.issueId!, relatedIssueId: openDependent!.id, type: "blocks" },
+      { companyId: f.companyId, issueId: closedIssue!.issueId!, relatedIssueId: doneDependent!.id, type: "blocks" },
+      { companyId: f.companyId, issueId: closedIssue!.issueId!, relatedIssueId: cancelledDependent!.id, type: "blocks" },
+    ]);
+
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([
+      newerUnblocker,
+      olderNormal,
+      closedTargetsRun,
+    ]);
   });
 });
