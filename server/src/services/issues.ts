@@ -12145,7 +12145,8 @@ export function issueService(db: Db) {
         bindRuntimeSharedWorkspace?: boolean;
         /**
          * The recovery action this caller resolves itself in the same
-         * transaction; the terminal-close settlement leaves it to the caller.
+         * transaction; the terminal-close and backlog-parking settlements
+         * leave it to the caller.
          */
         callerResolvesRecoveryActionId?: string | null;
         settleStrandedOnUnblock?: boolean;
@@ -13221,6 +13222,26 @@ export function issueService(db: Db) {
                 },
               });
             }
+          }
+          if (updated.status === "backlog") {
+            // Parking defers the task: settle its routine recovery alert in
+            // this transaction without waking anyone. Reconciliation holds
+            // and retained results stay open with their owners.
+            const { settleRecoveryActionsForParkedIssue } =
+              await import("./terminal-issue-recovery-settlement.js");
+            await settleRecoveryActionsForParkedIssue(
+              tx as unknown as Db,
+              updated,
+              {
+                agentId: actorAgentId ?? null,
+                userId: actorUserId ?? null,
+                runId: actorRunId ?? null,
+              },
+              {
+                callerResolvesActionId: options.callerResolvesRecoveryActionId ?? null,
+                publications: activityPublications,
+              },
+            );
           }
           // A status-card generation task that goes done/cancelled/blocked stops
           // making progress; release the card's generation claim so the board tile
