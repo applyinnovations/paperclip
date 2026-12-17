@@ -11572,6 +11572,36 @@ describe("remote Runner retention after a failed run", () => {
     }
   });
 
+  it("finishes cleanup without an unhandled rejection when an async owner rejects the null session notification", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const transport = new FakeCodexTransport();
+      transport.rejectMethods.set("turn/start", new Error("turn start failed"));
+      const published: Array<NativeSession | null> = [];
+      const quarantined: string[] = [];
+      // The server passes an async owner where `void` is typed; the runner
+      // does not await the cleanup-time `null` notification.
+      const onSession = async (session: NativeSession | null) => {
+        published.push(session);
+        if (session === null) throw new Error("owner release failed");
+      };
+      const { execution, close } = startCodexRun(transport, {
+        onSession, onSessionQuarantined: reason => { quarantined.push(reason); },
+      });
+      await expect(execution).rejects.toThrow("turn start failed");
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(quarantined).toHaveLength(1);
+      expect(close).toHaveBeenCalled();
+      expect(published.at(-1)).toBeNull();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("still stops the Runner after a Stop, even when the stopped run then fails", async () => {
     const transport = new FakeCodexTransport();
     let published: NativeSession | null = null;

@@ -2905,20 +2905,21 @@ export async function executeNativeSession(
   const quarantineSession = (reason: string) => {
     if (sessionQuarantined) return;
     sessionQuarantined = true;
-    // Diagnostics cannot prevent provider cleanup. The observer may throw
-    // synchronously or reject asynchronously (for example ENOSPC while
-    // appending its log line); neither may escape as an unhandled rejection.
-    try {
-      const observed = options.onSessionQuarantined?.(reason);
-      if (observed) void Promise.resolve(observed).catch(() => undefined);
-    } catch {
-      // Ignored for the same reason as an asynchronous rejection.
-    }
-    try {
-      options.onSession?.(null);
-    } catch {
-      // Owner notification cannot prevent provider cleanup.
-    }
+    // Neither diagnostics nor owner notification can prevent provider cleanup.
+    // Each observer may throw synchronously or reject asynchronously (for
+    // example ENOSPC while appending a log line, or an async `onSession`
+    // passed where `void` is typed); neither may escape as an unhandled
+    // rejection.
+    const observeWithoutFailing = (observe: () => unknown) => {
+      try {
+        const observed = observe();
+        if (observed) void Promise.resolve(observed).catch(() => undefined);
+      } catch {
+        // Ignored for the same reason as an asynchronous rejection.
+      }
+    };
+    observeWithoutFailing(() => options.onSessionQuarantined?.(reason));
+    observeWithoutFailing(() => options.onSession?.(null));
   };
   let failedCleanupDeferred = false;
   let sessionCloseRecoveryPromise: Promise<void> | null = null;
