@@ -748,6 +748,8 @@ type PaperclipWakeBlockerCancelled = {
   cancelledBlockerIssueIdentifier: string | null;
   cancelledBlockerIssueTitle: string | null;
   blockerIssueIds: string[];
+  /** Set when the woken agent is the owner's manager or the CTO, a day after the owner was told. */
+  escalation: { ownerAgentName: string | null; ownerIsUser: boolean; target: "manager" | "cto" } | null;
 };
 
 /** `issue_terminal_blocker_stranded`: this issue blocks other work and nothing is moving it. */
@@ -1473,6 +1475,18 @@ function normalizePaperclipWakeBlockerCancelled(value: unknown): PaperclipWakeBl
     cancelledBlockerIssueTitle: text(notice.cancelledBlockerIssueTitle),
     blockerIssueIds: (Array.isArray(notice.blockerIssueIds) ? notice.blockerIssueIds : [])
       .map((id) => asString(id, "").trim()).filter(Boolean).slice(0, 50),
+    escalation: normalizeBlockerCancelledEscalation(notice.escalation),
+  };
+}
+
+function normalizeBlockerCancelledEscalation(value: unknown): PaperclipWakeBlockerCancelled["escalation"] {
+  const escalation = parseObject(value);
+  const target = escalation.target === "manager" || escalation.target === "cto" ? escalation.target : null;
+  if (!target) return null;
+  return {
+    ownerAgentName: asString(escalation.ownerAgentName, "").trim() || null,
+    ownerIsUser: Boolean(asString(escalation.ownerUserId, "").trim()),
+    target,
   };
 }
 
@@ -3413,7 +3427,23 @@ function renderPaperclipWakePromptBody(
     const notice = normalized.blockerCancelled;
     const label = notice.cancelledBlockerIssueIdentifier ?? notice.cancelledBlockerIssueId ?? "unknown";
     const others = notice.blockerIssueIds.filter((id) => id !== notice.cancelledBlockerIssueId).length;
-    lines.push(
+    if (notice.escalation) {
+      const owner = notice.escalation.ownerAgentName ?? (notice.escalation.ownerIsUser ? "its user owner" : "its owner");
+      lines.push(
+        "",
+        "## A cancelled blocker was left unresolved",
+        "",
+        `This issue's blocker ${label}${notice.cancelledBlockerIssueTitle ? ` ${notice.cancelledBlockerIssueTitle}` : ""} was cancelled more than a day ago, and ${owner} has not acted on it. You are woken as ${notice.escalation.target === "manager" ? "the owner's manager" : "the CTO"} to decide.`,
+        ...(others > 0 ? [`- ${others} other ${others === 1 ? "blocker remains" : "blockers remain"} on this issue.`] : []),
+        "",
+        "Choose one, then stop:",
+        `- Re-point: if other work replaces ${label}, set \`blockedByIssueIds\` to it instead.`,
+        `- Clear: remove ${label} from \`blockedByIssueIds\` if this issue can go ahead without it.`,
+        "- Close: set this issue to `cancelled` if it is no longer needed.",
+        "- Or ask its owner to act, in a comment on this issue.",
+        "Do not do the issue's own work.",
+      );
+    } else lines.push(
       "",
       "## A blocker was cancelled",
       "",
