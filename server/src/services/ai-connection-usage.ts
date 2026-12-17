@@ -367,7 +367,12 @@ export function createAiConnectionUsageCache(options: { maxEntries?: number; now
     // Unsupported or passive-only results never reached the provider; there is nothing to back off.
     if (usage.status === "unsupported" || usage.errorCode === "connection_unavailable" || usage.errorCode === "passive_telemetry_only") return usage;
     const failures = (previous?.failures ?? 0) + 1;
-    const expires = at + usageRetryDelay(usage.errorCode, failures, retryAfterMs);
+    const delay = usageRetryDelay(usage.errorCode, failures, retryAfterMs);
+    // A live subscription may request a pause longer than the generic retry
+    // cap. Both the manual and automatic paths must honor the whole pause.
+    const hold = usage.method === "subscription" && usage.errorCode === "rate_limited"
+      && retryAfterMs != null && Number.isFinite(retryAfterMs) ? retryAfterMs : 0;
+    const expires = Math.min(8.64e15, at + Math.max(delay, hold));
     const lastGood = previous?.lastGood;
     const value: AiConnectionUsage = {
       ...usage,

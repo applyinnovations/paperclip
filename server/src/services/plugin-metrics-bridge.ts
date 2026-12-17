@@ -60,6 +60,7 @@ const DEFAULT_RESERVED_METRICS: ReadonlySet<string> = new Set([
   "paperclip_ai_owner_report_used_percent",
   "paperclip_ai_owner_report_observed_timestamp_seconds",
   "paperclip_ai_owner_report_reset_timestamp_seconds",
+  "paperclip_ai_usage_plan_info",
   "paperclip_ai_usage_used_percent",
   "paperclip_ai_usage_remaining_amount",
   "paperclip_ai_usage_window_disabled",

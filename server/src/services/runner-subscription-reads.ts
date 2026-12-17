@@ -13,6 +13,16 @@ export type SubscriptionBinding = {
 };
 
 const readers = new Map<string, Set<SubscriptionReader>>();
+const bindings = new Map<string, SubscriptionBinding>();
+type Listener = (binding: SubscriptionBinding, active: boolean) => void;
+const listeners = new Set<Listener>();
+
+/** Only first-open and last-close change the lifetime of a managed binding. */
+export function observeSubscriptionReaders(listener: Listener) {
+  listeners.add(listener);
+  for (const binding of bindings.values()) listener(binding, true);
+  return () => { listeners.delete(listener); };
+}
 const keyOf = (input: SubscriptionBinding) =>
   JSON.stringify([input.companyId, input.provider, input.accountIdentity]);
 
@@ -26,9 +36,17 @@ export function registerSubscriptionReader(binding: SubscriptionBinding, session
   };
   live.add(reader);
   readers.set(key, live);
+  if (live.size === 1) {
+    bindings.set(key, binding);
+    for (const listener of listeners) listener(binding, true);
+  }
   return () => {
-    live.delete(reader);
-    if (live.size === 0 && readers.get(key) === live) readers.delete(key);
+    if (!live.delete(reader) || live.size > 0 || readers.get(key) !== live) return;
+    readers.delete(key);
+    // The last client may have registered an equivalent, distinct object.
+    const opened = bindings.get(key)!;
+    bindings.delete(key);
+    for (const listener of listeners) listener(opened, false);
   };
 }
 

@@ -54,6 +54,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
+import type { ActiveQuotaTarget } from "./active-subscription-usage.js";
 import { subscriptionReader } from "./runner-subscription-reads.js";
 import {
   subscriptionUsageFromSnapshot, aiConnectionUsageCache, aiConnectionUsageCacheKey,
@@ -149,8 +150,8 @@ export function aiConnectionService(db: Db) {
       );
   }
   // Reports in the passive store are connection-scoped. Never expose an
-  // owner's Google data through a second grant for the same connection.
-  function googleQuotaOwner(
+  // owner's quota data through a second grant for the same connection.
+  function soleQuotaOwner(
     grant: typeof connectionGrants.$inferSelect,
     userId: string,
     accounts: Awaited<ReturnType<typeof rows>>,
@@ -212,7 +213,7 @@ export function aiConnectionService(db: Db) {
       );
       if (!metadata.success) return [];
       if (purpose === "usage" && metadata.data.provider === "google" && metadata.data.method === "subscription"
-        && !googleQuotaOwner(grant, userId, accounts, members)) return [];
+        && !soleQuotaOwner(grant, userId, accounts, members)) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
       if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
         return [];
@@ -312,9 +313,9 @@ export function aiConnectionService(db: Db) {
     const row = visible[0]!;
     const metadata = aiConnectionMetadataSchema.safeParse(row.connection.config.ai);
     if (!metadata.success) throw notFound("AI connection not found");
-    const googleOwner = metadata.data.provider === "google" && metadata.data.method === "subscription"
-      && !metadata.data.routing && googleQuotaOwner(row.grant, userId, accounts, audience);
-    return { row, metadata: metadata.data, googleOwner };
+    const soleOwner = metadata.data.method === "subscription" && !metadata.data.routing
+      && soleQuotaOwner(row.grant, userId, accounts, audience);
+    return { row, metadata: metadata.data, soleOwner, googleOwner: metadata.data.provider === "google" && soleOwner };
   }
   /** Check access without reading or decrypting a subscription credential. */
   async function subscriptionAccess(companyId: string, userId: string, row: Awaited<ReturnType<typeof rows>>[number]) {
@@ -344,12 +345,14 @@ export function aiConnectionService(db: Db) {
     };
   }
 
-  async function stillAuthorized(companyId: string, userId: string, connectionId: string, grantId: string, key: string, googlePilot = false) {
-    const { row, googleOwner } = await readableAccount(companyId, userId, connectionId, grantId);
+  async function stillAuthorized(companyId: string, userId: string, connectionId: string, grantId: string, key: string, googlePilot = false, target?: ActiveQuotaTarget) {
+    const { row, googleOwner, soleOwner, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
+    if (target && (!target.active() || !soleOwner || metadata.provider !== target.provider)) return false;
+    const access = await subscriptionAccess(companyId, userId, row);
+    if (!access || access.cacheKey !== key || (target && access.accountIdentity !== target.accountIdentity)) return false;
     return row.grant.status === "active" && row.connection.enabled && row.connection.status === "active"
       && row.connection.healthStatus === "ok" && !aiSubscriptionNeedsIsolatedLogin(row.connection.config)
-      && (await subscriptionAccess(companyId, userId, row))?.cacheKey === key
-      && (!googlePilot || (googleOwner && googlePilotEnabled(row.grant)));
+      && (!googlePilot || (googleOwner && googlePilotEnabled(row.grant))) && (!target || target.active());
   }
   /** The shared usage cache key: one grant at its current credential version. */
   async function usageCacheKey(companyId: string, grant: { id: string; updatedAt: Date; credentialSecretRefs: Array<{ secretId: string; configPath: string }> }) {
@@ -370,15 +373,25 @@ export function aiConnectionService(db: Db) {
       .where(eq(companies.id, companyId));
     return normalizeCompanySlug(company ? { ...company, id: companyId } : { id: companyId });
   }
+  /** Use only the exact admitted client, under the sole grant creator's current permissions. */
+  async function refreshActiveQuota(target: ActiveQuotaTarget) {
+    if (!target.active()) return null;
+    const [grant] = await db.select({ owner: connectionGrants.createdByUserId }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, target.companyId), eq(connectionGrants.connectionId, target.connectionId),
+        eq(connectionGrants.id, target.grantId), eq(connectionGrants.status, "active")));
+    if (!grant?.owner || !target.active()) return null;
+    return probeUsage(target.companyId, grant.owner, target.connectionId, target.grantId, target);
+  }
   /**
    * On-demand account observation for either runner; never probes ambient CLI auth.
    * Reads through the shared usage cache, so callers share provider calls and backoff.
    */
-  async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
-    const { row, metadata, googleOwner } = await readableAccount(companyId, userId, connectionId, grantId);
+  async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string, target?: ActiveQuotaTarget): Promise<AiConnectionUsage> {
+    const { row, metadata, googleOwner, soleOwner } = await readableAccount(companyId, userId, connectionId, grantId);
     const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
     const empty = { ...identity, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
-    if (row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
+    if ((target && (!target.active() || !soleOwner || metadata.provider !== target.provider))
+      || row.grant.status !== "active" || !row.connection.enabled || row.connection.status !== "active" ||
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
@@ -391,10 +404,12 @@ export function aiConnectionService(db: Db) {
       const access = await subscriptionAccess(companyId, userId, row);
       const unavailable: AiConnectionUsage = { ...empty, status: "unavailable", errorCode: "connection_unavailable",
         message: "Reconnect this AI connection before checking usage." };
-      if (!access || metadata.routing || (metadata.provider === "google" && !googleOwner)) return unavailable;
+      if (!access || metadata.routing || (metadata.provider === "google" && !googleOwner)
+        || (target && (!target.active() || access.accountIdentity !== target.accountIdentity))) return unavailable;
       const summary = aiUsageStore.getAccount(metadata.provider, connectionId, companySlug);
       const current = summary && Date.parse(summary.lastObservedAt ?? "") >= access.observedAfter
-        ? { ...summary, windows: summary.windows.filter((window) => Date.parse(window.observedAt) >= access.observedAfter) } : null;
+        ? { ...summary, ...(Date.parse(summary.planObservedAt ?? "") >= access.observedAfter
+          ? {} : { planType: null, planObservedAt: null }), windows: summary.windows.filter((window) => Date.parse(window.observedAt) >= access.observedAfter) } : null;
       const passive = unifiedAccountToPassiveUsage(identity, current);
       const missing: AiConnectionUsage = {
         ...empty, status: "unavailable", errorCode: "passive_telemetry_only",
@@ -409,15 +424,16 @@ export function aiConnectionService(db: Db) {
       const binding = { companyId, provider, accountIdentity: access.accountIdentity } as const;
       const reader = subscriptionReader(binding);
       if (!reader) return passive ?? missing;
-      // Manual reports are informational. Keep them separate from the usage
-      // cache used by pool routing, and scoped to the acting user.
-      const authorized = () => stillAuthorized(companyId, userId, connectionId, row.grant.id, access.cacheKey, provider === "google");
+      // Owner refreshes share the manual check's cache and backoff. Pool routing
+      // has a separate cache and cannot initiate a session refresh.
+      const authorized = () => stillAuthorized(companyId, userId, connectionId, row.grant.id, access.cacheKey, provider === "google", target);
       let rechecked = false;
       const result = await aiConnectionUsageCache.observe(JSON.stringify(["manual", userId, access.cacheKey]), async (signal) => {
         let usage: AiConnectionUsage;
         let retryAfterMs: number | null = null;
         let diagnostics: UsageCheckDiagnostics = {};
         try {
+          if (target && !target.active()) return { usage: unavailable, retryAfterMs: null };
           const snapshot = await reader.readSubscriptionQuota?.(signal);
           signal.throwIfAborted();
           usage = snapshot?.windows.length
@@ -439,11 +455,11 @@ export function aiConnectionService(db: Db) {
         }
         signal.throwIfAborted();
         rechecked = true;
-        recordUsageCheck(usage, companySlug, "manual", { ...diagnostics, retryAfterMs });
+        recordUsageCheck(usage, companySlug, target ? "background" : "manual", { ...diagnostics, retryAfterMs });
         return { usage, retryAfterMs };
       });
       // Cache hits and joined requests skip this caller's callback.
-      if (provider === "google" && !rechecked && !await authorized()) return unavailable;
+      if ((target || provider === "google") && !rechecked && !await authorized()) return unavailable;
       return result.status !== "ok" && result.errorCode !== "connection_unavailable" && !result.lastGood ? { ...result, lastGood: missing.lastGood } : result;
     }
     // Authorization above runs on every call; only the provider check is shared.
@@ -469,8 +485,20 @@ export function aiConnectionService(db: Db) {
   async function usageSummary(companyId: string, userId: string): Promise<AiUnifiedAccountUsageSummary[]> {
     if (!(await membership(companyId, userId))) throw forbidden("An active company member is required");
     const companySlug = await companySlugFor(companyId);
-    const visible = new Set((await visibleAccounts(companyId, userId, "usage")).filter((row) => row.status === "connected").map((row) => row.id));
-    return aiUsageStore.listAccounts({ companySlug }).filter((account) => visible.has(account.accountId));
+    const visible = (await visibleAccounts(companyId, userId, "usage")).filter((row) => row.status === "connected");
+    const accounts = aiUsageStore.listAccounts({ companySlug }).filter((account) =>
+      visible.some(row => row.id === account.accountId && row.provider === account.provider));
+    if (!accounts.some(account => account.planType)) return accounts;
+    const grants = await rows(companyId);
+    return Promise.all(accounts.map(async account => {
+      if (!account.planType) return account;
+      const candidates = grants.filter(row => row.connection.id === account.accountId && row.grant.status === "active");
+      if (candidates.length === 1 && visible.some(row => row.grantId === candidates[0]!.grant.id)) {
+        const access = await subscriptionAccess(companyId, userId, candidates[0]!);
+        if (access && Date.parse(account.planObservedAt ?? "") >= access.observedAfter) return account;
+      }
+      return { ...account, planType: null, planObservedAt: null };
+    }));
   }
   /**
    * Lists active, healthy AI connections across all companies whose provider
@@ -1711,5 +1739,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), select, credential, runtimeCredential, probeUsage, cachedUsage, usageSummary, listUsageTargets, probeBackgroundUsageTarget, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), select, credential, runtimeCredential, probeUsage, refreshActiveQuota, cachedUsage, usageSummary, listUsageTargets, probeBackgroundUsageTarget, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }

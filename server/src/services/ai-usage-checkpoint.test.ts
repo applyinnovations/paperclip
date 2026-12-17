@@ -23,6 +23,24 @@ describe("durable quota readings", () => {
   beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "quota-")); });
   afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
 
+  it("restores the measured plan age independently of newer window samples", async () => {
+    let now = start;
+    const store = createAiUsageStore({ now: () => now });
+    const stop = await startUsageCheckpoint(dir, store, [account]);
+    const initial = run(now, 4);
+    initial.snapshot.planType = "promax";
+    store.recordRunObservation(initial);
+    now += 10 * 60_000;
+    store.recordRunObservation(run(now, 5));
+    await stop();
+    const restored = createAiUsageStore({ now: () => now });
+    const finish = await startUsageCheckpoint(dir, restored, [account]);
+    expect(restored.listAccounts()[0]).toMatchObject({ planType: "promax", planObservedAt: initial.snapshot.observedAt });
+    now += 21 * 60_000;
+    expect(restored.listAccounts()[0]).toMatchObject({ planType: null, windows: [{ status: "ok" }] });
+    await finish();
+  });
+
   it("keeps the newest report, history, original age and failed checks across restart", async () => {
     let clock = start;
     const store = createAiUsageStore({ now: () => clock });

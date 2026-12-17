@@ -275,7 +275,7 @@ percentage points, so 0.5 means 0.5%.
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
-Google's manual quota pilot is off by default. Before activation, confirm
+Google's quota pilot is off by default. Before activation, confirm
 the signed-in account and the installed official client's zero-turn JSON
 schema in the intended owner's runtime. Configure both server settings
 through the reviewed deployment.
@@ -289,13 +289,34 @@ Only the original grant creator may request a read. A shared grant must
 name that user as its sole member. A second active grant on the same
 connection makes the account ambiguous and blocks reporting. The server
 rechecks authorization for fresh, cached and concurrent responses. The
-pilot excludes Gemini API keys and never starts background polling.
+pilot excludes Gemini API keys. It only enables manual refresh by default.
 
-Remove either setting to stop manual reads. Previously recorded reports,
+Remove either setting to stop all new Google reads. Previously recorded reports,
 including count-only windows, remain available as passive observations to
 the authorized owner. The legacy value `true` is disabled in scoped builds.
 Older builds ignore `scoped-v1`, so rolling back the binary leaves the pilot
 off. Never restore the legacy setting during a rollback.
+
+Automatic refresh in existing Codex or Antigravity sessions requires
+explicit owner authorization. Set `PAPERCLIP_ACTIVE_QUOTA_SCOPES` to a
+comma-separated list of `<provider>:<company-uuid>:<connection-uuid>:<grant-uuid>`
+with lowercase UUIDs, no spaces and provider `openai` or `google`. Invalid
+or duplicate scopes disable the list. Google still requires the exact pilot
+settings above. Unset the list to restore manual-only checks. Disabling the
+usage poller also disables this listener.
+
+The listener waits two seconds after admission and checks about every 15
+minutes while the official client is attached. A shared cache coalesces
+manual requests and honors backoff. A denied client stops until the managed
+identity changes. The last client closing cancels pending work. No refresh
+starts an agent, initiates sign-in or issues a model request. The service
+checks ownership and the session identity before and after the read.
+Codex plan metadata expires independently. A reported plan change starts a
+new forecast history. A missing plan remains unknown.
+
+Claude supports a separate opt-in report from the owner’s local client.
+Owner measurements are separate from runtime observations. They cannot
+authorize work, adjust a billing record or override an access restriction.
 
 Grok's endpoint, optional fields, and
 USD-cent units follow its official

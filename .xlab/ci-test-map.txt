@@ -30,6 +30,8 @@ server/src/services/dot-runner-broker.ts -> server/src/__tests__/dot-runner.test
 # Manual checks and passive runner events share a durable quota history.
 server/src/services/ai-usage-*.ts server/src/services/agent-provider-rate-limits.ts server/src/services/ai-connections.ts -> server/src/services/ai-usage-store.test.ts server/src/services/ai-usage-metrics.test.ts server/src/services/ai-usage-checkpoint.test.ts server/src/services/ai-usage-poller.test.ts server/src/services/ai-quota-policy.test.ts server/src/__tests__/agent-provider-rate-limits.test.ts
 server/src/services/ai-usage-checkpoint.ts server/src/services/ai-usage-poller.ts -> server/src/__tests__/ai-connections.test.ts
+# Reader lifetime, current ownership and cancellation all protect the same read.
+server/src/services/active-subscription-usage.ts server/src/services/runner-subscription-reads.ts server/src/services/ai-connections.ts server/src/services/ai-usage-poller.ts -> server/src/services/active-subscription-usage.test.ts server/src/__tests__/ai-connections.test.ts
 
 server/src/services/ai-usage-activity.ts server/src/services/ai-connections.ts -> server/src/__tests__/subscriptions.test.ts
 
