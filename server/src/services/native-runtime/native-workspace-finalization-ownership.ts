@@ -75,6 +75,7 @@ export type NativeWorkspaceFinalizationWaitReason =
   | "binding_changed";
 
 export type NativeWorkspaceFinalizationOwnership = {
+  readonly signal: AbortSignal;
   token: string;
   /** Recheck both the physical lock connection and the durable owner before publishing. */
   assertHeld(): Promise<void>;
@@ -390,6 +391,7 @@ export async function withNativeWorkspaceFinalizationOwnership<T>(
         });
         if (prior) joinedOwnerTokens.delete(prior.token);
         const ownership: NativeWorkspaceFinalizationOwnership = {
+          signal,
           token: owner.token,
           assertHeld: async () => {
             try {

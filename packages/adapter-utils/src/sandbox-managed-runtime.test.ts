@@ -4256,6 +4256,26 @@ describe("sandbox git-bundle export transport", () => {
     expect(directoryTransfers).toBe(1);
   });
 
+  it("does not retry a failed transfer when the finalizer loses ownership", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-fence-"));
+    cleanupDirs.push(root);
+    const local = path.join(root, "local"), remote = path.join(root, "remote");
+    await mkdir(local);
+    const client = makeTransportClient(true, { syncOutOperations: [], readFilePaths: [] });
+    const prepared = await prepareSandboxManagedRuntime({
+      ...sandboxRuntimeInput(gitSpec(remote), "test-adapter", client, local),
+      workspaceRestoreRetryDelaysMs: [0, 0],
+    });
+    const controller = new AbortController();
+    const transfer = vi.fn(async () => {
+      controller.abort(new Error("lease expired"));
+      throw new Error("transfer reset");
+    });
+    client.syncOut = transfer;
+    await expect(prepared.restoreWorkspace(undefined, controller.signal)).rejects.toThrow("lease expired");
+    expect(transfer).toHaveBeenCalledTimes(1);
+  });
+
   it("does not retry a non-Git copy-back that failed after writing a host file", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-restore-partial-"));
     cleanupDirs.push(rootDir);
@@ -4276,8 +4296,8 @@ describe("sandbox git-bundle export transport", () => {
       if (operations.some((operation) => operation.files.some((file) => file.kind === "directory"))) directoryTransfers++;
       return syncOut(operations);
     };
-    // The merge copies entries in path order, so the first file lands before the
-    // later copy fails with an otherwise retryable I/O error.
+    // The merge must join the successful sibling even when a concurrent
+    // copy fails with an otherwise retryable I/O error.
     const failure = Object.assign(new Error("i/o error"), { code: "EIO" });
     const copyFile = fsPromises.copyFile.bind(fsPromises);
     vi.spyOn(fsPromises, "copyFile").mockImplementation(async (source, target, mode) => {
