@@ -1,6 +1,6 @@
 # Per-agent time-of-day concurrency cap (`heartbeat.concurrencySchedule`)
 
-- Branch: `APP-573-build-per-agent-concurrency-schedule-heartbeat-concurrencyschedule-in-the-paperclip-fork` ([#159](https://github.com/applyinnovations/paperclip/pull/159))
+- Branch: `APP-573-build-per-agent-concurrency-schedule-heartbeat-concurrencyschedule-in-the-paperclip-fork` ([#159](https://github.com/applyinnovations/paperclip/pull/159)); `APP-7816-build-honour-concurrencyschedule-effective-cap-in-run-slot-admission-and-queued-run-dispatch-liveness`
 - Upstream status: Not yet offered; generic, upstream candidate
 - Disposition: upstream-pr
 
@@ -9,6 +9,7 @@ Board decision 2026-11-25 (APP-571): 4 concurrent runs per agent by day, 2 in th
 ## Where it lives
 
 - `server/src/services/heartbeat/concurrency-schedule.ts` (pure cap and next-rise computation), called from `parseHeartbeatPolicy` in `timer-policy.ts`.
+- `assertAgentRunSlotFree` (`server/src/services/heartbeat/run-slot-admission.ts`) and the undispatched-queued-run listing (`server/src/services/queued-run-dispatch-liveness.ts`) read the same `parseHeartbeatPolicy(agent, now).maxConcurrentRuns` (APP-7816, below).
 - `server/src/services/heartbeat/concurrency-schedule-work.ts`, registered beside the other delivery work in `server/src/index.ts`.
 - `packages/shared/src/concurrency-schedule.ts` and `packages/shared/src/validators/concurrency-schedule.ts` for types and validation, hooked into the agent schemas with one call.
 
@@ -30,8 +31,15 @@ The line is part of the upstream PR: upstream needs the same stub once it takes 
 
 - Upstream deleted `doc/SPEC-implementation.md` (#20565), so its `concurrencySchedule` line is gone with it. This record is now the only description of the field.
 - Startup registers the worker as its own isolated `pass("ConcurrencySchedule", …)` in upstream's `runStartupRecoveryPasses`, right after `RunDispatch`. It no longer adds a top-level `if (config.heartbeatSchedulerEnabled)` line.
-- Upstream added a second, SQL-side limit, `maxConcurrentRunsSql()`. It is checked by `assertAgentRunSlotFree` when a run is claimed, and by the undispatched-queued-run liveness listing. It reads only the base `heartbeat.maxConcurrentRuns`, not the schedule. This has two effects:
-  - A window can only **lower** the cap. A window above the base `maxConcurrentRuns` is still refused at claim time with `AgentRunSlotsFull` at the base value. To get a higher daytime cap with a lower evening one, set the base to the daytime cap and add a window for the evening.
-  - While a window holds the cap below the base, the liveness listing still reports the agent's queued runs as dispatchable. Upstream's redrive schedule retries them with backoff up to 15 minutes, and each retry is a no-op claim under the lower cap. Nothing is started early, and nothing loops.
-  
-  Making `maxConcurrentRunsSql()` follow the schedule would add an IANA-time-zone window evaluation to an upstream SQL helper. It isn't needed for the Board's day/evening caps (APP-571), so it is left for the upstream PR.
+- Upstream added a second, SQL-side limit, `maxConcurrentRunsSql()`, checked by `assertAgentRunSlotFree` when a run is claimed and by the undispatched-queued-run liveness listing. It reads only the base `heartbeat.maxConcurrentRuns`, so until APP-7816 a window above the base was refused at claim time (every claim rolled back with `AgentRunSlotsFull`), and a window below the base left the agent's queued runs reported as undispatched.
+
+## Admission and liveness follow the schedule (APP-7816)
+
+Both call sites now use the cap `startNextQueuedRunForAgent` claims under, so windows may raise as well as lower the cap:
+
+- `assertAgentRunSlotFree(tx, run, now = new Date())` reads the agent's `adapterType`, `adapterConfig` and `runtimeConfig` and compares running runs with `parseHeartbeatPolicy(agent, now).maxConcurrentRuns`.
+- `readUndispatchedQueuedRuns` / `listUndispatchedQueuedRuns` take an optional `now`. Before paging, `readAgentRunCaps` computes `parseHeartbeatPolicy(agent, now).maxConcurrentRuns` once for every agent in scope with a queued run, and `undispatchedQueuedRunPageQuery` compares live runs with that cap, passed as one `jsonb` parameter. An agent queued after the caps were read falls back to `maxConcurrentRunsSql()`. The cap filter stays in SQL, so a short page still ends the set and the cursor never skips a row.
+- `parseHeartbeatPolicy` accepts any `Pick` of `adapterType`, `adapterConfig` and `runtimeConfig` (the only fields it reads), so neither caller casts a partial row.
+- `maxConcurrentRunsSql()` stays for the liveness fallback and the restart-chaos evidence snapshot (`tests/restart-chaos/wake-evidence.ts`), which records the base cap of agents without schedules.
+
+Tests: `server/src/services/heartbeat/run-slot-admission-concurrency-schedule.test.ts`.
