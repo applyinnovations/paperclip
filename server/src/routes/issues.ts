@@ -1294,7 +1294,7 @@ function successfulRunHandoffStateFromActivity(row: {
   };
 }
 
-async function listSuccessfulRunHandoffStates(
+export async function listSuccessfulRunHandoffStates(
   db: Db,
   companyId: string,
   issueIds: string[],
@@ -3254,7 +3254,7 @@ class AutoApprovalIssueMissingError extends Error {
   }
 }
 
-function toCompactIssue(issue: any): CompactIssue {
+export function toCompactIssue(issue: any): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
     id: issue.id,

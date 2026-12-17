@@ -1631,6 +1631,37 @@ describe("sandbox callback bridge", () => {
   });
 
   it.each([
+    "/api/viewer-audit/companies/co-1/inbox/mine",
+    "/api/viewer-audit/companies/co-1/sidebar-badges",
+    "/api/viewer-audit/companies/co-1/issues/summaries",
+    "/api/viewer-audit/companies/co-1/issues",
+    "/api/viewer-audit/companies/co-1/issues/issue-1/observation",
+  ])("admits only GET for viewer-audit path %s on both transports", (requestPath) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: requestPath }, routes)).toBeNull();
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+        expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method, path: requestPath }, routes))
+          .toBe(`Route not allowed: ${method} ${requestPath}`);
+      }
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes({ method: "GET", path: `${requestPath}/extra` }, routes))
+        .toBe(`Route not allowed: GET ${requestPath}/extra`);
+    }
+  });
+
+  it.each([
+    { method: "GET", path: "/api/viewer-audit/companies/co-1/issues/issue-1" },
+    { method: "GET", path: "/api/viewer-audit/companies/co-1/other" },
+    { method: "POST", path: "/api/viewer-audit/companies/co-1/inbox/mine" },
+    { method: "PATCH", path: "/api/viewer-audit/companies/co-1/issues" },
+    { method: "DELETE", path: "/api/viewer-audit/companies/co-1/sidebar-badges" },
+  ])("denies non-GET and unlisted viewer-audit bridge routes: $method $path", (request) => {
+    for (const routes of [undefined, HTTP2_SANDBOX_CALLBACK_BRIDGE_ROUTE_ALLOWLIST]) {
+      expect(authorizeSandboxCallbackBridgeRequestWithRoutes(request, routes))
+        .toBe(`Route not allowed: ${request.method} ${request.path}`);
+    }
+  });
+
+  it.each([
     "/api/companies/co-1/heartbeat-runs",
     "/api/companies/co-1/live-runs",
     "/api/heartbeat-runs/run-1",

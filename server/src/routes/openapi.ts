@@ -1821,6 +1821,7 @@ function resolveOperationAuthLevel(
   if (method.toUpperCase() === "GET" && path.startsWith("/api/companies/{companyId}/agent-commentary")) return "authenticated";
   if (key === "POST /api/mcp/project-tools" || key === "POST /api/companies/{companyId}/slack/tasks/{issueId}/tools") return "agent_run";
   if (path === "/api/run-mcp/{name}" || path === "/api/run-mcp/{name}/probe") return "agent_run";
+  if (path.startsWith("/api/viewer-audit/")) return "agent_run";
   if (RUNTIME_TOOLS_OPERATIONS.has(key)) return "runtime_tools";
   if (INSTANCE_ADMIN_OPERATIONS.has(key)) return "instance_admin";
   if (
@@ -12507,6 +12508,48 @@ registerCurrentRoute({
   tags: ["projects"],
   summary: "Check, before a run starts its CLI, that an operator-configured run MCP server is reachable for this run with an available upstream credential; does not contact the upstream server",
   responses: { 204: r.noContent, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 503: { description: "Upstream credential unavailable", content: { "application/json": { schema: ErrorSchema } } } },
+});
+
+// --- Operator-configured read-only viewer-context inbox audit ----------------
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/viewer-audit/companies/{targetCompanyId}/inbox/mine",
+  tags: ["issues"],
+  summary: "Read-only viewer-context Mine inbox audit (boardMine, agentMine, terminalIssueActions) for an operator-granted active agent run",
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/viewer-audit/companies/{targetCompanyId}/sidebar-badges",
+  tags: ["issues"],
+  summary: "Read-only viewer-context sidebar badges and approval/unread deduplication breakdown for an operator-granted active agent run",
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/viewer-audit/companies/{targetCompanyId}/issues/summaries",
+  tags: ["issues"],
+  summary: "Read-only viewer-context bounded issue summaries and navigation state for an operator-granted active agent run",
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/viewer-audit/companies/{targetCompanyId}/issues",
+  tags: ["issues"],
+  summary: "Read-only viewer-context bounded issue sample with navigation flags and interaction/approval counts for an operator-granted active agent run",
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/viewer-audit/companies/{targetCompanyId}/issues/{issueId}/observation",
+  tags: ["issues"],
+  summary: "Read-only redacted viewer-context observation of a single issue (approvals, interactions, recent comment mention/authorship flags) for an operator-granted active agent run",
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 // --- Connection intents ------------------------------------------------------

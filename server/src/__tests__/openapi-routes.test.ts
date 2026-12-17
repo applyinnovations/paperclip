@@ -97,6 +97,7 @@ const apiPrefixes: Record<string, string> = {
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
   "run-mcp.ts": "/api",
+  "viewer-audit.ts": "/api",
   "resource-memberships.ts": "/api",
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
